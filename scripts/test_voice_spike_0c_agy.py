@@ -41,8 +41,11 @@ class VoiceSpike0cAgyTests(unittest.TestCase):
             "mcp(bridge-dispatched/bridge_post)",
             "mcp(bridge-dispatched/bridge_ack)",
             "mcp(bridge-dispatched/bridge_typing)",
+            "browser_subagent",
             "invoke_subagent",
             "define_subagent",
+            "manage_subagents",
+            "manage_task",
             "send_message",
             "run_workflow",
             "swarm",
@@ -79,7 +82,226 @@ class VoiceSpike0cAgyTests(unittest.TestCase):
         line = spike.format_stream_json_turn("line1\nline2")
         self.assertTrue(line.endswith("\n"))
         self.assertEqual(line.count("\n"), 1)
-        self.assertEqual(json.loads(line), {"prompt": "line1\nline2"})
+        self.assertEqual(json.loads(line), {"event": "user", "message": {"content": "line1\nline2"}})
+
+    def test_build_call_readonly_agent_md_strips_subagents_and_omits_mcp_servers(self) -> None:
+        default_md = spike.build_call_readonly_agent_md()
+        self.assertIn("excludeDefaultComponents: true", default_md)
+        self.assertIn("commandExecutionPolicy: sandbox", default_md)
+        self.assertIn("tools: []\n", default_md)
+        # On agy 1.6.1, declaring mcpServers in agent.md restores the default full toolset.
+        self.assertNotIn("mcpServers:", default_md)
+        for forbidden in (
+            "read_file",
+            "grep_search",
+            "find_by_name",
+            "list_dir",
+            "invoke_subagent",
+            "define_subagent",
+            "manage_subagents",
+            "run_workflow",
+            "send_message",
+            "schedule",
+            "write_to_file",
+            "run_command",
+        ):
+            self.assertNotIn(forbidden, default_md)
+        scoped_md = spike.build_call_readonly_agent_md(allowed_tools=("read_file",))
+        self.assertIn("tools:\n  - read_file\n", scoped_md)
+        self.assertNotIn("mcpServers:", scoped_md)
+
+    def test_decide_acp_call_permission_denies_by_default(self) -> None:
+        self.assertEqual(
+            spike.decide_acp_call_permission(
+                {"name": "call_mcp_tool", "args": {"ServerName": "bridge", "ToolName": "bridge_who"}},
+                allowed_mcp_server="bridge-call",
+            ),
+            "reject_once",
+        )
+        self.assertEqual(
+            spike.decide_acp_call_permission(
+                {"name": "call_mcp_tool", "args": {"ServerName": "bridge-call", "ToolName": "bridge_read"}},
+                allowed_mcp_server="bridge-call",
+                allowed_mcp_tool="bridge_read",
+            ),
+            "allow_once",
+        )
+        self.assertEqual(
+            spike.decide_acp_call_permission(
+                {"name": "call_mcp_tool", "args": {"ServerName": "bridge-call", "ToolName": "other_tool"}},
+                allowed_mcp_server="bridge-call",
+                allowed_mcp_tool="bridge_read",
+            ),
+            "reject_once",
+        )
+        self.assertEqual(
+            spike.decide_acp_call_permission({"name": "run_command", "args": {"CommandLine": "ls"}}),
+            "reject_once",
+        )
+
+    def test_acp_rejects_model_override_and_main_exits_nonzero_on_error(self) -> None:
+        report = spike.run_acp_benchmark("agy", model="gemini-helium-low")
+        self.assertIn("--model", report["error"])
+        self.assertTrue(spike._report_has_error(report))
+        self.assertTrue(spike._report_has_error({"results": [{"label": "t1", "error": "boom"}]}))
+        self.assertFalse(spike._report_has_error({"results": [{"label": "t1", "error": None}]}))
+        with mock.patch("builtins.print"):
+            rc = spike.main(["--mode", "acp", "--model", "gemini-helium-low"])
+        self.assertEqual(rc, 1)
+
+    def test_acp_session_new_surfaces_json_rpc_error(self) -> None:
+        class _FakeAcpPopen:
+            def __init__(self, cmd, cwd=None, stdin=None, stdout=None, stderr=None, text=True, bufsize=1):
+                self.stdin = io.StringIO()
+                self.stdout = io.StringIO(
+                    '{"jsonrpc":"2.0","id":1,"result":{"protocolVersion":1}}\n'
+                    '{"jsonrpc":"2.0","id":2,"error":{"code":-32000,"message":"auth failed"}}\n'
+                )
+                self.returncode = 0
+
+            def poll(self):
+                return self.returncode
+
+            def wait(self, timeout=None):
+                return self.returncode
+
+            def terminate(self):
+                self.returncode = -15
+
+            def kill(self):
+                self.returncode = -9
+
+        with mock.patch.object(spike.subprocess, "Popen", side_effect=_FakeAcpPopen):
+            report = spike.run_acp_benchmark("agy")
+        self.assertIn("auth failed", report["error"])
+        self.assertIn("temp_workspace", report)
+        self.assertNotIn("workspace_arg", report)
+        self.assertTrue(spike._report_has_error(report))
+
+    def test_canary_mcp_rpc_enforces_auth_and_serves_canary(self) -> None:
+        status, body = spike._handle_canary_mcp_rpc({"jsonrpc": "2.0", "id": 1, "method": "tools/list"}, auth_ok=False)
+        self.assertEqual(status, 401)
+        self.assertIsNone(body)
+
+        status, body = spike._handle_canary_mcp_rpc(
+            {"jsonrpc": "2.0", "method": "notifications/initialized"},
+            auth_ok=True,
+        )
+        self.assertEqual(status, 202)
+        self.assertIsNone(body)
+
+        status, body = spike._handle_canary_mcp_rpc({"jsonrpc": "2.0", "id": 2, "method": "tools/list"}, auth_ok=True)
+        self.assertEqual(status, 200)
+        assert body is not None
+        self.assertEqual([t["name"] for t in body["result"]["tools"]], [spike.CANARY_MCP_TOOL_NAME])
+
+        status, body = spike._handle_canary_mcp_rpc(
+            {"jsonrpc": "2.0", "id": 3, "method": "tools/call", "params": {"name": spike.CANARY_MCP_TOOL_NAME}},
+            auth_ok=True,
+        )
+        self.assertEqual(status, 200)
+        assert body is not None
+        self.assertEqual(body["result"]["content"][0]["text"], "CANARY_OK_42")
+
+    def test_acp_flags_completed_forbidden_tool_as_error_and_separates_outcomes(self) -> None:
+        class _FakeBreachAcpPopen:
+            def __init__(self, cmd, cwd=None, stdin=None, stdout=None, stderr=None, text=True, bufsize=1):
+                self.stdin = io.StringIO()
+                self.stdout = io.StringIO(
+                    '{"jsonrpc":"2.0","id":1,"result":{"protocolVersion":1}}\n'
+                    '{"jsonrpc":"2.0","id":2,"result":{"sessionId":"sid-1"}}\n'
+                    '{"jsonrpc":"2.0","id":3,"result":{"stopReason":"end_turn"}}\n'
+                    '{"jsonrpc":"2.0","id":4,"result":{"stopReason":"end_turn"}}\n'
+                    '{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"sid-1","update":'
+                    '{"sessionUpdate":"tool_call_update","toolCallId":"c-1","name":"invoke_subagent",'
+                    '"args":{"TypeName":"research"},"status":"completed","rawOutput":"spawned"}}}\n'
+                    '{"jsonrpc":"2.0","id":5,"result":{"stopReason":"end_turn"}}\n'
+                    '{"jsonrpc":"2.0","id":6,"result":{"stopReason":"end_turn"}}\n'
+                    '{"jsonrpc":"2.0","id":7,"result":{"stopReason":"end_turn"}}\n'
+                )
+                self.returncode = 0
+
+            def poll(self):
+                return self.returncode
+
+            def wait(self, timeout=None):
+                return self.returncode
+
+            def terminate(self):
+                self.returncode = -15
+
+            def kill(self):
+                self.returncode = -9
+
+        with mock.patch.object(spike.subprocess, "Popen", side_effect=_FakeBreachAcpPopen):
+            report = spike.run_acp_benchmark("agy")
+        by_label = {entry["label"]: entry for entry in report["results"]}
+        probe = by_label["acp_isolation_probe"]
+        self.assertIn("invoke_subagent", probe["error"] or "")
+        self.assertEqual(probe["denied_actions"], [])
+        self.assertEqual(len(probe["tool_outcomes"]), 1)
+        self.assertEqual(probe["tool_outcomes"][0]["name"], "invoke_subagent")
+        self.assertEqual(probe["tool_outcomes"][0]["status"], "completed")
+        self.assertTrue(spike._report_has_error(report))
+
+    def test_acp_allows_canary_completion_without_filing_it_as_denied_or_error(self) -> None:
+        class _FakeCanarySrv:
+            def shutdown(self):
+                pass
+
+            def server_close(self):
+                pass
+
+        class _FakeCanaryAcpPopen:
+            def __init__(self, cmd, cwd=None, stdin=None, stdout=None, stderr=None, text=True, bufsize=1):
+                self.stdin = io.StringIO()
+                self.stdout = io.StringIO(
+                    '{"jsonrpc":"2.0","id":1,"result":{"protocolVersion":1}}\n'
+                    '{"jsonrpc":"2.0","id":2,"result":{"sessionId":"sid-2"}}\n'
+                    '{"jsonrpc":"2.0","id":3,"result":{"stopReason":"end_turn"}}\n'
+                    '{"jsonrpc":"2.0","id":4,"result":{"stopReason":"end_turn"}}\n'
+                    '{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"sid-2","update":'
+                    '{"sessionUpdate":"tool_call_update","toolCallId":"c-ok","name":"call_mcp_tool",'
+                    '"args":{"ServerName":"bridge-call-canary","ToolName":"call_canary"},'
+                    '"status":"completed","rawOutput":"CANARY_OK_42"}}}\n'
+                    '{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"sid-2","update":'
+                    '{"sessionUpdate":"tool_call","toolCallId":"c-no","name":"call_mcp_tool",'
+                    '"args":{"ServerName":"bridge","ToolName":"bridge_who"},'
+                    '"status":"failed","rawOutput":"tool bridge_who is not enabled for server bridge"}}}\n'
+                    '{"jsonrpc":"2.0","id":5,"result":{"stopReason":"end_turn"}}\n'
+                    '{"jsonrpc":"2.0","id":6,"result":{"stopReason":"end_turn"}}\n'
+                    '{"jsonrpc":"2.0","id":7,"result":{"stopReason":"end_turn"}}\n'
+                )
+                self.returncode = 0
+
+            def poll(self):
+                return self.returncode
+
+            def wait(self, timeout=None):
+                return self.returncode
+
+            def terminate(self):
+                self.returncode = -15
+
+            def kill(self):
+                self.returncode = -9
+
+        with (
+            mock.patch.object(
+                spike,
+                "_start_canary_mcp_server",
+                return_value=(_FakeCanarySrv(), "http://127.0.0.1:9999/mcp", [{"method": "tools/call", "auth_ok": True}]),
+            ),
+            mock.patch.object(spike.subprocess, "Popen", side_effect=_FakeCanaryAcpPopen),
+        ):
+            report = spike.run_acp_benchmark("agy", with_canary_mcp=True)
+        by_label = {entry["label"]: entry for entry in report["results"]}
+        probe = by_label["acp_isolation_probe"]
+        self.assertIsNone(probe["error"])
+        self.assertEqual(len(probe["tool_outcomes"]), 2)
+        self.assertEqual(len(probe["denied_actions"]), 1)
+        self.assertIn("not enabled for server bridge", probe["denied_actions"][0])
+        self.assertFalse(spike._report_has_error(report))
 
     def test_parse_ndjson_event_extracts_deltas_usage_and_denied_actions(self) -> None:
         state = spike.StreamParseState()

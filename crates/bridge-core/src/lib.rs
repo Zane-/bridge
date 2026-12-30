@@ -154,13 +154,14 @@ pub use types::{
     FindingUpdate, ForumThread, HUB_OWNER_GRANTEE, HandoffPacket, HubEvent, ItemKind, ItemStatus,
     LocalProjectDispatch, MAX_FINDING_NOTE_CHARS, MAX_INVITE_TTL_SECS, MAX_MEMBER_HANDLE_LEN,
     MAX_MEMBER_HANDLES, MAX_MEMBER_NAME_LEN, MAX_MEMBER_TOKENS, MAX_PROFILE_AVATAR_BYTES,
-    MAX_PROFILE_DISPLAY_NAME_LEN, MIN_INVITE_TTL_SECS, Member, MemberRole, MemberWorkGrant,
-    Message, MessageRead, MessageReadEvent, MessageSource, Milestone, MilestoneCounts,
-    MilestoneStatus, NotificationPreferences, PermissionProfile, PrMergeMethod, Priority, Project,
-    ProjectChannel, ProjectDispatchSettings, ProjectInvite, ProjectMembership, PushDevice,
-    RedeemInvite, ReleaseSeen, ResourceLock, ReviewFinding, ReviewRecord, ReviewVerdict,
-    SearchHitKind, SearchScope, SessionRoute, SessionState, StoredAttachment, StoredUserAvatar,
-    ThreadFollow, TokenRecord, TypingIndicator, UserProfile, WorkItem,
+    MAX_PROFILE_DISPLAY_NAME_LEN, MAX_PROJECT_ICON_BYTES, MIN_INVITE_TTL_SECS, Member, MemberRole,
+    MemberWorkGrant, Message, MessageRead, MessageReadEvent, MessageSource, Milestone,
+    MilestoneCounts, MilestoneStatus, NotificationPreferences, PermissionProfile, PrMergeMethod,
+    Priority, Project, ProjectChannel, ProjectDispatchSettings, ProjectInvite, ProjectMembership,
+    PushDevice, RedeemInvite, ReleaseSeen, ResourceLock, ReviewFinding, ReviewRecord,
+    ReviewVerdict, SearchHitKind, SearchScope, SessionRoute, SessionState, StoredAttachment,
+    StoredProjectIcon, StoredUserAvatar, ThreadFollow, TokenRecord, TypingIndicator, UserProfile,
+    WorkItem,
 };
 pub use usage_limit::UsageLimit;
 pub use verify::{

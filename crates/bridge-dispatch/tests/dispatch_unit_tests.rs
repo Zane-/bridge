@@ -907,6 +907,7 @@ fn json_output_parser_and_prompt_provenance_headers() {
         conventions: "Keep PRs small.".to_string(),
         discord_channel_id: None,
         discord_webhook_url: None,
+        icon_url: None,
         created_at: "2026-12-26T00:00:00.000Z".to_string(),
     };
     let prior = vec![sample_msg(

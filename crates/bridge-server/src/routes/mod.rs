@@ -71,6 +71,12 @@ pub fn api_router() -> Router<AppState> {
         .merge(goals::routes())
         .route("/api/projects/{slug}", get(workspace::get_project))
         .route(
+            "/api/projects/{slug}/icon",
+            get(workspace::get_project_icon)
+                .put(workspace::set_project_icon)
+                .layer(DefaultBodyLimit::max(MAX_PROFILE_AVATAR_BODY_BYTES)),
+        )
+        .route(
             "/api/agents",
             get(workspace::list_agents).post(workspace::register_agent),
         )

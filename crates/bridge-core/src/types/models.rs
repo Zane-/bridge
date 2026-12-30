@@ -182,6 +182,9 @@ pub struct Project {
     /// Optional per-project Discord webhook URL for persona mirroring (token redacted in `Debug`).
     #[serde(default)]
     pub discord_webhook_url: Option<String>,
+    /// Optional relative project icon endpoint URL (`/api/projects/<slug>/icon?v=<ver>`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub icon_url: Option<String>,
     /// RFC 3339 UTC creation timestamp.
     pub created_at: String,
 }
@@ -200,6 +203,7 @@ impl fmt::Debug for Project {
             .field("conventions", &self.conventions)
             .field("discord_channel_id", &self.discord_channel_id)
             .field("discord_webhook_url", &redacted_webhook)
+            .field("icon_url", &self.icon_url)
             .field("created_at", &self.created_at)
             .finish()
     }
@@ -748,6 +752,8 @@ pub enum HubEvent {
     DispatchControlUpdated(DispatchControl),
     /// A human user updated their display name or avatar.
     UserProfileUpdated(UserProfile),
+    /// A project's metadata or custom icon changed.
+    ProjectUpdated(Project),
 }
 
 impl HubEvent {
@@ -779,6 +785,7 @@ impl HubEvent {
             Self::GoalEvidenceRecorded { .. } => "goal_evidence_recorded",
             Self::DispatchControlUpdated(_) => "dispatch_control_updated",
             Self::UserProfileUpdated(_) => "user_profile_updated",
+            Self::ProjectUpdated(_) => "project_updated",
         }
     }
 
@@ -805,6 +812,7 @@ impl HubEvent {
             Self::MilestoneUpdated(milestone) => Some(milestone.project_slug.as_str()),
             Self::VerificationUpdated(run) => Some(run.project_slug.as_str()),
             Self::AutopilotUpdated(rule) => Some(rule.project_slug.as_str()),
+            Self::ProjectUpdated(project) => Some(project.slug.as_str()),
             Self::ReviewSubmitted(_)
             | Self::AgentUpdated(_)
             | Self::DispatchControlUpdated(_)
@@ -861,6 +869,22 @@ pub const MAX_PROFILE_DISPLAY_NAME_LEN: usize = 64;
 
 /// Maximum decoded size (2 MiB) for a customized user avatar image.
 pub const MAX_PROFILE_AVATAR_BYTES: usize = 2 * 1024 * 1024;
+
+/// Maximum decoded size (2 MiB) for a customized project icon image.
+pub const MAX_PROJECT_ICON_BYTES: usize = MAX_PROFILE_AVATAR_BYTES;
+
+/// Raw icon image bytes and validated MIME type for a project.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StoredProjectIcon {
+    /// Owning project slug.
+    pub slug: String,
+    /// Validated raster image MIME type (`image/png`, `image/jpeg`, `image/webp`, or `image/gif`).
+    pub content_type: String,
+    /// Image payload bytes.
+    pub data: Vec<u8>,
+    /// RFC 3339 UTC timestamp of the icon version or project creation.
+    pub updated_at: String,
+}
 
 /// Customizable display profile for a human participant (hub owner or invited member).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

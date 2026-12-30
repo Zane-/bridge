@@ -90,6 +90,7 @@ impl BridgeStore for InMemoryStore {
             conventions: input.conventions.unwrap_or_default(),
             discord_channel_id: input.discord_channel_id,
             discord_webhook_url: input.discord_webhook_url,
+            icon_url: None,
             created_at: now_rfc3339(),
         };
         g.projects.insert(input.slug, project.clone());

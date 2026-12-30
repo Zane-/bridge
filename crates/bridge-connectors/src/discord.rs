@@ -307,7 +307,8 @@ impl DiscordBridge {
             | HubEvent::GoalDeleted { .. }
             | HubEvent::GoalEvidenceRecorded { .. }
             | HubEvent::DispatchControlUpdated(_)
-            | HubEvent::UserProfileUpdated(_) => Ok(None),
+            | HubEvent::UserProfileUpdated(_)
+            | HubEvent::ProjectUpdated(_) => Ok(None),
         }
     }
 

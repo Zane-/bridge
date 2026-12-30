@@ -421,7 +421,8 @@ impl WaitMatcher {
             | HubEvent::GoalDeleted { .. }
             | HubEvent::GoalEvidenceRecorded { .. }
             | HubEvent::DispatchControlUpdated(_)
-            | HubEvent::UserProfileUpdated(_) => Ok(false),
+            | HubEvent::UserProfileUpdated(_)
+            | HubEvent::ProjectUpdated(_) => Ok(false),
         }
     }
 

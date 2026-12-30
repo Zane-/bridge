@@ -115,7 +115,7 @@ fn decode_b64_char(b: u8) -> Option<u8> {
     }
 }
 
-fn decode_base64(raw: &str, max_bytes: usize) -> BridgeResult<Vec<u8>> {
+pub(super) fn decode_base64(raw: &str, max_bytes: usize) -> BridgeResult<Vec<u8>> {
     let trimmed = raw.trim();
     let b64_part = trimmed
         .strip_prefix("data:")

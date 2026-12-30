@@ -193,6 +193,61 @@ pub(crate) async fn handle_project_upsert(
     serde_json::to_value(project).map_err(|err| BridgeError::Storage(err.to_string()))
 }
 
+#[derive(Debug, Deserialize)]
+struct ProjectIconSetArgs {
+    project_slug: String,
+    #[serde(default)]
+    icon_base64: Option<String>,
+    #[serde(default)]
+    attachment_id: Option<String>,
+    #[serde(default)]
+    remove: Option<bool>,
+}
+
+pub(crate) async fn handle_project_icon_set(state: &McpState, raw: Value) -> BridgeResult<Value> {
+    let args: ProjectIconSetArgs = parse_args(raw)?;
+    let slug = require_non_empty("project_slug", &args.project_slug)?;
+    let icon_bytes = if args.remove == Some(true) {
+        None
+    } else if let Some(raw_b64) = args
+        .icon_base64
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        Some(crate::tools::attachments::decode_base64(
+            raw_b64,
+            bridge_core::MAX_PROJECT_ICON_BYTES,
+        )?)
+    } else if let Some(att_raw) = args
+        .attachment_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        let att_id = crate::tools::attachments::normalize_attachment_id(att_raw);
+        let stored = state.store.get_attachment(att_id).await?;
+        if !stored.meta.project_slug.eq_ignore_ascii_case(&slug) {
+            return Err(BridgeError::InvalidInput(format!(
+                "attachment '{att_id}' belongs to project '{}', not '{slug}'",
+                stored.meta.project_slug
+            )));
+        }
+        Some(stored.data)
+    } else {
+        return Err(BridgeError::InvalidInput(
+            "provide icon_base64, attachment_id, or remove=true".to_string(),
+        ));
+    };
+
+    let mut project = state.store.set_project_icon(&slug, icon_bytes).await?;
+    project.discord_webhook_url = project
+        .discord_webhook_url
+        .as_deref()
+        .map(redact_webhook_url);
+    serde_json::to_value(project).map_err(|err| BridgeError::Storage(err.to_string()))
+}
+
 /// Checks who may set `project.repo` and returns the value to store (`None` keeps the current one).
 ///
 /// The hub reads and merges PRs in that repo with its own GitHub credentials, so only admins may
@@ -520,6 +575,7 @@ async fn resolve_project_for_handoff(state: &McpState, slug: &str) -> BridgeResu
         conventions: String::new(),
         discord_channel_id: None,
         discord_webhook_url: None,
+        icon_url: None,
         created_at: now_rfc3339(),
     })
 }

@@ -327,6 +327,29 @@ impl BridgeStore for SqliteStore {
             .await
     }
 
+    async fn get_project_icon(
+        &self,
+        slug: &str,
+    ) -> BridgeResult<Option<bridge_core::StoredProjectIcon>> {
+        let slug = slug.to_string();
+        self.with_conn(move |conn| projects::get_project_icon(conn, &slug))
+            .await
+    }
+
+    async fn set_project_icon(&self, slug: &str, icon: Option<Vec<u8>>) -> BridgeResult<Project> {
+        let slug = slug.to_string();
+        let project = self
+            .with_conn(move |conn| projects::set_project_icon(conn, &slug, icon))
+            .await?;
+        let mut redacted = project.clone();
+        redacted.discord_webhook_url = redacted
+            .discord_webhook_url
+            .as_deref()
+            .map(bridge_core::redact_webhook_url);
+        self.emit(HubEvent::ProjectUpdated(redacted));
+        Ok(project)
+    }
+
     async fn register_agent(&self, input: RegisterAgent) -> BridgeResult<AgentPresence> {
         let input = mask_agent_text(input);
         let agent = self

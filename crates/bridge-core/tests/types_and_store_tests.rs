@@ -248,6 +248,7 @@ fn domain_structs_and_hub_events_round_trip_json() {
         discord_webhook_url: Some(
             "https://discord.com/api/webhooks/12345/super-secret-tok".to_string(),
         ),
+        icon_url: None,
         created_at: "2026-12-26T04:50:44.000Z".to_string(),
     };
     let project_debug = format!("{project:?}");

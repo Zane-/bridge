@@ -91,7 +91,14 @@ export interface Project {
   conventions: string;
   discord_channel_id?: string | null;
   discord_webhook_url?: string | null;
+  icon_url?: string | null;
   created_at: string;
+}
+
+export interface SetProjectIconInput {
+  icon_base64?: string;
+  attachment_id?: string;
+  remove_icon?: boolean;
 }
 
 export interface UpsertProjectInput {
@@ -1510,6 +1517,10 @@ export type HubEvent =
   | {
       type: 'user_profile_updated';
       data: UserProfile;
+    }
+  | {
+      type: 'project_updated';
+      data: Project;
     };
 
 export type DiffSource = 'local_git' | 'github';

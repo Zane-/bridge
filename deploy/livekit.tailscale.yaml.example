@@ -1,0 +1,33 @@
+# Bridge Voice Huddles — Self-Hosted LiveKit over Tailscale template
+# Copy outside the repo (e.g. ~/.config/bridge/livekit.yaml) and fill in real values.
+# NEVER commit real API keys or secrets.
+
+port: 7880
+bind_addresses:
+  - "127.0.0.1"
+
+rtc:
+  # Replace with your hub machine's Tailscale IPv4 address (`tailscale ip -4`).
+  node_ip: "100.64.0.10"
+  # Keep false so ICE advertises your Tailscale IP rather than LAN/loopback/public STUN.
+  use_external_ip: false
+  # Direct WebRTC media range over Tailscale WireGuard.
+  port_range_start: 50000
+  port_range_end: 50100
+  # TCP ICE fallback when UDP is blocked by a restrictive network.
+  tcp_port: 7881
+
+# Replace with freshly generated random credentials matching
+# BRIDGE_LIVEKIT_API_KEY and BRIDGE_LIVEKIT_API_SECRET on the Bridge hub.
+keys:
+  REPLACE_WITH_API_KEY: "REPLACE_WITH_LONG_RANDOM_SECRET"
+
+logging:
+  level: info
+  json: false
+
+# No audio recording or egress is configured for Bridge Voice Huddles.
+room:
+  auto_create: true
+  empty_timeout: 300
+  max_participants: 16

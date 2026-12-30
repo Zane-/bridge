@@ -1267,6 +1267,34 @@ export interface DispatchBootstrapSnapshot {
   recent_runs?: DispatchRun[];
 }
 
+export type SubagentWorktreeMode = 'isolated' | 'read_only';
+
+export type SubagentStatus = 'queued' | 'running' | 'completed' | 'failed' | 'cancelled';
+
+export interface SubagentTask {
+  id: string;
+  project_slug: string;
+  parent_run_id?: string | null;
+  parent_agent_id: string;
+  parent_item_id?: string | null;
+  target_agent_id: string;
+  role?: string | null;
+  prompt: string;
+  worktree_mode: SubagentWorktreeMode;
+  model_override?: string | null;
+  effort?: string | null;
+  depth: number;
+  channel: string;
+  branch?: string | null;
+  child_run_id?: string | null;
+  status: SubagentStatus;
+  result_summary?: string | null;
+  error?: string | null;
+  created_at: string;
+  updated_at: string;
+  finished_at?: string | null;
+}
+
 export type DerivedAgentState =
   | 'working'
   | 'needs_input'
@@ -1331,6 +1359,7 @@ export interface BootstrapResponse {
   dispatch?: DispatchBootstrapSnapshot;
   agent_telemetry?: AgentTelemetry[];
   build_leases?: BuildLeaseSnapshot | null;
+  subagents?: SubagentTask[] | null;
   latest_seq: number;
   bridges: BridgesStatusResponse;
   auth: AuthStatus;
@@ -1620,6 +1649,10 @@ export type HubEvent =
   | {
       type: 'build_leases_updated';
       data: BuildLeaseSnapshot;
+    }
+  | {
+      type: 'subagent_updated';
+      data: SubagentTask;
     };
 
 export type DiffSource = 'local_git' | 'github';

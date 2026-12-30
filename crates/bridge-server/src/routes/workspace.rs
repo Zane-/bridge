@@ -9,8 +9,9 @@ use axum::response::{IntoResponse, Response};
 use bridge_core::{
     AgentPresence, AgentRole, ApprovalFilter, ApprovalState, BridgeError, CreateToken,
     CreatedToken, DISPATCHED_SESSION_HEADER, DispatchRunFilter, MAX_PROJECT_ICON_BYTES, MemberRole,
-    Project, ReadMessagesFilter, RegisterAgent, ThreadFilter, TokenRecord, UpsertProject,
-    redact_webhook_url, validate_discord_webhook_url, validate_http_url,
+    Project, ReadMessagesFilter, RegisterAgent, SUBAGENT_CHANNEL_PREFIX, SubagentFilter,
+    ThreadFilter, TokenRecord, UpsertProject, redact_webhook_url, validate_discord_webhook_url,
+    validate_http_url,
 };
 use bridge_mcp::{
     McpCaller, ProjectReach, authorize_project_codepaths, authorize_project_default_branch,
@@ -383,6 +384,7 @@ pub async fn get_bootstrap(
             active_project
                 .as_deref()
                 .is_none_or(|p| t.project_slug == p)
+                && (caller.member.is_none() || !t.channel.starts_with(SUBAGENT_CHANNEL_PREFIX))
         })
         .collect();
     let messages =
@@ -496,13 +498,35 @@ pub async fn get_bootstrap(
     if caller.member.is_none()
         && let Some(obj) = payload.as_object_mut()
     {
-        obj.insert(
-            "build_leases".to_string(),
-            serde_json::to_value(state.build_leases.snapshot())
-                .map_err(|err| ApiError(BridgeError::Storage(err.to_string())))?,
-        );
+        attach_owner_bootstrap_fields(&state, active_project.as_deref(), obj).await?;
     }
     Ok(Json(payload))
+}
+
+async fn attach_owner_bootstrap_fields(
+    state: &AppState,
+    active_project: Option<&str>,
+    obj: &mut serde_json::Map<String, Value>,
+) -> ApiResult<()> {
+    obj.insert(
+        "build_leases".to_string(),
+        serde_json::to_value(state.build_leases.snapshot())
+            .map_err(|err| ApiError(BridgeError::Storage(err.to_string())))?,
+    );
+    let subagents = state
+        .store
+        .list_subagents(SubagentFilter {
+            project_slug: active_project.map(ToString::to_string),
+            limit: Some(30),
+            ..Default::default()
+        })
+        .await?;
+    obj.insert(
+        "subagents".to_string(),
+        serde_json::to_value(subagents)
+            .map_err(|err| ApiError(BridgeError::Storage(err.to_string())))?,
+    );
+    Ok(())
 }
 
 /// `GET /api/projects`

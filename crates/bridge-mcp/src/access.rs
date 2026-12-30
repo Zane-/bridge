@@ -72,6 +72,19 @@ pub const TOOL_ACCESS: [(&str, MemberAccess); TOOL_NAMES.len()] = [
     ("bridge_goal_evidence_record", Project(Goal, Contributor)),
     // CI logs can say more than the diff does, so viewers don't get them.
     ("bridge_pr_checks", Project(Item, Contributor)),
+    // Hub-wide run/session/lease observability, dispatch control, and subagent orchestration.
+    ("bridge_runs_list", OwnerOnly),
+    ("bridge_run_inspect", OwnerOnly),
+    ("bridge_sessions_list", OwnerOnly),
+    ("bridge_leases_status", OwnerOnly),
+    ("bridge_subagent_status", OwnerOnly),
+    ("bridge_run_cancel", OwnerOnly),
+    ("bridge_run_steer", OwnerOnly),
+    ("bridge_lease_cancel", OwnerOnly),
+    ("bridge_dispatch_pause", OwnerOnly),
+    ("bridge_subagent_spawn", OwnerOnly),
+    ("bridge_subagent_wait", OwnerOnly),
+    ("bridge_subagent_cancel", OwnerOnly),
 ];
 
 /// The rule for `tool`. A tool without one is closed to members.
@@ -117,6 +130,18 @@ mod tests {
             "bridge_pr_merge",
             "bridge_github_sync",
             "bridge_verify",
+            "bridge_runs_list",
+            "bridge_run_inspect",
+            "bridge_sessions_list",
+            "bridge_leases_status",
+            "bridge_subagent_status",
+            "bridge_run_cancel",
+            "bridge_run_steer",
+            "bridge_lease_cancel",
+            "bridge_dispatch_pause",
+            "bridge_subagent_spawn",
+            "bridge_subagent_wait",
+            "bridge_subagent_cancel",
         ] {
             assert_eq!(tool_access(tool), OwnerOnly, "{tool}");
         }

@@ -9,6 +9,7 @@ mod git_ops;
 mod goals;
 mod merge;
 mod messaging;
+mod orchestrator;
 mod review_lock;
 mod schemas;
 mod verify;
@@ -36,8 +37,8 @@ pub use work::{
     authorize_project_codepaths, authorize_project_default_branch, authorize_project_repo,
 };
 
-/// All supported MCP tool names in deterministic order (49 tools).
-pub const TOOL_NAMES: [&str; 49] = [
+/// All supported MCP tool names in deterministic order (61 tools).
+pub const TOOL_NAMES: [&str; 61] = [
     "bridge_register",
     "bridge_who",
     "bridge_project_upsert",
@@ -87,6 +88,18 @@ pub const TOOL_NAMES: [&str; 49] = [
     "bridge_goal_link",
     "bridge_goal_evidence_record",
     "bridge_pr_checks",
+    "bridge_runs_list",
+    "bridge_run_inspect",
+    "bridge_sessions_list",
+    "bridge_leases_status",
+    "bridge_subagent_status",
+    "bridge_run_cancel",
+    "bridge_run_steer",
+    "bridge_lease_cancel",
+    "bridge_dispatch_pause",
+    "bridge_subagent_spawn",
+    "bridge_subagent_wait",
+    "bridge_subagent_cancel",
 ];
 
 /// The only tools a voice call session may call. All of them read, and each either names a project
@@ -155,18 +168,28 @@ pub fn is_mutating_tool(tool_name: &str) -> bool {
             | "bridge_goal_upsert"
             | "bridge_goal_link"
             | "bridge_goal_evidence_record"
+            | "bridge_run_cancel"
+            | "bridge_run_steer"
+            | "bridge_lease_cancel"
+            | "bridge_dispatch_pause"
+            | "bridge_subagent_spawn"
+            | "bridge_subagent_cancel"
     )
 }
 
 /// Returns `true` if a dispatched session running under `profile` may call `tool_name`.
 ///
 /// - [`PermissionProfile::ReadReviewReply`]: reads and replies only (`bridge_post`, `bridge_ack`,
-///   `bridge_typing`, plus all read-only tools).
+///   `bridge_typing`, plus read-only tools excluding `bridge_subagent_wait`).
 /// - [`PermissionProfile::WorktreeEdit`]: adds coordination, work item, review, lock, attachment,
-///   and approval-request tools while keeping project admin (`bridge_project_upsert`) and identity
-///   mutation (`bridge_register`) restricted to interactive sessions.
+///   approval-request, and orchestrator control/subagent tools while keeping project admin
+///   (`bridge_project_upsert`) and identity mutation (`bridge_register`) restricted to interactive
+///   sessions.
 #[must_use]
 pub fn is_dispatched_session_tool_for_profile(tool_name: &str, profile: PermissionProfile) -> bool {
+    if tool_name == "bridge_subagent_wait" {
+        return matches!(profile, PermissionProfile::WorktreeEdit);
+    }
     if !is_mutating_tool(tool_name)
         || matches!(tool_name, "bridge_post" | "bridge_ack" | "bridge_typing")
     {
@@ -201,6 +224,12 @@ pub fn is_dispatched_session_tool_for_profile(tool_name: &str, profile: Permissi
                 | "bridge_goal_upsert"
                 | "bridge_goal_link"
                 | "bridge_goal_evidence_record"
+                | "bridge_run_cancel"
+                | "bridge_run_steer"
+                | "bridge_lease_cancel"
+                | "bridge_dispatch_pause"
+                | "bridge_subagent_spawn"
+                | "bridge_subagent_cancel"
         ),
     }
 }
@@ -391,6 +420,26 @@ async fn invoke_json_tool(
         "bridge_goal_link" => goals::handle_goal_link(state, caller, raw_args).await,
         "bridge_goal_evidence_record" => {
             goals::handle_goal_evidence_record(state, caller, raw_args).await
+        }
+        "bridge_runs_list" => orchestrator::handle_runs_list(state, caller, raw_args).await,
+        "bridge_run_inspect" => orchestrator::handle_run_inspect(state, caller, raw_args).await,
+        "bridge_sessions_list" => orchestrator::handle_sessions_list(state, caller, raw_args).await,
+        "bridge_leases_status" => orchestrator::handle_leases_status(state, caller, raw_args).await,
+        "bridge_subagent_status" => {
+            orchestrator::handle_subagent_status(state, caller, raw_args).await
+        }
+        "bridge_run_cancel" => orchestrator::handle_run_cancel(state, caller, raw_args).await,
+        "bridge_run_steer" => orchestrator::handle_run_steer(state, caller, raw_args).await,
+        "bridge_lease_cancel" => orchestrator::handle_lease_cancel(state, caller, raw_args).await,
+        "bridge_dispatch_pause" => {
+            orchestrator::handle_dispatch_pause(state, caller, raw_args).await
+        }
+        "bridge_subagent_spawn" => {
+            orchestrator::handle_subagent_spawn(state, caller, raw_args).await
+        }
+        "bridge_subagent_wait" => orchestrator::handle_subagent_wait(state, caller, raw_args).await,
+        "bridge_subagent_cancel" => {
+            orchestrator::handle_subagent_cancel(state, caller, raw_args).await
         }
         _ => return Err((ERR_INVALID_PARAMS, format!("unknown tool: '{name}'"))),
     })

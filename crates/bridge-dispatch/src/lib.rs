@@ -53,17 +53,19 @@ pub use router::{
     LeadRouting, ResolvedScope, RoutePolicyDecision, SkipReason, TriggerDecision, WaiterStandDown,
     evaluate_route_policy, evaluate_trigger, evaluate_trigger_with_wake_mode,
     evaluate_waiter_standdown, extract_pr_numbers, has_active_waiter, infer_turn_skill_mode,
-    is_bridge_system_message, is_bridge_system_work_wakeup, is_trusted_role, is_trusted_source,
-    message_names_agent, message_requests_read_only_mode, message_targets_agent,
-    resolve_lead_routing, resolve_scope, resolve_turn_model_selection,
-    resolve_turn_permission_profile, resolve_turn_permission_profile_for_message,
-    resolve_turn_permission_profile_for_project, resolve_turn_phase, skill_mode_for_turn_phase,
+    is_bridge_system_message, is_bridge_system_orch_steer, is_bridge_system_subagent_read_wakeup,
+    is_bridge_system_work_wakeup, is_trusted_role, is_trusted_source, message_names_agent,
+    message_requests_read_only_mode, message_targets_agent, resolve_lead_routing, resolve_scope,
+    resolve_turn_model_selection, resolve_turn_permission_profile,
+    resolve_turn_permission_profile_for_message, resolve_turn_permission_profile_for_project,
+    resolve_turn_phase, skill_mode_for_turn_phase,
 };
 pub use run_stream::{claude_stream_events, final_usage};
 pub use runner::{
     AgentMessageProgress, DispatchReloader, DispatchStats, DispatcherRunner, ReloadOutcome,
-    RunOptions, build_tool_command_approval_options, classify_agent_message_progress,
-    effective_agent_config, has_fresh_custom_typing, post_ack_typing_status, validate_token_files,
+    RunOptions, apply_subagent_model_overrides, build_tool_command_approval_options,
+    classify_agent_message_progress, effective_agent_config, has_fresh_custom_typing,
+    post_ack_typing_status, validate_token_files,
 };
 pub use worktree::{
     CARGO_TARGET_LAST_USED_MARKER, PruneReport, WorktreeError, WorktreeInfo, WorktreeLocation,

@@ -13,8 +13,8 @@ use base64::Engine;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use bridge_core::{
     ApprovalRequest, ApprovalState, BridgeResult, BridgeStore, HubEvent, ItemFilter, ItemStatus,
-    Message, NotificationPreferences, PushDevice, SENDTO_EXTERNAL_REF_PREFIX, SessionRoute,
-    SessionState, THREAD_OP_EXTERNAL_REF_PREFIX, WorkItem,
+    Message, NotificationPreferences, PushDevice, SENDTO_EXTERNAL_REF_PREFIX,
+    SUBAGENT_CHANNEL_PREFIX, SessionRoute, SessionState, THREAD_OP_EXTERNAL_REF_PREFIX, WorkItem,
 };
 use bridge_mcp::{ProjectReach, reach};
 use p256::ecdsa::signature::Signer;
@@ -661,6 +661,9 @@ pub fn classify_message_push(
     {
         return None;
     }
+    if msg.channel.starts_with(SUBAGENT_CHANNEL_PREFIX) {
+        return None;
+    }
 
     let is_thread_op = msg
         .external_ref
@@ -1266,5 +1269,28 @@ mod tests {
 
         store.revoke_member(&sam.id).await.expect("revoke");
         assert_eq!(reached(&store, Audience::Project("alpha")).await, [owner()]);
+    }
+
+    #[test]
+    fn classify_message_push_skips_subagent_channels() {
+        let prefs = NotificationPreferences::defaults_for("owner");
+        let msg = bridge_core::Message {
+            seq: 42,
+            project_slug: "alpha".to_string(),
+            channel: "subagent:sub-12345678".to_string(),
+            author_id: "opus-mac".to_string(),
+            author_display: Some("Opus".to_string()),
+            author_role: Some(AgentRole::Agent),
+            body: "@all @owner finished subagent task".to_string(),
+            mentions: vec!["all".to_string(), "owner".to_string()],
+            source: bridge_core::MessageSource::Mcp,
+            external_ref: None,
+            pinned: false,
+            quiet: false,
+            created_at: "2026-12-30T12:00:00Z".to_string(),
+            reads: Vec::new(),
+            not_started: Vec::new(),
+        };
+        assert!(classify_message_push(&msg, "owner", &prefs, true, None, Some(1)).is_none());
     }
 }

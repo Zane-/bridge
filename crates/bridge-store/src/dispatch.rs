@@ -6,8 +6,8 @@ use bridge_core::{
     ClaimDispatchOutcome, CompleteDispatchRun, DispatchControl, DispatchRouteFilter, DispatchRun,
     DispatchRunState, GOAL_BUDGET_CLAIM_REASON, MEMBER_LIMIT_CLAIM_REASON, MessageSource, Origin,
     PermissionProfile, ProjectDispatchSettings, ProjectDispatchSettingsPatch, RunEvent,
-    SessionRoute, SessionState, TALK_ONLY_CLAIM_REASON, UpdateDispatchRunWorkspace, UsageLimit,
-    UsdCost, WORK_BUSY_CLAIM_REASON, now_rfc3339,
+    SessionRoute, SessionState, SubagentTask, TALK_ONLY_CLAIM_REASON, UpdateDispatchRunWorkspace,
+    UsageLimit, UsdCost, WORK_BUSY_CLAIM_REASON, now_rfc3339,
 };
 use rusqlite::types::Value;
 use rusqlite::{Connection, OptionalExtension, Row, TransactionBehavior, params, params_from_iter};
@@ -1152,6 +1152,12 @@ fn refusal(
     coalesced_seqs: &[i64],
     origin: Option<&Origin>,
 ) -> BridgeResult<Option<&'static str>> {
+    if let Some(subagent_id) = bridge_core::subagent_id_from_channel(&claim.scope_key)
+        && let Some(sub) = crate::subagents::get_subagent(conn, subagent_id)?
+        && sub.status == bridge_core::SubagentStatus::Cancelled
+    {
+        return Ok(Some("subagent_cancelled"));
+    }
     let edits = claim.permission_profile == PermissionProfile::WorktreeEdit;
     // Refused rather than silently downgraded, so the dispatcher prepares a talk workspace and a
     // dispatcher that doesn't know the reason runs nothing.
@@ -1332,7 +1338,7 @@ fn posted_from(
 pub(crate) fn claim_dispatch(
     conn: &mut Connection,
     input: &ClaimDispatch,
-) -> BridgeResult<ClaimDispatchOutcome> {
+) -> BridgeResult<(ClaimDispatchOutcome, Option<SubagentTask>)> {
     let claim = normalize_claim(input)?;
     let now = now_rfc3339();
     let tx = conn
@@ -1342,12 +1348,15 @@ pub(crate) fn claim_dispatch(
     if get_dispatch_control(&tx)?.paused {
         tx.commit()
             .map_err(|err| map_sqlite_err("commit paused claim_dispatch tx", &err))?;
-        return Ok(ClaimDispatchOutcome {
-            claimed: false,
-            reason: Some("paused".to_string()),
-            route: None,
-            run: None,
-        });
+        return Ok((
+            ClaimDispatchOutcome {
+                claimed: false,
+                reason: Some("paused".to_string()),
+                route: None,
+                run: None,
+            },
+            None,
+        ));
     }
 
     let mut coalesced_seqs = input.coalesced_seqs.clone();
@@ -1370,12 +1379,15 @@ pub(crate) fn claim_dispatch(
                 fetch_route_by_key(&tx, &claim.agent_id, &claim.project_slug, &claim.scope_key)?;
             tx.commit()
                 .map_err(|err| map_sqlite_err("commit duplicate claim_dispatch tx", &err))?;
-            return Ok(ClaimDispatchOutcome {
-                claimed: false,
-                reason: Some("already_claimed".to_string()),
-                route: existing_route,
-                run: None,
-            });
+            return Ok((
+                ClaimDispatchOutcome {
+                    claimed: false,
+                    reason: Some("already_claimed".to_string()),
+                    route: existing_route,
+                    run: None,
+                },
+                None,
+            ));
         }
     }
 
@@ -1389,12 +1401,15 @@ pub(crate) fn claim_dispatch(
     if let Some(reason) = refusal(&tx, &claim, &coalesced_seqs, origin.as_ref())? {
         tx.commit()
             .map_err(|err| map_sqlite_err("commit refused claim_dispatch tx", &err))?;
-        return Ok(ClaimDispatchOutcome {
-            claimed: false,
-            reason: Some(reason.to_string()),
-            route: None,
-            run: None,
-        });
+        return Ok((
+            ClaimDispatchOutcome {
+                claimed: false,
+                reason: Some(reason.to_string()),
+                route: None,
+                run: None,
+            },
+            None,
+        ));
     }
 
     // `null` for a turn with nobody on record.
@@ -1404,12 +1419,15 @@ pub(crate) fn claim_dispatch(
         RouteClaimSlot::Busy(route) => {
             tx.commit()
                 .map_err(|err| map_sqlite_err("commit busy claim_dispatch tx", &err))?;
-            return Ok(ClaimDispatchOutcome {
-                claimed: false,
-                reason: Some("route_working".to_string()),
-                route: Some(*route),
-                run: None,
-            });
+            return Ok((
+                ClaimDispatchOutcome {
+                    claimed: false,
+                    reason: Some("route_working".to_string()),
+                    route: Some(*route),
+                    run: None,
+                },
+                None,
+            ));
         }
     };
 
@@ -1482,16 +1500,20 @@ pub(crate) fn claim_dispatch(
         .ok_or_else(|| BridgeError::Storage("claimed session_route disappeared".to_string()))?;
     let run = fetch_run_by_id(&tx, &run_id)?
         .ok_or_else(|| BridgeError::Storage("claimed dispatch_run disappeared".to_string()))?;
+    let synced_subagent = crate::subagents::sync_on_run_claimed(&tx, &run, &now)?;
 
     tx.commit()
         .map_err(|err| map_sqlite_err("commit claim_dispatch tx", &err))?;
 
-    Ok(ClaimDispatchOutcome {
-        claimed: true,
-        reason: None,
-        route: Some(route),
-        run: Some(run),
-    })
+    Ok((
+        ClaimDispatchOutcome {
+            claimed: true,
+            reason: None,
+            route: Some(route),
+            run: Some(run),
+        },
+        synced_subagent,
+    ))
 }
 
 /// Whether a later run has claimed the route since `run_id` did, as happens when the route is
@@ -1513,7 +1535,7 @@ fn overtaken(conn: &Connection, route_id: &str, run_id: &str) -> BridgeResult<bo
 pub(crate) fn update_dispatch_run_workspace(
     conn: &mut Connection,
     input: &UpdateDispatchRunWorkspace,
-) -> BridgeResult<(DispatchRun, SessionRoute)> {
+) -> BridgeResult<(DispatchRun, SessionRoute, Option<SubagentTask>)> {
     let run_id = require_non_empty("run_id", &input.run_id)?.to_string();
     let cwd = require_non_empty("cwd", &input.cwd)?.to_string();
     let now = now_rfc3339();
@@ -1615,17 +1637,23 @@ pub(crate) fn update_dispatch_run_workspace(
         .ok_or_else(|| BridgeError::Storage("updated session_route missing".to_string()))?;
     let updated_run = fetch_run_by_id(&tx, &run_id)?
         .ok_or_else(|| BridgeError::Storage("updated dispatch_run missing".to_string()))?;
+    let synced_subagent = crate::subagents::sync_on_run_workspace_updated(&tx, &updated_run, &now)?;
 
     tx.commit()
         .map_err(|err| map_sqlite_err("commit update_dispatch_run_workspace tx", &err))?;
-    Ok((updated_run, updated_route))
+    Ok((updated_run, updated_route, synced_subagent))
 }
 
 #[allow(clippy::too_many_lines)]
 pub(crate) fn complete_dispatch_run(
     conn: &mut Connection,
     input: &CompleteDispatchRun,
-) -> BridgeResult<(DispatchRun, SessionRoute, Vec<RunEvent>)> {
+) -> BridgeResult<(
+    DispatchRun,
+    SessionRoute,
+    Vec<RunEvent>,
+    Option<SubagentTask>,
+)> {
     let run_id = require_non_empty("run_id", &input.run_id)?.to_string();
     // Anything else would reopen the run.
     if !input.run_state.is_terminal() {
@@ -1666,7 +1694,7 @@ pub(crate) fn complete_dispatch_run(
         })?;
         tx.commit()
             .map_err(|err| map_sqlite_err("commit repeated complete_dispatch_run tx", &err))?;
-        return Ok((existing_run, route, Vec::new()));
+        return Ok((existing_run, route, Vec::new(), None));
     }
 
     // `retired` says that the message will run again, so one that may not has failed.
@@ -1730,7 +1758,7 @@ pub(crate) fn complete_dispatch_run(
             .ok_or_else(|| BridgeError::Storage("completed dispatch_run missing".to_string()))?;
         tx.commit()
             .map_err(|err| map_sqlite_err("commit overtaken complete_dispatch_run tx", &err))?;
-        return Ok((updated_run, route, events));
+        return Ok((updated_run, route, events, None));
     }
 
     let next_session_id = if input.clear_session_id {
@@ -1786,10 +1814,11 @@ pub(crate) fn complete_dispatch_run(
         .ok_or_else(|| BridgeError::Storage("updated session_route missing".to_string()))?;
     let updated_run = fetch_run_by_id(&tx, &run_id)?
         .ok_or_else(|| BridgeError::Storage("completed dispatch_run missing".to_string()))?;
+    let synced_subagent = crate::subagents::sync_on_run_completed(&tx, &updated_run, &now)?;
 
     tx.commit()
         .map_err(|err| map_sqlite_err("commit complete_dispatch_run tx", &err))?;
-    Ok((updated_run, updated_route, events))
+    Ok((updated_run, updated_route, events, synced_subagent))
 }
 
 /// Refuses a report about a run that another dispatcher has claimed since.
@@ -1866,13 +1895,38 @@ pub(crate) fn count_daily_dispatch_runs(
     Ok(u64::try_from(count.max(0)).unwrap_or(0))
 }
 
+fn select_stale_subagent_runs(
+    tx: &rusqlite::Transaction<'_>,
+    where_clause: &str,
+    filter_values: &[Value],
+) -> BridgeResult<Vec<(String, String)>> {
+    let sql = format!(
+        "SELECT id, scope_key FROM dispatch_runs
+         WHERE {where_clause} AND scope_key LIKE 'subagent:%'"
+    );
+    let mut stmt = tx
+        .prepare(&sql)
+        .map_err(|err| map_sqlite_err("prepare select stale subagent runs", &err))?;
+    let rows = stmt
+        .query_map(params_from_iter(filter_values.iter().cloned()), |row| {
+            Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+        })
+        .map_err(|err| map_sqlite_err("query stale subagent runs", &err))?;
+    let mut out = Vec::new();
+    for r in rows {
+        out.push(r.map_err(|err| map_sqlite_err("decode stale subagent run", &err))?);
+    }
+    Ok(out)
+}
+
 /// Retires orphaned in-flight `claimed`/`running` dispatch runs, whose messages may then be claimed
-/// once more, returning affected `working` routes to `idle` and returning `(retired_count, updated_routes)`.
+/// once more, returning affected `working` routes to `idle`, marking orphaned subagents `failed`,
+/// and returning `(retired_count, updated_routes, updated_subagents)`.
 pub(crate) fn retire_stale_dispatch_runs(
     conn: &mut Connection,
     exclude_worker_id: Option<&str>,
     agent_id: Option<&str>,
-) -> BridgeResult<(usize, Vec<SessionRoute>)> {
+) -> BridgeResult<(usize, Vec<SessionRoute>, Vec<SubagentTask>)> {
     let now = now_rfc3339();
     let exclude = exclude_worker_id
         .map(str::trim)
@@ -1922,6 +1976,8 @@ pub(crate) fn retire_stale_dispatch_runs(
         ids
     };
 
+    let stale_subagent_runs = select_stale_subagent_runs(&tx, &where_clause, &filter_values)?;
+
     let update_sql = format!(
         "UPDATE dispatch_runs
          SET state = 'retired', error = 'retired on worker recovery', finished_at = ?
@@ -1951,9 +2007,12 @@ pub(crate) fn retire_stale_dispatch_runs(
         }
     }
 
+    let updated_subagents =
+        crate::subagents::sync_on_runs_retired(&tx, &stale_subagent_runs, &now)?;
+
     tx.commit()
         .map_err(|err| map_sqlite_err("commit retire_stale_dispatch_runs tx", &err))?;
-    Ok((retired, updated_routes))
+    Ok((retired, updated_routes, updated_subagents))
 }
 
 #[cfg(test)]

@@ -871,6 +871,39 @@ CREATE TABLE IF NOT EXISTS call_proposals (
 );
 
 CREATE INDEX IF NOT EXISTS idx_call_proposals_call ON call_proposals (call_id, seq);
+
+CREATE TABLE IF NOT EXISTS subagents (
+    id TEXT PRIMARY KEY NOT NULL,
+    project_slug TEXT NOT NULL,
+    parent_run_id TEXT,
+    parent_agent_id TEXT NOT NULL,
+    parent_item_id TEXT,
+    target_agent_id TEXT NOT NULL,
+    role TEXT,
+    prompt TEXT NOT NULL,
+    worktree_mode TEXT NOT NULL DEFAULT 'isolated',
+    model_override TEXT,
+    effort TEXT,
+    depth INTEGER NOT NULL DEFAULT 0,
+    channel TEXT NOT NULL UNIQUE,
+    branch TEXT,
+    child_run_id TEXT,
+    status TEXT NOT NULL DEFAULT 'queued',
+    result_summary TEXT,
+    error TEXT,
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL,
+    finished_at TEXT
+);
+
+CREATE INDEX IF NOT EXISTS idx_subagents_project_status_created
+    ON subagents (project_slug, status, created_at DESC);
+
+CREATE INDEX IF NOT EXISTS idx_subagents_parent_run_status
+    ON subagents (parent_run_id, status);
+
+CREATE INDEX IF NOT EXISTS idx_subagents_parent_agent_status
+    ON subagents (LOWER(parent_agent_id), status);
 ";
 
 /// Configures `SQLite` pragmas and applies idempotent DDL + additive migrations.
@@ -1000,6 +1033,9 @@ WHERE place IN (SELECT place FROM shared_places)
 
 UPDATE messages SET origin_json = NULL
 WHERE source = 'system' AND origin_json IS NOT NULL
+  AND COALESCE(external_ref, '') NOT GLOB 'subagent-work:*'
+  AND COALESCE(external_ref, '') NOT GLOB 'subagent-read:*'
+  AND COALESCE(external_ref, '') NOT GLOB 'orch-steer:*'
   AND LOWER(project_slug) IN (SELECT project_slug FROM shared_projects);
 ";
 

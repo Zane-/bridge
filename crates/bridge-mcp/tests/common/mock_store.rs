@@ -6,10 +6,12 @@ use std::sync::{Mutex, MutexGuard};
 use async_trait::async_trait;
 use bridge_core::{
     AcquireLock, ActingSession, AgentPresence, BridgeError, BridgeResult, BridgeStore, ClaimItem,
-    CreateItem, CreateThread, CreateToken, CreatedToken, ForumThread, HubEvent, ItemFilter,
+    CreateItem, CreateSubagentTask, CreateThread, CreateToken, CreatedToken, DispatchControl,
+    DispatchRouteFilter, DispatchRun, DispatchRunFilter, ForumThread, HubEvent, ItemFilter,
     Message, MessageSource, PostMessage, Project, ReadMessagesFilter, RegisterAgent, ReleaseItem,
-    ReleaseLock, ResourceLock, ReviewQueueFilter, ReviewRecord, SubmitReview, ThreadFilter,
-    TokenRecord, UpdateItem, UpdateThread, UpsertProject, WorkItem, generate_token, now_rfc3339,
+    ReleaseLock, ResourceLock, ReviewQueueFilter, ReviewRecord, RunEvent, SessionRoute, SteerMode,
+    SubagentFilter, SubagentTask, SubmitReview, ThreadFilter, TokenRecord, UpdateItem,
+    UpdateSubagentTask, UpdateThread, UpsertProject, WorkItem, generate_token, now_rfc3339,
 };
 use tokio::sync::broadcast;
 use uuid::Uuid;
@@ -24,6 +26,11 @@ pub(super) struct StoreData {
     pub messages: Vec<Message>,
     pub threads: BTreeMap<String, ForumThread>,
     pub tokens: BTreeMap<String, TokenRecord>,
+    pub runs: BTreeMap<String, DispatchRun>,
+    pub run_events: BTreeMap<String, Vec<RunEvent>>,
+    pub session_routes: Vec<SessionRoute>,
+    pub dispatch_control: Option<DispatchControl>,
+    pub subagents: BTreeMap<String, SubagentTask>,
     pub next_seq: i64,
     pub touch_calls: Vec<String>,
     pub fail_touch_agent: bool,
@@ -313,6 +320,128 @@ impl BridgeStore for MockStore {
             .ok_or_else(|| BridgeError::NotFound(format!("token '{id}'")))?;
         tok.revoked_at = Some(now_rfc3339());
         Ok(tok.clone())
+    }
+
+    async fn get_dispatch_control(&self) -> BridgeResult<DispatchControl> {
+        self.op_get_dispatch_control()
+    }
+
+    async fn set_dispatch_paused(
+        &self,
+        paused: bool,
+        updated_by: &str,
+    ) -> BridgeResult<DispatchControl> {
+        self.op_set_dispatch_paused(paused, updated_by)
+    }
+
+    async fn list_session_routes(
+        &self,
+        filter: DispatchRouteFilter,
+    ) -> BridgeResult<Vec<SessionRoute>> {
+        self.op_list_session_routes(&filter)
+    }
+
+    async fn get_session_route(&self, route_id: &str) -> BridgeResult<Option<SessionRoute>> {
+        let id = route_id.trim();
+        Ok(self
+            .lock_data()?
+            .session_routes
+            .iter()
+            .find(|r| r.id == id)
+            .cloned())
+    }
+
+    async fn get_dispatch_run(&self, run_id: &str) -> BridgeResult<Option<DispatchRun>> {
+        Ok(self.lock_data()?.runs.get(run_id.trim()).cloned())
+    }
+
+    async fn query_dispatch_runs(
+        &self,
+        filter: DispatchRunFilter,
+    ) -> BridgeResult<Vec<DispatchRun>> {
+        self.op_query_dispatch_runs(&filter)
+    }
+
+    async fn list_run_events(
+        &self,
+        run_id: &str,
+        after_seq: i64,
+        limit: usize,
+    ) -> BridgeResult<(Vec<RunEvent>, bool)> {
+        self.op_list_run_events(run_id, after_seq, limit)
+    }
+
+    async fn list_run_events_tail(
+        &self,
+        run_id: &str,
+        limit: usize,
+    ) -> BridgeResult<(Vec<RunEvent>, bool)> {
+        self.op_list_run_events_tail(run_id, limit)
+    }
+
+    async fn request_run_cancel(
+        &self,
+        run_id: &str,
+        requested_by: &str,
+    ) -> BridgeResult<DispatchRun> {
+        self.op_request_run_cancel(run_id, requested_by)
+    }
+
+    async fn record_run_steer(
+        &self,
+        run_id: &str,
+        author_id: &str,
+        text: &str,
+        mode: SteerMode,
+    ) -> BridgeResult<(DispatchRun, Vec<RunEvent>)> {
+        self.op_record_run_steer(run_id, author_id, text, mode)
+    }
+
+    async fn create_subagent(&self, input: CreateSubagentTask) -> BridgeResult<SubagentTask> {
+        self.op_create_subagent(input)
+    }
+
+    async fn get_subagent(&self, id: &str) -> BridgeResult<Option<SubagentTask>> {
+        Ok(self.lock_data()?.subagents.get(id.trim()).cloned())
+    }
+
+    async fn get_subagent_by_channel(&self, channel: &str) -> BridgeResult<Option<SubagentTask>> {
+        let ch = channel.trim();
+        Ok(self
+            .lock_data()?
+            .subagents
+            .values()
+            .find(|s| s.channel == ch)
+            .cloned())
+    }
+
+    async fn list_subagents(&self, filter: SubagentFilter) -> BridgeResult<Vec<SubagentTask>> {
+        self.op_list_subagents(&filter)
+    }
+
+    async fn update_subagent(
+        &self,
+        id: &str,
+        patch: UpdateSubagentTask,
+    ) -> BridgeResult<SubagentTask> {
+        self.op_update_subagent(id, patch)
+    }
+
+    async fn cancel_subagent(
+        &self,
+        id: &str,
+        cancelled_by: &str,
+        reason: Option<&str>,
+    ) -> BridgeResult<SubagentTask> {
+        self.op_cancel_subagent(id, cancelled_by, reason)
+    }
+
+    async fn count_active_subagents_for_parent(
+        &self,
+        parent_run_id: Option<&str>,
+        parent_agent_id: &str,
+    ) -> BridgeResult<usize> {
+        self.op_count_active_subagents_for_parent(parent_run_id, parent_agent_id)
     }
 
     fn subscribe(&self) -> broadcast::Receiver<HubEvent> {

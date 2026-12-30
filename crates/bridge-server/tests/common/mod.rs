@@ -127,23 +127,39 @@ impl TestServer {
         );
         // Hermetic tests must never depend on live host `vm.loadavg` spikes.
         let build_leases = Arc::new(BuildLeaseService::new_for_test(8, 15.0, 0.0));
-        let hooks = Arc::new(
-            GitHubBridgeHooks::new(
-                Arc::clone(&store),
-                gh_bridge,
-                Some("acme/penny".to_string()),
-                bridges.clone(),
+        let dispatch_baseline = DispatchBaseline::default();
+        let make_hooks = |baseline: DispatchBaseline, leases: Arc<BuildLeaseService>| {
+            Arc::new(
+                GitHubBridgeHooks::new(
+                    Arc::clone(&store),
+                    Arc::clone(&gh_bridge),
+                    Some("acme/penny".to_string()),
+                    bridges.clone(),
+                )
+                .with_dispatch_baseline(baseline)
+                .with_build_leases(leases),
             )
-            .with_build_leases(Arc::clone(&build_leases)),
-        );
+        };
+        let hooks = make_hooks(dispatch_baseline.clone(), Arc::clone(&build_leases));
 
         let listener = TcpListener::bind("127.0.0.1:0").await?;
         let addr = listener.local_addr()?;
         let base_url = format!("http://{addr}");
 
-        let state = configure(
-            AppState::new(Arc::clone(&store), hooks, auth, bridges, base_url.clone())
-                .with_build_leases(build_leases),
+        let mut state = configure(
+            AppState::new(
+                Arc::clone(&store),
+                hooks,
+                auth,
+                bridges.clone(),
+                base_url.clone(),
+            )
+            .with_dispatch_baseline(dispatch_baseline)
+            .with_build_leases(build_leases),
+        );
+        state.hooks = make_hooks(
+            state.dispatch_baseline.clone(),
+            Arc::clone(&state.build_leases),
         );
         let dispatch_baseline = state.dispatch_baseline.clone();
         let router = build_router(state.clone());

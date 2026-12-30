@@ -33,6 +33,7 @@ mod schema;
 mod search;
 mod skills;
 mod store;
+mod subagents;
 mod task_sync;
 mod threads;
 mod tokens;

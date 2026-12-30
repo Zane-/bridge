@@ -233,6 +233,12 @@ pub const ROUTE_ACCESS: &[(Method, &str, MemberAccess)] = &[
     (Method::POST, "/api/runs/{id}/cancel", OwnerOnly),
     (Method::POST, "/api/runs/{id}/steer", OwnerOnly),
 
+    // Cross-model subagents. Spawning and cancelling subagents steers the owner's orchestrator
+    // and local dispatchers, so subagent state stays strictly with the hub owner.
+    (Method::GET, "/api/subagents", OwnerOnly),
+    (Method::GET, "/api/subagents/{id}", OwnerOnly),
+    (Method::POST, "/api/subagents/{id}/cancel", OwnerOnly),
+
     // Dispatcher. A member runs `bridge dispatch` for their own agents, so what it needs is open
     // to contributors and each handler holds them to those agents. Settings, pause, the queue and
     // route resets steer the hub and stay with the owner.

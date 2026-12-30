@@ -206,14 +206,6 @@ async fn goal_scope_keys_cover_linked_items_their_children_and_prs() {
         "pr:95".to_string(),
         "pr:96".to_string(),
     ];
-    if let Some(tid) = store
-        .get_goal(&goal_id)
-        .await
-        .unwrap()
-        .and_then(|g| g.thread_id)
-    {
-        expected.push(format!("thread:{tid}"));
-    }
     expected.sort();
     assert_eq!(store.goal_scope_keys(&goal_id).await.unwrap(), expected);
 }

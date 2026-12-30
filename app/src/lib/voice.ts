@@ -5,6 +5,9 @@ export const DEFAULT_AUDIO_CAPTURE_OPTIONS = {
   noiseSuppression: true,
 } as const;
 
+export const TRANSCRIPT_PAGE_LIMIT = 500;
+export const CAPTION_STALE_MS = 15_000;
+
 export const MAX_PROPOSAL_TITLE_CHARS = 200;
 export const MAX_PROPOSAL_DESCRIPTION_CHARS = 8_000;
 export const MAX_PROPOSAL_FEEDBACK_CHARS = 2_000;
@@ -85,6 +88,81 @@ export function lastTranscriptSeq(lines: readonly CallLine[]): number {
 }
 
 /**
+ * Removes unfinished (`!final`) captions, e.g. on SSE reconnect or when a call ends so an
+ * utterance whose final post was lost can never stay stuck on screen or keep someone "speaking".
+ */
+export function dropNonFinalCaptions(lines: readonly CallLine[]): CallLine[] {
+  const kept = lines.filter((line) => line.final);
+  return kept.length === lines.length ? [...lines] : kept;
+}
+
+/**
+ * Drops unfinished captions that have not received an update within `staleMs`.
+ */
+export function pruneStaleLiveCaptions(
+  lines: readonly CallLine[],
+  updatedAtByKey: Readonly<Record<string, number>>,
+  nowMs: number,
+  staleMs = CAPTION_STALE_MS,
+): CallLine[] {
+  let dropped = false;
+  const kept = lines.filter((line) => {
+    if (line.final) return true;
+    const seenAt = updatedAtByKey[utteranceKey(line)];
+    if (seenAt === undefined) return true;
+    if (nowMs - seenAt >= staleMs) {
+      dropped = true;
+      return false;
+    }
+    return true;
+  });
+  return dropped ? kept : [...lines];
+}
+
+/**
+ * Fetches every saved transcript page strictly after `afterSeq`, advancing the cursor only
+ * with contiguous REST pages (never live SSE caption seqs) until a short page is returned.
+ */
+export async function fetchTranscriptPages(
+  fetchPage: (params: { after?: number; limit: number }) => Promise<CallLine[]>,
+  afterSeq: number,
+  pageLimit = TRANSCRIPT_PAGE_LIMIT,
+  maxPages = 100,
+): Promise<{ lines: CallLine[]; fetchedSeq: number }> {
+  let cursor = Math.max(0, afterSeq);
+  const collected: CallLine[] = [];
+
+  for (let pageIdx = 0; pageIdx < maxPages; pageIdx += 1) {
+    const page = await fetchPage({
+      after: cursor > 0 ? cursor : undefined,
+      limit: pageLimit,
+    });
+    if (page.length === 0) break;
+
+    collected.push(...page);
+    const pageMaxSeq = lastTranscriptSeq(page);
+    if (page.length < pageLimit || pageMaxSeq <= cursor) {
+      if (pageMaxSeq > cursor) cursor = pageMaxSeq;
+      break;
+    }
+    cursor = pageMaxSeq;
+  }
+
+  return { lines: collected, fetchedSeq: cursor };
+}
+
+export function isDefiniteVoiceUnavailable(status: number | null | undefined): boolean {
+  return status === 404 || status === 409;
+}
+
+export function hasProposalVersionDrift(
+  openedVersion: number | null,
+  currentVersion: number,
+): boolean {
+  return openedVersion !== null && currentVersion !== openedVersion;
+}
+
+/**
  * Keeps the highest `version` when `proposal_updated` events arrive out of order.
  */
 export function upsertCallProposal(
@@ -161,12 +239,22 @@ export function isCallParticipantPresent(
   );
 }
 
-export function getActiveSpeakerLine(lines: readonly CallLine[]): CallLine | null {
+export function getActiveSpeakerLine(
+  lines: readonly CallLine[],
+  updatedAtByKey?: Readonly<Record<string, number>>,
+  nowMs?: number,
+  staleMs = CAPTION_STALE_MS,
+): CallLine | null {
   for (let i = lines.length - 1; i >= 0; i -= 1) {
     const line = lines[i];
-    if (!line.final && line.text.trim().length > 0) {
-      return line;
+    if (line.final || line.text.trim().length === 0) continue;
+    if (updatedAtByKey && nowMs !== undefined) {
+      const seenAt = updatedAtByKey[utteranceKey(line)];
+      if (seenAt !== undefined && nowMs - seenAt >= staleMs) {
+        continue;
+      }
     }
+    return line;
   }
   return null;
 }
@@ -241,4 +329,60 @@ export function getCallHealthSummary(call: Call | null | undefined): CallHealthS
   }
   const pretty = downServices.map((s) => s.toUpperCase()).join(' & ');
   return { anyDown: true, label: `${pretty} down`, downServices };
+}
+
+export interface DisclosureSummary {
+  headline: string;
+  servicesDetail: string;
+  safetyNote: string;
+}
+
+/**
+ * Builds truthful disclosure wording grounded only in what the app knows from `call` state.
+ */
+export function getDisclosureSummary(
+  call: Pick<Call, 'ended_at' | 'health'>,
+  mediaAvailable: boolean,
+): DisclosureSummary {
+  const health = call.ended_at === null ? call.health ?? null : null;
+  let headline: string;
+  if (call.ended_at !== null) {
+    headline = 'This call has ended — Bridge does not store audio.';
+  } else if (health?.worker === 'down') {
+    headline = 'Voice worker is offline — live transcription is unavailable right now. Bridge does not store audio.';
+  } else if (health?.stt === 'down') {
+    headline = 'Transcription service is down — live transcription is unavailable right now. Bridge does not store audio.';
+  } else if (health?.worker === 'ok') {
+    headline = 'Live transcription is enabled — Bridge does not store audio.';
+  } else {
+    headline = 'When connected, calls are transcribed — Bridge does not store audio.';
+  }
+
+  const workerStatus =
+    call.ended_at !== null
+      ? 'call ended'
+      : health?.worker === 'down'
+        ? 'offline'
+        : health?.worker === 'ok'
+          ? 'connected'
+          : 'status unknown';
+
+  const speechStatus =
+    call.ended_at !== null
+      ? 'inactive'
+      : !health
+        ? 'not reported yet'
+        : `STT ${health.stt}, TTS ${health.tts}`;
+
+  const servicesDetail =
+    `Unmasked microphone audio goes to the configured LiveKit server and speech-to-text service for transcription. ` +
+    `Only masked text goes to the transcript, call router, and text-to-speech service ` +
+    `(worker: ${workerStatus}; ${speechStatus}). ` +
+    `Echo cancellation and noise suppression default on when browser audio is available.`;
+
+  const safetyNote =
+    `Agents use single-project read-only bcall_ credentials. Speaking never approves tasks, merges, or deploys.` +
+    (mediaAvailable ? '' : " Audio isn't available in this version yet.");
+
+  return { headline, servicesDetail, safetyNote };
 }

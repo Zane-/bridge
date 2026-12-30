@@ -10,7 +10,11 @@ import {
   isCallParticipantPresent,
 } from '@/lib/voice';
 import { useBridgeStore } from '@/state/bridge-store';
-import { useCallNowTick, useVoiceStore } from '@/state/voice-store';
+import {
+  useCallNowTick,
+  useVoiceCaptions,
+  useVoiceStore,
+} from '@/state/voice-store';
 import { radius, spacing, typography, useAppTheme } from '@/theme';
 
 import { CallControlsCapsule } from './call-controls-capsule';
@@ -28,7 +32,6 @@ export function PersistentCallBar() {
   const {
     voiceEnabled,
     activeCall,
-    linesByCallId,
     proposalsByCallId,
     busyCallId,
     mediaAvailable,
@@ -39,6 +42,7 @@ export function PersistentCallBar() {
     setPttHeld,
     leaveCall,
   } = useVoiceStore();
+  const { lines, updatedAtByKey } = useVoiceCaptions(activeCall?.id);
 
   const onCallRoute = pathname === '/call' || pathname.startsWith('/call/');
   const visible = Boolean(voiceEnabled && activeCall && !onCallRoute);
@@ -47,9 +51,8 @@ export function PersistentCallBar() {
   if (!visible || !activeCall) return null;
 
   const isCompact = width < 520;
-  const lines = linesByCallId[activeCall.id] ?? [];
   const proposals = proposalsByCallId[activeCall.id] ?? [];
-  const speakerLine = getActiveSpeakerLine(lines);
+  const speakerLine = getActiveSpeakerLine(lines, updatedAtByKey, nowMs);
   const openProposals = countOpenProposals(proposals);
   const health = getCallHealthSummary(activeCall);
   const inCall = Boolean(

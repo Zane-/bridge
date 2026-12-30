@@ -24,6 +24,7 @@ import { FilesViewModal } from '@/components/files-view-modal';
 import { QuickRefSheet } from '@/components/quick-ref-sheet';
 import { SelectTextProvider } from '@/components/select-text-modal';
 import { ToastHost } from '@/components/toast-host';
+import { PersistentCallBar } from '@/components/voice/call-bar';
 import { WhatsNewModal } from '@/components/whats-new-modal';
 import {
   configureForegroundNotificationHandler,
@@ -189,6 +190,7 @@ function AppNavigator() {
         <AuthGate />
       ) : (
         <View style={{ flex: 1, backgroundColor: colors.canvas }}>
+          {Platform.OS === 'web' ? <PersistentCallBar /> : null}
           <Stack
             screenOptions={{
               headerShown: false,

@@ -15,11 +15,10 @@ import { NotificationBellButton } from '@/components/notification-bell';
 import { ProjectIcon } from '@/components/project-icon';
 import { ProjectPickerModal } from '@/components/project-picker-modal';
 import { TopBar } from '@/components/top-bar';
-import { PersistentCallBar } from '@/components/voice/call-bar';
 import { formatClockTime } from '@/lib/format';
 import { useBridgeStore } from '@/state/bridge-store';
 import { useNeedsYouCounts } from '@/state/use-needs-you-counts';
-import { useVoiceStore } from '@/state/voice-store';
+import { useVoiceAvailability } from '@/state/voice-store';
 import {
   DESKTOP_BREAKPOINT,
   MIN_TOUCH_TARGET,
@@ -225,7 +224,7 @@ export default function WebTabLayout() {
     lastSyncedAt,
     totalUnread,
   } = useBridgeStore();
-  const { voiceEnabled, activeCall } = useVoiceStore();
+  const { voiceEnabled, activeCall } = useVoiceAvailability();
   const needsYou = useNeedsYouCounts();
   const badgeCounts: Record<PrimaryTabKey, number> = {
     now: needsYou.activity,
@@ -611,7 +610,6 @@ export default function WebTabLayout() {
 
       {/* Active Route Content */}
       <View style={{ flex: 1, minWidth: 0, minHeight: 0 }}>
-        <PersistentCallBar />
         <Slot />
       </View>
 

@@ -7,6 +7,7 @@ import { BridgeLoader } from '@/components/bridge-loader';
 import { BridgeTextInput } from '@/components/bridge-text-input';
 import { ApiError } from '@/lib/api';
 import {
+  hasProposalVersionDrift,
   isCallParticipantPresent,
   isProposalOpen,
   MAX_PROPOSAL_DESCRIPTION_CHARS,
@@ -120,11 +121,13 @@ export function CallProposalsTab({
   const [newDescription, setNewDescription] = useState('');
 
   const [editingId, setEditingId] = useState<string | null>(null);
+  const [editBaseVersion, setEditBaseVersion] = useState<number | null>(null);
   const [editKind, setEditKind] = useState<ProposalKind>('task');
   const [editTitle, setEditTitle] = useState('');
   const [editDescription, setEditDescription] = useState('');
 
   const [feedbackId, setFeedbackId] = useState<string | null>(null);
+  const [feedbackBaseVersion, setFeedbackBaseVersion] = useState<number | null>(null);
   const [feedbackText, setFeedbackText] = useState('');
 
   const [busyKey, setBusyKey] = useState<string | null>(null);
@@ -194,10 +197,17 @@ export function CallProposalsTab({
 
   const openEdit = (proposal: CallProposal) => {
     setFeedbackId(null);
+    setFeedbackBaseVersion(null);
     setEditingId(proposal.id);
+    setEditBaseVersion(proposal.version);
     setEditKind(proposal.kind);
     setEditTitle(proposal.title);
     setEditDescription(proposal.description);
+  };
+
+  const closeEdit = () => {
+    setEditingId(null);
+    setEditBaseVersion(null);
   };
 
   const handleSaveEdit = async (proposal: CallProposal) => {
@@ -206,19 +216,24 @@ export function CallProposalsTab({
       showToast('Title cannot be empty', 'warning');
       return;
     }
+    const baseVersion = editBaseVersion ?? proposal.version;
     setBusyKey(`edit:${proposal.id}`);
     try {
       const updated = await editProposal(call.id, proposal.id, {
-        version: proposal.version,
+        version: baseVersion,
         kind: editKind,
         title,
         description: editDescription.trim(),
       });
-      setEditingId(null);
+      closeEdit();
       showToast(`Saved v${updated.version}`, 'success');
     } catch (err) {
       if (err instanceof ApiError && err.status === 409) {
-        showToast(err.message || 'Proposal changed — refreshed to the latest version', 'warning');
+        // Keep the form open and preserve typed text so the user can review the latest version.
+        showToast(
+          'This proposal changed while you were editing. Your draft was kept — review the latest version or tap Load latest.',
+          'warning',
+        );
       } else {
         showToast(err instanceof Error ? err.message : 'Could not save proposal', 'danger');
       }
@@ -233,15 +248,21 @@ export function CallProposalsTab({
       showToast('Enter feedback before sending', 'warning');
       return;
     }
+    const baseVersion = feedbackBaseVersion ?? proposal.version;
     setBusyKey(`fb:${proposal.id}`);
     try {
-      const updated = await sendProposalFeedback(call.id, proposal.id, proposal.version, text);
+      const updated = await sendProposalFeedback(call.id, proposal.id, baseVersion, text);
       setFeedbackId(null);
+      setFeedbackBaseVersion(null);
       setFeedbackText('');
       showToast(`Sent feedback to ${updated.proposed_by}`, 'info');
     } catch (err) {
       if (err instanceof ApiError && err.status === 409) {
-        showToast(err.message || 'Proposal changed — refreshed to the latest version', 'warning');
+        // Preserve typed feedback on conflict so nothing is lost.
+        showToast(
+          'This proposal changed while you were writing feedback. Your draft was kept.',
+          'warning',
+        );
       } else {
         showToast(err instanceof Error ? err.message : 'Could not send feedback', 'danger');
       }
@@ -276,8 +297,11 @@ export function CallProposalsTab({
     setBusyKey(`deny:${proposal.id}`);
     try {
       await denyProposal(call.id, proposal.id, proposal.version);
-      if (editingId === proposal.id) setEditingId(null);
-      if (feedbackId === proposal.id) setFeedbackId(null);
+      if (editingId === proposal.id) closeEdit();
+      if (feedbackId === proposal.id) {
+        setFeedbackId(null);
+        setFeedbackBaseVersion(null);
+      }
       showToast('Proposal denied', 'info');
     } catch (err) {
       if (err instanceof ApiError && err.status === 409) {
@@ -598,13 +622,51 @@ export function CallProposalsTab({
                       borderRadius: radius.md,
                       backgroundColor: colors.surface,
                       borderWidth: 1,
-                      borderColor: colors.border,
+                      borderColor: hasProposalVersionDrift(editBaseVersion, p.version)
+                        ? colors.warningBorder
+                        : colors.border,
                     }}
                   >
+                    {hasProposalVersionDrift(editBaseVersion, p.version) ? (
+                      <View
+                        style={{
+                          padding: spacing.sm,
+                          borderRadius: radius.sm,
+                          backgroundColor: colors.warningSoft,
+                          borderWidth: 1,
+                          borderColor: colors.warningBorder,
+                          gap: 6,
+                        }}
+                      >
+                        <Text style={[typography.caption, { color: colors.warning, fontWeight: '700' }]}>
+                          {`Updated to v${p.version} while you were editing v${editBaseVersion}.`}
+                        </Text>
+                        <Text style={[typography.caption, { color: colors.textSecondary }]}>
+                          {`Latest title: ${p.title}`}
+                        </Text>
+                        <Pressable
+                          accessibilityRole="button"
+                          onPress={() => openEdit(p)}
+                          style={{
+                            alignSelf: 'flex-start',
+                            paddingHorizontal: spacing.sm + 2,
+                            paddingVertical: 5,
+                            borderRadius: radius.sm,
+                            backgroundColor: colors.surface,
+                            borderWidth: 1,
+                            borderColor: colors.warningBorder,
+                          }}
+                        >
+                          <Text style={[typography.caption, { color: colors.warning, fontWeight: '700' }]}>
+                            {`Load latest (v${p.version})`}
+                          </Text>
+                        </Pressable>
+                      </View>
+                    ) : null}
                     <KindPicker value={editKind} onChange={setEditKind} />
                     <View style={{ gap: 4 }}>
                       <Text style={[typography.caption, { color: colors.textMuted, fontWeight: '600' }]}>
-                        {`Edit title (saves as v${p.version + 1})`}
+                        {`Edit title (opened at v${editBaseVersion ?? p.version})`}
                       </Text>
                       <BridgeTextInput
                         value={editTitle}
@@ -628,7 +690,7 @@ export function CallProposalsTab({
                     <View style={{ flexDirection: 'row', justifyContent: 'flex-end', gap: spacing.xs }}>
                       <Pressable
                         accessibilityRole="button"
-                        onPress={() => setEditingId(null)}
+                        onPress={closeEdit}
                         style={{
                           paddingHorizontal: spacing.md,
                           paddingVertical: 6,
@@ -655,7 +717,7 @@ export function CallProposalsTab({
                         }}
                       >
                         <Text style={[typography.caption, { color: colors.onAccent, fontWeight: '700' }]}>
-                          {`Save v${p.version + 1}`}
+                          {`Save v${(editBaseVersion ?? p.version) + 1}`}
                         </Text>
                       </Pressable>
                     </View>
@@ -706,13 +768,46 @@ export function CallProposalsTab({
                       borderColor: colors.warningBorder,
                     }}
                   >
+                    {hasProposalVersionDrift(feedbackBaseVersion, p.version) ? (
+                      <View
+                        style={{
+                          padding: spacing.sm,
+                          borderRadius: radius.sm,
+                          backgroundColor: colors.warningSoft,
+                          borderWidth: 1,
+                          borderColor: colors.warningBorder,
+                          gap: 6,
+                        }}
+                      >
+                        <Text style={[typography.caption, { color: colors.warning, fontWeight: '700' }]}>
+                          {`Updated to v${p.version} while you were writing feedback on v${feedbackBaseVersion}.`}
+                        </Text>
+                        <Pressable
+                          accessibilityRole="button"
+                          onPress={() => setFeedbackBaseVersion(p.version)}
+                          style={{
+                            alignSelf: 'flex-start',
+                            paddingHorizontal: spacing.sm + 2,
+                            paddingVertical: 5,
+                            borderRadius: radius.sm,
+                            backgroundColor: colors.surface,
+                            borderWidth: 1,
+                            borderColor: colors.warningBorder,
+                          }}
+                        >
+                          <Text style={[typography.caption, { color: colors.warning, fontWeight: '700' }]}>
+                            {`Switch to v${p.version}`}
+                          </Text>
+                        </Pressable>
+                      </View>
+                    ) : null}
                     <Text style={[typography.caption, { color: colors.textMuted, fontWeight: '600' }]}>
-                      {`Feedback for ${p.proposed_by} (posts v${p.version + 1} on this card)`}
+                      {`Feedback for ${p.proposed_by} on v${feedbackBaseVersion ?? p.version} (posts v${(feedbackBaseVersion ?? p.version) + 1} on this card)`}
                     </Text>
                     <BridgeTextInput
                       value={feedbackText}
                       onChangeText={setFeedbackText}
-                      placeholder="e.g. Narrow scope to Tailscale only…"
+                      placeholder="e.g. Narrow scope to networking fallback only…"
                       placeholderTextColor={colors.textMuted}
                       maxLength={MAX_PROPOSAL_FEEDBACK_CHARS}
                       style={inputStyle}
@@ -722,6 +817,7 @@ export function CallProposalsTab({
                         accessibilityRole="button"
                         onPress={() => {
                           setFeedbackId(null);
+                          setFeedbackBaseVersion(null);
                           setFeedbackText('');
                         }}
                         style={{
@@ -802,8 +898,9 @@ export function CallProposalsTab({
                       <Pressable
                         accessibilityRole="button"
                         onPress={() => {
-                          setEditingId(null);
+                          closeEdit();
                           setFeedbackId(p.id);
+                          setFeedbackBaseVersion(p.version);
                           setFeedbackText('');
                         }}
                         style={({ pressed }) => ({

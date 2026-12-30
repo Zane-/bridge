@@ -3,20 +3,28 @@ import assert from 'node:assert/strict';
 import test from 'node:test';
 
 import {
+  CAPTION_STALE_MS,
   DEFAULT_AUDIO_CAPTURE_OPTIONS,
   countOpenProposals,
+  dropNonFinalCaptions,
+  fetchTranscriptPages,
   formatCallDuration,
   formatUtteranceOffset,
   getActiveCallForProject,
   getActiveSpeakerLine,
   getCallHealthSummary,
+  getDisclosureSummary,
+  hasProposalVersionDrift,
   isCallParticipantPresent,
+  isDefiniteVoiceUnavailable,
   lastTranscriptSeq,
   mergeCallCaption,
   mergeSavedTranscript,
+  pruneStaleLiveCaptions,
   splitRedactedSegments,
   upsertCall,
   upsertCallProposal,
+  utteranceKey,
 } from '../src/lib/voice.ts';
 
 function line(overrides = {}) {
@@ -184,4 +192,136 @@ test('duration and redacted segment formatting helpers', () => {
     { text: ' ok ', redacted: false },
     { text: '[REDACTED]', redacted: true },
   ]);
+});
+
+test('fetchTranscriptPages recovers earlier lines when a live caption arrived first', async () => {
+  // Simulate live caption seq=5 arriving before any REST load (fetchedSeq is still 0).
+  const liveFirst = [line({ seq: 5, utterance_id: 'u-5', text: 'line 5', final: true, started_at_ms: 5000 })];
+  const calls = [];
+  const serverLines = [1, 2, 3, 4, 5].map((n) =>
+    line({ seq: n, utterance_id: `u-${n}`, text: `line ${n}`, final: true, started_at_ms: n * 1000 }),
+  );
+  const result = await fetchTranscriptPages(
+    async ({ after, limit }) => {
+      calls.push({ after, limit });
+      return serverLines.filter((l) => (after ? l.seq > after : true)).slice(0, limit);
+    },
+    0,
+    500,
+  );
+  assert.deepEqual(calls, [{ after: undefined, limit: 500 }]);
+  assert.equal(result.fetchedSeq, 5);
+  const merged = mergeSavedTranscript(liveFirst, result.lines);
+  assert.deepEqual(
+    merged.map((l) => l.seq),
+    [1, 2, 3, 4, 5],
+  );
+});
+
+test('fetchTranscriptPages starts from contiguous fetchedSeq on reconnect despite higher live seq', async () => {
+  const calls = [];
+  const serverLines = [9, 10, 11, 12].map((n) =>
+    line({ seq: n, utterance_id: `u-${n}`, text: `line ${n}`, final: true, started_at_ms: n * 1000 }),
+  );
+  const result = await fetchTranscriptPages(
+    async ({ after, limit }) => {
+      calls.push({ after, limit });
+      return serverLines.filter((l) => l.seq > (after ?? 0)).slice(0, limit);
+    },
+    8,
+    500,
+  );
+  assert.deepEqual(calls, [{ after: 8, limit: 500 }]);
+  assert.equal(result.fetchedSeq, 12);
+  assert.deepEqual(
+    result.lines.map((l) => l.seq),
+    [9, 10, 11, 12],
+  );
+});
+
+test('fetchTranscriptPages paginates across multiple 500-line pages and guards cursor stalls', async () => {
+  const total = 1012;
+  const serverLines = Array.from({ length: total }, (_, idx) =>
+    line({ seq: idx + 1, utterance_id: `u-${idx + 1}`, text: `l${idx + 1}`, final: true }),
+  );
+  const result = await fetchTranscriptPages(
+    async ({ after, limit }) =>
+      serverLines.filter((l) => l.seq > (after ?? 0)).slice(0, limit),
+    0,
+    500,
+  );
+  assert.equal(result.lines.length, total);
+  assert.equal(result.fetchedSeq, total);
+
+  // Guard against infinite loop if a server keeps returning the same seq.
+  let attempts = 0;
+  const stalled = await fetchTranscriptPages(
+    async () => {
+      attempts += 1;
+      return [line({ seq: 3, utterance_id: 'dup', final: true }), line({ seq: 3, utterance_id: 'dup2', final: true })];
+    },
+    3,
+    2,
+  );
+  assert.equal(attempts, 1);
+  assert.equal(stalled.fetchedSeq, 3);
+});
+
+test('dropNonFinalCaptions and stale caption expiry clear stuck speakers', () => {
+  const live = line({ seq: null, utterance_id: 'u-live', text: 'uhh...', final: false });
+  const saved = line({ seq: 1, utterance_id: 'u-1', text: 'done', final: true });
+  const updatedAt = { [utteranceKey(live)]: 10_000 };
+
+  assert.equal(getActiveSpeakerLine([saved, live], updatedAt, 10_000 + CAPTION_STALE_MS - 1)?.utterance_id, 'u-live');
+  assert.equal(getActiveSpeakerLine([saved, live], updatedAt, 10_000 + CAPTION_STALE_MS), null);
+  assert.deepEqual(
+    pruneStaleLiveCaptions([saved, live], updatedAt, 10_000 + CAPTION_STALE_MS).map((l) => l.utterance_id),
+    ['u-1'],
+  );
+  assert.deepEqual(
+    dropNonFinalCaptions([saved, live]).map((l) => l.utterance_id),
+    ['u-1'],
+  );
+});
+
+test('getDisclosureSummary reflects call/worker state without Tailscale claims and distinguishes audio vs masked text', () => {
+  const ended = getDisclosureSummary({ ended_at: '2026-12-30T11:00:00Z', health: null }, false);
+  assert.match(ended.headline, /has ended/);
+  assert.doesNotMatch(ended.servicesDetail, /Tailscale/i);
+  assert.match(ended.servicesDetail, /Unmasked microphone audio/);
+  assert.match(ended.servicesDetail, /masked text/i);
+  assert.doesNotMatch(ended.safetyNote, /livekit-client/i);
+
+  const workerDown = getDisclosureSummary(
+    { ended_at: null, health: { worker: 'down', stt: 'down', tts: 'down' } },
+    false,
+  );
+  assert.match(workerDown.headline, /offline/i);
+
+  const sttDown = getDisclosureSummary(
+    { ended_at: null, health: { worker: 'ok', stt: 'down', tts: 'ok' } },
+    false,
+  );
+  assert.match(sttDown.headline, /Transcription service is down/);
+
+  const healthy = getDisclosureSummary(
+    { ended_at: null, health: { worker: 'ok', stt: 'ok', tts: 'ok' } },
+    true,
+  );
+  assert.match(healthy.headline, /enabled/i);
+  assert.equal(healthy.safetyNote.includes("isn't available"), false);
+
+  const unknown = getDisclosureSummary({ ended_at: null, health: null }, false);
+  assert.match(unknown.headline, /When connected/);
+});
+
+test('proposal version drift and definite voice unavailability helpers', () => {
+  assert.equal(hasProposalVersionDrift(null, 1), false);
+  assert.equal(hasProposalVersionDrift(1, 1), false);
+  assert.equal(hasProposalVersionDrift(1, 2), true);
+  assert.equal(isDefiniteVoiceUnavailable(404), true);
+  assert.equal(isDefiniteVoiceUnavailable(409), true);
+  assert.equal(isDefiniteVoiceUnavailable(500), false);
+  assert.equal(isDefiniteVoiceUnavailable(503), false);
+  assert.equal(isDefiniteVoiceUnavailable(undefined), false);
 });

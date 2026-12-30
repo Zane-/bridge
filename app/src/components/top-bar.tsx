@@ -4,7 +4,7 @@ import { Pressable, Text, View } from 'react-native';
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
 
 import { useBridgeStore } from '@/state/bridge-store';
-import { useOptionalVoiceStore } from '@/state/voice-store';
+import { useOptionalVoiceAvailability } from '@/state/voice-store';
 import { MIN_TOUCH_TARGET, radius, spacing, typography, useAppTheme } from '@/theme';
 
 import { Avatar } from './avatar';
@@ -30,7 +30,7 @@ export function TopBar({
     connectionState,
     projects,
   } = useBridgeStore();
-  const voice = useOptionalVoiceStore();
+  const voice = useOptionalVoiceAvailability();
   const insets = useSafeAreaInsets();
   const router = useRouter();
   const pathname = usePathname();

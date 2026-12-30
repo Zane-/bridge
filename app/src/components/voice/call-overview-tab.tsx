@@ -47,11 +47,11 @@ export function CallOverviewTab({
           }}
         >
           <Text style={[typography.caption, { color: colors.accent, fontWeight: '700' }]}>
-            Browser audio pending livekit-client
+            Audio isn&apos;t available in this version yet
           </Text>
           <Text style={[typography.caption, { color: colors.textSecondary, lineHeight: 17 }]}>
             {mediaUnavailableReason ||
-              'Transcript, proposals, and participants are live. Audio controls activate once livekit-client is installed.'}
+              "Transcript, proposals, and participants are live. Audio controls turn on once audio is available in this app."}
           </Text>
         </View>
       ) : null}

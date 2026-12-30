@@ -30,7 +30,11 @@ import {
   isCallParticipantPresent,
 } from '@/lib/voice';
 import { useBridgeStore } from '@/state/bridge-store';
-import { useCallNowTick, useVoiceStore } from '@/state/voice-store';
+import {
+  useCallNowTick,
+  useVoiceCaptions,
+  useVoiceStore,
+} from '@/state/voice-store';
 import { radius, spacing, typography, useAppTheme } from '@/theme';
 import type { CallLine } from '@/types/bridge';
 
@@ -46,7 +50,6 @@ export function CallScreen({ callId }: { callId: string }) {
     voiceChecked,
     voiceEnabled,
     callsById,
-    linesByCallId,
     proposalsByCallId,
     busyCallId,
     mediaAvailable,
@@ -59,11 +62,13 @@ export function CallScreen({ callId }: { callId: string }) {
     toggleMicMuted,
     setPttHeld,
     setDisclosureOpen,
+    registerOpenCall,
     loadCallBundle,
     joinCall,
     leaveCall,
     endCall,
   } = useVoiceStore();
+  const { lines, updatedAtByKey } = useVoiceCaptions(callId);
 
   const [activeTab, setActiveTab] = useState<CallTabKey>('call');
   const [loading, setLoading] = useState(true);
@@ -72,13 +77,14 @@ export function CallScreen({ callId }: { callId: string }) {
   const [confirmEnd, setConfirmEnd] = useState(false);
 
   const call = callsById[callId] ?? null;
-  const lines = linesByCallId[callId] ?? [];
   const proposals = proposalsByCallId[callId] ?? [];
   const isActive = Boolean(call && call.ended_at === null);
   const nowMs = useCallNowTick(isActive);
 
   const isNarrow = width < 460;
   const isDesktopMeta = width >= 640;
+
+  useEffect(() => registerOpenCall(callId), [callId, registerOpenCall]);
 
   useEffect(() => {
     let cancelled = false;
@@ -108,7 +114,10 @@ export function CallScreen({ callId }: { callId: string }) {
     };
   }, [callId, loadCallBundle, voiceChecked, voiceEnabled]);
 
-  const activeSpeaker = useMemo(() => getActiveSpeakerLine(lines), [lines]);
+  const activeSpeaker = useMemo(
+    () => getActiveSpeakerLine(lines, updatedAtByKey, nowMs),
+    [lines, nowMs, updatedAtByKey],
+  );
   const openProposalCount = useMemo(() => countOpenProposals(proposals), [proposals]);
   const health = useMemo(() => getCallHealthSummary(call), [call]);
   const participantCount = useMemo(
@@ -653,7 +662,7 @@ export function CallScreen({ callId }: { callId: string }) {
               <Text style={[typography.caption, { color: colors.textMuted }]}>
                 {mediaAvailable
                   ? 'Echo cancellation and noise suppression start on by default.'
-                  : 'Joins hub call presence so you can propose tasks. Audio awaits livekit-client.'}
+                  : "Joins the call so you can propose tasks. Audio isn't available in this version yet."}
               </Text>
             </View>
             <Pressable

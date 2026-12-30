@@ -173,7 +173,7 @@ export function CallParticipantsTab({
                         {isMe
                           ? mediaAvailable
                             ? 'Echo cancellation & noise suppression on by default'
-                            : 'AEC & NS default on once livekit-client connects'
+                            : 'Echo cancellation & noise suppression default on when audio is available'
                           : present
                             ? 'Connected via Bridge sign-in'
                             : 'Left call'}
@@ -409,7 +409,7 @@ export function CallParticipantsTab({
             {` only; no bridge_post, bridge_ack, or bridge_typing).`}
           </Text>
           <Text style={[typography.caption, { color: colors.textSecondary, lineHeight: 18 }]}>
-            {'• External services receiving audio/masked text: LiveKit (Tailscale), configured STT/TTS vendors on the voice worker, and the call router.'}
+            {'• Unmasked microphone audio goes to the configured LiveKit server and speech-to-text service for transcription. Only masked text goes to the transcript, call router, and text-to-speech service.'}
           </Text>
           <Text style={[typography.caption, { color: colors.textSecondary, lineHeight: 18 }]}>
             {call.ended_at !== null

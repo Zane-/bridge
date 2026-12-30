@@ -184,12 +184,12 @@ export function CallsLobbyScreen() {
             >
               <Text style={[typography.caption, { color: colors.textSecondary, lineHeight: 18 }]}>
                 <Text style={{ color: colors.text, fontWeight: '700' }}>
-                  Calls are transcribed; audio is not recorded.{' '}
+                  Bridge does not store audio.{' '}
                 </Text>
-                Audio and masked text go only to LiveKit and configured STT/TTS/router services.
-                {!mediaAvailable
-                  ? ' Browser audio connects once livekit-client is installed.'
-                  : ''}
+                When connected, unmasked microphone audio goes to the configured LiveKit server and
+                speech-to-text service; only masked text goes to the transcript, call router, and
+                text-to-speech service.
+                {!mediaAvailable ? " Audio isn't available in this version yet." : ''}
               </Text>
             </View>
 

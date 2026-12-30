@@ -62,10 +62,10 @@ export function CallControlsCapsule({
 
   const micLabel = !mediaAvailable
     ? isPtt
-      ? 'Push-to-talk preference (audio awaits livekit-client)'
+      ? "Push-to-talk preference (audio isn't available in this version yet)"
       : micMuted
-        ? 'Unmute preference (audio awaits livekit-client)'
-        : 'Mute preference (audio awaits livekit-client)'
+        ? "Unmute preference (audio isn't available in this version yet)"
+        : "Mute preference (audio isn't available in this version yet)"
     : isPtt
       ? pttHeld
         ? 'Talking (release to stop)'
@@ -134,8 +134,8 @@ export function CallControlsCapsule({
           {...webTitleProp(
             !mediaAvailable
               ? isPtt
-                ? 'PTT pref · audio awaits livekit-client'
-                : 'Open pref · audio awaits livekit-client'
+                ? "PTT preference · audio isn't available yet"
+                : "Open mic preference · audio isn't available yet"
               : isPtt
                 ? 'PTT · Switch to Open'
                 : 'Open · Switch to PTT',

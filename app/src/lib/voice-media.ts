@@ -31,19 +31,19 @@ export interface VoiceMediaAdapter {
 }
 
 /**
- * Placeholder media boundary until `livekit-client` is added to `app/package.json`.
+ * Placeholder media boundary until the LiveKit web client package is installed.
  * Never simulates WebRTC or claims a microphone is live.
  */
 export const voiceMediaAdapter: VoiceMediaAdapter = {
   available: false,
   unavailableReason:
-    'Live audio awaits livekit-client (echo cancellation and noise suppression default on once wired).',
+    "Audio isn't available in this version yet. Echo cancellation and noise suppression will default on once it is.",
   defaultCaptureOptions: { ...DEFAULT_AUDIO_CAPTURE_OPTIONS },
   connect: async () => {
-    throw new Error('livekit-client is not installed in this build yet.');
+    throw new Error("Audio isn't available in this version yet.");
   },
   disconnect: async () => {},
   setMicrophoneEnabled: async () => {
-    throw new Error('livekit-client is not installed in this build yet.');
+    throw new Error("Audio isn't available in this version yet.");
   },
 };

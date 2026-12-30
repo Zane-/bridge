@@ -933,6 +933,20 @@ pub(crate) fn reset_session_route(
         return Err(BridgeError::NotFound(format!("session route '{id}'")));
     }
 
+    // Retire any still-in-flight runs atomically so their live workers notice via `watch_run`
+    // and terminate before another turn reuses the route's worktree. Setting
+    // `cancel_requested_at` prevents `may_requeue` from auto-replaying the reset message.
+    tx.execute(
+        "UPDATE dispatch_runs
+         SET state = 'retired',
+             error = 'abandoned on session route reset',
+             finished_at = ?1,
+             cancel_requested_at = COALESCE(cancel_requested_at, ?1)
+         WHERE route_id = ?2 AND state IN ('claimed', 'running')",
+        params![now, id],
+    )
+    .map_err(|err| map_sqlite_err("retire runs on session_route reset", &err))?;
+
     let route = fetch_route_by_id(&tx, &id)?
         .ok_or_else(|| BridgeError::NotFound(format!("session route '{id}'")))?;
     tx.commit()
@@ -964,6 +978,18 @@ pub(crate) fn set_session_route_state(
         .map_err(|err| map_sqlite_err("update session_route state", &err))?;
     if updated == 0 {
         return Err(BridgeError::NotFound(format!("session route '{id}'")));
+    }
+    if state != SessionState::Working {
+        tx.execute(
+            "UPDATE dispatch_runs
+             SET state = 'retired',
+                 error = 'abandoned on session route state change',
+                 finished_at = ?1,
+                 cancel_requested_at = COALESCE(cancel_requested_at, ?1)
+             WHERE route_id = ?2 AND state IN ('claimed', 'running')",
+            params![now, id],
+        )
+        .map_err(|err| map_sqlite_err("retire runs on session_route state change", &err))?;
     }
 
     let route = fetch_route_by_id(&tx, &id)?

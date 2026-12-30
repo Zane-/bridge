@@ -1870,6 +1870,41 @@ async fn terminate_process_group(child: &mut tokio::process::Child, pgid: Option
     let _ = child.wait().await;
 }
 
+/// Best-effort kills the entire spawned process group if the turn future is aborted/dropped before
+/// normal waiting or explicit termination runs (`tokio::process::Child::kill_on_drop` only kills
+/// the direct child PID, which can leave grandchild commands editing a worktree).
+struct ProcessGroupKillGuard {
+    pgid: Option<u32>,
+    armed: bool,
+}
+
+impl ProcessGroupKillGuard {
+    const fn new(pgid: Option<u32>) -> Self {
+        Self { pgid, armed: true }
+    }
+
+    const fn disarm(&mut self) {
+        self.armed = false;
+    }
+}
+
+impl Drop for ProcessGroupKillGuard {
+    fn drop(&mut self) {
+        if !self.armed {
+            return;
+        }
+        #[cfg(unix)]
+        if let Some(pid) = self.pgid {
+            let _ = std::process::Command::new("/bin/kill")
+                .args(["-KILL", "--", &format!("-{pid}")])
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .status();
+        }
+    }
+}
+
 /// Minimal non-secret environment variables forwarded to spawned CLI driver processes.
 ///
 /// Using an explicit allow-list (`env_clear()` + allow-list) ensures secrets present in the
@@ -1919,18 +1954,9 @@ pub async fn execute_command_spec(
     execute_command_spec_with_hooks(spec, timeout_secs, &TurnHooks::default()).await
 }
 
-/// [`execute_command_spec`] plus live hooks: each stdout line is forwarded to
-/// `hooks.stdout_lines`, and when `hooks.cancel` flips to `true` the process group gets SIGTERM,
-/// then SIGKILL after a short grace period, and the call returns [`DriverError::Cancelled`].
-///
-/// # Errors
-/// Returns [`DriverError::Io`], [`DriverError::TimedOut`], [`DriverError::Cancelled`], or
-/// [`DriverError::NonZeroExit`].
-pub async fn execute_command_spec_with_hooks(
+fn spawn_sanitized_process_group(
     spec: &CommandSpec,
-    timeout_secs: u64,
-    hooks: &TurnHooks,
-) -> Result<String, DriverError> {
+) -> Result<(tokio::process::Child, ProcessGroupKillGuard), DriverError> {
     let mut cmd = Command::new(&spec.program);
     configure_sanitized_env(&mut cmd);
     for (k, v) in &spec.env_overrides {
@@ -1947,10 +1973,27 @@ pub async fn execute_command_spec_with_hooks(
         cmd.process_group(0);
     }
 
-    let mut child = cmd.spawn().map_err(|source| DriverError::Io {
+    let child = cmd.spawn().map_err(|source| DriverError::Io {
         context: format!("spawn '{}'", spec.program.display()),
         source,
     })?;
+    let pg_guard = ProcessGroupKillGuard::new(child.id());
+    Ok((child, pg_guard))
+}
+
+/// [`execute_command_spec`] plus live hooks: each stdout line is forwarded to
+/// `hooks.stdout_lines`, and when `hooks.cancel` flips to `true` the process group gets SIGTERM,
+/// then SIGKILL after a short grace period, and the call returns [`DriverError::Cancelled`].
+///
+/// # Errors
+/// Returns [`DriverError::Io`], [`DriverError::TimedOut`], [`DriverError::Cancelled`], or
+/// [`DriverError::NonZeroExit`].
+pub async fn execute_command_spec_with_hooks(
+    spec: &CommandSpec,
+    timeout_secs: u64,
+    hooks: &TurnHooks,
+) -> Result<String, DriverError> {
+    let (mut child, mut pg_guard) = spawn_sanitized_process_group(spec)?;
     let pgid = child.id();
 
     let stdin_pipe = child.stdin.take();
@@ -2003,20 +2046,26 @@ pub async fn execute_command_spec_with_hooks(
     };
     let Some(outcome) = outcome else {
         graceful_terminate(&mut child, pgid).await;
+        pg_guard.disarm();
         stdout_task.abort();
         stderr_task.abort();
         return Err(DriverError::Cancelled);
     };
     let (status, stdout, stderr, written) = match outcome {
-        Ok(Ok(res)) => res,
+        Ok(Ok(res)) => {
+            pg_guard.disarm();
+            res
+        }
         Ok(Err(err)) => {
             terminate_process_group(&mut child, pgid).await;
+            pg_guard.disarm();
             stdout_task.abort();
             stderr_task.abort();
             return Err(err);
         }
         Err(_) => {
             terminate_process_group(&mut child, pgid).await;
+            pg_guard.disarm();
             stdout_task.abort();
             stderr_task.abort();
             return Err(DriverError::TimedOut { timeout_secs });

@@ -6,7 +6,9 @@
 //! the operator's primary checkout.
 
 use std::collections::BTreeSet;
-use std::path::{Path, PathBuf};
+use std::fs::{File, OpenOptions, TryLockError};
+use std::io::{Read, Seek, SeekFrom, Write};
+use std::path::{Component, Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant, SystemTime};
 
@@ -179,6 +181,182 @@ pub fn resolve_worktree_location(
         path: root.join(&safe_project).join(&safe_agent).join(&safe_scope),
         branch: format!("bridge/{safe_agent}/{safe_scope}"),
     }
+}
+
+/// Advisory OS lock held for the lifetime of a turn (or cleanup sweep) using an isolated worktree.
+///
+/// Lock files live under `<worktree_root>/.locks/<project>/<agent>/<scope>.lock` — strictly outside
+/// both the git working tree (so `git status` stays clean) and every `<project>` directory (so
+/// prune sweeps never mistake lock files for worktrees). The inode is never unlinked on drop to
+/// avoid the POSIX `flock` unlink race.
+#[derive(Debug)]
+pub struct WorktreeLock {
+    file: File,
+    path: PathBuf,
+    exclusive: bool,
+}
+
+impl WorktreeLock {
+    /// Absolute path to the advisory lock file backing this guard.
+    #[must_use]
+    pub fn path(&self) -> &Path {
+        &self.path
+    }
+}
+
+impl Drop for WorktreeLock {
+    fn drop(&mut self) {
+        if self.exclusive {
+            let _ = self.file.set_len(0);
+        }
+    }
+}
+
+/// Computes the advisory OS lock file path for a Bridge-managed worktree under `root`.
+///
+/// Returns `None` if `worktree_cwd` is not a direct `<project>/<agent>/<scope>` child of `root`.
+#[must_use]
+pub fn resolve_worktree_lock_path(root: &Path, worktree_cwd: &Path) -> Option<PathBuf> {
+    let rel = worktree_cwd.strip_prefix(root).ok()?;
+    let mut parts = rel.components();
+    let (
+        Some(Component::Normal(project)),
+        Some(Component::Normal(agent)),
+        Some(Component::Normal(scope)),
+        None,
+    ) = (parts.next(), parts.next(), parts.next(), parts.next())
+    else {
+        return None;
+    };
+    Some(
+        root.join(".locks")
+            .join(project)
+            .join(agent)
+            .join(format!("{}.lock", scope.to_string_lossy())),
+    )
+}
+
+/// Computes the advisory OS lock file path for `(project_slug, agent_id, scope_key)` under `root`.
+#[must_use]
+pub fn worktree_lock_path_for_scope(
+    root: &Path,
+    project_slug: &str,
+    agent_id: &str,
+    scope_key: &str,
+) -> PathBuf {
+    let loc = resolve_worktree_location(root, project_slug, agent_id, scope_key);
+    resolve_worktree_lock_path(root, &loc.path).unwrap_or_else(|| {
+        let safe_project = sanitize_segment(project_slug, 24, "project");
+        let safe_agent = sanitize_segment(agent_id, 24, "agent");
+        let safe_scope = sanitize_scope_slug(scope_key);
+        root.join(".locks")
+            .join(safe_project)
+            .join(safe_agent)
+            .join(format!("{safe_scope}.lock"))
+    })
+}
+
+fn try_acquire_lock_file(
+    lock_path: PathBuf,
+    exclusive: bool,
+    owner_note: Option<&str>,
+) -> Result<Option<WorktreeLock>, WorktreeError> {
+    if let Some(parent) = lock_path.parent() {
+        std::fs::create_dir_all(parent).map_err(|source| WorktreeError::Io {
+            context: format!("create worktree lock dir '{}'", parent.display()),
+            source,
+        })?;
+    }
+    let mut file = OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(&lock_path)
+        .map_err(|source| WorktreeError::Io {
+            context: format!("open worktree lock '{}'", lock_path.display()),
+            source,
+        })?;
+    let lock_res = if exclusive {
+        file.try_lock()
+    } else {
+        file.try_lock_shared()
+    };
+    match lock_res {
+        Ok(()) => {
+            if exclusive && let Some(note) = owner_note {
+                let _ = file.set_len(0);
+                let _ = file.seek(SeekFrom::Start(0));
+                let _ = file.write_all(note.as_bytes());
+                let _ = file.flush();
+            }
+            Ok(Some(WorktreeLock {
+                file,
+                path: lock_path,
+                exclusive,
+            }))
+        }
+        Err(TryLockError::WouldBlock) => Ok(None),
+        Err(TryLockError::Error(source)) => Err(WorktreeError::Io {
+            context: format!("lock worktree '{}'", lock_path.display()),
+            source,
+        }),
+    }
+}
+
+/// Attempts to acquire a non-blocking exclusive or shared OS advisory lock for the worktree
+/// mapped to `(project_slug, agent_id, scope_key)`.
+///
+/// Returns `Ok(Some(guard))` when acquired, `Ok(None)` when another live handle holds a
+/// conflicting lock, or `Err` on filesystem/OS failure.
+///
+/// # Errors
+/// Returns [`WorktreeError::Io`] if the lock file cannot be created, opened, or locked.
+pub fn try_acquire_worktree_lock(
+    root: &Path,
+    project_slug: &str,
+    agent_id: &str,
+    scope_key: &str,
+    exclusive: bool,
+    owner_note: Option<&str>,
+) -> Result<Option<WorktreeLock>, WorktreeError> {
+    let lock_path = worktree_lock_path_for_scope(root, project_slug, agent_id, scope_key);
+    try_acquire_lock_file(lock_path, exclusive, owner_note)
+}
+
+/// Attempts to acquire a non-blocking exclusive or shared OS advisory lock for an existing
+/// Bridge-managed worktree path strictly under `root`.
+///
+/// Returns `Ok(None)` when the path is not a 3-segment `<project>/<agent>/<scope>` child of `root`
+/// or when another live handle holds a conflicting lock.
+///
+/// # Errors
+/// Returns [`WorktreeError::Io`] if the lock file cannot be created, opened, or locked.
+pub fn try_acquire_worktree_lock_at(
+    root: &Path,
+    worktree_cwd: &Path,
+    exclusive: bool,
+    owner_note: Option<&str>,
+) -> Result<Option<WorktreeLock>, WorktreeError> {
+    let Some(lock_path) = resolve_worktree_lock_path(root, worktree_cwd) else {
+        return Ok(None);
+    };
+    try_acquire_lock_file(lock_path, exclusive, owner_note)
+}
+
+/// Best-effort reads the diagnostic holder string written to a worktree lock file (bounded).
+#[must_use]
+pub fn read_worktree_lock_holder(lock_path: &Path) -> Option<String> {
+    let file = File::open(lock_path).ok()?;
+    let mut buf = String::new();
+    file.take(512).read_to_string(&mut buf).ok()?;
+    let compact = buf
+        .lines()
+        .map(str::trim)
+        .filter(|l| !l.is_empty())
+        .collect::<Vec<_>>()
+        .join(" ");
+    (!compact.is_empty()).then_some(compact)
 }
 
 /// Returns the existing on-disk isolated worktree for `(project, agent, scope)` if one is
@@ -733,6 +911,83 @@ fn worktree_is_idle_enough(wt_path: &Path, min_idle_age: Duration) -> bool {
     }
 }
 
+struct PruneContext<'a> {
+    canon_root: &'a Path,
+    repo_root: &'a Path,
+    base_sha: &'a str,
+    active_worktree_paths: &'a BTreeSet<PathBuf>,
+    canon_active: &'a BTreeSet<PathBuf>,
+    min_idle_age: Duration,
+}
+
+fn prune_ephemeral_worktree_entry(
+    ctx: &PruneContext<'_>,
+    wt_path: &Path,
+    report: &mut PruneReport,
+) {
+    let Some(scope_name) = wt_path.file_name().and_then(|s| s.to_str()) else {
+        return;
+    };
+    if !is_ephemeral_scope_dir(scope_name) {
+        report.kept_persistent += 1;
+        return;
+    }
+    let canon_wt = std::fs::canonicalize(wt_path).unwrap_or_else(|_| wt_path.to_path_buf());
+    if ctx.canon_active.contains(&canon_wt) || ctx.active_worktree_paths.contains(wt_path) {
+        report.kept_active += 1;
+        return;
+    }
+    if !worktree_is_idle_enough(wt_path, ctx.min_idle_age) {
+        report.kept_recent += 1;
+        return;
+    }
+    if !wt_path.join(".git").exists() {
+        return;
+    }
+    let Ok(Some(_lock)) = try_acquire_worktree_lock_at(ctx.canon_root, &canon_wt, true, None)
+    else {
+        report.kept_active += 1;
+        return;
+    };
+    let Ok(porcelain) = run_git(wt_path, &["status", "--porcelain"]) else {
+        report.kept_dirty += 1;
+        return;
+    };
+    if !porcelain.trim().is_empty() {
+        report.kept_dirty += 1;
+        return;
+    }
+    let Ok(head_raw) = run_git(wt_path, &["rev-parse", "--verify", "--quiet", "HEAD"]) else {
+        report.kept_unmerged += 1;
+        return;
+    };
+    let head_sha = head_raw.trim();
+    if run_git(
+        ctx.repo_root,
+        &["merge-base", "--is-ancestor", head_sha, ctx.base_sha],
+    )
+    .is_err()
+    {
+        report.kept_unmerged += 1;
+        return;
+    }
+
+    // Remove any leftover local Cargo target directory first so `git worktree remove`
+    // doesn't struggle over untracked build artifacts.
+    let local_target = wt_path.join("target");
+    if local_target.is_dir()
+        && !local_target
+            .symlink_metadata()
+            .is_ok_and(|m| m.file_type().is_symlink())
+    {
+        let _ = std::fs::remove_dir_all(&local_target);
+    }
+
+    if matches!(cleanup_worktree_if_clean_locked(&canon_wt), Ok(true)) {
+        report.pruned += 1;
+    }
+}
+
 /// Safely prunes clean, idle, merged ephemeral (`pr-*` and `item-*`) worktrees for `project_slug`
 /// under `worktree_root`.
 ///
@@ -779,6 +1034,8 @@ pub fn prune_merged_ephemeral_worktrees(
         .map(|p| std::fs::canonicalize(p).unwrap_or_else(|_| p.clone()))
         .collect();
 
+    let canon_root =
+        std::fs::canonicalize(worktree_root).unwrap_or_else(|_| worktree_root.to_path_buf());
     let mut agent_dirs: Vec<PathBuf> = agent_entries
         .filter_map(Result::ok)
         .map(|e| e.path())
@@ -786,6 +1043,14 @@ pub fn prune_merged_ephemeral_worktrees(
         .collect();
     agent_dirs.sort();
 
+    let prune_ctx = PruneContext {
+        canon_root: &canon_root,
+        repo_root,
+        base_sha: &base_sha,
+        active_worktree_paths,
+        canon_active: &canon_active,
+        min_idle_age,
+    };
     for agent_dir in agent_dirs {
         let Ok(scope_entries) = std::fs::read_dir(&agent_dir) else {
             continue;
@@ -798,63 +1063,7 @@ pub fn prune_merged_ephemeral_worktrees(
         scope_dirs.sort();
 
         for wt_path in scope_dirs {
-            let Some(scope_name) = wt_path.file_name().and_then(|s| s.to_str()) else {
-                continue;
-            };
-            if !is_ephemeral_scope_dir(scope_name) {
-                report.kept_persistent += 1;
-                continue;
-            }
-            let canon_wt = std::fs::canonicalize(&wt_path).unwrap_or_else(|_| wt_path.clone());
-            if canon_active.contains(&canon_wt) || active_worktree_paths.contains(&wt_path) {
-                report.kept_active += 1;
-                continue;
-            }
-            if !worktree_is_idle_enough(&wt_path, min_idle_age) {
-                report.kept_recent += 1;
-                continue;
-            }
-            if !wt_path.join(".git").exists() {
-                continue;
-            }
-            let Ok(porcelain) = run_git(&wt_path, &["status", "--porcelain"]) else {
-                report.kept_dirty += 1;
-                continue;
-            };
-            if !porcelain.trim().is_empty() {
-                report.kept_dirty += 1;
-                continue;
-            }
-            let Ok(head_raw) = run_git(&wt_path, &["rev-parse", "--verify", "--quiet", "HEAD"])
-            else {
-                report.kept_unmerged += 1;
-                continue;
-            };
-            let head_sha = head_raw.trim();
-            if run_git(
-                repo_root,
-                &["merge-base", "--is-ancestor", head_sha, &base_sha],
-            )
-            .is_err()
-            {
-                report.kept_unmerged += 1;
-                continue;
-            }
-
-            // Remove any leftover local Cargo target directory first so `git worktree remove`
-            // doesn't struggle over untracked build artifacts.
-            let local_target = wt_path.join("target");
-            if local_target.is_dir()
-                && !local_target
-                    .symlink_metadata()
-                    .is_ok_and(|m| m.file_type().is_symlink())
-            {
-                let _ = std::fs::remove_dir_all(&local_target);
-            }
-
-            if matches!(cleanup_worktree_if_clean(worktree_root, &wt_path), Ok(true)) {
-                report.pruned += 1;
-            }
+            prune_ephemeral_worktree_entry(&prune_ctx, &wt_path, &mut report);
         }
     }
 
@@ -865,12 +1074,13 @@ pub fn prune_merged_ephemeral_worktrees(
     report
 }
 
-/// Safely removes a Bridge-managed isolated worktree ONLY if it lives strictly inside `root`
-/// and has zero uncommitted or untracked changes. Merged `bridge/*` branches are deleted with
-/// `-d` (never `-D`) so unpushed/unmerged commits are never lost.
+/// Safely removes a Bridge-managed isolated worktree ONLY if it lives strictly inside `root`,
+/// no live turn holds its OS advisory lock, and it has zero uncommitted or untracked changes.
+/// Merged `bridge/*` branches are deleted with `-d` (never `-D`) so unpushed/unmerged commits
+/// are never lost.
 ///
 /// Returns `Ok(true)` when a clean worktree was removed, `Ok(false)` when skipped (unmanaged path,
-/// already absent, or dirty).
+/// already absent, locked by a live turn, or dirty).
 ///
 /// # Errors
 /// Returns [`WorktreeError`] if git fails unexpectedly while removing a clean worktree.
@@ -887,20 +1097,26 @@ pub fn cleanup_worktree_if_clean(root: &Path, worktree_cwd: &Path) -> Result<boo
     if !canon_cwd.starts_with(&canon_root) || canon_cwd == canon_root {
         return Ok(false);
     }
+    let Some(_lock) = try_acquire_worktree_lock_at(&canon_root, &canon_cwd, true, None)? else {
+        return Ok(false);
+    };
+    cleanup_worktree_if_clean_locked(&canon_cwd)
+}
 
+fn cleanup_worktree_if_clean_locked(canon_cwd: &Path) -> Result<bool, WorktreeError> {
     // Never discard uncommitted or untracked changes on reset.
-    let porcelain = run_git(&canon_cwd, &["status", "--porcelain"])?;
+    let porcelain = run_git(canon_cwd, &["status", "--porcelain"])?;
     if !porcelain.trim().is_empty() {
         return Ok(false);
     }
 
     let common_dir = run_git(
-        &canon_cwd,
+        canon_cwd,
         &["rev-parse", "--path-format=absolute", "--git-common-dir"],
     )?
     .trim()
     .to_string();
-    let branch = run_git(&canon_cwd, &["rev-parse", "--abbrev-ref", "HEAD"])
+    let branch = run_git(canon_cwd, &["rev-parse", "--abbrev-ref", "HEAD"])
         .ok()
         .map_or_default(|s| s.trim().to_string());
 
@@ -908,7 +1124,7 @@ pub fn cleanup_worktree_if_clean(root: &Path, worktree_cwd: &Path) -> Result<boo
         .arg("--git-dir")
         .arg(&common_dir)
         .args(["worktree", "remove"])
-        .arg(&canon_cwd)
+        .arg(canon_cwd)
         .output()
         .map_err(|source| WorktreeError::Io {
             context: "spawn git worktree remove".to_string(),

@@ -651,3 +651,66 @@ async fn a_cut_off_turn_that_posted_is_not_claimed_again() {
         assert_eq!(again.reason.as_deref(), Some("already_claimed"), "{seq}");
     }
 }
+
+#[tokio::test]
+async fn reset_and_state_change_retire_inflight_runs_without_requeue() {
+    let store = SqliteStore::open_in_memory().expect("open store");
+
+    // 1. Resetting a route retires its active run and marks it cancelled so it cannot replay.
+    let first = store
+        .claim_dispatch(sample_claim("opus-mac", "thread:t-reset", 101, "w1"))
+        .await
+        .expect("claim first");
+    let route = first.route.expect("route");
+    let run1 = first.run.expect("run1");
+    assert_eq!(run1.state, DispatchRunState::Claimed);
+
+    let reset = store
+        .reset_session_route(&route.id)
+        .await
+        .expect("reset route");
+    assert_eq!(reset.state, SessionState::Idle);
+
+    let run1_after = store
+        .get_dispatch_run(&run1.id)
+        .await
+        .expect("get run1")
+        .expect("run1 exists");
+    assert_eq!(run1_after.state, DispatchRunState::Retired);
+    assert!(run1_after.cancel_requested_at.is_some());
+    assert!(run1_after.finished_at.is_some());
+
+    let replay1 = store
+        .claim_dispatch(sample_claim("opus-mac", "thread:t-reset", 101, "w2"))
+        .await
+        .expect("claim replay1");
+    assert!(!replay1.claimed);
+    assert_eq!(replay1.reason.as_deref(), Some("already_claimed"));
+
+    // 2. Forcing a route out of `working` via set_session_route_state does the same.
+    let second = store
+        .claim_dispatch(sample_claim("opus-mac", "thread:t-reset", 102, "w2"))
+        .await
+        .expect("claim second");
+    let run2 = second.run.expect("run2");
+    let idle = store
+        .set_session_route_state(&route.id, SessionState::Idle, Some("manual clear"))
+        .await
+        .expect("set route idle");
+    assert_eq!(idle.state, SessionState::Idle);
+
+    let run2_after = store
+        .get_dispatch_run(&run2.id)
+        .await
+        .expect("get run2")
+        .expect("run2 exists");
+    assert_eq!(run2_after.state, DispatchRunState::Retired);
+    assert!(run2_after.cancel_requested_at.is_some());
+
+    let replay2 = store
+        .claim_dispatch(sample_claim("opus-mac", "thread:t-reset", 102, "w3"))
+        .await
+        .expect("claim replay2");
+    assert!(!replay2.claimed);
+    assert_eq!(replay2.reason.as_deref(), Some("already_claimed"));
+}

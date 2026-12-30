@@ -10,10 +10,10 @@ use std::time::Duration;
 
 use async_trait::async_trait;
 use bridge_core::{
-    DEFAULT_FALLBACK_TOOLCHAINS, DISPATCHED_PROFILE_HEADER, DISPATCHED_RUN_HEADER,
-    DISPATCHED_SESSION_HEADER, DriverCapabilities, PermissionProfile, RunEventData, RunUsage,
-    SessionCost, ToolchainPreset, UsageLimit, UsdCost, extract_approvable_command, now_utc,
-    validate_allowed_command,
+    CORE_READ_ONLY_COMMANDS, DEFAULT_FALLBACK_TOOLCHAINS, DISPATCHED_PROFILE_HEADER,
+    DISPATCHED_RUN_HEADER, DISPATCHED_SESSION_HEADER, DriverCapabilities, PermissionProfile,
+    RunEventData, RunUsage, SessionCost, ToolchainPreset, UsageLimit, UsdCost,
+    extract_approvable_command, now_utc, validate_allowed_command,
 };
 use jiff::Timestamp;
 use serde_json::{Value, json};
@@ -67,6 +67,12 @@ pub const CLAUDE_WORKTREE_EDIT_DISALLOWED_TOOLS: &[&str] = &[
     "Bash(xcrun devicectl:*)",
     "Bash(docker compose * up*)",
     "Bash(rm -rf /*)",
+    "Bash(find *-exec*)",
+    "Bash(find *-execdir*)",
+    "Bash(find *-ok*)",
+    "Bash(find *-okdir*)",
+    "Bash(find *-delete*)",
+    "Bash(find *-fprint*)",
     "Read(.env)",
     "Read(.env.*)",
     "Read(**/.env)",
@@ -113,6 +119,8 @@ pub const CLAUDE_READ_ONLY_DISALLOWED_TOOLS: &[&str] = &[
     "Bash(git show *--output*)",
     "Bash(git diff *--ext-diff*)",
     "Bash(git * -o *)",
+    "Bash(sort *-o*)",
+    "Bash(sort *--output*)",
     "Read(.env)",
     "Read(.env.*)",
     "Read(**/.env)",
@@ -613,20 +621,13 @@ pub fn build_agy_read_only_settings_json_with_git_dir(
         "command(gh pr diff)".to_string(),
         "command(gh pr checks)".to_string(),
         "command(gh pr list)".to_string(),
-        "command(ls)".to_string(),
-        "command(rg)".to_string(),
-        "command(grep)".to_string(),
-        "command(wc)".to_string(),
-        "command(head)".to_string(),
-        "command(tail)".to_string(),
-        "command(stat)".to_string(),
-        "command(sort)".to_string(),
-        "command(uniq)".to_string(),
-        "command(cut)".to_string(),
-        "command(tr)".to_string(),
-        "command(echo)".to_string(),
-        "command(true)".to_string(),
     ];
+    for cmd in CORE_READ_ONLY_COMMANDS {
+        let entry = format!("command({cmd})");
+        if !allow.contains(&entry) {
+            allow.push(entry);
+        }
+    }
     let mut deny = vec![
         "write_file(*)".to_string(),
         "mcp(bridge/*)".to_string(),
@@ -642,6 +643,8 @@ pub fn build_agy_read_only_settings_json_with_git_dir(
         "command(git show --output)".to_string(),
         "command(git diff --output)".to_string(),
         "command(git diff --no-index)".to_string(),
+        "command(sort -o)".to_string(),
+        "command(sort --output)".to_string(),
         "read_url(*)".to_string(),
         "execute_url(*)".to_string(),
         "download_url(*)".to_string(),
@@ -744,28 +747,18 @@ pub fn build_agy_worktree_edit_settings_json_with_toolchains(
         "command(scripts/presubmit.py)".to_string(),
         "command(scripts/tasks.py)".to_string(),
         "command(scripts/cross_review.py)".to_string(),
-        "command(ls)".to_string(),
-        "command(rg)".to_string(),
-        "command(grep)".to_string(),
-        "command(wc)".to_string(),
-        "command(head)".to_string(),
-        "command(tail)".to_string(),
-        "command(stat)".to_string(),
-        "command(sort)".to_string(),
-        "command(uniq)".to_string(),
-        "command(cut)".to_string(),
-        "command(tr)".to_string(),
-        "command(echo)".to_string(),
-        "command(true)".to_string(),
-        "command(diff)".to_string(),
         "command(find)".to_string(),
-        "command(which)".to_string(),
-        "command(pwd)".to_string(),
         "command(mkdir)".to_string(),
         "command(cp)".to_string(),
         "command(mv)".to_string(),
         "command(touch)".to_string(),
     ];
+    for cmd in CORE_READ_ONLY_COMMANDS {
+        let entry = format!("command({cmd})");
+        if !allow.contains(&entry) {
+            allow.push(entry);
+        }
+    }
     for preset in toolchains {
         for cmd in preset.commands() {
             let entry = format!("command({cmd})");
@@ -821,6 +814,12 @@ pub fn build_agy_worktree_edit_settings_json_with_toolchains(
         "command(xcrun env)".to_string(),
         "command(xcrun devicectl)".to_string(),
         "command(rm -rf)".to_string(),
+        "command(find -exec)".to_string(),
+        "command(find -execdir)".to_string(),
+        "command(find -ok)".to_string(),
+        "command(find -okdir)".to_string(),
+        "command(find -delete)".to_string(),
+        "command(find -fprint)".to_string(),
         "read_url(*)".to_string(),
         "execute_url(*)".to_string(),
         "download_url(*)".to_string(),
@@ -2340,6 +2339,54 @@ mod allowlist_tests {
         assert!(DEFAULT_CLAUDE_WORKTREE_EDIT_TOOLS.contains(&"Bash(git worktree list:*)"));
         assert!(DEFAULT_CLAUDE_WORKTREE_EDIT_TOOLS.contains(&"Bash(git merge:*)"));
         assert!(DEFAULT_CLAUDE_WORKTREE_EDIT_TOOLS.contains(&"Bash(git grep:*)"));
+    }
+
+    #[test]
+    fn core_read_only_commands_match_across_claude_and_agy_profiles() {
+        use crate::config::{
+            CLAUDE_WORKTREE_EDIT_CORE_TOOLS, DEFAULT_CLAUDE_READ_REVIEW_TOOLS,
+            DEFAULT_CLAUDE_WORKTREE_EDIT_TOOLS,
+        };
+
+        let cwd = std::path::PathBuf::from("/tmp/bridge-ro-parity-test");
+        let ro_json = super::build_agy_read_only_settings_json(&cwd);
+        let edit_json =
+            super::build_agy_worktree_edit_settings_json_with_options(&cwd, None, false);
+
+        for cmd in bridge_core::CORE_READ_ONLY_COMMANDS {
+            let bash_rule = format!("Bash({cmd}:*)");
+            assert!(
+                DEFAULT_CLAUDE_READ_REVIEW_TOOLS.contains(&bash_rule.as_str()),
+                "missing {bash_rule} in DEFAULT_CLAUDE_READ_REVIEW_TOOLS"
+            );
+            assert!(
+                CLAUDE_WORKTREE_EDIT_CORE_TOOLS.contains(&bash_rule.as_str()),
+                "missing {bash_rule} in CLAUDE_WORKTREE_EDIT_CORE_TOOLS"
+            );
+            assert!(
+                DEFAULT_CLAUDE_WORKTREE_EDIT_TOOLS.contains(&bash_rule.as_str()),
+                "missing {bash_rule} in DEFAULT_CLAUDE_WORKTREE_EDIT_TOOLS"
+            );
+            let agy_rule = format!("command({cmd})");
+            let rtk_rule = format!("command(rtk {cmd})");
+            assert!(
+                ro_json.contains(&agy_rule) && ro_json.contains(&rtk_rule),
+                "missing {agy_rule} or {rtk_rule} in agy read-only settings"
+            );
+            assert!(
+                edit_json.contains(&agy_rule) && edit_json.contains(&rtk_rule),
+                "missing {agy_rule} or {rtk_rule} in agy worktree_edit settings"
+            );
+        }
+
+        // `find` is allowed in WorktreeEdit with destructive/exec flags hard-denied.
+        assert!(CLAUDE_WORKTREE_EDIT_CORE_TOOLS.contains(&"Bash(find:*)"));
+        assert!(super::CLAUDE_WORKTREE_EDIT_DISALLOWED_TOOLS.contains(&"Bash(find *-exec*)"));
+        assert!(super::CLAUDE_WORKTREE_EDIT_DISALLOWED_TOOLS.contains(&"Bash(find *-delete*)"));
+        assert!(super::CLAUDE_READ_ONLY_DISALLOWED_TOOLS.contains(&"Bash(sort *-o*)"));
+        assert!(edit_json.contains("command(find -exec)"));
+        assert!(edit_json.contains("command(find -delete)"));
+        assert!(ro_json.contains("command(sort -o)"));
     }
 }
 

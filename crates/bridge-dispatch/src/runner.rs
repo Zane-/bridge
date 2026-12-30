@@ -2902,6 +2902,7 @@ async fn execute_single_trigger(
                     &scope.reply_channel,
                     agent_id,
                     &output.denied_commands,
+                    &turn_req.allowed_tools,
                 )
                 .await;
             }
@@ -3056,6 +3057,34 @@ pub fn build_tool_command_approval_options(
     ]
 }
 
+/// Returns `true` when `command_prefix` is already permitted by core read-only commands or by the
+/// current turn's `allowed_tools` list.
+///
+/// When an already-allowed command (such as `ls` or `rg`) is denied by the CLI sandbox, the block
+/// came from a path/sandbox guard (for example reading `~/.claude/` outside the worktree) rather
+/// than a missing command allow-list entry — so prompting the user to "Allow `ls`" would be
+/// misleading and cannot unblock that call.
+pub(crate) fn is_command_already_allowed(command_prefix: &str, allowed_tools: &[String]) -> bool {
+    let trimmed = command_prefix.trim();
+    if trimmed.is_empty() {
+        return false;
+    }
+    if bridge_core::is_core_read_only_command(trimmed) {
+        return true;
+    }
+    let bash_prefix = format!("Bash({trimmed}:*)");
+    let bash_exact = format!("Bash({trimmed})");
+    let rtk_prefix = format!("Bash(rtk {trimmed}:*)");
+    let rtk_exact = format!("Bash(rtk {trimmed})");
+    allowed_tools.iter().any(|rule| {
+        let r = rule.trim();
+        r.eq_ignore_ascii_case(&bash_prefix)
+            || r.eq_ignore_ascii_case(&bash_exact)
+            || r.eq_ignore_ascii_case(&rtk_prefix)
+            || r.eq_ignore_ascii_case(&rtk_exact)
+    })
+}
+
 /// Surfaces one-tap "Allow always" / "Allow once" / "Deny" approval cards in Needs You for any
 /// safe, approvable commands blocked by the CLI sandbox during a `WorktreeEdit` turn.
 async fn maybe_request_tool_command_approvals(
@@ -3065,10 +3094,20 @@ async fn maybe_request_tool_command_approvals(
     channel: &str,
     agent_id: &str,
     raw_denied_commands: &[String],
+    allowed_tools: &[String],
 ) {
     let mut candidates: BTreeMap<String, String> = BTreeMap::new();
     for raw in raw_denied_commands {
         if let Some(prefix) = extract_approvable_command(raw) {
+            if is_command_already_allowed(&prefix, allowed_tools) {
+                info!(
+                    agent = %agent_id,
+                    project = %project_slug,
+                    command = %prefix,
+                    "skipping tool-command approval card for already-allowed command (blocked by path/sandbox policy)"
+                );
+                continue;
+            }
             candidates
                 .entry(prefix)
                 .or_insert_with(|| raw.trim().chars().take(180).collect());
@@ -3762,5 +3801,21 @@ mod reloader_tests {
         assert!(url_outcome.hub_url_changed);
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn is_command_already_allowed_skips_core_readonly_and_turn_allowed_commands() {
+        let turn_tools = vec![
+            "Read".to_string(),
+            "Bash(xcodebuild:*)".to_string(),
+            "Bash(rtk swift:*)".to_string(),
+        ];
+        assert!(is_command_already_allowed("ls", &turn_tools));
+        assert!(is_command_already_allowed("jq", &turn_tools));
+        assert!(is_command_already_allowed("xcodebuild", &turn_tools));
+        assert!(is_command_already_allowed("swift", &turn_tools));
+        assert!(!is_command_already_allowed("lilypond", &turn_tools));
+        assert!(!is_command_already_allowed("just", &turn_tools));
+        assert!(!is_command_already_allowed("", &turn_tools));
     }
 }

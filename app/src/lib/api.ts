@@ -519,7 +519,11 @@ export function createBridgeApi(config: ApiClientConfig) {
         typeof decisionOrInput === 'string'
           ? { decision: decisionOrInput, note }
           : decisionOrInput;
-      return request<{ approval: ApprovalRequest; audit_message_seq: number }>(
+      return request<{
+        approval: ApprovalRequest;
+        audit_message_seq: number;
+        applied_project_settings?: boolean;
+      }>(
         'POST',
         `/api/approvals/${encodeURIComponent(id)}/decide`,
         payload,

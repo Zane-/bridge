@@ -926,6 +926,12 @@ pub struct ProjectDispatchSettingsPatch {
     #[serde(default, deserialize_with = "tri_state")]
     pub model_overrides:
         Option<Option<std::collections::BTreeMap<String, crate::AgentPhaseModelOverrides>>>,
+    /// Per-project toolchain presets (`null` resets to `dispatch.toml` / auto-detect).
+    #[serde(default, deserialize_with = "tri_state")]
+    pub toolchains: Option<Option<Vec<crate::toolchains::ToolchainPreset>>>,
+    /// Extra validated project-level command prefixes (`null` clears all custom commands).
+    #[serde(default, deserialize_with = "tri_state")]
+    pub allowed_commands: Option<Option<Vec<String>>>,
 }
 
 impl ProjectDispatchSettingsPatch {
@@ -958,6 +964,12 @@ impl ProjectDispatchSettingsPatch {
         }
         if let Some(v) = self.model_overrides {
             current.model_overrides = v;
+        }
+        if let Some(v) = self.toolchains {
+            current.toolchains = v;
+        }
+        if let Some(v) = self.allowed_commands {
+            current.allowed_commands = v;
         }
         current
     }

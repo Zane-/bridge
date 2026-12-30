@@ -411,7 +411,9 @@ CREATE TABLE IF NOT EXISTS dispatch_project_settings (
     auto_merge INTEGER,
     verify_suites_json TEXT,
     model_overrides_json TEXT,
-    task_sync_json TEXT
+    task_sync_json TEXT,
+    toolchains_json TEXT,
+    allowed_commands_json TEXT
 );
 
 CREATE TABLE IF NOT EXISTS work_queue_shift (
@@ -1136,6 +1138,25 @@ fn ensure_project_settings_columns(conn: &Connection) -> BridgeResult<()> {
             [],
         )
         .map_err(|err| map_sqlite_err("migrate dispatch_project_settings.task_sync_json", &err))?;
+    }
+    if !columns.contains("toolchains_json") {
+        conn.execute(
+            "ALTER TABLE dispatch_project_settings ADD COLUMN toolchains_json TEXT",
+            [],
+        )
+        .map_err(|err| map_sqlite_err("migrate dispatch_project_settings.toolchains_json", &err))?;
+    }
+    if !columns.contains("allowed_commands_json") {
+        conn.execute(
+            "ALTER TABLE dispatch_project_settings ADD COLUMN allowed_commands_json TEXT",
+            [],
+        )
+        .map_err(|err| {
+            map_sqlite_err(
+                "migrate dispatch_project_settings.allowed_commands_json",
+                &err,
+            )
+        })?;
     }
     Ok(())
 }

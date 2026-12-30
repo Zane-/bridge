@@ -5,10 +5,11 @@ use std::time::Duration;
 
 use anyhow::{Context, Result};
 use bridge_core::{
-    ActiveWaiter, AgentDispatchSettings, ClaimDispatch, ClaimDispatchOutcome, CompleteDispatchRun,
-    DispatchControl, DispatchRun, DispatchRunState, ForumThread, HubEvent, Message, MessageSource,
-    NotStartedReason, Project, ProjectDispatchSettings, ProjectSkill, ProjectSkillsResponse,
-    RunEventInput, SessionRoute, SessionState, TypingIndicator, UpdateDispatchRunWorkspace,
+    ActiveWaiter, AgentDispatchSettings, ApprovalKind, ApprovalOptionInput, ApprovalRequest,
+    ClaimDispatch, ClaimDispatchOutcome, CompleteDispatchRun, DispatchControl, DispatchRun,
+    DispatchRunState, ForumThread, HubEvent, Message, MessageSource, NotStartedReason, Project,
+    ProjectDispatchSettings, ProjectSkill, ProjectSkillsResponse, RunEventInput, SessionRoute,
+    SessionState, TypingIndicator, UpdateDispatchRunWorkspace,
 };
 use jiff::Timestamp;
 use reqwest::header::HeaderValue;
@@ -750,6 +751,100 @@ impl HubClient {
             .json::<DispatchControl>()
             .await
             .context("decode POST /api/dispatch/cursor")
+    }
+
+    /// Lists approval/decision cards filtered by project, optional channel, and optional state.
+    ///
+    /// # Errors
+    /// Returns an error on HTTP failure or non-2xx status.
+    pub async fn list_approvals(
+        &self,
+        project_slug: &str,
+        channel: Option<&str>,
+        state: Option<&str>,
+    ) -> Result<Vec<ApprovalRequest>> {
+        let mut query: Vec<(&str, &str)> = vec![("project", project_slug)];
+        if let Some(ch) = channel {
+            query.push(("channel", ch));
+        }
+        if let Some(st) = state {
+            query.push(("state", st));
+        }
+        let resp = self
+            .http
+            .get(format!("{}/api/approvals", self.base_url))
+            .bearer_auth(&self.token)
+            .query(&query)
+            .send()
+            .await
+            .context("GET /api/approvals")?;
+        ensure_ok(resp, "GET /api/approvals")
+            .await?
+            .json::<Vec<ApprovalRequest>>()
+            .await
+            .context("decode GET /api/approvals")
+    }
+
+    /// Creates an approval card in `project_slug` / `channel` via `POST /api/approvals`.
+    ///
+    /// # Errors
+    /// Returns an error on HTTP failure or non-2xx status.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn create_approval(
+        &self,
+        project_slug: &str,
+        channel: &str,
+        kind: ApprovalKind,
+        action_kind: &str,
+        title: &str,
+        target: &str,
+        details: &str,
+        options: &[ApprovalOptionInput],
+    ) -> Result<ApprovalRequest> {
+        let resp = self
+            .http
+            .post(format!("{}/api/approvals", self.base_url))
+            .bearer_auth(&self.token)
+            .json(&json!({
+                "project_slug": project_slug,
+                "channel": channel,
+                "kind": kind,
+                "action_kind": action_kind,
+                "title": title,
+                "target": target,
+                "details": details,
+                "options": options,
+            }))
+            .send()
+            .await
+            .context("POST /api/approvals")?;
+        ensure_ok(resp, "POST /api/approvals")
+            .await?
+            .json::<ApprovalRequest>()
+            .await
+            .context("decode POST /api/approvals")
+    }
+
+    /// Atomically consumes an approved card (`POST /api/approvals/{id}/consume`).
+    ///
+    /// # Errors
+    /// Returns an error on HTTP failure or non-2xx status.
+    pub async fn consume_approval(&self, approval_id: &str) -> Result<ApprovalRequest> {
+        let resp = self
+            .http
+            .post(format!(
+                "{}/api/approvals/{}/consume",
+                self.base_url, approval_id
+            ))
+            .bearer_auth(&self.token)
+            .send()
+            .await
+            .context("POST /api/approvals/{id}/consume")?;
+        ensure_ok(resp, "POST /api/approvals/{id}/consume")
+            .await?
+            .json::<ApprovalRequest>()
+            .await
+            .context("decode POST /api/approvals/{id}/consume")
     }
 
     /// Streams live [`HubEvent`] notifications from `GET /api/events` into `tx` until the stream

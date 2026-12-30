@@ -87,6 +87,8 @@ fn member_project_settings(
         auto_merge: None,
         verify_suites: None,
         task_sync: None,
+        toolchains: settings.toolchains,
+        allowed_commands: settings.allowed_commands,
         updated_at: None,
         updated_by: None,
         local: None,

@@ -10,9 +10,10 @@ use std::time::Duration;
 
 use async_trait::async_trait;
 use bridge_core::{
-    DISPATCHED_PROFILE_HEADER, DISPATCHED_RUN_HEADER, DISPATCHED_SESSION_HEADER,
-    DriverCapabilities, PermissionProfile, RunEventData, RunUsage, SessionCost, UsageLimit,
-    UsdCost, now_utc,
+    DEFAULT_FALLBACK_TOOLCHAINS, DISPATCHED_PROFILE_HEADER, DISPATCHED_RUN_HEADER,
+    DISPATCHED_SESSION_HEADER, DriverCapabilities, PermissionProfile, RunEventData, RunUsage,
+    SessionCost, ToolchainPreset, UsageLimit, UsdCost, extract_approvable_command, now_utc,
+    validate_allowed_command,
 };
 use jiff::Timestamp;
 use serde_json::{Value, json};
@@ -59,6 +60,11 @@ pub const CLAUDE_WORKTREE_EDIT_DISALLOWED_TOOLS: &[&str] = &[
     "Bash(git push * --delete*)",
     "Bash(git push * -d *)",
     "Bash(launchctl:*)",
+    "Bash(xcrun bash:*)",
+    "Bash(xcrun sh:*)",
+    "Bash(xcrun zsh:*)",
+    "Bash(xcrun env:*)",
+    "Bash(xcrun devicectl:*)",
     "Bash(docker compose * up*)",
     "Bash(rm -rf /*)",
     "Read(.env)",
@@ -260,6 +266,11 @@ pub struct DriverTurnRequest {
     pub effort: Option<String>,
     /// Allowed tool patterns (used by `ClaudeDriver`).
     pub allowed_tools: Vec<String>,
+    /// Active project toolchain presets layered into `WorktreeEdit` CLI command allowlists.
+    pub toolchains: Vec<ToolchainPreset>,
+    /// Validated extra project-level and one-time approved command prefixes layered into
+    /// `WorktreeEdit` CLI command allowlists.
+    pub extra_allowed_commands: Vec<String>,
     /// Extra CLI flags.
     pub extra_args: Vec<String>,
     /// Optional shared per-project `CARGO_TARGET_DIR` injected ONLY for `WorktreeEdit` turns
@@ -294,6 +305,9 @@ pub struct DriverTurnOutput {
     pub raw_stdout: String,
     /// Final token/cost usage, when the CLI reports it.
     pub usage: Option<RunUsage>,
+    /// Raw command lines blocked by CLI permission checks during this turn (used to surface
+    /// one-tap "Allow once" / "Allow always" cards in Needs You for safe commands).
+    pub denied_commands: Vec<String>,
 }
 
 /// Pure, inspectable subprocess specification produced before spawning.
@@ -669,18 +683,20 @@ pub fn build_agy_read_only_settings_json(cwd: &Path) -> String {
     build_agy_read_only_settings_json_with_git_dir(cwd, None)
 }
 
-/// Builds an ephemeral, worktree-scoped `agy --settings` JSON payload for `WorktreeEdit` turns.
-/// Confines file reads/writes strictly to the isolated git worktree `cwd` (plus its linked
-/// `.git` common dir and any explicit `extra_rw_dirs` such as a shared `CARGO_TARGET_DIR`),
-/// enables the `bridge-dispatched-edit` MCP server, allows local build/test and `bridge/*` branch
-/// push commands, and hard-denies raw shells (`bash`/`sh`), `cat`, `gh pr merge`, secrets,
-/// main-branch pushes, force-pushes, `launchctl`, and web fetches.
+/// Builds an ephemeral, worktree-scoped `agy --settings` JSON payload for `WorktreeEdit` turns
+/// with explicit project [`ToolchainPreset`]s and validated extra command prefixes. Confines file
+/// reads/writes strictly to the isolated git worktree `cwd` (plus its linked `.git` common dir and
+/// any explicit `extra_rw_dirs`), enables the `bridge-dispatched-edit` MCP server, allows core +
+/// project toolchain/extra commands, and hard-denies raw shells (`bash`/`sh`), `cat`, `gh pr merge`,
+/// secrets, main-branch pushes, force-pushes, `launchctl`, unsafe `xcrun`, and web fetches.
 #[must_use]
-pub fn build_agy_worktree_edit_settings_json_with_extra_dirs(
+pub fn build_agy_worktree_edit_settings_json_with_toolchains(
     cwd: &Path,
     git_common_dir: Option<&Path>,
     _allow_approval_gated_merge: bool,
     extra_rw_dirs: &[&Path],
+    toolchains: &[ToolchainPreset],
+    extra_commands: &[String],
 ) -> String {
     let cwd_str = cwd.to_string_lossy();
     let env_path = cwd.join(".env");
@@ -723,15 +739,6 @@ pub fn build_agy_worktree_edit_settings_json_with_extra_dirs(
         "command(gh pr list)".to_string(),
         "command(gh pr create)".to_string(),
         "command(gh pr edit)".to_string(),
-        "command(cargo)".to_string(),
-        "command(rustfmt)".to_string(),
-        "command(node)".to_string(),
-        "command(npm)".to_string(),
-        "command(npx)".to_string(),
-        "command(pnpm)".to_string(),
-        "command(yarn)".to_string(),
-        "command(tsc)".to_string(),
-        "command(python3)".to_string(),
         "command(scripts/dev.sh)".to_string(),
         "command(scripts/presubmit.py)".to_string(),
         "command(scripts/tasks.py)".to_string(),
@@ -758,6 +765,22 @@ pub fn build_agy_worktree_edit_settings_json_with_extra_dirs(
         "command(mv)".to_string(),
         "command(touch)".to_string(),
     ];
+    for preset in toolchains {
+        for cmd in preset.commands() {
+            let entry = format!("command({cmd})");
+            if !allow.contains(&entry) {
+                allow.push(entry);
+            }
+        }
+    }
+    for raw in extra_commands {
+        if let Ok(valid) = validate_allowed_command(raw) {
+            let entry = format!("command({valid})");
+            if !allow.contains(&entry) {
+                allow.push(entry);
+            }
+        }
+    }
     let mut deny = vec![
         "mcp(bridge/*)".to_string(),
         "mcp(bridge-dispatched/*)".to_string(),
@@ -791,6 +814,11 @@ pub fn build_agy_worktree_edit_settings_json_with_extra_dirs(
         "command(git push --no-verify)".to_string(),
         "command(git push --delete)".to_string(),
         "command(launchctl)".to_string(),
+        "command(xcrun bash)".to_string(),
+        "command(xcrun sh)".to_string(),
+        "command(xcrun zsh)".to_string(),
+        "command(xcrun env)".to_string(),
+        "command(xcrun devicectl)".to_string(),
         "command(rm -rf)".to_string(),
         "read_url(*)".to_string(),
         "execute_url(*)".to_string(),
@@ -835,6 +863,25 @@ pub fn build_agy_worktree_edit_settings_json_with_extra_dirs(
         }
     })
     .to_string()
+}
+
+/// Builds an ephemeral, worktree-scoped `agy --settings` JSON payload for `WorktreeEdit` turns
+/// using the default fallback toolchains (`rust`, `node`, `python`).
+#[must_use]
+pub fn build_agy_worktree_edit_settings_json_with_extra_dirs(
+    cwd: &Path,
+    git_common_dir: Option<&Path>,
+    allow_approval_gated_merge: bool,
+    extra_rw_dirs: &[&Path],
+) -> String {
+    build_agy_worktree_edit_settings_json_with_toolchains(
+        cwd,
+        git_common_dir,
+        allow_approval_gated_merge,
+        extra_rw_dirs,
+        DEFAULT_FALLBACK_TOOLCHAINS,
+        &[],
+    )
 }
 
 /// Builds an ephemeral, worktree-scoped `agy --settings` JSON payload for `WorktreeEdit` turns
@@ -922,6 +969,7 @@ impl AgentDriver for ClaudeDriver {
             summary: parsed.summary,
             raw_stdout: raw,
             usage,
+            denied_commands: parsed.denied_commands,
         })
     }
 }
@@ -1135,22 +1183,7 @@ impl AgentDriver for AgyDriver {
     }
 
     async fn run_turn(&self, req: DriverTurnRequest) -> Result<DriverTurnOutput, DriverError> {
-        let git_common_dir = crate::worktree::resolve_git_common_dir(&req.cwd);
-        let settings_json = match req.permission_profile {
-            PermissionProfile::ReadReviewReply => {
-                build_agy_read_only_settings_json_with_git_dir(&req.cwd, git_common_dir.as_deref())
-            }
-            PermissionProfile::WorktreeEdit => {
-                let extra_rw: Vec<&Path> =
-                    req.shared_cargo_target_dir.as_deref().into_iter().collect();
-                build_agy_worktree_edit_settings_json_with_extra_dirs(
-                    &req.cwd,
-                    git_common_dir.as_deref(),
-                    req.allow_approval_gated_merge,
-                    &extra_rw,
-                )
-            }
-        };
+        let settings_json = build_agy_settings_for_request(&req);
         let mcp_server_name = match req.permission_profile {
             PermissionProfile::ReadReviewReply => "bridge-dispatched",
             PermissionProfile::WorktreeEdit => "bridge-dispatched-edit",
@@ -1164,20 +1197,7 @@ impl AgentDriver for AgyDriver {
             .resume_existing
             .then_some(req.session_id.trim())
             .filter(|s| !s.is_empty());
-        let tailer = self
-            .brain_dir
-            .clone()
-            .or_else(crate::agy_stream::default_agy_brain_dir)
-            .map(|brain| {
-                let fp = crate::agy_stream::prompt_fingerprint(&req.prompt, &req.scope_key);
-                crate::agy_stream::AgyTranscriptTailer::start(
-                    brain,
-                    known_sid,
-                    fp,
-                    req.cwd.clone(),
-                    req.hooks.run_events.clone(),
-                )
-            });
+        let tailer = self.start_tailer(&req, known_sid);
 
         // Do not forward Agy's final JSON stdout to Claude's `stream-json` parser; live events
         // flow through `hooks.run_events` from the transcript tailer.
@@ -1211,6 +1231,24 @@ impl AgentDriver for AgyDriver {
                 .as_deref()
                 .is_none_or(|s| s.trim().is_empty());
         if aborted_on_ask {
+            let tailer_outcome = match tailer {
+                Some(t) => t.finish(confirmed_sid.as_deref()).await,
+                None => crate::agy_stream::AgyTailerOutcome::default(),
+            };
+            let denied_commands =
+                merge_denied_commands(tailer_outcome.denied_commands, parsed.denied_commands);
+            if let Some(paused) = try_pause_for_tool_approval(
+                req.permission_profile,
+                confirmed_sid.clone(),
+                raw.clone(),
+                parsed
+                    .usage
+                    .clone()
+                    .or_else(|| tailer_outcome.usage.clone()),
+                denied_commands,
+            ) {
+                return Ok(paused);
+            }
             let denied_summary = parsed.denied_actions.join("; ");
             return self
                 .run_sandbox_recovery_turn(
@@ -1221,22 +1259,109 @@ impl AgentDriver for AgyDriver {
                     confirmed_sid,
                     known_sid,
                     &cmd_hooks,
-                    tailer,
+                    tailer_outcome.usage,
                 )
                 .await;
         }
 
-        let tailer_usage = match tailer {
+        let tailer_outcome = match tailer {
             Some(t) => t.finish(confirmed_sid.as_deref()).await,
-            None => None,
+            None => crate::agy_stream::AgyTailerOutcome::default(),
         };
+        let denied_commands =
+            merge_denied_commands(tailer_outcome.denied_commands, parsed.denied_commands);
         Ok(DriverTurnOutput {
             session_id: confirmed_sid,
             summary: parsed.summary,
             raw_stdout: raw,
-            usage: parsed.usage.or(tailer_usage),
+            usage: parsed.usage.or(tailer_outcome.usage),
+            denied_commands,
         })
     }
+}
+
+fn build_agy_settings_for_request(req: &DriverTurnRequest) -> String {
+    let git_common_dir = crate::worktree::resolve_git_common_dir(&req.cwd);
+    match req.permission_profile {
+        PermissionProfile::ReadReviewReply => {
+            build_agy_read_only_settings_json_with_git_dir(&req.cwd, git_common_dir.as_deref())
+        }
+        PermissionProfile::WorktreeEdit => {
+            let extra_rw: Vec<&Path> = req.shared_cargo_target_dir.as_deref().into_iter().collect();
+            let toolchains = if req.toolchains.is_empty() {
+                DEFAULT_FALLBACK_TOOLCHAINS
+            } else {
+                req.toolchains.as_slice()
+            };
+            build_agy_worktree_edit_settings_json_with_toolchains(
+                &req.cwd,
+                git_common_dir.as_deref(),
+                req.allow_approval_gated_merge,
+                &extra_rw,
+                toolchains,
+                &req.extra_allowed_commands,
+            )
+        }
+    }
+}
+
+impl AgyDriver {
+    fn start_tailer(
+        &self,
+        req: &DriverTurnRequest,
+        known_sid: Option<&str>,
+    ) -> Option<crate::agy_stream::AgyTranscriptTailer> {
+        let brain = self
+            .brain_dir
+            .clone()
+            .or_else(crate::agy_stream::default_agy_brain_dir)?;
+        let fp = crate::agy_stream::prompt_fingerprint(&req.prompt, &req.scope_key);
+        Some(crate::agy_stream::AgyTranscriptTailer::start(
+            brain,
+            known_sid,
+            fp,
+            req.cwd.clone(),
+            req.hooks.run_events.clone(),
+        ))
+    }
+}
+
+fn merge_denied_commands(mut primary: Vec<String>, extra: Vec<String>) -> Vec<String> {
+    for cmd in extra {
+        if !primary.contains(&cmd) {
+            primary.push(cmd);
+        }
+    }
+    primary
+}
+
+fn try_pause_for_tool_approval(
+    profile: PermissionProfile,
+    session_id: Option<String>,
+    raw_stdout: String,
+    usage: Option<RunUsage>,
+    denied_commands: Vec<String>,
+) -> Option<DriverTurnOutput> {
+    if profile != PermissionProfile::WorktreeEdit {
+        return None;
+    }
+    let approvable: Vec<String> = denied_commands
+        .iter()
+        .filter_map(|cmd| extract_approvable_command(cmd))
+        .collect();
+    if approvable.is_empty() {
+        return None;
+    }
+    Some(DriverTurnOutput {
+        session_id,
+        summary: Some(format!(
+            "Waiting for approval to run: {}",
+            approvable.join(", ")
+        )),
+        raw_stdout,
+        usage,
+        denied_commands,
+    })
 }
 
 impl AgyDriver {
@@ -1248,14 +1373,11 @@ impl AgyDriver {
         mcp_server_name: &str,
         denied_summary: &str,
         confirmed_sid: Option<String>,
-        known_sid: Option<&str>,
+        _known_sid: Option<&str>,
         cmd_hooks: &TurnHooks,
-        tailer: Option<crate::agy_stream::AgyTranscriptTailer>,
+        prior_usage: Option<RunUsage>,
     ) -> Result<DriverTurnOutput, DriverError> {
         let Some(ref sid) = confirmed_sid else {
-            if let Some(t) = tailer {
-                let _ = t.finish(known_sid).await;
-            }
             return Err(DriverError::NonZeroExit {
                 code: Some(0),
                 stderr: format!("agy turn aborted on denied_actions: {denied_summary}"),
@@ -1274,21 +1396,9 @@ impl AgyDriver {
         );
         let rec_spec = self.build_command_spec(&recovery_req, settings_path)?;
         let rec_raw =
-            match execute_command_spec_with_hooks(&rec_spec, req.timeout_secs, cmd_hooks).await {
-                Ok(raw) => raw,
-                Err(err) => {
-                    if let Some(t) = tailer {
-                        let _ = t.finish(Some(sid.as_str())).await;
-                    }
-                    return Err(err);
-                }
-            };
+            execute_command_spec_with_hooks(&rec_spec, req.timeout_secs, cmd_hooks).await?;
         let rec_parsed = parse_cli_json_output(&rec_raw);
         let rec_sid = rec_parsed.session_id.or(confirmed_sid);
-        let tailer_usage = match tailer {
-            Some(t) => t.finish(rec_sid.as_deref()).await,
-            None => None,
-        };
         let still_aborted = !rec_parsed.denied_actions.is_empty()
             && rec_parsed
                 .summary
@@ -1307,7 +1417,8 @@ impl AgyDriver {
             session_id: rec_sid,
             summary: rec_parsed.summary,
             raw_stdout: rec_raw,
-            usage: rec_parsed.usage.or(tailer_usage),
+            usage: rec_parsed.usage.or(prior_usage),
+            denied_commands: rec_parsed.denied_commands,
         })
     }
 }
@@ -1422,6 +1533,7 @@ impl AgentDriver for MockDriver {
                 cost_is_per_turn: true,
                 session_cost: None,
             }),
+            denied_commands: Vec::new(),
         })
     }
 }
@@ -1465,6 +1577,8 @@ pub struct ParsedCliOutput {
     pub summary: Option<String>,
     /// Concise descriptions of any `denied_actions` reported by the CLI (e.g. `agy` headless `Ask` aborts).
     pub denied_actions: Vec<String>,
+    /// Raw shell commands reported in `permission_denials` / `denied_actions` by the CLI.
+    pub denied_commands: Vec<String>,
     /// Token/cost usage from the final result document, when present.
     pub usage: Option<RunUsage>,
 }
@@ -1503,6 +1617,7 @@ pub fn parse_cli_json_output(raw_stdout: &str) -> ParsedCliOutput {
             session_id: None,
             summary: None,
             denied_actions: Vec::new(),
+            denied_commands: Vec::new(),
             usage: None,
         };
     }
@@ -1521,6 +1636,7 @@ pub fn parse_cli_json_output(raw_stdout: &str) -> ParsedCliOutput {
             session_id: None,
             summary: (!excerpt.is_empty()).then_some(excerpt),
             denied_actions: Vec::new(),
+            denied_commands: Vec::new(),
             usage: None,
         };
     };
@@ -1587,12 +1703,57 @@ pub fn parse_cli_json_output(raw_stdout: &str) -> ParsedCliOutput {
                 .collect()
         });
 
+    let denied_commands = extract_denied_commands_from_json(&val);
+
     ParsedCliOutput {
         session_id,
         summary,
         denied_actions,
+        denied_commands,
         usage: usage_from_result(&val),
     }
+}
+
+fn extract_denied_commands_from_json(val: &Value) -> Vec<String> {
+    let mut denied_commands = Vec::new();
+    if let Some(items) = val.get("denied_actions").and_then(Value::as_array) {
+        for entry in items {
+            if let Some(cmd) = entry
+                .get("command")
+                .or_else(|| entry.get("tool_input").and_then(|ti| ti.get("command")))
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                && !denied_commands.iter().any(|existing| existing == cmd)
+            {
+                denied_commands.push(cmd.to_string());
+            }
+        }
+    }
+    if let Some(items) = val.get("permission_denials").and_then(Value::as_array) {
+        for entry in items {
+            let is_bash = entry
+                .get("tool_name")
+                .or_else(|| entry.get("tool"))
+                .and_then(Value::as_str)
+                .is_none_or(|t| {
+                    t.eq_ignore_ascii_case("bash") || t.eq_ignore_ascii_case("run_command")
+                });
+            if is_bash
+                && let Some(cmd) = entry
+                    .get("tool_input")
+                    .and_then(|ti| ti.get("command").or_else(|| ti.get("CommandLine")))
+                    .or_else(|| entry.get("command"))
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                && !denied_commands.iter().any(|existing| existing == cmd)
+            {
+                denied_commands.push(cmd.to_string());
+            }
+        }
+    }
+    denied_commands
 }
 
 async fn read_bounded<R: tokio::io::AsyncRead + Unpin>(mut reader: R) -> String {
@@ -2235,6 +2396,8 @@ mod claude_cost_tests {
             model: None,
             effort: None,
             allowed_tools: Vec::new(),
+            toolchains: Vec::new(),
+            extra_allowed_commands: Vec::new(),
             extra_args: Vec::new(),
             shared_cargo_target_dir: None,
             hooks: TurnHooks {

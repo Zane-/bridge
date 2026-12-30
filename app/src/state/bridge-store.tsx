@@ -2665,10 +2665,23 @@ export function BridgeStoreProvider({ children }: { children: React.ReactNode })
       try {
         const res = await api.decideApproval(id, decisionOrInput, note);
         applyHubEvent({ type: 'approval_updated', data: res.approval });
+        if (res.applied_project_settings) {
+          void api
+            .listProjectDispatchSettings()
+            .then((rows) => {
+              if (rows) setProjectDispatchSettings(rows);
+            })
+            .catch(() => {});
+        }
         if (Platform.OS === 'ios') {
           void Haptics.notificationAsync(Haptics.NotificationFeedbackType.Success);
         }
-        showToast(`Decision recorded: ${res.approval.decision ?? res.approval.state}`, 'success');
+        showToast(
+          res.applied_project_settings
+            ? 'Saved to project settings · resuming agent'
+            : `Decision recorded: ${res.approval.decision ?? res.approval.state}`,
+          'success',
+        );
         return res.approval;
       } catch (err) {
         // Reconcile immediately if the card was already decided/expired elsewhere.

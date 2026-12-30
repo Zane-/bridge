@@ -1773,3 +1773,127 @@ async fn thread_wake_mode_defaults_to_direct_mentions_and_is_admin_controlled() 
     let back_json: Value = back_resp.json().await.unwrap();
     assert_eq!(back_json["wake_mode"], "direct_mentions");
 }
+
+async fn create_tool_approval_card(
+    srv: &TestServer,
+    token: &str,
+    target: &str,
+    allow_always_label: &str,
+) -> anyhow::Result<String> {
+    let card = srv
+        .post_expect_json(
+            "/api/approvals",
+            Some(token),
+            json!({
+                "project_slug": "iosapp",
+                "channel": "general",
+                "kind": "approval",
+                "action_kind": "tool_command",
+                "title": format!("Allow `{target}` in iOS App?"),
+                "target": target,
+                "details": format!("Tried to run `{target}`"),
+                "options": [
+                    { "label": allow_always_label, "approves": true },
+                    { "label": "Allow once", "approves": true },
+                    { "label": "Deny", "approves": false }
+                ]
+            }),
+            StatusCode::OK,
+        )
+        .await?;
+    card["id"]
+        .as_str()
+        .map(ToOwned::to_owned)
+        .ok_or_else(|| anyhow::anyhow!("missing approval id"))
+}
+
+#[tokio::test]
+async fn tool_command_approval_cards_apply_to_project_settings_and_stay_one_time_on_once() {
+    let srv = TestServer::spawn(AuthConfig::fail_closed(), vec![])
+        .await
+        .unwrap();
+    let (_, admin_tok) = srv
+        .mint_token("owner-admin", AgentRole::Admin)
+        .await
+        .unwrap();
+    let (_, agent_tok) = srv
+        .mint_token("worker-bot", AgentRole::Agent)
+        .await
+        .unwrap();
+
+    srv.post_expect_json(
+        "/api/projects",
+        Some(&admin_tok),
+        json!({ "slug": "iosapp", "name": "iOS App" }),
+        StatusCode::OK,
+    )
+    .await
+    .unwrap();
+
+    // 1. "Allow always (Swift / iOS)" enables the SwiftIos preset in ProjectDispatchSettings.
+    let swift_id =
+        create_tool_approval_card(&srv, &agent_tok, "swiftc", "Allow always (Swift / iOS)")
+            .await
+            .unwrap();
+    let decided_swift = srv
+        .post_expect_json(
+            &format!("/api/approvals/{swift_id}/decide"),
+            Some(&admin_tok),
+            json!({ "decision": "Allow always (Swift / iOS)" }),
+            StatusCode::OK,
+        )
+        .await
+        .unwrap();
+    assert_eq!(decided_swift["applied_project_settings"], true);
+
+    // 2. "Allow always" for a custom safe tool appends to `allowed_commands`.
+    let just_id = create_tool_approval_card(&srv, &agent_tok, "just", "Allow always")
+        .await
+        .unwrap();
+    let decided_just = srv
+        .post_expect_json(
+            &format!("/api/approvals/{just_id}/decide"),
+            Some(&admin_tok),
+            json!({ "decision": "Allow always" }),
+            StatusCode::OK,
+        )
+        .await
+        .unwrap();
+    assert_eq!(decided_just["applied_project_settings"], true);
+
+    // 3. "Allow once" does NOT mutate project settings and leaves the card unconsumed for 1 turn.
+    let cmake_id = create_tool_approval_card(&srv, &agent_tok, "cmake", "Allow always")
+        .await
+        .unwrap();
+    let decided_cmake = srv
+        .post_expect_json(
+            &format!("/api/approvals/{cmake_id}/decide"),
+            Some(&admin_tok),
+            json!({ "decision": "Allow once" }),
+            StatusCode::OK,
+        )
+        .await
+        .unwrap();
+    assert_eq!(decided_cmake["applied_project_settings"], false);
+    assert!(decided_cmake["approval"]["used_at"].is_null());
+
+    // Verify stored ProjectDispatchSettings reflects swift_ios + ["just"] and NOT "cmake".
+    let rows = srv
+        .get_json("/api/dispatch/projects", Some(&admin_tok))
+        .await
+        .unwrap();
+    let ios_row = rows
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|r| r["project_slug"] == "iosapp")
+        .expect("iosapp settings row");
+    let toolchains: Vec<&str> = ios_row["toolchains"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|v| v.as_str())
+        .collect();
+    assert!(toolchains.contains(&"swift_ios"), "{toolchains:?}");
+    assert_eq!(ios_row["allowed_commands"], json!(["just"]));
+}

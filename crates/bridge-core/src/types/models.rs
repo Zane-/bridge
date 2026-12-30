@@ -103,6 +103,14 @@ pub struct ProjectDispatchSettings {
     /// Per-agent, per-phase model and effort overrides (`agent_id` -> `{ default, plan, implement, review }`).
     #[serde(default)]
     pub model_overrides: Option<BTreeMap<String, AgentPhaseModelOverrides>>,
+    /// Per-project toolchain presets allowed in `worktree_edit` turns (`None` = inherit
+    /// `dispatch.toml` or auto-detect from the project's local repository).
+    #[serde(default)]
+    pub toolchains: Option<Vec<crate::toolchains::ToolchainPreset>>,
+    /// Additional validated command prefixes allowed in `worktree_edit` turns on this project
+    /// (e.g. `"just"`, `"cmake"`, or commands approved via "Allow always" cards).
+    #[serde(default)]
+    pub allowed_commands: Option<Vec<String>>,
     /// RFC 3339 UTC timestamp of the last update.
     #[serde(default)]
     pub updated_at: Option<String>,
@@ -126,6 +134,12 @@ pub struct LocalProjectDispatch {
     /// `[projects.<slug>] lead_agent`.
     #[serde(default)]
     pub lead_agent: Option<String>,
+    /// `[projects.<slug>] toolchains` override in `dispatch.toml`, if set.
+    #[serde(default)]
+    pub toolchains: Option<Vec<crate::toolchains::ToolchainPreset>>,
+    /// Toolchains auto-detected from `[projects.<slug>] cwd` on the Hub machine.
+    #[serde(default)]
+    pub detected_toolchains: Vec<crate::toolchains::ToolchainPreset>,
 }
 
 /// Registered agent presence and capability metadata.

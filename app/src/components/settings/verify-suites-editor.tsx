@@ -13,41 +13,166 @@ import { Badge } from '@/components/badge';
 import { BridgeLoader } from '@/components/bridge-loader';
 import { Icon } from '@/components/icon';
 import { radius, spacing, typography, useAppTheme } from '@/theme';
-import type { VerifySuite } from '@/types/bridge';
+import type { ToolchainPreset, VerifySuite } from '@/types/bridge';
 
 import { SettingsSectionCard } from './settings-primitives';
 
 const SUITE_NAME_RE = /^[a-z0-9_-]{1,32}$/;
 
-const PRESET_SUITES: VerifySuite[] = [
-  {
-    name: 'rust',
-    command: ['cargo', 'test', '--workspace'],
-    timeout_secs: 1800,
-    required: true,
-    env: {},
-    link_paths: [],
-  },
-  {
-    name: 'clippy',
-    command: ['cargo', 'clippy', '--workspace', '--all-targets', '--', '-D', 'warnings'],
-    timeout_secs: 900,
-    required: true,
-    env: {},
-    link_paths: [],
-  },
-  {
-    name: 'app-typecheck',
-    // Calls tsc directly so a commit can't redefine the check in package.json.
-    command: ['node', 'app/node_modules/typescript/bin/tsc', '--noEmit', '--pretty', 'false', '-p', 'app'],
-    timeout_secs: 600,
-    required: true,
-    env: {},
-    link_paths: [],
-    paths: ['app/**'],
-    npm_dirs: ['app'],
-  },
-];
+interface SuitePresetEntry {
+  toolchain: ToolchainPreset;
+  label: string;
+  /** When true, opens the form pre-filled so the admin can confirm scheme/simulator names before saving. */
+  prefillForm?: boolean;
+  suite: VerifySuite;
+}
+
+function buildPresetSuites(projectName?: string): SuitePresetEntry[] {
+  const cleanName = (projectName ?? '').trim().replace(/[^A-Za-z0-9_-]/g, '') || 'App';
+  return [
+    {
+      toolchain: 'swift_ios',
+      label: `ios-build (${cleanName} Simulator)`,
+      prefillForm: true,
+      suite: {
+        name: 'ios-build',
+        command: [
+          'xcodebuild',
+          '-project',
+          `${cleanName}.xcodeproj`,
+          '-scheme',
+          cleanName,
+          '-destination',
+          'platform=iOS Simulator,name=iPhone 17',
+          '-derivedDataPath',
+          '.bridge-derived',
+          'build',
+        ],
+        timeout_secs: 900,
+        required: true,
+        env: {},
+        link_paths: [],
+      },
+    },
+    {
+      toolchain: 'swift_ios',
+      label: `ios-test (${cleanName}Kit Simulator)`,
+      prefillForm: true,
+      suite: {
+        name: 'ios-test',
+        command: [
+          'xcodebuild',
+          '-project',
+          `${cleanName}.xcodeproj`,
+          '-scheme',
+          `${cleanName}Kit`,
+          '-destination',
+          'platform=iOS Simulator,name=iPhone 17',
+          '-derivedDataPath',
+          '.bridge-derived',
+          'test',
+        ],
+        timeout_secs: 900,
+        required: true,
+        env: {},
+        link_paths: [],
+      },
+    },
+    {
+      toolchain: 'swift_ios',
+      label: 'swift-test: swift test',
+      suite: {
+        name: 'swift-test',
+        command: ['swift', 'test'],
+        timeout_secs: 900,
+        required: true,
+        env: {},
+        link_paths: [],
+      },
+    },
+    {
+      toolchain: 'rust',
+      label: 'rust: cargo test',
+      suite: {
+        name: 'rust',
+        command: ['cargo', 'test', '--workspace'],
+        timeout_secs: 1800,
+        required: true,
+        env: {},
+        link_paths: [],
+      },
+    },
+    {
+      toolchain: 'rust',
+      label: 'clippy: cargo clippy',
+      suite: {
+        name: 'clippy',
+        command: ['cargo', 'clippy', '--workspace', '--all-targets', '--', '-D', 'warnings'],
+        timeout_secs: 900,
+        required: true,
+        env: {},
+        link_paths: [],
+      },
+    },
+    {
+      toolchain: 'node',
+      label: 'app-typecheck: tsc',
+      suite: {
+        name: 'app-typecheck',
+        // Calls tsc directly so a commit can't redefine the check in package.json.
+        command: ['node', 'app/node_modules/typescript/bin/tsc', '--noEmit', '--pretty', 'false', '-p', 'app'],
+        timeout_secs: 600,
+        required: true,
+        env: {},
+        link_paths: [],
+        paths: ['app/**'],
+        npm_dirs: ['app'],
+      },
+    },
+    {
+      toolchain: 'node',
+      label: 'npm-test: npm test',
+      suite: {
+        name: 'npm-test',
+        command: ['npm', 'test'],
+        timeout_secs: 600,
+        required: true,
+        env: {},
+        link_paths: [],
+      },
+    },
+    {
+      toolchain: 'python',
+      label: 'pytest: pytest',
+      suite: {
+        name: 'pytest',
+        command: ['pytest'],
+        timeout_secs: 600,
+        required: true,
+        env: {},
+        link_paths: [],
+      },
+    },
+    {
+      toolchain: 'go',
+      label: 'go-test: go test ./...',
+      suite: {
+        name: 'go-test',
+        command: ['go', 'test', './...'],
+        timeout_secs: 600,
+        required: true,
+        env: {},
+        link_paths: [],
+      },
+    },
+  ];
+}
+
+function formatCommandArgv(argv: string[]): string {
+  return argv
+    .map((arg) => (/[\s"']/.test(arg) ? `"${arg.replace(/"/g, '\\"')}"` : arg))
+    .join(' ');
+}
 
 /**
  * Splits a command string into argv tokens (no shell execution — supports basic single/double quotes).
@@ -83,20 +208,27 @@ export function parseCommandArgv(input: string): string[] {
 
 export function VerifySuitesEditor({
   suites,
+  projectName,
+  activeToolchains,
   isAdmin,
   saving,
   onSaveSuites,
 }: {
   suites: VerifySuite[];
+  projectName?: string;
+  activeToolchains?: ToolchainPreset[];
   isAdmin: boolean;
   saving: boolean;
   onSaveSuites: (next: VerifySuite[] | null) => Promise<boolean>;
 }) {
   const { colors } = useAppTheme();
   const [adding, setAdding] = useState(false);
+  const [editingOriginalName, setEditingOriginalName] = useState<string | null>(null);
+  const [showAllPresets, setShowAllPresets] = useState(false);
   const [name, setName] = useState('');
   const [commandText, setCommandText] = useState('');
   const [timeoutText, setTimeoutText] = useState('900');
+  const [pathsText, setPathsText] = useState('');
   const [linkPathsText, setLinkPathsText] = useState('');
   const [required, setRequired] = useState(true);
   const [formError, setFormError] = useState<string | null>(null);
@@ -106,10 +238,24 @@ export function VerifySuitesEditor({
     [suites],
   );
 
-  const availablePresets = useMemo(
-    () => PRESET_SUITES.filter((p) => !existingNames.has(p.name)),
-    [existingNames],
+  const allPresets = useMemo(() => buildPresetSuites(projectName), [projectName]);
+  const toolchainSet = useMemo(
+    () => new Set<ToolchainPreset>(activeToolchains ?? []),
+    [activeToolchains],
   );
+
+  const availablePresets = useMemo(() => {
+    const unused = allPresets.filter((p) => !existingNames.has(p.suite.name));
+    if (showAllPresets || toolchainSet.size === 0) return unused;
+    const matched = unused.filter((p) => toolchainSet.has(p.toolchain));
+    return matched.length > 0 ? matched : unused;
+  }, [allPresets, existingNames, showAllPresets, toolchainSet]);
+
+  const hiddenPresetCount = useMemo(() => {
+    if (showAllPresets || toolchainSet.size === 0) return 0;
+    const unused = allPresets.filter((p) => !existingNames.has(p.suite.name));
+    return Math.max(0, unused.length - availablePresets.length);
+  }, [allPresets, existingNames, availablePresets.length, showAllPresets, toolchainSet.size]);
 
   const triggerHaptic = () => {
     if (Platform.OS !== 'web') {
@@ -117,10 +263,38 @@ export function VerifySuitesEditor({
     }
   };
 
-  const handleAddPreset = async (preset: VerifySuite) => {
+  const resetForm = () => {
+    setName('');
+    setCommandText('');
+    setTimeoutText('900');
+    setPathsText('');
+    setLinkPathsText('');
+    setRequired(true);
+    setEditingOriginalName(null);
+    setFormError(null);
+    setAdding(false);
+  };
+
+  const openEditorWithSuite = (suite: VerifySuite, originalName: string | null) => {
+    setEditingOriginalName(originalName);
+    setName(suite.name);
+    setCommandText(formatCommandArgv(suite.command));
+    setTimeoutText(String(suite.timeout_secs ?? 900));
+    setPathsText((suite.paths ?? []).join(', '));
+    setLinkPathsText((suite.link_paths ?? []).join(', '));
+    setRequired(suite.required);
+    setFormError(null);
+    setAdding(true);
+  };
+
+  const handleAddPreset = async (entry: SuitePresetEntry) => {
     if (!isAdmin || saving || suites.length >= 8) return;
     triggerHaptic();
-    await onSaveSuites([...suites, preset]);
+    if (entry.prefillForm) {
+      openEditorWithSuite(entry.suite, null);
+      return;
+    }
+    await onSaveSuites([...suites, entry.suite]);
   };
 
   const handleToggleRequired = async (suiteName: string) => {
@@ -146,7 +320,9 @@ export function VerifySuitesEditor({
       setFormError('Suite name must be 1–32 chars matching a-z, 0-9, -, or _.');
       return;
     }
-    if (existingNames.has(cleanName)) {
+    const isRenamingExisting =
+      editingOriginalName !== null && editingOriginalName.toLowerCase() === cleanName;
+    if (!isRenamingExisting && existingNames.has(cleanName)) {
       setFormError(`A suite named "${cleanName}" already exists.`);
       return;
     }
@@ -165,6 +341,23 @@ export function VerifySuitesEditor({
       }
       timeoutSecs = parsed;
     }
+    const pathFilters = pathsText
+      .split(',')
+      .map((p) => p.trim())
+      .filter(Boolean);
+    for (const filter of pathFilters) {
+      const base = filter.endsWith('/**') ? filter.slice(0, -3) : filter;
+      if (
+        !base ||
+        base.startsWith('/') ||
+        base.includes('\\') ||
+        base.includes('*') ||
+        base.split('/').some((seg) => seg === '.' || seg === '..' || !seg)
+      ) {
+        setFormError(`Invalid path filter "${filter}" — use a relative file or "dir/**".`);
+        return;
+      }
+    }
     const linkPaths = linkPathsText
       .split(',')
       .map((p) => p.trim())
@@ -178,22 +371,25 @@ export function VerifySuitesEditor({
 
     setFormError(null);
     triggerHaptic();
+    const existing = editingOriginalName
+      ? suites.find((s) => s.name === editingOriginalName)
+      : undefined;
     const nextSuite: VerifySuite = {
       name: cleanName,
       command: argv,
       timeout_secs: timeoutSecs,
       required,
-      env: {},
+      env: existing?.env ?? {},
       link_paths: linkPaths,
+      ...(pathFilters.length > 0 ? { paths: pathFilters } : {}),
+      ...(existing?.npm_dirs && existing.npm_dirs.length > 0 ? { npm_dirs: existing.npm_dirs } : {}),
     };
-    const saved = await onSaveSuites([...suites, nextSuite]);
+    const nextList = editingOriginalName
+      ? suites.map((s) => (s.name === editingOriginalName ? nextSuite : s))
+      : [...suites, nextSuite];
+    const saved = await onSaveSuites(nextList);
     if (saved) {
-      setName('');
-      setCommandText('');
-      setTimeoutText('900');
-      setLinkPathsText('');
-      setRequired(true);
-      setAdding(false);
+      resetForm();
     }
   };
 
@@ -298,6 +494,21 @@ export function VerifySuitesEditor({
                     </Pressable>
                     <Pressable
                       accessibilityRole="button"
+                      accessibilityLabel={`Edit suite ${suite.name}`}
+                      disabled={saving}
+                      onPress={() => {
+                        triggerHaptic();
+                        openEditorWithSuite(suite, suite.name);
+                      }}
+                      style={({ pressed }) => ({
+                        padding: 4,
+                        opacity: saving ? 0.5 : pressed ? 0.7 : 1,
+                      })}
+                    >
+                      <Icon name="edit" size={14} color={colors.textSecondary} />
+                    </Pressable>
+                    <Pressable
+                      accessibilityRole="button"
                       accessibilityLabel={`Remove suite ${suite.name}`}
                       disabled={saving}
                       onPress={() => void handleRemoveSuite(suite.name)}
@@ -338,21 +549,40 @@ export function VerifySuitesEditor({
         </View>
       ) : null}
 
-      {/* Admin quick-add presets + custom form */}
-      {isAdmin && suites.length < 8 ? (
+      {/* Admin quick-add presets + custom/edit form */}
+      {isAdmin && (suites.length < 8 || editingOriginalName !== null) ? (
         <View style={{ gap: spacing.sm, paddingTop: 2 }}>
-          {availablePresets.length > 0 ? (
+          {availablePresets.length > 0 && suites.length < 8 ? (
             <View style={{ gap: 6 }}>
-              <Text style={[typography.caption, { color: colors.textMuted, fontWeight: '600' }]}>
-                QUICK ADD PRESET
-              </Text>
-              <View style={{ flexDirection: 'row', flexWrap: 'wrap', gap: spacing.xs }}>
-                {availablePresets.map((preset) => (
+              <View
+                style={{
+                  flexDirection: 'row',
+                  alignItems: 'center',
+                  justifyContent: 'space-between',
+                  gap: spacing.xs,
+                }}
+              >
+                <Text style={[typography.caption, { color: colors.textMuted, fontWeight: '600' }]}>
+                  QUICK ADD PRESET
+                </Text>
+                {hiddenPresetCount > 0 || showAllPresets ? (
                   <Pressable
-                    key={preset.name}
+                    accessibilityRole="button"
+                    onPress={() => setShowAllPresets((prev) => !prev)}
+                  >
+                    <Text style={[typography.caption, { color: colors.accent, fontWeight: '600' }]}>
+                      {showAllPresets ? 'Match toolchains' : `Show all (+${hiddenPresetCount})`}
+                    </Text>
+                  </Pressable>
+                ) : null}
+              </View>
+              <View style={{ flexDirection: 'row', flexWrap: 'wrap', gap: spacing.xs }}>
+                {availablePresets.map((entry) => (
+                  <Pressable
+                    key={entry.suite.name}
                     accessibilityRole="button"
                     disabled={saving}
-                    onPress={() => void handleAddPreset(preset)}
+                    onPress={() => void handleAddPreset(entry)}
                     style={({ pressed }) => ({
                       flexDirection: 'row',
                       alignItems: 'center',
@@ -366,9 +596,9 @@ export function VerifySuitesEditor({
                       opacity: saving ? 0.5 : pressed ? 0.78 : 1,
                     })}
                   >
-                    <Icon name="plus" size={12} color={colors.accent} />
+                    <Icon name={entry.prefillForm ? 'edit' : 'plus'} size={12} color={colors.accent} />
                     <Text style={[typography.caption, { color: colors.accent, fontWeight: '700' }]}>
-                      {`${preset.name}: ${preset.command[0]} ${preset.command[1] ?? ''}`.trim()}
+                      {entry.label}
                     </Text>
                   </Pressable>
                 ))}
@@ -381,6 +611,7 @@ export function VerifySuitesEditor({
               accessibilityRole="button"
               disabled={saving}
               onPress={() => {
+                setEditingOriginalName(null);
                 setFormError(null);
                 setAdding(true);
               }}
@@ -415,7 +646,7 @@ export function VerifySuitesEditor({
               }}
             >
               <Text style={[typography.caption, { color: colors.accent, fontWeight: '700' }]}>
-                NEW VERIFICATION SUITE
+                {editingOriginalName ? `EDIT SUITE · ${editingOriginalName}` : 'NEW VERIFICATION SUITE'}
               </Text>
 
               <View style={{ flexDirection: 'row', gap: spacing.sm, flexWrap: 'wrap' }}>
@@ -452,6 +683,21 @@ export function VerifySuitesEditor({
                   value={commandText}
                   onChangeText={setCommandText}
                   placeholder="cargo test --workspace"
+                  placeholderTextColor={colors.textMuted}
+                  autoCapitalize="none"
+                  autoCorrect={false}
+                  style={[typography.mono, inputStyle]}
+                />
+              </View>
+
+              <View style={{ gap: 4 }}>
+                <Text style={[typography.caption, { color: colors.textMuted }]}>
+                  Only run when these paths change (optional, comma-separated)
+                </Text>
+                <BridgeTextInput
+                  value={pathsText}
+                  onChangeText={setPathsText}
+                  placeholder="e.g. app/**, core/**"
                   placeholderTextColor={colors.textMuted}
                   autoCapitalize="none"
                   autoCorrect={false}
@@ -508,10 +754,7 @@ export function VerifySuitesEditor({
                 <Pressable
                   accessibilityRole="button"
                   disabled={saving}
-                  onPress={() => {
-                    setAdding(false);
-                    setFormError(null);
-                  }}
+                  onPress={resetForm}
                   style={{
                     paddingHorizontal: spacing.md,
                     paddingVertical: 7,

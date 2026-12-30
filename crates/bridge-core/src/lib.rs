@@ -23,6 +23,7 @@ pub mod skill;
 pub mod store;
 pub mod task_sync;
 pub mod time;
+pub mod toolchains;
 pub mod turn_reason;
 pub mod types;
 pub mod usage_limit;
@@ -143,6 +144,13 @@ pub use task_sync::{
 pub use time::{
     format_timestamp, is_expired, now_rfc3339, now_utc, parse_timestamp, rfc3339_after_secs,
     rfc3339_after_secs_from, start_of_utc_day, utc_date_key,
+};
+pub use toolchains::{
+    DEFAULT_FALLBACK_TOOLCHAINS, MAX_ALLOWED_COMMAND_CHARS, MAX_PROJECT_ALLOWED_COMMANDS,
+    TOOL_APPROVAL_ALLOW_ALWAYS_PREFIX, TOOL_APPROVAL_ALLOW_ONCE, TOOL_APPROVAL_DENY,
+    TOOL_COMMAND_APPROVAL_ACTION_KIND, ToolchainPreset, detect_toolchains_in_dir,
+    extract_approvable_command, normalize_allowed_commands, normalize_toolchains,
+    validate_allowed_command,
 };
 pub use turn_reason::{TurnReason, TurnReasonStats, TurnTrigger};
 pub use types::{

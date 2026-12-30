@@ -407,6 +407,18 @@ async fn creating_project_auto_enrolls_dispatch_config_and_reloads_live() -> Res
             .contains_key("agent-proj")
     );
 
+    // Seed a pre-existing DB agent override (mimicking an existing Hub) so we prove enrollment
+    // updates stale dispatch_agent_settings rows alongside dispatch.toml.
+    let seeded = f
+        .server
+        .patch_json(
+            "/api/dispatch/agents/neon-mac",
+            Some(&f.admin_tok),
+            json!({ "allowed_projects": ["penny"] }),
+        )
+        .await?;
+    assert_eq!(seeded.status(), StatusCode::OK);
+
     // 3. Human admin creating a brand-new project with a local checkout dir enrolls it live.
     let resp = f
         .server
@@ -432,11 +444,31 @@ async fn creating_project_auto_enrolls_dispatch_config_and_reloads_live() -> Res
         live_cfg.agents.iter().all(|a| a.allows_project("atlas")),
         "every configured agent must allow the newly created project"
     );
+    let agent_rows = f
+        .server
+        .get_json("/api/dispatch/agents", Some(&f.admin_tok))
+        .await?;
+    let neon_projects: Vec<&str> = agent_rows
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|r| r["agent_id"] == "neon-mac")
+        .unwrap()["allowed_projects"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(Value::as_str)
+        .collect();
+    assert!(
+        neon_projects.contains(&"atlas"),
+        "stale dispatch_agent_settings override must be updated on enroll: {neon_projects:?}"
+    );
     let disk_cfg =
         DispatchConfig::from_toml_str(&std::fs::read_to_string(f.dir.join("dispatch.toml"))?)?;
     assert!(disk_cfg.projects.contains_key("atlas"));
 
-    // 4. Updating an existing project after manually removing it does NOT re-enroll it.
+    // 4. Updating dispatch.toml via PUT /api/dispatch/config syncs changed allowed_projects to DB,
+    // and updating an existing project after manually removing it does NOT re-enroll it.
     let reset = f
         .server
         .client
@@ -447,6 +479,48 @@ async fn creating_project_auto_enrolls_dispatch_config_and_reloads_live() -> Res
         .await?;
     assert_eq!(reset.status(), StatusCode::OK);
     assert!(!f.reloader.current_config().projects.contains_key("atlas"));
+    let agent_rows_after_reset = f
+        .server
+        .get_json("/api/dispatch/agents", Some(&f.admin_tok))
+        .await?;
+    let neon_after_reset = &agent_rows_after_reset
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|r| r["agent_id"] == "neon-mac")
+        .unwrap()["allowed_projects"];
+    assert_eq!(neon_after_reset, &json!(["penny"]));
+
+    // 5. Explicitly allowing an agent in PATCH /api/dispatch/projects/{slug} adds slug to its
+    // agent-level allowed_projects so both layers stay consistent.
+    let proj_allow = f
+        .server
+        .patch_json(
+            "/api/dispatch/projects/atlas",
+            Some(&f.admin_tok),
+            json!({ "allowed_agents": ["neon-mac"] }),
+        )
+        .await?;
+    assert_eq!(proj_allow.status(), StatusCode::OK);
+    let agent_rows_after_proj = f
+        .server
+        .get_json("/api/dispatch/agents", Some(&f.admin_tok))
+        .await?;
+    let neon_after_proj: Vec<&str> = agent_rows_after_proj
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|r| r["agent_id"] == "neon-mac")
+        .unwrap()["allowed_projects"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(Value::as_str)
+        .collect();
+    assert!(
+        neon_after_proj.contains(&"atlas"),
+        "project allowed_agents must sync agent allowed_projects: {neon_after_proj:?}"
+    );
 
     let resp = f
         .server

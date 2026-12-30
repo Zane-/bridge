@@ -8,13 +8,16 @@
 //!   atomically renamed from a per-request `0600` temp file on Unix.
 //! - Token file contents are never read back into any API response or error payload.
 
+use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use axum::Json;
 use axum::extract::{Extension, State};
-use bridge_core::BridgeError;
-use bridge_dispatch::{ConfigError, DispatchConfig, starter_config_toml, validate_token_files};
+use bridge_core::{AgentDispatchSettings, BridgeError};
+use bridge_dispatch::{
+    AgentDispatchConfig, ConfigError, DispatchConfig, starter_config_toml, validate_token_files,
+};
 use bridge_mcp::McpCaller;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -211,11 +214,20 @@ pub async fn save_dispatch_config(
         })?;
     }
 
+    let prev_parsed = DispatchConfig::from_toml_str(&current_disk).ok();
+
     let normalized = normalize_trailing_newline(&body.content);
     write_toml_atomically(&path, &normalized)?;
 
     state.dispatch_baseline.apply_dispatch_config(&parsed);
     seed_dispatch_agent_settings(&state.store, &parsed.agents).await;
+    sync_changed_agent_allowed_projects(
+        &state.store,
+        prev_parsed.as_ref(),
+        &parsed,
+        &caller.agent_id,
+    )
+    .await;
 
     let (reloaded, restart_required, reload_note) = apply_live_reload(&state, &parsed);
     let sha256 = sha256_hex(&normalized);
@@ -281,6 +293,15 @@ pub(crate) async fn enroll_new_project_in_dispatch(
     let current = std::fs::read_to_string(&path)
         .map_err(|err| format!("failed to read '{}': {err}", path.display()))?;
     let Some(updated) = patch_toml_enroll_project(&current, slug, cwd)? else {
+        if let Ok(parsed) = DispatchConfig::from_toml_str(&current) {
+            sync_agent_allowed_projects_for_slug(
+                &state.store,
+                &parsed.agents,
+                slug,
+                "dispatch.toml",
+            )
+            .await;
+        }
         return Ok(DispatchEnrollOutcome::AlreadyConfigured);
     };
     let parsed = DispatchConfig::from_toml_str(&updated)
@@ -292,6 +313,7 @@ pub(crate) async fn enroll_new_project_in_dispatch(
     write_toml_atomically(&path, &updated).map_err(|err| err.0.to_string())?;
     state.dispatch_baseline.apply_dispatch_config(&parsed);
     seed_dispatch_agent_settings(&state.store, &parsed.agents).await;
+    sync_agent_allowed_projects_for_slug(&state.store, &parsed.agents, slug, "dispatch.toml").await;
     let (_reloaded, _restart_required, reload_note) = apply_live_reload(state, &parsed);
     info!(
         slug = %slug,
@@ -300,6 +322,100 @@ pub(crate) async fn enroll_new_project_in_dispatch(
         "enrolled new project in dispatch config"
     );
     Ok(DispatchEnrollOutcome::Enrolled)
+}
+
+fn normalized_project_set(projects: &[String]) -> BTreeSet<String> {
+    projects
+        .iter()
+        .map(|p| p.trim().to_ascii_lowercase())
+        .filter(|p| !p.is_empty())
+        .collect()
+}
+
+/// Ensures existing `dispatch_agent_settings` DB rows include `slug` whenever the agent's
+/// `dispatch.toml` entry allows `slug`, preventing stale DB snapshots from shadowing enrollment.
+async fn sync_agent_allowed_projects_for_slug(
+    store: &std::sync::Arc<dyn bridge_core::BridgeStore>,
+    agents: &[AgentDispatchConfig],
+    slug: &str,
+    actor: &str,
+) {
+    let Ok(existing) = store.list_agent_dispatch_settings().await else {
+        return;
+    };
+    let slug_lower = slug.trim().to_ascii_lowercase();
+    if slug_lower.is_empty() {
+        return;
+    }
+    for agent in agents {
+        if !agent.allows_project(&slug_lower) {
+            continue;
+        }
+        let Some(row) = existing
+            .iter()
+            .find(|r| r.agent_id.eq_ignore_ascii_case(&agent.agent_id))
+        else {
+            continue;
+        };
+        let Some(mut projects) = row.allowed_projects.clone() else {
+            continue;
+        };
+        if projects.iter().any(|p| p.eq_ignore_ascii_case(&slug_lower)) {
+            continue;
+        }
+        projects.push(slug_lower.clone());
+        let _ = store
+            .upsert_agent_dispatch_settings(
+                AgentDispatchSettings {
+                    agent_id: row.agent_id.clone(),
+                    allowed_projects: Some(projects),
+                    ..Default::default()
+                },
+                actor,
+            )
+            .await;
+    }
+}
+
+/// When an admin edits `allowed_projects` for an agent in `dispatch.toml`, propagates that change
+/// to its `dispatch_agent_settings` DB row so stale DB overrides never shadow explicit TOML edits.
+async fn sync_changed_agent_allowed_projects(
+    store: &std::sync::Arc<dyn bridge_core::BridgeStore>,
+    previous: Option<&DispatchConfig>,
+    next: &DispatchConfig,
+    actor: &str,
+) {
+    let Ok(existing) = store.list_agent_dispatch_settings().await else {
+        return;
+    };
+    for agent in &next.agents {
+        let Some(row) = existing
+            .iter()
+            .find(|r| r.agent_id.eq_ignore_ascii_case(&agent.agent_id))
+        else {
+            continue;
+        };
+        let next_set = normalized_project_set(&agent.allowed_projects);
+        let prev_set = previous.and_then(|cfg| {
+            cfg.agents
+                .iter()
+                .find(|a| a.agent_id.eq_ignore_ascii_case(&agent.agent_id))
+                .map(|a| normalized_project_set(&a.allowed_projects))
+        });
+        if prev_set.as_ref() == Some(&next_set) {
+            continue;
+        }
+        let _ = store
+            .upsert_agent_dispatch_settings(
+                AgentDispatchSettings {
+                    agent_id: row.agent_id.clone(),
+                    allowed_projects: Some(agent.allowed_projects.clone()),
+                    ..Default::default()
+                },
+                actor,
+            )
+            .await;
+    }
 }
 
 fn format_toml_project_key(slug: &str) -> String {

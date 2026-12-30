@@ -2986,6 +2986,14 @@ export function BridgeStoreProvider({ children }: { children: React.ReactNode })
       setProjectDispatchSettings((prev) =>
         upsertByKey(prev, updated, (x) => x.project_slug.toLowerCase()),
       );
+      if (patch.allowed_agents !== undefined) {
+        try {
+          const freshAgents = await api.listAgentDispatchSettings();
+          setAgentDispatchSettings(freshAgents);
+        } catch {
+          // Best-effort sync; next bootstrap reconciles.
+        }
+      }
       showToast('Saved project permissions (applied live)', 'success');
       return updated;
     },

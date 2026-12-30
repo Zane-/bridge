@@ -189,8 +189,16 @@ async fn goal_scope_keys_cover_linked_items_their_children_and_prs() {
         .record_pr_task_refs("bridge", 96, std::slice::from_ref(&child_task.id))
         .await
         .unwrap();
+    // Every goal gets its own thread, and turns there count against it too.
+    let thread_id = store
+        .get_goal(&goal_id)
+        .await
+        .unwrap()
+        .and_then(|goal| goal.thread_id)
+        .expect("the goal's thread");
 
     let mut expected = vec![
+        format!("thread:{thread_id}"),
         format!("item:{}", parent.id),
         format!("item:{}", child_pr.id),
         format!("item:{}", child_task.id),

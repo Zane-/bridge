@@ -62,6 +62,8 @@ tokens and dispatched sessions get `403`.
 | Route | Who | Returns |
 |---|---|---|
 | `GET /api/voice` | any signed-in caller | `{ "enabled": bool }` |
+| `GET /api/voice/setup` | hub admin, not a member | `{ enabled, requested, problem, livekit_url, secrets: [{ env, label, set }], worker_connected }`, never a secret's value |
+| `POST /api/voice/setup/check` | hub admin, not a member | `{ server: { ok, detail }, address: { ok, detail } }`; `409` when calls are off. Setup steps: `voice-setup.md` |
 | `GET /api/projects/{slug}/calls` | viewer | calls, newest first (`?limit=`, default 20) |
 | `POST /api/projects/{slug}/calls` `{title?}` | contributor | `201` new call, or `200` the active one |
 | `GET /api/calls/{id}` | viewer | the call |

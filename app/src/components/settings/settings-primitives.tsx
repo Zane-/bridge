@@ -13,6 +13,7 @@ export type SettingsModuleId =
   | 'appearance'
   | 'mcp'
   | 'dispatch-config'
+  | 'voice'
   | 'session'
   | 'changelog';
 
@@ -87,6 +88,14 @@ export const SETTINGS_MODULES: SettingsModuleMeta[] = [
     title: 'Dispatch Config (TOML)',
     subtitle: 'Full dispatch.toml editor with live schema validation and hot-reload',
     icon: 'settings',
+    iconTone: 'accent',
+  },
+  {
+    id: 'voice',
+    category: 'developer',
+    title: 'Voice Calls',
+    subtitle: 'LiveKit and voice worker setup, with a check that each works',
+    icon: 'broadcast',
     iconTone: 'accent',
   },
   {

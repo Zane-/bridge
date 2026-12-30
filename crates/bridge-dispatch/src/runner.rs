@@ -42,7 +42,7 @@ use crate::router::{
 };
 use crate::run_live::{CancelCause, LiveRun};
 use crate::worktree::{
-    default_worktree_root, ensure_shared_cargo_target_dir, ensure_worktree_for_branch,
+    default_worktree_root, ensure_worktree_cargo_target_dir, ensure_worktree_for_branch,
     existing_worktree, prune_merged_ephemeral_worktrees, resolve_worktree_location,
 };
 
@@ -948,7 +948,7 @@ impl DispatcherRunner {
                     &active_paths,
                     WORKTREE_PRUNE_MIN_IDLE_AGE,
                 );
-                if report.pruned > 0 {
+                if report.pruned > 0 || report.pruned_target_dirs > 0 {
                     summary.push((slug, report));
                 }
             }
@@ -960,6 +960,7 @@ impl DispatcherRunner {
                 info!(
                     project = %slug,
                     pruned = report.pruned,
+                    pruned_target_dirs = report.pruned_target_dirs,
                     kept_dirty = report.kept_dirty,
                     kept_unmerged = report.kept_unmerged,
                     kept_active = report.kept_active,
@@ -1794,7 +1795,7 @@ struct ResolvedWorkspace {
     branch: Option<String>,
     rotated_from: Option<String>,
     dirty_warning: Option<String>,
-    shared_cargo_target_dir: Option<PathBuf>,
+    cargo_target_dir: Option<PathBuf>,
 }
 
 impl ResolvedWorkspace {
@@ -1805,7 +1806,7 @@ impl ResolvedWorkspace {
             branch,
             rotated_from: None,
             dirty_warning: None,
-            shared_cargo_target_dir: None,
+            cargo_target_dir: None,
         }
     }
 }
@@ -1901,13 +1902,12 @@ async fn resolve_turn_workspace(
                 &scope_key,
                 &default_br,
             )?;
-            let shared_cargo_target_dir =
-                ensure_shared_cargo_target_dir(&root, &repo, &project_slug);
-            Ok::<_, crate::worktree::WorktreeError>((info, shared_cargo_target_dir))
+            let cargo_target_dir = ensure_worktree_cargo_target_dir(&root, &repo, &info.path);
+            Ok::<_, crate::worktree::WorktreeError>((info, cargo_target_dir))
         })
         .await
         {
-            Ok(Ok((info, shared_cargo_target_dir))) => {
+            Ok(Ok((info, cargo_target_dir))) => {
                 info!(
                     agent = %agent.config.agent_id,
                     scope = %trigger.scope.scope_key,
@@ -1915,7 +1915,7 @@ async fn resolve_turn_workspace(
                     rotated_from = ?info.rotated_from,
                     dirty_warning = ?info.dirty_warning,
                     worktree = %info.path.display(),
-                    shared_cargo_target_dir = ?shared_cargo_target_dir,
+                    cargo_target_dir = ?cargo_target_dir,
                     created = info.created,
                     "resolved isolated git worktree for worktree_edit turn"
                 );
@@ -1925,7 +1925,7 @@ async fn resolve_turn_workspace(
                     branch: Some(info.branch),
                     rotated_from: info.rotated_from,
                     dirty_warning: info.dirty_warning,
-                    shared_cargo_target_dir,
+                    cargo_target_dir,
                 };
             }
             Ok(Err(err)) => {
@@ -2338,9 +2338,9 @@ async fn execute_single_trigger(
     let worktree_branch = workspace.branch;
     let worktree_rotated_from = workspace.rotated_from;
     let worktree_dirty_warning = workspace.dirty_warning;
-    let shared_cargo_target_dir = toolchains
+    let cargo_target_dir = toolchains
         .contains(&ToolchainPreset::Rust)
-        .then_some(workspace.shared_cargo_target_dir)
+        .then_some(workspace.cargo_target_dir)
         .flatten();
 
     // If post-claim provisioning rotated the branch or failed closed into a different cwd/profile,
@@ -2673,7 +2673,7 @@ async fn execute_single_trigger(
         toolchains: toolchains.clone(),
         extra_allowed_commands: effective_extra_commands,
         extra_args: effective.extra_args.clone(),
-        shared_cargo_target_dir,
+        cargo_target_dir,
         hooks: TurnHooks::default(),
     };
     // The hub claims a message a second time only if its turn was cut off.

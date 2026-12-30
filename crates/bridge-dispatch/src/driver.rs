@@ -273,10 +273,10 @@ pub struct DriverTurnRequest {
     pub extra_allowed_commands: Vec<String>,
     /// Extra CLI flags.
     pub extra_args: Vec<String>,
-    /// Optional shared per-project `CARGO_TARGET_DIR` injected ONLY for `WorktreeEdit` turns
-    /// on Rust repositories so isolated worktrees share one compiled target cache instead of
-    /// multiplying multi-gigabyte `target/` directories per worktree.
-    pub shared_cargo_target_dir: Option<PathBuf>,
+    /// Optional isolated per-worktree `CARGO_TARGET_DIR` injected ONLY for `WorktreeEdit` turns
+    /// on Rust repositories so each worktree builds into its own target directory (outside the
+    /// worktree) instead of sharing artifacts across worktrees or dirtying `git status`.
+    pub cargo_target_dir: Option<PathBuf>,
     /// Live hooks: operator cancel signal and stdout line streaming.
     pub hooks: TurnHooks,
 }
@@ -322,7 +322,7 @@ pub struct CommandSpec {
     /// Prompt written strictly to child `stdin`.
     pub stdin_prompt: String,
     /// Explicit non-secret environment variables injected after clearing the parent environment
-    /// (for example, shared `CARGO_TARGET_DIR` for isolated Rust worktrees).
+    /// (for example, isolated per-worktree `CARGO_TARGET_DIR` for Rust worktrees).
     pub env_overrides: BTreeMap<String, String>,
 }
 
@@ -537,7 +537,7 @@ impl ClaudeDriver {
 
         let mut env_overrides = BTreeMap::new();
         if req.permission_profile == PermissionProfile::WorktreeEdit
-            && let Some(ref target_dir) = req.shared_cargo_target_dir
+            && let Some(ref target_dir) = req.cargo_target_dir
         {
             let target_str = target_dir.to_string_lossy().to_string();
             args.push("--add-dir".to_string());
@@ -1110,7 +1110,7 @@ impl AgyDriver {
                 args.push("--add-dir".to_string());
                 args.push(nm_dir.to_string_lossy().to_string());
             }
-            if let Some(ref target_dir) = req.shared_cargo_target_dir {
+            if let Some(ref target_dir) = req.cargo_target_dir {
                 let target_str = target_dir.to_string_lossy().to_string();
                 args.push("--add-dir".to_string());
                 args.push(target_str.clone());
@@ -1287,7 +1287,7 @@ fn build_agy_settings_for_request(req: &DriverTurnRequest) -> String {
             build_agy_read_only_settings_json_with_git_dir(&req.cwd, git_common_dir.as_deref())
         }
         PermissionProfile::WorktreeEdit => {
-            let extra_rw: Vec<&Path> = req.shared_cargo_target_dir.as_deref().into_iter().collect();
+            let extra_rw: Vec<&Path> = req.cargo_target_dir.as_deref().into_iter().collect();
             let toolchains = if req.toolchains.is_empty() {
                 DEFAULT_FALLBACK_TOOLCHAINS
             } else {
@@ -2399,7 +2399,7 @@ mod claude_cost_tests {
             toolchains: Vec::new(),
             extra_allowed_commands: Vec::new(),
             extra_args: Vec::new(),
-            shared_cargo_target_dir: None,
+            cargo_target_dir: None,
             hooks: TurnHooks {
                 stdout_lines: Some(lines),
                 ..TurnHooks::default()

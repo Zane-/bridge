@@ -989,7 +989,7 @@ mod tests {
             toolchains: Vec::new(),
             extra_allowed_commands: Vec::new(),
             extra_args: Vec::new(),
-            shared_cargo_target_dir: None,
+            cargo_target_dir: None,
             hooks: TurnHooks {
                 cancel: None,
                 stdout_lines: None,

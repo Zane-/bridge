@@ -42,6 +42,53 @@ fn redact_project(mut project: Project) -> Project {
 }
 
 const BOOTSTRAP_MESSAGE_LIMIT: usize = 60;
+const BOOTSTRAP_CORE_CHANNELS: &[(&str, usize)] =
+    &[("general", 40), ("reviews", 25), ("merges", 20)];
+
+/// Loads the newest project-wide messages plus a guaranteed slice of each core chat channel
+/// (`#general`, `#reviews`, `#merges`) so high-volume item/review activity can never crowd
+/// `#general` out of initial bootstrap payloads.
+async fn load_bootstrap_messages(
+    store: &dyn bridge_core::BridgeStore,
+    reach: &ProjectReach,
+    active_project: Option<&str>,
+) -> ApiResult<Vec<bridge_core::Message>> {
+    let mut by_seq: BTreeMap<i64, bridge_core::Message> = BTreeMap::new();
+    let project_wide = reach::read_messages(
+        store,
+        reach,
+        ReadMessagesFilter {
+            project_slug: active_project.map(ToString::to_string),
+            limit: Some(BOOTSTRAP_MESSAGE_LIMIT),
+            ..Default::default()
+        },
+    )
+    .await?;
+    for msg in project_wide {
+        by_seq.insert(msg.seq, msg);
+    }
+
+    if let Some(slug) = active_project {
+        for &(channel, limit) in BOOTSTRAP_CORE_CHANNELS {
+            let channel_msgs = reach::read_messages(
+                store,
+                reach,
+                ReadMessagesFilter {
+                    project_slug: Some(slug.to_string()),
+                    channel: Some(channel.to_string()),
+                    limit: Some(limit),
+                    ..Default::default()
+                },
+            )
+            .await?;
+            for msg in channel_msgs {
+                by_seq.insert(msg.seq, msg);
+            }
+        }
+    }
+
+    Ok(by_seq.into_values().collect())
+}
 
 #[derive(Debug, Default, Deserialize)]
 pub struct ProjectQuery {
@@ -338,16 +385,8 @@ pub async fn get_bootstrap(
                 .is_none_or(|p| t.project_slug == p)
         })
         .collect();
-    let messages = reach::read_messages(
-        state.store.as_ref(),
-        &reach,
-        ReadMessagesFilter {
-            project_slug: active_project.clone(),
-            limit: Some(BOOTSTRAP_MESSAGE_LIMIT),
-            ..Default::default()
-        },
-    )
-    .await?;
+    let messages =
+        load_bootstrap_messages(state.store.as_ref(), &reach, active_project.as_deref()).await?;
     let threads = reach::list_threads(
         state.store.as_ref(),
         &reach,

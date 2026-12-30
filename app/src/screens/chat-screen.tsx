@@ -225,6 +225,8 @@ export function ChatScreen() {
     activeChannel,
     unreadByChannel,
     viewingChatTab,
+    loading,
+    lastSyncedAt,
     loadingOlderChannel,
     hasMoreMessages,
     loadOlderMessages,
@@ -400,13 +402,14 @@ export function ChatScreen() {
   const canLoadOlder = webHasHiddenBuffered || serverHasMore;
 
   // Auto-hydrate the active channel when project-wide bootstrap history was crowded out by
-  // high-volume #reviews or item:* traffic so #general always shows its real recent history.
+  // high-volume #reviews or item:* traffic so #general and custom channels always show real history.
   useEffect(() => {
     if (!activeProjectSlug) return;
     if (hydratedProjectRef.current !== activeProjectSlug) {
       hydratedProjectRef.current = activeProjectSlug;
       hydratedChannelsRef.current.clear();
     }
+    if (loading || lastSyncedAt === null) return;
     if (mode !== 'channels' || !activeChannel || !serverHasMore || isLoadingOlder) return;
     if (channelMessages.length >= 25) return;
     if (hydratedChannelsRef.current.has(activeChannelKey)) return;
@@ -418,7 +421,9 @@ export function ChatScreen() {
     activeProjectSlug,
     channelMessages.length,
     isLoadingOlder,
+    lastSyncedAt,
     loadOlderMessages,
+    loading,
     mode,
     serverHasMore,
   ]);

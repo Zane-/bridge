@@ -41,8 +41,11 @@ class VoiceSpike0cAgyTests(unittest.TestCase):
             "mcp(bridge-dispatched/bridge_post)",
             "mcp(bridge-dispatched/bridge_ack)",
             "mcp(bridge-dispatched/bridge_typing)",
+            "browser_subagent",
             "invoke_subagent",
             "define_subagent",
+            "manage_subagents",
+            "manage_task",
             "send_message",
             "run_workflow",
             "swarm",
@@ -79,7 +82,46 @@ class VoiceSpike0cAgyTests(unittest.TestCase):
         line = spike.format_stream_json_turn("line1\nline2")
         self.assertTrue(line.endswith("\n"))
         self.assertEqual(line.count("\n"), 1)
-        self.assertEqual(json.loads(line), {"prompt": "line1\nline2"})
+        self.assertEqual(json.loads(line), {"event": "user", "message": {"content": "line1\nline2"}})
+
+    def test_build_call_readonly_agent_md_strips_subagents_and_scopes_mcp(self) -> None:
+        default_md = spike.build_call_readonly_agent_md()
+        self.assertIn("excludeDefaultComponents: true", default_md)
+        self.assertIn("commandExecutionPolicy: sandbox", default_md)
+        self.assertIn("mcpServers: []", default_md)
+        for forbidden in (
+            "invoke_subagent",
+            "define_subagent",
+            "manage_subagents",
+            "run_workflow",
+            "send_message",
+            "schedule",
+            "write_to_file",
+            "run_command",
+        ):
+            self.assertNotIn(forbidden, default_md)
+        scoped_md = spike.build_call_readonly_agent_md(allowed_mcp_servers=("bridge-call",))
+        self.assertIn("mcpServers:\n  - bridge-call\n", scoped_md)
+
+    def test_decide_acp_call_permission_denies_by_default(self) -> None:
+        self.assertEqual(
+            spike.decide_acp_call_permission(
+                {"name": "call_mcp_tool", "args": {"ServerName": "bridge", "ToolName": "bridge_who"}},
+                allowed_mcp_server="bridge-call",
+            ),
+            "reject_once",
+        )
+        self.assertEqual(
+            spike.decide_acp_call_permission(
+                {"name": "call_mcp_tool", "args": {"ServerName": "bridge-call", "ToolName": "bridge_read"}},
+                allowed_mcp_server="bridge-call",
+            ),
+            "allow_once",
+        )
+        self.assertEqual(
+            spike.decide_acp_call_permission({"name": "run_command", "args": {"CommandLine": "ls"}}),
+            "reject_once",
+        )
 
     def test_parse_ndjson_event_extracts_deltas_usage_and_denied_actions(self) -> None:
         state = spike.StreamParseState()

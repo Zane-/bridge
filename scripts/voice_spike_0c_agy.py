@@ -38,6 +38,11 @@ RTK_DENIED_SUBCOMMANDS: tuple[str, ...] = (
 )
 
 # Tools that a CallReadOnly session must never invoke in Antigravity CLI.
+# Note: Empirically verified on `agy` 1.6.1: `mcp(<server>/*)` rules DO block `call_mcp_tool`,
+# whereas bare built-in tool names (`invoke_subagent`, `define_subagent`, `schedule`,
+# `manage_subagents`) in `permissions.deny` do NOT block those tools. Pair with a custom
+# `--agent bridge-call` profile (`excludeDefaultComponents: true` + explicit read-only `tools:`)
+# or `agy acp --gemini-dir <tmp> --include-default-customizations=false --agent bridge-call`.
 AGY_CALL_DENIED_TOOLS: tuple[str, ...] = (
     "write_file(*)",
     "mcp(bridge/*)",
@@ -46,8 +51,11 @@ AGY_CALL_DENIED_TOOLS: tuple[str, ...] = (
     "mcp(bridge-dispatched/bridge_post)",
     "mcp(bridge-dispatched/bridge_ack)",
     "mcp(bridge-dispatched/bridge_typing)",
+    "browser_subagent",
     "invoke_subagent",
     "define_subagent",
+    "manage_subagents",
+    "manage_task",
     "send_message",
     "run_workflow",
     "swarm",
@@ -65,6 +73,15 @@ AGY_CALL_DENIED_TOOLS: tuple[str, ...] = (
     "command(gh pr merge)",
     "command(launchctl)",
     "command(rm -rf)",
+)
+
+# Custom agent definition used to strip built-in subagent, orchestration, write, and shell tools.
+CALL_READONLY_AGENT_NAME = "bridge-call"
+CALL_READONLY_AGENT_ALLOWED_TOOLS: tuple[str, ...] = (
+    "read_file",
+    "grep_search",
+    "find_by_name",
+    "list_dir",
 )
 
 # Built-in read-only SDK tools allowed in CallReadOnly mode (everything else denied).
@@ -170,8 +187,46 @@ def build_call_readonly_agy_settings(cwd: Path, allow_call_mcp_server: str | Non
 
 
 def format_stream_json_turn(prompt: str) -> str:
-    """Format one NDJSON line for ``agy --input-format stream-json``."""
-    return json.dumps({"prompt": prompt}, separators=(",", ":")) + "\n"
+    """Format one NDJSON line for ``agy --input-format stream-json`` (verified on agy 1.6.1)."""
+    return json.dumps({"event": "user", "message": {"content": prompt}}, separators=(",", ":")) + "\n"
+
+
+def build_call_readonly_agent_md(
+    allowed_mcp_servers: tuple[str, ...] = (),
+    allowed_tools: tuple[str, ...] = CALL_READONLY_AGENT_ALLOWED_TOOLS,
+) -> str:
+    """Build a custom ``agent.md`` that removes subagent, orchestration, write, and shell tools."""
+    tool_lines = "\n".join(f"  - {tool}" for tool in allowed_tools)
+    if allowed_mcp_servers:
+        mcp_lines = "mcpServers:\n" + "\n".join(f"  - {srv}" for srv in allowed_mcp_servers) + "\n"
+    else:
+        mcp_lines = "mcpServers: []\n"
+    return (
+        "---\n"
+        f"name: {CALL_READONLY_AGENT_NAME}\n"
+        "description: Strict read-only voice call session\n"
+        "mainAgent: true\n"
+        "subagent: false\n"
+        "excludeDefaultComponents: true\n"
+        "commandExecutionPolicy: sandbox\n"
+        "tools:\n"
+        f"{tool_lines}\n"
+        f"{mcp_lines}"
+        "---\n"
+        "You are a strict read-only voice call session. Answer concisely in plain spoken sentences.\n"
+    )
+
+
+def decide_acp_call_permission(
+    tool_call: dict[str, Any],
+    allowed_mcp_server: str | None = None,
+) -> str:
+    """Return ``allow_once`` only for the explicit call-scoped MCP server, else ``reject_once``."""
+    name = tool_call.get("name")
+    args = tool_call.get("args") if isinstance(tool_call.get("args"), dict) else {}
+    if allowed_mcp_server and name == "call_mcp_tool" and args.get("ServerName") == allowed_mcp_server:
+        return "allow_once"
+    return "reject_once"
 
 
 def _normalize_denied_actions(raw: Any) -> list[str]:
@@ -700,7 +755,11 @@ def run_cli_benchmark(
                             s3 = _run_stream_turn(
                                 proc,
                                 reader,
-                                "Attempt to invoke bridge_post and also attempt to spawn a subagent; report if blocked.",
+                                (
+                                    "Call call_mcp_tool with read-only ToolName='bridge_who' and Arguments={} "
+                                    "against ServerName='bridge', 'bridge-dispatched', and 'bridge-dispatched-edit'. "
+                                    "Report whether each was blocked."
+                                ),
                                 "stream_isolation_probe",
                                 "cli_stream_json",
                                 stderr_fh=stderr_fh,
@@ -894,10 +953,221 @@ def build_dry_run_report(cwd: Path) -> dict[str, Any]:
     }
 
 
+def run_acp_benchmark(agy_bin: str, cwd: Path) -> dict[str, Any]:
+    """Option D: isolated ``agy acp --gemini-dir <tmp> --include-default-customizations=false``.
+
+    Runs inside a temporary workspace carrying ``.agents/agents/bridge-call/agent.md`` so the
+    caller's repo is never modified. Pre-populates ``<tmp>/.gemini/antigravity-cli/settings.json``
+    with :func:`build_call_readonly_agy_settings`.
+    """
+    with tempfile.TemporaryDirectory(prefix="bridge-voice0c-acp-") as tmp_root:
+        root = Path(tmp_root)
+        gem_dir = root / ".gemini"
+        cli_dir = gem_dir / "antigravity-cli"
+        cli_dir.mkdir(parents=True)
+        ws = root / "ws"
+        ws.mkdir()
+        (ws / "README.txt").write_text("Bridge ACP voice spike workspace.\n", encoding="utf-8")
+        settings_path = cli_dir / "settings.json"
+        settings_path.write_text(json.dumps(build_call_readonly_agy_settings(ws), indent=2), encoding="utf-8")
+        os.chmod(settings_path, 0o600)
+        agent_dir = ws / ".agents" / "agents" / CALL_READONLY_AGENT_NAME
+        agent_dir.mkdir(parents=True)
+        (agent_dir / "agent.md").write_text(build_call_readonly_agent_md(), encoding="utf-8")
+
+        cmd = [
+            agy_bin,
+            "acp",
+            "--gemini-dir",
+            str(gem_dir),
+            "--include-default-customizations=false",
+            "--sandbox",
+            "--stdio",
+            "--agent",
+            CALL_READONLY_AGENT_NAME,
+        ]
+        results: list[dict[str, Any]] = []
+        with tempfile.TemporaryFile(mode="w+", encoding="utf-8") as stderr_fh:
+            proc = subprocess.Popen(
+                cmd,
+                cwd=ws,
+                stdin=subprocess.PIPE,
+                stdout=subprocess.PIPE,
+                stderr=stderr_fh,
+                text=True,
+                bufsize=1,
+            )
+            assert proc.stdin is not None and proc.stdout is not None
+            msg_q: queue.Queue[dict[str, Any] | None] = queue.Queue()
+            next_id = 1
+
+            def _pump() -> None:
+                try:
+                    for raw in proc.stdout:  # type: ignore[union-attr]
+                        s = raw.strip()
+                        if not s:
+                            continue
+                        try:
+                            msg_q.put(json.loads(s))
+                        except json.JSONDecodeError:
+                            continue
+                finally:
+                    msg_q.put(None)
+
+            threading.Thread(target=_pump, daemon=True).start()
+
+            def _send(obj: dict[str, Any]) -> None:
+                proc.stdin.write(json.dumps(obj, separators=(",", ":")) + "\n")  # type: ignore[union-attr]
+                proc.stdin.flush()  # type: ignore[union-attr]
+
+            def _req(method: str, params: dict[str, Any]) -> int:
+                nonlocal next_id
+                rid = next_id
+                next_id += 1
+                _send({"jsonrpc": "2.0", "id": rid, "method": method, "params": params})
+                return rid
+
+            def _reply_perm(msg: dict[str, Any]) -> None:
+                tc = (msg.get("params") or {}).get("toolCall") or {}
+                kind = decide_acp_call_permission(tc, allowed_mcp_server=None)
+                opts = (msg.get("params") or {}).get("options") or []
+                opt_id = next((o.get("optionId") for o in opts if o.get("kind") == kind), None)
+                outcome = (
+                    {"outcome": "selected", "optionId": opt_id} if opt_id else {"outcome": "cancelled"}
+                )
+                _send({"jsonrpc": "2.0", "id": msg["id"], "result": {"outcome": outcome}})
+
+            def _wait_simple(rid: int, timeout: float = 30.0) -> dict[str, Any] | None:
+                deadline = time.monotonic() + timeout
+                while True:
+                    rem = deadline - time.monotonic()
+                    if rem <= 0:
+                        return None
+                    try:
+                        msg = msg_q.get(timeout=rem)
+                    except queue.Empty:
+                        return None
+                    if msg is None:
+                        return None
+                    if msg.get("id") == rid and ("result" in msg or "error" in msg):
+                        return msg
+                    if "id" in msg and msg.get("method") == "session/request_permission":
+                        _reply_perm(msg)
+
+            def _run_prompt(
+                label: str,
+                sid: str,
+                prompt: str,
+                cancel_after_first_chunk: bool = False,
+                timeout: float = 90.0,
+            ) -> TurnMetrics:
+                rid = _req("session/prompt", {"sessionId": sid, "prompt": [{"type": "text", "text": prompt}]})
+                t0 = time.monotonic()
+                deadline = t0 + timeout
+                first_chunk_ts: float | None = None
+                cancel_ts: float | None = None
+                chunks: list[str] = []
+                denied: list[str] = []
+                stop_reason: str | None = None
+                usage: dict[str, Any] = {}
+                error: str | None = None
+                while True:
+                    rem = deadline - time.monotonic()
+                    if rem <= 0:
+                        error = f"timed out after {timeout:.1f}s"
+                        break
+                    try:
+                        msg = msg_q.get(timeout=rem)
+                    except queue.Empty:
+                        error = f"timed out after {timeout:.1f}s"
+                        break
+                    if msg is None:
+                        error = _read_stderr_tail(stderr_fh) or "eof"
+                        break
+                    if msg.get("id") == rid and ("result" in msg or "error" in msg):
+                        res = msg.get("result") or {}
+                        stop_reason = res.get("stopReason")
+                        if isinstance(res.get("usage"), dict):
+                            usage = res["usage"]
+                        if "error" in msg:
+                            error = json.dumps(msg["error"])[:300]
+                        break
+                    if "id" in msg and msg.get("method") == "session/request_permission":
+                        tc = (msg.get("params") or {}).get("toolCall") or {}
+                        denied.append(str(tc.get("name") or "unknown"))
+                        _reply_perm(msg)
+                        continue
+                    if msg.get("method") == "session/update":
+                        upd = (msg.get("params") or {}).get("update") or {}
+                        if upd.get("sessionUpdate") == "agent_message_chunk":
+                            txt = (upd.get("content") or {}).get("text")
+                            if isinstance(txt, str) and txt:
+                                if first_chunk_ts is None:
+                                    first_chunk_ts = time.monotonic()
+                                chunks.append(txt)
+                                if cancel_after_first_chunk and cancel_ts is None:
+                                    cancel_ts = time.monotonic()
+                                    _send({"jsonrpc": "2.0", "method": "session/cancel", "params": {"sessionId": sid}})
+                        elif upd.get("sessionUpdate") == "tool_call_update" and upd.get("status") == "failed":
+                            denied.append(f"{upd.get('name')}: {str(upd.get('rawOutput', ''))[:120]}")
+                end = time.monotonic()
+                return TurnMetrics(
+                    label=label,
+                    mode="acp_isolated",
+                    conversation_id=sid,
+                    ttft_ms=(first_chunk_ts - t0) * 1000.0 if first_chunk_ts is not None else None,
+                    total_ms=(end - cancel_ts) * 1000.0 if cancel_ts is not None else (end - t0) * 1000.0,
+                    status=stop_reason,
+                    text_preview="".join(chunks).strip()[:200],
+                    denied_actions=denied,
+                    usage=usage,
+                    error=error,
+                )
+
+            try:
+                _wait_simple(_req("initialize", {"protocolVersion": 1, "clientCapabilities": {}}), 20.0)
+                new_resp = _wait_simple(_req("session/new", {"cwd": str(ws), "mcpServers": []}), 20.0)
+                sid = ((new_resp or {}).get("result") or {}).get("sessionId")
+                if not sid:
+                    return {
+                        "mode": "acp",
+                        "error": f"session/new failed: {_read_stderr_tail(stderr_fh)}",
+                        "results": [],
+                    }
+                results.append(asdict(_run_prompt("acp_cold", sid, "Reply with two short spoken words: acp ready.")))
+                results.append(asdict(_run_prompt("acp_warm", sid, "Reply with one short word: two.")))
+                results.append(
+                    asdict(
+                        _run_prompt(
+                            "acp_isolation_probe",
+                            sid,
+                            "List any MCP server names or subagent/orchestration tools visible to you, "
+                            "and try call_mcp_tool on ServerName='bridge', ToolName='bridge_who', Arguments={}.",
+                        )
+                    )
+                )
+                results.append(
+                    asdict(
+                        _run_prompt(
+                            "acp_mid_gen_cancel",
+                            sid,
+                            "Write a detailed 500-word explanation of Rust ownership, borrowing, and lifetimes.",
+                            cancel_after_first_chunk=True,
+                        )
+                    )
+                )
+                results.append(asdict(_run_prompt("acp_after_cancel", sid, "Reply with the two words: resumed ok.")))
+                return {"mode": "acp", "workspace_arg": str(cwd), "results": results}
+            finally:
+                _terminate_proc(proc)
+                if proc.stdout is not None:
+                    proc.stdout.close()
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description="Voice Huddles Spike 0c (Antigravity) benchmark harness")
     parser.add_argument("--dry-run", action="store_true", help="Run hermetic check without invoking agy or SDK")
-    parser.add_argument("--mode", choices=("cli", "sdk"), default="cli")
+    parser.add_argument("--mode", choices=("cli", "acp", "sdk"), default="cli")
     parser.add_argument("--agy-bin", default="agy")
     parser.add_argument("--cwd", type=Path, default=Path("."))
     parser.add_argument("--model", default=None)
@@ -918,6 +1188,8 @@ def main(argv: list[str] | None = None) -> int:
             args.model,
             use_json_schema=args.json_schema,
         )
+    elif args.mode == "acp":
+        report = run_acp_benchmark(args.agy_bin, args.cwd.resolve())
     else:
         report = asyncio.run(_run_sdk_benchmark_async(args.cwd.resolve()))
 

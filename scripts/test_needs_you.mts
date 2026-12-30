@@ -76,11 +76,12 @@ test('nothing is badged before sign-in or with an empty project', () => {
   );
 });
 
-test('owner Activity badge adds up approvals in every project, blocked items and stopped sessions', () => {
+test('owner Activity badge counts only active-project approvals, blocked items, and stopped sessions', () => {
   const { activity } = count({
     items: [
       item('up', { status: 'in_progress' }),
       item('blocked', { kind: 'task', status: 'blocked' }),
+      item('other-blocked', { kind: 'task', status: 'blocked', project_slug: 'other' }),
       item('chained', { kind: 'task', status: 'blocked', blocked_by: ['up'] }),
       item('archived', { status: 'blocked', archived_at: '2026-12-28T00:00:00Z' }),
     ],
@@ -95,7 +96,7 @@ test('owner Activity badge adds up approvals in every project, blocked items and
       route('r3', { project_slug: 'other' }),
     ],
   });
-  assert.equal(activity, 4);
+  assert.equal(activity, 3);
 });
 
 test('a member is badged only for what they can act on', () => {

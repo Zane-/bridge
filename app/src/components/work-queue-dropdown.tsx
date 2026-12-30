@@ -87,6 +87,8 @@ export function WorkQueueDropdown({
   const { width: winW, height: winH } = useWindowDimensions();
   const reducedMotion = useReducedMotion();
   const {
+    activeProject,
+    activeProjectSlug,
     caller,
     agents,
     items,
@@ -96,7 +98,7 @@ export function WorkQueueDropdown({
     showToast,
   } = useBridgeStore();
 
-  const canSeeQueue = Boolean(caller && caller.role !== 'read_only');
+  const canSeeQueue = Boolean(caller && caller.role !== 'read_only' && activeProjectSlug);
   const [status, setStatus] = useState<WorkQueueStatus | null>(null);
   const [saving, setSaving] = useState(false);
   const [togglingAgentId, setTogglingAgentId] = useState<string | null>(null);
@@ -107,23 +109,44 @@ export function WorkQueueDropdown({
   const [anchor, setAnchor] = useState<AnchorRect | null>(null);
   const triggerRef = useRef<React.ComponentRef<typeof View>>(null);
   const durationTriggerRef = useRef<React.ComponentRef<typeof View>>(null);
+  const fetchSeqRef = useRef(0);
   const progress = useSharedValue(0);
   const durationProgress = useSharedValue(0);
 
   const refresh = useCallback(() => {
-    if (!canSeeQueue) return;
+    if (!canSeeQueue || !activeProjectSlug) return;
+    const seq = ++fetchSeqRef.current;
+    const slug = activeProjectSlug;
     // Hubs without the work queue endpoint or viewer-only roles simply keep the button hidden.
-    getWorkQueue()
-      .then(setStatus)
-      .catch(() => {});
-  }, [canSeeQueue, getWorkQueue]);
+    getWorkQueue(slug)
+      .then((next) => {
+        if (fetchSeqRef.current === seq) {
+          setStatus(next);
+        }
+      })
+      .catch(() => {
+        if (fetchSeqRef.current === seq) {
+          setStatus(null);
+        }
+      });
+  }, [activeProjectSlug, canSeeQueue, getWorkQueue]);
+
+  // Immediately clear stale queue status and close popovers when switching projects.
+  useEffect(() => {
+    fetchSeqRef.current += 1;
+    setStatus(null);
+    setOpen(false);
+    setDurationOpen(false);
+    progress.set(0);
+    durationProgress.set(0);
+  }, [activeProjectSlug, durationProgress, progress]);
 
   useEffect(() => {
-    if (!canSeeQueue) return undefined;
+    if (!canSeeQueue || !activeProjectSlug) return undefined;
     refresh();
     const timer = setInterval(refresh, REFRESH_MS);
     return () => clearInterval(timer);
-  }, [canSeeQueue, refresh]);
+  }, [activeProjectSlug, canSeeQueue, refresh]);
 
   const animateOpen = useCallback(() => {
     if (reducedMotion) {
@@ -210,22 +233,27 @@ export function WorkQueueDropdown({
   };
 
   const applyShift = async (hours: number | null) => {
-    if (saving) return;
+    if (saving || !activeProjectSlug) return;
     if (Platform.OS !== 'web') {
       void Haptics.selectionAsync().catch(() => {});
     }
+    const slug = activeProjectSlug;
+    const seq = ++fetchSeqRef.current;
     setSaving(true);
     try {
       const stopAt = hours === null ? null : new Date(Date.now() + hours * 3_600_000).toISOString();
-      const updated = await setWorkQueueShift(stopAt);
-      setStatus(updated);
+      const updated = await setWorkQueueShift(stopAt, slug);
+      if (fetchSeqRef.current === seq) {
+        setStatus(updated);
+      }
       closeMenu();
+      const projectLabel = activeProject?.name || slug;
       showToast(
         hours === null
-          ? 'Work queue stopped'
+          ? `${projectLabel} work queue stopped`
           : status?.shift
-            ? `Work queue stop time set to ${hours}h from now`
-            : `Work queue running for ${hours}h`,
+            ? `${projectLabel} queue stop time set to ${hours}h from now`
+            : `${projectLabel} queue running for ${hours}h`,
         'success',
       );
     } catch (err) {
@@ -236,20 +264,25 @@ export function WorkQueueDropdown({
   };
 
   const handleToggleAgentOptIn = async (entry: WorkQueueAgentEntry) => {
-    if (!entry.can_toggle || togglingAgentId || saving) return;
+    if (!entry.can_toggle || togglingAgentId || saving || !activeProjectSlug) return;
     if (Platform.OS !== 'web') {
       void Haptics.selectionAsync().catch(() => {});
     }
+    const slug = activeProjectSlug;
+    const seq = ++fetchSeqRef.current;
     const nextOptedIn = !entry.opted_in;
     setTogglingAgentId(entry.agent_id);
     try {
-      const updated = await setWorkQueueAgentOptIn(entry.agent_id, nextOptedIn);
-      setStatus(updated);
+      const updated = await setWorkQueueAgentOptIn(entry.agent_id, nextOptedIn, slug);
+      if (fetchSeqRef.current === seq) {
+        setStatus(updated);
+      }
       const label = entry.display_name || entry.agent_id;
+      const projectLabel = activeProject?.name || slug;
       showToast(
         nextOptedIn
-          ? `${label} opted into the work queue`
-          : `${label} removed from the work queue`,
+          ? `${label} opted into ${projectLabel} queue`
+          : `${label} removed from ${projectLabel} queue`,
         'success',
       );
     } catch (err) {
@@ -281,10 +314,12 @@ export function WorkQueueDropdown({
   const itemTitleById = useMemo(() => {
     const map = new Map<string, string>();
     for (const it of items) {
-      map.set(it.id, it.title);
+      if (!activeProjectSlug || it.project_slug === activeProjectSlug) {
+        map.set(it.id, it.title);
+      }
     }
     return map;
-  }, [items]);
+  }, [activeProjectSlug, items]);
 
   const spaceBelow = anchor ? winH - (anchor.y + anchor.height + 16) : 360;
   const spaceAbove = anchor ? anchor.y - 24 : 360;
@@ -327,7 +362,11 @@ export function WorkQueueDropdown({
   const hasAgentsSection = queueAgents.length > 0;
   const canStartShift = Boolean(shift || !hasAgentsSection || optedInCount > 0);
   const activeHandouts = shift
-    ? handouts.filter((h) => h.shift_id === shift.id)
+    ? handouts.filter(
+        (h) =>
+          h.shift_id === shift.id &&
+          (!activeProjectSlug || !h.project_slug || h.project_slug === activeProjectSlug),
+      )
     : [];
   const handedCount = activeHandouts.filter((h) => h.state !== 'returned').length;
   const recentHandouts = activeHandouts.slice(0, 3);
@@ -483,6 +522,7 @@ export function WorkQueueDropdown({
                       }}
                     >
                       <Text
+                        numberOfLines={1}
                         style={[
                           typography.caption,
                           {
@@ -491,10 +531,11 @@ export function WorkQueueDropdown({
                             fontSize: 11,
                             textTransform: 'uppercase',
                             letterSpacing: 0.6,
+                            flexShrink: 1,
                           },
                         ]}
                       >
-                        Work Queue
+                        {activeProject?.name ? `Work Queue · ${activeProject.name}` : 'Work Queue'}
                       </Text>
                       <Badge
                         label={isBlocked ? 'Blocked' : isRunning ? 'Running' : 'Idle'}

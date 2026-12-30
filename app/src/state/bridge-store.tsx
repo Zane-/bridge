@@ -241,11 +241,15 @@ interface BridgeStoreValue {
     payload: CreateGithubRepoProjectInput,
   ) => Promise<CreateGithubRepoProjectResponse>;
   setDispatchPaused: (paused: boolean) => Promise<DispatchControl>;
-  getWorkQueue: () => Promise<WorkQueueStatus>;
-  /** Starts a shift that stops at `stopAt`, or ends the running one when it is null. */
-  setWorkQueueShift: (stopAt: string | null) => Promise<WorkQueueStatus>;
-  /** Opts an agent in or out of the work queue (enforced to the agent's human counterpart). */
-  setWorkQueueAgentOptIn: (agentId: string, optedIn: boolean) => Promise<WorkQueueStatus>;
+  getWorkQueue: (projectSlug?: string) => Promise<WorkQueueStatus>;
+  /** Starts a project shift that stops at `stopAt`, or ends the running one when it is null. */
+  setWorkQueueShift: (stopAt: string | null, projectSlug?: string) => Promise<WorkQueueStatus>;
+  /** Opts an agent in or out of a project's work queue (enforced to the agent's human counterpart). */
+  setWorkQueueAgentOptIn: (
+    agentId: string,
+    optedIn: boolean,
+    projectSlug?: string,
+  ) => Promise<WorkQueueStatus>;
   resetSessionRoute: (routeId: string) => Promise<SessionRoute>;
   updateAgentDispatchSettings: (
     agentId: string,
@@ -1069,17 +1073,20 @@ export function BridgeStoreProvider({ children }: { children: React.ReactNode })
           return reconcileByJson(prev, merged);
         });
       }
-      const incomingPending =
+      const rawIncomingPending =
         data.pending_approvals ??
         (data.approvals ? data.approvals.filter((a) => a.state === 'pending') : null);
+      const incomingPending = rawIncomingPending
+        ? rawIncomingPending.filter(
+            (a) => a.state === 'pending' && (!resolvedProject || a.project_slug === resolvedProject),
+          )
+        : null;
       if (incomingPending) {
         setPendingApprovals((prev) => reconcileByJson(prev, incomingPending));
         pendingApprovalIdsRef.current = new Set(incomingPending.map((a) => a.id));
-      }
-      if (typeof data.pending_approvals_total === 'number') {
-        setPendingApprovalsTotal(data.pending_approvals_total);
-      } else if (incomingPending) {
         setPendingApprovalsTotal(incomingPending.length);
+      } else if (typeof data.pending_approvals_total === 'number') {
+        setPendingApprovalsTotal(data.pending_approvals_total);
       }
       if (data.followed_thread_ids) {
         setFollowedThreadIds((prev) => reconcileByJson(prev, data.followed_thread_ids ?? []));
@@ -1279,6 +1286,11 @@ export function BridgeStoreProvider({ children }: { children: React.ReactNode })
           if (isHiddenSendToMessage(msg)) {
             return;
           }
+          const sameProject =
+            !activeProjectRef.current || msg.project_slug === activeProjectRef.current;
+          if (!sameProject) {
+            return;
+          }
           setMessages((prev) => mergeMessages(prev, [msg]));
           setTypingIndicators((prev) => {
             if (prev.length === 0) return prev;
@@ -1294,8 +1306,6 @@ export function BridgeStoreProvider({ children }: { children: React.ReactNode })
             return next.length === prev.length ? prev : next;
           });
 
-          const sameProject =
-            !activeProjectRef.current || msg.project_slug === activeProjectRef.current;
           if (sameProject) {
             const joinedMember = parseMemberJoinAnnouncement(msg);
             if (joinedMember) {
@@ -1334,6 +1344,7 @@ export function BridgeStoreProvider({ children }: { children: React.ReactNode })
         case 'message_updated': {
           const msg = event.data;
           if (!msg) return;
+          if (activeProjectRef.current && msg.project_slug !== activeProjectRef.current) return;
           setMessages((prev) => mergeMessages(prev, [msg]));
           break;
         }
@@ -1376,6 +1387,7 @@ export function BridgeStoreProvider({ children }: { children: React.ReactNode })
         }
         case 'lock_changed': {
           const { project_slug, resource, lock } = event.data;
+          if (activeProjectRef.current && project_slug !== activeProjectRef.current) return;
           setLocks((prev) => {
             const filtered = prev.filter(
               (l) => !(l.project_slug === project_slug && l.resource === resource),
@@ -1457,15 +1469,17 @@ export function BridgeStoreProvider({ children }: { children: React.ReactNode })
         case 'approval_updated': {
           const approval = event.data;
           if (!approval?.id) return;
-          if (!activeProjectRef.current || approval.project_slug === activeProjectRef.current) {
-            setApprovals((prev) => upsertByKey(prev, approval, (x) => x.id));
+          if (activeProjectRef.current && approval.project_slug !== activeProjectRef.current) {
+            return;
           }
-          // Track cross-project pending approvals so Now and the approval-first guard never miss another project.
+          setApprovals((prev) => upsertByKey(prev, approval, (x) => x.id));
           if (approval.state === 'pending') {
             setPendingApprovals((prev) => upsertByKey(prev, approval, (x) => x.id));
             if (!pendingApprovalIdsRef.current.has(approval.id)) {
               pendingApprovalIdsRef.current.add(approval.id);
-              setPendingApprovalsTotal((prev) => Math.max(prev + 1, pendingApprovalIdsRef.current.size));
+              setPendingApprovalsTotal((prev) =>
+                Math.max(prev + 1, pendingApprovalIdsRef.current.size),
+              );
             }
           } else {
             setPendingApprovals((prev) => {
@@ -1476,10 +1490,17 @@ export function BridgeStoreProvider({ children }: { children: React.ReactNode })
             if (had) {
               setPendingApprovalsTotal((prev) => Math.max(0, prev - 1));
             }
-            // Re-sync exact global count from server after any decision/cancel/expiry.
+            const proj = activeProjectRef.current || undefined;
             void api
-              .getReleases()
+              .getReleases(proj)
               .then((res) => {
+                if (
+                  proj &&
+                  activeProjectRef.current &&
+                  activeProjectRef.current !== proj
+                ) {
+                  return;
+                }
                 if (typeof res.pending_approvals_total === 'number') {
                   setPendingApprovalsTotal(res.pending_approvals_total);
                 }
@@ -1491,6 +1512,7 @@ export function BridgeStoreProvider({ children }: { children: React.ReactNode })
         case 'run_updated': {
           const run = event.data;
           if (!run?.id) return;
+          if (activeProjectRef.current && run.project_slug !== activeProjectRef.current) return;
           setActiveRuns((prev) => mergeRunList(prev, [run]));
           break;
         }
@@ -1833,6 +1855,23 @@ export function BridgeStoreProvider({ children }: { children: React.ReactNode })
       setActiveProjectSlug(slug);
       activeProjectRef.current = slug;
       latestReadAtRef.current = '';
+      pendingApprovalIdsRef.current = new Set();
+      setItems([]);
+      setMilestones([]);
+      setReviewsByItem({});
+      setReviewSummaries({});
+      setLocks([]);
+      setMessages([]);
+      setThreads([]);
+      setApprovals([]);
+      setPendingApprovals([]);
+      setPendingApprovalsTotal(0);
+      setFollowedThreadIds([]);
+      setCustomChannels([]);
+      setSessionRoutes([]);
+      setActiveRuns([]);
+      setAgentTelemetry([]);
+      setOpenedFileAttachment(null);
       setUnreadByChannel({});
       setHasMoreByChannel({});
       setTypingIndicators([]);
@@ -2674,15 +2713,30 @@ export function BridgeStoreProvider({ children }: { children: React.ReactNode })
     [api, showToast],
   );
 
-  const getWorkQueueAction = useCallback(() => api.getWorkQueue(), [api]);
+  const getWorkQueueAction = useCallback(
+    (projectSlug?: string) => {
+      const slug = (projectSlug ?? activeProjectRef.current).trim();
+      if (!slug) return Promise.reject(new Error('No active project selected'));
+      return api.getWorkQueue(slug);
+    },
+    [api],
+  );
 
   const setWorkQueueShiftAction = useCallback(
-    (stopAt: string | null) => (stopAt ? api.startWorkQueue(stopAt) : api.stopWorkQueue()),
+    (stopAt: string | null, projectSlug?: string) => {
+      const slug = (projectSlug ?? activeProjectRef.current).trim();
+      if (!slug) return Promise.reject(new Error('No active project selected'));
+      return stopAt ? api.startWorkQueue(slug, stopAt) : api.stopWorkQueue(slug);
+    },
     [api],
   );
 
   const setWorkQueueAgentOptInAction = useCallback(
-    (agentId: string, optedIn: boolean) => api.setWorkQueueAgentOptIn(agentId, optedIn),
+    (agentId: string, optedIn: boolean, projectSlug?: string) => {
+      const slug = (projectSlug ?? activeProjectRef.current).trim();
+      if (!slug) return Promise.reject(new Error('No active project selected'));
+      return api.setWorkQueueAgentOptIn(slug, agentId, optedIn);
+    },
     [api],
   );
 
@@ -3101,7 +3155,8 @@ export function BridgeStoreProvider({ children }: { children: React.ReactNode })
     void (async () => {
       const localSeen = await readPref(releasePrefKey(actorId));
       try {
-        const res = await api.getReleases();
+        const scopedProject = activeProjectRef.current || undefined;
+        const res = await api.getReleases(scopedProject);
         if (!active) return;
         const incomingReleases = res.releases?.length ? res.releases : BUNDLED_RELEASES;
         const latestVer = res.latest_version || incomingReleases[0]?.version || BUNDLED_LATEST_VERSION;
@@ -3111,7 +3166,10 @@ export function BridgeStoreProvider({ children }: { children: React.ReactNode })
           mergedSeen.add(localSeen);
           void api.markReleaseSeen(localSeen).catch(() => {});
         }
-        if (typeof res.pending_approvals_total === 'number') {
+        if (
+          typeof res.pending_approvals_total === 'number' &&
+          (!scopedProject || activeProjectRef.current === scopedProject)
+        ) {
           setPendingApprovalsTotal(res.pending_approvals_total);
         }
         setReleases(incomingReleases);
@@ -3135,10 +3193,16 @@ export function BridgeStoreProvider({ children }: { children: React.ReactNode })
     };
   }, [api, authPhase, caller?.agent_id, releasePrefKey]);
 
-  // Approval-first guard covers ALL projects via server count + active-project local list.
+  // Approval-first guard is scoped strictly to the active project.
   const hasPendingApproval = useMemo(
-    () => pendingApprovalsTotal > 0 || approvals.some((a) => a.state === 'pending'),
-    [approvals, pendingApprovalsTotal],
+    () =>
+      pendingApprovals.some(
+        (a) => a.state === 'pending' && (!activeProjectSlug || a.project_slug === activeProjectSlug),
+      ) ||
+      approvals.some(
+        (a) => a.state === 'pending' && (!activeProjectSlug || a.project_slug === activeProjectSlug),
+      ),
+    [activeProjectSlug, approvals, pendingApprovals],
   );
 
   // If an approval arrives while an auto-opened slideshow is showing, dismiss it immediately

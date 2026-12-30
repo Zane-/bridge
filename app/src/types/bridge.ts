@@ -602,9 +602,17 @@ export interface WorkQueueAgentEntry {
 }
 
 export interface WorkQueueStatus {
-  /** The running shift, or null once it has reached its stop time. */
-  shift: { id: string; stop_at: string; started_at: string; started_by: string } | null;
-  /** Why nothing can be handed out on this hub. */
+  /** Project this work queue status belongs to. */
+  project_slug?: string;
+  /** The running shift for this project, or null once it has reached its stop time. */
+  shift: {
+    project_slug?: string;
+    id: string;
+    stop_at: string;
+    started_at: string;
+    started_by: string;
+  } | null;
+  /** Why nothing can be handed out for this project. */
   blocked: string | null;
   /** Whether the signed-in caller can start, extend, or stop a shift (hub owner only). */
   can_manage_shift?: boolean;
@@ -617,6 +625,7 @@ export interface WorkQueueStatus {
     shift_id: string;
     item_id: string;
     agent_id: string;
+    project_slug?: string;
     state: 'open' | 'finished' | 'returned';
   }[];
 }

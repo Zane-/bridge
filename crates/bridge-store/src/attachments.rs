@@ -213,7 +213,7 @@ pub(crate) fn storage_usage(
     let project_used_bytes = if let Some(slug) = project_slug {
         let project_i64: i64 = conn
             .query_row(
-                "SELECT COALESCE(SUM(size_bytes), 0) FROM attachments WHERE project_slug = ?1",
+                "SELECT COALESCE(SUM(size_bytes), 0) FROM attachments WHERE LOWER(project_slug) = LOWER(?1)",
                 params![slug],
                 |row| row.get(0),
             )

@@ -430,6 +430,24 @@ CREATE TABLE IF NOT EXISTS work_queue_agents (
     updated_at TEXT NOT NULL
 );
 
+CREATE TABLE IF NOT EXISTS work_queue_project_shifts (
+    project_slug TEXT PRIMARY KEY NOT NULL,
+    shift_id TEXT NOT NULL,
+    stop_at TEXT NOT NULL,
+    started_at TEXT NOT NULL,
+    started_by TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS work_queue_project_agents (
+    project_slug TEXT NOT NULL,
+    agent_id TEXT NOT NULL,
+    opted_in INTEGER NOT NULL DEFAULT 0,
+    opted_in_by TEXT NOT NULL,
+    opted_in_member_id TEXT,
+    updated_at TEXT NOT NULL,
+    PRIMARY KEY (project_slug, agent_id)
+);
+
 CREATE TABLE IF NOT EXISTS work_queue_handouts (
     id TEXT PRIMARY KEY NOT NULL,
     shift_id TEXT NOT NULL,
@@ -445,6 +463,9 @@ CREATE TABLE IF NOT EXISTS work_queue_handouts (
 
 CREATE INDEX IF NOT EXISTS idx_work_queue_handouts_shift
     ON work_queue_handouts (shift_id, created_at);
+
+CREATE INDEX IF NOT EXISTS idx_work_queue_handouts_project_shift
+    ON work_queue_handouts (project_slug, shift_id, created_at);
 
 CREATE INDEX IF NOT EXISTS idx_work_queue_handouts_open
     ON work_queue_handouts (state) WHERE state = 'open';

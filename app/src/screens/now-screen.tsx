@@ -131,8 +131,6 @@ export function NowScreen() {
     agents,
     approvals,
     pendingApprovals: allPendingApprovals,
-    projects,
-    selectProject,
     caller,
     items,
     locks,
@@ -215,15 +213,20 @@ export function NowScreen() {
   const itemStatusById = useMemo(() => buildItemStatusMap(items), [items]);
 
   const needsYouItems = useMemo(() => {
+    const slug = activeProject?.slug;
     return items
-      .filter((item) => itemNeedsOperator(item, reviewSummaries[item.id], itemStatusById))
+      .filter(
+        (item) =>
+          (!slug || item.project_slug === slug) &&
+          itemNeedsOperator(item, reviewSummaries[item.id], itemStatusById),
+      )
       .sort((a, b) => {
         const pa = PRIORITY_ORDER[a.priority] ?? 9;
         const pb = PRIORITY_ORDER[b.priority] ?? 9;
         if (pa !== pb) return pa - pb;
         return b.updated_at.localeCompare(a.updated_at);
       });
-  }, [itemStatusById, items, reviewSummaries]);
+  }, [activeProject?.slug, itemStatusById, items, reviewSummaries]);
 
   const liveTelemetry: AgentTelemetry[] = useMemo(() => {
     if (agentTelemetry.length > 0) return agentTelemetry;
@@ -272,13 +275,7 @@ export function NowScreen() {
     );
   }, [activeProject?.slug, allPendingApprovals, approvals]);
 
-  const otherProjectPendingApprovals = useMemo(() => {
-    const slug = activeProject?.slug;
-    if (!slug) return [];
-    return allPendingApprovals.filter((a) => a.state === 'pending' && a.project_slug !== slug);
-  }, [activeProject?.slug, allPendingApprovals]);
-
-  const totalPendingApprovals = pendingApprovals.length + otherProjectPendingApprovals.length;
+  const totalPendingApprovals = pendingApprovals.length;
 
   const needsInputRoutes = useMemo(() => {
     const slug = activeProject?.slug;
@@ -334,9 +331,7 @@ export function NowScreen() {
       : totalPendingApprovals > 0 && needsYouItems.length > 0
         ? `${totalPendingApprovals} pending ${totalPendingApprovals === 1 ? 'decision' : 'decisions'} and ${needsYouItems.length} blocked ${needsYouItems.length === 1 ? 'item' : 'items'}.`
         : totalPendingApprovals > 0
-          ? otherProjectPendingApprovals.length > 0 && pendingApprovals.length === 0
-            ? 'Pending approval cards awaiting your decision in another project.'
-            : 'Pending approval cards awaiting your decision.'
+          ? 'Pending approval cards awaiting your decision.'
           : needsYouItems.length > 0
             ? 'Blocked items need your attention.'
             : 'An agent session needs your input.';
@@ -660,51 +655,6 @@ export function NowScreen() {
                   {pendingApprovals.map((apr) => (
                     <ApprovalCard key={apr.id} approval={apr} />
                   ))}
-                </View>
-              ) : null}
-
-              {otherProjectPendingApprovals.length > 0 ? (
-                <View style={{ marginTop: spacing.md, gap: spacing.sm }}>
-                  <Text style={[typography.sectionTitle, { color: colors.warning }]}>
-                    Waiting in other projects
-                  </Text>
-                  {otherProjectPendingApprovals.map((apr) => {
-                    const projName =
-                      projects.find((p) => p.slug === apr.project_slug)?.name || apr.project_slug;
-                    return (
-                      <View key={apr.id} style={{ gap: 6 }}>
-                        <View
-                          style={{
-                            flexDirection: 'row',
-                            alignItems: 'center',
-                            justifyContent: 'space-between',
-                            flexWrap: 'wrap',
-                            gap: spacing.xs,
-                          }}
-                        >
-                          <Badge label={projName} tone="warning" icon="code-branch" />
-                          <Pressable
-                            accessibilityRole="button"
-                            onPress={() => void selectProject(apr.project_slug)}
-                            style={({ pressed }) => ({
-                              paddingHorizontal: spacing.sm,
-                              paddingVertical: 3,
-                              borderRadius: radius.full,
-                              backgroundColor: colors.surfaceRaised,
-                              borderWidth: 1,
-                              borderColor: colors.border,
-                              opacity: pressed ? 0.75 : 1,
-                            })}
-                          >
-                            <Text style={[typography.caption, { color: colors.accent, fontWeight: '600' }]}>
-                              {`Switch to ${projName}`}
-                            </Text>
-                          </Pressable>
-                        </View>
-                        <ApprovalCard approval={apr} />
-                      </View>
-                    );
-                  })}
                 </View>
               ) : null}
 

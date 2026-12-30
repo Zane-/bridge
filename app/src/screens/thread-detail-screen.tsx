@@ -728,6 +728,10 @@ export function ThreadDetailScreen({
       try {
         const updated = await updateThread(thread.id, { wake_mode: mode });
         setFetchedThread(updated);
+        if (updated.wake_mode !== mode) {
+          showToast('Hub needs an update to change Agent wake mode', 'warning');
+          return;
+        }
         showToast(
           updated.wake_mode === 'all_messages'
             ? 'Agent wake: All messages'

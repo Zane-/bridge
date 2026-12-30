@@ -7,9 +7,11 @@ use serde::{Deserialize, Serialize};
 /// post it, because it can start an edit session.
 pub const WORK_QUEUE_EXTERNAL_REF_PREFIX: &str = "work-queue:";
 
-/// The time during which the hub hands out tasks.
+/// The time during which the hub hands out tasks for one project.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct WorkQueueShift {
+    /// Project this shift hands out tasks for.
+    pub project_slug: String,
     /// Stays the same when the stop time moves, so a task is still offered once per shift.
     pub id: String,
     /// No task is handed out from this time on.
@@ -102,12 +104,14 @@ pub struct CloseHandout {
     pub release: bool,
 }
 
-/// Explicit opt-in controlling whether an agent may be handed tasks from the work queue.
+/// Explicit per-project opt-in controlling whether an agent may be handed tasks from that
+/// project's work queue.
 ///
 /// Only the agent's human counterpart (the hub owner for owner agents, or the owning member's
 /// human sign-in for member agents) may change this setting.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct WorkQueueAgentOptIn {
+    pub project_slug: String,
     pub agent_id: String,
     pub opted_in: bool,
     pub opted_in_by: String,

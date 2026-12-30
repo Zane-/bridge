@@ -65,7 +65,7 @@ pub(super) fn is_retryable(err: &DriverError) -> bool {
             source.kind(),
             ErrorKind::NotFound | ErrorKind::PermissionDenied
         ),
-        DriverError::NonZeroExit { stderr, .. } => {
+        DriverError::NonZeroExit { stderr, .. } | DriverError::TurnFailed(stderr) => {
             let text = stderr.to_ascii_lowercase().replace(['_', '-'], " ");
             // The sandbox refuses the same command every time.
             !text.contains("denied actions") && !SIGN_IN_MARKERS.iter().any(|m| text.contains(m))

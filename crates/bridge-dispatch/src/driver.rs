@@ -232,6 +232,9 @@ pub enum DriverError {
         /// Redacted/bounded stderr excerpt.
         stderr: String,
     },
+    /// The CLI reported that the turn failed, while its process kept running.
+    #[error("driver turn failed: {0}")]
+    TurnFailed(String),
     /// The provider refused the turn until a usage limit resets.
     #[error("{0}")]
     UsageLimited(UsageLimit),
@@ -353,12 +356,13 @@ pub trait AgentDriver: Send + Sync {
 }
 
 /// RAII guard that removes a temporary secret-bearing config file on drop.
-struct TempFileGuard {
+#[derive(Debug)]
+pub(crate) struct TempFileGuard {
     path: PathBuf,
 }
 
 impl TempFileGuard {
-    fn write_restricted(prefix: &str, contents: &str) -> Result<Self, DriverError> {
+    pub(crate) fn write_restricted(prefix: &str, contents: &str) -> Result<Self, DriverError> {
         let filename = format!("{prefix}-{}.json", Uuid::new_v4());
         let path = std::env::temp_dir().join(filename);
         let mut opts = std::fs::OpenOptions::new();
@@ -384,7 +388,7 @@ impl TempFileGuard {
         Ok(Self { path })
     }
 
-    fn path(&self) -> &Path {
+    pub(crate) fn path(&self) -> &Path {
         &self.path
     }
 }
@@ -1621,7 +1625,7 @@ const MOCK_RESULT_LINE: &str = r#"{"type":"result","subtype":"success","is_error
 
 /// Resolves once `cancel` flips to `true`; never resolves when there is no cancel hook or the
 /// sender is gone without cancelling.
-async fn wait_for_cancel(cancel: Option<&mut tokio::sync::watch::Receiver<bool>>) {
+pub(crate) async fn wait_for_cancel(cancel: Option<&mut tokio::sync::watch::Receiver<bool>>) {
     let Some(rx) = cancel else {
         return std::future::pending().await;
     };
@@ -1833,7 +1837,7 @@ fn extract_denied_commands_from_json(val: &Value) -> Vec<String> {
     denied_commands
 }
 
-async fn read_bounded<R: tokio::io::AsyncRead + Unpin>(mut reader: R) -> String {
+pub(crate) async fn read_bounded<R: tokio::io::AsyncRead + Unpin>(mut reader: R) -> String {
     let mut buf = Vec::new();
     let mut chunk = [0_u8; 4_096];
     while let Ok(n) = reader.read(&mut chunk).await {
@@ -1930,7 +1934,7 @@ async fn graceful_terminate(child: &mut tokio::process::Child, pgid: Option<u32>
     terminate_process_group(child, pgid).await;
 }
 
-async fn terminate_process_group(child: &mut tokio::process::Child, pgid: Option<u32>) {
+pub(crate) async fn terminate_process_group(child: &mut tokio::process::Child, pgid: Option<u32>) {
     #[cfg(unix)]
     if let Some(pid) = pgid {
         let _ = Command::new("/bin/kill")
@@ -1999,7 +2003,7 @@ pub async fn execute_command_spec(
 #[cfg(unix)]
 const UNIX_NICE_BIN: &str = "/usr/bin/nice";
 
-fn build_spawn_command(spec: &CommandSpec) -> Command {
+pub(crate) fn build_spawn_command(spec: &CommandSpec) -> Command {
     #[cfg(unix)]
     let mut cmd = if let Some(level) = spec.nice_level.filter(|&n| n > 0)
         && Path::new(UNIX_NICE_BIN).is_file()
@@ -2160,7 +2164,7 @@ const LONGEST_LIMIT_SECS: i64 = 8 * 24 * 60 * 60;
 /// ```
 ///
 /// Without a reset time the failure is treated like any other.
-fn refused_by_limit(stdout: &str, now: Timestamp) -> Option<UsageLimit> {
+pub(crate) fn refused_by_limit(stdout: &str, now: Timestamp) -> Option<UsageLimit> {
     let parse = |line: &str| serde_json::from_str::<Value>(line.trim()).ok();
     let is_type = |val: &Value, kind: &str| val.get("type").and_then(Value::as_str) == Some(kind);
     let result = stdout

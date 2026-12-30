@@ -158,6 +158,17 @@ impl BridgeConfig {
                         .to_string(),
                 ));
             }
+            let api = self
+                .voice
+                .livekit_api_url
+                .as_deref()
+                .unwrap_or_default()
+                .trim();
+            if !(api.is_empty() || api.starts_with("http://") || api.starts_with("https://")) {
+                return Err(BridgeError::InvalidInput(
+                    "voice.livekit_api_url must be an http:// or https:// URL".to_string(),
+                ));
+            }
         }
 
         Ok(())

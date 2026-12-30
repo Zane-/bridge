@@ -4,13 +4,14 @@
 mod common;
 
 use std::sync::Arc;
+use std::time::Duration;
 
 use anyhow::{Context, Result, ensure};
 use base64::Engine as _;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use bridge_core::{
-    AgentRole, CreateInvite, DISPATCHED_SESSION_HEADER, HubEvent, MemberRole, RedeemInvite,
-    VoiceConfig,
+    AgentRole, CreateInvite, DISPATCHED_SESSION_HEADER, HubEvent, MemberRole, ParticipantKind,
+    RedeemInvite, VoiceConfig,
 };
 use bridge_server::AuthConfig;
 use bridge_server::voice::VoiceRuntime;
@@ -265,6 +266,307 @@ async fn a_member_ends_only_a_call_they_are_in() -> Result<()> {
     Ok(())
 }
 
+/// Opens a server-sent event stream.
+async fn listen(hub: &Hub, path: &str, token: &str) -> Result<reqwest::Response> {
+    let stream = hub
+        .server
+        .client
+        .get(hub.server.url(path))
+        .bearer_auth(token)
+        .send()
+        .await?;
+    ensure!(stream.status().is_success(), "{}", stream.status());
+    Ok(stream)
+}
+
+/// The `data` of each frame named `event`, up to and including the first one holding `last`.
+async fn frames(stream: &mut reqwest::Response, event: &str, last: &str) -> Result<Vec<Value>> {
+    let read = async {
+        let mut text = String::new();
+        let mut found = Vec::new();
+        loop {
+            let chunk = stream.chunk().await?.context("stream ended")?;
+            text.push_str(&String::from_utf8_lossy(&chunk));
+            while let Some(end) = text.find("\n\n") {
+                let frame: String = text.drain(..end + 2).collect();
+                if !frame.lines().any(|l| l == format!("event: {event}")) {
+                    continue;
+                }
+                let data = frame
+                    .lines()
+                    .find_map(|l| l.strip_prefix("data: "))
+                    .context("a frame without data")?;
+                found.push(serde_json::from_str(data)?);
+                if data.contains(last) {
+                    return Ok::<_, anyhow::Error>(found);
+                }
+            }
+        }
+    };
+    tokio::time::timeout(Duration::from_secs(10), read)
+        .await
+        .with_context(|| format!("no '{event}' frame holding '{last}'"))?
+}
+
+/// What the worker posts for something `handle` said.
+fn said(handle: &str, utterance: &str, text: &str, is_final: bool) -> Value {
+    json!({
+        "identity": format!("user:{handle}"),
+        "utterance_id": utterance,
+        "text": text,
+        "final": is_final,
+        "started_at_ms": 1200,
+    })
+}
+
+async fn join(hub: &Hub, id: &str, token: &str) -> Result<()> {
+    let (status, joined) = post(hub, &format!("/api/calls/{id}/join"), token, json!({})).await?;
+    ensure!(status == StatusCode::OK, "{status}: {joined}");
+    Ok(())
+}
+
+async fn transcript(hub: &Hub, id: &str, query: &str) -> Result<Vec<Value>> {
+    let path = format!("/api/calls/{id}/transcript{query}");
+    let (status, lines) = send(&hub.server, Method::GET, &path, Some(&hub.person), None).await?;
+    ensure!(status == StatusCode::OK, "{status}: {lines}");
+    lines.as_array().cloned().context("not a list")
+}
+
+/// A member of `project` with its own token.
+async fn member(hub: &Hub, project: &str, handle: &str) -> Result<String> {
+    let store = &hub.server.store;
+    let invite = store
+        .create_invite(CreateInvite {
+            project_slug: project.to_string(),
+            role: MemberRole::Viewer,
+            created_by: "owner".to_string(),
+            expires_in_secs: None,
+        })
+        .await?;
+    Ok(store
+        .redeem_invite(RedeemInvite {
+            code: invite.code,
+            handle: handle.to_string(),
+            display_name: None,
+        })
+        .await?
+        .token
+        .plaintext)
+}
+
+#[tokio::test]
+async fn captions_arrive_in_order_and_the_final_lines_are_saved() -> Result<()> {
+    let hub = hub().await?;
+    let id = start(&hub).await?;
+    join(&hub, &id, &hub.person).await?;
+    let viewer = member(&hub, "alpha", "kim").await?;
+    let project = post(
+        &hub,
+        "/api/projects",
+        &hub.person,
+        json!({ "slug": "beta", "name": "beta" }),
+    )
+    .await?;
+    ensure!(project.0.is_success(), "{}", project.0);
+    let outsider = member(&hub, "beta", "lee").await?;
+
+    let mut kim = listen(&hub, "/api/events", &viewer).await?;
+    let mut lee = listen(&hub, "/api/events", &outsider).await?;
+    let mut events = hub.server.store.subscribe();
+    let path = format!("/api/voice/worker/calls/{id}/transcript");
+    // Put together here so the file holds nothing that looks like a real credential.
+    let credential = format!("ghp_{}", "a1B2c3".repeat(6));
+    let last = format!("ship it with {credential}");
+    for body in [
+        said("owner", "u1", "ship", false),
+        said("owner", "u1", "ship it with", false),
+        said("owner", "u1", &last, true),
+        // A partial that arrives late does not reopen the line.
+        said("owner", "u1", "ship", false),
+        said("owner", "u2", "done", true),
+    ] {
+        let (status, reply) = post(&hub, &path, WORKER, body).await?;
+        assert_eq!(status, StatusCode::NO_CONTENT, "{reply}");
+    }
+
+    let captions = frames(&mut kim, "caption", "done").await?;
+    let seen: Vec<_> = captions
+        .iter()
+        .map(|c| {
+            assert_eq!(c["type"], "caption");
+            assert_eq!(c["data"]["speaker"], "owner");
+            (c["data"]["text"].as_str(), c["data"]["final"].as_bool())
+        })
+        .collect();
+    assert_eq!(
+        seen,
+        [
+            (Some("ship"), Some(false)),
+            (Some("ship it with"), Some(false)),
+            (Some("ship it with ghp_***"), Some(true)),
+            (Some("done"), Some(true)),
+        ]
+    );
+
+    let lines = transcript(&hub, &id, "").await?;
+    let texts: Vec<_> = lines.iter().map(|l| l["text"].as_str()).collect();
+    assert_eq!(texts, [Some("ship it with ghp_***"), Some("done")]);
+    let first = lines[0]["seq"].as_i64().context("no seq")?;
+    let rest = transcript(&hub, &id, &format!("?after={first}")).await?;
+    assert_eq!(rest.len(), 1);
+
+    // Nothing that starts agents' turns or mirrors messages hears a transcript line.
+    assert!(events.try_recv().is_err());
+
+    // Someone outside the project hears none of it: their first caption is their own call's.
+    let (status, other) = post(&hub, "/api/projects/beta/calls", &hub.person, json!({})).await?;
+    assert_eq!(status, StatusCode::CREATED, "{other}");
+    let other = other["id"].as_str().context("no id")?;
+    join(&hub, other, &hub.person).await?;
+    let (status, _) = post(
+        &hub,
+        &format!("/api/voice/worker/calls/{other}/transcript"),
+        WORKER,
+        said("owner", "u1", "beta words", true),
+    )
+    .await?;
+    assert_eq!(status, StatusCode::NO_CONTENT);
+    let captions = frames(&mut lee, "caption", "beta words").await?;
+    assert_eq!(captions.len(), 1, "{captions:?}");
+    Ok(())
+}
+
+#[tokio::test]
+async fn only_people_in_the_call_are_transcribed() -> Result<()> {
+    let hub = hub().await?;
+    let id = start(&hub).await?;
+    join(&hub, &id, &hub.person).await?;
+    let path = format!("/api/voice/worker/calls/{id}/transcript");
+    let mut agent = said("owner", "u1", "hello", true);
+    agent["identity"] = json!("agent:builder");
+    for body in [
+        agent,
+        said("stranger", "u1", "hello", true),
+        said("owner", " ", "hello", true),
+        said("owner", "u1", &"a".repeat(4_001), true),
+    ] {
+        let (status, _) = post(&hub, &path, WORKER, body).await?;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+    }
+
+    // The last words of an ended call are taken, but no new partial ones.
+    let (status, _) = post(
+        &hub,
+        &format!("/api/calls/{id}/end"),
+        &hub.person,
+        json!({}),
+    )
+    .await?;
+    assert_eq!(status, StatusCode::OK);
+    let (status, _) = post(&hub, &path, WORKER, said("owner", "u2", "bye", false)).await?;
+    assert_eq!(status, StatusCode::CONFLICT);
+    let (status, _) = post(&hub, &path, WORKER, said("owner", "u2", "bye", true)).await?;
+    assert_eq!(status, StatusCode::NO_CONTENT);
+    assert_eq!(transcript(&hub, &id, "").await?.len(), 1);
+    Ok(())
+}
+
+#[tokio::test]
+async fn an_interrupted_reply_is_saved_as_far_as_it_was_played() -> Result<()> {
+    let hub = hub().await?;
+    let store = &hub.server.store;
+    let id = start(&hub).await?;
+    join(&hub, &id, &hub.person).await?;
+    assert!(
+        store.request_speech(&id, "builder", "hi").await.is_err(),
+        "the agent is not in the call"
+    );
+    store
+        .join_call(&id, "builder", ParticipantKind::Agent)
+        .await?;
+
+    let mut worker = listen(&hub, "/api/voice/worker/events", WORKER).await?;
+    let mut app = listen(&hub, "/api/events", &hub.person).await?;
+    let credential = format!("ghp_{}", "a1B2c3".repeat(6));
+    let speech = store
+        .request_speech(&id, "builder", &format!("Héllo wörld {credential}"))
+        .await?;
+    assert_eq!(speech.text, "Héllo wörld ghp_***");
+    let asked = frames(&mut worker, "speak", &speech.speech_id).await?;
+    assert_eq!(asked[0]["text"], "Héllo wörld ghp_***");
+    assert_eq!(asked[0]["agent_id"], "builder");
+
+    let report = |speech_id: &str| format!("/api/voice/worker/calls/{id}/speech/{speech_id}");
+    let path = report(&speech.speech_id);
+    let (status, _) = post(&hub, &path, WORKER, json!({ "state": "started" })).await?;
+    assert_eq!(status, StatusCode::NO_CONTENT);
+    assert!(transcript(&hub, &id, "").await?.is_empty(), "still playing");
+    let (status, _) = post(&hub, &path, WORKER, json!({ "state": "interrupted" })).await?;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "played_chars is required");
+    // Seven characters, though more than seven bytes. A repeat changes nothing.
+    for played in [7, 11] {
+        let body = json!({ "state": "interrupted", "played_chars": played });
+        let (status, _) = post(&hub, &path, WORKER, body).await?;
+        assert_eq!(status, StatusCode::NO_CONTENT);
+    }
+
+    let lines = transcript(&hub, &id, "").await?;
+    assert_eq!(lines.len(), 1);
+    assert_eq!(lines[0]["text"], "Héllo w");
+    assert_eq!(lines[0]["interrupted"], true);
+    assert_eq!(lines[0]["speaker"], "builder");
+    assert_eq!(lines[0]["kind"], "agent");
+
+    // A reply that could not be spoken is not part of the transcript.
+    let failed = store.request_speech(&id, "builder", "never heard").await?;
+    let (status, _) = post(
+        &hub,
+        &report(&failed.speech_id),
+        WORKER,
+        json!({ "state": "failed" }),
+    )
+    .await?;
+    assert_eq!(status, StatusCode::NO_CONTENT);
+    let done = store.request_speech(&id, "builder", "all of it").await?;
+    let (status, _) = post(
+        &hub,
+        &report(&done.speech_id),
+        WORKER,
+        json!({ "state": "finished" }),
+    )
+    .await?;
+    assert_eq!(status, StatusCode::NO_CONTENT);
+    let lines = transcript(&hub, &id, "").await?;
+    let texts: Vec<_> = lines.iter().map(|l| l["text"].as_str()).collect();
+    assert_eq!(texts, [Some("Héllo w"), Some("all of it")]);
+
+    let captions = frames(&mut app, "caption", "all of it").await?;
+    let seen: Vec<_> = captions
+        .iter()
+        .map(|c| (c["data"]["text"].as_str(), c["data"]["final"].as_bool()))
+        .collect();
+    assert_eq!(
+        seen,
+        [
+            (Some("Héllo wörld ghp_***"), Some(false)),
+            (Some("Héllo w"), Some(true)),
+            // Clears nothing shown, and says the reply is over.
+            (Some(""), Some(true)),
+            (Some("all of it"), Some(true)),
+        ]
+    );
+
+    let (status, _) = post(
+        &hub,
+        &report("nope"),
+        WORKER,
+        json!({ "state": "finished" }),
+    )
+    .await?;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+    Ok(())
+}
+
 /// A stand-in `LiveKit` that answers its root and refuses every key.
 async fn livekit_refusing_keys() -> Result<String> {
     let router = axum::Router::new()
@@ -414,10 +716,14 @@ async fn the_worker_secret_opens_the_worker_routes_and_nothing_else() -> Result<
     let id = start(&hub).await?;
     let token_path = format!("/api/voice/worker/calls/{id}/token");
     let left_path = format!("/api/voice/worker/calls/{id}/participants/owner/left");
+    let transcript_path = format!("/api/voice/worker/calls/{id}/transcript");
+    let speech_path = format!("/api/voice/worker/calls/{id}/speech/any");
     let routes = [
         (Method::GET, "/api/voice/worker/events"),
         (Method::POST, token_path.as_str()),
         (Method::POST, left_path.as_str()),
+        (Method::POST, transcript_path.as_str()),
+        (Method::POST, speech_path.as_str()),
     ];
     for (method, path) in &routes {
         for credential in [None, Some(hub.person.as_str()), Some("wrong")] {

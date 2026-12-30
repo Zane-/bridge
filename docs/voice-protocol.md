@@ -1,7 +1,7 @@
 # Voice calls: hub protocol
 
 The contract between the hub, the voice worker and the app. Plan: forum thread
-`ec57b562`. Each section says which task builds it. Only **1a** is implemented so far.
+`ec57b562`. Each section says which task builds it. **1a** and **1c** are implemented, and part of **2a**.
 
 ## Parts
 
@@ -117,28 +117,54 @@ hub token opens them.
 
 On reconnect the worker replaces its state with the new `snapshot`.
 
-## Transcript (1c, not built)
+## Transcript (1c)
 
-`POST /api/voice/worker/calls/{id}/transcript`
+`POST /api/voice/worker/calls/{id}/transcript` answers `204`.
 
 ```json
 { "identity": "user:zane", "utterance_id": "…", "text": "…", "final": false, "started_at_ms": 0 }
 ```
 
-The hub takes the speaker from `identity`, which LiveKit set from the token, never from the words.
-Repeated posts with one `utterance_id` replace each other until `final`. The hub masks secrets,
-stores final lines only, and sends every line to the app as `caption`. Lines wake no dispatch
-turns and are not mirrored to Discord.
+- The hub takes the speaker from `identity`, which LiveKit set from the token, never from the
+  words. It must be `user:<handle>` of someone who is or was in the call.
+- Each post carries the whole utterance so far and replaces the one before it, until `final`.
+  Posts after the final one are ignored. Send one utterance's posts one at a time, in order.
+- `started_at_ms` counts from the call's `started_at`.
+- `text` holds up to 4000 characters and `utterance_id` up to 128. An empty `final` text clears the
+  captions of an utterance that came to nothing; it is not saved.
+- After a call ends, only `final` posts are taken, for 30 seconds.
 
-## Speech and interruption (1b, 2b, not built)
+The hub masks secrets, sends every post to the app as a caption and stores final lines only. No
+audio reaches the hub. Transcript lines are not messages: they wake no dispatch turns and are not
+mirrored to Discord.
+
+### Captions and the saved transcript
+
+`GET /api/events` carries `caption` events, `{ "type": "caption", "data": line }`, to anyone who
+can view the project. `GET /api/calls/{id}/transcript` (viewer; `?after=<seq>`, `?limit=`, default
+500) returns the saved lines in the order they finished.
+
+```json
+{
+  "seq": 12, "call_id": "…", "project_slug": "bridge", "utterance_id": "…",
+  "speaker": "zane", "kind": "human", "text": "…", "started_at_ms": 4200,
+  "final": true, "interrupted": false
+}
+```
+
+A caption replaces the earlier one with the same `kind`, `speaker` and `utterance_id`. Its `seq` is
+`null` until the line is saved. Captions are not replayed after a reconnect, so fetch the
+transcript after the last `seq` seen.
+
+## Speech and interruption (1c; `stop_speech` in 2b)
 
 Hub to worker, on the events stream:
 
-- `speak` `{ speech_id, call_id, agent_id, text }`. `text` is already masked. Synthesize only now,
-  and stream it.
-- `stop_speech` `{ speech_id }`.
+- `speak` `{ speech_id, call_id, project_slug, agent_id, text }`. `text` is already masked.
+  Synthesize only now, and stream it. It is sent once, and not again after a reconnect.
+- `stop_speech` `{ speech_id }` (2b, not built).
 
-Worker to hub: `POST /api/voice/worker/calls/{id}/speech/{speech_id}`
+Worker to hub: `POST /api/voice/worker/calls/{id}/speech/{speech_id}` answers `204`.
 
 ```json
 { "state": "started | finished | interrupted | failed", "played_chars": 118 }
@@ -146,8 +172,10 @@ Worker to hub: `POST /api/voice/worker/calls/{id}/speech/{speech_id}`
 
 `played_chars` counts the Unicode scalar values of `text` that were **played**, not merely
 generated. It is required for `interrupted`, including when the worker stopped speech on its own
-because a person talked over it. The hub stores the line cut there, marks it interrupted and tells
-the agent.
+because a person talked over it. The hub stores the line cut there and marks it interrupted. A
+`failed` speech is stored the same way if any of it was played, and dropped if none was. The first
+`finished`, `interrupted` or `failed` report settles a speech; later ones change nothing. Telling
+the agent it was cut off is 2a.
 
 ## Router (2b, not built)
 

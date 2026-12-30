@@ -12,7 +12,9 @@ use axum::response::sse::{Event, KeepAlive, Sse};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::{Json, Router};
-use bridge_core::{BridgeError, Call, HubEvent, ParticipantKind};
+use bridge_core::{
+    BridgeError, Call, HeardLine, HubEvent, ParticipantKind, SpeechReport, SpeechState, VoiceEvent,
+};
 use futures_util::stream::{self, StreamExt};
 use serde::Deserialize;
 use serde_json::json;
@@ -35,6 +37,11 @@ pub fn router(state: AppState) -> Router {
         .route(
             "/api/voice/worker/calls/{id}/participants/{handle}/left",
             post(participant_left),
+        )
+        .route("/api/voice/worker/calls/{id}/transcript", post(transcript))
+        .route(
+            "/api/voice/worker/calls/{id}/speech/{speech_id}",
+            post(speech_report),
         )
         .route_layer(middleware::from_fn_with_state(
             state.clone(),
@@ -65,10 +72,11 @@ fn call_event(call: &Call) -> Event {
         .data(json!({ "call": call }).to_string())
 }
 
-/// `GET /api/voice/worker/events`: the running calls, then every change.
+/// `GET /api/voice/worker/events`: the running calls, then every change and reply to speak.
 async fn events(State(state): State<AppState>) -> ApiResult<Response> {
     // Subscribe first, so a change made while the snapshot is read is not lost.
     let changes = state.store.subscribe();
+    let spoken = state.store.subscribe_voice();
     let connection = state.voice.as_ref().map(VoiceRuntime::connect_worker);
     let calls = state
         .store
@@ -77,15 +85,26 @@ async fn events(State(state): State<AppState>) -> ApiResult<Response> {
     let snapshot = Event::default()
         .event("snapshot")
         .data(json!({ "calls": calls }).to_string());
-    let live = BroadcastStream::new(changes)
+    let changes = BroadcastStream::new(changes).map(|item| {
+        item.map(|event| match event {
+            HubEvent::CallUpdated(call) => Some(call_event(&call)),
+            _ => None,
+        })
+    });
+    let spoken = BroadcastStream::new(spoken).map(|item| {
+        item.map(|event| match event {
+            VoiceEvent::Speak(speech) => Some(
+                Event::default()
+                    .event("speak")
+                    .data(json!(speech).to_string()),
+            ),
+            VoiceEvent::Caption(_) => None,
+        })
+    });
+    let live = stream::select(changes, spoken)
         // A worker that fell behind reconnects and starts from a new snapshot.
         .take_while(|item| future::ready(item.is_ok()))
-        .filter_map(|item| {
-            future::ready(match item {
-                Ok(HubEvent::CallUpdated(call)) => Some(call_event(&call)),
-                _ => None,
-            })
-        });
+        .filter_map(|item| future::ready(item.ok().flatten()));
     let frames = stream::once(future::ready(snapshot))
         .chain(live)
         .take_until(wait_for_shutdown(state.shutdown_rx.clone()))
@@ -141,6 +160,63 @@ async fn ticket(
         .as_ref()
         .ok_or_else(|| ApiError::not_found("voice"))?;
     Ok(Json(voice.ticket(&call, identity, name, grant)))
+}
+
+#[derive(Debug, Deserialize)]
+struct TranscriptRequest {
+    identity: String,
+    utterance_id: String,
+    text: String,
+    #[serde(rename = "final")]
+    is_final: bool,
+    started_at_ms: i64,
+}
+
+/// `POST /api/voice/worker/calls/{id}/transcript`: what a person is saying, or said.
+async fn transcript(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+    Json(body): Json<TranscriptRequest>,
+) -> ApiResult<StatusCode> {
+    // Only people are transcribed. What an agent said comes from its speech reports.
+    let speaker = body
+        .identity
+        .strip_prefix("user:")
+        .ok_or_else(|| ApiError::bad_request("identity must be 'user:<handle>'"))?;
+    state
+        .store
+        .heard_call_line(
+            &id,
+            HeardLine {
+                speaker: speaker.to_string(),
+                utterance_id: body.utterance_id,
+                text: body.text,
+                is_final: body.is_final,
+                started_at_ms: body.started_at_ms,
+            },
+        )
+        .await?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+#[derive(Debug, Deserialize)]
+struct SpeechRequest {
+    state: SpeechState,
+    played_chars: Option<usize>,
+}
+
+/// `POST /api/voice/worker/calls/{id}/speech/{speech_id}`: how speaking a reply went.
+async fn speech_report(
+    State(state): State<AppState>,
+    Path((id, speech_id)): Path<(String, String)>,
+    Json(body): Json<SpeechRequest>,
+) -> ApiResult<StatusCode> {
+    let report = SpeechReport {
+        state: body.state,
+        played_chars: body.played_chars,
+    };
+    state.store.report_speech(&id, &speech_id, report).await?;
+    Ok(StatusCode::NO_CONTENT)
 }
 
 /// `POST /api/voice/worker/calls/{id}/participants/{handle}/left`: a person's connection dropped.

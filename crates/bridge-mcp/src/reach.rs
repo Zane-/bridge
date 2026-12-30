@@ -392,6 +392,22 @@ pub async fn member_receives(
     }
 }
 
+/// [`member_receives`] for something from `project_slug` that any of its viewers may see.
+pub async fn member_views(
+    store: &dyn BridgeStore,
+    member_id: &str,
+    project_slug: &str,
+) -> Option<bool> {
+    match MemberScope::load(store, member_id).await {
+        Ok(scope) => Some(scope.reach(MemberRole::Viewer).includes(project_slug)),
+        Err(BridgeError::Forbidden) => None,
+        Err(err) => {
+            warn!(error = %err, "dropped an event that could not be checked");
+            Some(false)
+        }
+    }
+}
+
 impl MemberScope {
     /// Whether a live stream may send this member `event`.
     ///

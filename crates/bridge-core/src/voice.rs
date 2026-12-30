@@ -5,6 +5,103 @@ use serde::{Deserialize, Serialize};
 /// Longest call title, in characters.
 pub const MAX_CALL_TITLE_CHARS: usize = 200;
 
+/// Longest transcript line or spoken reply, in characters.
+pub const MAX_CALL_LINE_CHARS: usize = 4_000;
+
+/// Longest utterance ID, in characters.
+pub const MAX_UTTERANCE_ID_CHARS: usize = 128;
+
+/// How long after a call ends the last words of its speakers are still taken.
+pub const LATE_LINE_SECS: i64 = 30;
+
+/// One line of a call's transcript, as stored and as sent live in a `caption`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CallLine {
+    /// Position in the saved transcript. A caption that is not final has none.
+    pub seq: Option<i64>,
+    /// Call ID.
+    pub call_id: String,
+    /// Owning project.
+    pub project_slug: String,
+    /// Same for every caption of one utterance.
+    pub utterance_id: String,
+    /// Handle of the person or agent speaking, taken from their room identity.
+    pub speaker: String,
+    /// Person or agent.
+    pub kind: ParticipantKind,
+    /// The words, with credentials masked.
+    pub text: String,
+    /// When the utterance began, in milliseconds since the call started.
+    pub started_at_ms: i64,
+    /// Whether these are the last words of the utterance.
+    #[serde(rename = "final")]
+    pub is_final: bool,
+    /// Whether an agent was cut off; `text` is then only what was played.
+    pub interrupted: bool,
+}
+
+/// What the voice worker heard a person say.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HeardLine {
+    /// Person's handle, from the room identity.
+    pub speaker: String,
+    /// Same for every post of one utterance.
+    pub utterance_id: String,
+    /// The words so far.
+    pub text: String,
+    /// Whether the utterance is over.
+    pub is_final: bool,
+    /// When it began, in milliseconds since the call started.
+    pub started_at_ms: i64,
+}
+
+/// Text for the voice worker to speak in an agent's voice.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Speech {
+    /// Speech ID.
+    pub speech_id: String,
+    /// Call ID.
+    pub call_id: String,
+    /// Owning project.
+    pub project_slug: String,
+    /// Agent speaking.
+    pub agent_id: String,
+    /// The words, with credentials masked.
+    pub text: String,
+}
+
+/// What the voice worker says happened to a speech.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SpeechState {
+    /// Audio began playing.
+    Started,
+    /// All of it was played.
+    Finished,
+    /// Playback was stopped partway.
+    Interrupted,
+    /// It could not be spoken.
+    Failed,
+}
+
+/// The voice worker's report on a speech.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SpeechReport {
+    /// What happened.
+    pub state: SpeechState,
+    /// Unicode scalar values of the text that were played. Required for `Interrupted`.
+    pub played_chars: Option<usize>,
+}
+
+/// A live change to a call that is too frequent or too narrow for [`crate::HubEvent`].
+#[derive(Debug, Clone)]
+pub enum VoiceEvent {
+    /// Words said in a call: sent to the app.
+    Caption(CallLine),
+    /// An agent's reply to speak: sent to the voice worker.
+    Speak(Speech),
+}
+
 /// Who a call participant is.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]

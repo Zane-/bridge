@@ -35,6 +35,7 @@ mod store;
 mod task_sync;
 mod threads;
 mod tokens;
+mod transcript;
 mod verifications;
 mod wakeups;
 mod work_queue;

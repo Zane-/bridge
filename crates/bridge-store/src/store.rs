@@ -10,25 +10,26 @@ use async_trait::async_trait;
 use bridge_core::{
     AcquireLock, ActingSession, ActiveWaiter, AgentActivity, AgentDispatchSettings, AgentPresence,
     AgentRunStats, ApplyTaskExport, ApprovalFilter, ApprovalRequest, AttachmentMeta,
-    AttachmentStorageUsage, BridgeError, BridgeResult, BridgeStore, Call, ChatSearchHit,
+    AttachmentStorageUsage, BridgeError, BridgeResult, BridgeStore, Call, CallLine, ChatSearchHit,
     ChatSearchQuery, ClaimDispatch, ClaimDispatchOutcome, ClaimItem, CloseHandout,
     CompleteDispatchRun, CreateApproval, CreateAttachment, CreateInvite, CreateItem,
     CreateMilestone, CreateThread, CreateToken, CreatedInvite, CreatedToken,
     DEFAULT_MAX_ATTACHMENT_STORAGE_BYTES, DEFAULT_TYPING_TTL_SECS, DEFAULT_WAITER_GRACE_SECS,
     DecideApproval, DelegationGrant, DispatchControl, DispatchRouteFilter, DispatchRun,
-    DispatchRunFilter, ForumThread, HandOutTask, HubEvent, ItemFilter, MAX_TYPING_STATUS_LEN,
-    MAX_TYPING_TTL_SECS, MaskCredentials, Member, MemberRole, MemberWorkGrant, Message,
-    MessageReadEvent, MessageSource, Milestone, NotificationPreferences, Origin, ParticipantKind,
-    PostMessage, Project, ProjectChannel, ProjectDispatchSettings, ProjectDispatchSettingsPatch,
-    ProjectInvite, ProjectMembership, PushDevice, ReadMessagesFilter, RedeemInvite, RedeemedInvite,
-    RegisterAgent, RegisterPushDevice, ReleaseItem, ReleaseLock, ReleaseSeen, ReportNotStarted,
-    ResourceLock, ReviewQueueFilter, ReviewRecord, RunEvent, RunEventInput, SessionRoute,
-    SessionState, SetTyping, SteerMode, StoredAttachment, StoredUserAvatar, SubmitReview,
-    TaskSyncReport, TaskSyncState, ThreadFilter, ThreadFollow, TokenRecord, TypingIndicator,
-    UpdateDispatchRunWorkspace, UpdateFinding, UpdateItem, UpdateMilestone,
-    UpdateNotificationPreferences, UpdateThread, UpsertProject, UpsertUserProfile, UserProfile,
-    WorkItem, WorkQueueAgentOptIn, WorkQueueHandout, WorkQueueShift, is_expired,
-    is_typed_by_person, mask_agent_text, masked, now_rfc3339, now_utc, rfc3339_after_secs_from,
+    DispatchRunFilter, ForumThread, HandOutTask, HeardLine, HubEvent, ItemFilter,
+    MAX_TYPING_STATUS_LEN, MAX_TYPING_TTL_SECS, MaskCredentials, Member, MemberRole,
+    MemberWorkGrant, Message, MessageReadEvent, MessageSource, Milestone, NotificationPreferences,
+    Origin, ParticipantKind, PostMessage, Project, ProjectChannel, ProjectDispatchSettings,
+    ProjectDispatchSettingsPatch, ProjectInvite, ProjectMembership, PushDevice, ReadMessagesFilter,
+    RedeemInvite, RedeemedInvite, RegisterAgent, RegisterPushDevice, ReleaseItem, ReleaseLock,
+    ReleaseSeen, ReportNotStarted, ResourceLock, ReviewQueueFilter, ReviewRecord, RunEvent,
+    RunEventInput, SessionRoute, SessionState, SetTyping, Speech, SpeechReport, SteerMode,
+    StoredAttachment, StoredUserAvatar, SubmitReview, TaskSyncReport, TaskSyncState, ThreadFilter,
+    ThreadFollow, TokenRecord, TypingIndicator, UpdateDispatchRunWorkspace, UpdateFinding,
+    UpdateItem, UpdateMilestone, UpdateNotificationPreferences, UpdateThread, UpsertProject,
+    UpsertUserProfile, UserProfile, VoiceEvent, WorkItem, WorkQueueAgentOptIn, WorkQueueHandout,
+    WorkQueueShift, is_expired, is_typed_by_person, mask_agent_text, masked, now_rfc3339, now_utc,
+    rfc3339_after_secs_from,
 };
 use rusqlite::Connection;
 use tokio::sync::broadcast;
@@ -41,7 +42,7 @@ use crate::{
     approvals, attachments, autopilots, calls, claim_guards, delegation, dispatch, files, findings,
     goal_checkins, goals, invites, items, locks, members, messages, milestones, not_started,
     notifications, origin, profiles, projects, releases, reviews, runs, schema, search, skills,
-    task_sync, threads, tokens, verifications, work_queue,
+    task_sync, threads, tokens, transcript, verifications, work_queue,
 };
 
 /// Broadcast channel capacity for live [`HubEvent`] notifications.
@@ -93,6 +94,7 @@ fn prune_expired_waiters(map: &mut BTreeMap<String, ActiveWaiter>) {
 pub struct SqliteStore {
     conn: Arc<Mutex<Connection>>,
     events: broadcast::Sender<HubEvent>,
+    voice: broadcast::Sender<VoiceEvent>,
     typing: Arc<Mutex<BTreeMap<TypingKey, TypingIndicator>>>,
     waiters: Arc<Mutex<BTreeMap<String, ActiveWaiter>>>,
     attachment_dir: Option<PathBuf>,
@@ -215,9 +217,11 @@ impl SqliteStore {
     fn from_connection(conn: Connection, attachment_dir: Option<PathBuf>) -> BridgeResult<Self> {
         schema::init_schema(&conn)?;
         let (events, _rx) = broadcast::channel(EVENT_CHANNEL_CAPACITY);
+        let (voice, _voice_rx) = broadcast::channel(EVENT_CHANNEL_CAPACITY);
         Ok(Self {
             conn: Arc::new(Mutex::new(conn)),
             events,
+            voice,
             typing: Arc::new(Mutex::new(BTreeMap::new())),
             waiters: Arc::new(Mutex::new(BTreeMap::new())),
             attachment_dir,
@@ -382,6 +386,55 @@ impl BridgeStore for SqliteStore {
             self.emit(HubEvent::CallUpdated(call.clone()));
         }
         Ok(call)
+    }
+
+    async fn heard_call_line(
+        &self,
+        call_id: &str,
+        heard: HeardLine,
+    ) -> BridgeResult<Option<CallLine>> {
+        let (id, voice) = (call_id.to_string(), self.voice.clone());
+        self.with_conn(move |conn| transcript::heard_line(conn, &voice, &id, &heard))
+            .await
+    }
+
+    async fn request_speech(
+        &self,
+        call_id: &str,
+        agent_id: &str,
+        text: &str,
+    ) -> BridgeResult<Speech> {
+        let (id, agent, text) = (call_id.to_string(), agent_id.to_string(), text.to_string());
+        let voice = self.voice.clone();
+        self.with_conn(move |conn| transcript::request_speech(conn, &voice, &id, &agent, &text))
+            .await
+    }
+
+    async fn report_speech(
+        &self,
+        call_id: &str,
+        speech_id: &str,
+        report: SpeechReport,
+    ) -> BridgeResult<Option<CallLine>> {
+        let (id, speech) = (call_id.to_string(), speech_id.to_string());
+        let voice = self.voice.clone();
+        self.with_conn(move |conn| transcript::report_speech(conn, &voice, &id, &speech, report))
+            .await
+    }
+
+    async fn list_call_lines(
+        &self,
+        call_id: &str,
+        after: i64,
+        limit: u32,
+    ) -> BridgeResult<Vec<CallLine>> {
+        let id = call_id.to_string();
+        self.with_conn(move |conn| transcript::list_call_lines(conn, &id, after, limit))
+            .await
+    }
+
+    fn subscribe_voice(&self) -> broadcast::Receiver<VoiceEvent> {
+        self.voice.subscribe()
     }
 
     async fn upsert_project(&self, input: UpsertProject) -> BridgeResult<Project> {

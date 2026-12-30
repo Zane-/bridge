@@ -1778,8 +1778,12 @@ async fn create_tool_approval_card(
     srv: &TestServer,
     token: &str,
     target: &str,
-    allow_always_label: &str,
 ) -> anyhow::Result<String> {
+    let options = bridge_dispatch::build_tool_command_approval_options(
+        target,
+        "iOS App",
+        bridge_core::ToolchainPreset::for_command(target),
+    );
     let card = srv
         .post_expect_json(
             "/api/approvals",
@@ -1792,11 +1796,7 @@ async fn create_tool_approval_card(
                 "title": format!("Allow `{target}` in iOS App?"),
                 "target": target,
                 "details": format!("Tried to run `{target}`"),
-                "options": [
-                    { "label": allow_always_label, "approves": true },
-                    { "label": "Allow once", "approves": true },
-                    { "label": "Deny", "approves": false }
-                ]
+                "options": options
             }),
             StatusCode::OK,
         )
@@ -1831,10 +1831,9 @@ async fn tool_command_approval_cards_apply_to_project_settings_and_stay_one_time
     .unwrap();
 
     // 1. "Allow always (Swift / iOS)" enables the SwiftIos preset in ProjectDispatchSettings.
-    let swift_id =
-        create_tool_approval_card(&srv, &agent_tok, "swiftc", "Allow always (Swift / iOS)")
-            .await
-            .unwrap();
+    let swift_id = create_tool_approval_card(&srv, &agent_tok, "swiftc")
+        .await
+        .unwrap();
     let decided_swift = srv
         .post_expect_json(
             &format!("/api/approvals/{swift_id}/decide"),
@@ -1847,7 +1846,7 @@ async fn tool_command_approval_cards_apply_to_project_settings_and_stay_one_time
     assert_eq!(decided_swift["applied_project_settings"], true);
 
     // 2. "Allow always" for a custom safe tool appends to `allowed_commands`.
-    let just_id = create_tool_approval_card(&srv, &agent_tok, "just", "Allow always")
+    let just_id = create_tool_approval_card(&srv, &agent_tok, "just")
         .await
         .unwrap();
     let decided_just = srv
@@ -1862,7 +1861,7 @@ async fn tool_command_approval_cards_apply_to_project_settings_and_stay_one_time
     assert_eq!(decided_just["applied_project_settings"], true);
 
     // 3. "Allow once" does NOT mutate project settings and leaves the card unconsumed for 1 turn.
-    let cmake_id = create_tool_approval_card(&srv, &agent_tok, "cmake", "Allow always")
+    let cmake_id = create_tool_approval_card(&srv, &agent_tok, "cmake")
         .await
         .unwrap();
     let decided_cmake = srv

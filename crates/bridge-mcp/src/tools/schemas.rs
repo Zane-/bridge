@@ -815,7 +815,7 @@ fn git_ops_tool_definitions() -> Vec<ToolDefinition> {
         ),
         tool(
             "bridge_pr_create",
-            "Create a GitHub pull request hub-side from a pushed bridge/<agent_id>/<name> branch (or return the existing open PR for that branch idempotently). Works even when the agent's local shell sandbox blocks outbound network. Optionally links the PR onto a Bridge work item and syncs GitHub.",
+            "Create a GitHub pull request hub-side from a pushed bridge/<agent_id>/<name> branch (or return the existing open PR for that branch idempotently). If an open draft PR already exists for that branch and draft=false is passed, marks it ready for review hub-side. Works even when the agent's local shell sandbox blocks outbound network. Optionally links the PR onto a Bridge work item and syncs GitHub.",
             json!({
                 "type": "object",
                 "properties": {
@@ -824,7 +824,7 @@ fn git_ops_tool_definitions() -> Vec<ToolDefinition> {
                     "title": { "type": "string", "maxLength": 256, "description": "Single-line PR title." },
                     "body": { "type": "string", "description": "Markdown PR body." },
                     "base": { "type": "string", "description": "Target base branch (defaults to project.default_branch, usually 'main')." },
-                    "draft": { "type": "boolean", "description": "Create as a draft PR (default true)." },
+                    "draft": { "type": "boolean", "description": "Create as a draft PR (default true). Pass false to open ready for review or mark an existing draft PR on this branch ready for review." },
                     "item_id": { "type": "string", "description": "Optional Bridge work item ID in the same project to attach pr_number/pr_url/branch/head_sha (if that item already tracks another PR, creates a child PR linked under it)." },
                     "parent_id": { "type": "string", "description": "Optional top-level parent Bridge task ID to link the created PR under so the parent auto-completes when all child PRs merge." }
                 },

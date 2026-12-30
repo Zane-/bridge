@@ -183,6 +183,7 @@ pub const CLAUDE_WORKTREE_EDIT_CORE_TOOLS: &[&str] = &[
     "Bash(gh pr list:*)",
     "Bash(gh pr create:*)",
     "Bash(gh pr edit:*)",
+    "Bash(gh pr ready:*)",
     "Bash(ls:*)",
     "Bash(rg:*)",
     "Bash(wc:*)",
@@ -293,6 +294,7 @@ pub const DEFAULT_CLAUDE_WORKTREE_EDIT_TOOLS: &[&str] = &[
     "Bash(gh pr list:*)",
     "Bash(gh pr create:*)",
     "Bash(gh pr edit:*)",
+    "Bash(gh pr ready:*)",
     "Bash(cargo:*)",
     "Bash(rustfmt:*)",
     "Bash(node:*)",
@@ -406,6 +408,16 @@ pub struct ProjectDispatchConfig {
     pub allowed_commands: Vec<String>,
 }
 
+/// Effective PR merge policy for a project (controlled by Settings → Projects → Auto-merge).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum ProjectMergePolicy {
+    /// Human approval card (`merge_pr`) required before calling `bridge_pr_merge`.
+    #[default]
+    ApprovalCardRequired,
+    /// Hub-enforced cross-model PR auto-merge is enabled in project settings.
+    AutoMergeEnabled,
+}
+
 /// Effective per-project dispatch policy: the local `dispatch.toml` project block narrowed by
 /// the Hub's live [`ProjectDispatchSettings`] (Settings → Projects).
 ///
@@ -432,6 +444,8 @@ pub struct EffectiveProjectPolicy {
     pub toolchains: Vec<ToolchainPreset>,
     /// Effective extra validated command prefixes active for `worktree_edit` turns on this project.
     pub allowed_commands: Vec<String>,
+    /// Whether hub-enforced cross-model PR auto-merge is currently enabled in project settings.
+    pub merge_policy: ProjectMergePolicy,
 }
 
 impl EffectiveProjectPolicy {
@@ -490,6 +504,11 @@ impl EffectiveProjectPolicy {
             lead_agent,
             toolchains,
             allowed_commands: command_set.into_iter().collect(),
+            merge_policy: if live.and_then(|s| s.auto_merge).unwrap_or(false) {
+                ProjectMergePolicy::AutoMergeEnabled
+            } else {
+                ProjectMergePolicy::ApprovalCardRequired
+            },
         }
     }
 

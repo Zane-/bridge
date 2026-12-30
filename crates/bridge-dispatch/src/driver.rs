@@ -739,6 +739,7 @@ pub fn build_agy_worktree_edit_settings_json_with_toolchains(
         "command(gh pr list)".to_string(),
         "command(gh pr create)".to_string(),
         "command(gh pr edit)".to_string(),
+        "command(gh pr ready)".to_string(),
         "command(scripts/dev.sh)".to_string(),
         "command(scripts/presubmit.py)".to_string(),
         "command(scripts/tasks.py)".to_string(),

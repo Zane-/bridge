@@ -951,6 +951,7 @@ fn json_output_parser_and_prompt_provenance_headers() {
         worktree_rotated_from: None,
         worktree_dirty_warning: None,
         allow_approval_gated_merge: false,
+        merge_policy: bridge_dispatch::ProjectMergePolicy::ApprovalCardRequired,
         resumed: true,
         prior_context: &prior,
         new_messages: &new_msgs,
@@ -984,6 +985,7 @@ fn worktree_edit_prompt_includes_branch_and_boundaries() {
         worktree_rotated_from: None,
         worktree_dirty_warning: None,
         allow_approval_gated_merge: false,
+        merge_policy: bridge_dispatch::ProjectMergePolicy::ApprovalCardRequired,
         resumed: false,
         prior_context: &[],
         new_messages: &[],
@@ -996,11 +998,12 @@ fn worktree_edit_prompt_includes_branch_and_boundaries() {
     assert!(wt_prompt.contains("worktree_edit"));
     assert!(wt_prompt.contains("bridge-dispatched-edit"));
     assert!(wt_prompt.contains("NEVER merge to main/master"));
+    assert!(wt_prompt.contains("Auto-merge is OFF for this project"));
     assert!(wt_prompt.contains("bridge/neon-mac/*"));
     assert!(!wt_prompt.contains("main session"));
 
-    // Even if allow_approval_gated_merge is set on a project config, CLI prompt keeps raw
-    // `gh pr merge` hard-denied until a Hub-verified MCP merge tool exists.
+    // Even when auto-merge is enabled on the project, CLI prompt keeps raw `gh pr merge`
+    // hard-denied and explicitly tells the agent to use `bridge_pr_merge` directly without a card.
     let merge_prompt = build_turn_prompt(&TurnPromptInput {
         agent_id: "opus-mac",
         project: None,
@@ -1014,6 +1017,7 @@ fn worktree_edit_prompt_includes_branch_and_boundaries() {
         worktree_rotated_from: None,
         worktree_dirty_warning: None,
         allow_approval_gated_merge: true,
+        merge_policy: bridge_dispatch::ProjectMergePolicy::AutoMergeEnabled,
         resumed: true,
         prior_context: &[],
         new_messages: &[],
@@ -1023,6 +1027,8 @@ fn worktree_edit_prompt_includes_branch_and_boundaries() {
     });
     assert!(merge_prompt.contains("NEVER merge to main/master"));
     assert!(merge_prompt.contains("NEVER push directly to main/master"));
+    assert!(merge_prompt.contains("Auto-merge is ENABLED for this project"));
+    assert!(merge_prompt.contains("gh pr ready"));
     assert!(!merge_prompt.contains("[LEAD TRIAGE]"));
 
     let roster = vec!["neon-mac".to_string()];
@@ -1039,6 +1045,7 @@ fn worktree_edit_prompt_includes_branch_and_boundaries() {
         worktree_rotated_from: None,
         worktree_dirty_warning: None,
         allow_approval_gated_merge: false,
+        merge_policy: bridge_dispatch::ProjectMergePolicy::ApprovalCardRequired,
         resumed: true,
         prior_context: &[],
         new_messages: &[],
@@ -2272,6 +2279,7 @@ fn worktree_rotates_clean_merged_branch_and_refuses_dirty_merged_branch() {
         worktree_rotated_from: wt_dirty.rotated_from.as_deref(),
         worktree_dirty_warning: wt_dirty.dirty_warning.as_deref(),
         allow_approval_gated_merge: false,
+        merge_policy: bridge_dispatch::ProjectMergePolicy::ApprovalCardRequired,
         resumed: true,
         prior_context: &[],
         new_messages: &[],
@@ -2307,6 +2315,7 @@ fn worktree_rotates_clean_merged_branch_and_refuses_dirty_merged_branch() {
         worktree_rotated_from: rotated_wt.rotated_from.as_deref(),
         worktree_dirty_warning: rotated_wt.dirty_warning.as_deref(),
         allow_approval_gated_merge: false,
+        merge_policy: bridge_dispatch::ProjectMergePolicy::ApprovalCardRequired,
         resumed: true,
         prior_context: &[],
         new_messages: &[],
@@ -2527,6 +2536,7 @@ fn skills_prompt_injection_respects_mode_and_budget() {
         worktree_rotated_from: None,
         worktree_dirty_warning: None,
         allow_approval_gated_merge: false,
+        merge_policy: bridge_dispatch::ProjectMergePolicy::ApprovalCardRequired,
         resumed: false,
         prior_context: &[],
         new_messages: &[review_msg],
@@ -3189,6 +3199,7 @@ fn project_scoped_toolchains_and_extra_commands_flow_to_claude_and_agy_with_hard
         .iter()
         .filter_map(|v| v.as_str())
         .collect();
+    assert!(allow.contains(&"command(gh pr ready)"));
     assert!(allow.contains(&"command(swiftc)"));
     assert!(allow.contains(&"command(rtk swiftc)"));
     assert!(allow.contains(&"command(xcodebuild)"));
@@ -3199,6 +3210,30 @@ fn project_scoped_toolchains_and_extra_commands_flow_to_claude_and_agy_with_hard
     assert!(deny.contains(&"command(xcrun bash)"));
     assert!(deny.contains(&"command(xcrun devicectl)"));
     assert!(deny.contains(&"command(rtk xcrun bash)"));
+}
+
+#[test]
+fn tool_command_approval_options_include_description_for_recommended_choice() {
+    use bridge_core::{ApprovalOptionInput, ToolchainPreset};
+    use bridge_dispatch::build_tool_command_approval_options;
+
+    for (prefix, preset) in [("swift", Some(ToolchainPreset::SwiftIos)), ("just", None)] {
+        let options = build_tool_command_approval_options(prefix, "DemoApp", preset);
+        assert_eq!(options.len(), 3);
+        let first = match &options[0] {
+            ApprovalOptionInput::Structured(spec) => Some(spec),
+            ApprovalOptionInput::Label(_) => None,
+        }
+        .expect("expected structured option");
+        assert!(first.recommended);
+        assert!(
+            first
+                .description
+                .as_deref()
+                .is_some_and(|d| !d.trim().is_empty()),
+            "recommended option must carry a non-empty description"
+        );
+    }
 }
 
 #[test]

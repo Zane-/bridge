@@ -1099,32 +1099,49 @@ impl BridgeStore for SqliteStore {
         self.with_conn(|conn| delegation::has_members(conn)).await
     }
 
-    async fn get_work_queue_shift(&self) -> BridgeResult<Option<WorkQueueShift>> {
-        self.with_conn(|conn| work_queue::get_shift(conn)).await
+    async fn get_work_queue_shift(
+        &self,
+        project_slug: &str,
+    ) -> BridgeResult<Option<WorkQueueShift>> {
+        let slug = project_slug.to_string();
+        self.with_conn(move |conn| work_queue::get_shift(conn, &slug))
+            .await
+    }
+
+    async fn list_work_queue_shifts(&self) -> BridgeResult<Vec<WorkQueueShift>> {
+        self.with_conn(|conn| work_queue::list_shifts(conn)).await
     }
 
     async fn start_work_queue_shift(
         &self,
+        project_slug: &str,
         stop_at: &str,
         started_by: &str,
     ) -> BridgeResult<WorkQueueShift> {
+        let slug = project_slug.to_string();
         let stop_at = stop_at.to_string();
         let actor = started_by.to_string();
-        self.with_conn(move |conn| work_queue::start_shift(conn, &stop_at, &actor))
+        self.with_conn(move |conn| work_queue::start_shift(conn, &slug, &stop_at, &actor))
             .await
     }
 
-    async fn stop_work_queue_shift(&self) -> BridgeResult<()> {
-        self.with_conn(|conn| work_queue::stop_shift(conn)).await
+    async fn stop_work_queue_shift(&self, project_slug: &str) -> BridgeResult<()> {
+        let slug = project_slug.to_string();
+        self.with_conn(move |conn| work_queue::stop_shift(conn, &slug))
+            .await
     }
 
     async fn list_work_queue_handouts(
         &self,
+        project_slug: Option<&str>,
         shift_id: Option<&str>,
     ) -> BridgeResult<Vec<WorkQueueHandout>> {
+        let slug = project_slug.map(str::to_string);
         let shift_id = shift_id.map(str::to_string);
-        self.with_conn(move |conn| work_queue::list_handouts(conn, shift_id.as_deref()))
-            .await
+        self.with_conn(move |conn| {
+            work_queue::list_handouts(conn, slug.as_deref(), shift_id.as_deref())
+        })
+        .await
     }
 
     async fn hand_out_task(&self, input: HandOutTask) -> BridgeResult<Option<WorkQueueHandout>> {
@@ -1154,24 +1171,31 @@ impl BridgeStore for SqliteStore {
         Ok(())
     }
 
-    async fn list_work_queue_agent_opt_ins(&self) -> BridgeResult<Vec<WorkQueueAgentOptIn>> {
-        self.with_conn(|conn| work_queue::list_agent_opt_ins(conn))
+    async fn list_work_queue_agent_opt_ins(
+        &self,
+        project_slug: &str,
+    ) -> BridgeResult<Vec<WorkQueueAgentOptIn>> {
+        let slug = project_slug.to_string();
+        self.with_conn(move |conn| work_queue::list_agent_opt_ins(conn, &slug))
             .await
     }
 
     async fn set_work_queue_agent_opt_in(
         &self,
+        project_slug: &str,
         agent_id: &str,
         opted_in: bool,
         actor_id: &str,
         actor_member_id: Option<&str>,
     ) -> BridgeResult<WorkQueueAgentOptIn> {
+        let slug = project_slug.to_string();
         let agent_id = agent_id.to_string();
         let actor_id = actor_id.to_string();
         let actor_member_id = actor_member_id.map(ToString::to_string);
         self.with_conn(move |conn| {
             work_queue::set_agent_opt_in(
                 conn,
+                &slug,
                 &agent_id,
                 opted_in,
                 &actor_id,

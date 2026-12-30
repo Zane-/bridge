@@ -215,14 +215,16 @@ function AppNavigator() {
           </Stack>
           <QuickRefSheet />
           <WhatsNewModal />
-          <FilesViewModal
-            visible={openedFileAttachment !== null}
-            onClose={closeFileAttachment}
-            projectSlug={openedFileAttachment?.projectSlug || activeProjectSlug || 'bridge'}
-            title={activeProject?.name ? `${activeProject.name} Files` : 'Project Files'}
-            subtitle="Searchable index of mockups, plans, & artifacts"
-            initialAttachment={openedFileAttachment}
-          />
+          {openedFileAttachment || activeProjectSlug ? (
+            <FilesViewModal
+              visible={openedFileAttachment !== null}
+              onClose={closeFileAttachment}
+              projectSlug={openedFileAttachment?.projectSlug || activeProjectSlug}
+              title={activeProject?.name ? `${activeProject.name} Files` : 'Project Files'}
+              subtitle="Searchable index of mockups, plans, & artifacts"
+              initialAttachment={openedFileAttachment}
+            />
+          ) : null}
         </View>
       )}
       <ToastHost />

@@ -186,14 +186,16 @@ async fn load_bootstrap_approvals(
         store,
         reach,
         ApprovalFilter {
-            project_slug: None,
+            project_slug: active_project.map(ToString::to_string),
             channel: None,
             state: Some(ApprovalState::Pending),
             limit: Some(PENDING_APPROVALS_BOOTSTRAP_LIMIT),
         },
     )
     .await?;
-    let pending_approvals_total = if pending_approvals.len() < PENDING_APPROVALS_BOOTSTRAP_LIMIT {
+    let pending_approvals_total = if active_project.is_some()
+        || pending_approvals.len() < PENDING_APPROVALS_BOOTSTRAP_LIMIT
+    {
         pending_approvals.len()
     } else {
         reach::count_pending_approvals(store, reach).await?

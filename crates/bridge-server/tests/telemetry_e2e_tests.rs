@@ -122,3 +122,94 @@ async fn agent_telemetry_derives_state_from_real_events_and_is_included_in_boots
 
     Ok(())
 }
+
+#[tokio::test]
+async fn agent_telemetry_does_not_bleed_activity_across_projects() -> Result<()> {
+    let server = TestServer::spawn(AuthConfig::default(), vec![]).await?;
+    let (_, zane_tok) = server.mint_token("zane", AgentRole::Admin).await?;
+    let (_, neon_tok) = server.mint_token("neon-mac", AgentRole::Agent).await?;
+
+    for (slug, name) in [("alpha", "Alpha"), ("beta", "Beta")] {
+        server
+            .post_expect_json(
+                "/api/projects",
+                Some(&zane_tok),
+                json!({ "slug": slug, "name": name }),
+                StatusCode::OK,
+            )
+            .await?;
+    }
+    server
+        .post_expect_json(
+            "/api/agents",
+            Some(&neon_tok),
+            json!({
+                "agent_id": "neon-mac",
+                "display_name": "Neon",
+                "model": "Gemini Neon",
+                "environment": "antigravity"
+            }),
+            StatusCode::OK,
+        )
+        .await?;
+    server
+        .post_expect_json(
+            "/api/locks",
+            Some(&neon_tok),
+            json!({ "project_slug": "alpha", "resource": "lock-alpha" }),
+            StatusCode::OK,
+        )
+        .await?;
+    server
+        .post_expect_json(
+            "/api/messages",
+            Some(&neon_tok),
+            json!({
+                "project_slug": "alpha",
+                "channel": "general",
+                "body": "Working strictly in alpha."
+            }),
+            StatusCode::CREATED,
+        )
+        .await?;
+
+    let alpha_tel: Value = server
+        .client
+        .get(server.url("/api/telemetry/agents?project=alpha"))
+        .bearer_auth(&zane_tok)
+        .send()
+        .await?
+        .error_for_status()?
+        .json()
+        .await?;
+    let alpha_neon = alpha_tel["agents"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|a| a["agent_id"] == "neon-mac")
+        .unwrap();
+    assert_eq!(alpha_neon["state"], "working");
+    assert_eq!(alpha_neon["held_locks"], 1);
+
+    // `beta` must NOT inherit `alpha`'s lock, message, or working state.
+    let beta_tel: Value = server
+        .client
+        .get(server.url("/api/telemetry/agents?project=beta"))
+        .bearer_auth(&zane_tok)
+        .send()
+        .await?
+        .error_for_status()?
+        .json()
+        .await?;
+    let beta_neon = beta_tel["agents"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|a| a["agent_id"] == "neon-mac")
+        .unwrap();
+    assert_eq!(beta_neon["state"], "idle");
+    assert_eq!(beta_neon["held_locks"], 0);
+    assert!(beta_neon["active_scope"].is_null());
+
+    Ok(())
+}

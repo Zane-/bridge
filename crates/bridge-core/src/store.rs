@@ -1524,36 +1524,50 @@ pub trait BridgeStore: Send + Sync {
         ))
     }
 
-    /// The current shift, which may already have reached its stop time.
-    async fn get_work_queue_shift(&self) -> BridgeResult<Option<WorkQueueShift>> {
+    /// The current shift for one project, which may already have reached its stop time.
+    async fn get_work_queue_shift(
+        &self,
+        project_slug: &str,
+    ) -> BridgeResult<Option<WorkQueueShift>> {
+        let _ = project_slug;
         Ok(None)
     }
 
-    /// Starts a shift that stops at `stop_at`, or moves the stop time of the one running.
+    /// All recorded project shifts (active or expired).
+    async fn list_work_queue_shifts(&self) -> BridgeResult<Vec<WorkQueueShift>> {
+        Ok(Vec::new())
+    }
+
+    /// Starts a shift for `project_slug` that stops at `stop_at`, or moves the stop time of the
+    /// one running.
     async fn start_work_queue_shift(
         &self,
+        project_slug: &str,
         stop_at: &str,
         started_by: &str,
     ) -> BridgeResult<WorkQueueShift> {
-        let _ = (stop_at, started_by);
+        let _ = (project_slug, stop_at, started_by);
         Err(crate::BridgeError::Storage(
             "start_work_queue_shift is not implemented for this store".to_string(),
         ))
     }
 
-    /// Ends the shift. Turns already handed out still finish.
-    async fn stop_work_queue_shift(&self) -> BridgeResult<()> {
+    /// Ends the shift for `project_slug`. Turns already handed out still finish.
+    async fn stop_work_queue_shift(&self, project_slug: &str) -> BridgeResult<()> {
+        let _ = project_slug;
         Err(crate::BridgeError::Storage(
             "stop_work_queue_shift is not implemented for this store".to_string(),
         ))
     }
 
     /// The handouts of `shift_id` and any still open from earlier ones, oldest first.
+    /// When `project_slug` is `Some`, only handouts belonging to that project are returned.
     async fn list_work_queue_handouts(
         &self,
+        project_slug: Option<&str>,
         shift_id: Option<&str>,
     ) -> BridgeResult<Vec<WorkQueueHandout>> {
-        let _ = shift_id;
+        let _ = (project_slug, shift_id);
         Ok(Vec::new())
     }
 
@@ -1574,23 +1588,28 @@ pub trait BridgeStore: Send + Sync {
         ))
     }
 
-    /// Lists per-agent work queue opt-in records.
-    async fn list_work_queue_agent_opt_ins(&self) -> BridgeResult<Vec<WorkQueueAgentOptIn>> {
+    /// Lists per-agent work queue opt-in records for one project.
+    async fn list_work_queue_agent_opt_ins(
+        &self,
+        project_slug: &str,
+    ) -> BridgeResult<Vec<WorkQueueAgentOptIn>> {
+        let _ = project_slug;
         Ok(Vec::new())
     }
 
-    /// Sets whether `agent_id` is opted in to receive work queue tasks.
+    /// Sets whether `agent_id` is opted in to receive work queue tasks in `project_slug`.
     ///
     /// Enforces that `actor_member_id` matches the agent's human counterpart (`None` for the hub
     /// owner's agents, `Some(member_id)` for a member's own agents).
     async fn set_work_queue_agent_opt_in(
         &self,
+        project_slug: &str,
         agent_id: &str,
         opted_in: bool,
         actor_id: &str,
         actor_member_id: Option<&str>,
     ) -> BridgeResult<WorkQueueAgentOptIn> {
-        let _ = (agent_id, opted_in, actor_id, actor_member_id);
+        let _ = (project_slug, agent_id, opted_in, actor_id, actor_member_id);
         Err(crate::BridgeError::Storage(
             "set_work_queue_agent_opt_in is not implemented for this store".to_string(),
         ))

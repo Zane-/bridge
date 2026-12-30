@@ -669,6 +669,10 @@ export function ChatScreen() {
       setDesktopThreadBusy(true);
       try {
         const updated = await updateThread(activeDesktopThread.id, { wake_mode: mode });
+        if (updated.wake_mode !== mode) {
+          showToast('Hub needs an update to change Agent wake mode', 'warning');
+          return;
+        }
         showToast(
           updated.wake_mode === 'all_messages'
             ? 'Agent wake: All messages'

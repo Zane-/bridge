@@ -57,28 +57,64 @@ fn row_to_handout(row: &Row<'_>) -> rusqlite::Result<(WorkQueueHandout, String)>
     ))
 }
 
-pub(crate) fn get_shift(conn: &Connection) -> BridgeResult<Option<WorkQueueShift>> {
+fn normalize_project_slug(project_slug: &str) -> BridgeResult<String> {
+    Ok(require_non_empty("project_slug", project_slug)?.to_ascii_lowercase())
+}
+
+pub(crate) fn get_shift(
+    conn: &Connection,
+    project_slug: &str,
+) -> BridgeResult<Option<WorkQueueShift>> {
+    let project_slug = normalize_project_slug(project_slug)?;
     conn.query_row(
-        "SELECT shift_id, stop_at, started_at, started_by FROM work_queue_shift WHERE id = 1",
-        [],
+        "SELECT project_slug, shift_id, stop_at, started_at, started_by
+         FROM work_queue_project_shifts
+         WHERE LOWER(project_slug) = LOWER(?1)",
+        params![project_slug],
         |row| {
             Ok(WorkQueueShift {
-                id: row.get(0)?,
-                stop_at: row.get(1)?,
-                started_at: row.get(2)?,
-                started_by: row.get(3)?,
+                project_slug: row.get(0)?,
+                id: row.get(1)?,
+                stop_at: row.get(2)?,
+                started_at: row.get(3)?,
+                started_by: row.get(4)?,
             })
         },
     )
     .optional()
-    .map_err(|err| map_sqlite_err("query work_queue_shift", &err))
+    .map_err(|err| map_sqlite_err("query work_queue_project_shifts", &err))
+}
+
+pub(crate) fn list_shifts(conn: &Connection) -> BridgeResult<Vec<WorkQueueShift>> {
+    let mut stmt = conn
+        .prepare(
+            "SELECT project_slug, shift_id, stop_at, started_at, started_by
+             FROM work_queue_project_shifts
+             ORDER BY LOWER(project_slug) ASC",
+        )
+        .map_err(|err| map_sqlite_err("prepare list_work_queue_shifts", &err))?;
+    let rows = stmt
+        .query_map([], |row| {
+            Ok(WorkQueueShift {
+                project_slug: row.get(0)?,
+                id: row.get(1)?,
+                stop_at: row.get(2)?,
+                started_at: row.get(3)?,
+                started_by: row.get(4)?,
+            })
+        })
+        .and_then(Iterator::collect)
+        .map_err(|err| map_sqlite_err("list work_queue_project_shifts", &err))?;
+    Ok(rows)
 }
 
 pub(crate) fn start_shift(
     conn: &mut Connection,
+    project_slug: &str,
     stop_at: &str,
     started_by: &str,
 ) -> BridgeResult<WorkQueueShift> {
+    let project_slug = normalize_project_slug(project_slug)?;
     let stop_at = require_non_empty("stop_at", stop_at)?.to_string();
     let actor = require_non_empty("started_by", started_by)?.to_string();
     let now = format_timestamp(now_utc());
@@ -90,9 +126,10 @@ pub(crate) fn start_shift(
     let tx = conn
         .transaction_with_behavior(TransactionBehavior::Immediate)
         .map_err(|err| map_sqlite_err("begin start_work_queue_shift tx", &err))?;
-    let shift = match get_shift(&tx)?.filter(|shift| shift.is_active(&now)) {
+    let shift = match get_shift(&tx, &project_slug)?.filter(|shift| shift.is_active(&now)) {
         Some(running) => WorkQueueShift { stop_at, ..running },
         None => WorkQueueShift {
+            project_slug: project_slug.clone(),
             id: Uuid::new_v4().to_string(),
             stop_at,
             started_at: now,
@@ -100,60 +137,88 @@ pub(crate) fn start_shift(
         },
     };
     tx.execute(
-        "INSERT OR REPLACE INTO work_queue_shift (id, shift_id, stop_at, started_at, started_by)
-         VALUES (1, ?1, ?2, ?3, ?4)",
-        params![shift.id, shift.stop_at, shift.started_at, shift.started_by],
+        "INSERT INTO work_queue_project_shifts
+             (project_slug, shift_id, stop_at, started_at, started_by)
+         VALUES (?1, ?2, ?3, ?4, ?5)
+         ON CONFLICT(project_slug) DO UPDATE SET
+             shift_id = excluded.shift_id,
+             stop_at = excluded.stop_at,
+             started_at = excluded.started_at,
+             started_by = excluded.started_by",
+        params![
+            shift.project_slug,
+            shift.id,
+            shift.stop_at,
+            shift.started_at,
+            shift.started_by
+        ],
     )
-    .map_err(|err| map_sqlite_err("save work_queue_shift", &err))?;
+    .map_err(|err| map_sqlite_err("save work_queue_project_shifts", &err))?;
     tx.commit()
         .map_err(|err| map_sqlite_err("commit start_work_queue_shift tx", &err))?;
     Ok(shift)
 }
 
-pub(crate) fn stop_shift(conn: &Connection) -> BridgeResult<()> {
-    conn.execute("DELETE FROM work_queue_shift", [])
-        .map_err(|err| map_sqlite_err("delete work_queue_shift", &err))?;
+pub(crate) fn stop_shift(conn: &Connection, project_slug: &str) -> BridgeResult<()> {
+    let project_slug = normalize_project_slug(project_slug)?;
+    conn.execute(
+        "DELETE FROM work_queue_project_shifts WHERE LOWER(project_slug) = LOWER(?1)",
+        params![project_slug],
+    )
+    .map_err(|err| map_sqlite_err("delete work_queue_project_shifts", &err))?;
     Ok(())
 }
 
-pub(crate) fn list_agent_opt_ins(conn: &Connection) -> BridgeResult<Vec<WorkQueueAgentOptIn>> {
+pub(crate) fn list_agent_opt_ins(
+    conn: &Connection,
+    project_slug: &str,
+) -> BridgeResult<Vec<WorkQueueAgentOptIn>> {
+    let project_slug = normalize_project_slug(project_slug)?;
     let mut stmt = conn
         .prepare(
-            "SELECT agent_id, opted_in, opted_in_by, opted_in_member_id, updated_at
-             FROM work_queue_agents
+            "SELECT project_slug, agent_id, opted_in, opted_in_by, opted_in_member_id, updated_at
+             FROM work_queue_project_agents
+             WHERE LOWER(project_slug) = LOWER(?1)
              ORDER BY LOWER(agent_id) ASC",
         )
         .map_err(|err| map_sqlite_err("prepare list_work_queue_agent_opt_ins", &err))?;
     let rows = stmt
-        .query_map([], |row| {
+        .query_map(params![project_slug], |row| {
             Ok(WorkQueueAgentOptIn {
-                agent_id: row.get(0)?,
-                opted_in: i64_to_bool(row.get::<_, i64>(1)?),
-                opted_in_by: row.get(2)?,
-                opted_in_member_id: row.get(3)?,
-                updated_at: row.get(4)?,
+                project_slug: row.get(0)?,
+                agent_id: row.get(1)?,
+                opted_in: i64_to_bool(row.get::<_, i64>(2)?),
+                opted_in_by: row.get(3)?,
+                opted_in_member_id: row.get(4)?,
+                updated_at: row.get(5)?,
             })
         })
         .and_then(Iterator::collect)
-        .map_err(|err| map_sqlite_err("list work_queue_agents", &err))?;
+        .map_err(|err| map_sqlite_err("list work_queue_project_agents", &err))?;
     Ok(rows)
 }
 
-/// Whether `agent_id` is currently opted in to receive work queue tasks.
+/// Whether `agent_id` is currently opted in to receive work queue tasks for `project_slug`.
 ///
-/// On a hub with members, agents must be explicitly opted in by their own human counterpart.
-/// On a solo hub with no members, agents without a saved preference default to opted in so
-/// existing single-owner workflows keep working, while explicit opt-outs are honored.
-pub(crate) fn is_agent_opted_in(conn: &Connection, agent_id: &str) -> BridgeResult<bool> {
+/// On a hub with members, agents must be explicitly opted in per project by their own human
+/// counterpart. On a solo hub with no members, agents without a saved preference for this project
+/// default to opted in so single-owner workflows keep working, while explicit per-project opt-outs
+/// are honored.
+pub(crate) fn is_agent_opted_in(
+    conn: &Connection,
+    project_slug: &str,
+    agent_id: &str,
+) -> BridgeResult<bool> {
+    let project_slug = normalize_project_slug(project_slug)?;
     let row: Option<(i64, Option<String>)> = conn
         .query_row(
-            "SELECT opted_in, opted_in_member_id FROM work_queue_agents
-             WHERE LOWER(agent_id) = LOWER(?1)",
-            params![agent_id],
+            "SELECT opted_in, opted_in_member_id FROM work_queue_project_agents
+             WHERE LOWER(project_slug) = LOWER(?1) AND LOWER(agent_id) = LOWER(?2)",
+            params![project_slug, agent_id],
             |r| Ok((r.get(0)?, r.get(1)?)),
         )
         .optional()
-        .map_err(|err| map_sqlite_err("query work_queue_agents opt-in", &err))?;
+        .map_err(|err| map_sqlite_err("query work_queue_project_agents opt-in", &err))?;
     let owner = member_of(conn, agent_id)?;
     match row {
         Some((opted_in, opted_in_member_id)) => {
@@ -171,15 +236,18 @@ fn is_member_sign_in_handle(conn: &Connection, handle: &str) -> BridgeResult<boo
         .any(|h| h == &lower))
 }
 
-/// Sets whether `agent_id` is opted in to the work queue. Enforces that `actor_member_id` matches
-/// the agent's human counterpart (`None` for hub-owner agents, `Some(member_id)` for member agents).
+/// Sets whether `agent_id` is opted in to the work queue for `project_slug`. Enforces that
+/// `actor_member_id` matches the agent's human counterpart (`None` for hub-owner agents,
+/// `Some(member_id)` for member agents) and that members can contribute to `project_slug`.
 pub(crate) fn set_agent_opt_in(
     conn: &mut Connection,
+    project_slug: &str,
     agent_id: &str,
     opted_in: bool,
     actor_id: &str,
     actor_member_id: Option<&str>,
 ) -> BridgeResult<WorkQueueAgentOptIn> {
+    let project_slug = normalize_project_slug(project_slug)?;
     let agent_id = require_non_empty("agent_id", agent_id)?
         .trim()
         .to_ascii_lowercase();
@@ -205,6 +273,9 @@ pub(crate) fn set_agent_opt_in(
         return Err(BridgeError::Forbidden);
     }
     if let Some(member_id) = actor_member_id {
+        if !can_contribute(&tx, member_id, &project_slug)? {
+            return Err(BridgeError::Forbidden);
+        }
         let has_active_token: bool = tx
             .query_row(
                 "SELECT EXISTS(
@@ -224,15 +295,16 @@ pub(crate) fn set_agent_opt_in(
 
     let now = now_rfc3339();
     tx.execute(
-        "INSERT INTO work_queue_agents
-             (agent_id, opted_in, opted_in_by, opted_in_member_id, updated_at)
-         VALUES (?1, ?2, ?3, ?4, ?5)
-         ON CONFLICT(agent_id) DO UPDATE SET
+        "INSERT INTO work_queue_project_agents
+             (project_slug, agent_id, opted_in, opted_in_by, opted_in_member_id, updated_at)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6)
+         ON CONFLICT(project_slug, agent_id) DO UPDATE SET
              opted_in = excluded.opted_in,
              opted_in_by = excluded.opted_in_by,
              opted_in_member_id = excluded.opted_in_member_id,
              updated_at = excluded.updated_at",
         params![
+            project_slug,
             agent_id,
             bool_to_i64(opted_in),
             actor_id,
@@ -240,12 +312,13 @@ pub(crate) fn set_agent_opt_in(
             now
         ],
     )
-    .map_err(|err| map_sqlite_err("save work_queue_agents opt-in", &err))?;
+    .map_err(|err| map_sqlite_err("save work_queue_project_agents opt-in", &err))?;
 
     tx.commit()
         .map_err(|err| map_sqlite_err("commit set_work_queue_agent_opt_in tx", &err))?;
 
     Ok(WorkQueueAgentOptIn {
+        project_slug,
         agent_id,
         opted_in,
         opted_in_by: actor_id,
@@ -256,17 +329,23 @@ pub(crate) fn set_agent_opt_in(
 
 pub(crate) fn list_handouts(
     conn: &Connection,
+    project_slug: Option<&str>,
     shift_id: Option<&str>,
 ) -> BridgeResult<Vec<WorkQueueHandout>> {
+    let clean_project = project_slug
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_ascii_lowercase);
     let mut stmt = conn
         .prepare(&format!(
             "SELECT {HANDOUT_COLUMNS} FROM work_queue_handouts
-             WHERE shift_id = ?1 OR state = 'open'
+             WHERE (?1 IS NULL OR LOWER(project_slug) = LOWER(?1))
+               AND (shift_id = ?2 OR state = 'open')
              ORDER BY created_at ASC, rowid ASC"
         ))
         .map_err(|err| map_sqlite_err("prepare list_work_queue_handouts", &err))?;
     let rows: Vec<(WorkQueueHandout, String)> = stmt
-        .query_map(params![shift_id], row_to_handout)
+        .query_map(params![clean_project, shift_id], row_to_handout)
         .and_then(Iterator::collect)
         .map_err(|err| map_sqlite_err("list work_queue_handouts", &err))?;
     rows.into_iter()
@@ -497,18 +576,19 @@ pub(crate) fn hand_out(
         .transaction_with_behavior(TransactionBehavior::Immediate)
         .map_err(|err| map_sqlite_err("begin hand_out_task tx", &err))?;
 
-    // Checked again here: since planning, the owner may have stopped the shift or paused
-    // dispatch, or the agent's human counterpart may have opted it out.
-    let Some(shift) = get_shift(&tx)?.filter(|s| s.id == input.shift_id && s.is_active(&now_str))
-    else {
-        return Ok(None);
-    };
-    if get_dispatch_control(&tx)?.paused || !is_agent_opted_in(&tx, &agent)? {
-        return Ok(None);
-    }
+    // Checked again here: since planning, the owner may have stopped this project's shift or
+    // paused dispatch, or the agent's human counterpart may have opted it out of this project.
     let Some(item) = fetch_item_by_id(&tx, &input.item_id)? else {
         return Ok(None);
     };
+    let Some(shift) = get_shift(&tx, &item.project_slug)?
+        .filter(|s| s.id == input.shift_id && s.is_active(&now_str))
+    else {
+        return Ok(None);
+    };
+    if get_dispatch_control(&tx)?.paused || !is_agent_opted_in(&tx, &item.project_slug, &agent)? {
+        return Ok(None);
+    }
     if !is_free_to_take(&tx, &item)? || already_offered(&tx, &shift.id, &item.id)? {
         return Ok(None);
     }

@@ -12,7 +12,9 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use anyhow::{Context, Result, ensure};
-use bridge_core::{AgentRole, RegisterAgent, SpeechCommand, VoiceConfig};
+use bridge_core::{
+    AgentRole, HeardLine, RegisterAgent, SpeechCommand, SpeechReport, SpeechState, VoiceConfig,
+};
 use bridge_dispatch::{DispatchConfig, DispatcherRunner, RunOptions};
 use bridge_server::AuthConfig;
 use bridge_server::voice::VoiceRuntime;
@@ -259,6 +261,156 @@ async fn an_invited_agent_answers_when_it_is_named() -> Result<()> {
         anyhow::Ok(())
     })
     .await??;
+
+    stop.send(true)?;
+    timeout(WAIT, running).await???;
+    std::fs::remove_dir_all(&dir)?;
+    Ok(())
+}
+
+/// A dispatcher that starts part way through a call reads all of it before it answers anything.
+#[tokio::test]
+async fn what_was_answered_before_a_restart_is_not_answered_again() -> Result<()> {
+    let call = call_with_an_agent().await?;
+    let dir = std::env::temp_dir().join(format!("bridge-call-runner-{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir_all(&dir)?;
+    let store = &call.server.store;
+
+    // The question and its answer are more than a page of the transcript apart.
+    call.hear("q1", "Builder, is the build green?").await?;
+    for n in 0..600 {
+        let line = HeardLine {
+            speaker: "owner".to_string(),
+            utterance_id: format!("filler-{n}"),
+            text: format!("Line {n}."),
+            is_final: true,
+            started_at_ms: 600_000,
+        };
+        store.heard_call_line(&call.id, line).await?;
+    }
+    let answer = store
+        .request_speech(&call.id, "builder-mac", "It is.")
+        .await?;
+    let report = SpeechReport {
+        state: SpeechState::Finished,
+        played_chars: None,
+    };
+    store
+        .report_speech(&call.id, &answer.speech_id, report)
+        .await?;
+
+    let mut speech = store.subscribe_speech();
+    let runner = call.dispatcher(&dir)?;
+    let (stop, stopped) = watch::channel(false);
+    let running = tokio::spawn(async move {
+        runner
+            .run_until_shutdown(RunOptions::default(), stopped)
+            .await
+    });
+    timeout(WAIT, async {
+        while !dir.join("pid").exists() {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    })
+    .await?;
+    assert!(
+        timeout(Duration::from_secs(3), speech.recv())
+            .await
+            .is_err(),
+        "it answered a question from before the restart again"
+    );
+    call.hear("q2", "Builder, and the tests?").await?;
+    spoken(&mut speech).await?;
+    let turns = std::fs::read_to_string(dir.join("turns.jsonl"))?;
+    assert_eq!(turns.lines().count(), 1, "{turns}");
+
+    stop.send(true)?;
+    timeout(WAIT, running).await???;
+    std::fs::remove_dir_all(&dir)?;
+    Ok(())
+}
+
+/// Being taken out and invited again gives an agent a new session, and the cap set in the hub
+/// while it is in the call holds.
+#[tokio::test]
+async fn an_agent_invited_again_answers_until_the_cap_is_lowered() -> Result<()> {
+    let call = call_with_an_agent().await?;
+    let dir = std::env::temp_dir().join(format!("bridge-call-runner-{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir_all(&dir)?;
+    let mut speech = call.server.store.subscribe_speech();
+    let runner = call.dispatcher(&dir)?;
+    let (stop, stopped) = watch::channel(false);
+    let running = tokio::spawn(async move {
+        runner
+            .run_until_shutdown(RunOptions::default(), stopped)
+            .await
+    });
+    call.hear("u1", "Builder, is the build green?").await?;
+    // Played to the end, so the new session reads it as answered.
+    let SpeechCommand::Speak(answer) = timeout(WAIT, speech.recv()).await?? else {
+        anyhow::bail!("expected speech");
+    };
+    let report = SpeechReport {
+        state: SpeechState::Finished,
+        played_chars: None,
+    };
+    let store = &call.server.store;
+    store
+        .report_speech(&call.id, &answer.speech_id, report)
+        .await?;
+    let first = std::fs::read_to_string(dir.join("pid"))?.trim().to_string();
+
+    // Both between two looks at the call, as a quick change of mind would be.
+    let agents = format!("/api/calls/{}/agents", call.id);
+    let out = format!("{agents}/builder-mac");
+    for (method, path, body) in [
+        (Method::DELETE, &out, json!({})),
+        (Method::POST, &agents, json!({ "agent_id": "builder-mac" })),
+    ] {
+        let (status, body) = send(&call.server, method, path, &call.person, body).await?;
+        ensure!(status == StatusCode::OK, "{status}: {body}");
+    }
+    timeout(WAIT, async {
+        while std::fs::read_to_string(dir.join("pid"))?.trim() == first || alive(&first)? {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        anyhow::Ok(())
+    })
+    .await??;
+    call.hear("u2", "Builder, are you back?").await?;
+    spoken(&mut speech).await?;
+
+    // One run today, and a cap of one set after the agent joined.
+    store
+        .claim_dispatch(serde_json::from_value(json!({
+            "agent_id": "builder-mac",
+            "project_slug": "alpha",
+            "scope_key": "channel:general",
+            "reply_channel": "general",
+            "runtime": "mock",
+            "cwd": dir,
+            "trigger_seq": 1,
+            "trigger_source": "web",
+            "trigger_author_id": "owner",
+            "worker_id": "test",
+        }))?)
+        .await?;
+    let (status, body) = send(
+        &call.server,
+        Method::PATCH,
+        "/api/dispatch/agents/builder-mac",
+        &call.person,
+        json!({ "daily_turn_cap": 1 }),
+    )
+    .await?;
+    ensure!(status == StatusCode::OK, "{status}: {body}");
+    call.hear("u3", "Builder, one more thing?").await?;
+    assert!(
+        timeout(Duration::from_secs(3), speech.recv())
+            .await
+            .is_err(),
+        "it answered over its daily cap"
+    );
 
     stop.send(true)?;
     timeout(WAIT, running).await???;

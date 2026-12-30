@@ -68,7 +68,6 @@ struct Seat {
     cwd: PathBuf,
     /// When the agent joined, in milliseconds since the call started.
     joined_ms: i64,
-    daily_turn_cap: u64,
 }
 
 /// A session being run.
@@ -76,6 +75,23 @@ struct Attending {
     /// Dropping it ends the session.
     leave: watch::Sender<()>,
     task: JoinHandle<()>,
+}
+
+/// Ends sessions, and returns once their processes have been killed.
+async fn end(sessions: BTreeMap<Place, Attending>) {
+    // All are told to leave before any is waited for.
+    let tasks: Vec<JoinHandle<()>> = sessions
+        .into_values()
+        .map(|Attending { leave, task }| {
+            drop(leave);
+            task
+        })
+        .collect();
+    for task in tasks {
+        if let Err(err) = task.await {
+            warn!(error = %err, "voice call session ended badly");
+        }
+    }
 }
 
 impl CallHost {
@@ -91,9 +107,20 @@ impl CallHost {
         let host = Arc::new(self);
         let mut sessions: BTreeMap<Place, Attending> = BTreeMap::new();
         loop {
-            let wait = match host.seats().await {
+            // A hub that doesn't answer must not hold up a shutdown.
+            let looked = tokio::select! {
+                _ = stop.wait_for(|stop| *stop) => break,
+                looked = host.seats() => looked,
+            };
+            let wait = match looked {
                 Ok(Some(seats)) => {
-                    sessions.retain(|place, _| seats.iter().any(|seat| seat.place == *place));
+                    let (kept, over): (BTreeMap<_, _>, BTreeMap<_, _>) =
+                        std::mem::take(&mut sessions)
+                            .into_iter()
+                            .partition(|(place, _)| seats.iter().any(|seat| seat.place == *place));
+                    sessions = kept;
+                    // Before any new session, so an agent invited again never has two.
+                    end(over).await;
                     for seat in seats {
                         // A session that gave up stays here, so it is not started over and over.
                         sessions
@@ -103,7 +130,7 @@ impl CallHost {
                     LOOK
                 }
                 Ok(None) => {
-                    sessions.clear();
+                    end(std::mem::take(&mut sessions)).await;
                     VOICE_OFF
                 }
                 Err(err) => {
@@ -116,12 +143,7 @@ impl CallHost {
                 () = tokio::time::sleep(wait) => {}
             }
         }
-        for (_, Attending { leave, task }) in sessions {
-            drop(leave);
-            if let Err(err) = task.await {
-                warn!(error = %err, "voice call session ended badly");
-            }
-        }
+        end(sessions).await;
     }
 
     fn attend(host: &Arc<Self>, seat: Seat) -> Attending {
@@ -202,7 +224,6 @@ impl CallHost {
                     model: config.model.clone(),
                     cwd: DispatchConfig::expand_tilde(&project.cwd),
                     joined_ms: millis_between(&call.started_at, &participant.joined_at),
-                    daily_turn_cap: config.daily_turn_cap,
                 });
             }
         }
@@ -234,7 +255,8 @@ impl CallHost {
 
     /// Why the agent may not take a turn now, if it may not.
     async fn held(&self, seat: &Seat) -> Result<Option<&'static str>> {
-        let control: DispatchControl = self.hub.get_dispatch_status(None).await?.control;
+        let status = self.hub.get_dispatch_status(None).await?;
+        let control: DispatchControl = status.control;
         if control.paused {
             return Ok(Some("dispatching is paused"));
         }
@@ -247,20 +269,23 @@ impl CallHost {
         {
             return Ok(Some("its usage limit is reached"));
         }
-        if seat.daily_turn_cap > 0 {
+        // Read each time, since the cap can be changed in the hub during a call.
+        let cap = effective_agent_config(&seat.agent.config, &status.agent_settings).daily_turn_cap;
+        if cap > 0 {
             let used = seat
                 .agent
                 .client
                 .count_daily_runs(agent_id, &utc_day_start_rfc3339())
                 .await?;
-            if used >= seat.daily_turn_cap {
+            if used >= cap {
                 return Ok(Some("its daily turn cap is reached"));
             }
         }
         Ok(None)
     }
 
-    /// Follows the transcript and answers when the agent is named. Returns only to give up.
+    /// Follows the transcript and answers when the agent is named. Returns only to give up, or
+    /// once the agent has given all the answers it may.
     async fn converse(&self, seat: &Seat) {
         let (call_id, agent_id) = (&seat.place.call_id, &seat.place.agent_id);
         let mut conversation = Conversation::new();
@@ -277,28 +302,32 @@ impl CallHost {
         }
         let mut heard = Heard::default();
         loop {
-            tokio::time::sleep(LISTEN).await;
-            let lines = match self.hub.call_transcript(call_id, heard.after).await {
-                Ok(lines) => lines,
+            match self.hub.call_transcript(call_id, heard.after).await {
+                // The transcript comes in pages. Nothing is answered before the last of them, as
+                // the answer may already be there.
+                Ok(lines) => {
+                    if heard.take(lines, seat) {
+                        continue;
+                    }
+                }
                 Err(err) => {
                     debug!(call = %call_id, error = %err, "could not read the call transcript");
-                    continue;
                 }
-            };
-            heard.take(lines, seat);
-            if std::mem::take(&mut heard.asked) {
-                self.answer(seat, &mut conversation, &mut heard).await;
             }
+            if heard.caught_up && std::mem::take(&mut heard.asked) {
+                self.answer(seat, &mut conversation, &mut heard).await;
+                if conversation.replies >= MAX_REPLIES {
+                    info!(agent = %agent_id, call = %call_id, "the call's turn budget is spent");
+                    return;
+                }
+            }
+            tokio::time::sleep(LISTEN).await;
         }
     }
 
     /// Takes one turn and has the reply spoken, unless the agent may not take one now.
     async fn answer(&self, seat: &Seat, conversation: &mut Conversation, heard: &mut Heard) {
         let (call_id, agent_id) = (&seat.place.call_id, &seat.place.agent_id);
-        if conversation.replies >= MAX_REPLIES {
-            info!(agent = %agent_id, call = %call_id, "not answering: the call's turn budget is spent");
-            return;
-        }
         match self.held(seat).await {
             Ok(None) => {}
             Ok(Some(why)) => {
@@ -412,8 +441,10 @@ struct Heard {
 }
 
 impl Heard {
-    fn take(&mut self, lines: Vec<CallLine>, seat: &Seat) {
-        let catching_up = !std::mem::replace(&mut self.caught_up, true);
+    /// Takes in a page of the transcript. Returns whether to read on at once, because there may be
+    /// more from before this session.
+    fn take(&mut self, lines: Vec<CallLine>, seat: &Seat) -> bool {
+        let (catching_up, before) = (!self.caught_up, self.after);
         for line in lines {
             self.after = line.seq.map_or(self.after, |seq| seq.max(self.after));
             let own = line.kind == ParticipantKind::Agent
@@ -434,6 +465,8 @@ impl Heard {
                 self.lines.pop_front();
             }
         }
+        self.caught_up = !catching_up || self.after == before;
+        !self.caught_up
     }
 
     /// The next turn's input. Each line is one JSON object, so nothing said can pose as another
@@ -549,5 +582,44 @@ mod tests {
         let names = spoken_names("qa-bot", None);
         assert!(!names_one_of("the qa run failed", &names));
         assert!(names_one_of("QA bot, rerun it", &names));
+    }
+
+    #[tokio::test]
+    async fn ending_sessions_waits_for_them_to_finish() {
+        let (leave, mut left) = watch::channel(());
+        let (finished, is_finished) = watch::channel(false);
+        let task = tokio::spawn(async move {
+            let _ = left.changed().await;
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            let _ = finished.send(true);
+        });
+        let place = Place {
+            call_id: "c".to_string(),
+            agent_id: "opus-mac".to_string(),
+            joined_at: String::new(),
+        };
+        end(BTreeMap::from([(place, Attending { leave, task })])).await;
+        assert!(*is_finished.borrow());
+    }
+
+    #[tokio::test]
+    async fn a_hub_that_does_not_answer_does_not_hold_up_a_shutdown() -> Result<()> {
+        // Takes a connection and never says anything on it.
+        let silent = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+        let host = CallHost {
+            snapshot: Arc::new(RwLock::new(Arc::new(RunnerConfigSnapshot {
+                config: DispatchConfig::default(),
+                agents: Vec::new(),
+            }))),
+            hub: HubClient::new(&format!("http://{}", silent.local_addr()?), "token")?,
+            usage_limits: UsageLimits::default(),
+        };
+        let (stop, stopped) = watch::channel(false);
+        let running = tokio::spawn(host.run(stopped));
+        // Once connected, it is waiting for an answer.
+        let _asked = silent.accept().await?;
+        stop.send(true)?;
+        tokio::time::timeout(Duration::from_secs(5), running).await??;
+        Ok(())
     }
 }

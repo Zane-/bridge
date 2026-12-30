@@ -117,7 +117,8 @@ the dispatcher keeps one CLI session until the agent leaves or the call ends.
   to reach the transcript.
 - A call session takes none of the agent's concurrency slots. The dispatch pause switch, usage
   limits and the daily turn cap still stop answers, and each agent answers at most 40 times in a
-  call. Call turns aren't recorded as runs, so they don't count towards the daily cap.
+  call, after which its session ends. Call turns aren't recorded as runs, so they don't count
+  towards the daily cap.
 
 The session's `token` starts with `bcall_` and is sent as `Authorization: Bearer` to `/mcp`. The hub
 enforces what it opens, whatever headers come with it:

@@ -6,9 +6,10 @@ use axum::http::{HeaderMap, HeaderValue, Method, StatusCode, header};
 use axum::middleware::Next;
 use axum::response::{IntoResponse, Response};
 use bridge_core::{
-    AgentRole, BridgeError, BridgeResult, BridgeStore, DISPATCHED_SESSION_HEADER, typed_by_person,
+    AgentRole, BridgeError, BridgeResult, BridgeStore, DISPATCHED_SESSION_HEADER, ParticipantKind,
+    typed_by_person,
 };
-use bridge_mcp::{McpCaller, MemberScope};
+use bridge_mcp::{CallScope, McpCaller, MemberScope};
 use serde::Deserialize;
 use serde_json::json;
 use tracing::error;
@@ -16,6 +17,7 @@ use tracing::error;
 use crate::error::ApiError;
 use crate::member_gate::authorize_request;
 use crate::state::AppState;
+use crate::voice::sessions::CALL_TOKEN_PREFIX;
 
 pub use bridge_core::DEV_NO_AUTH_AGENT_ID;
 
@@ -275,6 +277,14 @@ pub async fn auth_middleware(
     mut req: Request,
     next: Next,
 ) -> Response {
+    // Checked first: with `dev_no_auth` every other request is the admin's.
+    if let Some(token) = extract_bearer_token(req.headers().get(header::AUTHORIZATION))
+        .filter(|token| token.starts_with(CALL_TOKEN_PREFIX))
+    {
+        let token = token.to_string();
+        return run_call_session(&state, &token, req, next).await;
+    }
+
     if state.auth.dev_no_auth {
         let caller = McpCaller::new(DEV_NO_AUTH_AGENT_ID, AgentRole::Admin);
         return run_as(&state, caller, None, req, next).await;
@@ -317,6 +327,39 @@ pub async fn auth_middleware(
                 .into_response()
         }
     }
+}
+
+/// Runs a request made with a call credential: MCP only, and only while its agent is in the call.
+async fn run_call_session(state: &AppState, token: &str, mut req: Request, next: Next) -> Response {
+    let ended = || unauthorized_response("this call credential no longer works");
+    let Some(voice) = &state.voice else {
+        return ended();
+    };
+    let Some(grant) = voice.sessions.grant(token) else {
+        return ended();
+    };
+    let call = match state.store.get_call(&grant.call_id).await {
+        Ok(call) => call,
+        Err(err) => return ApiError(err).into_response(),
+    };
+    if !call.is_some_and(|call| {
+        call.is_active() && call.has_present(&grant.agent_id, ParticipantKind::Agent)
+    }) {
+        voice.sessions.revoke(&grant.call_id, &grant.agent_id);
+        return ended();
+    }
+    // The REST API has no rules for this credential, so all of it is closed.
+    if req.uri().path() != "/mcp" {
+        return ApiError(BridgeError::Forbidden).into_response();
+    }
+    req.extensions_mut().insert(McpCaller::call_session(
+        grant.agent_id,
+        CallScope {
+            call_id: grant.call_id,
+            project_slug: grant.project_slug,
+        },
+    ));
+    next.run(req).await
 }
 
 /// Runs an authenticated request, noting whether a person made it.

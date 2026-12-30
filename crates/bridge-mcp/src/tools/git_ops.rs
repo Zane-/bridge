@@ -505,6 +505,7 @@ mod tests {
             model: None,
             member: None,
             held_to: None,
+            call: None,
             dispatched: true,
             dispatched_profile: Some(bridge_core::PermissionProfile::WorktreeEdit),
             dispatched_run_id: None,

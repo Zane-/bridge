@@ -131,6 +131,8 @@ export interface CreateGithubRepoProjectResponse {
   repo: CreatedGithubRepoInfo;
   local_path?: string | null;
   clone_error?: string | null;
+  dispatch_enrolled?: boolean;
+  dispatch_error?: string | null;
 }
 
 export interface GithubLicenseOption {

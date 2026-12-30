@@ -7,9 +7,9 @@ use axum::extract::{Extension, Path, Query, State};
 use axum::http::{HeaderMap, StatusCode, header};
 use bridge_core::{
     AgentPresence, AgentRole, ApprovalFilter, ApprovalState, BridgeError, CreateToken,
-    CreatedToken, DispatchRunFilter, MemberRole, Project, ReadMessagesFilter, RegisterAgent,
-    ThreadFilter, TokenRecord, UpsertProject, redact_webhook_url, validate_discord_webhook_url,
-    validate_http_url,
+    CreatedToken, DISPATCHED_SESSION_HEADER, DispatchRunFilter, MemberRole, Project,
+    ReadMessagesFilter, RegisterAgent, ThreadFilter, TokenRecord, UpsertProject,
+    redact_webhook_url, validate_discord_webhook_url, validate_http_url,
 };
 use bridge_mcp::{
     McpCaller, ProjectReach, authorize_project_codepaths, authorize_project_default_branch,
@@ -23,6 +23,7 @@ use crate::error::{ApiError, ApiResult};
 use crate::hooks::BridgesStatusResponse;
 use crate::review_summary::ReviewSummary;
 use crate::routes::dispatch::hide_admin_settings;
+use crate::routes::dispatch_config::{enroll_new_project_in_dispatch, resolve_local_checkout_dir};
 use crate::routes::telemetry::{
     TelemetrySignals, compute_agent_telemetry_with_loaded, load_signals,
 };
@@ -474,10 +475,13 @@ pub async fn list_projects(
 pub async fn upsert_project(
     State(state): State<AppState>,
     caller_ext: Option<Extension<McpCaller>>,
+    headers: HeaderMap,
     Json(mut input): Json<UpsertProject>,
 ) -> ApiResult<Json<Project>> {
     let caller = extract_caller(caller_ext)?;
     require_write(&caller)?;
+
+    let is_new_project = state.store.get_project(input.slug.trim()).await?.is_none();
 
     if let Some(raw_webhook) = input.discord_webhook_url.take() {
         let trimmed = raw_webhook.trim();
@@ -527,6 +531,18 @@ pub async fn upsert_project(
     .await?;
 
     let project = redact_project(state.store.upsert_project(input).await?);
+    if is_new_project
+        && caller.role == AgentRole::Admin
+        && !headers.contains_key(DISPATCHED_SESSION_HEADER)
+        && let Some(cwd) = resolve_local_checkout_dir(&project.slug, &project.codepaths)
+        && let Err(err) = enroll_new_project_in_dispatch(&state, &project.slug, &cwd).await
+    {
+        tracing::warn!(
+            slug = %project.slug,
+            error = %err,
+            "auto-enrolling newly created project in dispatch.toml failed"
+        );
+    }
     Ok(Json(project))
 }
 

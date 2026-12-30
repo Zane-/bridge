@@ -60,11 +60,12 @@ pub use runner::{
     post_ack_typing_status, validate_token_files,
 };
 pub use worktree::{
-    PruneReport, WorktreeError, WorktreeInfo, WorktreeLocation, WorktreeLock,
+    PruneReport, WorktreeError, WorktreeInfo, WorktreeLocation, WorktreeLock, WorktreeLockHandle,
     cleanup_worktree_if_clean, default_worktree_root, ensure_shared_cargo_target_dir,
-    ensure_worktree, ensure_worktree_for_branch, existing_worktree,
-    prune_merged_ephemeral_worktrees, read_worktree_lock_holder, resolve_git_common_dir,
-    resolve_shared_cargo_target_dir, resolve_symlinked_node_modules_dirs,
-    resolve_worktree_location, resolve_worktree_lock_path, try_acquire_worktree_lock,
-    try_acquire_worktree_lock_at, worktree_lock_path_for_scope,
+    ensure_worktree, ensure_worktree_for_branch, existing_worktree, process_group_has_live_members,
+    process_group_matches_recorded, process_start_time, prune_merged_ephemeral_worktrees,
+    read_worktree_lock_holder, resolve_git_common_dir, resolve_shared_cargo_target_dir,
+    resolve_symlinked_node_modules_dirs, resolve_worktree_location, resolve_worktree_lock_path,
+    terminate_and_wait_process_group, try_acquire_worktree_lock, try_acquire_worktree_lock_at,
+    worktree_lock_path_for_scope,
 };

@@ -687,6 +687,30 @@ async fn reset_and_state_change_retire_inflight_runs_without_requeue() {
     assert!(!replay1.claimed);
     assert_eq!(replay1.reason.as_deref(), Some("already_claimed"));
 
+    // A late completion report from the retired run must NOT restore its old session onto the reset route.
+    let (_done_run1, route_after_late) = store
+        .complete_dispatch_run(CompleteDispatchRun {
+            run_id: run1.id.clone(),
+            run_state: DispatchRunState::Succeeded,
+            session_state: SessionState::Idle,
+            session_id: Some("stale-session-id".to_string()),
+            clear_session_id: false,
+            last_dispatched_seq: Some(101),
+            human_triggered: true,
+            summary: Some("finished too late".to_string()),
+            error: None,
+            expected_agent_id: None,
+            expected_worker_id: Some("w1".to_string()),
+            worktree_branch: None,
+            usage: None,
+        })
+        .await
+        .expect("late complete run1");
+    assert_eq!(route_after_late.session_id, "");
+    assert_eq!(route_after_late.state, SessionState::Idle);
+    assert_eq!(route_after_late.turn_count, 0);
+    assert_eq!(route_after_late.last_dispatched_seq, 0);
+
     // 2. Forcing a route out of `working` via set_session_route_state does the same.
     let second = store
         .claim_dispatch(sample_claim("opus-mac", "thread:t-reset", 102, "w2"))

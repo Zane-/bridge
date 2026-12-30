@@ -42,7 +42,7 @@ use crate::router::{
 };
 use crate::run_live::{CancelCause, LiveRun};
 use crate::worktree::{
-    WorktreeLock, default_worktree_root, ensure_shared_cargo_target_dir,
+    WorktreeLock, WorktreeLockHandle, default_worktree_root, ensure_shared_cargo_target_dir,
     ensure_worktree_for_branch, existing_worktree, prune_merged_ephemeral_worktrees,
     read_worktree_lock_holder, resolve_worktree_location, try_acquire_worktree_lock,
     worktree_lock_path_for_scope,
@@ -2860,6 +2860,7 @@ async fn execute_single_trigger(
             permit,
             worker_id,
             &hold.stopping,
+            worktree_lock.as_ref().map(WorktreeLock::handle),
         )
         .await;
         let err = match (result, cancelled_by) {
@@ -3298,6 +3299,7 @@ async fn run_attempt(
     _permit: DynamicPermit,
     worker_id: &str,
     stopping: &watch::Receiver<Stop>,
+    worktree_lock_handle: Option<WorktreeLockHandle>,
 ) -> Attempt {
     let typing_task = tokio::spawn(keep_typing(
         Arc::clone(agent),
@@ -3305,7 +3307,7 @@ async fn run_attempt(
         request.permission_profile,
     ));
     let caps = agent.driver.capabilities();
-    let (live, hooks) = LiveRun::start(
+    let (live, mut hooks) = LiveRun::start(
         &agent.client,
         &request.run_id,
         request.cwd.clone(),
@@ -3314,6 +3316,7 @@ async fn run_attempt(
         worker_id,
         stopping.clone(),
     );
+    hooks.worktree_lock = worktree_lock_handle;
     request.hooks = hooks;
     let result = agent.driver.run_turn(request).await;
     let (streamed_lines, cancelled_by) = live.finish().await;

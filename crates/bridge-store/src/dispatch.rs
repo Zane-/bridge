@@ -1740,8 +1740,10 @@ pub(crate) fn complete_dispatch_run(
         BridgeError::NotFound(format!("session route '{}'", existing_run.route_id))
     })?;
 
-    // The run's own record is complete; an overtaken run changes nothing on the route.
-    if overtaken(&tx, &route.id, &run_id)? {
+    // The run's own record is complete; an overtaken or already-retired run (e.g. from a route
+    // reset, manual state change, or stale-run recovery) must never write its old session or state
+    // back onto the route.
+    if overtaken(&tx, &route.id, &run_id)? || existing_run.state == DispatchRunState::Retired {
         let updated_run = fetch_run_by_id(&tx, &run_id)?
             .ok_or_else(|| BridgeError::Storage("completed dispatch_run missing".to_string()))?;
         tx.commit()

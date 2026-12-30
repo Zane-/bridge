@@ -6,16 +6,30 @@
 //! the operator's primary checkout.
 
 use std::collections::BTreeSet;
+use std::fmt::Write as _;
 use std::fs::{File, OpenOptions, TryLockError};
 use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::{Component, Path, PathBuf};
 use std::process::{Command, Stdio};
+use std::sync::{Arc, Mutex, Weak};
 use std::time::{Duration, Instant, SystemTime};
 
 use thiserror::Error;
 
 /// Maximum time allowed for the best-effort `git fetch origin <default>` before reusing a worktree.
 const FETCH_TIMEOUT: Duration = Duration::from_secs(15);
+
+/// Grace period after `SIGTERM` when reaping an orphaned process group left by a killed dispatcher.
+#[cfg(unix)]
+const STALE_PGID_TERM_GRACE: Duration = Duration::from_secs(2);
+
+/// Maximum wait after `SIGKILL` for an orphaned process group to vanish before failing closed.
+#[cfg(unix)]
+const STALE_PGID_KILL_GRACE: Duration = Duration::from_secs(2);
+
+/// Polling interval while waiting for a terminated process group to exit.
+#[cfg(unix)]
+const PGID_POLL_INTERVAL: Duration = Duration::from_millis(25);
 
 /// Errors returned while provisioning or cleaning up an isolated git worktree.
 #[derive(Debug, Error)]
@@ -189,11 +203,27 @@ pub fn resolve_worktree_location(
 /// both the git working tree (so `git status` stays clean) and every `<project>` directory (so
 /// prune sweeps never mistake lock files for worktrees). The inode is never unlinked on drop to
 /// avoid the POSIX `flock` unlink race.
+///
+/// Exclusive holders write key=value metadata (including the live CLI's process group ID and OS
+/// start time once spawned) and truncate the file to zero bytes on clean drop. If a dispatcher is
+/// killed uncleanly (e.g. `SIGKILL`), the next acquirer detects the leftover `pgid`/`pgid_lstart`
+/// record, terminates any surviving members of that process group, and waits for them to exit
+/// before granting the lock.
 #[derive(Debug)]
 pub struct WorktreeLock {
-    file: File,
+    file: Arc<Mutex<File>>,
     path: PathBuf,
     exclusive: bool,
+    base_note: String,
+}
+
+/// Lightweight cloneable handle that updates the live CLI's process group metadata inside an
+/// exclusive [`WorktreeLock`] without extending the lock's OS lifetime (backed by a [`Weak`] ref).
+#[derive(Debug, Clone)]
+pub struct WorktreeLockHandle {
+    file: Weak<Mutex<File>>,
+    exclusive: bool,
+    base_note: String,
 }
 
 impl WorktreeLock {
@@ -202,13 +232,272 @@ impl WorktreeLock {
     pub fn path(&self) -> &Path {
         &self.path
     }
+
+    /// Returns a lightweight handle for recording the spawned CLI's process group ID and start
+    /// time in the lock file while this guard is held.
+    #[must_use]
+    pub fn handle(&self) -> WorktreeLockHandle {
+        WorktreeLockHandle {
+            file: Arc::downgrade(&self.file),
+            exclusive: self.exclusive,
+            base_note: self.base_note.clone(),
+        }
+    }
+
+    /// Records the live CLI child's process group ID and OS start time inside this exclusive lock
+    /// file so a restarted dispatcher can reap an orphaned CLI if this process is killed.
+    pub fn record_process_group(&self, pgid: u32, lstart: Option<&str>) {
+        self.handle().record_process_group(pgid, lstart);
+    }
+
+    /// Clears the recorded CLI process group once the child group has cleanly exited.
+    pub fn clear_process_group(&self) {
+        self.handle().clear_process_group();
+    }
+}
+
+impl WorktreeLockHandle {
+    /// Writes `pgid` (and optional `pgid_lstart`) alongside the lock's base metadata.
+    pub fn record_process_group(&self, pgid: u32, lstart: Option<&str>) {
+        if !self.exclusive {
+            return;
+        }
+        let Some(arc) = self.file.upgrade() else {
+            return;
+        };
+        let mut content = self.base_note.clone();
+        if !content.is_empty() && !content.ends_with('\n') {
+            content.push('\n');
+        }
+        let _ = writeln!(content, "pgid={pgid}");
+        if let Some(started) = lstart.map(str::trim).filter(|s| !s.is_empty()) {
+            let _ = writeln!(content, "pgid_lstart={started}");
+        }
+        if let Ok(mut file) = arc.lock() {
+            write_lock_metadata(&mut file, &content);
+        }
+    }
+
+    /// Restores the lock file to its base metadata (no active CLI process group).
+    pub fn clear_process_group(&self) {
+        if !self.exclusive {
+            return;
+        }
+        let Some(arc) = self.file.upgrade() else {
+            return;
+        };
+        if let Ok(mut file) = arc.lock() {
+            write_lock_metadata(&mut file, &self.base_note);
+        }
+    }
 }
 
 impl Drop for WorktreeLock {
     fn drop(&mut self) {
-        if self.exclusive {
-            let _ = self.file.set_len(0);
+        if self.exclusive
+            && let Ok(mut file) = self.file.lock()
+        {
+            let _ = file.set_len(0);
+            let _ = file.flush();
         }
+    }
+}
+
+fn write_lock_metadata(file: &mut File, content: &str) {
+    let _ = file.set_len(0);
+    let _ = file.seek(SeekFrom::Start(0));
+    let _ = file.write_all(content.as_bytes());
+    let _ = file.flush();
+}
+
+fn read_lock_file_text(file: &mut File) -> String {
+    let _ = file.seek(SeekFrom::Start(0));
+    let mut buf = String::new();
+    let _ = file.take(1024).read_to_string(&mut buf);
+    buf
+}
+
+fn parse_recorded_pgid(text: &str) -> Option<(u32, Option<String>)> {
+    let mut pgid: Option<u32> = None;
+    let mut lstart: Option<String> = None;
+    for line in text.lines() {
+        let trimmed = line.trim();
+        if let Some(raw) = trimmed.strip_prefix("pgid=") {
+            pgid = raw.trim().parse::<u32>().ok();
+        } else if let Some(raw) = trimmed.strip_prefix("pgid_lstart=") {
+            let val = raw.trim();
+            if !val.is_empty() {
+                lstart = Some(val.to_string());
+            }
+        }
+    }
+    pgid.map(|id| (id, lstart))
+}
+
+/// Queries the OS start timestamp (`LC_ALL=C ps -o lstart= -p <pid>`) for `pid`.
+///
+/// Used to guard against PID reuse before signaling a recorded process group.
+#[must_use]
+pub fn process_start_time(pid: u32) -> Option<String> {
+    #[cfg(unix)]
+    {
+        let out = Command::new("ps")
+            .env("LC_ALL", "C")
+            .args(["-o", "lstart=", "-p", &pid.to_string()])
+            .stdin(Stdio::null())
+            .stderr(Stdio::null())
+            .output()
+            .ok()?;
+        if !out.status.success() {
+            return None;
+        }
+        let text = String::from_utf8_lossy(&out.stdout).trim().to_string();
+        (!text.is_empty()).then_some(text)
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = pid;
+        None
+    }
+}
+
+/// Returns `true` if at least one live process currently belongs to Unix process group `pgid`.
+#[must_use]
+pub fn process_group_has_live_members(pgid: u32) -> bool {
+    #[cfg(unix)]
+    {
+        if pgid <= 1 {
+            return false;
+        }
+        Command::new("/bin/kill")
+            .args(["-0", "--", &format!("-{pgid}")])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status()
+            .is_ok_and(|s| s.success())
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = pgid;
+        false
+    }
+}
+
+#[cfg(unix)]
+fn own_process_group_id() -> Option<u32> {
+    let out = Command::new("ps")
+        .env("LC_ALL", "C")
+        .args(["-o", "pgid=", "-p", &std::process::id().to_string()])
+        .stdin(Stdio::null())
+        .stderr(Stdio::null())
+        .output()
+        .ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    String::from_utf8_lossy(&out.stdout)
+        .trim()
+        .parse::<u32>()
+        .ok()
+}
+
+/// Returns `true` when `pgid` has live members, is not PID 1 or the caller's own process group,
+/// and (when the leader PID is still alive and `recorded_lstart` was captured) its start time
+/// matches `recorded_lstart` so recycled PIDs are never signaled.
+#[must_use]
+pub fn process_group_matches_recorded(pgid: u32, recorded_lstart: Option<&str>) -> bool {
+    #[cfg(unix)]
+    {
+        if pgid <= 1 || pgid == std::process::id() || own_process_group_id() == Some(pgid) {
+            return false;
+        }
+        if !process_group_has_live_members(pgid) {
+            return false;
+        }
+        if let Some(expected) = recorded_lstart.map(str::trim).filter(|s| !s.is_empty())
+            && let Some(actual) = process_start_time(pgid)
+        {
+            return actual == expected;
+        }
+        true
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = (pgid, recorded_lstart);
+        false
+    }
+}
+
+/// Sends `SIGTERM` then `SIGKILL` to Unix process group `pgid` and waits until no member remains.
+/// Returns `true` once the group has fully exited (or was already gone), `false` if members still
+/// survive after `SIGKILL` + `kill_grace`.
+#[must_use]
+pub fn terminate_and_wait_process_group(
+    pgid: u32,
+    term_grace: Duration,
+    kill_grace: Duration,
+) -> bool {
+    #[cfg(unix)]
+    {
+        if !process_group_has_live_members(pgid) {
+            return true;
+        }
+        let target = format!("-{pgid}");
+        if !term_grace.is_zero() {
+            let _ = Command::new("/bin/kill")
+                .args(["-TERM", "--", &target])
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .status();
+            let term_deadline = Instant::now() + term_grace;
+            while Instant::now() < term_deadline {
+                if !process_group_has_live_members(pgid) {
+                    return true;
+                }
+                std::thread::sleep(PGID_POLL_INTERVAL);
+            }
+        }
+        let _ = Command::new("/bin/kill")
+            .args(["-KILL", "--", &target])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status();
+        let kill_deadline = Instant::now() + kill_grace;
+        while Instant::now() < kill_deadline {
+            if !process_group_has_live_members(pgid) {
+                return true;
+            }
+            std::thread::sleep(PGID_POLL_INTERVAL);
+        }
+        !process_group_has_live_members(pgid)
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = (pgid, term_grace, kill_grace);
+        true
+    }
+}
+
+/// Reaps any surviving orphaned CLI process group recorded in a lock file after an unclean
+/// dispatcher exit. Returns `true` if the worktree is clear to use, `false` if an old process
+/// group could not be terminated.
+fn reap_stale_lock_owner(existing_text: &str) -> bool {
+    let Some((pgid, lstart)) = parse_recorded_pgid(existing_text) else {
+        return true;
+    };
+    if !process_group_matches_recorded(pgid, lstart.as_deref()) {
+        return true;
+    }
+    #[cfg(unix)]
+    {
+        terminate_and_wait_process_group(pgid, STALE_PGID_TERM_GRACE, STALE_PGID_KILL_GRACE)
+    }
+    #[cfg(not(unix))]
+    {
+        true
     }
 }
 
@@ -284,16 +573,59 @@ fn try_acquire_lock_file(
     };
     match lock_res {
         Ok(()) => {
-            if exclusive && let Some(note) = owner_note {
-                let _ = file.set_len(0);
-                let _ = file.seek(SeekFrom::Start(0));
-                let _ = file.write_all(note.as_bytes());
-                let _ = file.flush();
+            let existing = read_lock_file_text(&mut file);
+            if !exclusive && parse_recorded_pgid(&existing).is_some() {
+                // A previous exclusive writer died uncleanly; atomically upgrade this open file
+                // description to exclusive, reap the orphaned CLI process group, clear the file,
+                // and atomically downgrade back to shared in place (avoids any drop/re-open race
+                // with concurrent `fork()`/`exec()` in multi-threaded callers).
+                match file.try_lock() {
+                    Ok(()) => {
+                        let latest = read_lock_file_text(&mut file);
+                        if !reap_stale_lock_owner(&latest) {
+                            return Ok(None);
+                        }
+                        write_lock_metadata(&mut file, "");
+                        match file.try_lock_shared() {
+                            Ok(()) => {}
+                            Err(TryLockError::WouldBlock) => return Ok(None),
+                            Err(TryLockError::Error(source)) => {
+                                return Err(WorktreeError::Io {
+                                    context: format!(
+                                        "downgrade worktree lock '{}'",
+                                        lock_path.display()
+                                    ),
+                                    source,
+                                });
+                            }
+                        }
+                    }
+                    Err(TryLockError::WouldBlock) => return Ok(None),
+                    Err(TryLockError::Error(source)) => {
+                        return Err(WorktreeError::Io {
+                            context: format!("upgrade worktree lock '{}'", lock_path.display()),
+                            source,
+                        });
+                    }
+                }
+            } else if exclusive {
+                if !reap_stale_lock_owner(&existing) {
+                    return Ok(None);
+                }
+                let base_note = owner_note.unwrap_or_default().to_string();
+                write_lock_metadata(&mut file, &base_note);
+                return Ok(Some(WorktreeLock {
+                    file: Arc::new(Mutex::new(file)),
+                    path: lock_path,
+                    exclusive: true,
+                    base_note,
+                }));
             }
             Ok(Some(WorktreeLock {
-                file,
+                file: Arc::new(Mutex::new(file)),
                 path: lock_path,
-                exclusive,
+                exclusive: false,
+                base_note: String::new(),
             }))
         }
         Err(TryLockError::WouldBlock) => Ok(None),

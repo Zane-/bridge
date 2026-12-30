@@ -667,6 +667,7 @@ async fn execute_command_spec_streams_lines_and_cancel_stops_the_process_group()
         cancel: Some(cancel_rx),
         stdout_lines: Some(line_tx),
         run_events: None,
+        worktree_lock: None,
     };
     let run = tokio::spawn(async move {
         bridge_dispatch::execute_command_spec_with_hooks(&spec, 60, &hooks).await
@@ -3409,6 +3410,179 @@ async fn dropping_in_flight_command_kills_its_entire_process_group() {
         dead,
         "grandchild process {pid} survived aborted command future"
     );
+
+    let _ = std::fs::remove_dir_all(&tmp);
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn clean_exit_sweeps_background_processes_left_in_process_group() {
+    use bridge_dispatch::{CommandSpec, TurnHooks, execute_command_spec_with_hooks};
+    use std::process::Command;
+    use std::time::Duration;
+
+    let tmp = std::env::temp_dir().join(format!("bridge-pg-clean-{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir_all(&tmp).expect("create tmp");
+    let bg_pid_file = tmp.join("bg.pid");
+    let late_file = tmp.join("late.txt");
+    let script = format!(
+        "(sleep 1; echo late > '{}'; sleep 20) >/dev/null 2>&1 &\necho $! > '{}'\nexit 0",
+        late_file.display(),
+        bg_pid_file.display()
+    );
+    let spec = CommandSpec {
+        program: PathBuf::from("/bin/sh"),
+        args: vec!["-c".to_string(), script],
+        cwd: tmp.clone(),
+        stdin_prompt: String::new(),
+        env_overrides: std::collections::BTreeMap::new(),
+    };
+
+    execute_command_spec_with_hooks(&spec, 30, &TurnHooks::default())
+        .await
+        .expect("clean exit succeeds");
+
+    let bg_pid = std::fs::read_to_string(&bg_pid_file)
+        .expect("bg pid written")
+        .trim()
+        .to_string();
+    let still_alive = Command::new("/bin/kill")
+        .args(["-0", &bg_pid])
+        .status()
+        .is_ok_and(|s| s.success());
+    assert!(
+        !still_alive,
+        "background process {bg_pid} survived clean CLI exit"
+    );
+
+    tokio::time::sleep(Duration::from_millis(1200)).await;
+    assert!(
+        !late_file.exists(),
+        "background process wrote late.txt after turn ended"
+    );
+
+    let _ = std::fs::remove_dir_all(&tmp);
+}
+
+#[cfg(unix)]
+#[tokio::test]
+#[ignore = "subprocess helper invoked by sigkilled_lock_holder_orphaned_cli_is_reaped_before_next_lock_is_granted"]
+async fn sigkilled_holder_helper() {
+    use bridge_dispatch::{
+        CommandSpec, TurnHooks, execute_command_spec_with_hooks, try_acquire_worktree_lock,
+    };
+
+    let wt_root = PathBuf::from(std::env::var("BRIDGE_TEST_WT_ROOT").expect("wt root env"));
+    let cli_pid_file =
+        PathBuf::from(std::env::var("BRIDGE_TEST_CLI_PID_FILE").expect("cli pid env"));
+    let cwd = PathBuf::from(std::env::var("BRIDGE_TEST_CWD").expect("cwd env"));
+
+    let lock = try_acquire_worktree_lock(
+        &wt_root,
+        "bridge",
+        "opus-mac",
+        "thread:deadbeef",
+        true,
+        Some("pid=helper worker=old\n"),
+    )
+    .expect("lock io")
+    .expect("acquire exclusive");
+
+    let spec = CommandSpec {
+        program: PathBuf::from("/bin/sh"),
+        args: vec![
+            "-c".to_string(),
+            format!("echo $$ > '{}'; sleep 30", cli_pid_file.display()),
+        ],
+        cwd,
+        stdin_prompt: String::new(),
+        env_overrides: std::collections::BTreeMap::new(),
+    };
+    let hooks = TurnHooks {
+        worktree_lock: Some(lock.handle()),
+        ..TurnHooks::default()
+    };
+    let _ = execute_command_spec_with_hooks(&spec, 60, &hooks).await;
+    drop(lock);
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn sigkilled_lock_holder_orphaned_cli_is_reaped_before_next_lock_is_granted() {
+    use bridge_dispatch::{
+        process_group_has_live_members, read_worktree_lock_holder, try_acquire_worktree_lock,
+        worktree_lock_path_for_scope,
+    };
+    use std::process::{Command, Stdio};
+    use std::time::Duration;
+
+    let tmp = std::env::temp_dir().join(format!("bridge-sigkill-lock-{}", uuid::Uuid::new_v4()));
+    let wt_root = tmp.join("worktrees");
+    std::fs::create_dir_all(&wt_root).expect("create wt_root");
+    let exe = std::env::current_exe().expect("current test binary");
+
+    for next_exclusive in [true, false] {
+        let cli_pid_file = tmp.join(format!("cli-{next_exclusive}.pid"));
+        let mut helper = Command::new(&exe)
+            .args([
+                "--ignored",
+                "--exact",
+                "sigkilled_holder_helper",
+                "--nocapture",
+            ])
+            .env("BRIDGE_TEST_WT_ROOT", &wt_root)
+            .env("BRIDGE_TEST_CLI_PID_FILE", &cli_pid_file)
+            .env("BRIDGE_TEST_CWD", &tmp)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .expect("spawn helper");
+
+        let lock_path =
+            worktree_lock_path_for_scope(&wt_root, "bridge", "opus-mac", "thread:deadbeef");
+        let mut cli_pgid: Option<u32> = None;
+        for _ in 0..200 {
+            if let Ok(raw) = std::fs::read_to_string(&cli_pid_file)
+                && let Ok(pid) = raw.trim().parse::<u32>()
+                && read_worktree_lock_holder(&lock_path)
+                    .is_some_and(|text| text.contains(&format!("pgid={pid}")))
+            {
+                cli_pgid = Some(pid);
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+        let cli_pgid = cli_pgid.expect("helper spawned CLI and recorded pgid in lock file");
+
+        // SIGKILL the lock-holding dispatcher process (unclean death: no Drop runs).
+        helper.kill().expect("SIGKILL helper");
+        let _ = helper.wait();
+
+        // Confirm the orphaned CLI process group actually survived the parent's SIGKILL.
+        assert!(
+            process_group_has_live_members(cli_pgid),
+            "expected orphaned CLI pgid {cli_pgid} to outlive SIGKILLed dispatcher"
+        );
+
+        // Acquiring the next lock (exclusive OR shared) must reap the orphaned CLI first.
+        let next_lock = try_acquire_worktree_lock(
+            &wt_root,
+            "bridge",
+            "opus-mac",
+            "thread:deadbeef",
+            next_exclusive,
+            next_exclusive.then_some("pid=next worker=new\n"),
+        )
+        .expect("next lock io")
+        .expect("next lock granted after reaping orphan");
+
+        assert!(
+            !process_group_has_live_members(cli_pgid),
+            "orphaned CLI pgid {cli_pgid} must be dead before next lock (exclusive={next_exclusive}) is granted"
+        );
+        drop(next_lock);
+    }
 
     let _ = std::fs::remove_dir_all(&tmp);
 }

@@ -994,6 +994,7 @@ mod tests {
                 cancel: None,
                 stdout_lines: None,
                 run_events: Some(ev_tx),
+                worktree_lock: None,
             },
         };
 

@@ -611,7 +611,7 @@ mod tests {
                 config: DispatchConfig::default(),
                 agents: Vec::new(),
             }))),
-            hub: HubClient::new(&format!("http://{}", silent.local_addr()?), "token")?,
+            hub: HubClient::new(format!("http://{}", silent.local_addr()?), "token")?,
             usage_limits: UsageLimits::default(),
         };
         let (stop, stopped) = watch::channel(false);

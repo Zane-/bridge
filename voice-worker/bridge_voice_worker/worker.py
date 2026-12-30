@@ -5,6 +5,7 @@ from __future__ import annotations
 import argparse
 import asyncio
 import json
+import os
 import sys
 from typing import Any
 
@@ -46,6 +47,9 @@ async def speak_with_cutoff(
         if cancel_event.is_set():
             interrupted = True
             break
+    else:
+        if not cancel_event.is_set():
+            tracker.mark_generation_complete()
 
     report = tracker.finish(interrupted=interrupted or cancel_event.is_set())
     chars_after = getattr(tts, "synthesized_chars", chars_before + len(req.masked_text))
@@ -108,36 +112,63 @@ async def run_self_test() -> dict[str, Any]:
     }
 
 
+async def connect_call_room(
+    livekit_url: str,
+    room_token: str,
+    stop_event: asyncio.Event | None = None,
+    rtc_module: Any = None,
+) -> Any:
+    """Connect to a call room using a hub-minted token (no LiveKit API key/secret on worker)."""
+    if rtc_module is None:
+        from livekit import rtc  # type: ignore[import-not-found]
+
+        rtc_module = rtc
+
+    room = rtc_module.Room()
+
+    @room.on("track_subscribed")
+    def on_track_subscribed(
+        track: Any,
+        _publication: Any,
+        participant: Any,
+    ) -> None:
+        if track.kind != rtc_module.TrackKind.TRACK_KIND_AUDIO:
+            return
+        own_id = room.local_participant.identity
+        kind = str(participant.attributes.get("bridge_kind", "human"))
+        if not should_transcribe_track(participant.identity, kind, own_id):
+            return
+        _ = rtc_module.AudioStream(track)
+
+    await room.connect(livekit_url, room_token)
+    if stop_event is not None:
+        try:
+            await stop_event.wait()
+        finally:
+            await room.disconnect()
+    return room
+
+
 def _run_livekit_worker() -> int:
+    livekit_url = os.environ.get("BRIDGE_LIVEKIT_URL", "").strip()
+    room_token = os.environ.get("BRIDGE_LIVEKIT_TOKEN", "").strip()
+    if not livekit_url or not room_token:
+        print(
+            "Missing BRIDGE_LIVEKIT_URL or BRIDGE_LIVEKIT_TOKEN (hub-minted room token; "
+            "the worker never holds the LiveKit API key or secret).",
+            file=sys.stderr,
+        )
+        return 2
     try:
-        from livekit import agents, rtc  # type: ignore[import-not-found]
+        from livekit import rtc  # type: ignore[import-not-found]
     except ImportError as exc:
         print(
-            f"livekit-agents is not installed ({exc}). Install with: cd voice-worker && uv sync --extra livekit",
+            f"livekit is not installed ({exc}). Install with: cd voice-worker && uv sync --extra livekit",
             file=sys.stderr,
         )
         return 2
 
-    async def entrypoint(ctx: agents.JobContext) -> None:
-        own_id = ctx.room.local_participant.identity
-
-        @ctx.room.on("track_subscribed")
-        def on_track_subscribed(
-            track: rtc.Track,
-            _publication: rtc.RemoteTrackPublication,
-            participant: rtc.RemoteParticipant,
-        ) -> None:
-            if track.kind != rtc.TrackKind.TRACK_KIND_AUDIO:
-                return
-            kind = str(participant.attributes.get("bridge_kind", "human"))
-            if not should_transcribe_track(participant.identity, kind, own_id):
-                return
-            # Task 1b wires rtc.AudioStream(track) -> configured SttProvider -> hub delta endpoint.
-            _ = rtc.AudioStream(track)
-
-        await ctx.connect()
-
-    agents.cli.run_app(agents.WorkerOptions(entrypoint_fnc=entrypoint))
+    asyncio.run(connect_call_room(livekit_url, room_token, asyncio.Event(), rtc_module=rtc))
     return 0
 
 

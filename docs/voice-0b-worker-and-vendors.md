@@ -17,7 +17,7 @@
   - Install: `uv sync --extra livekit --extra deepgram --extra cartesia` (or `--extra local` for Apple Silicon local models).
   - Run: `uv run bridge-voice-worker` (separate process so the `bridge` Rust binary stays single-binary `#![forbid(unsafe_code)]`, and calls stay completely off when unconfigured).
   - Supervise: optional `launchd` LaunchAgent on macOS (same pattern as the dispatcher daemon) or hub-supervised child process in Task `3c`, reading credentials from env / OS keychain (never CLI args or committed files).
-  - Auth: hub and worker share a dedicated random local secret (`Authorization: Bearer <worker_token>`, verified in constant time via `hmac.compare_digest` in [`protocol.py`](../voice-worker/bridge_voice_worker/protocol.py)). Worker secret is scoped strictly to call routes.
+  - Auth: hub and worker share a dedicated random local secret (`Authorization: Bearer <worker_token>`, verified in constant time via `hmac.compare_digest` in [`protocol.py`](../voice-worker/bridge_voice_worker/protocol.py)). The worker never holds the LiveKit API key or secret; it requests short-lived room tokens from the hub and connects with `rtc.Room().connect(url, token)`.
 
 ---
 
@@ -62,7 +62,7 @@ When a human interrupts an agent mid-sentence, **generated audio ≠ played audi
    - `spoken_words`: every word whose `start_ms < played_ms` (strict `<` so a word starting at the exact cutoff boundary with 0 ms played is excluded).
    - `spoken_text`: exact truncated prefix to store in the transcript and send back to the agent (`"interrupted after: ..."`).
    - `unplayed_ms`: buffered audio dropped cleanly on interrupt.
-4. When a vendor lacks word timings (e.g. `tts-1`, `kokoro-onnx`), the tracker falls back to proportional character-ratio estimation flagged explicitly as `timing_source="estimated"` so the hub/UI knows it is approximate.
+4. When a vendor lacks word timings (e.g. `tts-1`, `kokoro-onnx`), the tracker flags `timing_source="estimated"`, uses a conservative characters-per-second rate (10 chars/sec, floored to whole words and allowing `0`) while synthesis is still streaming, and uses floored `played_ms / generated_ms` only after `mark_generation_complete()` is called. Word matching stays within a bounded punctuation gap (never skipping alphanumeric tokens or jumping ahead to a later match).
 
 ---
 

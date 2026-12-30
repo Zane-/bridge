@@ -1653,7 +1653,10 @@ export type HubEvent =
   | {
       type: 'subagent_updated';
       data: SubagentTask;
-    };
+    }
+  | { type: 'call_updated'; data: Call }
+  | { type: 'proposal_updated'; data: CallProposal }
+  | { type: 'caption'; data: CallLine };
 
 export type DiffSource = 'local_git' | 'github';
 
@@ -1909,4 +1912,97 @@ export interface RecordGoalEvidenceInput {
   commit_sha?: string;
   attachment_id?: string;
   summary?: string;
+}
+
+export type ParticipantKind = 'human' | 'agent';
+
+export type ServiceHealth = 'ok' | 'down';
+
+export interface CallHealth {
+  worker: ServiceHealth;
+  stt: ServiceHealth;
+  tts: ServiceHealth;
+}
+
+export interface CallParticipant {
+  handle: string;
+  kind: ParticipantKind;
+  joined_at: string;
+  left_at: string | null;
+}
+
+export interface Call {
+  id: string;
+  project_slug: string;
+  title: string;
+  started_by: string;
+  started_at: string;
+  ended_at: string | null;
+  ended_by: string | null;
+  participants: CallParticipant[];
+  health?: CallHealth | null;
+}
+
+export interface VoiceStatus {
+  enabled: boolean;
+}
+
+export interface CallTicket {
+  url: string;
+  identity: string;
+  token: string;
+  expires_at: string;
+}
+
+export interface JoinCallResponse extends CallTicket {
+  call: Call;
+}
+
+export interface CallLine {
+  seq: number | null;
+  call_id: string;
+  project_slug: string;
+  utterance_id: string;
+  speaker: string;
+  kind: ParticipantKind;
+  text: string;
+  started_at_ms: number;
+  final: boolean;
+  interrupted: boolean;
+}
+
+export type ProposalKind = 'task' | 'bug';
+
+export type ProposalState = 'proposed' | 'revising' | 'approved' | 'denied';
+
+export interface CallProposal {
+  id: string;
+  call_id: string;
+  project_slug: string;
+  kind: ProposalKind;
+  title: string;
+  description: string;
+  proposed_by: string;
+  proposed_by_kind: ParticipantKind;
+  version: number;
+  state: ProposalState;
+  feedback: string | null;
+  feedback_by: string | null;
+  item_id: string | null;
+  decided_by: string | null;
+  created_at: string;
+  updated_at: string;
+}
+
+export interface CreateCallProposalInput {
+  kind: ProposalKind;
+  title: string;
+  description?: string;
+}
+
+export interface EditCallProposalInput {
+  version: number;
+  kind?: ProposalKind;
+  title?: string;
+  description?: string;
 }

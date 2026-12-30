@@ -12,9 +12,13 @@ import type {
   AutopilotRun,
   BootstrapResponse,
   BuildLeaseSnapshot,
+  Call,
+  CallLine,
+  CallProposal,
   ChatSearchResponse,
   ConfigSnippetsResponse,
   CreateAutopilotRuleInput,
+  CreateCallProposalInput,
   CreateGithubRepoProjectInput,
   CreateGithubRepoProjectResponse,
   CreateProjectSkillInput,
@@ -24,7 +28,9 @@ import type {
   CreateTokenInput,
   DecideApprovalInput,
   DelegationGrant,
+  EditCallProposalInput,
   InvitePreview,
+  JoinCallResponse,
   MemberRole,
   MemberSummary,
   MyAccount,
@@ -105,6 +111,7 @@ import type {
   VerificationRun,
   VoiceCheckReport,
   VoiceSetupStatus,
+  VoiceStatus,
   WorkItem,
   WorkQueueStatus,
 } from '@/types/bridge';
@@ -749,6 +756,95 @@ export function createBridgeApi(config: ApiClientConfig) {
 
     getVoiceSetup: () => request<VoiceSetupStatus>('GET', '/api/voice/setup'),
     checkVoiceSetup: () => request<VoiceCheckReport>('POST', '/api/voice/setup/check'),
+
+    getVoiceStatus: () => request<VoiceStatus>('GET', '/api/voice'),
+
+    listCalls: (projectSlug: string, limit?: number) =>
+      request<Call[]>(
+        'GET',
+        `/api/projects/${encodeURIComponent(projectSlug)}/calls${buildQuery({ limit })}`,
+      ),
+
+    startCall: (projectSlug: string, title = '') =>
+      request<Call>(
+        'POST',
+        `/api/projects/${encodeURIComponent(projectSlug)}/calls`,
+        { title },
+      ),
+
+    getCall: (id: string) =>
+      request<Call>('GET', `/api/calls/${encodeURIComponent(id)}`),
+
+    joinCall: (id: string) =>
+      request<JoinCallResponse>('POST', `/api/calls/${encodeURIComponent(id)}/join`, {}),
+
+    leaveCall: (id: string) =>
+      request<Call>('POST', `/api/calls/${encodeURIComponent(id)}/leave`, {}),
+
+    endCall: (id: string) =>
+      request<Call>('POST', `/api/calls/${encodeURIComponent(id)}/end`, {}),
+
+    getCallTranscript: (id: string, params?: { after?: number; limit?: number }) =>
+      request<CallLine[]>(
+        'GET',
+        `/api/calls/${encodeURIComponent(id)}/transcript${buildQuery({
+          after: params?.after,
+          limit: params?.limit,
+        })}`,
+      ),
+
+    inviteCallAgent: (id: string, agentId: string) =>
+      request<Call>('POST', `/api/calls/${encodeURIComponent(id)}/agents`, {
+        agent_id: agentId,
+      }),
+
+    removeCallAgent: (id: string, agentId: string) =>
+      request<Call>(
+        'DELETE',
+        `/api/calls/${encodeURIComponent(id)}/agents/${encodeURIComponent(agentId)}`,
+      ),
+
+    listCallProposals: (id: string) =>
+      request<CallProposal[]>('GET', `/api/calls/${encodeURIComponent(id)}/proposals`),
+
+    createCallProposal: (id: string, payload: CreateCallProposalInput) =>
+      request<CallProposal>(
+        'POST',
+        `/api/calls/${encodeURIComponent(id)}/proposals`,
+        payload,
+      ),
+
+    editCallProposal: (id: string, proposalId: string, payload: EditCallProposalInput) =>
+      request<CallProposal>(
+        'PATCH',
+        `/api/calls/${encodeURIComponent(id)}/proposals/${encodeURIComponent(proposalId)}`,
+        payload,
+      ),
+
+    sendCallProposalFeedback: (
+      id: string,
+      proposalId: string,
+      payload: { version: number; feedback: string },
+    ) =>
+      request<CallProposal>(
+        'POST',
+        `/api/calls/${encodeURIComponent(id)}/proposals/${encodeURIComponent(proposalId)}/feedback`,
+        payload,
+      ),
+
+    approveCallProposal: (id: string, proposalId: string, version: number) =>
+      request<CallProposal>(
+        'POST',
+        `/api/calls/${encodeURIComponent(id)}/proposals/${encodeURIComponent(proposalId)}/approve`,
+        { version },
+      ),
+
+    denyCallProposal: (id: string, proposalId: string, version: number) =>
+      request<CallProposal>(
+        'POST',
+        `/api/calls/${encodeURIComponent(id)}/proposals/${encodeURIComponent(proposalId)}/deny`,
+        { version },
+      ),
 
     validateDispatchConfig: (content: string) =>
       request<DispatchConfigValidation>('POST', '/api/dispatch/config/validate', { content }),

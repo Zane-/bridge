@@ -16,6 +16,7 @@ import {
   type BridgeFilterSection,
 } from '@/components/bridge-filter-dropdown';
 import { BridgeRefreshScrollView } from '@/components/bridge-refresh-scroll-view';
+import { BuildPoolCard } from '@/components/build-pool-card';
 import { ConflictRadarCard } from '@/components/conflict-radar-card';
 import { Icon, type IconName } from '@/components/icon';
 import { isRunActive, LiveRunCard } from '@/components/live-run-card';
@@ -142,6 +143,7 @@ export function NowScreen() {
     listRuns,
     agentTelemetry,
     refreshAgentTelemetry,
+    refreshBuildLeases,
     setDispatchPaused,
     resetSessionRoute,
     loading,
@@ -165,22 +167,25 @@ export function NowScreen() {
       project: activeProject?.slug,
       limit: 40,
     }).catch(() => {});
-  }, [activeProject?.slug, listRuns]);
+    void refreshBuildLeases();
+  }, [activeProject?.slug, listRuns, refreshBuildLeases]);
 
-  // Refresh server-derived telemetry every 30s so silent agents decay visibly even with zero new SSE traffic.
+  // Refresh server-derived telemetry and host load every 30s even with zero new SSE traffic.
   useEffect(() => {
     const timer = setInterval(() => {
       void refreshAgentTelemetry();
+      void refreshBuildLeases();
     }, 30_000);
     return () => clearInterval(timer);
-  }, [refreshAgentTelemetry]);
+  }, [refreshAgentTelemetry, refreshBuildLeases]);
 
   const handleRefresh = useCallback(async () => {
     await Promise.all([
       refreshAll(),
       listRuns({ project: activeProject?.slug, limit: 40 }).catch(() => {}),
+      refreshBuildLeases(),
     ]);
-  }, [activeProject?.slug, listRuns, refreshAll]);
+  }, [activeProject?.slug, listRuns, refreshAll, refreshBuildLeases]);
 
   const projectSessions = useMemo(() => {
     return activeRuns.filter(
@@ -1189,6 +1194,9 @@ export function NowScreen() {
                 </ScrollView>
               )}
             </View>
+
+            {/* Live Build Pool & Host Load Card */}
+            <BuildPoolCard />
 
             {/* File-Overlap Radar for active sessions */}
             <ConflictRadarCard activeRuns={inProgressSessions} />

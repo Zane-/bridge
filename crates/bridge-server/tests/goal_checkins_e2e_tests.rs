@@ -104,12 +104,11 @@ impl GoalTestServer {
             },
             DiscordBridgeStatus::default(),
         );
-        let hooks = Arc::new(GitHubBridgeHooks::new(
-            Arc::clone(&store),
-            gh_bridge,
-            None,
-            bridges.clone(),
-        ));
+        let build_leases = Arc::new(bridge_server::BuildLeaseService::new_for_test(8, 15.0, 0.0));
+        let hooks = Arc::new(
+            GitHubBridgeHooks::new(Arc::clone(&store), gh_bridge, None, bridges.clone())
+                .with_build_leases(Arc::clone(&build_leases)),
+        );
         let (shutdown_tx, shutdown_rx) = watch::channel(false);
         let listener = TcpListener::bind("127.0.0.1:0").await?;
         let base_url = format!("http://{}", listener.local_addr()?);
@@ -119,7 +118,8 @@ impl GoalTestServer {
             AuthConfig::fail_closed(),
             bridges,
             base_url.clone(),
-        );
+        )
+        .with_build_leases(build_leases);
         let worker_state = state.clone();
         let worker_handle = tokio::spawn(async move {
             run_goal_checkin_worker(worker_state, shutdown_rx).await;

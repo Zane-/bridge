@@ -8,8 +8,8 @@ use std::fmt;
 use std::path::{Path, PathBuf};
 
 use bridge_core::{
-    DEFAULT_FALLBACK_TOOLCHAINS, PermissionProfile, ProjectDispatchSettings, ToolchainPreset,
-    detect_toolchains_in_dir, normalize_toolchains, validate_allowed_command,
+    BuildPriority, DEFAULT_FALLBACK_TOOLCHAINS, PermissionProfile, ProjectDispatchSettings,
+    ToolchainPreset, detect_toolchains_in_dir, normalize_toolchains, validate_allowed_command,
 };
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
@@ -542,6 +542,9 @@ pub struct ProjectDispatchConfig {
     /// Optional additional validated command prefixes allowed in `worktree_edit` mode.
     #[serde(default)]
     pub allowed_commands: Vec<String>,
+    /// Optional default build queue and OS CPU (`nice`) priority for this project.
+    #[serde(default)]
+    pub build_priority: Option<bridge_core::BuildPriority>,
 }
 
 /// Effective PR merge policy for a project (controlled by Settings → Projects → Auto-merge).
@@ -582,6 +585,8 @@ pub struct EffectiveProjectPolicy {
     pub allowed_commands: Vec<String>,
     /// Whether hub-enforced cross-model PR auto-merge is currently enabled in project settings.
     pub merge_policy: ProjectMergePolicy,
+    /// Effective build-lease queue priority and OS CPU (`nice`) tier for this project.
+    pub build_priority: BuildPriority,
 }
 
 impl EffectiveProjectPolicy {
@@ -645,6 +650,10 @@ impl EffectiveProjectPolicy {
             } else {
                 ProjectMergePolicy::ApprovalCardRequired
             },
+            build_priority: live
+                .and_then(|s| s.build_priority)
+                .or(base.build_priority)
+                .unwrap_or_default(),
         }
     }
 

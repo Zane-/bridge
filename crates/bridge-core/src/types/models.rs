@@ -111,6 +111,10 @@ pub struct ProjectDispatchSettings {
     /// (e.g. `"just"`, `"cmake"`, or commands approved via "Allow always" cards).
     #[serde(default)]
     pub allowed_commands: Option<Vec<String>>,
+    /// Build-lease queue priority and CPU niceness override (`None` = inherit `dispatch.toml`
+    /// or default to [`crate::build_lease::BuildPriority::Normal`]).
+    #[serde(default)]
+    pub build_priority: Option<crate::build_lease::BuildPriority>,
     /// RFC 3339 UTC timestamp of the last update.
     #[serde(default)]
     pub updated_at: Option<String>,
@@ -140,6 +144,9 @@ pub struct LocalProjectDispatch {
     /// Toolchains auto-detected from `[projects.<slug>] cwd` on the Hub machine.
     #[serde(default)]
     pub detected_toolchains: Vec<crate::toolchains::ToolchainPreset>,
+    /// `[projects.<slug>] build_priority` override in `dispatch.toml`, if set.
+    #[serde(default)]
+    pub build_priority: Option<crate::build_lease::BuildPriority>,
 }
 
 /// Registered agent presence and capability metadata.
@@ -738,7 +745,7 @@ pub struct Message {
 }
 
 /// Real-time event broadcast to SSE subscribers and `bridge_wait` listeners.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "type", content = "data", rename_all = "snake_case")]
 pub enum HubEvent {
     /// A new message was appended to a channel.
@@ -865,6 +872,8 @@ pub enum HubEvent {
     CallUpdated(crate::voice::Call),
     /// A task proposed in a call was added, revised or decided.
     ProposalUpdated(crate::voice::CallProposal),
+    /// The hub's build-lease pool, priority queue, or host load state changed.
+    BuildLeasesUpdated(crate::build_lease::BuildLeaseSnapshot),
 }
 
 impl HubEvent {
@@ -899,6 +908,7 @@ impl HubEvent {
             Self::ProjectUpdated(_) => "project_updated",
             Self::CallUpdated(_) => "call_updated",
             Self::ProposalUpdated(_) => "proposal_updated",
+            Self::BuildLeasesUpdated(_) => "build_leases_updated",
         }
     }
 
@@ -931,7 +941,8 @@ impl HubEvent {
             Self::ReviewSubmitted(_)
             | Self::AgentUpdated(_)
             | Self::DispatchControlUpdated(_)
-            | Self::UserProfileUpdated(_) => None,
+            | Self::UserProfileUpdated(_)
+            | Self::BuildLeasesUpdated(_) => None,
         }
     }
 }

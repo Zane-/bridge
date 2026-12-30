@@ -3,14 +3,14 @@
 #![forbid(unsafe_code)]
 
 use std::io;
+use std::process::ExitCode;
 
-use anyhow::Result;
 use bridge_server::cli::{Cli, run};
 use clap::Parser;
 use tracing_subscriber::EnvFilter;
 
 #[tokio::main]
-async fn main() -> Result<()> {
+async fn main() -> ExitCode {
     // Always log to stderr so stdout remains clean for `mcp-stdio` JSON-RPC and CLI output.
     let filter = EnvFilter::try_from_default_env().unwrap_or_else(|_| {
         EnvFilter::new(
@@ -23,5 +23,11 @@ async fn main() -> Result<()> {
         .init();
 
     let cli = Cli::parse();
-    run(cli).await
+    match run(cli).await {
+        Ok(code) => code,
+        Err(err) => {
+            eprintln!("Error: {err:?}");
+            ExitCode::FAILURE
+        }
+    }
 }

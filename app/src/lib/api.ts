@@ -11,6 +11,7 @@ import type {
   AutopilotRule,
   AutopilotRun,
   BootstrapResponse,
+  BuildLeaseSnapshot,
   ChatSearchResponse,
   ConfigSnippetsResponse,
   CreateAutopilotRuleInput,
@@ -847,6 +848,14 @@ export function createBridgeApi(config: ApiClientConfig) {
 
     getAgentTelemetry: (project?: string) =>
       request<AgentTelemetryResponse>('GET', `/api/telemetry/agents${buildQuery({ project })}`),
+
+    getBuildLeases: () => request<BuildLeaseSnapshot>('GET', '/api/leases'),
+
+    releaseBuildLease: (id: string) =>
+      request<{ released: boolean; snapshot: BuildLeaseSnapshot }>(
+        'DELETE',
+        `/api/leases/${encodeURIComponent(id)}`,
+      ),
 
     listRuns: (params?: {
       project?: string;

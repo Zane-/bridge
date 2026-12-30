@@ -424,7 +424,8 @@ impl WaitMatcher {
             | HubEvent::UserProfileUpdated(_)
             | HubEvent::ProjectUpdated(_)
             | HubEvent::CallUpdated(_)
-            | HubEvent::ProposalUpdated(_) => Ok(false),
+            | HubEvent::ProposalUpdated(_)
+            | HubEvent::BuildLeasesUpdated(_) => Ok(false),
         }
     }
 

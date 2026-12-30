@@ -932,6 +932,9 @@ pub struct ProjectDispatchSettingsPatch {
     /// Extra validated project-level command prefixes (`null` clears all custom commands).
     #[serde(default, deserialize_with = "tri_state")]
     pub allowed_commands: Option<Option<Vec<String>>>,
+    /// Build-lease queue priority override (`null` clears to inherit `dispatch.toml` / `normal`).
+    #[serde(default, deserialize_with = "tri_state")]
+    pub build_priority: Option<Option<crate::build_lease::BuildPriority>>,
 }
 
 impl ProjectDispatchSettingsPatch {
@@ -970,6 +973,9 @@ impl ProjectDispatchSettingsPatch {
         }
         if let Some(v) = self.allowed_commands {
             current.allowed_commands = v;
+        }
+        if let Some(v) = self.build_priority {
+            current.build_priority = v;
         }
         current
     }

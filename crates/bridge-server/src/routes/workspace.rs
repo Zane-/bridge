@@ -452,7 +452,7 @@ pub async fn get_bootstrap(
         dev_no_auth: state.auth.dev_no_auth,
     };
 
-    Ok(Json(json!({
+    let mut payload = json!({
         "projects": projects,
         "active_project": active_project,
         "project_members": project_members,
@@ -492,7 +492,17 @@ pub async fn get_bootstrap(
                 None => Vec::new(),
             },
         },
-    })))
+    });
+    if caller.member.is_none()
+        && let Some(obj) = payload.as_object_mut()
+    {
+        obj.insert(
+            "build_leases".to_string(),
+            serde_json::to_value(state.build_leases.snapshot())
+                .map_err(|err| ApiError(BridgeError::Storage(err.to_string())))?,
+        );
+    }
+    Ok(Json(payload))
 }
 
 /// `GET /api/projects`

@@ -847,6 +847,46 @@ impl HubClient {
             .context("decode POST /api/approvals/{id}/consume")
     }
 
+    /// Requests an ephemeral build-lease token (`blt_...`, strictly scoped to `/api/leases/*`)
+    /// for a dispatched turn via `POST /api/leases/turn-token`.
+    ///
+    /// # Errors
+    /// Returns an error on HTTP failure, non-2xx status, or an empty token response.
+    pub async fn issue_turn_lease_token(
+        &self,
+        project_slug: &str,
+        agent_id: &str,
+        ttl_secs: u64,
+    ) -> Result<String> {
+        #[derive(Deserialize)]
+        struct TurnLeaseTokenResponse {
+            token: String,
+        }
+        let resp = self
+            .http
+            .post(format!("{}/api/leases/turn-token", self.base_url))
+            .bearer_auth(&self.token)
+            .json(&json!({
+                "project_slug": project_slug,
+                "agent_id": agent_id,
+                "ttl_secs": ttl_secs,
+            }))
+            .timeout(Duration::from_secs(5))
+            .send()
+            .await
+            .context("POST /api/leases/turn-token")?;
+        let parsed: TurnLeaseTokenResponse = ensure_ok(resp, "POST /api/leases/turn-token")
+            .await?
+            .json()
+            .await
+            .context("decode POST /api/leases/turn-token")?;
+        let token = parsed.token.trim().to_string();
+        if token.is_empty() {
+            anyhow::bail!("POST /api/leases/turn-token returned an empty token");
+        }
+        Ok(token)
+    }
+
     /// Streams live [`HubEvent`] notifications from `GET /api/events` into `tx` until the stream
     /// closes or errors.
     ///

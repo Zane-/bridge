@@ -3,6 +3,7 @@
 pub mod access;
 pub mod auth;
 pub mod autopilot;
+pub mod build_lease;
 pub mod checks;
 pub mod config;
 pub mod diff;
@@ -45,6 +46,14 @@ pub use autopilot::{
     MAX_SCHEDULE_INTERVAL_MINS, MIN_AUTOPILOT_COOLDOWN_SECS, MIN_SCHEDULE_INTERVAL_MINS,
     RecordAutopilotRun, UpdateAutopilotRule, ValidatedAutopilotSpec,
     all_required_suites_passed_for_sha, render_autopilot_prompt, validate_autopilot_spec,
+};
+pub use build_lease::{
+    AcquireBuildLeaseRequest, AcquireBuildLeaseResponse, ActiveBuildLease,
+    BUILD_LEASE_AGING_BUMP_SECS, BUILD_LEASE_BACKFILL_HEAD_GRACE_SECS, BuildLeaseAcquireStatus,
+    BuildLeaseScheduler, BuildLeaseSnapshot, BuildLeaseWaitReason, BuildPriority,
+    DEFAULT_BUILD_LEASE_TTL_SECS, DEFAULT_BUILD_LEASE_UNITS, HostLoadMetrics,
+    MAX_BUILD_LEASE_TTL_SECS, MIN_BUILD_LEASE_TTL_SECS, QUEUED_WAITER_STALE_SECS, QueuedBuildLease,
+    default_load_high_watermark, default_pool_capacity,
 };
 pub use checks::{FailedCheck, ItemChecks, PullRequestChecks, failure_log_tail};
 pub use config::{BridgeConfig, DiscordConfig, GitHubConfig, VoiceConfig};

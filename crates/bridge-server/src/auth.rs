@@ -1,7 +1,7 @@
 //! Fail-closed bearer authentication, startup security guardrails, and RBAC helpers.
 
 use axum::Json;
-use axum::extract::{Request, State};
+use axum::extract::{MatchedPath, Request, State};
 use axum::http::{HeaderMap, HeaderValue, Method, StatusCode, header};
 use axum::middleware::Next;
 use axum::response::{IntoResponse, Response};
@@ -14,6 +14,7 @@ use serde::Deserialize;
 use serde_json::json;
 use tracing::error;
 
+use crate::build_lease::LEASE_TOKEN_PREFIX;
 use crate::error::ApiError;
 use crate::member_gate::authorize_request;
 use crate::state::AppState;
@@ -284,6 +285,12 @@ pub async fn auth_middleware(
         let token = token.to_string();
         return run_call_session(&state, &token, req, next).await;
     }
+    if let Some(token) = extract_bearer_token(req.headers().get(header::AUTHORIZATION))
+        .filter(|token| token.starts_with(LEASE_TOKEN_PREFIX))
+    {
+        let token = token.to_string();
+        return run_lease_session(&state, &token, req, next).await;
+    }
 
     if state.auth.dev_no_auth {
         let caller = McpCaller::new(DEV_NO_AUTH_AGENT_ID, AgentRole::Admin);
@@ -359,6 +366,53 @@ async fn run_call_session(state: &AppState, token: &str, mut req: Request, next:
             project_slug: grant.project_slug,
         },
     ));
+    next.run(req).await
+}
+
+/// Returns `true` strictly for the five build-lease pool routes a `blt_` turn token may invoke.
+fn is_lease_token_allowed_route(
+    method: &Method,
+    matched_path: Option<&str>,
+    uri_path: &str,
+) -> bool {
+    if uri_path == "/api/leases/turn-token" {
+        return false;
+    }
+    let Some(path) = matched_path else {
+        return false;
+    };
+    matches!(
+        (method, path),
+        (&Method::GET, "/api/leases" | "/api/leases/{id}/wait")
+            | (
+                &Method::POST,
+                "/api/leases/acquire" | "/api/leases/{id}/heartbeat"
+            )
+            | (&Method::DELETE, "/api/leases/{id}")
+    )
+}
+
+/// Runs a request authenticated with an ephemeral `blt_` turn lease token, rejecting every path
+/// outside `/api/leases` pool operations with `401 Unauthorized`.
+async fn run_lease_session(
+    state: &AppState,
+    token: &str,
+    mut req: Request,
+    next: Next,
+) -> Response {
+    let matched_path = req
+        .extensions()
+        .get::<MatchedPath>()
+        .map(MatchedPath::as_str);
+    if !is_lease_token_allowed_route(req.method(), matched_path, req.uri().path()) {
+        return unauthorized_response("build lease token is not permitted on this endpoint");
+    }
+    let Some(grant) = state.build_leases.verify_turn_token(token) else {
+        return unauthorized_response("invalid or expired build lease token");
+    };
+    let caller = McpCaller::new(grant.agent_id.clone(), AgentRole::Agent);
+    req.extensions_mut().insert(caller);
+    req.extensions_mut().insert(grant);
     next.run(req).await
 }
 

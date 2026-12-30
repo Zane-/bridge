@@ -17,8 +17,9 @@ use bridge_mcp::{
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
+use crate::build_lease::BuildLeaseService;
 use crate::item_diff::MAX_RAW_DIFF_BYTES;
-use crate::state::DispatchBaseline;
+use crate::state::{DispatchBaseline, resolve_effective_build_priority};
 
 /// Runtime health snapshot for the GitHub PR/review bridge.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -184,8 +185,8 @@ pub struct GitHubBridgeHooks {
     default_repo: Option<String>,
     status: BridgeRuntimeStatus,
     dispatch_baseline: DispatchBaseline,
-    /// Serializes hub verification jobs (one at a time across all projects).
-    verify_gate: Arc<tokio::sync::Semaphore>,
+    /// Hub build-lease service coordinating verification runs with host builds.
+    build_leases: Arc<BuildLeaseService>,
 }
 
 impl std::fmt::Debug for GitHubBridgeHooks {
@@ -215,7 +216,7 @@ impl GitHubBridgeHooks {
             default_repo: cleaned_repo,
             status,
             dispatch_baseline: DispatchBaseline::default(),
-            verify_gate: Arc::new(tokio::sync::Semaphore::new(1)),
+            build_leases: Arc::new(BuildLeaseService::new()),
         }
     }
 
@@ -224,6 +225,13 @@ impl GitHubBridgeHooks {
     #[must_use]
     pub fn with_dispatch_baseline(mut self, baseline: DispatchBaseline) -> Self {
         self.dispatch_baseline = baseline;
+        self
+    }
+
+    /// Shares the Hub's [`BuildLeaseService`] so verification runs coordinate in the same pool.
+    #[must_use]
+    pub fn with_build_leases(mut self, build_leases: Arc<BuildLeaseService>) -> Self {
+        self.build_leases = build_leases;
         self
     }
 
@@ -515,15 +523,21 @@ impl BridgeHooks for GitHubBridgeHooks {
             .map(|p| p.default_branch.trim().to_string())
             .filter(|b| !b.is_empty())
             .unwrap_or_else(|| "main".to_string());
+        let priority =
+            resolve_effective_build_priority(self.store.as_ref(), &self.dispatch_baseline, project)
+                .await;
         let job = crate::verify::VerifyJob {
             store: Arc::clone(&self.store),
+            project_slug: project.trim().to_ascii_lowercase(),
+            priority,
+            build_leases: Arc::clone(&self.build_leases),
             repo_dir,
             sha: sha.to_string(),
             base_branch,
             cache_dir: crate::verify::default_cache_dir(),
             runs,
         };
-        tokio::spawn(crate::verify::run_job(Arc::clone(&self.verify_gate), job));
+        tokio::spawn(crate::verify::run_job(job));
         Ok(())
     }
 

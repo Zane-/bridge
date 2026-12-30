@@ -49,6 +49,7 @@ import type {
   AutopilotRun,
   BootstrapResponse,
   BridgesStatusResponse,
+  BuildLeaseSnapshot,
   CallerInfo,
   ConnectionState,
   CreateAutopilotRuleInput,
@@ -154,6 +155,7 @@ interface BridgeStoreValue {
   verifications: VerificationRun[];
   autopilots: AutopilotRule[];
   agentTelemetry: AgentTelemetry[];
+  buildLeases: BuildLeaseSnapshot | null;
   latestSeq: number;
   bridges: BridgesStatusResponse;
   connectionState: ConnectionState;
@@ -352,6 +354,10 @@ interface BridgeStoreValue {
   openWhatsNew: (version?: string) => void;
   closeWhatsNew: (markSeen?: boolean, version?: string) => Promise<void>;
   refreshAgentTelemetry: () => Promise<void>;
+  refreshBuildLeases: () => Promise<BuildLeaseSnapshot | null>;
+  releaseBuildLease: (
+    id: string,
+  ) => Promise<{ released: boolean; snapshot: BuildLeaseSnapshot }>;
   openRunInspector: (runId: string) => void;
   closeRunInspector: () => void;
   openedFileAttachment: OpenedFileAttachment | null;
@@ -887,6 +893,9 @@ export function BridgeStoreProvider({ children }: { children: React.ReactNode })
   const inspectedRunIdRef = useRef<string | null>(inspectedRunId);
   inspectedRunIdRef.current = inspectedRunId;
   const [agentTelemetry, setAgentTelemetry] = useState<AgentTelemetry[]>([]);
+  const [buildLeases, setBuildLeases] = useState<BuildLeaseSnapshot | null>(null);
+  const buildLeasesRef = useRef<BuildLeaseSnapshot | null>(buildLeases);
+  buildLeasesRef.current = buildLeases;
   const [latestSeq, setLatestSeq] = useState<number>(0);
   const [bridges, setBridges] = useState<BridgesStatusResponse>(EMPTY_BRIDGES);
 
@@ -1138,6 +1147,9 @@ export function BridgeStoreProvider({ children }: { children: React.ReactNode })
       }
       if (data.agent_telemetry) {
         setAgentTelemetry((prev) => reconcileByJson(prev, data.agent_telemetry ?? []));
+      }
+      if (data.build_leases !== undefined) {
+        setBuildLeases((prev) => reconcileByJson(prev, data.build_leases ?? null));
       }
       const seq = Number(data.latest_seq ?? 0);
       setLatestSeq((prev) => (prev === seq ? prev : seq));
@@ -1594,6 +1606,12 @@ export function BridgeStoreProvider({ children }: { children: React.ReactNode })
           setProjects((prev) => upsertByKey(prev, updated, (p) => p.slug.toLowerCase()));
           break;
         }
+        case 'build_leases_updated': {
+          const snapshot = event.data;
+          if (!snapshot) return;
+          setBuildLeases((prev) => reconcileByJson(prev, snapshot));
+          break;
+        }
         case 'user_profile_updated': {
           const profile = event.data;
           if (!profile?.handle) return;
@@ -1681,32 +1699,41 @@ export function BridgeStoreProvider({ children }: { children: React.ReactNode })
         } else {
           const proj = activeProjectRef.current || undefined;
           const hasLiveRuns = activeRunsRef.current.some((r) => isRunActiveState(r.state));
+          const hasActiveBuilds =
+            (buildLeasesRef.current?.active.length ?? 0) > 0 ||
+            (buildLeasesRef.current?.queued.length ?? 0) > 0;
           const shouldPollRuns = hasLiveRuns || tickCount % 2 === 0;
-          const [newMsgs, newReads, activeTyping, liveRunsRes, recentRunsRes] = await Promise.all([
-            api.listMessages({
-              project: proj,
-              since_seq: latestSeqRef.current,
-              limit: 100,
-            }),
-            api.listMessageReads({
-              project: proj,
-              since: latestReadAtRef.current || undefined,
-              limit: 200,
-            }),
-            api
-              .listTyping({
+          const shouldPollLeases = hasActiveBuilds || tickCount % 4 === 0;
+          const [newMsgs, newReads, activeTyping, liveRunsRes, recentRunsRes, leasesRes] =
+            await Promise.all([
+              api.listMessages({
                 project: proj,
-              })
-              .catch(() => null),
-            shouldPollRuns
-              ? api.listRuns({ project: proj, active: true, limit: 50 }).catch(() => null)
-              : Promise.resolve(null),
-            shouldPollRuns
-              ? api.listRuns({ project: proj, limit: 20 }).catch(() => null)
-              : Promise.resolve(null),
-          ]);
+                since_seq: latestSeqRef.current,
+                limit: 100,
+              }),
+              api.listMessageReads({
+                project: proj,
+                since: latestReadAtRef.current || undefined,
+                limit: 200,
+              }),
+              api
+                .listTyping({
+                  project: proj,
+                })
+                .catch(() => null),
+              shouldPollRuns
+                ? api.listRuns({ project: proj, active: true, limit: 50 }).catch(() => null)
+                : Promise.resolve(null),
+              shouldPollRuns
+                ? api.listRuns({ project: proj, limit: 20 }).catch(() => null)
+                : Promise.resolve(null),
+              shouldPollLeases ? api.getBuildLeases().catch(() => null) : Promise.resolve(null),
+            ]);
           if (cancelled) return;
           setConnectionState((prev) => (prev === 'live' ? prev : 'live'));
+          if (leasesRes !== null) {
+            setBuildLeases((prev) => reconcileByJson(prev, leasesRes));
+          }
           if (activeTyping !== null) {
             setTypingIndicators((prev) => pruneAndReconcileTyping(prev, activeTyping));
           }
@@ -1849,6 +1876,7 @@ export function BridgeStoreProvider({ children }: { children: React.ReactNode })
       account: callerRef.current?.agent_id ?? '',
     });
     setCaller(null);
+    setBuildLeases(null);
     setTypingIndicators([]);
     setPushDevices([]);
     setAuthPhase('unauthenticated');
@@ -3314,6 +3342,35 @@ export function BridgeStoreProvider({ children }: { children: React.ReactNode })
     }
   }, [api]);
 
+  const refreshBuildLeases = useCallback(async (): Promise<BuildLeaseSnapshot | null> => {
+    try {
+      const snapshot = await api.getBuildLeases();
+      setBuildLeases((prev) => reconcileByJson(prev, snapshot));
+      return snapshot;
+    } catch {
+      // Non-fatal; older hubs without /api/leases or transient failures degrade gracefully.
+      return null;
+    }
+  }, [api]);
+
+  const releaseBuildLeaseAction = useCallback(
+    async (id: string): Promise<{ released: boolean; snapshot: BuildLeaseSnapshot }> => {
+      const res = await api.releaseBuildLease(id);
+      if (res.snapshot) {
+        setBuildLeases((prev) => reconcileByJson(prev, res.snapshot));
+      }
+      if (Platform.OS === 'ios') {
+        void Haptics.impactAsync(Haptics.ImpactFeedbackStyle.Light);
+      }
+      showToast(
+        res.released ? 'Released build lease' : 'Build lease already completed',
+        'info',
+      );
+      return res;
+    },
+    [api, showToast],
+  );
+
   const humanMembersById = useMemo(() => {
     const map = new Map<string, ProjectMemberProfile>();
     for (const m of projectMembers) {
@@ -3361,6 +3418,7 @@ export function BridgeStoreProvider({ children }: { children: React.ReactNode })
       verifications,
       autopilots,
       agentTelemetry,
+      buildLeases,
       latestSeq,
       bridges,
       connectionState,
@@ -3443,6 +3501,8 @@ export function BridgeStoreProvider({ children }: { children: React.ReactNode })
       openWhatsNew,
       closeWhatsNew,
       refreshAgentTelemetry,
+      refreshBuildLeases,
+      releaseBuildLease: releaseBuildLeaseAction,
       openRunInspector,
       closeRunInspector,
       openedFileAttachment,
@@ -3500,6 +3560,7 @@ export function BridgeStoreProvider({ children }: { children: React.ReactNode })
       verifications,
       autopilots,
       agentTelemetry,
+      buildLeases,
       latestSeq,
       bridges,
       connectionState,
@@ -3580,6 +3641,8 @@ export function BridgeStoreProvider({ children }: { children: React.ReactNode })
       openWhatsNew,
       closeWhatsNew,
       refreshAgentTelemetry,
+      refreshBuildLeases,
+      releaseBuildLeaseAction,
       openRunInspector,
       closeRunInspector,
       openedFileAttachment,

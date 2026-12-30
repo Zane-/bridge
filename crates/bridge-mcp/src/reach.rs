@@ -422,8 +422,10 @@ impl MemberScope {
             HubEvent::UserProfileUpdated(profile) => {
                 return self.sees_handle(store, &profile.handle).await;
             }
-            // The dispatcher is the owner's.
-            HubEvent::SessionUpdated(_) | HubEvent::DispatchControlUpdated(_) => return Ok(false),
+            // The dispatcher and host build pool belong to the hub owner.
+            HubEvent::SessionUpdated(_)
+            | HubEvent::DispatchControlUpdated(_)
+            | HubEvent::BuildLeasesUpdated(_) => return Ok(false),
             // Transcripts can quote files from the owner's machine.
             HubEvent::RunUpdated(_) | HubEvent::RunEvent { .. } => MemberRole::Contributor,
             _ => MemberRole::Viewer,

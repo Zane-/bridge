@@ -10,9 +10,9 @@ use std::time::Duration;
 use anyhow::{Context, Result, bail};
 use bridge_core::{
     ActiveWaiter, AgentDispatchSettings, AgentRole, ApprovalKind, ApprovalOptionInput,
-    ClaimDispatch, CompleteDispatchRun, DEFAULT_SKILLS_PROMPT_CHAR_BUDGET, DispatchRunState,
-    GOAL_BUDGET_CLAIM_REASON, HubEvent, MEMBER_LIMIT_CLAIM_REASON, Message, MessageSource,
-    NotStartedReason, PermissionProfile, Project, RunEventData, RunEventInput,
+    BuildPriority, ClaimDispatch, CompleteDispatchRun, DEFAULT_SKILLS_PROMPT_CHAR_BUDGET,
+    DispatchRunState, GOAL_BUDGET_CLAIM_REASON, HubEvent, MEMBER_LIMIT_CLAIM_REASON, Message,
+    MessageSource, NotStartedReason, PermissionProfile, Project, RunEventData, RunEventInput,
     SENDTO_EXTERNAL_REF_PREFIX, SessionRoute, SessionState, TALK_ONLY_CLAIM_REASON,
     THREAD_OP_EXTERNAL_REF_PREFIX, TOOL_APPROVAL_ALLOW_ALWAYS_PREFIX, TOOL_APPROVAL_ALLOW_ONCE,
     TOOL_APPROVAL_DENY, TOOL_COMMAND_APPROVAL_ACTION_KIND, ThreadWakeMode, ToolchainPreset,
@@ -33,6 +33,10 @@ use crate::driver::{
     AgentDriver, DriverError, DriverTurnOutput, DriverTurnRequest, TurnHooks, driver_for_agent,
 };
 use crate::hub_client::{HubClient, is_refusal};
+use crate::lease_shims::{
+    TurnLeaseEnv, ensure_lease_shims, lease_shim_dir_for_worktree_root,
+    lease_socket_path_for_worktree_root, resolve_bridge_binary,
+};
 use crate::prompt::{TurnPromptInput, build_turn_prompt, retry_prompt};
 use crate::router::{
     LeadRouting, ResolvedScope, RoutePolicyDecision, SkipReason, TriggerDecision, WaiterStandDown,
@@ -1975,6 +1979,7 @@ struct Admitted {
     toolchains: Vec<ToolchainPreset>,
     allowed_commands: Vec<String>,
     merge_policy: ProjectMergePolicy,
+    build_priority: BuildPriority,
 }
 
 /// Waits until `trigger` may be claimed.
@@ -2082,7 +2087,9 @@ async fn admit_turn(
                     hold.held = true;
                 } else {
                     let mut trigger = trigger.clone();
-                    let (toolchains, allowed_commands, merge_policy) = if let Some(project) =
+                    let (toolchains, allowed_commands, merge_policy, build_priority) = if let Some(
+                        project,
+                    ) =
                         project
                     {
                         let policy = EffectiveProjectPolicy::resolve(
@@ -2105,6 +2112,7 @@ async fn admit_turn(
                             policy.toolchains,
                             policy.allowed_commands,
                             policy.merge_policy,
+                            policy.build_priority,
                         )
                     } else {
                         let fallback = ProjectDispatchConfig {
@@ -2121,6 +2129,7 @@ async fn admit_turn(
                             policy.toolchains,
                             policy.allowed_commands,
                             policy.merge_policy,
+                            policy.build_priority,
                         )
                     };
                     return Ok(Admitted {
@@ -2133,6 +2142,7 @@ async fn admit_turn(
                         toolchains,
                         allowed_commands,
                         merge_policy,
+                        build_priority,
                     });
                 }
             }
@@ -2193,6 +2203,7 @@ async fn execute_single_trigger(
         toolchains,
         allowed_commands,
         merge_policy,
+        build_priority,
     } = {
         let mut stopping = hold.stopping.clone();
         let admitted = tokio::select! {
@@ -2681,6 +2692,17 @@ async fn execute_single_trigger(
     }
 
     // 7-8. Run the turn, again if it fails in a way that may pass.
+    let lease_env = if turn_profile == PermissionProfile::WorktreeEdit {
+        prepare_turn_lease_env(
+            agent,
+            project_slug,
+            worktree_root,
+            effective.turn_timeout_secs,
+        )
+        .await
+    } else {
+        None
+    };
     let mut turn_req = DriverTurnRequest {
         agent_id: agent_id.clone(),
         run_id: run.id.clone(),
@@ -2707,6 +2729,8 @@ async fn execute_single_trigger(
         extra_allowed_commands: effective_extra_commands,
         extra_args: effective.extra_args.clone(),
         cargo_target_dir,
+        nice_level: Some(build_priority.nice_level()),
+        lease_env,
         hooks: TurnHooks::default(),
     };
     // The hub claims a message a second time only if its turn was cut off.
@@ -2822,6 +2846,15 @@ async fn execute_single_trigger(
         }
         let ended = if timed_out { "timed out" } else { "failed" };
         turn_req.prompt = retry_prompt(&first_prompt, ended);
+        if turn_profile == PermissionProfile::WorktreeEdit {
+            turn_req.lease_env = prepare_turn_lease_env(
+                agent,
+                project_slug,
+                worktree_root,
+                effective.turn_timeout_secs,
+            )
+            .await;
+        }
         // Also tells whoever watches for overdue turns that this one has a fresh time limit.
         let again = [RunEventInput {
             ts: None,
@@ -3223,6 +3256,69 @@ async fn note_bounce_cap(
         )
         .await?;
     Ok(())
+}
+
+/// Best-effort preparation of transparent build-lease shims and an ephemeral `/api/leases/*`
+/// turn token for `WorktreeEdit` turns. Any failure logs at debug level and returns `None` so
+/// turns never block on lease setup or older Hubs.
+async fn prepare_turn_lease_env(
+    agent: &AgentRuntimeHandle,
+    project_slug: &str,
+    worktree_root: &Path,
+    turn_timeout_secs: u64,
+) -> Option<TurnLeaseEnv> {
+    let Some(bridge_bin) = resolve_bridge_binary() else {
+        debug!(
+            agent = %agent.config.agent_id,
+            project = %project_slug,
+            "bridge binary not found on PATH; skipping build-lease shims for turn"
+        );
+        return None;
+    };
+    let shim_dir_target = lease_shim_dir_for_worktree_root(worktree_root);
+    let shim_dir = match ensure_lease_shims(&shim_dir_target) {
+        Ok(dir) => dir,
+        Err(err) => {
+            debug!(
+                agent = %agent.config.agent_id,
+                project = %project_slug,
+                path = %shim_dir_target.display(),
+                error = %err,
+                "failed to materialize build-lease shims; continuing without shims"
+            );
+            return None;
+        }
+    };
+    let ttl_secs = if turn_timeout_secs == 0 {
+        3_600
+    } else {
+        turn_timeout_secs.saturating_add(120)
+    };
+    let lease_token = match agent
+        .client
+        .issue_turn_lease_token(project_slug, &agent.config.agent_id, ttl_secs)
+        .await
+    {
+        Ok(token) => token,
+        Err(err) => {
+            debug!(
+                agent = %agent.config.agent_id,
+                project = %project_slug,
+                error = %err,
+                "hub did not issue turn build-lease token; continuing without shims"
+            );
+            return None;
+        }
+    };
+    Some(TurnLeaseEnv {
+        shim_dir,
+        hub_url: agent.client.base_url().to_string(),
+        lease_token,
+        project_slug: project_slug.to_string(),
+        agent_id: agent.config.agent_id.clone(),
+        bridge_bin,
+        lease_sock: Some(lease_socket_path_for_worktree_root(worktree_root)),
+    })
 }
 
 /// How one run of the driver went.

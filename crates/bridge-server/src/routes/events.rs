@@ -59,6 +59,7 @@ pub async fn stream_events(
 
     // Subscribe BEFORE reading backlog so zero live events are lost in the gap.
     let rx = state.store.subscribe();
+    let lease_rx = state.build_leases.subscribe();
     let caption_rx = state.store.subscribe_captions();
 
     let replayed = if let Some(since_seq) = query.since {
@@ -88,8 +89,10 @@ pub async fn stream_events(
     // `None` ends the stream and `Some(None)` skips one event.
     let hub_events =
         BroadcastStream::new(rx).map(|item| item.map(|event| Live::Hub(Box::new(event))));
+    let lease_events =
+        BroadcastStream::new(lease_rx).map(|item| item.map(|event| Live::Hub(Box::new(event))));
     let captions = BroadcastStream::new(caption_rx).map(|item| item.map(Live::Caption));
-    let live_stream = stream::select(hub_events, captions)
+    let live_stream = stream::select(stream::select(hub_events, lease_events), captions)
         .then(move |item| {
             let project_filter = project_filter.clone();
             let member = member.clone();

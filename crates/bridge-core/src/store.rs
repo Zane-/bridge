@@ -3278,11 +3278,39 @@ pub trait BridgeStore: Send + Sync {
         Err(calls_unsupported())
     }
 
-    /// Subscribes to captions and speech requests. They are kept off [`Self::subscribe`] so that a
-    /// talkative call cannot crowd out other events, and nothing that wakes agents or mirrors
-    /// messages ever sees them.
-    fn subscribe_voice(&self) -> broadcast::Receiver<crate::VoiceEvent> {
+    /// Subscribes to captions. They are kept off [`Self::subscribe`] so that a talkative call
+    /// cannot crowd out other events, and nothing that wakes agents or mirrors messages ever sees
+    /// them.
+    fn subscribe_captions(&self) -> broadcast::Receiver<crate::CallLine> {
         broadcast::channel(1).1
+    }
+
+    /// Subscribes to what the voice worker is to say and stop saying. It is apart from
+    /// [`Self::subscribe_captions`] so that captions cannot push one of these out.
+    fn subscribe_speech(&self) -> broadcast::Receiver<crate::SpeechCommand> {
+        broadcast::channel(1).1
+    }
+
+    /// Records that a voice worker's events stream is open, until the returned guard is dropped.
+    /// Running calls show the worker as down while there is none.
+    fn connect_voice_worker(&self) -> Box<dyn std::any::Any + Send + Sync> {
+        Box::new(())
+    }
+
+    /// Whether a voice worker's events stream is open.
+    fn voice_worker_connected(&self) -> bool {
+        false
+    }
+
+    /// Takes the voice worker's report on its speech vendors in a running call, and broadcasts
+    /// [`HubEvent::CallUpdated`] when it changes what the call shows.
+    async fn report_voice_status(
+        &self,
+        call_id: &str,
+        status: crate::VendorStatus,
+    ) -> BridgeResult<()> {
+        let _ = (call_id, status);
+        Err(calls_unsupported())
     }
 
     // --- User profiles ---

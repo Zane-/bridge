@@ -38,6 +38,7 @@ mod threads;
 mod tokens;
 mod transcript;
 mod verifications;
+mod voice_health;
 mod wakeups;
 mod work_queue;
 

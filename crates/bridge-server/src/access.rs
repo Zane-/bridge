@@ -155,7 +155,15 @@ pub const ROUTE_ACCESS: &[(Method, &str, MemberAccess)] = &[
     (Method::POST, "/api/calls/{id}/leave", Project(Call, Contributor)),
     (Method::POST, "/api/calls/{id}/end", Project(Call, Contributor)),
     (Method::GET, "/api/calls/{id}/transcript", Project(Call, Viewer)),
+    // Proposals. Editing and deciding also take a person's sign-in.
+    (Method::GET, "/api/calls/{id}/proposals", Project(Call, Viewer)),
+    (Method::POST, "/api/calls/{id}/proposals", Project(Call, Contributor)),
+    (Method::PATCH, "/api/calls/{id}/proposals/{proposal_id}", Project(Call, Contributor)),
+    (Method::POST, "/api/calls/{id}/proposals/{proposal_id}/feedback", Project(Call, Contributor)),
+    (Method::POST, "/api/calls/{id}/proposals/{proposal_id}/approve", Project(Call, Contributor)),
+    (Method::POST, "/api/calls/{id}/proposals/{proposal_id}/deny", Project(Call, Contributor)),
     // The agents are the owner's, and remote members' runners cannot join calls yet.
+    (Method::POST, "/api/calls/{id}/proposals/{proposal_id}/revise", OwnerOnly),
     (Method::POST, "/api/calls/{id}/agents", OwnerOnly),
     (Method::DELETE, "/api/calls/{id}/agents/{agent_id}", OwnerOnly),
     (Method::POST, "/api/calls/{id}/session", OwnerOnly),

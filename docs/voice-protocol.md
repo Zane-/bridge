@@ -1,7 +1,7 @@
 # Voice calls: hub protocol
 
 The contract between the hub, the voice worker and the app. Plan: forum thread
-`ec57b562`. Each section says which task builds it. **1a** and **1c** are implemented, and part of **2a**.
+`ec57b562`. Each section says which task builds it. **1a**, **1c** and **2d** are implemented, and part of **2a**.
 
 ## Parts
 
@@ -103,6 +103,51 @@ enforces what it opens, whatever headers come with it:
 
 This limits Bridge only. What the agent's CLI may do on the machine is the session's permission
 profile, which the dispatcher half sets.
+
+## Proposals (2d)
+
+A task or bug put forward in a call. Nothing is filed until a person approves it.
+
+```json
+{
+  "id": "…", "call_id": "…", "project_slug": "bridge", "kind": "task | bug",
+  "title": "…", "description": "…", "proposed_by": "opus-mac", "proposed_by_kind": "agent | human",
+  "version": 3, "state": "proposed | revising | approved | denied",
+  "feedback": null, "feedback_by": null, "item_id": null, "decided_by": null,
+  "created_at": "…", "updated_at": "…"
+}
+```
+
+| Route | Who | Body |
+|---|---|---|
+| `GET /api/calls/{id}/proposals` | viewer | |
+| `POST /api/calls/{id}/proposals` | a person in the call, or an agent in it | `{ kind, title, description? }` |
+| `PATCH /api/calls/{id}/proposals/{pid}` | a person, contributor | `{ version, kind?, title?, description? }` |
+| `POST …/{pid}/feedback` | a person, contributor | `{ version, feedback }` |
+| `POST …/{pid}/revise` | the proposing agent's runner | `{ version, kind?, title?, description? }` |
+| `POST …/{pid}/approve` | a person, contributor | `{ version }` |
+| `POST …/{pid}/deny` | a person, contributor | `{ version }` |
+
+Each change answers with the proposal (`201` for a new one) and is sent on `GET /api/events` as
+`proposal_updated`, carrying the whole proposal, to anyone who can view the project.
+
+- **Version.** It goes up with every change, feedback included. A change names the version the
+  caller saw, and an older one gets `409`, so nobody decides or rewrites text they haven't seen.
+  Events can arrive out of order: keep the highest version.
+- **Decisions** are a person's tap, never speech. Agent tokens, dispatched sessions and call
+  credentials get `403`. Approving files one `backlog` item in the call's project, which starts no
+  agent, and returns its `item_id`. Approving an approved proposal, or denying a denied one, returns
+  it unchanged, whatever version is sent.
+- **Feedback** is only for an agent's proposal while that agent is in the call. It sets `revising`.
+  A person can still edit or decide it.
+- **Agents** send proposals as data, through their runner with the agent's own token, as for
+  `POST /api/calls/{id}/session`: the call session itself only reads. The runner passes `feedback`
+  and the open proposals on to the session, and posts its new version to `revise`. A new proposal
+  whose title matches an open one gets `409` naming it. The runner half is 2a.
+- **Limits.** Titles hold 200 characters, descriptions 8000, feedback 2000, and a call 50 undecided
+  proposals. The text is masked, whoever wrote it.
+- **After the call** nothing is added, asked or revised, but undecided proposals can still be
+  edited, approved and denied.
 
 ## Worker routes (1a)
 

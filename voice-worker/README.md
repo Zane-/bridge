@@ -3,16 +3,25 @@
 Optional Python sidecar for **Bridge v0.11.0 Voice Huddles**. Keeps the Rust hub a single binary (`#![forbid(unsafe_code)]`) with zero native `libwebrtc` build dependencies; when unconfigured, Voice Huddles remain off.
 
 ## Guarantees
-- **Separate secret-authenticated process:** Hub ↔ Worker requests require a shared random bearer token checked with `hmac.compare_digest`.
-- **Human-only track subscription:** Never subscribes to or transcribes agent TTS output tracks.
-- **Mask-once router split:** Hub masks secrets, attaches verified speaker/role metadata, and enforces budgets/cooldowns; the worker's stateless `route()` call only executes the vendor call and validates nothing beyond wire framing (hub re-validates every returned `agent_id`).
-- **Exact buffered-playback cutoff tracking:** Reports `spoken_text` strictly from *played* PCM frames vs. word timings — never from generated WebSocket bytes.
-- **Hermetic fakes:** Run tests and Task `3d` E2E checks with zero API keys or `livekit` wheels installed.
+- **Separate secret-authenticated process:** Hub ↔ Worker requests send `Authorization: Bearer <worker_token>` (≥32 chars, checked in constant time via `hmac.compare_digest` / SHA-256 digest on the hub). The worker **never** holds the LiveKit API key or secret; it requests short-lived room tokens from the hub and connects with `rtc.Room().connect(url, token)`.
+- **Human-only track subscription + echo guard:** Subscribes strictly to remote `user:*` audio tracks (never `agent:*` or `worker`). As a backstop to client WebRTC AEC, `EchoGuard` suppresses multi-word phrases echoed back from an agent's active speech or short post-speech tail window so speaker bleed neither becomes a transcript line nor interrupts that agent, while short human barge-ins (`"stop"`, `"wait"`, `"hold on"`) still interrupt immediately.
+- **On-demand streaming synthesis & exact cutoff tracking:** Synthesizes strictly when `speak` arrives (never on participant join or hand raise), streams chunks straight to `AgentPublisher.play_chunk`, selects a distinct `voice_id` per agent from `BRIDGE_VOICE_MAP`, and reports `{"state": "started|finished|interrupted|failed", "played_chars": N}` counted strictly from **played** PCM samples (conservative rate fallback while streaming untimed audio, bounded word matching, verbatim offsets).
+- **Vendor outage reporting & reconnect recovery:** Reconnects to `GET /api/voice/worker/events` with exponential backoff and replaces state from the new `snapshot`. Reports vendor health to `POST /api/voice/worker/calls/{id}/status` as `{"stt": "ok|down", "tts": "ok|down"}` on transitions and after each `snapshot` so recovery clears stale outages. Retries failed STT streams automatically without dropping the human track pump.
+- **Mask-once router split:** Hub masks secrets, attaches verified speaker/role metadata, and enforces budgets/cooldowns; the worker's stateless `route()` call only executes the vendor call (hub re-validates every returned `agent_id`).
+- **Hermetic fakes (zero dependencies):** Core modules and all unit/E2E tests run with Python 3.11+ stdlib only — no LiveKit wheels or vendor keys required.
 
-## Hermetic self-test & unit tests
+## Running tests & self-test
 ```bash
-python3 -m unittest voice-worker/tests/test_worker.py -v
+python3 -m unittest discover -s voice-worker/tests -v
 PYTHONPATH=voice-worker python3 -m bridge_voice_worker.worker --self-test
+```
+
+## Running against a Bridge hub (fake vendors until Voice 0b picks real vendors)
+```bash
+export BRIDGE_HUB_URL="http://127.0.0.1:4100"
+export BRIDGE_VOICE_WORKER_TOKEN="..."  # same >=32-char secret configured on hub
+export BRIDGE_VOICE_MAP='{"opus-mac":"voice-opus","neon-mac":"voice-neon"}'
+uv run bridge-voice-worker --fake-vendors
 ```
 
 ## Installing with LiveKit & vendors (when ready)
@@ -22,4 +31,4 @@ uv sync --extra livekit --extra deepgram --extra cartesia
 # Or add --extra elevenlabs, --extra openai, --extra google, or --extra local
 ```
 
-See [`docs/voice-0b-worker-and-vendors.md`](../docs/voice-0b-worker-and-vendors.md) for vendor pricing, retention/ZDR, word-timing, and cancellation notes.
+See [`docs/voice-protocol.md`](../docs/voice-protocol.md) for the hub protocol and [`docs/voice-0b-worker-and-vendors.md`](../docs/voice-0b-worker-and-vendors.md) for vendor pricing, retention/ZDR, word-timing, and cancellation notes.

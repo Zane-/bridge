@@ -5,10 +5,13 @@ from __future__ import annotations
 import argparse
 import asyncio
 import json
+import logging
 import os
+import signal
 import sys
 from typing import Any
 
+from .hub_client import HubClient
 from .playback import PlaybackCutoffTracker
 from .protocol import (
     RouteRequest,
@@ -17,6 +20,8 @@ from .protocol import (
     should_transcribe_track,
     validate_route_response,
 )
+from .room import LiveKitCallRoomFactory
+from .runtime import VoiceWorkerConfig, VoiceWorkerRuntime
 from .vendors import FakeRouterProvider, FakeSttProvider, FakeTtsProvider, TtsProvider
 
 
@@ -172,13 +177,110 @@ def _run_livekit_worker() -> int:
     return 0
 
 
+def _load_voice_map(env_name: str) -> dict[str, str]:
+    raw = os.environ.get(env_name, "").strip()
+    if not raw:
+        return {}
+    parsed = json.loads(raw)
+    if not isinstance(parsed, dict) or not all(
+        isinstance(k, str) and isinstance(v, str) for k, v in parsed.items()
+    ):
+        raise ValueError(f"{env_name} must be a JSON object mapping agent_id to voice_id")
+    return dict(parsed)
+
+
+async def _run_hub_worker(
+    hub_url: str,
+    worker_token: str,
+    *,
+    voice_map: dict[str, str],
+    default_voice_id: str,
+    fake_vendors: bool,
+) -> int:
+    if not fake_vendors:
+        print(
+            "Real speech vendor adapters are waiting on vendor selection in Voice 0b "
+            "(docs/voice-0b-worker-and-vendors.md). Pass --fake-vendors for hub/LiveKit smoke tests.",
+            file=sys.stderr,
+        )
+        return 2
+
+    config = VoiceWorkerConfig(
+        hub_url=hub_url,
+        worker_token=worker_token,
+        voice_map=voice_map,
+        default_voice_id=default_voice_id,
+    )
+    hub = HubClient(config.hub_url, config.worker_token, sse_read_timeout_secs=config.sse_read_timeout_secs)
+    runtime = VoiceWorkerRuntime(
+        config,
+        hub,
+        LiveKitCallRoomFactory(),
+        FakeSttProvider(),
+        FakeTtsProvider(),
+        router=FakeRouterProvider(),
+    )
+    stop_event = asyncio.Event()
+    loop = asyncio.get_running_loop()
+    for sig in (signal.SIGINT, signal.SIGTERM):
+        try:
+            loop.add_signal_handler(sig, stop_event.set)
+        except NotImplementedError:
+            pass
+    await runtime.run(stop_event)
+    return 0
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description="Bridge Voice Huddles Python worker")
     parser.add_argument("--self-test", action="store_true", help="Run hermetic fake-vendor smoke test")
+    parser.add_argument("--hub-url", default=os.environ.get("BRIDGE_HUB_URL", ""), help="Bridge hub base URL")
+    parser.add_argument(
+        "--worker-token-env",
+        default="BRIDGE_VOICE_WORKER_TOKEN",
+        help="Environment variable holding the shared worker secret (>=32 chars)",
+    )
+    parser.add_argument(
+        "--voice-map-env",
+        default="BRIDGE_VOICE_MAP",
+        help="Environment variable holding JSON {agent_id: voice_id} overrides",
+    )
+    parser.add_argument(
+        "--default-voice",
+        default=os.environ.get("BRIDGE_DEFAULT_VOICE", "default"),
+        help="Fallback voice ID when an agent has no voice_map entry",
+    )
+    parser.add_argument(
+        "--fake-vendors",
+        action="store_true",
+        help="Use deterministic fake STT/TTS/router providers against the hub",
+    )
+    parser.add_argument(
+        "--log-level",
+        default=os.environ.get("BRIDGE_VOICE_LOG_LEVEL", "INFO"),
+        help="Python logging level",
+    )
     args = parser.parse_args(argv)
+    logging.basicConfig(level=getattr(logging, args.log_level.upper(), logging.INFO))
     if args.self_test:
         print(json.dumps(asyncio.run(run_self_test()), indent=2))
         return 0
+    if args.hub_url:
+        token = os.environ.get(args.worker_token_env, "")
+        try:
+            voice_map = _load_voice_map(args.voice_map_env)
+            return asyncio.run(
+                _run_hub_worker(
+                    args.hub_url,
+                    token,
+                    voice_map=voice_map,
+                    default_voice_id=args.default_voice,
+                    fake_vendors=args.fake_vendors,
+                )
+            )
+        except ValueError as exc:
+            print(str(exc), file=sys.stderr)
+            return 2
     return _run_livekit_worker()
 
 

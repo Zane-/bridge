@@ -7,9 +7,11 @@ use bridge_core::{
     AUTOPILOT_HEALTH_EXTERNAL_REF_PREFIX, AUTOPILOT_WORK_EXTERNAL_REF_PREFIX, AgentRole,
     BridgeError, BridgeResult, DAILY_REPORT_EXTERNAL_REF_PREFIX, DEFAULT_MESSAGE_LIMIT,
     ForumThread, GOAL_CHECKIN_EXTERNAL_REF_PREFIX, HEALTH_ALERT_EXTERNAL_REF_PREFIX,
-    MAX_MESSAGE_LIMIT, Message, MessageRead, MessageReadEvent, MessageSource, Origin, PostMessage,
-    ReadMessagesFilter, SYSTEM_AUTHOR_ID, WAKEUP_EXTERNAL_REF_PREFIX,
-    WORK_QUEUE_EXTERNAL_REF_PREFIX, extract_mentions, now_rfc3339, resolve_mentions_against_agents,
+    MAX_MESSAGE_LIMIT, Message, MessageRead, MessageReadEvent, MessageSource,
+    ORCH_STEER_EXTERNAL_REF_PREFIX, Origin, PostMessage, ReadMessagesFilter,
+    SUBAGENT_READ_EXTERNAL_REF_PREFIX, SUBAGENT_WORK_EXTERNAL_REF_PREFIX, SYSTEM_AUTHOR_ID,
+    WAKEUP_EXTERNAL_REF_PREFIX, WORK_QUEUE_EXTERNAL_REF_PREFIX, extract_mentions, now_rfc3339,
+    resolve_mentions_against_agents,
 };
 use rusqlite::types::Value;
 use rusqlite::{Connection, OptionalExtension, Row, TransactionBehavior, params, params_from_iter};
@@ -444,6 +446,9 @@ pub(crate) fn post_message(
                 AUTOPILOT_HEALTH_EXTERNAL_REF_PREFIX,
                 DAILY_REPORT_EXTERNAL_REF_PREFIX,
                 HEALTH_ALERT_EXTERNAL_REF_PREFIX,
+                SUBAGENT_WORK_EXTERNAL_REF_PREFIX,
+                SUBAGENT_READ_EXTERNAL_REF_PREFIX,
+                ORCH_STEER_EXTERNAL_REF_PREFIX,
             ] {
                 if trimmed.starts_with(prefix) {
                     return Err(BridgeError::InvalidInput(format!(

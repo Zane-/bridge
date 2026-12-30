@@ -89,6 +89,7 @@ fn member_project_settings(
         task_sync: None,
         toolchains: settings.toolchains,
         allowed_commands: settings.allowed_commands,
+        build_priority: settings.build_priority,
         updated_at: None,
         updated_by: None,
         local: None,

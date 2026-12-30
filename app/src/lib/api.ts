@@ -11,6 +11,7 @@ import type {
   AutopilotRule,
   AutopilotRun,
   BootstrapResponse,
+  BuildLeaseSnapshot,
   Call,
   CallLine,
   CallProposal,
@@ -93,6 +94,7 @@ import type {
   SessionState,
   SetProjectIconInput,
   SteerMode,
+  SubagentTask,
   TestPushReport,
   ThreadWakeMode,
   UpdateProjectSkillInput,
@@ -944,6 +946,14 @@ export function createBridgeApi(config: ApiClientConfig) {
     getAgentTelemetry: (project?: string) =>
       request<AgentTelemetryResponse>('GET', `/api/telemetry/agents${buildQuery({ project })}`),
 
+    getBuildLeases: () => request<BuildLeaseSnapshot>('GET', '/api/leases'),
+
+    releaseBuildLease: (id: string) =>
+      request<{ released: boolean; snapshot: BuildLeaseSnapshot }>(
+        'DELETE',
+        `/api/leases/${encodeURIComponent(id)}`,
+      ),
+
     listRuns: (params?: {
       project?: string;
       scope_key?: string;
@@ -967,6 +977,16 @@ export function createBridgeApi(config: ApiClientConfig) {
         'POST',
         `/api/runs/${encodeURIComponent(id)}/steer`,
         payload,
+      ),
+
+    listSubagents: (params?: { project?: string; active_only?: boolean; limit?: number }) =>
+      request<{ subagents: SubagentTask[] }>('GET', `/api/subagents${buildQuery(params)}`),
+
+    cancelSubagent: (id: string, reason?: string) =>
+      request<{ subagent: SubagentTask }>(
+        'POST',
+        `/api/subagents/${encodeURIComponent(id)}/cancel`,
+        reason !== undefined ? { reason } : {},
       ),
 
     getAgentStats: (agentId: string, days = 7) =>

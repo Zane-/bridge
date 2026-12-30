@@ -9,6 +9,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use bridge_core::access::{MemberAccess, ProjectFrom};
 use bridge_core::{
     BridgeError, BridgeResult, BridgeStore, GoalLinkKind, MemberRole, ReadMessagesFilter,
+    SUBAGENT_CHANNEL_PREFIX,
 };
 use serde_json::Value;
 
@@ -260,7 +261,9 @@ async fn message_project(store: &dyn BridgeStore, seq: i64) -> BridgeResult<Opti
         .await?;
     Ok(found
         .into_iter()
-        .find(|message| message.seq == seq)
+        .find(|message| {
+            message.seq == seq && !message.channel.trim().starts_with(SUBAGENT_CHANNEL_PREFIX)
+        })
         .map(|message| message.project_slug))
 }
 
@@ -278,8 +281,16 @@ async fn row_project(store: &dyn BridgeStore, row: Row, id: &str) -> BridgeResul
         Row::Milestone => store.get_milestone(id).await?.map(|r| r.project_slug),
         Row::Goal => store.get_goal(id).await?.map(|r| r.project_slug),
         Row::Autopilot => store.get_autopilot_rule(id).await?.map(|r| r.project_slug),
-        Row::Run => store.get_dispatch_run(id).await?.map(|r| r.project_slug),
-        Row::Route => store.get_session_route(id).await?.map(|r| r.project_slug),
+        Row::Run => store
+            .get_dispatch_run(id)
+            .await?
+            .filter(|r| !r.scope_key.trim().starts_with(SUBAGENT_CHANNEL_PREFIX))
+            .map(|r| r.project_slug),
+        Row::Route => store
+            .get_session_route(id)
+            .await?
+            .filter(|r| !r.scope_key.trim().starts_with(SUBAGENT_CHANNEL_PREFIX))
+            .map(|r| r.project_slug),
         Row::Verification => store
             .get_verification_run(id)
             .await?

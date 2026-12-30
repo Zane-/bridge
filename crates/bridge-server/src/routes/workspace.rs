@@ -9,8 +9,9 @@ use axum::response::{IntoResponse, Response};
 use bridge_core::{
     AgentPresence, AgentRole, ApprovalFilter, ApprovalState, BridgeError, CreateToken,
     CreatedToken, DISPATCHED_SESSION_HEADER, DispatchRunFilter, MAX_PROJECT_ICON_BYTES, MemberRole,
-    Project, ReadMessagesFilter, RegisterAgent, ThreadFilter, TokenRecord, UpsertProject,
-    redact_webhook_url, validate_discord_webhook_url, validate_http_url,
+    Project, ReadMessagesFilter, RegisterAgent, SUBAGENT_CHANNEL_PREFIX, SubagentFilter,
+    ThreadFilter, TokenRecord, UpsertProject, redact_webhook_url, validate_discord_webhook_url,
+    validate_http_url,
 };
 use bridge_mcp::{
     McpCaller, ProjectReach, authorize_project_codepaths, authorize_project_default_branch,
@@ -42,6 +43,53 @@ fn redact_project(mut project: Project) -> Project {
 }
 
 const BOOTSTRAP_MESSAGE_LIMIT: usize = 60;
+const BOOTSTRAP_CORE_CHANNELS: &[(&str, usize)] =
+    &[("general", 40), ("reviews", 25), ("merges", 20)];
+
+/// Loads the newest project-wide messages plus a guaranteed slice of each core chat channel
+/// (`#general`, `#reviews`, `#merges`) so high-volume item/review activity can never crowd
+/// `#general` out of initial bootstrap payloads.
+async fn load_bootstrap_messages(
+    store: &dyn bridge_core::BridgeStore,
+    reach: &ProjectReach,
+    active_project: Option<&str>,
+) -> ApiResult<Vec<bridge_core::Message>> {
+    let mut by_seq: BTreeMap<i64, bridge_core::Message> = BTreeMap::new();
+    let project_wide = reach::read_messages(
+        store,
+        reach,
+        ReadMessagesFilter {
+            project_slug: active_project.map(ToString::to_string),
+            limit: Some(BOOTSTRAP_MESSAGE_LIMIT),
+            ..Default::default()
+        },
+    )
+    .await?;
+    for msg in project_wide {
+        by_seq.insert(msg.seq, msg);
+    }
+
+    if let Some(slug) = active_project {
+        for &(channel, limit) in BOOTSTRAP_CORE_CHANNELS {
+            let channel_msgs = reach::read_messages(
+                store,
+                reach,
+                ReadMessagesFilter {
+                    project_slug: Some(slug.to_string()),
+                    channel: Some(channel.to_string()),
+                    limit: Some(limit),
+                    ..Default::default()
+                },
+            )
+            .await?;
+            for msg in channel_msgs {
+                by_seq.insert(msg.seq, msg);
+            }
+        }
+    }
+
+    Ok(by_seq.into_values().collect())
+}
 
 #[derive(Debug, Default, Deserialize)]
 pub struct ProjectQuery {
@@ -336,18 +384,11 @@ pub async fn get_bootstrap(
             active_project
                 .as_deref()
                 .is_none_or(|p| t.project_slug == p)
+                && (caller.member.is_none() || !t.channel.starts_with(SUBAGENT_CHANNEL_PREFIX))
         })
         .collect();
-    let messages = reach::read_messages(
-        state.store.as_ref(),
-        &reach,
-        ReadMessagesFilter {
-            project_slug: active_project.clone(),
-            limit: Some(BOOTSTRAP_MESSAGE_LIMIT),
-            ..Default::default()
-        },
-    )
-    .await?;
+    let messages =
+        load_bootstrap_messages(state.store.as_ref(), &reach, active_project.as_deref()).await?;
     let threads = reach::list_threads(
         state.store.as_ref(),
         &reach,
@@ -413,7 +454,7 @@ pub async fn get_bootstrap(
         dev_no_auth: state.auth.dev_no_auth,
     };
 
-    Ok(Json(json!({
+    let mut payload = json!({
         "projects": projects,
         "active_project": active_project,
         "project_members": project_members,
@@ -453,7 +494,39 @@ pub async fn get_bootstrap(
                 None => Vec::new(),
             },
         },
-    })))
+    });
+    if caller.member.is_none()
+        && let Some(obj) = payload.as_object_mut()
+    {
+        attach_owner_bootstrap_fields(&state, active_project.as_deref(), obj).await?;
+    }
+    Ok(Json(payload))
+}
+
+async fn attach_owner_bootstrap_fields(
+    state: &AppState,
+    active_project: Option<&str>,
+    obj: &mut serde_json::Map<String, Value>,
+) -> ApiResult<()> {
+    obj.insert(
+        "build_leases".to_string(),
+        serde_json::to_value(state.build_leases.snapshot())
+            .map_err(|err| ApiError(BridgeError::Storage(err.to_string())))?,
+    );
+    let subagents = state
+        .store
+        .list_subagents(SubagentFilter {
+            project_slug: active_project.map(ToString::to_string),
+            limit: Some(30),
+            ..Default::default()
+        })
+        .await?;
+    obj.insert(
+        "subagents".to_string(),
+        serde_json::to_value(subagents)
+            .map_err(|err| ApiError(BridgeError::Storage(err.to_string())))?,
+    );
+    Ok(())
 }
 
 /// `GET /api/projects`

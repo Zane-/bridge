@@ -411,6 +411,45 @@ pub(crate) fn list_run_events(
     Ok((out, has_more))
 }
 
+pub(crate) fn list_run_events_tail(
+    conn: &Connection,
+    run_id: &str,
+    limit: usize,
+) -> BridgeResult<(Vec<RunEvent>, bool)> {
+    let page = limit.clamp(1, MAX_EVENT_PAGE);
+    let mut stmt = conn
+        .prepare(
+            "SELECT run_id, seq, ts, data_json FROM dispatch_run_events
+             WHERE run_id = ?1 ORDER BY seq DESC LIMIT ?2",
+        )
+        .map_err(|err| map_sqlite_err("prepare list_run_events_tail", &err))?;
+    let rows = stmt
+        .query_map(params![run_id, usize_to_i64("limit", page + 1)?], |row| {
+            Ok((
+                row.get::<_, String>(0)?,
+                row.get::<_, i64>(1)?,
+                row.get::<_, String>(2)?,
+                row.get::<_, String>(3)?,
+            ))
+        })
+        .map_err(|err| map_sqlite_err("query list_run_events_tail", &err))?;
+    let mut out = Vec::new();
+    for row in rows {
+        let (run_id, seq, ts, data_json) =
+            row.map_err(|err| map_sqlite_err("decode dispatch_run_event", &err))?;
+        out.push(RunEvent {
+            run_id,
+            seq,
+            ts,
+            data: decode_json("dispatch_run_events.data", &data_json)?,
+        });
+    }
+    let has_earlier = out.len() > page;
+    out.truncate(page);
+    out.reverse();
+    Ok((out, has_earlier))
+}
+
 pub(crate) fn query_dispatch_runs(
     conn: &Connection,
     filter: &DispatchRunFilter,

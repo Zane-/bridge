@@ -208,6 +208,10 @@ async fn on_verification_updated(state: &AppState, run: VerificationRun) {
                 item,
                 sha: Some(run.sha.clone()),
                 suite: Some(run.suite.clone()),
+                // Hub verification runs are trusted internal events; wake the opposite-model
+                // reviewer in `worktree_edit` (with `TurnPhase::Review`) so `bridge_review_submit`
+                // is permitted rather than silently blocked in read-only mode.
+                allow_worktree_wakeup: true,
                 ..FireContext::default()
             };
             for rule in rules {
@@ -531,7 +535,9 @@ async fn execute_post_wakeup(
     let ref_prefix = if ctx.allow_worktree_wakeup
         && matches!(
             rule.trigger,
-            AutopilotTrigger::ChangesRequested | AutopilotTrigger::VerificationFailed
+            AutopilotTrigger::ChangesRequested
+                | AutopilotTrigger::VerificationFailed
+                | AutopilotTrigger::VerificationPassed
         ) {
         AUTOPILOT_WORK_EXTERNAL_REF_PREFIX
     } else {

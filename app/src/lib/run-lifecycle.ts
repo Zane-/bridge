@@ -1,9 +1,95 @@
-import type { DispatchRun, DispatchRunState, ForumThread, WorkItem } from '../types/bridge';
+import type {
+  AgentPresence,
+  DispatchRun,
+  DispatchRunState,
+  ForumThread,
+  ProjectMemberProfile,
+  SubagentStatus,
+  SubagentTask,
+  WorkItem,
+} from '../types/bridge';
 
 export const DEFAULT_MAX_TERMINAL_RUNS = 30;
+export const DEFAULT_MAX_TERMINAL_SUBAGENTS = 60;
 
 export function isRunActiveState(state: DispatchRunState): boolean {
   return state === 'queued' || state === 'claimed' || state === 'running';
+}
+
+export function isSubagentActiveStatus(status: SubagentStatus): boolean {
+  return status === 'queued' || status === 'running';
+}
+
+export function sortSubagents(list: ReadonlyArray<SubagentTask>): SubagentTask[] {
+  return [...list].sort((a, b) => {
+    const aActive = isSubagentActiveStatus(a.status) ? 0 : 1;
+    const bActive = isSubagentActiveStatus(b.status) ? 0 : 1;
+    if (aActive !== bActive) return aActive - bActive;
+    const createdCmp = b.created_at.localeCompare(a.created_at);
+    if (createdCmp !== 0) return createdCmp;
+    return b.id.localeCompare(a.id);
+  });
+}
+
+export function mergeSubagentList(
+  existing: ReadonlyArray<SubagentTask>,
+  incoming: ReadonlyArray<SubagentTask>,
+  maxTerminal: number = DEFAULT_MAX_TERMINAL_SUBAGENTS,
+): SubagentTask[] {
+  if (incoming.length === 0) return [...existing];
+  const byId = new Map<string, SubagentTask>();
+  for (const s of existing) byId.set(s.id, s);
+  for (const s of incoming) byId.set(s.id, s);
+  const sorted = sortSubagents(Array.from(byId.values()));
+  const active = sorted.filter((s) => isSubagentActiveStatus(s.status));
+  const terminal = sorted
+    .filter((s) => !isSubagentActiveStatus(s.status))
+    .slice(0, maxTerminal);
+  return [...active, ...terminal];
+}
+
+export function findSubagentForScope(
+  scopeKey: string,
+  subagents: ReadonlyArray<SubagentTask>,
+  runId?: string | null,
+): SubagentTask | undefined {
+  if (!scopeKey.startsWith('subagent:')) return undefined;
+  const subId = scopeKey.slice('subagent:'.length);
+  return subagents.find(
+    (s) =>
+      s.channel === scopeKey ||
+      (subId.length > 0 && s.id === subId) ||
+      (runId != null && s.child_run_id === runId),
+  );
+}
+
+export function resolveAgentDisplayName(
+  agentId: string,
+  agents: ReadonlyArray<Pick<AgentPresence, 'agent_id' | 'display_name'>> = [],
+  humanMembersById?: ReadonlyMap<string, Pick<ProjectMemberProfile, 'display_name'>>,
+): string {
+  const needle = agentId.trim().toLowerCase();
+  if (!needle) return agentId;
+  const foundAgent = agents.find((a) => a.agent_id.toLowerCase() === needle);
+  if (foundAgent?.display_name?.trim()) return foundAgent.display_name.trim();
+  const foundHuman = humanMembersById?.get(needle);
+  if (foundHuman?.display_name?.trim()) return foundHuman.display_name.trim();
+  return agentId;
+}
+
+export function getSubagentSnippet(
+  subagent: Pick<SubagentTask, 'result_summary' | 'error' | 'prompt'>,
+): { text: string; isError: boolean } {
+  const summary = subagent.result_summary?.trim();
+  if (summary) {
+    return { text: summary.replace(/\s+/g, ' '), isError: false };
+  }
+  const error = subagent.error?.trim();
+  if (error) {
+    return { text: error.replace(/\s+/g, ' '), isError: true };
+  }
+  const prompt = subagent.prompt?.trim() ?? '';
+  return { text: prompt.replace(/\s+/g, ' '), isError: false };
 }
 
 /**
@@ -107,6 +193,9 @@ export function resolveRunScopeLabel(
   }
   if (scopeKey.startsWith('channel:')) {
     return `#${scopeKey.slice('channel:'.length)}`;
+  }
+  if (scopeKey.startsWith('subagent:')) {
+    return 'Subagent';
   }
   return scopeKey;
 }

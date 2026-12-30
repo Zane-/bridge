@@ -1,15 +1,19 @@
 //! Roadmap milestones: CRUD plus server-computed work item rollups.
 
 use std::collections::{BTreeMap, HashMap};
+use std::fmt::Write as _;
 
 use bridge_core::{
-    BridgeError, BridgeResult, CreateMilestone, ItemStatus, Milestone, MilestoneCounts,
-    MilestoneStatus, UpdateMilestone, now_rfc3339, validate_target_date,
+    BridgeError, BridgeResult, CreateMilestone, ForumThread, ItemStatus, Milestone,
+    MilestoneCounts, MilestoneStatus, THREAD_CATEGORY_MILESTONES, ThreadWakeMode, UpdateMilestone,
+    now_rfc3339, validate_target_date,
 };
 use rusqlite::{Connection, OptionalExtension, Row, TransactionBehavior, params};
 use uuid::Uuid;
 
-use crate::helpers::{decode_json, map_sqlite_err, parse_stored_enum, require_non_empty};
+use crate::helpers::{
+    decode_json, encode_json, map_sqlite_err, parse_stored_enum, require_non_empty,
+};
 
 /// Maximum milestone title length (characters).
 pub(crate) const MAX_MILESTONE_TITLE_CHARS: usize = 200;
@@ -19,7 +23,7 @@ pub(crate) const MAX_MILESTONE_DESCRIPTION_CHARS: usize = 20_000;
 pub(crate) const MAX_MILESTONES_PER_PROJECT: i64 = 500;
 
 const MILESTONE_COLUMNS: &str = "id, project_slug, title, description, status, target_date, \
-     sort_order, created_by, created_at, updated_at";
+     sort_order, created_by, created_at, updated_at, thread_id";
 
 fn row_to_milestone(row: &Row<'_>) -> BridgeResult<Milestone> {
     let get_str = |idx: usize, name: &str| -> BridgeResult<String> {
@@ -39,6 +43,9 @@ fn row_to_milestone(row: &Row<'_>) -> BridgeResult<Milestone> {
         sort_order: row
             .get(6)
             .map_err(|err| map_sqlite_err("read milestones.sort_order", &err))?,
+        thread_id: row
+            .get(10)
+            .map_err(|err| map_sqlite_err("read milestones.thread_id", &err))?,
         created_by: get_str(7, "created_by")?,
         created_at: get_str(8, "created_at")?,
         updated_at: get_str(9, "updated_at")?,
@@ -193,11 +200,78 @@ pub(crate) fn get_milestone(conn: &Connection, id: &str) -> BridgeResult<Option<
     Ok(with_counts(conn, vec![m])?.pop())
 }
 
-/// Creates a milestone (appended after the project's last milestone unless `sort_order` is set).
+fn build_milestone_thread_body(
+    title: &str,
+    description: &str,
+    target_date: Option<&str>,
+) -> String {
+    let trimmed = description.trim();
+    let mut body = if trimmed.is_empty() {
+        format!("Dedicated tracking thread for milestone **{title}**.")
+    } else {
+        trimmed.to_string()
+    };
+    if let Some(date) = target_date {
+        let _ = write!(body, "\n\n**Target date:** `{date}`");
+    }
+    body
+}
+
+fn insert_milestone_tracking_thread(
+    tx: &Connection,
+    project_slug: &str,
+    title: &str,
+    description: &str,
+    target_date: Option<&str>,
+    created_by: &str,
+    now: &str,
+) -> BridgeResult<ForumThread> {
+    let thread_id = Uuid::new_v4().to_string();
+    let thread_body = build_milestone_thread_body(title, description, target_date);
+    let tags = vec!["milestone".to_string()];
+    let tags_json = encode_json("forum_threads.tags", &tags)?;
+    tx.execute(
+        "INSERT INTO forum_threads (
+            id, project_slug, title, category, body, author_id, author_model,
+            pinned, locked, tags_json, reply_count, last_activity_at, created_at
+        ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, NULL, 0, 0, ?7, 0, ?8, ?8)",
+        params![
+            thread_id,
+            project_slug,
+            title,
+            THREAD_CATEGORY_MILESTONES,
+            thread_body,
+            created_by,
+            tags_json,
+            now,
+        ],
+    )
+    .map_err(|err| map_sqlite_err("insert milestone tracking thread", &err))?;
+    Ok(ForumThread {
+        id: thread_id,
+        project_slug: project_slug.to_string(),
+        title: title.to_string(),
+        category: THREAD_CATEGORY_MILESTONES.to_string(),
+        body: thread_body,
+        author_id: created_by.to_string(),
+        author_model: None,
+        pinned: false,
+        locked: false,
+        archived_at: None,
+        wake_mode: ThreadWakeMode::DirectMentions,
+        tags,
+        reply_count: 0,
+        last_activity_at: now.to_string(),
+        created_at: now.to_string(),
+    })
+}
+
+/// Creates a milestone (appended after the project's last milestone unless `sort_order` is set)
+/// and atomically creates its dedicated `milestones` tracking forum thread.
 pub(crate) fn create_milestone(
     conn: &mut Connection,
     input: &CreateMilestone,
-) -> BridgeResult<Milestone> {
+) -> BridgeResult<(Milestone, ForumThread)> {
     let project_slug = require_non_empty("project_slug", &input.project_slug)?.to_string();
     let created_by = require_non_empty("created_by", &input.created_by)?.to_string();
     let title = validate_title(&input.title)?;
@@ -242,11 +316,21 @@ pub(crate) fn create_milestone(
 
     let id = Uuid::new_v4().to_string();
     let now = now_rfc3339();
+    let thread = insert_milestone_tracking_thread(
+        &tx,
+        &project_slug,
+        &title,
+        &description,
+        target_date.as_deref(),
+        &created_by,
+        &now,
+    )?;
+
     tx.execute(
         "INSERT INTO milestones (
             id, project_slug, title, description, status, target_date,
-            sort_order, created_by, created_at, updated_at
-        ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?9)",
+            sort_order, thread_id, created_by, created_at, updated_at
+        ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?10)",
         params![
             id,
             project_slug,
@@ -255,6 +339,7 @@ pub(crate) fn create_milestone(
             status.as_str(),
             target_date,
             sort_order,
+            thread.id,
             created_by,
             now,
         ],
@@ -263,7 +348,7 @@ pub(crate) fn create_milestone(
     tx.commit()
         .map_err(|err| map_sqlite_err("commit create_milestone tx", &err))?;
 
-    Ok(Milestone {
+    let milestone = Milestone {
         id,
         project_slug,
         title,
@@ -271,11 +356,13 @@ pub(crate) fn create_milestone(
         status,
         target_date,
         sort_order,
+        thread_id: Some(thread.id.clone()),
         created_by,
         created_at: now.clone(),
         updated_at: now,
         counts: MilestoneCounts::default(),
-    })
+    };
+    Ok((milestone, thread))
 }
 
 /// Applies a partial update to a milestone.

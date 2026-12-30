@@ -438,6 +438,8 @@ fn claude_and_agy_drivers_enforce_isolation_and_honest_capabilities() {
         extra_allowed_commands: vec![],
         extra_args: vec![],
         cargo_target_dir: None,
+        nice_level: None,
+        lease_env: None,
         hooks: TurnHooks::default(),
     };
     let spec = claude
@@ -519,6 +521,8 @@ fn agy_driver_enforces_sandbox_and_read_only_settings() {
         extra_allowed_commands: vec![],
         extra_args: vec![],
         cargo_target_dir: None,
+        nice_level: None,
+        lease_env: None,
         hooks: TurnHooks::default(),
     };
     let mut resume_req = req.clone();
@@ -589,6 +593,7 @@ async fn execute_command_spec_timeout_kills_grandchild_holding_stdout_open() {
         cwd: std::env::temp_dir(),
         stdin_prompt: "hello".to_string(),
         env_overrides: std::collections::BTreeMap::new(),
+        nice_level: None,
     };
     let start = std::time::Instant::now();
     let res = bridge_dispatch::execute_command_spec(&spec, 1).await;
@@ -616,6 +621,7 @@ async fn run_with_unread_prompt(script: &str) -> Result<String, bridge_dispatch:
         cwd: std::env::temp_dir(),
         stdin_prompt: "x".repeat(1024 * 1024),
         env_overrides: std::collections::BTreeMap::new(),
+        nice_level: None,
     };
     bridge_dispatch::execute_command_spec(&spec, 30).await
 }
@@ -660,6 +666,7 @@ async fn execute_command_spec_streams_lines_and_cancel_stops_the_process_group()
         cwd: std::env::temp_dir(),
         stdin_prompt: String::new(),
         env_overrides: std::collections::BTreeMap::new(),
+        nice_level: None,
     };
     let (line_tx, mut line_rx) = tokio::sync::mpsc::unbounded_channel();
     let (cancel_tx, cancel_rx) = tokio::sync::watch::channel(false);
@@ -706,6 +713,7 @@ async fn execute_command_spec_scrubs_parent_secrets_from_child_env() {
         cwd: std::env::temp_dir(),
         stdin_prompt: String::new(),
         env_overrides: std::collections::BTreeMap::new(),
+        nice_level: None,
     };
     let out = bridge_dispatch::execute_command_spec(&spec, 5)
         .await
@@ -822,6 +830,8 @@ async fn claude_restricted_blocks_writes_despite_permissive_settings() {
         extra_allowed_commands: vec![],
         extra_args: vec![],
         cargo_target_dir: None,
+        nice_level: None,
+        lease_env: None,
         hooks: TurnHooks::default(),
     };
     let out = driver
@@ -958,6 +968,7 @@ fn json_output_parser_and_prompt_provenance_headers() {
         lead_roster: None,
         skills_section: None,
         collaborator: false,
+        subagent: None,
     });
     assert!(prompt.contains("[FORUM THREAD CONTEXT]"));
     assert!(prompt.contains("Title: Migrate web to react native?"));
@@ -992,6 +1003,7 @@ fn worktree_edit_prompt_includes_branch_and_boundaries() {
         lead_roster: None,
         skills_section: None,
         collaborator: false,
+        subagent: None,
     });
     assert!(wt_prompt.contains("Worktree branch: bridge/neon-mac/thread-t1"));
     assert!(wt_prompt.contains("Working directory: /tmp/wt/bridge/neon-mac/thread-t1"));
@@ -1024,6 +1036,7 @@ fn worktree_edit_prompt_includes_branch_and_boundaries() {
         lead_roster: None,
         skills_section: None,
         collaborator: false,
+        subagent: None,
     });
     assert!(merge_prompt.contains("NEVER merge to main/master"));
     assert!(merge_prompt.contains("NEVER push directly to main/master"));
@@ -1052,6 +1065,7 @@ fn worktree_edit_prompt_includes_branch_and_boundaries() {
         lead_roster: Some(&roster),
         skills_section: None,
         collaborator: false,
+        subagent: None,
     });
     assert!(lead_prompt.contains("[LEAD TRIAGE]"));
     assert!(lead_prompt.contains("Other agents on this project: @neon-mac."));
@@ -1235,6 +1249,8 @@ fn worktree_edit_driver_specs_enforce_mcp_profile_and_hard_denies() {
         extra_allowed_commands: vec![],
         extra_args: vec![],
         cargo_target_dir: None,
+        nice_level: None,
+        lease_env: None,
         hooks: TurnHooks::default(),
     };
     let cspec = claude
@@ -1584,6 +1600,8 @@ fn approval_gated_merge_and_branch_push_driver_gates() {
         extra_allowed_commands: vec![],
         extra_args: vec![],
         cargo_target_dir: None,
+        nice_level: None,
+        lease_env: None,
         hooks: TurnHooks::default(),
     };
     let cspec_merge = claude
@@ -2037,6 +2055,8 @@ fn drivers_emit_effort_flag_and_deduplicate_extra_args() {
             "--verbose".to_string(),
         ],
         cargo_target_dir: None,
+        nice_level: None,
+        lease_env: None,
         hooks: TurnHooks::default(),
     };
 
@@ -2132,6 +2152,8 @@ fn agy_worktree_edit_allows_node_and_symlinked_node_modules_read_only() {
         extra_allowed_commands: vec![],
         extra_args: vec![],
         cargo_target_dir: None,
+        nice_level: None,
+        lease_env: None,
         hooks: TurnHooks::default(),
     };
     let spec = agy
@@ -2286,6 +2308,7 @@ fn worktree_rotates_clean_merged_branch_and_refuses_dirty_merged_branch() {
         lead_roster: None,
         skills_section: None,
         collaborator: false,
+        subagent: None,
     });
     assert!(dirty_prompt.contains("Worktree WARNING:"));
     assert!(dirty_prompt.contains("uncommitted changes"));
@@ -2322,6 +2345,7 @@ fn worktree_rotates_clean_merged_branch_and_refuses_dirty_merged_branch() {
         lead_roster: None,
         skills_section: None,
         collaborator: false,
+        subagent: None,
     });
     assert!(rotated_prompt.contains(&format!(
         "Worktree branch: {} (rotated from merged '{}')",
@@ -2543,6 +2567,7 @@ fn skills_prompt_injection_respects_mode_and_budget() {
         lead_roster: None,
         skills_section: Some(&selected.prompt_section),
         collaborator: false,
+        subagent: None,
     });
     assert!(prompt.contains("[PROJECT SKILLS (mode: review)]"));
     assert!(prompt.contains("Verify security invariants and test coverage."));
@@ -2687,6 +2712,8 @@ fn make_shared_target_request(
         extra_allowed_commands: vec![],
         extra_args: vec![],
         cargo_target_dir: Some(target_dir),
+        nice_level: None,
+        lease_env: None,
         hooks: TurnHooks::default(),
     }
 }
@@ -2864,6 +2891,7 @@ async fn execute_command_spec_forwards_env_overrides_after_env_clear() {
         cwd: std::env::temp_dir(),
         stdin_prompt: String::new(),
         env_overrides: overrides,
+        nice_level: None,
     };
     let out = bridge_dispatch::execute_command_spec(&env_spec, 10)
         .await
@@ -3670,4 +3698,1551 @@ fn parse_cli_json_output_extracts_claude_permission_denials_and_agy_transcript_d
         parser.denied_commands(),
         vec!["swiftc -version".to_string()]
     );
+}
+
+#[test]
+fn ensure_worktree_hands_over_clean_branch_from_sibling_and_branches_cleanly_when_dirty() {
+    use bridge_dispatch::ensure_worktree_for_branch;
+    use std::process::Command;
+
+    let tmp = std::env::temp_dir().join(format!(
+        "bridge-wt-handoff-{}-{}",
+        std::process::id(),
+        uuid::Uuid::new_v4()
+    ));
+    let repo = tmp.join("repo");
+    let wt_root = tmp.join("wt");
+    std::fs::create_dir_all(&repo).unwrap();
+    let git = |dir: &Path, args: &[&str]| {
+        let out = Command::new("git")
+            .arg("-C")
+            .arg(dir)
+            .args(args)
+            .env("GIT_AUTHOR_NAME", "Test")
+            .env("GIT_AUTHOR_EMAIL", "test@bridge.local")
+            .env("GIT_COMMITTER_NAME", "Test")
+            .env("GIT_COMMITTER_EMAIL", "test@bridge.local")
+            .output()
+            .expect("git");
+        assert!(
+            out.status.success(),
+            "git {args:?} failed: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+    };
+    git(&repo, &["init", "-b", "main"]);
+    std::fs::write(repo.join("README.md"), "hello\n").unwrap();
+    git(&repo, &["add", "."]);
+    git(&repo, &["commit", "-m", "init"]);
+
+    // Agent starts in ch-general and creates/checks out an item branch there, then pushes cleanly.
+    let ch_wt = ensure_worktree_for_branch(
+        &wt_root,
+        &repo,
+        "demo",
+        "neon-mac",
+        "channel:general",
+        "main",
+    )
+    .expect("create ch-general");
+    git(
+        &ch_wt.path,
+        &["checkout", "-b", "bridge/neon-mac/item-12345678"],
+    );
+    std::fs::write(ch_wt.path.join("feat.txt"), "v1\n").unwrap();
+    git(&ch_wt.path, &["add", "."]);
+    git(&ch_wt.path, &["commit", "-m", "feat"]);
+
+    // Now Autopilot wakes neon-mac in scope item:12345678... -> must NOT fail closed!
+    let item_wt = ensure_worktree_for_branch(
+        &wt_root,
+        &repo,
+        "demo",
+        "neon-mac",
+        "item:12345678-aaaa-bbbb-cccc-000000000000",
+        "main",
+    )
+    .expect("hand over clean branch from sibling worktree");
+    assert_eq!(item_wt.branch, "bridge/neon-mac/item-12345678");
+    assert!(item_wt.dirty_warning.is_none());
+    assert!(item_wt.path.join("feat.txt").exists());
+
+    // Next ch-general turn cleanly reattaches to its own branch instead of staying detached.
+    let ch_reused = ensure_worktree_for_branch(
+        &wt_root,
+        &repo,
+        "demo",
+        "neon-mac",
+        "channel:general",
+        "main",
+    )
+    .expect("reuse ch-general");
+    assert_eq!(ch_reused.branch, "bridge/neon-mac/ch-general");
+
+    // Dirty sibling case: preserve uncommitted changes and cut a fresh -r2 branch off the tip.
+    git(
+        &ch_reused.path,
+        &["checkout", "-b", "bridge/neon-mac/item-deadbeef"],
+    );
+    std::fs::write(ch_reused.path.join("wip.txt"), "dirty\n").unwrap();
+    let dirty_wt = ensure_worktree_for_branch(
+        &wt_root,
+        &repo,
+        "demo",
+        "neon-mac",
+        "item:deadbeef-aaaa-bbbb-cccc-000000000000",
+        "main",
+    )
+    .expect("fallback branch off dirty sibling tip");
+    assert_eq!(dirty_wt.branch, "bridge/neon-mac/item-deadbeef-r2");
+    assert!(dirty_wt.dirty_warning.is_some());
+    assert!(ch_reused.path.join("wip.txt").exists());
+
+    let _ = std::fs::remove_dir_all(&tmp);
+}
+
+#[test]
+fn verified_pr_autopilot_wakeup_grants_worktree_edit_in_review_phase() {
+    use bridge_core::{AgentRole, MessageSource, PermissionProfile, TurnPhase};
+    use bridge_dispatch::{
+        ResolvedScope, resolve_turn_permission_profile_for_message, resolve_turn_phase,
+    };
+
+    let mut msg = sample_msg(
+        42,
+        "demo",
+        "reviews",
+        "bridge",
+        Some(AgentRole::Agent),
+        MessageSource::System,
+        "@neon-mac [Autopilot: Wake Opposite Reviewer When Verified] All required hub verification suites passed on #5 @ abcdef01. Ready for cross-model review.",
+        vec!["neon-mac"],
+    );
+    msg.external_ref = Some("autopilot-work:rule-1:vpass:demo:abcdef01".to_string());
+
+    let profile = resolve_turn_permission_profile_for_message(
+        PermissionProfile::WorktreeEdit,
+        PermissionProfile::WorktreeEdit,
+        false,
+        &msg,
+        true,
+    );
+    assert_eq!(profile, PermissionProfile::WorktreeEdit);
+
+    let scope = ResolvedScope {
+        scope_key: "pr:5".to_string(),
+        reply_channel: "reviews".to_string(),
+    };
+    let phase = resolve_turn_phase(&msg, &scope, profile, None, false);
+    assert_eq!(phase, TurnPhase::Review);
+}
+
+#[test]
+fn effective_project_policy_resolves_build_priority_live_then_toml_then_normal() {
+    use bridge_core::BuildPriority;
+
+    // Default (neither TOML nor live set) -> Normal.
+    let base_default = ProjectDispatchConfig {
+        enabled: true,
+        cwd: PathBuf::from("/tmp/demo"),
+        ..ProjectDispatchConfig::default()
+    };
+    let policy = EffectiveProjectPolicy::resolve(&base_default, "demo", &[]);
+    assert_eq!(policy.build_priority, BuildPriority::Normal);
+
+    // TOML baseline applies when live override is None.
+    let base_high = ProjectDispatchConfig {
+        enabled: true,
+        cwd: PathBuf::from("/tmp/demo"),
+        build_priority: Some(BuildPriority::High),
+        ..ProjectDispatchConfig::default()
+    };
+    let policy = EffectiveProjectPolicy::resolve(&base_high, "demo", &[]);
+    assert_eq!(policy.build_priority, BuildPriority::High);
+
+    // Live override wins over TOML baseline (case-insensitive project slug match).
+    let live_low = ProjectDispatchSettings {
+        project_slug: "Demo".to_string(),
+        build_priority: Some(BuildPriority::Low),
+        ..Default::default()
+    };
+    let policy =
+        EffectiveProjectPolicy::resolve(&base_high, "demo", std::slice::from_ref(&live_low));
+    assert_eq!(policy.build_priority, BuildPriority::Low);
+
+    // Live override with build_priority = None falls back to TOML baseline.
+    let live_none = ProjectDispatchSettings {
+        project_slug: "demo".to_string(),
+        enabled: Some(true),
+        build_priority: None,
+        ..Default::default()
+    };
+    let policy = EffectiveProjectPolicy::resolve(&base_high, "demo", &[live_none]);
+    assert_eq!(policy.build_priority, BuildPriority::High);
+
+    // Unrelated project row is ignored.
+    let policy = EffectiveProjectPolicy::resolve(&base_default, "other", &[live_low]);
+    assert_eq!(policy.build_priority, BuildPriority::Normal);
+}
+
+fn assert_lease_env_overrides(spec: &bridge_dispatch::CommandSpec) {
+    let path = spec.env_overrides.get("PATH").expect("PATH override");
+    assert!(
+        path == "/tmp/bridge-test-shims" || path.starts_with("/tmp/bridge-test-shims:"),
+        "expected shim_dir prepended to PATH, got: {path}"
+    );
+    for (key, expected) in [
+        ("BRIDGE_LEASE_URL", "http://127.0.0.1:7777"),
+        ("BRIDGE_LEASE_TOKEN", "blt_turn_token_abc"),
+        ("BRIDGE_LEASE_PROJECT", "demo"),
+        ("BRIDGE_LEASE_AGENT", "agent-1"),
+        ("BRIDGE_LEASE_SKIP_NICE", "1"),
+        ("BRIDGE_LEASE_BIN", "/usr/local/bin/bridge"),
+        ("BRIDGE_LEASE_SOCK", "/tmp/bridge-test/lease.sock"),
+    ] {
+        assert_eq!(
+            spec.env_overrides.get(key).map(String::as_str),
+            Some(expected),
+            "mismatch for {key}"
+        );
+    }
+    assert!(!spec.env_overrides.contains_key("BRIDGE_TOKEN"));
+}
+
+#[test]
+fn command_spec_propagates_nice_level_and_lease_env_without_mutating_program_or_args() {
+    use bridge_core::BuildPriority;
+    use bridge_dispatch::TurnLeaseEnv;
+
+    let lease_env = TurnLeaseEnv {
+        shim_dir: PathBuf::from("/tmp/bridge-test-shims"),
+        hub_url: "http://127.0.0.1:7777".to_string(),
+        lease_token: "blt_turn_token_abc".to_string(),
+        project_slug: "demo".to_string(),
+        agent_id: "agent-1".to_string(),
+        bridge_bin: PathBuf::from("/usr/local/bin/bridge"),
+        lease_sock: Some(PathBuf::from("/tmp/bridge-test/lease.sock")),
+    };
+
+    for (priority, expected_nice) in [
+        (BuildPriority::High, 4),
+        (BuildPriority::Normal, 10),
+        (BuildPriority::Low, 15),
+    ] {
+        let mut req = make_shared_target_request(
+            PathBuf::from("/tmp/demo-wt"),
+            PermissionProfile::WorktreeEdit,
+            PathBuf::from("/tmp/unused"),
+        );
+        req.cargo_target_dir = None;
+        req.nice_level = Some(priority.nice_level());
+        req.lease_env = Some(lease_env.clone());
+
+        let claude_spec = ClaudeDriver::new(Some(PathBuf::from("/opt/bin/claude")))
+            .build_command_spec(&req, Path::new("/tmp/mcp.json"))
+            .expect("claude spec");
+        assert_eq!(claude_spec.program, PathBuf::from("/opt/bin/claude"));
+        assert_eq!(claude_spec.nice_level, Some(expected_nice));
+        assert!(!claude_spec.args.iter().any(|a| a.contains("/usr/bin/nice")));
+        assert_lease_env_overrides(&claude_spec);
+
+        let agy_spec = AgyDriver::new(Some(PathBuf::from("/opt/bin/agy")))
+            .build_command_spec(&req, Path::new("/tmp/agy.json"))
+            .expect("agy spec");
+        assert_eq!(agy_spec.program, PathBuf::from("/opt/bin/agy"));
+        assert_eq!(agy_spec.nice_level, Some(expected_nice));
+        assert!(!agy_spec.args.iter().any(|a| a.contains("/usr/bin/nice")));
+        assert_lease_env_overrides(&agy_spec);
+
+        // ReadReviewReply keeps nice_level but NEVER injects lease shims or lease tokens.
+        req.permission_profile = PermissionProfile::ReadReviewReply;
+        for spec in [
+            ClaudeDriver::new(None)
+                .build_command_spec(&req, Path::new("/tmp/mcp.json"))
+                .expect("claude ro spec"),
+            AgyDriver::new(None)
+                .build_command_spec(&req, Path::new("/tmp/agy.json"))
+                .expect("agy ro spec"),
+        ] {
+            assert_eq!(spec.nice_level, Some(expected_nice));
+            assert!(spec.env_overrides.is_empty());
+        }
+    }
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn execute_command_spec_applies_nice_level_and_path_override_live() {
+    let base_spec = bridge_dispatch::CommandSpec {
+        program: PathBuf::from("/bin/sh"),
+        args: vec!["-c".to_string(), "ps -o nice= -p $$".to_string()],
+        cwd: std::env::temp_dir(),
+        stdin_prompt: String::new(),
+        env_overrides: std::collections::BTreeMap::new(),
+        nice_level: None,
+    };
+    let base_nice: i32 = bridge_dispatch::execute_command_spec(&base_spec, 10)
+        .await
+        .expect("baseline nice check")
+        .trim()
+        .parse()
+        .expect("parse baseline nice");
+
+    let mut overrides = std::collections::BTreeMap::new();
+    overrides.insert(
+        "PATH".to_string(),
+        "/tmp/custom-shim-dir:/usr/bin:/bin".to_string(),
+    );
+    overrides.insert(
+        "BRIDGE_LEASE_TOKEN".to_string(),
+        "blt_live_check_123".to_string(),
+    );
+    overrides.insert("BRIDGE_LEASE_SKIP_NICE".to_string(), "1".to_string());
+
+    let niced_spec = bridge_dispatch::CommandSpec {
+        program: PathBuf::from("/bin/sh"),
+        args: vec![
+            "-c".to_string(),
+            "printf 'NICE=%s\\nPATH=%s\\nLEASE=%s\\nSKIP=%s\\nTOKEN=%s\\n' \
+             \"$(ps -o nice= -p $$ | tr -d ' ')\" \
+             \"$PATH\" \"${BRIDGE_LEASE_TOKEN:-}\" \"${BRIDGE_LEASE_SKIP_NICE:-}\" \
+             \"${BRIDGE_TOKEN:-}\""
+                .to_string(),
+        ],
+        cwd: std::env::temp_dir(),
+        stdin_prompt: String::new(),
+        env_overrides: overrides,
+        nice_level: Some(10),
+    };
+    let out = bridge_dispatch::execute_command_spec(&niced_spec, 10)
+        .await
+        .expect("niced command succeeds");
+    let child_nice: i32 = out
+        .lines()
+        .find_map(|l| l.strip_prefix("NICE="))
+        .expect("NICE line")
+        .trim()
+        .parse()
+        .expect("parse child nice");
+
+    if Path::new("/usr/bin/nice").is_file() {
+        assert!(
+            child_nice >= (base_nice + 10).min(19),
+            "expected child nice >= min(base+10, 19), got base={base_nice}, child={child_nice}"
+        );
+    }
+    assert!(
+        out.lines()
+            .any(|l| l == "PATH=/tmp/custom-shim-dir:/usr/bin:/bin"),
+        "expected overridden PATH in child env, got:\n{out}"
+    );
+    assert!(out.lines().any(|l| l == "LEASE=blt_live_check_123"));
+    assert!(out.lines().any(|l| l == "SKIP=1"));
+    assert!(out.lines().any(|l| l == "TOKEN="));
+}
+
+#[tokio::test]
+async fn hub_client_issue_turn_lease_token_posts_contract_and_handles_errors() {
+    use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+    use tokio::net::TcpListener;
+
+    let listener = TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind loopback");
+    let addr = listener.local_addr().expect("local addr");
+
+    let server = tokio::spawn(async move {
+        // Request 1: happy path returning blt_ token.
+        let (mut sock, _) = listener.accept().await.expect("accept 1");
+        let mut buf = vec![0_u8; 4096];
+        let n = sock.read(&mut buf).await.expect("read 1");
+        let raw_req = String::from_utf8_lossy(&buf[..n]).to_string();
+        let body = r#"{"token":"blt_0123456789abcdef","expires_at":"2026-12-30T19:00:00Z"}"#;
+        let resp = format!(
+            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+            body.len(),
+            body
+        );
+        sock.write_all(resp.as_bytes()).await.expect("write 1");
+        let _ = sock.shutdown().await;
+
+        // Request 2: 404 (older hub without endpoint).
+        let (mut sock2, _) = listener.accept().await.expect("accept 2");
+        let _ = sock2.read(&mut buf).await;
+        let resp2 =
+            "HTTP/1.1 404 Not Found\r\nContent-Length: 9\r\nConnection: close\r\n\r\nnot found";
+        sock2.write_all(resp2.as_bytes()).await.expect("write 2");
+        let _ = sock2.shutdown().await;
+
+        raw_req
+    });
+
+    let client =
+        bridge_dispatch::HubClient::new(format!("http://{addr}"), "agent-bearer-tok").unwrap();
+    let token = client
+        .issue_turn_lease_token("demo", "agent-1", 1920)
+        .await
+        .expect("issue turn lease token");
+    assert_eq!(token, "blt_0123456789abcdef");
+
+    let err = client
+        .issue_turn_lease_token("demo", "agent-1", 1920)
+        .await
+        .expect_err("404 must error");
+    assert!(err.to_string().contains("404"));
+
+    let raw_req = server.await.expect("server task");
+    let lower = raw_req.to_ascii_lowercase();
+    assert!(raw_req.starts_with("POST /api/leases/turn-token HTTP/1.1"));
+    assert!(lower.contains("authorization: bearer agent-bearer-tok"));
+    let json_body = raw_req.split("\r\n\r\n").nth(1).expect("http body");
+    let parsed: serde_json::Value = serde_json::from_str(json_body).expect("json body");
+    assert_eq!(parsed["project_slug"], "demo");
+    assert_eq!(parsed["agent_id"], "agent-1");
+    assert_eq!(parsed["ttl_secs"], 1920);
+}
+
+#[test]
+fn orchestrator_mcp_tool_allowlists_separate_observability_from_control() {
+    use bridge_dispatch::{
+        CLAUDE_WORKTREE_EDIT_CORE_TOOLS, DEFAULT_CLAUDE_READ_REVIEW_TOOLS,
+        DEFAULT_CLAUDE_WORKTREE_EDIT_TOOLS, PERMITTED_READ_REVIEW_TOOLS,
+    };
+
+    const READ_ONLY_ORCH_TOOLS: &[&str] = &[
+        "mcp__bridge__bridge_runs_list",
+        "mcp__bridge__bridge_run_inspect",
+        "mcp__bridge__bridge_sessions_list",
+        "mcp__bridge__bridge_leases_status",
+        "mcp__bridge__bridge_subagent_status",
+    ];
+    const CONTROL_ORCH_TOOLS: &[&str] = &[
+        "mcp__bridge__bridge_run_cancel",
+        "mcp__bridge__bridge_run_steer",
+        "mcp__bridge__bridge_lease_cancel",
+        "mcp__bridge__bridge_dispatch_pause",
+        "mcp__bridge__bridge_subagent_spawn",
+        "mcp__bridge__bridge_subagent_wait",
+        "mcp__bridge__bridge_subagent_cancel",
+    ];
+
+    for tool in READ_ONLY_ORCH_TOOLS {
+        assert!(
+            DEFAULT_CLAUDE_READ_REVIEW_TOOLS.contains(tool),
+            "expected {tool} in DEFAULT_CLAUDE_READ_REVIEW_TOOLS"
+        );
+        assert!(
+            CLAUDE_WORKTREE_EDIT_CORE_TOOLS.contains(tool),
+            "expected {tool} in CLAUDE_WORKTREE_EDIT_CORE_TOOLS"
+        );
+        assert!(
+            DEFAULT_CLAUDE_WORKTREE_EDIT_TOOLS.contains(tool),
+            "expected {tool} in DEFAULT_CLAUDE_WORKTREE_EDIT_TOOLS"
+        );
+    }
+    for tool in CONTROL_ORCH_TOOLS {
+        assert!(
+            !DEFAULT_CLAUDE_READ_REVIEW_TOOLS.contains(tool),
+            "{tool} must NEVER appear in DEFAULT_CLAUDE_READ_REVIEW_TOOLS"
+        );
+        assert!(
+            !PERMITTED_READ_REVIEW_TOOLS.contains(tool),
+            "{tool} must NEVER appear in PERMITTED_READ_REVIEW_TOOLS"
+        );
+        assert!(
+            CLAUDE_WORKTREE_EDIT_CORE_TOOLS.contains(tool),
+            "expected {tool} in CLAUDE_WORKTREE_EDIT_CORE_TOOLS"
+        );
+        assert!(
+            DEFAULT_CLAUDE_WORKTREE_EDIT_TOOLS.contains(tool),
+            "expected {tool} in DEFAULT_CLAUDE_WORKTREE_EDIT_TOOLS"
+        );
+    }
+
+    // Config validation rejects control/spawn tools on ReadReviewReply agents, accepts on WorktreeEdit.
+    let bad_ro = r#"
+enabled = true
+[[agents]]
+agent_id = "worker-ro"
+runtime = "claude"
+permission_profile = "read_review_reply"
+allowed_tools = ["Read", "mcp__bridge__bridge_subagent_spawn"]
+"#;
+    assert!(DispatchConfig::from_toml_str(bad_ro).is_err());
+
+    let ok_edit = r#"
+enabled = true
+[[agents]]
+agent_id = "worker-edit"
+runtime = "claude"
+permission_profile = "worktree_edit"
+allowed_tools = ["Read", "mcp__bridge__bridge_runs_list", "mcp__bridge__bridge_subagent_spawn"]
+"#;
+    assert!(DispatchConfig::from_toml_str(ok_edit).is_ok());
+}
+
+#[test]
+fn subagent_scope_provenance_and_permission_routing() {
+    use bridge_core::{
+        SYSTEM_AUTHOR_ID, SubagentWorktreeMode, subagent_channel, subagent_external_ref,
+    };
+    use bridge_dispatch::{
+        is_bridge_system_subagent_read_wakeup, is_bridge_system_work_wakeup,
+        resolve_turn_permission_profile_for_message,
+    };
+
+    let channel = subagent_channel("sub-1234abcd");
+    let scope = resolve_scope(&channel, "@worker-1 check #99 and fix");
+    assert_eq!(scope.scope_key, "subagent:sub-1234abcd");
+    assert_eq!(scope.reply_channel, "subagent:sub-1234abcd");
+
+    let mut agent = sample_agent("worker-1", "Worker One");
+    agent.allowed_projects = vec!["demo".to_string()];
+
+    let make_sub_msg = |mode: SubagentWorktreeMode, body: &str| {
+        let mut msg = sample_msg(
+            301,
+            "demo",
+            &channel,
+            SYSTEM_AUTHOR_ID,
+            Some(AgentRole::Agent),
+            MessageSource::System,
+            body,
+            vec!["worker-1"],
+        );
+        msg.external_ref = Some(subagent_external_ref("sub-1234abcd", mode));
+        msg
+    };
+    let work_msg = make_sub_msg(
+        SubagentWorktreeMode::Isolated,
+        "@worker-1 Please review PR #42 and implement the fix",
+    );
+    let read_msg = make_sub_msg(
+        SubagentWorktreeMode::ReadOnly,
+        "@worker-1 Inspect the router module",
+    );
+
+    for msg in [&work_msg, &read_msg] {
+        assert_eq!(
+            evaluate_trigger(msg, &agent),
+            TriggerDecision::Dispatch {
+                scope: scope.clone(),
+                human_triggered: false,
+            }
+        );
+    }
+
+    assert!(is_bridge_system_work_wakeup(&work_msg));
+    assert!(!is_bridge_system_subagent_read_wakeup(&work_msg));
+    assert!(!is_bridge_system_work_wakeup(&read_msg));
+    assert!(is_bridge_system_subagent_read_wakeup(&read_msg));
+
+    assert_eq!(
+        resolve_turn_permission_profile_for_message(
+            PermissionProfile::WorktreeEdit,
+            PermissionProfile::WorktreeEdit,
+            false,
+            &work_msg,
+            true,
+        ),
+        PermissionProfile::WorktreeEdit
+    );
+    assert_eq!(
+        resolve_turn_permission_profile_for_message(
+            PermissionProfile::WorktreeEdit,
+            PermissionProfile::WorktreeEdit,
+            false,
+            &work_msg,
+            false,
+        ),
+        PermissionProfile::ReadReviewReply
+    );
+    assert_eq!(
+        resolve_turn_permission_profile_for_message(
+            PermissionProfile::WorktreeEdit,
+            PermissionProfile::WorktreeEdit,
+            true,
+            &read_msg,
+            true,
+        ),
+        PermissionProfile::ReadReviewReply
+    );
+}
+
+#[test]
+fn subagent_scope_turn_phase_and_skill_mode_routing() {
+    use bridge_core::{
+        SYSTEM_AUTHOR_ID, SkillMode, SubagentWorktreeMode, TurnPhase, subagent_channel,
+        subagent_external_ref,
+    };
+    use bridge_dispatch::{infer_turn_skill_mode, resolve_turn_phase};
+
+    let channel = subagent_channel("sub-1234abcd");
+    let scope = resolve_scope(&channel, "@worker-1 task");
+
+    let mut work_msg = sample_msg(
+        302,
+        "demo",
+        &channel,
+        SYSTEM_AUTHOR_ID,
+        Some(AgentRole::Agent),
+        MessageSource::System,
+        "@worker-1 Please review PR #42 and implement the fix",
+        vec!["worker-1"],
+    );
+    work_msg.external_ref = Some(subagent_external_ref(
+        "sub-1234abcd",
+        SubagentWorktreeMode::Isolated,
+    ));
+
+    let mut read_msg = sample_msg(
+        303,
+        "demo",
+        &channel,
+        SYSTEM_AUTHOR_ID,
+        Some(AgentRole::Agent),
+        MessageSource::System,
+        "@worker-1 Inspect the router module",
+        vec!["worker-1"],
+    );
+    read_msg.external_ref = Some(subagent_external_ref(
+        "sub-1234abcd",
+        SubagentWorktreeMode::ReadOnly,
+    ));
+
+    assert_eq!(
+        resolve_turn_phase(
+            &work_msg,
+            &scope,
+            PermissionProfile::WorktreeEdit,
+            None,
+            false
+        ),
+        TurnPhase::Implement
+    );
+    assert_eq!(
+        infer_turn_skill_mode(
+            &work_msg,
+            &scope,
+            PermissionProfile::WorktreeEdit,
+            None,
+            false
+        ),
+        SkillMode::Build
+    );
+    assert_eq!(
+        resolve_turn_phase(
+            &read_msg,
+            &scope,
+            PermissionProfile::ReadReviewReply,
+            None,
+            false
+        ),
+        TurnPhase::Review
+    );
+    assert_eq!(
+        infer_turn_skill_mode(
+            &read_msg,
+            &scope,
+            PermissionProfile::ReadReviewReply,
+            None,
+            false
+        ),
+        SkillMode::Review
+    );
+}
+
+#[test]
+fn subagent_worktree_naming_and_ephemeral_pruning() {
+    use bridge_dispatch::prune_merged_ephemeral_worktrees;
+    use std::collections::BTreeSet;
+    use std::time::Duration;
+
+    let tmp = std::env::temp_dir().join(format!("bridge-sub-wt-{}", uuid::Uuid::new_v4()));
+    let repo = tmp.join("repo");
+    let wt_root = tmp.join("worktrees");
+    std::fs::create_dir_all(&repo).unwrap();
+    std::fs::write(repo.join("README.md"), "# Demo\n").unwrap();
+
+    for args in [
+        &["init", "-q", "-b", "main"][..],
+        &["config", "user.name", "Bridge Test"][..],
+        &["config", "user.email", "test@example.invalid"][..],
+        &["add", "README.md"][..],
+        &["commit", "-q", "-m", "init"][..],
+    ] {
+        let st = std::process::Command::new("git")
+            .args(args)
+            .current_dir(&repo)
+            .status()
+            .expect("git init");
+        assert!(st.success(), "git {args:?} failed");
+    }
+
+    let loc = resolve_worktree_location(&wt_root, "demo", "worker-1", "subagent:sub-1234abcd");
+    assert_eq!(
+        loc.path.file_name().and_then(|s| s.to_str()),
+        Some("sub-1234abcd")
+    );
+    assert_eq!(loc.branch, "bridge/worker-1/sub-1234abcd");
+
+    let custom_loc = resolve_worktree_location(&wt_root, "demo", "worker-1", "subagent:verify-1");
+    assert_eq!(
+        custom_loc.path.file_name().and_then(|s| s.to_str()),
+        Some("sub-verify-1")
+    );
+    assert_eq!(custom_loc.branch, "bridge/worker-1/sub-verify-1");
+
+    let sub_wt = ensure_worktree(&wt_root, &repo, "demo", "worker-1", "subagent:sub-1234abcd")
+        .expect("create subagent worktree");
+    let thr_wt = ensure_worktree(&wt_root, &repo, "demo", "worker-1", "thread:keep-me")
+        .expect("create persistent thread worktree");
+    assert!(sub_wt.path.exists());
+    assert!(thr_wt.path.exists());
+
+    // Clean, merged subagent worktree is pruned while persistent thread worktree is kept.
+    let report = prune_merged_ephemeral_worktrees(
+        &wt_root,
+        &repo,
+        "demo",
+        "main",
+        &BTreeSet::new(),
+        Duration::ZERO,
+    );
+    assert_eq!(report.pruned, 1);
+    assert_eq!(report.kept_persistent, 1);
+    assert!(!sub_wt.path.exists());
+    assert!(thr_wt.path.exists());
+
+    let _ = std::fs::remove_dir_all(&tmp);
+}
+
+fn sample_subagent_task(
+    id: &str,
+    mode: bridge_core::SubagentWorktreeMode,
+    status: bridge_core::SubagentStatus,
+) -> bridge_core::SubagentTask {
+    bridge_core::SubagentTask {
+        id: id.to_string(),
+        project_slug: "demo".to_string(),
+        parent_run_id: Some("drun-parent-1".to_string()),
+        parent_agent_id: "lead-1".to_string(),
+        parent_item_id: None,
+        target_agent_id: "worker-1".to_string(),
+        role: Some("verifier".to_string()),
+        prompt: "Verify module invariants".to_string(),
+        worktree_mode: mode,
+        model_override: Some("model-fast".to_string()),
+        effort: Some("high".to_string()),
+        depth: 1,
+        channel: bridge_core::subagent_channel(id),
+        branch: None,
+        child_run_id: None,
+        status,
+        result_summary: None,
+        error: None,
+        created_at: "2026-12-30T12:00:00Z".to_string(),
+        updated_at: "2026-12-30T12:00:00Z".to_string(),
+        finished_at: None,
+    }
+}
+
+fn sample_prompt_input<'a>(
+    agent_id: &'a str,
+    scope: &'a str,
+    profile: PermissionProfile,
+    subagent: Option<bridge_core::SubagentTask>,
+) -> TurnPromptInput<'a> {
+    TurnPromptInput {
+        agent_id,
+        project: None,
+        thread: None,
+        project_slug: "demo",
+        scope_key: scope,
+        reply_channel: scope,
+        permission_profile: profile,
+        cwd: None,
+        worktree_branch: None,
+        worktree_rotated_from: None,
+        worktree_dirty_warning: None,
+        allow_approval_gated_merge: false,
+        merge_policy: bridge_dispatch::ProjectMergePolicy::ApprovalCardRequired,
+        resumed: false,
+        prior_context: &[],
+        new_messages: &[],
+        lead_roster: None,
+        skills_section: None,
+        collaborator: false,
+        subagent,
+    }
+}
+
+#[test]
+fn subagent_prompt_renders_assignment_without_orchestrator_directive() {
+    use bridge_core::{SubagentStatus, SubagentWorktreeMode};
+
+    let isolated_sub = sample_subagent_task(
+        "sub-a1b2c3d4",
+        SubagentWorktreeMode::Isolated,
+        SubagentStatus::Running,
+    );
+    let mut input = sample_prompt_input(
+        "worker-1",
+        "subagent:sub-a1b2c3d4",
+        PermissionProfile::WorktreeEdit,
+        Some(isolated_sub),
+    );
+    input.cwd = Some(Path::new("/tmp/wt/demo/worker-1/sub-a1b2c3d4"));
+    input.worktree_branch = Some("bridge/worker-1/sub-a1b2c3d4");
+    let sub_prompt = build_turn_prompt(&input);
+
+    assert!(sub_prompt.contains("[SUBAGENT ASSIGNMENT]"));
+    assert!(sub_prompt.contains("Subagent ID: sub-a1b2c3d4"));
+    assert!(sub_prompt.contains("Parent agent: lead-1"));
+    assert!(sub_prompt.contains("Role: verifier"));
+    assert!(sub_prompt.contains("Mode: isolated worktree"));
+    assert!(sub_prompt.contains("subagent:sub-a1b2c3d4"));
+    assert!(sub_prompt.contains("Do NOT attempt to spawn nested subagents."));
+    assert!(!sub_prompt.contains("8. Orchestrator"));
+
+    let mut ro_sub = sample_subagent_task(
+        "sub-read9999",
+        SubagentWorktreeMode::ReadOnly,
+        SubagentStatus::Running,
+    );
+    ro_sub.role = None;
+    let ro_sub_prompt = build_turn_prompt(&sample_prompt_input(
+        "worker-1",
+        "subagent:sub-read9999",
+        PermissionProfile::ReadReviewReply,
+        Some(ro_sub),
+    ));
+    assert!(ro_sub_prompt.contains("Mode: read-only"));
+    assert!(!ro_sub_prompt.contains("Role:"));
+    assert!(!ro_sub_prompt.contains("8. Orchestrator"));
+}
+
+#[test]
+fn top_level_prompt_renders_orchestrator_directive_by_profile() {
+    let top_edit = build_turn_prompt(&sample_prompt_input(
+        "lead-1",
+        "thread:t1",
+        PermissionProfile::WorktreeEdit,
+        None,
+    ));
+    assert!(!top_edit.contains("[SUBAGENT ASSIGNMENT]"));
+    assert!(top_edit.contains("8. Orchestrator control & multi-model subagents:"));
+    for tool in [
+        "bridge_runs_list",
+        "bridge_run_inspect",
+        "bridge_sessions_list",
+        "bridge_leases_status",
+        "bridge_run_cancel",
+        "bridge_run_steer",
+        "bridge_lease_cancel",
+        "bridge_dispatch_pause",
+        "bridge_subagent_spawn",
+        "bridge_subagent_wait",
+        "bridge_subagent_status",
+        "bridge_subagent_cancel",
+    ] {
+        assert!(top_edit.contains(tool), "missing {tool} in directive #8");
+    }
+
+    let top_ro = build_turn_prompt(&sample_prompt_input(
+        "lead-1",
+        "thread:t1",
+        PermissionProfile::ReadReviewReply,
+        None,
+    ));
+    assert!(top_ro.contains("8. Orchestrator observability:"));
+    assert!(top_ro.contains("bridge_runs_list"));
+    assert!(top_ro.contains("bridge_subagent_status"));
+    assert!(!top_ro.contains("bridge_subagent_spawn"));
+}
+
+#[test]
+fn apply_subagent_model_overrides_prefers_non_empty_subagent_values() {
+    use bridge_core::{SubagentStatus, SubagentWorktreeMode};
+    use bridge_dispatch::apply_subagent_model_overrides;
+
+    assert_eq!(
+        apply_subagent_model_overrides(
+            Some("base-model".to_string()),
+            Some("medium".to_string()),
+            None,
+        ),
+        (Some("base-model".to_string()), Some("medium".to_string()))
+    );
+
+    let mut sub = sample_subagent_task(
+        "sub-ov1",
+        SubagentWorktreeMode::Isolated,
+        SubagentStatus::Queued,
+    );
+    sub.model_override = Some("  override-model  ".to_string());
+    sub.effort = Some("  max ".to_string());
+    assert_eq!(
+        apply_subagent_model_overrides(
+            Some("base-model".to_string()),
+            Some("low".to_string()),
+            Some(&sub),
+        ),
+        (Some("override-model".to_string()), Some("max".to_string()))
+    );
+
+    sub.model_override = Some("   ".to_string());
+    sub.effort = None;
+    assert_eq!(
+        apply_subagent_model_overrides(
+            Some("base-model".to_string()),
+            Some("low".to_string()),
+            Some(&sub),
+        ),
+        (Some("base-model".to_string()), Some("low".to_string()))
+    );
+}
+
+#[tokio::test]
+async fn hub_client_get_subagent_and_ack_messages_http_contract() {
+    use bridge_core::{SubagentStatus, SubagentWorktreeMode};
+    use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+    use tokio::net::TcpListener;
+
+    let listener = TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind loopback");
+    let addr = listener.local_addr().expect("local addr");
+    let expected_sub = sample_subagent_task(
+        "sub-a1b2c3d4",
+        SubagentWorktreeMode::Isolated,
+        SubagentStatus::Queued,
+    );
+    let sub_json = serde_json::json!({ "subagent": expected_sub }).to_string();
+
+    let server = tokio::spawn(async move {
+        let mut requests = Vec::new();
+        let responses = [
+            (200, "OK", sub_json),
+            (404, "Not Found", r#"{"error":"not found"}"#.to_string()),
+            (
+                200,
+                "OK",
+                r#"{"reader_id":"worker-1","acked":2}"#.to_string(),
+            ),
+        ];
+        for (code, reason, body) in responses {
+            let (mut sock, _) = listener.accept().await.expect("accept");
+            let mut buf = vec![0_u8; 4096];
+            let n = sock.read(&mut buf).await.expect("read");
+            requests.push(String::from_utf8_lossy(&buf[..n]).to_string());
+            let resp = format!(
+                "HTTP/1.1 {code} {reason}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            );
+            sock.write_all(resp.as_bytes()).await.expect("write");
+            let _ = sock.shutdown().await;
+        }
+        requests
+    });
+
+    let client = bridge_dispatch::HubClient::new(format!("http://{addr}"), "tok-sub").unwrap();
+    assert_eq!(client.get_subagent("  ").await.unwrap(), None);
+    assert_eq!(client.get_subagent("../etc").await.unwrap(), None);
+
+    let fetched = client
+        .get_subagent("sub-a1b2c3d4")
+        .await
+        .expect("fetch subagent");
+    assert_eq!(fetched, Some(expected_sub));
+
+    let missing = client
+        .get_subagent("sub-missing")
+        .await
+        .expect("404 returns Ok(None)");
+    assert_eq!(missing, None);
+
+    client
+        .ack_messages("worker-1", &[10, 11])
+        .await
+        .expect("ack messages");
+
+    let reqs = server.await.expect("server");
+    assert!(reqs[0].starts_with("GET /api/subagents/sub-a1b2c3d4 HTTP/1.1"));
+    assert!(reqs[1].starts_with("GET /api/subagents/sub-missing HTTP/1.1"));
+    assert!(reqs[2].starts_with("POST /api/messages/ack HTTP/1.1"));
+    let ack_body = reqs[2].split("\r\n\r\n").nth(1).expect("ack body");
+    let parsed: serde_json::Value = serde_json::from_str(ack_body).expect("parse ack json");
+    assert_eq!(parsed["reader_id"], "worker-1");
+    assert_eq!(parsed["seqs"], serde_json::json!([10, 11]));
+}
+
+struct MockSubagentHubData {
+    sub_path: String,
+    kickoff_json: String,
+    sub_json: String,
+    claim_json: String,
+    run_detail_json: String,
+    complete_json: String,
+}
+
+fn mock_subagent_hub_response(
+    method: &str,
+    path: &str,
+    data: &MockSubagentHubData,
+) -> (&'static str, String) {
+    match (method, path) {
+        ("GET", "/api/me") => ("404 Not Found", "{}".to_string()),
+        ("GET", p) if p.starts_with("/api/dispatch/status") => (
+            "200 OK",
+            r#"{"control":{"paused":false,"cursor_seq":49,"updated_at":"2026-12-30T12:00:00Z"},"waiters":[],"routes":[],"agent_settings":[],"project_settings":[],"teammates":[]}"#.to_string(),
+        ),
+        ("POST", "/api/dispatch/runs/retire-stale") => ("200 OK", r#"{"retired":0}"#.to_string()),
+        ("GET", p) if p.starts_with("/api/runs/drun-sub-1") => {
+            ("200 OK", data.run_detail_json.clone())
+        }
+        ("GET", p) if p.starts_with("/api/runs") => ("200 OK", r#"{"runs":[]}"#.to_string()),
+        ("GET", p) if p.starts_with("/api/messages") => ("200 OK", data.kickoff_json.clone()),
+        ("GET", p) if p.starts_with("/api/dispatch/daily-count") => {
+            ("200 OK", r#"{"count":0}"#.to_string())
+        }
+        ("GET", p) if p == data.sub_path => ("200 OK", data.sub_json.clone()),
+        ("POST", "/api/dispatch/claim") => ("200 OK", data.claim_json.clone()),
+        ("GET", "/api/projects") => ("200 OK", "[]".to_string()),
+        ("GET", p) if p.ends_with("/skills") => ("200 OK", r#"{"skills":[]}"#.to_string()),
+        ("POST", p) if p.ends_with("/events") => ("200 OK", "{}".to_string()),
+        ("POST", p) if p.ends_with("/complete") => ("200 OK", data.complete_json.clone()),
+        ("POST", "/api/typing" | "/api/dispatch/not-started") => ("200 OK", "{}".to_string()),
+        ("POST", "/api/messages/ack") => (
+            "200 OK",
+            r#"{"reader_id":"worker-1","acked":1}"#.to_string(),
+        ),
+        ("POST", "/api/dispatch/cursor") => (
+            "200 OK",
+            r#"{"paused":false,"cursor_seq":50,"updated_at":"2026-12-30T12:00:01Z"}"#.to_string(),
+        ),
+        _ => ("404 Not Found", "{}".to_string()),
+    }
+}
+
+fn mock_claim_and_complete_json(subagent: &bridge_core::SubagentTask) -> (String, String, String) {
+    let cwd = std::env::temp_dir().to_string_lossy().to_string();
+    let route = serde_json::json!({
+        "id": "rt-sub-1",
+        "agent_id": "worker-1",
+        "project_slug": "demo",
+        "scope_key": subagent.channel,
+        "reply_channel": subagent.channel,
+        "runtime": "mock",
+        "session_id": "sid-sub-1",
+        "cwd": cwd,
+        "worktree_branch": null,
+        "state": "working",
+        "permission_profile": "read_review_reply",
+        "turn_count": 1,
+        "consecutive_agent_turns": 1,
+        "last_dispatched_seq": 50,
+        "last_error": null,
+        "created_at": "2026-12-30T12:00:00Z",
+        "updated_at": "2026-12-30T12:00:00Z",
+        "reset_at": null,
+    });
+    let run = serde_json::json!({
+        "id": "drun-sub-1",
+        "route_id": "rt-sub-1",
+        "agent_id": "worker-1",
+        "project_slug": "demo",
+        "scope_key": subagent.channel,
+        "trigger_seq": 50,
+        "trigger_source": "system",
+        "trigger_author_id": bridge_core::SYSTEM_AUTHOR_ID,
+        "trigger_author_role": "agent",
+        "state": "claimed",
+        "worker_id": "w-test",
+        "started_at": "2026-12-30T12:00:00Z",
+        "reply_channel": subagent.channel,
+        "permission_profile": "read_review_reply",
+        "runtime": "mock",
+    });
+    let claim = serde_json::json!({
+        "claimed": true,
+        "reason": null,
+        "route": route,
+        "run": run,
+    })
+    .to_string();
+    let run_detail = serde_json::json!({ "run": run }).to_string();
+    let complete = serde_json::json!({ "run": run, "route": route }).to_string();
+    (claim, run_detail, complete)
+}
+
+async fn spawn_subagent_mock_hub(
+    kickoff: &Message,
+    subagent: &bridge_core::SubagentTask,
+) -> (
+    std::net::SocketAddr,
+    std::sync::Arc<std::sync::Mutex<Vec<String>>>,
+    tokio::task::JoinHandle<()>,
+) {
+    use std::sync::{Arc, Mutex};
+    use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+    use tokio::net::TcpListener;
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+    let addr = listener.local_addr().expect("addr");
+    let seen_paths = Arc::new(Mutex::new(Vec::<String>::new()));
+    let seen_clone = Arc::clone(&seen_paths);
+    let (claim_json, run_detail_json, complete_json) = mock_claim_and_complete_json(subagent);
+    let data = Arc::new(MockSubagentHubData {
+        sub_path: format!("/api/subagents/{}", subagent.id),
+        kickoff_json: serde_json::to_string(&vec![kickoff]).unwrap(),
+        sub_json: serde_json::json!({ "subagent": subagent }).to_string(),
+        claim_json,
+        run_detail_json,
+        complete_json,
+    });
+
+    let handle = tokio::spawn(async move {
+        loop {
+            let Ok((mut sock, _)) = listener.accept().await else {
+                break;
+            };
+            let seen = Arc::clone(&seen_clone);
+            let data = Arc::clone(&data);
+            tokio::spawn(async move {
+                let mut buf = vec![0_u8; 8192];
+                let Ok(n) = sock.read(&mut buf).await else {
+                    return;
+                };
+                let raw = String::from_utf8_lossy(&buf[..n]).to_string();
+                let first_line = raw.lines().next().unwrap_or_default().to_string();
+                let mut parts = first_line.split_whitespace();
+                let method = parts.next().unwrap_or_default();
+                let path = parts.next().unwrap_or_default();
+                seen.lock().unwrap().push(format!("{method} {path}"));
+                let (status, body) = mock_subagent_hub_response(method, path, &data);
+                let resp = format!(
+                    "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = sock.write_all(resp.as_bytes()).await;
+                let _ = sock.shutdown().await;
+            });
+        }
+    });
+    (addr, seen_paths, handle)
+}
+
+fn subagent_runner_config(addr: std::net::SocketAddr) -> DispatchConfig {
+    let mut agent_cfg = sample_agent("worker-1", "Worker One");
+    agent_cfg.runtime = DriverRuntime::Mock;
+    agent_cfg.allowed_projects = vec!["demo".to_string()];
+    DispatchConfig {
+        enabled: true,
+        hub_url: format!("http://{addr}"),
+        worker_id: Some("w-test".to_string()),
+        token_file: None,
+        poll_interval_secs: 5,
+        waiter_grace_secs: 10,
+        projects: std::collections::BTreeMap::from([(
+            "demo".to_string(),
+            ProjectDispatchConfig {
+                enabled: true,
+                cwd: std::env::temp_dir(),
+                allow_agent_worktree_edit: true,
+                ..ProjectDispatchConfig::default()
+            },
+        )]),
+        agents: vec![agent_cfg],
+    }
+}
+
+#[tokio::test]
+async fn runner_skips_cancelled_subagent_before_claim_and_acks_trigger() {
+    use std::collections::BTreeMap;
+    use std::sync::Arc;
+
+    use bridge_core::{
+        SYSTEM_AUTHOR_ID, SubagentStatus, SubagentWorktreeMode, subagent_channel,
+        subagent_external_ref,
+    };
+    use bridge_dispatch::{DispatcherRunner, MockDriver, RunOptions};
+
+    let sub_id = "sub-deadbeef";
+    let mut kickoff = sample_msg(
+        50,
+        "demo",
+        &subagent_channel(sub_id),
+        SYSTEM_AUTHOR_ID,
+        Some(AgentRole::Agent),
+        MessageSource::System,
+        "@worker-1 Cancelled task",
+        vec!["worker-1"],
+    );
+    kickoff.external_ref = Some(subagent_external_ref(
+        sub_id,
+        SubagentWorktreeMode::ReadOnly,
+    ));
+    let cancelled_sub = sample_subagent_task(
+        sub_id,
+        SubagentWorktreeMode::ReadOnly,
+        SubagentStatus::Cancelled,
+    );
+
+    let (addr, seen_paths, server) = spawn_subagent_mock_hub(&kickoff, &cancelled_sub).await;
+    let mock_driver = Arc::new(MockDriver::new(true));
+    let mut drivers: BTreeMap<String, Arc<dyn AgentDriver>> = BTreeMap::new();
+    drivers.insert("worker-1".to_string(), mock_driver.clone());
+
+    let runner = DispatcherRunner::with_tokens_and_drivers(
+        subagent_runner_config(addr),
+        "tok-hub",
+        &BTreeMap::new(),
+        &drivers,
+        false,
+    )
+    .expect("build runner");
+    runner
+        .run(RunOptions {
+            dry_run: false,
+            once: true,
+            since_seq: Some(49),
+        })
+        .await
+        .expect("run once");
+
+    server.abort();
+    assert!(mock_driver.recorded_calls().is_empty());
+    let paths = seen_paths.lock().unwrap().clone();
+    assert!(paths.iter().any(|p| p == "GET /api/subagents/sub-deadbeef"));
+    assert!(paths.iter().any(|p| p == "POST /api/messages/ack"));
+    assert!(!paths.iter().any(|p| p == "POST /api/dispatch/claim"));
+}
+
+#[tokio::test]
+async fn runner_forwards_subagent_model_effort_and_assignment_prompt() {
+    use std::collections::BTreeMap;
+    use std::sync::Arc;
+
+    use bridge_core::{
+        SYSTEM_AUTHOR_ID, SubagentStatus, SubagentWorktreeMode, subagent_channel,
+        subagent_external_ref,
+    };
+    use bridge_dispatch::{DispatcherRunner, MockDriver, RunOptions};
+
+    let sub_id = "sub-live1234";
+    let mut kickoff = sample_msg(
+        50,
+        "demo",
+        &subagent_channel(sub_id),
+        SYSTEM_AUTHOR_ID,
+        Some(AgentRole::Agent),
+        MessageSource::System,
+        "@worker-1 Inspect invariants",
+        vec!["worker-1"],
+    );
+    kickoff.external_ref = Some(subagent_external_ref(
+        sub_id,
+        SubagentWorktreeMode::ReadOnly,
+    ));
+    let mut live_sub = sample_subagent_task(
+        sub_id,
+        SubagentWorktreeMode::ReadOnly,
+        SubagentStatus::Queued,
+    );
+    live_sub.model_override = Some("model-override-x".to_string());
+    live_sub.effort = Some("xhigh".to_string());
+
+    let (addr, _seen_paths, server) = spawn_subagent_mock_hub(&kickoff, &live_sub).await;
+    let mock_driver = Arc::new(MockDriver::new(true));
+    let mut drivers: BTreeMap<String, Arc<dyn AgentDriver>> = BTreeMap::new();
+    drivers.insert("worker-1".to_string(), mock_driver.clone());
+
+    let runner = DispatcherRunner::with_tokens_and_drivers(
+        subagent_runner_config(addr),
+        "tok-hub",
+        &BTreeMap::new(),
+        &drivers,
+        false,
+    )
+    .expect("build runner");
+    runner
+        .run(RunOptions {
+            dry_run: false,
+            once: true,
+            since_seq: Some(49),
+        })
+        .await
+        .expect("run once");
+
+    server.abort();
+    let calls = mock_driver.recorded_calls();
+    assert_eq!(calls.len(), 1);
+    assert_eq!(calls[0].model.as_deref(), Some("model-override-x"));
+    assert_eq!(calls[0].effort.as_deref(), Some("xhigh"));
+    assert!(calls[0].prompt.contains("[SUBAGENT ASSIGNMENT]"));
+    assert!(calls[0].prompt.contains("Subagent ID: sub-live1234"));
+    assert!(calls[0].prompt.contains("Parent agent: lead-1"));
+    assert!(calls[0].prompt.contains("Mode: read-only"));
+}
+
+#[test]
+fn waiter_standdown_ignores_subagent_channels_for_active_and_grace_waiters() {
+    use bridge_dispatch::{WaiterStandDown, evaluate_waiter_standdown};
+
+    let now: Timestamp = "2026-12-30T19:00:00.000Z".parse().expect("ts");
+    let waiters = vec![
+        ActiveWaiter {
+            waiter_id: "w-active".to_string(),
+            agent_id: "worker-1".to_string(),
+            project_slug: Some("demo".to_string()),
+            channel: None,
+            active: true,
+            started_at: "2026-12-30T18:55:00.000Z".to_string(),
+            grace_until: "2026-12-30T19:02:00.000Z".to_string(),
+        },
+        ActiveWaiter {
+            waiter_id: "w-grace".to_string(),
+            agent_id: "worker-2".to_string(),
+            project_slug: None,
+            channel: None,
+            active: false,
+            started_at: "2026-12-30T18:55:00.000Z".to_string(),
+            grace_until: "2026-12-30T19:05:00.000Z".to_string(),
+        },
+    ];
+
+    // Regular channels still stand down to active/grace interactive waiters.
+    assert_eq!(
+        evaluate_waiter_standdown(&waiters, "worker-1", "demo", "general", now),
+        WaiterStandDown::Active
+    );
+    assert!(has_active_waiter(
+        &waiters,
+        "worker-2",
+        "demo",
+        "thread:t1",
+        now
+    ));
+
+    // Subagent channels NEVER stand down to interactive waiters.
+    for agent_id in ["worker-1", "worker-2"] {
+        assert_eq!(
+            evaluate_waiter_standdown(&waiters, agent_id, "demo", "subagent:sub-1234abcd", now),
+            WaiterStandDown::None
+        );
+        assert!(!has_active_waiter(
+            &waiters,
+            agent_id,
+            "demo",
+            "subagent:sub-1234abcd",
+            now
+        ));
+    }
+}
+
+#[test]
+fn orch_steer_preserves_worktree_edit_and_bypasses_bounce_cap_even_when_agent_edits_disabled() {
+    use bridge_core::{ORCH_STEER_EXTERNAL_REF_PREFIX, SYSTEM_AUTHOR_ID};
+    use bridge_dispatch::{
+        is_bridge_system_orch_steer, is_bridge_system_work_wakeup,
+        resolve_turn_permission_profile_for_message,
+    };
+
+    let mut agent = sample_agent("worker-1", "Worker One");
+    agent.allowed_projects = vec!["demo".to_string()];
+    agent.max_agent_bounces = 2;
+
+    let mut steer = sample_msg(
+        401,
+        "demo",
+        "thread:t1",
+        SYSTEM_AUTHOR_ID,
+        Some(AgentRole::Agent),
+        MessageSource::System,
+        "@worker-1 [steer by lead-1] focus on the failing test",
+        vec!["worker-1"],
+    );
+    steer.external_ref = Some(format!("{ORCH_STEER_EXTERNAL_REF_PREFIX}drun-1:u1"));
+
+    assert!(is_bridge_system_orch_steer(&steer));
+    assert!(is_bridge_system_work_wakeup(&steer));
+
+    // Forged non-System or non-bridge author cannot claim orch-steer privileges.
+    let mut forged = steer.clone();
+    forged.source = MessageSource::Mcp;
+    forged.author_id = "lead-1".to_string();
+    assert!(!is_bridge_system_orch_steer(&forged));
+    assert!(!is_bridge_system_work_wakeup(&forged));
+
+    // evaluate_trigger marks authorized orch-steer as human_triggered=true so bounce cap resets.
+    let decision = evaluate_trigger(&steer, &agent);
+    assert_eq!(
+        decision,
+        TriggerDecision::Dispatch {
+            scope: bridge_dispatch::ResolvedScope {
+                scope_key: "thread:t1".to_string(),
+                reply_channel: "thread:t1".to_string(),
+            },
+            human_triggered: true,
+        }
+    );
+
+    // Preserves WorktreeEdit even when allow_agent_worktree_edit == false, while respecting caps.
+    assert_eq!(
+        resolve_turn_permission_profile_for_message(
+            PermissionProfile::WorktreeEdit,
+            PermissionProfile::WorktreeEdit,
+            true,
+            &steer,
+            false,
+        ),
+        PermissionProfile::WorktreeEdit
+    );
+    assert_eq!(
+        resolve_turn_permission_profile_for_message(
+            PermissionProfile::ReadReviewReply,
+            PermissionProfile::WorktreeEdit,
+            true,
+            &steer,
+            true,
+        ),
+        PermissionProfile::ReadReviewReply
+    );
+
+    // Route already at bounce cap proceeds when triggered by orch-steer.
+    let now: Timestamp = "2026-12-30T19:00:00.000Z".parse().expect("ts");
+    let capped_route = SessionRoute {
+        id: "rt-cap".to_string(),
+        agent_id: "worker-1".to_string(),
+        project_slug: "demo".to_string(),
+        scope_key: "thread:t1".to_string(),
+        reply_channel: "thread:t1".to_string(),
+        runtime: "mock".to_string(),
+        session_id: "sid-1".to_string(),
+        cwd: "/tmp/repo".to_string(),
+        worktree_branch: None,
+        state: SessionState::Idle,
+        permission_profile: PermissionProfile::WorktreeEdit,
+        turn_count: 5,
+        consecutive_agent_turns: 4,
+        last_dispatched_seq: 400,
+        last_error: None,
+        created_at: "2026-12-30T18:00:00.000Z".to_string(),
+        updated_at: "2026-12-30T18:55:00.000Z".to_string(),
+        reset_at: None,
+    };
+    assert_eq!(
+        evaluate_route_policy(Some(&capped_route), false, &agent, now),
+        RoutePolicyDecision::BounceCapReached
+    );
+    assert_eq!(
+        evaluate_route_policy(Some(&capped_route), true, &agent, now),
+        RoutePolicyDecision::Proceed {
+            force_rotate: false
+        }
+    );
+}
+
+#[tokio::test]
+async fn runner_skips_and_acks_on_subagent_cancelled_claim_refusal() {
+    use std::collections::BTreeMap;
+    use std::sync::{Arc, Mutex};
+
+    use bridge_core::{
+        SYSTEM_AUTHOR_ID, SubagentStatus, SubagentWorktreeMode, subagent_channel,
+        subagent_external_ref,
+    };
+    use bridge_dispatch::{DispatcherRunner, MockDriver, RunOptions};
+    use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+    use tokio::net::TcpListener;
+
+    let sub_id = "sub-race1234";
+    let mut kickoff = sample_msg(
+        50,
+        "demo",
+        &subagent_channel(sub_id),
+        SYSTEM_AUTHOR_ID,
+        Some(AgentRole::Agent),
+        MessageSource::System,
+        "@worker-1 Raced cancel task",
+        vec!["worker-1"],
+    );
+    kickoff.external_ref = Some(subagent_external_ref(
+        sub_id,
+        SubagentWorktreeMode::ReadOnly,
+    ));
+    let queued_sub = sample_subagent_task(
+        sub_id,
+        SubagentWorktreeMode::ReadOnly,
+        SubagentStatus::Queued,
+    );
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+    let addr = listener.local_addr().expect("addr");
+    let seen_paths = Arc::new(Mutex::new(Vec::<String>::new()));
+    let seen_clone = Arc::clone(&seen_paths);
+    let data = Arc::new(MockSubagentHubData {
+        sub_path: format!("/api/subagents/{sub_id}"),
+        kickoff_json: serde_json::to_string(&vec![kickoff]).unwrap(),
+        sub_json: serde_json::json!({ "subagent": queued_sub }).to_string(),
+        claim_json: r#"{"claimed":false,"reason":"subagent_cancelled","route":null,"run":null}"#
+            .to_string(),
+        run_detail_json: "{}".to_string(),
+        complete_json: "{}".to_string(),
+    });
+    let server = tokio::spawn(async move {
+        loop {
+            let Ok((mut sock, _)) = listener.accept().await else {
+                break;
+            };
+            let seen = Arc::clone(&seen_clone);
+            let data = Arc::clone(&data);
+            tokio::spawn(async move {
+                let mut buf = vec![0_u8; 8192];
+                let Ok(n) = sock.read(&mut buf).await else {
+                    return;
+                };
+                let raw = String::from_utf8_lossy(&buf[..n]).to_string();
+                let first = raw.lines().next().unwrap_or_default().to_string();
+                let mut parts = first.split_whitespace();
+                let method = parts.next().unwrap_or_default();
+                let path = parts.next().unwrap_or_default();
+                seen.lock().unwrap().push(format!("{method} {path}"));
+                let (status, body) = mock_subagent_hub_response(method, path, &data);
+                let resp = format!(
+                    "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = sock.write_all(resp.as_bytes()).await;
+                let _ = sock.shutdown().await;
+            });
+        }
+    });
+
+    let mock_driver = Arc::new(MockDriver::new(true));
+    let mut drivers: BTreeMap<String, Arc<dyn AgentDriver>> = BTreeMap::new();
+    drivers.insert("worker-1".to_string(), mock_driver.clone());
+    let runner = DispatcherRunner::with_tokens_and_drivers(
+        subagent_runner_config(addr),
+        "tok-hub",
+        &BTreeMap::new(),
+        &drivers,
+        false,
+    )
+    .expect("build runner");
+    runner
+        .run(RunOptions {
+            dry_run: false,
+            once: true,
+            since_seq: Some(49),
+        })
+        .await
+        .expect("run once");
+
+    server.abort();
+    assert!(mock_driver.recorded_calls().is_empty());
+    let paths = seen_paths.lock().unwrap().clone();
+    assert!(paths.iter().any(|p| p == "POST /api/dispatch/claim"));
+    assert!(paths.iter().any(|p| p == "POST /api/messages/ack"));
 }

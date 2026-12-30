@@ -1,19 +1,21 @@
 //! SQLite persistence for goals, many-to-many `goal_links`, and append-only `goal_evidence`.
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::fmt::Write as _;
 
 use bridge_core::{
     AddGoalLink, ApprovalRequest, BridgeError, BridgeResult, CreateGoal,
     DEFAULT_GOAL_DAILY_TURN_BUDGET, DEFAULT_GOAL_EVIDENCE_LIMIT, DEFAULT_STOP_AFTER_FLAT_CHECKINS,
-    Goal, GoalAutonomy, GoalCheckinCadence, GoalChecklistItem, GoalDirection, GoalEvidence,
-    GoalEvidenceSource, GoalFilter, GoalKind, GoalLink, GoalLinkKind, GoalStatus,
+    ForumThread, Goal, GoalAutonomy, GoalCheckinCadence, GoalChecklistItem, GoalDirection,
+    GoalEvidence, GoalEvidenceSource, GoalFilter, GoalKind, GoalLink, GoalLinkKind, GoalStatus,
     MAX_GOAL_CHECKLIST_ITEMS, MAX_GOAL_CHECKLIST_PROOF_CHARS, MAX_GOAL_CHECKLIST_TEXT_CHARS,
     MAX_GOAL_DAILY_TURN_BUDGET, MAX_GOAL_EVIDENCE_LIMIT, MAX_GOAL_EVIDENCE_SUMMARY_CHARS,
     MAX_GOAL_METRIC_NAME_CHARS, MAX_GOAL_METRIC_UNIT_CHARS, MAX_GOAL_STATEMENT_CHARS,
     MAX_GOAL_SUITE_NAME_CHARS, MAX_GOAL_TITLE_CHARS, MAX_GOALS_PER_PROJECT,
-    MAX_STOP_AFTER_FLAT_CHECKINS, RecordGoalEvidence, UpdateGoal, UpdateGoalAutonomy,
-    VerificationState, authorize_goal_update, compute_goal_progress, is_full_commit_sha,
-    now_rfc3339, validate_finite_number, validate_numeric_bounds,
+    MAX_STOP_AFTER_FLAT_CHECKINS, RecordGoalEvidence, THREAD_CATEGORY_GOALS, ThreadWakeMode,
+    UpdateGoal, UpdateGoalAutonomy, VerificationState, authorize_goal_update,
+    compute_goal_progress, is_full_commit_sha, now_rfc3339, validate_finite_number,
+    validate_numeric_bounds,
 };
 use rusqlite::{Connection, OptionalExtension, Row, TransactionBehavior, params, types::Value};
 use uuid::Uuid;
@@ -471,7 +473,75 @@ fn validate_create_goal(input: &CreateGoal) -> BridgeResult<ValidatedCreateGoal>
     })
 }
 
-pub(crate) fn create_goal(conn: &mut Connection, input: &CreateGoal) -> BridgeResult<Goal> {
+fn build_goal_tracking_thread_body(spec: &ValidatedCreateGoal) -> String {
+    let trimmed = spec.statement.trim();
+    let mut body = if trimmed.is_empty() {
+        format!("Dedicated tracking thread for goal **{}**.", spec.title)
+    } else {
+        trimmed.to_string()
+    };
+    if let Some(ref metric) = spec.metric_name {
+        let unit = spec.metric_unit.as_deref().unwrap_or("");
+        let _ = write!(body, "\n\n**Metric:** {metric}");
+        if let Some(base) = spec.baseline_value {
+            let _ = write!(body, " · baseline `{base}{unit}`");
+        }
+        if let Some(target) = spec.target_value {
+            let _ = write!(body, " · target `{target}{unit}`");
+        }
+    }
+    body
+}
+
+fn insert_goal_tracking_thread(
+    tx: &Connection,
+    spec: &ValidatedCreateGoal,
+    now: &str,
+) -> BridgeResult<ForumThread> {
+    let tid = Uuid::new_v4().to_string();
+    let thread_body = build_goal_tracking_thread_body(spec);
+    let tags = vec!["goal".to_string()];
+    let tags_json = encode_json("forum_threads.tags", &tags)?;
+    tx.execute(
+        "INSERT INTO forum_threads (
+            id, project_slug, title, category, body, author_id, author_model,
+            pinned, locked, tags_json, reply_count, last_activity_at, created_at
+        ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, NULL, 0, 0, ?7, 0, ?8, ?8)",
+        params![
+            tid,
+            spec.project_slug,
+            spec.title,
+            THREAD_CATEGORY_GOALS,
+            thread_body,
+            spec.created_by,
+            tags_json,
+            now,
+        ],
+    )
+    .map_err(|err| map_sqlite_err("insert goal tracking thread", &err))?;
+    Ok(ForumThread {
+        id: tid,
+        project_slug: spec.project_slug.clone(),
+        title: spec.title.clone(),
+        category: THREAD_CATEGORY_GOALS.to_string(),
+        body: thread_body,
+        author_id: spec.created_by.clone(),
+        author_model: None,
+        pinned: false,
+        locked: false,
+        archived_at: None,
+        wake_mode: ThreadWakeMode::DirectMentions,
+        tags,
+        reply_count: 0,
+        last_activity_at: now.to_string(),
+        created_at: now.to_string(),
+    })
+}
+
+pub(crate) fn create_goal(
+    conn: &mut Connection,
+    input: &CreateGoal,
+) -> BridgeResult<(Goal, Option<ForumThread>)> {
     let spec = validate_create_goal(input)?;
     let tx = conn
         .transaction_with_behavior(TransactionBehavior::Immediate)
@@ -502,7 +572,10 @@ pub(crate) fn create_goal(conn: &mut Connection, input: &CreateGoal) -> BridgeRe
             spec.project_slug
         )));
     }
-    if let Some(ref tid) = spec.thread_id {
+
+    let id = Uuid::new_v4().to_string();
+    let now = now_rfc3339();
+    let (resolved_thread_id, created_thread) = if let Some(ref tid) = spec.thread_id {
         ensure_same_project_target(
             &tx,
             "forum_threads",
@@ -511,10 +584,12 @@ pub(crate) fn create_goal(conn: &mut Connection, input: &CreateGoal) -> BridgeRe
             tid,
             &spec.project_slug,
         )?;
-    }
+        (Some(tid.clone()), None)
+    } else {
+        let thread = insert_goal_tracking_thread(&tx, &spec, &now)?;
+        (Some(thread.id.clone()), Some(thread))
+    };
 
-    let id = Uuid::new_v4().to_string();
-    let now = now_rfc3339();
     let checklist_json = encode_json("goals.checklist_json", &spec.checklist)?;
     tx.execute(
         "INSERT INTO goals (
@@ -543,7 +618,7 @@ pub(crate) fn create_goal(conn: &mut Connection, input: &CreateGoal) -> BridgeRe
             i64::from(spec.daily_turn_budget),
             spec.checkin_cadence.as_str(),
             i64::from(spec.stop_after_flat_checkins),
-            spec.thread_id,
+            resolved_thread_id,
             spec.created_by,
             now,
         ],
@@ -553,7 +628,7 @@ pub(crate) fn create_goal(conn: &mut Connection, input: &CreateGoal) -> BridgeRe
         .ok_or_else(|| BridgeError::Storage("goal vanished after insert".to_string()))?;
     tx.commit()
         .map_err(|err| map_sqlite_err("commit create_goal tx", &err))?;
-    Ok(goal)
+    Ok((goal, created_thread))
 }
 
 fn checklist_done_delta(

@@ -2223,19 +2223,21 @@ mod tests {
             },
             DiscordBridgeStatus::default(),
         );
-        let hooks = Arc::new(GitHubBridgeHooks::new(
-            Arc::clone(&store),
-            gh_bridge,
-            None,
-            bridges.clone(),
+        let build_leases = Arc::new(crate::build_lease::BuildLeaseService::new_for_test(
+            8, 15.0, 0.0,
         ));
+        let hooks = Arc::new(
+            GitHubBridgeHooks::new(Arc::clone(&store), gh_bridge, None, bridges.clone())
+                .with_build_leases(Arc::clone(&build_leases)),
+        );
         let state = AppState::new(
             Arc::clone(&store),
             hooks,
             AuthConfig::fail_closed(),
             bridges,
             "http://127.0.0.1:0".to_string(),
-        );
+        )
+        .with_build_leases(build_leases);
         store
             .upsert_project(UpsertProject {
                 slug: "bridge".into(),

@@ -10,10 +10,10 @@ use std::time::Duration;
 
 use async_trait::async_trait;
 use bridge_core::{
-    DEFAULT_FALLBACK_TOOLCHAINS, DISPATCHED_PROFILE_HEADER, DISPATCHED_RUN_HEADER,
-    DISPATCHED_SESSION_HEADER, DriverCapabilities, PermissionProfile, RunEventData, RunUsage,
-    SessionCost, ToolchainPreset, UsageLimit, UsdCost, extract_approvable_command, now_utc,
-    validate_allowed_command,
+    CORE_READ_ONLY_COMMANDS, DEFAULT_FALLBACK_TOOLCHAINS, DISPATCHED_PROFILE_HEADER,
+    DISPATCHED_RUN_HEADER, DISPATCHED_SESSION_HEADER, DriverCapabilities, PermissionProfile,
+    RunEventData, RunUsage, SessionCost, ToolchainPreset, UsageLimit, UsdCost,
+    extract_approvable_command, now_utc, validate_allowed_command,
 };
 use jiff::Timestamp;
 use serde_json::{Value, json};
@@ -23,6 +23,7 @@ use tokio::process::{ChildStdin, Command};
 use uuid::Uuid;
 
 use crate::config::AgentDispatchConfig;
+use crate::lease_shims::TurnLeaseEnv;
 
 /// Explicit minimal built-in tools enabled under `claude --restricted --tools` in `ReadReviewReply`.
 ///
@@ -67,6 +68,12 @@ pub const CLAUDE_WORKTREE_EDIT_DISALLOWED_TOOLS: &[&str] = &[
     "Bash(xcrun devicectl:*)",
     "Bash(docker compose * up*)",
     "Bash(rm -rf /*)",
+    "Bash(find *-exec*)",
+    "Bash(find *-execdir*)",
+    "Bash(find *-ok*)",
+    "Bash(find *-okdir*)",
+    "Bash(find *-delete*)",
+    "Bash(find *-fprint*)",
     "Read(.env)",
     "Read(.env.*)",
     "Read(**/.env)",
@@ -113,6 +120,8 @@ pub const CLAUDE_READ_ONLY_DISALLOWED_TOOLS: &[&str] = &[
     "Bash(git show *--output*)",
     "Bash(git diff *--ext-diff*)",
     "Bash(git * -o *)",
+    "Bash(sort *-o*)",
+    "Bash(sort *--output*)",
     "Read(.env)",
     "Read(.env.*)",
     "Read(**/.env)",
@@ -277,6 +286,11 @@ pub struct DriverTurnRequest {
     /// on Rust repositories so each worktree builds into its own target directory (outside the
     /// worktree) instead of sharing artifacts across worktrees or dirtying `git status`.
     pub cargo_target_dir: Option<PathBuf>,
+    /// Optional POSIX `nice` increment (`> 0`) applied when spawning the CLI process so dispatched
+    /// turns respect per-project [`bridge_core::BuildPriority`] without starving the Hub.
+    pub nice_level: Option<i32>,
+    /// Optional transparent build-lease shim environment injected ONLY for `WorktreeEdit` turns.
+    pub lease_env: Option<TurnLeaseEnv>,
     /// Live hooks: operator cancel signal and stdout line streaming.
     pub hooks: TurnHooks,
 }
@@ -311,7 +325,7 @@ pub struct DriverTurnOutput {
 }
 
 /// Pure, inspectable subprocess specification produced before spawning.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct CommandSpec {
     /// Executable path or binary name.
     pub program: PathBuf,
@@ -322,8 +336,10 @@ pub struct CommandSpec {
     /// Prompt written strictly to child `stdin`.
     pub stdin_prompt: String,
     /// Explicit non-secret environment variables injected after clearing the parent environment
-    /// (for example, isolated per-worktree `CARGO_TARGET_DIR` for Rust worktrees).
+    /// (for example, isolated per-worktree `CARGO_TARGET_DIR` or turn-scoped build-lease env).
     pub env_overrides: BTreeMap<String, String>,
+    /// Optional POSIX `nice` increment (`> 0`) applied at process spawn via `/usr/bin/nice -n <n>`.
+    pub nice_level: Option<i32>,
 }
 
 /// Runtime-agnostic contract for invoking an agent CLI on one routed turn.
@@ -536,13 +552,16 @@ impl ClaudeDriver {
         push_extra_args_filtering_effort(&mut args, &req.extra_args, effort_override.is_some());
 
         let mut env_overrides = BTreeMap::new();
-        if req.permission_profile == PermissionProfile::WorktreeEdit
-            && let Some(ref target_dir) = req.cargo_target_dir
-        {
-            let target_str = target_dir.to_string_lossy().to_string();
-            args.push("--add-dir".to_string());
-            args.push(target_str.clone());
-            env_overrides.insert("CARGO_TARGET_DIR".to_string(), target_str);
+        if req.permission_profile == PermissionProfile::WorktreeEdit {
+            if let Some(ref target_dir) = req.cargo_target_dir {
+                let target_str = target_dir.to_string_lossy().to_string();
+                args.push("--add-dir".to_string());
+                args.push(target_str.clone());
+                env_overrides.insert("CARGO_TARGET_DIR".to_string(), target_str);
+            }
+            if let Some(ref lease_env) = req.lease_env {
+                lease_env.apply_to_env(&mut env_overrides);
+            }
         }
 
         Ok(CommandSpec {
@@ -551,6 +570,7 @@ impl ClaudeDriver {
             cwd: req.cwd.clone(),
             stdin_prompt: req.prompt.clone(),
             env_overrides,
+            nice_level: req.nice_level,
         })
     }
 }
@@ -613,20 +633,13 @@ pub fn build_agy_read_only_settings_json_with_git_dir(
         "command(gh pr diff)".to_string(),
         "command(gh pr checks)".to_string(),
         "command(gh pr list)".to_string(),
-        "command(ls)".to_string(),
-        "command(rg)".to_string(),
-        "command(grep)".to_string(),
-        "command(wc)".to_string(),
-        "command(head)".to_string(),
-        "command(tail)".to_string(),
-        "command(stat)".to_string(),
-        "command(sort)".to_string(),
-        "command(uniq)".to_string(),
-        "command(cut)".to_string(),
-        "command(tr)".to_string(),
-        "command(echo)".to_string(),
-        "command(true)".to_string(),
     ];
+    for cmd in CORE_READ_ONLY_COMMANDS {
+        let entry = format!("command({cmd})");
+        if !allow.contains(&entry) {
+            allow.push(entry);
+        }
+    }
     let mut deny = vec![
         "write_file(*)".to_string(),
         "mcp(bridge/*)".to_string(),
@@ -642,6 +655,8 @@ pub fn build_agy_read_only_settings_json_with_git_dir(
         "command(git show --output)".to_string(),
         "command(git diff --output)".to_string(),
         "command(git diff --no-index)".to_string(),
+        "command(sort -o)".to_string(),
+        "command(sort --output)".to_string(),
         "read_url(*)".to_string(),
         "execute_url(*)".to_string(),
         "download_url(*)".to_string(),
@@ -744,28 +759,18 @@ pub fn build_agy_worktree_edit_settings_json_with_toolchains(
         "command(scripts/presubmit.py)".to_string(),
         "command(scripts/tasks.py)".to_string(),
         "command(scripts/cross_review.py)".to_string(),
-        "command(ls)".to_string(),
-        "command(rg)".to_string(),
-        "command(grep)".to_string(),
-        "command(wc)".to_string(),
-        "command(head)".to_string(),
-        "command(tail)".to_string(),
-        "command(stat)".to_string(),
-        "command(sort)".to_string(),
-        "command(uniq)".to_string(),
-        "command(cut)".to_string(),
-        "command(tr)".to_string(),
-        "command(echo)".to_string(),
-        "command(true)".to_string(),
-        "command(diff)".to_string(),
         "command(find)".to_string(),
-        "command(which)".to_string(),
-        "command(pwd)".to_string(),
         "command(mkdir)".to_string(),
         "command(cp)".to_string(),
         "command(mv)".to_string(),
         "command(touch)".to_string(),
     ];
+    for cmd in CORE_READ_ONLY_COMMANDS {
+        let entry = format!("command({cmd})");
+        if !allow.contains(&entry) {
+            allow.push(entry);
+        }
+    }
     for preset in toolchains {
         for cmd in preset.commands() {
             let entry = format!("command({cmd})");
@@ -821,6 +826,12 @@ pub fn build_agy_worktree_edit_settings_json_with_toolchains(
         "command(xcrun env)".to_string(),
         "command(xcrun devicectl)".to_string(),
         "command(rm -rf)".to_string(),
+        "command(find -exec)".to_string(),
+        "command(find -execdir)".to_string(),
+        "command(find -ok)".to_string(),
+        "command(find -okdir)".to_string(),
+        "command(find -delete)".to_string(),
+        "command(find -fprint)".to_string(),
         "read_url(*)".to_string(),
         "execute_url(*)".to_string(),
         "download_url(*)".to_string(),
@@ -1117,6 +1128,9 @@ impl AgyDriver {
                 args.push(target_str.clone());
                 env_overrides.insert("CARGO_TARGET_DIR".to_string(), target_str);
             }
+            if let Some(ref lease_env) = req.lease_env {
+                lease_env.apply_to_env(&mut env_overrides);
+            }
         }
 
         let sid = req.session_id.trim();
@@ -1155,6 +1169,7 @@ impl AgyDriver {
             cwd: req.cwd.clone(),
             stdin_prompt: String::new(),
             env_overrides,
+            nice_level: req.nice_level,
         })
     }
 }
@@ -1288,22 +1303,83 @@ fn build_agy_settings_for_request(req: &DriverTurnRequest) -> String {
             build_agy_read_only_settings_json_with_git_dir(&req.cwd, git_common_dir.as_deref())
         }
         PermissionProfile::WorktreeEdit => {
-            let extra_rw: Vec<&Path> = req.cargo_target_dir.as_deref().into_iter().collect();
+            let mut extra_rw_owned: Vec<PathBuf> = Vec::new();
+            if let Some(ref target_dir) = req.cargo_target_dir {
+                extra_rw_owned.push(target_dir.clone());
+            }
+            let mut read_only_owned: Vec<PathBuf> = Vec::new();
+            if let Some(ref lease) = req.lease_env {
+                push_path_with_canonical(&mut read_only_owned, &lease.shim_dir);
+                push_path_with_canonical(&mut read_only_owned, &lease.bridge_bin);
+                if let Some(ref sock) = lease.lease_sock {
+                    push_socket_path_with_canonical_parent(&mut extra_rw_owned, sock);
+                }
+            }
+            let extra_rw: Vec<&Path> = extra_rw_owned.iter().map(PathBuf::as_path).collect();
+            let read_only_paths: Vec<&Path> =
+                read_only_owned.iter().map(PathBuf::as_path).collect();
             let toolchains = if req.toolchains.is_empty() {
                 DEFAULT_FALLBACK_TOOLCHAINS
             } else {
                 req.toolchains.as_slice()
             };
-            build_agy_worktree_edit_settings_json_with_toolchains(
+            let settings = build_agy_worktree_edit_settings_json_with_toolchains(
                 &req.cwd,
                 git_common_dir.as_deref(),
                 req.allow_approval_gated_merge,
                 &extra_rw,
                 toolchains,
                 &req.extra_allowed_commands,
-            )
+            );
+            add_agy_read_only_dirs(settings, &read_only_paths)
         }
     }
+}
+
+fn push_unique_path(dest: &mut Vec<PathBuf>, path: PathBuf) {
+    if !dest.iter().any(|existing| existing == &path) {
+        dest.push(path);
+    }
+}
+
+fn push_path_with_canonical(dest: &mut Vec<PathBuf>, path: &Path) {
+    push_unique_path(dest, path.to_path_buf());
+    if let Ok(canon) = std::fs::canonicalize(path) {
+        push_unique_path(dest, canon);
+    }
+}
+
+fn push_socket_path_with_canonical_parent(dest: &mut Vec<PathBuf>, sock: &Path) {
+    push_unique_path(dest, sock.to_path_buf());
+    if let (Some(parent), Some(name)) = (sock.parent(), sock.file_name())
+        && let Ok(canon_parent) = std::fs::canonicalize(parent)
+    {
+        push_unique_path(dest, canon_parent.join(name));
+    }
+}
+
+/// Appends read-only `read_file(<dir>)` allow rules without granting write access so sandboxed
+/// turns can invoke transparent build-lease shims without modifying them.
+fn add_agy_read_only_dirs(settings_json: String, extra_ro_dirs: &[&Path]) -> String {
+    if extra_ro_dirs.is_empty() {
+        return settings_json;
+    }
+    let Ok(mut val) = serde_json::from_str::<Value>(&settings_json) else {
+        return settings_json;
+    };
+    if let Some(allow) = val
+        .get_mut("permissions")
+        .and_then(|p| p.get_mut("allow"))
+        .and_then(Value::as_array_mut)
+    {
+        for dir in extra_ro_dirs {
+            let rule = Value::String(format!("read_file({})", dir.to_string_lossy()));
+            if !allow.contains(&rule) {
+                allow.push(rule);
+            }
+        }
+    }
+    val.to_string()
 }
 
 impl AgyDriver {
@@ -1920,19 +1996,25 @@ pub async fn execute_command_spec(
     execute_command_spec_with_hooks(spec, timeout_secs, &TurnHooks::default()).await
 }
 
-/// [`execute_command_spec`] plus live hooks: each stdout line is forwarded to
-/// `hooks.stdout_lines`, and when `hooks.cancel` flips to `true` the process group gets SIGTERM,
-/// then SIGKILL after a short grace period, and the call returns [`DriverError::Cancelled`].
-///
-/// # Errors
-/// Returns [`DriverError::Io`], [`DriverError::TimedOut`], [`DriverError::Cancelled`], or
-/// [`DriverError::NonZeroExit`].
-pub async fn execute_command_spec_with_hooks(
-    spec: &CommandSpec,
-    timeout_secs: u64,
-    hooks: &TurnHooks,
-) -> Result<String, DriverError> {
+#[cfg(unix)]
+const UNIX_NICE_BIN: &str = "/usr/bin/nice";
+
+fn build_spawn_command(spec: &CommandSpec) -> Command {
+    #[cfg(unix)]
+    let mut cmd = if let Some(level) = spec.nice_level.filter(|&n| n > 0)
+        && Path::new(UNIX_NICE_BIN).is_file()
+    {
+        let mut c = Command::new(UNIX_NICE_BIN);
+        c.arg("-n")
+            .arg(level.min(20).to_string())
+            .arg(&spec.program);
+        c
+    } else {
+        Command::new(&spec.program)
+    };
+    #[cfg(not(unix))]
     let mut cmd = Command::new(&spec.program);
+
     configure_sanitized_env(&mut cmd);
     for (k, v) in &spec.env_overrides {
         cmd.env(k, v);
@@ -1947,6 +2029,22 @@ pub async fn execute_command_spec_with_hooks(
     {
         cmd.process_group(0);
     }
+    cmd
+}
+
+/// [`execute_command_spec`] plus live hooks: each stdout line is forwarded to
+/// `hooks.stdout_lines`, and when `hooks.cancel` flips to `true` the process group gets SIGTERM,
+/// then SIGKILL after a short grace period, and the call returns [`DriverError::Cancelled`].
+///
+/// # Errors
+/// Returns [`DriverError::Io`], [`DriverError::TimedOut`], [`DriverError::Cancelled`], or
+/// [`DriverError::NonZeroExit`].
+pub async fn execute_command_spec_with_hooks(
+    spec: &CommandSpec,
+    timeout_secs: u64,
+    hooks: &TurnHooks,
+) -> Result<String, DriverError> {
+    let mut cmd = build_spawn_command(spec);
 
     let mut child = cmd.spawn().map_err(|source| DriverError::Io {
         context: format!("spawn '{}'", spec.program.display()),
@@ -2203,6 +2301,7 @@ mod exit_error_tests {
             cwd: std::env::temp_dir(),
             stdin_prompt: String::new(),
             env_overrides: std::collections::BTreeMap::new(),
+            nice_level: None,
         };
         let err = execute_command_spec(&spec, 30).await.err();
         assert!(
@@ -2341,6 +2440,138 @@ mod allowlist_tests {
         assert!(DEFAULT_CLAUDE_WORKTREE_EDIT_TOOLS.contains(&"Bash(git merge:*)"));
         assert!(DEFAULT_CLAUDE_WORKTREE_EDIT_TOOLS.contains(&"Bash(git grep:*)"));
     }
+
+    #[test]
+    fn core_read_only_commands_match_across_claude_and_agy_profiles() {
+        use crate::config::{
+            CLAUDE_WORKTREE_EDIT_CORE_TOOLS, DEFAULT_CLAUDE_READ_REVIEW_TOOLS,
+            DEFAULT_CLAUDE_WORKTREE_EDIT_TOOLS,
+        };
+
+        let cwd = std::path::PathBuf::from("/tmp/bridge-ro-parity-test");
+        let ro_json = super::build_agy_read_only_settings_json(&cwd);
+        let edit_json =
+            super::build_agy_worktree_edit_settings_json_with_options(&cwd, None, false);
+
+        for cmd in bridge_core::CORE_READ_ONLY_COMMANDS {
+            let bash_rule = format!("Bash({cmd}:*)");
+            assert!(
+                DEFAULT_CLAUDE_READ_REVIEW_TOOLS.contains(&bash_rule.as_str()),
+                "missing {bash_rule} in DEFAULT_CLAUDE_READ_REVIEW_TOOLS"
+            );
+            assert!(
+                CLAUDE_WORKTREE_EDIT_CORE_TOOLS.contains(&bash_rule.as_str()),
+                "missing {bash_rule} in CLAUDE_WORKTREE_EDIT_CORE_TOOLS"
+            );
+            assert!(
+                DEFAULT_CLAUDE_WORKTREE_EDIT_TOOLS.contains(&bash_rule.as_str()),
+                "missing {bash_rule} in DEFAULT_CLAUDE_WORKTREE_EDIT_TOOLS"
+            );
+            let agy_rule = format!("command({cmd})");
+            let rtk_rule = format!("command(rtk {cmd})");
+            assert!(
+                ro_json.contains(&agy_rule) && ro_json.contains(&rtk_rule),
+                "missing {agy_rule} or {rtk_rule} in agy read-only settings"
+            );
+            assert!(
+                edit_json.contains(&agy_rule) && edit_json.contains(&rtk_rule),
+                "missing {agy_rule} or {rtk_rule} in agy worktree_edit settings"
+            );
+        }
+
+        // `find` is allowed in WorktreeEdit with destructive/exec flags hard-denied.
+        assert!(CLAUDE_WORKTREE_EDIT_CORE_TOOLS.contains(&"Bash(find:*)"));
+        assert!(super::CLAUDE_WORKTREE_EDIT_DISALLOWED_TOOLS.contains(&"Bash(find *-exec*)"));
+        assert!(super::CLAUDE_WORKTREE_EDIT_DISALLOWED_TOOLS.contains(&"Bash(find *-delete*)"));
+        assert!(super::CLAUDE_READ_ONLY_DISALLOWED_TOOLS.contains(&"Bash(sort *-o*)"));
+        assert!(edit_json.contains("command(find -exec)"));
+        assert!(edit_json.contains("command(find -delete)"));
+        assert!(ro_json.contains("command(sort -o)"));
+    }
+
+    #[test]
+    fn agy_settings_for_worktree_edit_grants_read_only_access_to_lease_shim_dir() {
+        use bridge_core::PermissionProfile;
+        use std::path::PathBuf;
+        use uuid::Uuid;
+
+        use crate::lease_shims::TurnLeaseEnv;
+
+        use super::{DriverTurnRequest, TurnHooks, build_agy_settings_for_request};
+
+        let tmp = std::env::temp_dir().join(format!("bridge-agy-lease-test-{}", Uuid::new_v4()));
+        let real_dir = tmp.join("real-bin");
+        let link_dir = tmp.join("link-bin");
+        let shim_dir = tmp.join("lease-shims");
+        std::fs::create_dir_all(&real_dir).ok();
+        std::fs::create_dir_all(&link_dir).ok();
+        std::fs::create_dir_all(&shim_dir).ok();
+        let real_bridge = real_dir.join("bridge");
+        let _ = std::fs::write(&real_bridge, "#!/bin/sh\n");
+        let bridge_bin = link_dir.join("bridge");
+        #[cfg(unix)]
+        let _ = std::os::unix::fs::symlink(&real_bridge, &bridge_bin);
+        #[cfg(not(unix))]
+        let _ = std::fs::write(&bridge_bin, "");
+        let lease_sock = tmp.join("lease.sock");
+
+        let req = DriverTurnRequest {
+            agent_id: "agent-1".to_string(),
+            run_id: "drun-shim".to_string(),
+            project_slug: "demo".to_string(),
+            scope_key: "thread:shim".to_string(),
+            reply_channel: "thread:shim".to_string(),
+            cwd: PathBuf::from("/tmp/demo-wt"),
+            permission_profile: PermissionProfile::WorktreeEdit,
+            allow_approval_gated_merge: false,
+            hub_url: "http://127.0.0.1:7777".to_string(),
+            bridge_token: "tok".to_string(),
+            session_id: String::new(),
+            resume_existing: false,
+            prompt: "build".to_string(),
+            timeout_secs: 60,
+            model: None,
+            effort: None,
+            allowed_tools: Vec::new(),
+            toolchains: Vec::new(),
+            extra_allowed_commands: Vec::new(),
+            extra_args: Vec::new(),
+            cargo_target_dir: None,
+            nice_level: Some(10),
+            lease_env: Some(TurnLeaseEnv {
+                shim_dir: shim_dir.clone(),
+                hub_url: "http://127.0.0.1:7777".to_string(),
+                lease_token: "blt_abc".to_string(),
+                project_slug: "demo".to_string(),
+                agent_id: "agent-1".to_string(),
+                bridge_bin: bridge_bin.clone(),
+                lease_sock: Some(lease_sock.clone()),
+            }),
+            hooks: TurnHooks::default(),
+        };
+        let settings = build_agy_settings_for_request(&req);
+        let parsed: serde_json::Value = serde_json::from_str(&settings).unwrap_or_default();
+        let allow: Vec<&str> = parsed["permissions"]["allow"]
+            .as_array()
+            .map_or_default(|items| items.iter().filter_map(serde_json::Value::as_str).collect());
+        let deny: Vec<&str> = parsed["permissions"]["deny"]
+            .as_array()
+            .map_or_default(|items| items.iter().filter_map(serde_json::Value::as_str).collect());
+
+        assert!(allow.contains(&format!("read_file({})", shim_dir.display()).as_str()));
+        assert!(!allow.contains(&format!("write_file({})", shim_dir.display()).as_str()));
+        assert!(allow.contains(&format!("read_file({})", bridge_bin.display()).as_str()));
+        assert!(!allow.contains(&format!("write_file({})", bridge_bin.display()).as_str()));
+        if let Ok(canon_bridge) = std::fs::canonicalize(&bridge_bin) {
+            assert!(allow.contains(&format!("read_file({})", canon_bridge.display()).as_str()));
+            assert!(!allow.contains(&format!("write_file({})", canon_bridge.display()).as_str()));
+        }
+        assert!(allow.contains(&format!("read_file({})", lease_sock.display()).as_str()));
+        assert!(allow.contains(&format!("write_file({})", lease_sock.display()).as_str()));
+        assert!(deny.contains(&"read_url(*)"));
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
 }
 
 #[cfg(all(test, unix))]
@@ -2401,6 +2632,8 @@ mod claude_cost_tests {
             extra_allowed_commands: Vec::new(),
             extra_args: Vec::new(),
             cargo_target_dir: None,
+            nice_level: None,
+            lease_env: None,
             hooks: TurnHooks {
                 stdout_lines: Some(lines),
                 ..TurnHooks::default()

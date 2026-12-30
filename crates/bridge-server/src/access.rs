@@ -206,6 +206,15 @@ pub const ROUTE_ACCESS: &[(Method, &str, MemberAccess)] = &[
     (Method::POST, "/api/projects/{slug}/task-sync", OwnerOnly),
     (Method::POST, "/api/projects/{slug}/task-sync/reset", OwnerOnly),
 
+    // Hub build-lease pool. Only the hub owner and their local agents use host build capacity;
+    // invited remote members cannot view or hijack the build queue.
+    (Method::GET, "/api/leases", OwnerOnly),
+    (Method::POST, "/api/leases/acquire", OwnerOnly),
+    (Method::GET, "/api/leases/{id}/wait", OwnerOnly),
+    (Method::POST, "/api/leases/{id}/heartbeat", OwnerOnly),
+    (Method::DELETE, "/api/leases/{id}", OwnerOnly),
+    (Method::POST, "/api/leases/turn-token", OwnerOnly),
+
     // Verification and autopilots. Verifying runs the commit's own code on the hub machine,
     // unsandboxed. Autopilots start agents, which is delegation.
     (Method::GET, "/api/verifications", MemberProjects(Viewer)),
@@ -223,6 +232,12 @@ pub const ROUTE_ACCESS: &[(Method, &str, MemberAccess)] = &[
     (Method::GET, "/api/runs/{id}", Project(Run, Contributor)),
     (Method::POST, "/api/runs/{id}/cancel", OwnerOnly),
     (Method::POST, "/api/runs/{id}/steer", OwnerOnly),
+
+    // Cross-model subagents. Spawning and cancelling subagents steers the owner's orchestrator
+    // and local dispatchers, so subagent state stays strictly with the hub owner.
+    (Method::GET, "/api/subagents", OwnerOnly),
+    (Method::GET, "/api/subagents/{id}", OwnerOnly),
+    (Method::POST, "/api/subagents/{id}/cancel", OwnerOnly),
 
     // Dispatcher. A member runs `bridge dispatch` for their own agents, so what it needs is open
     // to contributors and each handler holds them to those agents. Settings, pause, the queue and

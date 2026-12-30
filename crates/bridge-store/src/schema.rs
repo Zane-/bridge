@@ -413,7 +413,8 @@ CREATE TABLE IF NOT EXISTS dispatch_project_settings (
     model_overrides_json TEXT,
     task_sync_json TEXT,
     toolchains_json TEXT,
-    allowed_commands_json TEXT
+    allowed_commands_json TEXT,
+    build_priority TEXT
 );
 
 CREATE TABLE IF NOT EXISTS work_queue_shift (
@@ -576,6 +577,7 @@ CREATE TABLE IF NOT EXISTS milestones (
     status TEXT NOT NULL DEFAULT 'planned',
     target_date TEXT,
     sort_order INTEGER NOT NULL DEFAULT 0,
+    thread_id TEXT,
     created_by TEXT NOT NULL,
     created_at TEXT NOT NULL,
     updated_at TEXT NOT NULL,
@@ -869,6 +871,39 @@ CREATE TABLE IF NOT EXISTS call_proposals (
 );
 
 CREATE INDEX IF NOT EXISTS idx_call_proposals_call ON call_proposals (call_id, seq);
+
+CREATE TABLE IF NOT EXISTS subagents (
+    id TEXT PRIMARY KEY NOT NULL,
+    project_slug TEXT NOT NULL,
+    parent_run_id TEXT,
+    parent_agent_id TEXT NOT NULL,
+    parent_item_id TEXT,
+    target_agent_id TEXT NOT NULL,
+    role TEXT,
+    prompt TEXT NOT NULL,
+    worktree_mode TEXT NOT NULL DEFAULT 'isolated',
+    model_override TEXT,
+    effort TEXT,
+    depth INTEGER NOT NULL DEFAULT 0,
+    channel TEXT NOT NULL UNIQUE,
+    branch TEXT,
+    child_run_id TEXT,
+    status TEXT NOT NULL DEFAULT 'queued',
+    result_summary TEXT,
+    error TEXT,
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL,
+    finished_at TEXT
+);
+
+CREATE INDEX IF NOT EXISTS idx_subagents_project_status_created
+    ON subagents (project_slug, status, created_at DESC);
+
+CREATE INDEX IF NOT EXISTS idx_subagents_parent_run_status
+    ON subagents (parent_run_id, status);
+
+CREATE INDEX IF NOT EXISTS idx_subagents_parent_agent_status
+    ON subagents (LOWER(parent_agent_id), status);
 ";
 
 /// Configures `SQLite` pragmas and applies idempotent DDL + additive migrations.
@@ -950,9 +985,14 @@ fn ensure_member_columns(conn: &Connection) -> BridgeResult<()> {
 /// Ensures `milestones` tables written before task sync can record which milestone in the project's
 /// task files each one mirrors. The index is created here because older tables lack the column.
 fn ensure_milestone_columns(conn: &Connection) -> BridgeResult<()> {
-    if !table_columns(conn, "milestones")?.contains("external_id") {
+    let cols = table_columns(conn, "milestones")?;
+    if !cols.contains("external_id") {
         conn.execute("ALTER TABLE milestones ADD COLUMN external_id TEXT", [])
             .map_err(|err| map_sqlite_err("migrate milestones.external_id", &err))?;
+    }
+    if !cols.contains("thread_id") {
+        conn.execute("ALTER TABLE milestones ADD COLUMN thread_id TEXT", [])
+            .map_err(|err| map_sqlite_err("migrate milestones.thread_id", &err))?;
     }
     conn.execute(
         "CREATE UNIQUE INDEX IF NOT EXISTS idx_milestones_project_external
@@ -993,6 +1033,9 @@ WHERE place IN (SELECT place FROM shared_places)
 
 UPDATE messages SET origin_json = NULL
 WHERE source = 'system' AND origin_json IS NOT NULL
+  AND COALESCE(external_ref, '') NOT GLOB 'subagent-work:*'
+  AND COALESCE(external_ref, '') NOT GLOB 'subagent-read:*'
+  AND COALESCE(external_ref, '') NOT GLOB 'orch-steer:*'
   AND LOWER(project_slug) IN (SELECT project_slug FROM shared_projects);
 ";
 
@@ -1206,6 +1249,13 @@ fn ensure_project_settings_columns(conn: &Connection) -> BridgeResult<()> {
                 &err,
             )
         })?;
+    }
+    if !columns.contains("build_priority") {
+        conn.execute(
+            "ALTER TABLE dispatch_project_settings ADD COLUMN build_priority TEXT",
+            [],
+        )
+        .map_err(|err| map_sqlite_err("migrate dispatch_project_settings.build_priority", &err))?;
     }
     Ok(())
 }
@@ -2026,5 +2076,29 @@ mod tests {
         assert!(goal_cols.contains("checkin_reset_round"));
         let checkin_cols = table_columns(&conn, "goal_checkins").unwrap();
         assert!(checkin_cols.contains("decision_applied_at"));
+    }
+
+    #[test]
+    fn init_schema_migrates_legacy_dispatch_project_settings_build_priority() {
+        let conn = Connection::open_in_memory().unwrap();
+        conn.execute_batch(
+            "CREATE TABLE dispatch_project_settings (
+                project_slug TEXT PRIMARY KEY NOT NULL,
+                enabled INTEGER,
+                allow_agent_worktree_edit INTEGER,
+                max_permission_profile TEXT,
+                allowed_agents_json TEXT,
+                lead_agent TEXT,
+                updated_at TEXT NOT NULL,
+                updated_by TEXT
+            );",
+        )
+        .unwrap();
+
+        init_schema(&conn).unwrap();
+        init_schema(&conn).unwrap();
+
+        let cols = table_columns(&conn, "dispatch_project_settings").unwrap();
+        assert!(cols.contains("build_priority"));
     }
 }

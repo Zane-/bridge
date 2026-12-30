@@ -10,26 +10,26 @@ use async_trait::async_trait;
 use bridge_core::{
     AcquireLock, ActingSession, ActiveWaiter, AgentActivity, AgentDispatchSettings, AgentPresence,
     AgentRunStats, ApplyTaskExport, ApprovalFilter, ApprovalRequest, AttachmentMeta,
-    AttachmentStorageUsage, BridgeError, BridgeResult, BridgeStore, Call, CallLine, ChatSearchHit,
-    ChatSearchQuery, ClaimDispatch, ClaimDispatchOutcome, ClaimItem, CloseHandout,
+    AttachmentStorageUsage, BridgeError, BridgeResult, BridgeStore, Call, CallLine, CallProposal,
+    ChatSearchHit, ChatSearchQuery, ClaimDispatch, ClaimDispatchOutcome, ClaimItem, CloseHandout,
     CompleteDispatchRun, CreateApproval, CreateAttachment, CreateInvite, CreateItem,
     CreateMilestone, CreateThread, CreateToken, CreatedInvite, CreatedToken,
     DEFAULT_MAX_ATTACHMENT_STORAGE_BYTES, DEFAULT_TYPING_TTL_SECS, DEFAULT_WAITER_GRACE_SECS,
     DecideApproval, DelegationGrant, DispatchControl, DispatchRouteFilter, DispatchRun,
     DispatchRunFilter, ForumThread, HandOutTask, HeardLine, HubEvent, ItemFilter,
     MAX_TYPING_STATUS_LEN, MAX_TYPING_TTL_SECS, MaskCredentials, Member, MemberRole,
-    MemberWorkGrant, Message, MessageReadEvent, MessageSource, Milestone, NotificationPreferences,
-    Origin, ParticipantKind, PostMessage, Project, ProjectChannel, ProjectDispatchSettings,
-    ProjectDispatchSettingsPatch, ProjectInvite, ProjectMembership, PushDevice, ReadMessagesFilter,
-    RedeemInvite, RedeemedInvite, RegisterAgent, RegisterPushDevice, ReleaseItem, ReleaseLock,
-    ReleaseSeen, ReportNotStarted, ResourceLock, ReviewQueueFilter, ReviewRecord, RunEvent,
-    RunEventInput, SessionRoute, SessionState, SetTyping, Speech, SpeechCommand, SpeechReport,
-    SteerMode, StoredAttachment, StoredUserAvatar, SubmitReview, TaskSyncReport, TaskSyncState,
-    ThreadFilter, ThreadFollow, TokenRecord, TypingIndicator, UpdateDispatchRunWorkspace,
-    UpdateFinding, UpdateItem, UpdateMilestone, UpdateNotificationPreferences, UpdateThread,
-    UpsertProject, UpsertUserProfile, UserProfile, VendorStatus, WorkItem, WorkQueueAgentOptIn,
-    WorkQueueHandout, WorkQueueShift, is_expired, is_typed_by_person, mask_agent_text, masked,
-    now_rfc3339, now_utc, rfc3339_after_secs_from,
+    MemberWorkGrant, Message, MessageReadEvent, MessageSource, Milestone, NewProposal,
+    NotificationPreferences, Origin, ParticipantKind, PostMessage, Project, ProjectChannel,
+    ProjectDispatchSettings, ProjectDispatchSettingsPatch, ProjectInvite, ProjectMembership,
+    ProposalChange, PushDevice, ReadMessagesFilter, RedeemInvite, RedeemedInvite, RegisterAgent,
+    RegisterPushDevice, ReleaseItem, ReleaseLock, ReleaseSeen, ReportNotStarted, ResourceLock,
+    ReviewQueueFilter, ReviewRecord, RunEvent, RunEventInput, SessionRoute, SessionState,
+    SetTyping, Speech, SpeechCommand, SpeechReport, SteerMode, StoredAttachment, StoredUserAvatar,
+    SubmitReview, TaskSyncReport, TaskSyncState, ThreadFilter, ThreadFollow, TokenRecord,
+    TypingIndicator, UpdateDispatchRunWorkspace, UpdateFinding, UpdateItem, UpdateMilestone,
+    UpdateNotificationPreferences, UpdateThread, UpsertProject, UpsertUserProfile, UserProfile,
+    VendorStatus, WorkItem, WorkQueueAgentOptIn, WorkQueueHandout, WorkQueueShift, is_expired,
+    is_typed_by_person, mask_agent_text, masked, now_rfc3339, now_utc, rfc3339_after_secs_from,
 };
 use rusqlite::Connection;
 use tokio::sync::broadcast;
@@ -42,8 +42,8 @@ use crate::voice_health::VoiceHealth;
 use crate::{
     approvals, attachments, autopilots, calls, claim_guards, delegation, dispatch, files, findings,
     goal_checkins, goals, invites, items, locks, members, messages, milestones, not_started,
-    notifications, origin, profiles, projects, releases, reviews, runs, schema, search, skills,
-    task_sync, threads, tokens, transcript, verifications, work_queue,
+    notifications, origin, profiles, projects, proposals, releases, reviews, runs, schema, search,
+    skills, task_sync, threads, tokens, transcript, verifications, work_queue,
 };
 
 /// Broadcast channel capacity for live [`HubEvent`] notifications.
@@ -307,6 +307,16 @@ impl SqliteStore {
         call
     }
 
+    /// Fills in a call's health and, after a change, sends the call. Run it while the database
+    /// connection is held, so that an older state of a call is never sent after a newer one.
+    fn show_call(&self, call: Call, changed: bool) -> Call {
+        let call = self.with_health(call);
+        if changed {
+            self.emit(HubEvent::CallUpdated(call.clone()));
+        }
+        call
+    }
+
     /// Sends every running call again, after what they all show has changed.
     fn publish_call_health(&self) {
         // No runtime means the hub is going away, and nobody is left to tell.
@@ -316,12 +326,10 @@ impl SqliteStore {
         let store = self.clone();
         runtime.spawn(async move {
             let this = store.clone();
-            // The connection stays held while sending, and each call is read as it is now, so a
-            // later change is never overtaken by an earlier one.
             let sent = store
                 .with_conn(move |conn| {
                     for call in calls::list_calls(conn, None, true, u32::MAX)? {
-                        this.emit(HubEvent::CallUpdated(this.with_health(call)));
+                        this.show_call(call, true);
                     }
                     Ok(())
                 })
@@ -383,14 +391,12 @@ impl BridgeStore for SqliteStore {
             title.to_string(),
             started_by.to_string(),
         );
-        let (call, new) = self
-            .with_conn(move |conn| calls::start_call(conn, &slug, &title, &by))
-            .await?;
-        let call = self.with_health(call);
-        if new {
-            self.emit(HubEvent::CallUpdated(call.clone()));
-        }
-        Ok((call, new))
+        let this = self.clone();
+        self.with_conn(move |conn| {
+            let (call, new) = calls::start_call(conn, &slug, &title, &by)?;
+            Ok((this.show_call(call, new), new))
+        })
+        .await
     }
 
     async fn get_call(&self, id: &str) -> BridgeResult<Option<Call>> {
@@ -419,12 +425,12 @@ impl BridgeStore for SqliteStore {
 
     async fn join_call(&self, id: &str, handle: &str, kind: ParticipantKind) -> BridgeResult<Call> {
         let (id, handle) = (id.to_string(), handle.to_string());
-        let call = self
-            .with_conn(move |conn| calls::join_call(conn, &id, &handle, kind))
-            .await?;
-        let call = self.with_health(call);
-        self.emit(HubEvent::CallUpdated(call.clone()));
-        Ok(call)
+        let this = self.clone();
+        self.with_conn(move |conn| {
+            let call = calls::join_call(conn, &id, &handle, kind)?;
+            Ok(this.show_call(call, true))
+        })
+        .await
     }
 
     async fn leave_call(
@@ -434,37 +440,29 @@ impl BridgeStore for SqliteStore {
         kind: ParticipantKind,
     ) -> BridgeResult<Call> {
         let (id, handle) = (id.to_string(), handle.to_string());
-        let speech = self.speech.clone();
-        let (call, changed) = self
-            .with_conn(move |conn| {
-                let (call, changed) = calls::leave_call(conn, &id, &handle, kind)?;
-                // Sent while the connection is held, so a stop never overtakes its `speak`.
-                if changed
-                    && kind == ParticipantKind::Agent
-                    && let Err(error) = transcript::stop_speeches(conn, &speech, &call.id, &handle)
-                {
-                    warn!(%error, "could not stop an agent's speech");
-                }
-                Ok((call, changed))
-            })
-            .await?;
-        let call = self.with_health(call);
-        if changed {
-            self.emit(HubEvent::CallUpdated(call.clone()));
-        }
-        Ok(call)
+        let (this, speech) = (self.clone(), self.speech.clone());
+        self.with_conn(move |conn| {
+            let (call, changed) = calls::leave_call(conn, &id, &handle, kind)?;
+            // Sent while the connection is held, so a stop never overtakes its `speak`.
+            if changed
+                && kind == ParticipantKind::Agent
+                && let Err(error) = transcript::stop_speeches(conn, &speech, &call.id, &handle)
+            {
+                warn!(%error, "could not stop an agent's speech");
+            }
+            Ok(this.show_call(call, changed))
+        })
+        .await
     }
 
     async fn end_call(&self, id: &str, ended_by: &str) -> BridgeResult<Call> {
         let (id, by) = (id.to_string(), ended_by.to_string());
-        let (call, changed) = self
-            .with_conn(move |conn| calls::end_call(conn, &id, &by))
-            .await?;
-        let call = self.with_health(call);
-        if changed {
-            self.emit(HubEvent::CallUpdated(call.clone()));
-        }
-        Ok(call)
+        let this = self.clone();
+        self.with_conn(move |conn| {
+            let (call, changed) = calls::end_call(conn, &id, &by)?;
+            Ok(this.show_call(call, changed))
+        })
+        .await
     }
 
     async fn heard_call_line(
@@ -534,13 +532,63 @@ impl BridgeStore for SqliteStore {
     async fn report_voice_status(&self, call_id: &str, status: VendorStatus) -> BridgeResult<()> {
         let (id, this) = (call_id.to_string(), self.clone());
         self.with_conn(move |conn| {
-            let call = calls::require_active_call(conn, &id)?;
-            if this.voice_health().report(&call.id, status) {
-                this.emit(HubEvent::CallUpdated(this.with_health(call)));
+            let mut call = calls::require_active_call(conn, &id)?;
+            // One lock for both, so the worker cannot go between taking the report and showing it.
+            let changed = {
+                let mut health = this.voice_health();
+                let changed = health.report(&call.id, status);
+                health.annotate(&mut call);
+                changed
+            };
+            if changed {
+                this.emit(HubEvent::CallUpdated(call));
             }
             Ok(())
         })
         .await
+    }
+
+    async fn add_call_proposal(
+        &self,
+        call_id: &str,
+        proposal: NewProposal,
+    ) -> BridgeResult<CallProposal> {
+        let id = call_id.to_string();
+        let proposal = self
+            .with_conn(move |conn| proposals::add_proposal(conn, &id, &proposal))
+            .await?;
+        self.emit(HubEvent::ProposalUpdated(proposal.clone()));
+        Ok(proposal)
+    }
+
+    async fn list_call_proposals(&self, call_id: &str) -> BridgeResult<Vec<CallProposal>> {
+        let id = call_id.to_string();
+        self.with_conn(move |conn| proposals::list_proposals(conn, &id))
+            .await
+    }
+
+    async fn change_call_proposal(
+        &self,
+        call_id: &str,
+        proposal_id: &str,
+        version: i64,
+        actor: &str,
+        change: ProposalChange,
+    ) -> BridgeResult<CallProposal> {
+        let (call, id) = (call_id.to_string(), proposal_id.to_string());
+        let actor = actor.to_string();
+        let changed = self
+            .with_conn(move |conn| {
+                proposals::change_proposal(conn, &call, &id, version, &actor, change)
+            })
+            .await?;
+        if changed.changed {
+            self.emit(HubEvent::ProposalUpdated(changed.proposal.clone()));
+        }
+        if let Some(item) = changed.filed {
+            self.emit(HubEvent::ItemUpdated(item));
+        }
+        Ok(changed.proposal)
     }
 
     async fn upsert_project(&self, input: UpsertProject) -> BridgeResult<Project> {

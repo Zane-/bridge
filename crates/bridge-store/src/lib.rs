@@ -25,6 +25,7 @@ mod notifications;
 mod origin;
 mod profiles;
 mod projects;
+mod proposals;
 mod releases;
 mod reviews;
 mod runs;

@@ -14,6 +14,158 @@ pub const MAX_UTTERANCE_ID_CHARS: usize = 128;
 /// How long after a call ends the last words of its speakers are still taken.
 pub const LATE_LINE_SECS: i64 = 30;
 
+/// Longest proposal title, in characters.
+pub const MAX_PROPOSAL_TITLE_CHARS: usize = 200;
+
+/// Longest proposal description, in characters.
+pub const MAX_PROPOSAL_DESCRIPTION_CHARS: usize = 8_000;
+
+/// Longest feedback on a proposal, in characters.
+pub const MAX_PROPOSAL_FEEDBACK_CHARS: usize = 2_000;
+
+/// Most undecided proposals one call holds, so an agent cannot flood it.
+pub const MAX_OPEN_PROPOSALS: usize = 50;
+
+/// What a proposal would file.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ProposalKind {
+    /// A task.
+    Task,
+    /// A bug.
+    Bug,
+}
+
+impl ProposalKind {
+    /// The stored and serialized name.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Task => "task",
+            Self::Bug => "bug",
+        }
+    }
+}
+
+/// Where a proposal stands.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ProposalState {
+    /// Waiting for a person to decide.
+    Proposed,
+    /// A person asked its agent for changes. It can still be decided.
+    Revising,
+    /// Filed as a work item.
+    Approved,
+    /// Turned down.
+    Denied,
+}
+
+impl ProposalState {
+    /// The stored and serialized name.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Proposed => "proposed",
+            Self::Revising => "revising",
+            Self::Approved => "approved",
+            Self::Denied => "denied",
+        }
+    }
+
+    /// Whether a person has yet to decide.
+    #[must_use]
+    pub const fn is_open(self) -> bool {
+        matches!(self, Self::Proposed | Self::Revising)
+    }
+}
+
+/// A task or bug put forward in a call, filed only if a person approves it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CallProposal {
+    /// Proposal ID.
+    pub id: String,
+    /// Call it was proposed in.
+    pub call_id: String,
+    /// Owning project.
+    pub project_slug: String,
+    /// Task or bug.
+    pub kind: ProposalKind,
+    /// Title, with credentials masked.
+    pub title: String,
+    /// Description, with credentials masked.
+    pub description: String,
+    /// Handle of the person or agent who proposed it.
+    pub proposed_by: String,
+    /// Person or agent. Only an agent's proposal takes feedback.
+    pub proposed_by_kind: ParticipantKind,
+    /// Goes up with every change. A change names the version it was made against.
+    pub version: i64,
+    /// Where it stands.
+    pub state: ProposalState,
+    /// What a person asked its agent to change, until it is revised.
+    pub feedback: Option<String>,
+    /// Who asked.
+    pub feedback_by: Option<String>,
+    /// The work item filed on approval.
+    pub item_id: Option<String>,
+    /// Who approved or denied it.
+    pub decided_by: Option<String>,
+    /// RFC 3339 time it was proposed.
+    pub created_at: String,
+    /// RFC 3339 time of the latest change.
+    pub updated_at: String,
+}
+
+/// A proposal to add to a running call.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct NewProposal {
+    /// Task or bug.
+    pub kind: ProposalKind,
+    /// Title.
+    pub title: String,
+    /// Description.
+    pub description: String,
+    /// Who proposes it, from their sign-in.
+    pub proposed_by: String,
+    /// Person or agent.
+    pub proposed_by_kind: ParticipantKind,
+}
+
+/// A change to an undecided proposal. Every one names the version it was made against.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ProposalChange {
+    /// A person rewrites it. `None` leaves a field as it is.
+    Edit {
+        /// Task or bug.
+        kind: Option<ProposalKind>,
+        /// New title.
+        title: Option<String>,
+        /// New description.
+        description: Option<String>,
+    },
+    /// A person asks the agent that proposed it for changes.
+    Feedback {
+        /// What to change.
+        feedback: String,
+    },
+    /// The proposing agent posts a new version.
+    Revise {
+        /// The agent, from its sign-in.
+        agent_id: String,
+        /// Task or bug.
+        kind: Option<ProposalKind>,
+        /// New title.
+        title: Option<String>,
+        /// New description.
+        description: Option<String>,
+    },
+    /// A person approves it, which files a backlog item.
+    Approve,
+    /// A person turns it down.
+    Deny,
+}
+
 /// One line of a call's transcript, as stored and as sent live in a `caption`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CallLine {

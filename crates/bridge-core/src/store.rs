@@ -3244,6 +3244,40 @@ pub trait BridgeStore: Send + Sync {
         Ok(Vec::new())
     }
 
+    /// Adds a proposal to a running call, masked, and broadcasts
+    /// [`HubEvent::ProposalUpdated`].
+    async fn add_call_proposal(
+        &self,
+        call_id: &str,
+        proposal: crate::NewProposal,
+    ) -> BridgeResult<crate::CallProposal> {
+        let _ = (call_id, proposal);
+        Err(calls_unsupported())
+    }
+
+    /// A call's proposals in the order they were made.
+    async fn list_call_proposals(&self, call_id: &str) -> BridgeResult<Vec<crate::CallProposal>> {
+        let _ = call_id;
+        Ok(Vec::new())
+    }
+
+    /// Changes or decides a proposal as of `version`, the one the caller saw, on behalf of `actor`.
+    /// Approving files the work item in the same transaction. Approving an approved proposal, or
+    /// denying a denied one, returns it unchanged.
+    ///
+    /// The caller checks that a decision is a person's.
+    async fn change_call_proposal(
+        &self,
+        call_id: &str,
+        proposal_id: &str,
+        version: i64,
+        actor: &str,
+        change: crate::ProposalChange,
+    ) -> BridgeResult<crate::CallProposal> {
+        let _ = (call_id, proposal_id, version, actor, change);
+        Err(calls_unsupported())
+    }
+
     /// Subscribes to captions. They are kept off [`Self::subscribe`] so that a talkative call
     /// cannot crowd out other events, and nothing that wakes agents or mirrors messages ever sees
     /// them.

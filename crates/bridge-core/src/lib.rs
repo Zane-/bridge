@@ -179,8 +179,10 @@ pub use verify::{
     VerificationState, VerifySuite, is_full_commit_sha, normalize_verify_suites, tail_utf8,
 };
 pub use voice::{
-    Call, CallHealth, CallLine, CallParticipant, HeardLine, LATE_LINE_SECS, MAX_CALL_LINE_CHARS,
-    MAX_CALL_TITLE_CHARS, MAX_UTTERANCE_ID_CHARS, ParticipantKind, ServiceHealth, Speech,
+    Call, CallHealth, CallLine, CallParticipant, CallProposal, HeardLine, LATE_LINE_SECS,
+    MAX_CALL_LINE_CHARS, MAX_CALL_TITLE_CHARS, MAX_OPEN_PROPOSALS, MAX_PROPOSAL_DESCRIPTION_CHARS,
+    MAX_PROPOSAL_FEEDBACK_CHARS, MAX_PROPOSAL_TITLE_CHARS, MAX_UTTERANCE_ID_CHARS, NewProposal,
+    ParticipantKind, ProposalChange, ProposalKind, ProposalState, ServiceHealth, Speech,
     SpeechCommand, SpeechReport, SpeechState, VendorStatus,
 };
 pub use work_queue::{

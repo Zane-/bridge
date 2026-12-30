@@ -856,7 +856,9 @@ async fn a_call_shows_a_missing_worker_and_vendor_outages() -> Result<()> {
     assert_eq!(seen.len(), 5, "{seen:?}");
     assert_eq!(seen[..4], [fine.clone(), deaf.clone(), fine.clone(), deaf]);
 
-    // What a worker said before it left no longer holds.
+    // What a worker said before it left no longer holds, even if it only arrives now.
+    let (status, _) = post(&hub, &path, WORKER, json!({ "stt": "down", "tts": "ok" })).await?;
+    assert_eq!(status, StatusCode::NO_CONTENT);
     let _worker = listen(&hub, "/api/voice/worker/events", WORKER).await?;
     shows(&hub, &id, fine).await?;
 

@@ -37,6 +37,11 @@ impl VoiceHealth {
 
     /// Takes a report on a call's vendors. Returns whether it differs from the last one.
     pub(crate) fn report(&mut self, call_id: &str, status: VendorStatus) -> bool {
+        // A report that arrives after the last stream closed is from before the worker went.
+        // Kept, it would show as an outage of the next one.
+        if self.workers == 0 {
+            return false;
+        }
         let before = if status == VendorStatus::default() {
             self.vendors.remove(call_id)
         } else {

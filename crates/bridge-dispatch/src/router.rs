@@ -6,8 +6,8 @@ pub use bridge_core::extract_pr_numbers;
 use bridge_core::{
     AUTOPILOT_HEALTH_EXTERNAL_REF_PREFIX, AUTOPILOT_WORK_EXTERNAL_REF_PREFIX, ActiveWaiter,
     AgentRole, Message, MessageSource, ModelSelection, PermissionProfile, ProjectDispatchSettings,
-    SYSTEM_AUTHOR_ID, SessionRoute, SkillMode, TurnPhase, WAKEUP_EXTERNAL_REF_PREFIX,
-    WORK_QUEUE_EXTERNAL_REF_PREFIX, is_expired,
+    SENDTO_EXTERNAL_REF_PREFIX, SYSTEM_AUTHOR_ID, SessionRoute, SkillMode, ThreadWakeMode,
+    TurnPhase, WAKEUP_EXTERNAL_REF_PREFIX, WORK_QUEUE_EXTERNAL_REF_PREFIX, is_expired,
 };
 use jiff::Timestamp;
 
@@ -504,6 +504,20 @@ pub fn message_targets_agent(msg: &Message, agent: &AgentDispatchConfig) -> bool
 /// Evaluates provenance, self-trigger guard, project allow-list, target matching, and scope resolution.
 #[must_use]
 pub fn evaluate_trigger(msg: &Message, agent: &AgentDispatchConfig) -> TriggerDecision {
+    evaluate_trigger_with_wake_mode(msg, agent, ThreadWakeMode::DirectMentions)
+}
+
+/// Evaluates trigger eligibility with an optional per-thread [`ThreadWakeMode`].
+///
+/// In [`ThreadWakeMode::AllMessages`] mode, any trusted, non-quiet, non-system, non-`sendto:`
+/// message in the thread wakes `agent` even without an explicit `@mention` (still respecting
+/// self-authored exclusion, project allow-lists, and provenance checks).
+#[must_use]
+pub fn evaluate_trigger_with_wake_mode(
+    msg: &Message,
+    agent: &AgentDispatchConfig,
+    wake_mode: ThreadWakeMode,
+) -> TriggerDecision {
     if !is_trusted_source(msg.source) && !is_bridge_system_message(msg) {
         return TriggerDecision::Skip(SkipReason::UntrustedSource);
     }
@@ -520,7 +534,17 @@ pub fn evaluate_trigger(msg: &Message, agent: &AgentDispatchConfig) -> TriggerDe
     if !agent.allows_project(&msg.project_slug) {
         return TriggerDecision::Skip(SkipReason::ProjectNotAllowed);
     }
-    if !message_targets_agent(msg, agent) {
+    if msg.quiet {
+        return TriggerDecision::Skip(SkipReason::NotAddressed);
+    }
+    let wakes_via_all_messages = wake_mode == ThreadWakeMode::AllMessages
+        && msg.channel.trim().starts_with("thread:")
+        && msg.source != MessageSource::System
+        && !msg
+            .external_ref
+            .as_deref()
+            .is_some_and(|r| r.starts_with(SENDTO_EXTERNAL_REF_PREFIX));
+    if !message_targets_agent(msg, agent) && !wakes_via_all_messages {
         return TriggerDecision::Skip(SkipReason::NotAddressed);
     }
 

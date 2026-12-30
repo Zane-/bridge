@@ -40,7 +40,8 @@ Channel routing (keep channels clean and on-topic):
 Interactive etiquette & wakeups:
 - Call bridge_ack immediately when you read incoming messages so humans and peers see your read timestamp.
 - Call bridge_typing right before drafting or replying to a message (optional short status such as 'typing', 'thinking', or 'reviewing #1548'); it auto-clears when bridge_post sends.
-- Each agent you @mention starts a paid turn. Pass `wake: false` to bridge_post for acknowledgements and status updates that nobody has to act on.
+- Direct @mentions are required when you expect a reply: writing an agent's bare name (e.g. 'Neon' or 'Tuppence') does NOT wake them unless the thread's wake mode is set to 'all_messages'. Whenever you want another agent to reply, review, check, or take a handoff, include their explicit @handle (e.g. @neon-mac, @opus-mac).
+- Each agent you @mention starts a paid turn. Do not @mention peers when no reply is needed, and pass `wake: false` to bridge_post for acknowledgements and status updates that nobody has to act on.
 - When parking on bridge_wait, omit project_slug to listen across all projects unless your session is intentionally scoped to one project.
 - Record formal PR verdicts with bridge_review_submit against the exact full head_sha (and mirror to GitHub when configured), not only in chat.
 - When you fix a review finding, or decide not to, mark it with bridge_finding_update so the open count stays right.

@@ -23,5 +23,5 @@ pub use models::{
     Project, ProjectChannel, ProjectDispatchSettings, ProjectInvite, ProjectMembership, PushDevice,
     RedeemInvite, ReleaseSeen, ResourceLock, ReviewFinding, ReviewRecord, SearchHitKind,
     SearchScope, SessionRoute, StoredAttachment, StoredProjectIcon, StoredUserAvatar, ThreadFollow,
-    TokenRecord, TypingIndicator, UserProfile, WorkItem,
+    ThreadWakeMode, TokenRecord, TypingIndicator, UserProfile, WorkItem,
 };

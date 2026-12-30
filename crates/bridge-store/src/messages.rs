@@ -23,7 +23,7 @@ const THREAD_CHANNEL_PREFIX: &str = "thread:";
 
 const MESSAGE_COLUMNS: &str = "
     seq, project_slug, channel, author_id, author_display,
-    author_role, body, mentions_json, source, external_ref, created_at, pinned
+    author_role, body, mentions_json, source, external_ref, created_at, pinned, quiet
 ";
 
 /// Result of [`post_message`], including whether a new row was inserted and any updated thread.
@@ -77,6 +77,10 @@ fn row_to_message(row: &Row<'_>) -> BridgeResult<Message> {
         pinned: row
             .get::<_, i64>(11)
             .map_err(|err| map_sqlite_err("read messages.pinned", &err))?
+            != 0,
+        quiet: row
+            .get::<_, i64>(12)
+            .map_err(|err| map_sqlite_err("read messages.quiet", &err))?
             != 0,
         reads: Vec::new(),
         not_started: Vec::new(),
@@ -234,7 +238,7 @@ pub(crate) fn insert_session_message_in_tx(
     session_run_id: Option<&str>,
 ) -> BridgeResult<PostedMessageOutcome> {
     let raw_mentions = merge_mentions(&[&input.body], &input.mentions);
-    insert_in_tx(tx, input, &raw_mentions, session_run_id, None)
+    insert_in_tx(tx, input, &raw_mentions, session_run_id, None, false)
 }
 
 /// Who a posted message mentions.
@@ -255,7 +259,7 @@ pub(crate) fn insert_quoting_message_in_tx(
     authored_texts: &[&str],
 ) -> BridgeResult<PostedMessageOutcome> {
     let raw_mentions = merge_mentions(authored_texts, &input.mentions);
-    insert_in_tx(tx, input, &raw_mentions, None, None)
+    insert_in_tx(tx, input, &raw_mentions, None, None, false)
 }
 
 /// [`insert_message_in_tx`] for a hub message that an action by `actor` caused.
@@ -265,7 +269,7 @@ pub(crate) fn insert_caused_message_in_tx(
     actor: Option<&Origin>,
 ) -> BridgeResult<PostedMessageOutcome> {
     let raw_mentions = merge_mentions(&[&input.body], &input.mentions);
-    insert_in_tx(tx, input, &raw_mentions, None, actor)
+    insert_in_tx(tx, input, &raw_mentions, None, actor, false)
 }
 
 #[allow(clippy::too_many_lines)]
@@ -275,6 +279,7 @@ fn insert_in_tx(
     raw_mentions: &[String],
     session_run_id: Option<&str>,
     actor: Option<&Origin>,
+    quiet: bool,
 ) -> BridgeResult<PostedMessageOutcome> {
     let project_slug = require_non_empty("project_slug", &input.project_slug)?.to_string();
     let channel = require_non_empty("channel", &input.channel)?.to_string();
@@ -321,8 +326,8 @@ fn insert_in_tx(
     tx.execute(
         "INSERT INTO messages (
             project_slug, channel, author_id, author_display, author_role, body,
-            mentions_json, source, external_ref, created_at, origin_json
-        ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)",
+            mentions_json, source, external_ref, created_at, origin_json, quiet
+        ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)",
         params![
             project_slug,
             channel,
@@ -335,6 +340,7 @@ fn insert_in_tx(
             external_ref,
             created_at,
             origin_json,
+            i64::from(quiet),
         ],
     )
     .map_err(|err| map_sqlite_err("insert message", &err))?;
@@ -378,6 +384,7 @@ fn insert_in_tx(
         source: input.source,
         external_ref,
         pinned: false,
+        quiet,
         reads: Vec::new(),
         not_started: Vec::new(),
         created_at,
@@ -451,7 +458,7 @@ pub(crate) fn post_message(
         .map_err(|err| map_sqlite_err("begin post_message tx", &err))?;
     let outcome = match mentions {
         Mentions::Named => insert_session_message_in_tx(&tx, input, session_run_id)?,
-        Mentions::Nobody => insert_in_tx(&tx, input, &[], session_run_id, None)?,
+        Mentions::Nobody => insert_in_tx(&tx, input, &[], session_run_id, None, true)?,
     };
     tx.commit()
         .map_err(|err| map_sqlite_err("commit post_message tx", &err))?;

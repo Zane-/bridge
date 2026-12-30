@@ -12,9 +12,10 @@ use bridge_core::{
     ActiveWaiter, AgentDispatchSettings, AgentRole, ClaimDispatch, CompleteDispatchRun,
     DEFAULT_SKILLS_PROMPT_CHAR_BUDGET, DispatchRunState, GOAL_BUDGET_CLAIM_REASON, HubEvent,
     MEMBER_LIMIT_CLAIM_REASON, Message, MessageSource, NotStartedReason, PermissionProfile,
-    Project, RunEventData, RunEventInput, SessionRoute, SessionState, TALK_ONLY_CLAIM_REASON,
-    THREAD_OP_EXTERNAL_REF_PREFIX, TypingIndicator, UpdateDispatchRunWorkspace,
-    WORK_BUSY_CLAIM_REASON, now_rfc3339, now_utc, select_skills_for_mode,
+    Project, RunEventData, RunEventInput, SENDTO_EXTERNAL_REF_PREFIX, SessionRoute, SessionState,
+    TALK_ONLY_CLAIM_REASON, THREAD_OP_EXTERNAL_REF_PREFIX, ThreadWakeMode, TypingIndicator,
+    UpdateDispatchRunWorkspace, WORK_BUSY_CLAIM_REASON, now_rfc3339, now_utc,
+    select_skills_for_mode,
 };
 use tokio::sync::{Mutex, Notify, OnceCell, mpsc, watch};
 use tokio::task::JoinSet;
@@ -31,10 +32,10 @@ use crate::hub_client::{HubClient, is_refusal};
 use crate::prompt::{TurnPromptInput, build_turn_prompt, retry_prompt};
 use crate::router::{
     LeadRouting, ResolvedScope, RoutePolicyDecision, SkipReason, TriggerDecision, WaiterStandDown,
-    evaluate_route_policy, evaluate_trigger, evaluate_waiter_standdown,
-    message_requests_read_only_mode, resolve_lead_routing, resolve_turn_model_selection,
-    resolve_turn_permission_profile, resolve_turn_permission_profile_for_message,
-    resolve_turn_phase, skill_mode_for_turn_phase,
+    evaluate_route_policy, evaluate_trigger_with_wake_mode, evaluate_waiter_standdown,
+    message_requests_read_only_mode, message_targets_agent, resolve_lead_routing,
+    resolve_turn_model_selection, resolve_turn_permission_profile,
+    resolve_turn_permission_profile_for_message, resolve_turn_phase, skill_mode_for_turn_phase,
 };
 use crate::run_live::{CancelCause, LiveRun};
 use crate::worktree::{
@@ -1258,8 +1259,35 @@ impl DispatcherRunner {
             .as_deref()
             .filter(|lead| roster.iter().any(|a| a.eq_ignore_ascii_case(lead)));
 
+        let thread_wake_mode = if let Some(tid) = msg.channel.strip_prefix("thread:")
+            && !tid.trim().is_empty()
+            && !msg.quiet
+            && msg.source != MessageSource::System
+            && !msg
+                .external_ref
+                .as_deref()
+                .is_some_and(|r| r.starts_with(SENDTO_EXTERNAL_REF_PREFIX))
+            && effective
+                .iter()
+                .any(|(_, cfg)| !message_targets_agent(msg, cfg))
+        {
+            match self.hub.get_thread(tid.trim()).await {
+                Ok(thread) => thread.wake_mode,
+                Err(err) => {
+                    debug!(
+                        thread_id = %tid,
+                        error = %err,
+                        "could not load thread wake_mode; defaulting to direct_mentions"
+                    );
+                    ThreadWakeMode::DirectMentions
+                }
+            }
+        } else {
+            ThreadWakeMode::DirectMentions
+        };
+
         for (agent, effective_cfg) in &effective {
-            match evaluate_trigger(msg, effective_cfg) {
+            match evaluate_trigger_with_wake_mode(msg, effective_cfg, thread_wake_mode) {
                 TriggerDecision::Skip(reason) => {
                     debug!(
                         agent = %agent.config.agent_id,
@@ -3374,6 +3402,7 @@ mod scope_queue_tests {
                 source: MessageSource::Web,
                 external_ref: None,
                 pinned: false,
+                quiet: false,
                 reads: Vec::new(),
                 not_started: Vec::new(),
                 created_at: now_utc().to_string(),

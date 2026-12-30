@@ -68,6 +68,7 @@ fn sample_msg(
         source,
         external_ref: None,
         pinned: false,
+        quiet: false,
         created_at: "2026-12-26T18:00:00.000Z".to_string(),
         reads: vec![],
         not_started: vec![],
@@ -890,6 +891,7 @@ fn json_output_parser_and_prompt_provenance_headers() {
         pinned: false,
         locked: false,
         archived_at: None,
+        wake_mode: bridge_core::ThreadWakeMode::DirectMentions,
         tags: vec![],
         reply_count: 1,
         last_activity_at: "2026-12-26T00:00:00.000Z".to_string(),
@@ -3041,4 +3043,71 @@ fn drivers_mirror_rtk_prefixes_strictly_without_wildcard_access() {
     assert!(claude_deny.contains(&"Bash(rtk git push --force*)"));
     assert!(claude_deny.contains(&"Bash(rtk env:*)"));
     assert!(claude_deny.contains(&"Bash(rtk read:*)"));
+}
+
+#[test]
+fn thread_wake_mode_all_messages_wakes_unmentioned_peers_and_respects_guards() {
+    use bridge_core::{SENDTO_EXTERNAL_REF_PREFIX, ThreadWakeMode};
+    use bridge_dispatch::{ResolvedScope, evaluate_trigger_with_wake_mode};
+
+    let mut agent = sample_agent("neon-mac", "Neon");
+    agent.allowed_projects = vec!["bridge".to_string()];
+
+    let mut unmentioned = sample_msg(
+        10,
+        "bridge",
+        "thread:thr-1",
+        "opus-mac",
+        Some(AgentRole::Agent),
+        MessageSource::Dispatched,
+        "Neon, please check this afterwards.",
+        vec![],
+    );
+
+    // Default direct_mentions skips unmentioned peer messages.
+    assert_eq!(
+        evaluate_trigger_with_wake_mode(&unmentioned, &agent, ThreadWakeMode::DirectMentions),
+        TriggerDecision::Skip(SkipReason::NotAddressed)
+    );
+
+    // AllMessages wakes allowed agents on unmentioned thread replies.
+    assert!(matches!(
+        evaluate_trigger_with_wake_mode(&unmentioned, &agent, ThreadWakeMode::AllMessages),
+        TriggerDecision::Dispatch {
+            scope: ResolvedScope { ref scope_key, .. },
+            human_triggered: false,
+        } if scope_key == "thread:thr-1"
+    ));
+
+    // Self-authored messages still never wake even in AllMessages mode.
+    let mut self_msg = unmentioned.clone();
+    self_msg.author_id = "neon-mac".to_string();
+    assert_eq!(
+        evaluate_trigger_with_wake_mode(&self_msg, &agent, ThreadWakeMode::AllMessages),
+        TriggerDecision::Skip(SkipReason::SelfAuthored)
+    );
+
+    // Quiet (`wake: false`) messages never wake even in AllMessages mode.
+    let mut quiet_msg = unmentioned.clone();
+    quiet_msg.quiet = true;
+    assert_eq!(
+        evaluate_trigger_with_wake_mode(&quiet_msg, &agent, ThreadWakeMode::AllMessages),
+        TriggerDecision::Skip(SkipReason::NotAddressed)
+    );
+
+    // Targeted `sendto:` messages only wake their explicit targets, never broadcast via AllMessages.
+    let mut sendto_msg = unmentioned.clone();
+    sendto_msg.external_ref = Some(format!("{SENDTO_EXTERNAL_REF_PREFIX}10:other-bot"));
+    sendto_msg.mentions = vec!["other-bot".to_string()];
+    assert_eq!(
+        evaluate_trigger_with_wake_mode(&sendto_msg, &agent, ThreadWakeMode::AllMessages),
+        TriggerDecision::Skip(SkipReason::NotAddressed)
+    );
+
+    // Non-thread channels ignore AllMessages mode.
+    unmentioned.channel = "general".to_string();
+    assert_eq!(
+        evaluate_trigger_with_wake_mode(&unmentioned, &agent, ThreadWakeMode::AllMessages),
+        TriggerDecision::Skip(SkipReason::NotAddressed)
+    );
 }

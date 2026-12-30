@@ -769,6 +769,7 @@ mod tests {
             source: MessageSource::Mcp,
             external_ref: None,
             pinned: false,
+            quiet: false,
             reads: vec![],
             not_started: vec![],
             created_at: format_timestamp(recent_ts),

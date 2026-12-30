@@ -2,7 +2,7 @@
 
 use bridge_core::{
     BridgeError, BridgeResult, CreateThread, DEFAULT_THREAD_CATEGORY, ForumThread, ThreadFilter,
-    UpdateThread, now_rfc3339, thread_channel,
+    ThreadWakeMode, UpdateThread, now_rfc3339, thread_channel,
 };
 use rusqlite::types::Value;
 use rusqlite::{Connection, OptionalExtension, Row, TransactionBehavior, params, params_from_iter};
@@ -15,7 +15,7 @@ use crate::helpers::{
 
 const THREAD_COLUMNS: &str = "
     id, project_slug, title, category, body, author_id, author_model,
-    pinned, locked, tags_json, reply_count, last_activity_at, created_at, archived_at
+    pinned, locked, tags_json, reply_count, last_activity_at, created_at, archived_at, wake_mode
 ";
 
 fn row_to_thread(row: &Row<'_>) -> BridgeResult<ForumThread> {
@@ -29,6 +29,13 @@ fn row_to_thread(row: &Row<'_>) -> BridgeResult<ForumThread> {
         .get(9)
         .map_err(|err| map_sqlite_err("read forum_threads.tags_json", &err))?;
     let tags = decode_json("forum_threads.tags", &tags_raw)?;
+    let wake_mode_raw: Option<String> = row
+        .get(14)
+        .map_err(|err| map_sqlite_err("read forum_threads.wake_mode", &err))?;
+    let wake_mode = wake_mode_raw
+        .as_deref()
+        .and_then(|s| s.parse::<ThreadWakeMode>().ok())
+        .unwrap_or_default();
 
     Ok(ForumThread {
         id: row
@@ -57,6 +64,7 @@ fn row_to_thread(row: &Row<'_>) -> BridgeResult<ForumThread> {
         archived_at: row
             .get(13)
             .map_err(|err| map_sqlite_err("read forum_threads.archived_at", &err))?,
+        wake_mode,
         tags,
         reply_count: row
             .get(10)
@@ -130,6 +138,7 @@ pub(crate) fn create_thread(conn: &mut Connection, req: CreateThread) -> BridgeR
         pinned: req.pinned,
         locked: false,
         archived_at: None,
+        wake_mode: ThreadWakeMode::DirectMentions,
         tags,
         reply_count: 0,
         last_activity_at: now.clone(),
@@ -242,6 +251,9 @@ pub(crate) fn update_thread(
             None
         };
     }
+    if let Some(wake_mode) = patch.wake_mode {
+        thread.wake_mode = wake_mode;
+    }
     if content_edited {
         thread.last_activity_at = now_rfc3339();
     }
@@ -250,8 +262,8 @@ pub(crate) fn update_thread(
     tx.execute(
         "UPDATE forum_threads
          SET title = ?1, body = ?2, category = ?3, tags_json = ?4,
-             pinned = ?5, locked = ?6, last_activity_at = ?7, archived_at = ?8
-         WHERE id = ?9",
+             pinned = ?5, locked = ?6, last_activity_at = ?7, archived_at = ?8, wake_mode = ?9
+         WHERE id = ?10",
         params![
             thread.title,
             thread.body,
@@ -261,6 +273,7 @@ pub(crate) fn update_thread(
             bool_to_i64(thread.locked),
             thread.last_activity_at,
             thread.archived_at,
+            thread.wake_mode.as_str(),
             thread.id,
         ],
     )

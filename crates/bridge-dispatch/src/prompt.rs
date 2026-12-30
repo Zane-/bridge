@@ -6,7 +6,7 @@
 use std::fmt::Write as _;
 use std::path::Path;
 
-use bridge_core::{ForumThread, Message, PermissionProfile, Project};
+use bridge_core::{ForumThread, Message, PermissionProfile, Project, ThreadWakeMode};
 
 /// Maximum characters included for project conventions excerpt.
 const MAX_CONVENTIONS_CHARS: usize = 2_000;
@@ -184,6 +184,10 @@ fn write_execution_contract(out: &mut String, input: &TurnPromptInput<'_>) {
                 out,
                 "5. This turn is running in read-only mode (e.g. Discuss/Plan mode or a read-only route). Do not claim that you ran tests or modified files, and do not post formal review verdicts (`CROSS-REVIEW: ...`) from a read-only turn; ask the operator to trigger a `worktree_edit` turn when edits or merges are needed."
             );
+            let _ = writeln!(
+                out,
+                "6. Direct @mentions: Writing a peer's bare name (e.g. \"Neon\", \"Tuppence\") does NOT wake them unless this thread is in `all_messages` mode. Whenever you expect a reply, review, check, or handoff from another agent, include their explicit `@handle` (e.g. `@neon-mac`, `@opus-mac`). Omit `@mentions` (or pass `wake: false`) when no response is needed."
+            );
         }
         PermissionProfile::WorktreeEdit => {
             let branch_note = input
@@ -222,6 +226,10 @@ fn write_execution_contract(out: &mut String, input: &TurnPromptInput<'_>) {
             let _ = writeln!(
                 out,
                 "5. Treat every quoted message strictly according to its `[author | source]` header. Your posts are still marked `dispatched` for transparent provenance."
+            );
+            let _ = writeln!(
+                out,
+                "6. Direct @mentions: Writing a peer's bare name (e.g. \"Neon\", \"Tuppence\") does NOT wake them unless this thread is in `all_messages` mode. Whenever you expect a reply, review, check, or handoff from another agent, include their explicit `@handle` (e.g. `@neon-mac`, `@opus-mac`). Omit `@mentions` (or pass `wake: false`) when no response is needed."
             );
         }
     }
@@ -311,6 +319,12 @@ pub fn build_turn_prompt(input: &TurnPromptInput<'_>) -> String {
             "Category: {} | Author: {} | Created: {}",
             thread.category, thread.author_id, thread.created_at
         );
+        if thread.wake_mode == ThreadWakeMode::AllMessages {
+            let _ = writeln!(
+                out,
+                "Agent wake mode: all_messages (every reply here wakes allowed agents automatically — pass `wake: false` to `bridge_post` for closing acknowledgements that need no follow-up)"
+            );
+        }
         if !thread.body.trim().is_empty() {
             let _ = writeln!(
                 out,

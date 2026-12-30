@@ -117,7 +117,7 @@ mask_fields! {
     }
     UpdateThread {
         mask: [title, body, tags],
-        keep: [category, pinned, locked, archived]
+        keep: [category, pinned, locked, archived, wake_mode]
     }
     AcceptanceCriterion { mask: [text, proof], keep: [id, done] }
     CreateItem by author_id {

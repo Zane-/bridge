@@ -16,7 +16,7 @@ use crate::types::{
     MilestoneStatus, NotificationPreferences, PermissionProfile, Priority, Project, ProjectChannel,
     ProjectDispatchSettings, PushDevice, ReleaseSeen, ResourceLock, ReviewFinding, ReviewRecord,
     ReviewVerdict, SearchScope, SessionRoute, SessionState, StoredAttachment, ThreadFollow,
-    TokenRecord, TypingIndicator, WorkItem,
+    ThreadWakeMode, TokenRecord, TypingIndicator, WorkItem,
 };
 use crate::work_queue::{
     CloseHandout, HandOutTask, WorkQueueAgentOptIn, WorkQueueHandout, WorkQueueShift,
@@ -1112,6 +1112,9 @@ pub struct UpdateThread {
     /// Soft-archive (`Some(true)`) or restore (`Some(false)`) the thread.
     #[serde(default)]
     pub archived: Option<bool>,
+    /// Updated per-thread agent wake mode (`direct_mentions` or `all_messages`).
+    #[serde(default)]
+    pub wake_mode: Option<ThreadWakeMode>,
 }
 
 /// Query filter for [`BridgeStore::list_threads`].

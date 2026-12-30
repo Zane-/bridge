@@ -31,6 +31,7 @@ fn task(title: &str, author: &str, blocked_by: Vec<String>) -> CreateItem {
         external_readonly: false,
         milestone_id: None,
         from_github_sync: false,
+        allow_checks_event: false,
     }
 }
 

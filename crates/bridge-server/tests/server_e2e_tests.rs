@@ -2010,6 +2010,7 @@ async fn reconcile_stale_merge_approvals_cancels_merged_prs_and_keeps_open_ones(
             external_readonly: false,
             milestone_id: None,
             from_github_sync: true,
+            allow_checks_event: false,
         })
         .await
         .unwrap();

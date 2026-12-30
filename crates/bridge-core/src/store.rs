@@ -200,6 +200,7 @@ pub struct RegisterAgent {
 }
 
 /// Input for [`BridgeStore::create_item`].
+#[allow(clippy::struct_excessive_bools)] // Independent item creation flags
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CreateItem {
     /// Owning project slug.
@@ -261,6 +262,11 @@ pub struct CreateItem {
     /// Internal server-only marker set by GitHub sync; never deserialized from external API payloads.
     #[serde(skip)]
     pub from_github_sync: bool,
+    /// Whether a GitHub-synced PR item may emit [`HubEvent::PrChecksChanged`] (set only for
+    /// same-repository PRs where `isCrossRepository == Some(false)`); never deserialized from
+    /// external API payloads.
+    #[serde(skip)]
+    pub allow_checks_event: bool,
 }
 
 /// Server-side update action for `WorkItem::author_model`.
@@ -357,6 +363,11 @@ pub struct UpdateItem {
     /// Internal server-only marker set by GitHub sync; never deserialized from external API payloads.
     #[serde(skip)]
     pub from_github_sync: bool,
+    /// Whether a GitHub-synced PR update may emit [`HubEvent::PrChecksChanged`] (set only for
+    /// same-repository PRs where `isCrossRepository == Some(false)`); never deserialized from
+    /// external API payloads.
+    #[serde(skip)]
+    pub allow_checks_event: bool,
     /// The session making the change, so wakeups it causes are counted against whoever it acts
     /// for; never deserialized from external API payloads.
     #[serde(skip)]
@@ -1341,6 +1352,13 @@ pub trait BridgeStore: Send + Sync {
         project_slug: &str,
         pr_number: u64,
     ) -> BridgeResult<Option<WorkItem>>;
+
+    /// Returns `true` when at least one work item in `project_slug` has a non-empty
+    /// `checks_status` recorded (indicating the project has observed CI/presubmit checks).
+    async fn project_has_observed_ci_checks(&self, project_slug: &str) -> BridgeResult<bool> {
+        let _ = project_slug;
+        Ok(false)
+    }
 
     /// Lists work items matching `filter`.
     async fn list_items(&self, filter: ItemFilter) -> BridgeResult<Vec<WorkItem>>;

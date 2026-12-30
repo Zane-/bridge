@@ -98,6 +98,7 @@ async fn by_hand(store: &SqliteStore, project: &str, external_id: Option<&str>) 
         external_readonly: false,
         milestone_id: None,
         from_github_sync: false,
+        allow_checks_event: false,
     };
     store.create_item(input).await.unwrap()
 }

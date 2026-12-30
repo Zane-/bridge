@@ -144,6 +144,7 @@ pub async fn create_item(
             external_readonly: body.external_readonly,
             milestone_id: body.milestone_id,
             from_github_sync: false,
+            allow_checks_event: false,
         })
         .await?;
     Ok((StatusCode::CREATED, Json(item)))

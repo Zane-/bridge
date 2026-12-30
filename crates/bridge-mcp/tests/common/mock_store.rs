@@ -8,10 +8,11 @@ use bridge_core::{
     AcquireLock, ActingSession, AgentPresence, BridgeError, BridgeResult, BridgeStore, ClaimItem,
     CreateItem, CreateSubagentTask, CreateThread, CreateToken, CreatedToken, DispatchControl,
     DispatchRouteFilter, DispatchRun, DispatchRunFilter, ForumThread, HubEvent, ItemFilter,
-    Message, MessageSource, PostMessage, Project, ReadMessagesFilter, RegisterAgent, ReleaseItem,
-    ReleaseLock, ResourceLock, ReviewQueueFilter, ReviewRecord, RunEvent, SessionRoute, SteerMode,
-    SubagentFilter, SubagentTask, SubmitReview, ThreadFilter, TokenRecord, UpdateItem,
-    UpdateSubagentTask, UpdateThread, UpsertProject, WorkItem, generate_token, now_rfc3339,
+    Message, MessageSource, PostMessage, Project, ProjectDispatchSettings, ReadMessagesFilter,
+    RegisterAgent, ReleaseItem, ReleaseLock, ResourceLock, ReviewQueueFilter, ReviewRecord,
+    RunEvent, SessionRoute, SteerMode, SubagentFilter, SubagentTask, SubmitReview, ThreadFilter,
+    TokenRecord, UpdateItem, UpdateSubagentTask, UpdateThread, UpsertProject, WorkItem,
+    generate_token, now_rfc3339,
 };
 use tokio::sync::broadcast;
 use uuid::Uuid;
@@ -31,6 +32,12 @@ pub(super) struct StoreData {
     pub session_routes: Vec<SessionRoute>,
     pub dispatch_control: Option<DispatchControl>,
     pub subagents: BTreeMap<String, SubagentTask>,
+    pub project_dispatch_settings: Vec<ProjectDispatchSettings>,
+    pub observed_ci_projects: BTreeSet<String>,
+    pub goal_holding_prs: BTreeMap<(String, u64), String>,
+    pub delegated_prs: BTreeSet<(String, u64)>,
+    pub acting_for_others: bool,
+    pub recorded_pr_task_refs: Vec<(String, u64, Vec<String>)>,
     pub next_seq: i64,
     pub touch_calls: Vec<String>,
     pub fail_touch_agent: bool,
@@ -90,6 +97,72 @@ impl MockStore {
             data.fail_touch_agent = fail;
         }
     }
+
+    pub fn set_project_auto_merge(&self, project_slug: &str, enabled: bool) {
+        if let Ok(mut data) = self.lock_data() {
+            if let Some(existing) = data
+                .project_dispatch_settings
+                .iter_mut()
+                .find(|s| s.project_slug.eq_ignore_ascii_case(project_slug))
+            {
+                existing.auto_merge = Some(enabled);
+            } else {
+                data.project_dispatch_settings
+                    .push(ProjectDispatchSettings {
+                        project_slug: project_slug.to_string(),
+                        auto_merge: Some(enabled),
+                        ..ProjectDispatchSettings::default()
+                    });
+            }
+        }
+    }
+
+    pub fn set_project_has_observed_ci_checks(&self, project_slug: &str, observed: bool) {
+        if let Ok(mut data) = self.lock_data() {
+            let key = project_slug.trim().to_ascii_lowercase();
+            if observed {
+                data.observed_ci_projects.insert(key);
+            } else {
+                data.observed_ci_projects.remove(&key);
+            }
+        }
+    }
+
+    pub fn set_goal_holding_pr(&self, project_slug: &str, pr_number: u64, goal_id: Option<&str>) {
+        if let Ok(mut data) = self.lock_data() {
+            let key = (project_slug.trim().to_ascii_lowercase(), pr_number);
+            match goal_id {
+                Some(id) => {
+                    data.goal_holding_prs.insert(key, id.to_string());
+                }
+                None => {
+                    data.goal_holding_prs.remove(&key);
+                }
+            }
+        }
+    }
+
+    pub fn set_delegated_pr(&self, project_slug: &str, pr_number: u64, delegated: bool) {
+        if let Ok(mut data) = self.lock_data() {
+            let key = (project_slug.trim().to_ascii_lowercase(), pr_number);
+            if delegated {
+                data.delegated_prs.insert(key);
+            } else {
+                data.delegated_prs.remove(&key);
+            }
+        }
+    }
+
+    pub fn set_acting_for_others(&self, acting: bool) {
+        if let Ok(mut data) = self.lock_data() {
+            data.acting_for_others = acting;
+        }
+    }
+
+    pub fn recorded_pr_task_refs(&self) -> Vec<(String, u64, Vec<String>)> {
+        self.lock_data()
+            .map_or_default(|data| data.recorded_pr_task_refs.clone())
+    }
 }
 
 #[async_trait]
@@ -143,6 +216,11 @@ impl BridgeStore for MockStore {
             .cloned())
     }
 
+    async fn project_has_observed_ci_checks(&self, project_slug: &str) -> BridgeResult<bool> {
+        let key = project_slug.trim().to_ascii_lowercase();
+        Ok(self.lock_data()?.observed_ci_projects.contains(&key))
+    }
+
     async fn list_items(&self, f: ItemFilter) -> BridgeResult<Vec<WorkItem>> {
         self.op_list_items(&f)
     }
@@ -169,9 +247,8 @@ impl BridgeStore for MockStore {
             .collect())
     }
 
-    // The mock has no members, so nothing is ever delegated.
     async fn is_acting_for_others(&self, _session: ActingSession) -> BridgeResult<bool> {
-        Ok(false)
+        Ok(self.lock_data()?.acting_for_others)
     }
 
     async fn session_projects(
@@ -210,11 +287,39 @@ impl BridgeStore for MockStore {
 
     async fn is_delegated_pr(
         &self,
-        _project_slug: &str,
-        _pr_number: u64,
+        project_slug: &str,
+        pr_number: u64,
         _head_branch: &str,
     ) -> BridgeResult<bool> {
-        Ok(false)
+        let key = (project_slug.trim().to_ascii_lowercase(), pr_number);
+        Ok(self.lock_data()?.delegated_prs.contains(&key))
+    }
+
+    async fn list_project_dispatch_settings(&self) -> BridgeResult<Vec<ProjectDispatchSettings>> {
+        Ok(self.lock_data()?.project_dispatch_settings.clone())
+    }
+
+    async fn record_pr_task_refs(
+        &self,
+        project_slug: &str,
+        pr_number: u64,
+        item_refs: &[String],
+    ) -> BridgeResult<()> {
+        self.lock_data()?.recorded_pr_task_refs.push((
+            project_slug.to_string(),
+            pr_number,
+            item_refs.to_vec(),
+        ));
+        Ok(())
+    }
+
+    async fn goal_holding_pr(
+        &self,
+        project_slug: &str,
+        pr_number: u64,
+    ) -> BridgeResult<Option<String>> {
+        let key = (project_slug.trim().to_ascii_lowercase(), pr_number);
+        Ok(self.lock_data()?.goal_holding_prs.get(&key).cloned())
     }
 
     async fn review_queue(&self, f: ReviewQueueFilter) -> BridgeResult<Vec<WorkItem>> {

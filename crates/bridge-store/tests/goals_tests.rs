@@ -442,6 +442,7 @@ async fn goal_links_enforce_same_project_and_are_idempotent() {
             external_readonly: false,
             milestone_id: None,
             from_github_sync: false,
+            allow_checks_event: false,
         })
         .await
         .expect("item");
@@ -481,6 +482,7 @@ async fn goal_links_enforce_same_project_and_are_idempotent() {
             external_readonly: false,
             milestone_id: None,
             from_github_sync: false,
+            allow_checks_event: false,
         })
         .await
         .expect("other item");
@@ -922,6 +924,7 @@ async fn goal_pr_hold_is_permanent_and_follows_tasks_and_prs() {
         external_readonly: false,
         milestone_id: None,
         from_github_sync: false,
+        allow_checks_event: false,
     };
 
     // The PR is attached before its task joins the goal.
@@ -1028,6 +1031,7 @@ async fn goal_autonomy_applies_to_its_scopes_and_one_strict_goal_wins() {
         external_readonly: false,
         milestone_id: None,
         from_github_sync: false,
+        allow_checks_event: false,
     };
     let task = store
         .create_item(new_item(ItemKind::Task, 9))

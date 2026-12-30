@@ -40,6 +40,7 @@ fn make_item(
         external_readonly: false,
         milestone_id: None,
         from_github_sync: pr.is_some(),
+        allow_checks_event: false,
     }
 }
 

@@ -1241,6 +1241,73 @@ async fn github_merge_pr_refuses_moved_head_drafts_closed_and_short_shas_without
 }
 
 #[tokio::test]
+async fn github_pr_state_populates_checks_status_and_count() {
+    let cases = [
+        (
+            "green checks",
+            serde_json::json!([
+                {"__typename": "CheckRun", "name": "ci / test", "status": "COMPLETED", "conclusion": "SUCCESS"},
+                {"__typename": "StatusContext", "context": "lint", "state": "SUCCESS"}
+            ]),
+            Some("green"),
+            2usize,
+        ),
+        (
+            "pending checks",
+            serde_json::json!([
+                {"__typename": "CheckRun", "name": "ci / test", "status": "COMPLETED", "conclusion": "SUCCESS"},
+                {"__typename": "CheckRun", "name": "ci / build", "status": "IN_PROGRESS", "conclusion": null}
+            ]),
+            Some("pending"),
+            2usize,
+        ),
+        (
+            "failed checks",
+            serde_json::json!([
+                {"__typename": "CheckRun", "name": "ci / test", "status": "COMPLETED", "conclusion": "FAILURE"},
+                {"__typename": "CheckRun", "name": "ci / build", "status": "IN_PROGRESS", "conclusion": null}
+            ]),
+            Some("failed"),
+            2usize,
+        ),
+        ("empty rollup", serde_json::json!([]), None, 0usize),
+        ("null rollup", serde_json::Value::Null, None, 0usize),
+    ];
+
+    for (label, rollup, expected_status, expected_count) in cases {
+        let payload = serde_json::json!({
+            "number": 7,
+            "state": "OPEN",
+            "mergedAt": null,
+            "headRefOid": MERGE_SHA,
+            "isDraft": false,
+            "headRefName": "feat/checks",
+            "body": "",
+            "statusCheckRollup": rollup,
+        })
+        .to_string();
+        let runner = FakeCommandRunner::new(vec![Ok(ok_out(payload))]);
+        let bridge = GitHubBridge::new(InMemoryStore::new(), runner.clone());
+
+        let state = bridge.pr_state("acme/widget", 7).await.expect(label);
+        assert_eq!(state.checks_status.as_deref(), expected_status, "{label}");
+        assert_eq!(state.checks_count, expected_count, "{label}");
+
+        let calls = runner.calls();
+        assert_eq!(calls.len(), 1, "{label}");
+        let json_flag_idx = calls[0]
+            .args
+            .iter()
+            .position(|a| a == "--json")
+            .expect("--json flag");
+        assert!(
+            calls[0].args[json_flag_idx + 1].contains("statusCheckRollup"),
+            "{label}: expected statusCheckRollup in --json fields"
+        );
+    }
+}
+
+#[tokio::test]
 async fn system_runner_reads_are_capped_and_report_failures() {
     use bridge_connectors::{CommandRunner, SystemGhRunner};
 

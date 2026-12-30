@@ -1747,6 +1747,7 @@ async fn an_owner_message_releases_a_turn_held_on_a_spent_goal_budget() -> Resul
             external_readonly: false,
             milestone_id: None,
             from_github_sync: false,
+            allow_checks_event: false,
         })
         .await?;
     let goal = server

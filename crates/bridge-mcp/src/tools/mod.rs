@@ -30,6 +30,7 @@ use crate::state::{McpCaller, McpState};
 
 pub use checks::read_item_checks;
 pub use goals::{authorize_goal_create, authorize_goal_evidence, authorize_goal_update};
+pub use merge::execute_auto_merge_for_pr;
 pub use messaging::WAIT_PRESENCE_HEARTBEAT_INTERVAL;
 pub use schemas::tool_definitions;
 pub use verify::{VerifyRequest, start_verifications};

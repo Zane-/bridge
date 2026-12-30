@@ -462,6 +462,7 @@ pub(crate) async fn handle_item_create(
             external_readonly: args.external_readonly,
             milestone_id: args.milestone_id,
             from_github_sync: false,
+            allow_checks_event: false,
         })
         .await?;
 
@@ -539,6 +540,7 @@ pub(crate) async fn handle_item_update(
                 author_id: None,
                 author_model: bridge_core::AuthorModelPatch::Unchanged,
                 from_github_sync: false,
+                allow_checks_event: false,
                 actor: Some(caller.session()),
             },
         )

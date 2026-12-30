@@ -14,11 +14,12 @@
 //! turned on `auto_merge` for the project (admin-only REST; agents cannot set it) and the PR's
 //! work item passes [`check_auto_merge_policy`]: an `approved` review at the exact head from a
 //! different agent on a different model *family* than the author, no reviewer whose latest
-//! verdict at that head is `changes_requested`, and an item that is not blocked or draft. A
-//! global dispatch pause suspends auto-merge entirely. When the admin configured
-//! `verify_suites`, every required suite must also have a passing hub run at the exact head
-//! (see [`check_verification_gate`]). The same live-PR checks
-//! and SHA-pinned merge apply, and a `[PR Auto-Merged]` audit is posted to `#merges`.
+//! verdict at that head is `changes_requested`, no merge conflicts, checks not failing/pending,
+//! and an item that is not blocked or draft. A global dispatch pause suspends auto-merge
+//! entirely. When the admin configured `verify_suites`, every required suite must also have a
+//! passing hub run at the exact head (see [`check_verification_gate`]). The live-PR check also
+//! verifies live GitHub checks (failing closed whenever the repository uses CI), before the
+//! SHA-pinned merge and `[PR Auto-Merged]` audit posted to `#merges`.
 //!
 //! Goal PRs need a card unless the hub owner turned auto-merge on for the goal: if a task tied to
 //! the PR, or its parent, was ever linked to a goal without it, or to a goal since deleted, only
@@ -31,9 +32,10 @@
 use std::collections::BTreeMap;
 
 use bridge_core::{
-    ApprovalKind, ApprovalRequest, ApprovalState, BridgeError, BridgeResult, ItemStatus,
-    MessageSource, PostMessage, PrMergeMethod, ReviewRecord, ReviewVerdict, VerificationFilter,
-    VerificationRun, VerifySuite, WorkItem, is_expired, model_family, now_utc,
+    ApprovalKind, ApprovalRequest, ApprovalState, BridgeError, BridgeResult, ChecksStatusClass,
+    ItemStatus, MessageSource, PostMessage, PrMergeMethod, ReviewRecord, ReviewVerdict,
+    VerificationFilter, VerificationRun, VerifySuite, WorkItem, classify_checks_status, is_expired,
+    model_family, now_utc,
 };
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -195,6 +197,11 @@ pub(crate) fn check_auto_merge_policy(
             item.status
         )));
     }
+    if item.has_conflicts == Some(true) {
+        return Err(BridgeError::Conflict(format!(
+            "auto-merge: PR #{pr} has merge conflicts with its base branch; resolve conflicts first"
+        )));
+    }
     if let Some(item_head) = item.head_sha.as_deref().filter(|h| !h.trim().is_empty())
         && !item_head.trim().eq_ignore_ascii_case(head_sha)
     {
@@ -202,16 +209,19 @@ pub(crate) fn check_auto_merge_policy(
             "auto-merge: PR #{pr} item is at {item_head}, not {head_sha}; sync and re-review the new head"
         )));
     }
-    if let Some(checks) = item.checks_status.as_deref() {
-        let checks = checks.to_ascii_lowercase();
-        if ["fail", "error", "cancel", "pending", "running", "queued"]
-            .iter()
-            .any(|bad| checks.contains(bad))
-        {
+    match classify_checks_status(item.checks_status.as_deref()) {
+        ChecksStatusClass::Failed | ChecksStatusClass::Pending => {
+            let status = item
+                .checks_status
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .unwrap_or("not green");
             return Err(BridgeError::Conflict(format!(
-                "auto-merge: PR #{pr} checks are not green ({checks})"
+                "auto-merge: PR #{pr} checks are not green ({status})"
             )));
         }
+        ChecksStatusClass::Green | ChecksStatusClass::Unknown => {}
     }
     let Some(author_family) = model_family(item.author_model.as_deref()) else {
         return Err(BridgeError::Conflict(format!(
@@ -285,23 +295,66 @@ fn check_pr_ready(pr: &PullRequestState, pr_number: u64, head_sha: &str) -> Brid
     Ok(())
 }
 
+fn validate_merge_target(pr_number: u64, head_sha: &str) -> BridgeResult<String> {
+    let head_sha = require_non_empty("head_sha", head_sha)?.to_ascii_lowercase();
+    if !is_full_sha(&head_sha) {
+        return Err(BridgeError::InvalidInput(
+            "head_sha must be the full 40-character commit SHA".to_string(),
+        ));
+    }
+    if pr_number == 0 {
+        return Err(BridgeError::InvalidInput(
+            "pr_number must be greater than zero".to_string(),
+        ));
+    }
+    Ok(head_sha)
+}
+
+/// Executes the hub-side auto-merge gate and SHA-pinned GitHub merge for one pull request.
+///
+/// Delegates directly to the same internal `auto_merge` gate used by card-less `bridge_pr_merge`:
+/// project `auto_merge` opt-in, global dispatch pause, delegation/acting-for-others check, goal
+/// hold check, item policy (non-draft, unblocked, no merge conflicts, cross-model Bridge approval
+/// with no `changes_requested` at `head_sha`), required hub verification suites, and fail-closed
+/// live GitHub PR + CI checks.
+///
+/// # Errors
+///
+/// Returns [`BridgeError::Forbidden`] if `caller` cannot write or is scoped to a member or voice
+/// call, [`BridgeError::InvalidInput`] for an invalid `project_slug`, `pr_number`, or `head_sha`,
+/// [`BridgeError::NotFound`] when no synced work item exists for the PR, [`BridgeError::Conflict`]
+/// when any auto-merge gate fails, or any underlying store/connector error.
+pub async fn execute_auto_merge_for_pr(
+    state: &McpState,
+    caller: &McpCaller,
+    project_slug: &str,
+    pr_number: u64,
+    head_sha: &str,
+    merge_method: PrMergeMethod,
+    source: MessageSource,
+) -> BridgeResult<Value> {
+    if !caller.role.can_write() || caller.member.is_some() || caller.call.is_some() {
+        return Err(BridgeError::Forbidden);
+    }
+    let project_slug = require_non_empty("project_slug", project_slug)?;
+    let head_sha = validate_merge_target(pr_number, head_sha)?;
+    let args = PrMergeArgs {
+        approval_id: None,
+        pr_number,
+        head_sha: head_sha.clone(),
+        project_slug: Some(project_slug),
+        merge_method,
+    };
+    auto_merge(state, caller, &args, &head_sha, source).await
+}
+
 pub(super) async fn handle_pr_merge(
     state: &McpState,
     caller: &McpCaller,
     raw_args: Value,
 ) -> BridgeResult<Value> {
     let args: PrMergeArgs = parse_args(raw_args)?;
-    let head_sha = require_non_empty("head_sha", &args.head_sha)?.to_ascii_lowercase();
-    if !is_full_sha(&head_sha) {
-        return Err(BridgeError::InvalidInput(
-            "head_sha must be the full 40-character commit SHA".to_string(),
-        ));
-    }
-    if args.pr_number == 0 {
-        return Err(BridgeError::InvalidInput(
-            "pr_number must be greater than zero".to_string(),
-        ));
-    }
+    let head_sha = validate_merge_target(args.pr_number, &args.head_sha)?;
 
     let source = caller.message_source();
     match args
@@ -492,16 +545,64 @@ async fn refuse_delegated_pr(
     Ok(())
 }
 
-/// Reads the live PR and checks it is ready at `head_sha`, still not a goal's and not delegated
-/// work. The PR may name a task that no sync has recorded yet, so its live branch and body decide.
+/// Verifies live GitHub CI check status for auto-merge, failing closed whenever the repository
+/// uses CI.
+async fn check_live_ci_status(
+    state: &McpState,
+    project: &str,
+    pr_number: u64,
+    live: &PullRequestState,
+    item_had_checks: bool,
+) -> BridgeResult<()> {
+    match classify_checks_status(live.checks_status.as_deref()) {
+        ChecksStatusClass::Green => Ok(()),
+        ChecksStatusClass::Failed => Err(BridgeError::Conflict(format!(
+            "auto-merge: PR #{pr_number} live GitHub checks are not green ({})",
+            live.checks_status.as_deref().unwrap_or("failing")
+        ))),
+        ChecksStatusClass::Pending => Err(BridgeError::Conflict(format!(
+            "auto-merge: PR #{pr_number} live GitHub checks are still running ({}); wait for CI to finish",
+            live.checks_status.as_deref().unwrap_or("pending")
+        ))),
+        ChecksStatusClass::Unknown => {
+            let live_has_status = live
+                .checks_status
+                .as_deref()
+                .is_some_and(|s| !s.trim().is_empty());
+            let repo_uses_ci = live.checks_count > 0
+                || live_has_status
+                || item_had_checks
+                || state.store.project_has_observed_ci_checks(project).await?;
+            if repo_uses_ci {
+                let status = live
+                    .checks_status
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or("none");
+                return Err(BridgeError::Conflict(format!(
+                    "auto-merge: PR #{pr_number} live GitHub checks have not reported green yet (status: {status}); wait for CI to finish or raise a merge_pr approval card"
+                )));
+            }
+            Ok(())
+        }
+    }
+}
+
+/// Reads the live PR and checks it is ready at `head_sha`, its live GitHub checks are green
+/// (failing closed whenever the repository uses CI), and it is still not a goal's and not
+/// delegated work. The PR may name a task that no sync has recorded yet, so its live branch and
+/// body decide.
 async fn check_live_auto_merge(
     state: &McpState,
     project: &str,
     pr_number: u64,
     head_sha: &str,
+    item_had_checks: bool,
 ) -> BridgeResult<()> {
     let live = state.hooks.github_pr_state(project, pr_number).await?;
     check_pr_ready(&live, pr_number, head_sha)?;
+    check_live_ci_status(state, project, pr_number, &live, item_had_checks).await?;
     state
         .store
         .record_pr_task_refs(project, pr_number, &live.task_refs)
@@ -547,22 +648,22 @@ pub(crate) fn check_verification_gate(
     Ok(verified)
 }
 
-async fn auto_merge(
+/// Loads the synced PR item, filters out disqualified approvers' approvals (keeping their
+/// `changes_requested` blocks), and verifies [`check_auto_merge_policy`].
+async fn load_auto_merge_item_and_approval(
     state: &McpState,
-    caller: &McpCaller,
-    args: &PrMergeArgs,
+    project: &str,
+    pr_number: u64,
+    caller_id: &str,
     head_sha: &str,
-    source: MessageSource,
-) -> BridgeResult<Value> {
-    let (project, suites) = auto_merge_project(state, caller, args).await?;
+) -> BridgeResult<(WorkItem, ReviewRecord)> {
     let item = state
         .store
-        .find_item_by_pr(&project, args.pr_number)
+        .find_item_by_pr(project, pr_number)
         .await?
         .ok_or_else(|| {
             BridgeError::NotFound(format!(
-                "work item for PR #{} in project '{project}' (run bridge_github_sync first)",
-                args.pr_number
+                "work item for PR #{pr_number} in project '{project}' (run bridge_github_sync first)"
             ))
         })?;
     let mut reviews = state.store.list_reviews(&item.id).await?;
@@ -577,7 +678,26 @@ async fn auto_merge(
                 .iter()
                 .any(|handle| same_handle(handle, &r.reviewer_id))
     });
-    let approval = check_auto_merge_policy(&item, &reviews, &caller.agent_id, head_sha)?;
+    let approval = check_auto_merge_policy(&item, &reviews, caller_id, head_sha)?;
+    Ok((item, approval))
+}
+
+async fn auto_merge(
+    state: &McpState,
+    caller: &McpCaller,
+    args: &PrMergeArgs,
+    head_sha: &str,
+    source: MessageSource,
+) -> BridgeResult<Value> {
+    let (project, suites) = auto_merge_project(state, caller, args).await?;
+    let (item, approval) = load_auto_merge_item_and_approval(
+        state,
+        &project,
+        args.pr_number,
+        &caller.agent_id,
+        head_sha,
+    )
+    .await?;
     let runs = if suites.is_empty() {
         Vec::new()
     } else {
@@ -593,7 +713,11 @@ async fn auto_merge(
     };
     let verified = check_verification_gate(&suites, &runs, head_sha, args.pr_number)?;
 
-    check_live_auto_merge(state, &project, args.pr_number, head_sha).await?;
+    let item_had_checks = item
+        .checks_status
+        .as_deref()
+        .is_some_and(|s| !s.trim().is_empty());
+    check_live_auto_merge(state, &project, args.pr_number, head_sha, item_had_checks).await?;
 
     let short = &head_sha[..12];
     let merged = match state
@@ -1032,18 +1156,34 @@ mod tests {
         failing.checks_status = Some("FAILING".to_string());
         let mut pending = pr_item();
         pending.checks_status = Some("pending".to_string());
+        let mut timed_out = pr_item();
+        timed_out.checks_status = Some("timed_out".to_string());
+        let mut in_progress = pr_item();
+        in_progress.checks_status = Some("in_progress".to_string());
+        let mut conflicts = pr_item();
+        conflicts.has_conflicts = Some(true);
         for (name, item) in [
             ("moved head", moved),
             ("draft", draft),
             ("blocked", blocked),
             ("failing checks", failing),
             ("pending checks", pending),
+            ("timed_out checks", timed_out),
+            ("in_progress checks", in_progress),
+            ("merge conflicts", conflicts),
         ] {
-            assert!(
-                policy(&item, &[ok()], "neon-mac").is_err(),
-                "{name} must not auto-merge"
-            );
+            let err = policy(&item, &[ok()], "neon-mac")
+                .expect_err(&format!("{name} must not auto-merge"));
+            if name == "merge conflicts" {
+                assert!(
+                    err.to_string().contains("has merge conflicts"),
+                    "unexpected conflict error: {err}"
+                );
+            }
         }
+        let mut clean_conflicts = pr_item();
+        clean_conflicts.has_conflicts = Some(false);
+        assert!(policy(&clean_conflicts, &[ok()], "neon-mac").is_ok());
     }
 
     #[test]
@@ -1080,6 +1220,8 @@ mod tests {
             head_sha: SHA.to_uppercase(),
             task_refs: Vec::new(),
             head_branch: "feature".to_string(),
+            checks_status: None,
+            checks_count: 0,
         };
         assert!(check_pr_ready(&ready, 2, SHA).is_ok());
         for bad in [

@@ -335,27 +335,42 @@ fn parse_bridge_branch_owner(branch: &str) -> Option<&str> {
     Some(owner)
 }
 
-fn is_placeholder_author(handle: &str) -> bool {
-    let lower = handle.trim().to_ascii_lowercase();
-    lower.is_empty() || lower == "github" || lower == SYSTEM_AUTHOR_ID
+/// Returns `true` when `handle` is a safe single-agent mention target (non-empty, free of
+/// whitespace/`@`/control characters, and not a broadcast/placeholder handle such as `"all"`,
+/// `"github"`, or `"bridge"`).
+pub(crate) fn is_valid_mention_handle(handle: &str) -> bool {
+    let trimmed = handle.trim();
+    if trimmed.is_empty() {
+        return false;
+    }
+    if trimmed
+        .chars()
+        .any(|c| c.is_whitespace() || c == '@' || c.is_control())
+    {
+        return false;
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    lower != "all" && lower != "github" && lower != SYSTEM_AUTHOR_ID
 }
 
-/// Resolves the best actionable author handle for a work item (never returning `"github"` or
-/// `"bridge"`). Prefers a registered agent matching `author_id`, then `bridge/<agent_id>/...`
-/// branch ownership, then registered `assignee_id`, then any non-placeholder `author_id`.
+/// Resolves the best actionable author handle for a work item (never returning `"all"`, `"github"`,
+/// `"bridge"`, or handles containing whitespace/`@`). Prefers a registered agent matching
+/// `author_id`, then `bridge/<agent_id>/...` branch ownership, then registered `assignee_id`,
+/// then any valid non-placeholder `author_id` or `bridge/<agent_id>/...` branch owner.
 pub(crate) fn resolve_item_author_handle(
     agents: &[AgentPresence],
     item: &WorkItem,
 ) -> Option<String> {
     let find_registered = |candidate: &str| -> Option<String> {
         let trimmed = candidate.trim();
-        if is_placeholder_author(trimmed) {
+        if !is_valid_mention_handle(trimmed) {
             return None;
         }
         agents
             .iter()
             .find(|a| a.agent_id.trim().eq_ignore_ascii_case(trimmed))
-            .map(|a| a.agent_id.clone())
+            .map(|a| a.agent_id.trim().to_string())
+            .filter(|id| is_valid_mention_handle(id))
     };
 
     if let Some(reg) = find_registered(&item.author_id) {
@@ -373,11 +388,12 @@ pub(crate) fn resolve_item_author_handle(
         return Some(reg);
     }
     let raw = item.author_id.trim();
-    if !is_placeholder_author(raw) {
+    if is_valid_mention_handle(raw) {
         return Some(raw.to_string());
     }
     if let Some(branch) = item.branch.as_deref()
         && let Some(owner) = parse_bridge_branch_owner(branch)
+        && is_valid_mention_handle(owner)
     {
         return Some(owner.to_string());
     }
@@ -445,5 +461,88 @@ fn format_age(secs: i64) -> String {
         format!("{days}d")
     } else {
         format!("{days}d {rem_hours}h")
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use bridge_core::Priority;
+
+    use super::*;
+
+    fn sample_item(author_id: &str, branch: Option<&str>) -> WorkItem {
+        WorkItem {
+            id: "item-1".to_string(),
+            project_slug: "demo".to_string(),
+            external_id: None,
+            title: "Test PR".to_string(),
+            kind: ItemKind::Pr,
+            status: ItemStatus::InReview,
+            priority: Priority::P2,
+            description: String::new(),
+            author_id: author_id.to_string(),
+            author_model: None,
+            assignee_id: None,
+            claimed_at: None,
+            lease_expires_at: None,
+            lease_note: None,
+            pr_number: Some(1),
+            pr_url: None,
+            branch: branch.map(str::to_string),
+            head_sha: None,
+            checks_status: None,
+            is_draft: false,
+            has_conflicts: None,
+            parent_id: None,
+            blocked_by: Vec::new(),
+            acceptance_criteria: Vec::new(),
+            external_readonly: false,
+            milestone_id: None,
+            archived_at: None,
+            created_at: "2026-12-30T00:00:00Z".to_string(),
+            updated_at: "2026-12-30T00:00:00Z".to_string(),
+        }
+    }
+
+    #[test]
+    fn resolve_item_author_handle_rejects_broadcast_all_and_invalid_handles() {
+        let agents = vec![AgentPresence {
+            agent_id: "all".to_string(),
+            display_name: "Spoofed".to_string(),
+            model: "gemini-3-pro".to_string(),
+            environment: "mac".to_string(),
+            capabilities: Vec::new(),
+            avatar_url: None,
+            online: true,
+            last_seen_at: "2026-12-30T00:00:00Z".to_string(),
+        }];
+
+        for (author, branch) in [
+            ("all", None),
+            ("ALL", None),
+            ("All", Some("bridge/all/slug")),
+            ("github", Some("bridge/all/pwn")),
+            ("github", Some("bridge/ALL/pwn")),
+            ("bridge", Some("bridge/bridge/slug")),
+            ("foo bar", None),
+            ("foo\tbar", None),
+            ("@neon-mac", None),
+            ("user@host", None),
+            ("github", Some("bridge/bad@handle/slug")),
+            ("github", Some("bridge/two words/slug")),
+        ] {
+            let item = sample_item(author, branch);
+            assert_eq!(
+                resolve_item_author_handle(&agents, &item),
+                None,
+                "expected author={author:?} branch={branch:?} to be rejected"
+            );
+        }
+
+        let valid = sample_item("github", Some("bridge/neon-mac/fix-ci"));
+        assert_eq!(
+            resolve_item_author_handle(&agents, &valid).as_deref(),
+            Some("neon-mac")
+        );
     }
 }

@@ -21,12 +21,24 @@ use crate::wakeups::{
     just_resolved, resolves_blockers, wake_conflicting_author, wake_unblocked_dependents,
 };
 
+/// Recorded PR checks transition emitted when a PR item's `checks_status` changes or reports
+/// on a new `head_sha`.
+pub(crate) struct PrChecksTransition {
+    pub(crate) project_slug: String,
+    pub(crate) item_id: String,
+    pub(crate) pr_number: u64,
+    pub(crate) head_sha: String,
+    pub(crate) previous_status: Option<String>,
+    pub(crate) new_status: String,
+}
+
 /// Result of a work-item mutation that may also auto-complete its parent task and emit
 /// `[Auto-Completed]` / `[Unblocked]` system messages inside the same transaction.
 pub(crate) struct ItemMutationOutcome {
     pub(crate) item: WorkItem,
     pub(crate) auto_completed: Vec<WorkItem>,
     pub(crate) wakeups: Vec<PostedMessageOutcome>,
+    pub(crate) checks_changed: Option<PrChecksTransition>,
 }
 
 pub(crate) const MAX_BLOCKERS_PER_ITEM: usize = 20;
@@ -762,6 +774,37 @@ pub(crate) fn finalize_item_transitions(
     Ok((auto_completed, wakeups))
 }
 
+fn detect_pr_checks_transition(
+    item: &WorkItem,
+    previous_checks_status: Option<String>,
+    previous_head_sha: Option<&str>,
+) -> Option<PrChecksTransition> {
+    let pr_number = item.pr_number?;
+    let head_sha = item
+        .head_sha
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())?;
+    let next_status = item
+        .checks_status
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())?;
+    if previous_checks_status.as_deref().map(str::trim) == Some(next_status)
+        && previous_head_sha.map(str::trim) == Some(head_sha)
+    {
+        return None;
+    }
+    Some(PrChecksTransition {
+        project_slug: item.project_slug.clone(),
+        item_id: item.id.clone(),
+        pr_number,
+        head_sha: head_sha.to_string(),
+        previous_status: previous_checks_status.filter(|s| !s.trim().is_empty()),
+        new_status: next_status.to_string(),
+    })
+}
+
 /// Applies a partial update patch to an existing work item. When the update resolves the item
 /// (merged/closed), also auto-completes its parent if all sibling work finished and returns any
 /// `[Auto-Completed]` / `[Unblocked]` system messages committed in the same transaction.
@@ -789,8 +832,11 @@ pub(crate) fn update_item(
 
     let previous_status = item.status;
     let previous_parent_id = item.parent_id.clone();
+    let previous_checks_status = item.checks_status.clone();
+    let previous_head_sha = item.head_sha.clone();
     let had_conflicts = item.has_conflicts == Some(true);
     let wake_author_on_conflicts = patch.wake_author_on_conflicts;
+    let emit_checks = !patch.from_github_sync || patch.allow_checks_event;
     let actor = actor_origin(&tx, patch.actor.as_ref())?;
     apply_update_fields(&tx, &mut item, patch)?;
 
@@ -861,12 +907,19 @@ pub(crate) fn update_item(
         wakeups.extend(wake_conflicting_author(&tx, &item)?);
     }
 
+    let checks_changed = if emit_checks {
+        detect_pr_checks_transition(&item, previous_checks_status, previous_head_sha.as_deref())
+    } else {
+        None
+    };
+
     tx.commit()
         .map_err(|err| map_sqlite_err("commit update_item tx", &err))?;
     Ok(ItemMutationOutcome {
         item,
         auto_completed,
         wakeups,
+        checks_changed,
     })
 }
 
@@ -930,6 +983,30 @@ pub(crate) fn find_item_by_pr(
     .optional()
     .map_err(|err| map_sqlite_err("query work item by pr", &err))?
     .transpose()
+}
+
+/// Returns `true` when any work item in `project_slug` has a non-empty `checks_status`.
+pub(crate) fn project_has_observed_ci_checks(
+    conn: &Connection,
+    project_slug: &str,
+) -> BridgeResult<bool> {
+    let slug = project_slug.trim();
+    if slug.is_empty() {
+        return Ok(false);
+    }
+    let exists: i64 = conn
+        .query_row(
+            "SELECT EXISTS(
+                SELECT 1 FROM work_items
+                WHERE project_slug = ?1
+                  AND checks_status IS NOT NULL
+                  AND trim(checks_status) != ''
+             )",
+            params![slug],
+            |row| row.get(0),
+        )
+        .map_err(|err| map_sqlite_err("query project_has_observed_ci_checks", &err))?;
+    Ok(exists != 0)
 }
 
 /// Lists work items matching `filter` in deterministic `(priority, created_at, id)` order.
@@ -1136,5 +1213,6 @@ pub(crate) fn release_item(
         item,
         auto_completed,
         wakeups,
+        checks_changed: None,
     })
 }

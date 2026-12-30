@@ -717,6 +717,8 @@ fn to_hook_state(state: PrMergeState) -> PullRequestState {
         head_sha: state.head_sha,
         task_refs: state.task_refs,
         head_branch: state.head_branch,
+        checks_status: state.checks_status,
+        checks_count: state.checks_count,
     }
 }
 
@@ -773,5 +775,39 @@ mod tests {
         assert_eq!(other.github.repo.as_deref(), Some("Zane-/other"));
         assert_eq!(other.github.last_sync_at, None);
         assert_eq!(other.github.error, None);
+    }
+
+    #[test]
+    fn to_hook_state_preserves_live_checks_status_and_count() {
+        let with_checks = to_hook_state(PrMergeState {
+            repo: "acme/demo".to_string(),
+            pr_number: 12,
+            open: true,
+            merged: false,
+            is_draft: false,
+            head_sha: "a".repeat(40),
+            task_refs: vec!["task-1".to_string()],
+            head_branch: "bridge/neon-mac/ci-gate".to_string(),
+            checks_status: Some("passing".to_string()),
+            checks_count: 3,
+        });
+        assert_eq!(with_checks.checks_status.as_deref(), Some("passing"));
+        assert_eq!(with_checks.checks_count, 3);
+        assert_eq!(with_checks.head_branch, "bridge/neon-mac/ci-gate");
+
+        let without_checks = to_hook_state(PrMergeState {
+            repo: "acme/demo".to_string(),
+            pr_number: 13,
+            open: true,
+            merged: false,
+            is_draft: false,
+            head_sha: "b".repeat(40),
+            task_refs: Vec::new(),
+            head_branch: "bridge/opus-mac/docs".to_string(),
+            checks_status: None,
+            checks_count: 0,
+        });
+        assert_eq!(without_checks.checks_status, None);
+        assert_eq!(without_checks.checks_count, 0);
     }
 }

@@ -876,6 +876,22 @@ pub enum HubEvent {
     BuildLeasesUpdated(crate::build_lease::BuildLeaseSnapshot),
     /// A spawned cross-model subagent task was created, updated, or finished.
     SubagentUpdated(crate::subagent::SubagentTask),
+    /// A pull request's CI/presubmit `checks_status` changed or reported on a new `head_sha`.
+    PrChecksChanged {
+        /// Owning project slug.
+        project_slug: String,
+        /// Work item ID tracking the pull request.
+        item_id: String,
+        /// GitHub pull request number.
+        pr_number: u64,
+        /// Commit SHA the checks status applies to.
+        head_sha: String,
+        /// Previous `checks_status` before the transition, if any.
+        #[serde(default)]
+        previous_status: Option<String>,
+        /// New `checks_status` recorded on the item.
+        new_status: String,
+    },
 }
 
 impl HubEvent {
@@ -912,6 +928,7 @@ impl HubEvent {
             Self::ProposalUpdated(_) => "proposal_updated",
             Self::BuildLeasesUpdated(_) => "build_leases_updated",
             Self::SubagentUpdated(_) => "subagent_updated",
+            Self::PrChecksChanged { .. } => "pr_checks_changed",
         }
     }
 
@@ -931,7 +948,8 @@ impl HubEvent {
             | Self::AutopilotDeleted { project_slug, .. }
             | Self::GoalUpdated { project_slug, .. }
             | Self::GoalDeleted { project_slug, .. }
-            | Self::GoalEvidenceRecorded { project_slug, .. } => Some(project_slug.as_str()),
+            | Self::GoalEvidenceRecorded { project_slug, .. }
+            | Self::PrChecksChanged { project_slug, .. } => Some(project_slug.as_str()),
             Self::SessionUpdated(route) => Some(route.project_slug.as_str()),
             Self::ApprovalUpdated(approval) => Some(approval.project_slug.as_str()),
             Self::RunUpdated(run) => Some(run.project_slug.as_str()),

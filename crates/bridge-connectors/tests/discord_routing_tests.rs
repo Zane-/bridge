@@ -109,6 +109,7 @@ async fn discord_per_project_channels_route_outbound_events() {
             external_readonly: false,
             milestone_id: None,
             from_github_sync: false,
+            allow_checks_event: false,
         })
         .await
         .unwrap();

@@ -1090,6 +1090,27 @@ impl GitHubBridge {
         }
 
         if let Some(existing) = self.find_open_pr_by_head(repo, &head, &base).await? {
+            if existing.is_draft && !draft {
+                let ready_args = vec![
+                    "pr".to_string(),
+                    "ready".to_string(),
+                    existing.pr_number.to_string(),
+                    "--repo".to_string(),
+                    repo.to_string(),
+                ];
+                let ready_out = self.runner.run("gh", &ready_args, None).await?;
+                if !ready_out.is_success() {
+                    return Err(BridgeError::Connector(format!(
+                        "gh pr ready failed for {repo}#{} (exit {}): {}",
+                        existing.pr_number,
+                        ready_out.status_code,
+                        first_stderr_line(&ready_out.stderr)
+                    )));
+                }
+                let mut ready_pr = existing;
+                ready_pr.is_draft = false;
+                return Ok(ready_pr);
+            }
             return Ok(existing);
         }
 

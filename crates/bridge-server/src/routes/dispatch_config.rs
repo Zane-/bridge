@@ -625,7 +625,7 @@ pub(crate) fn patch_toml_enroll_project(
         let cwd_toml = toml::Value::String(cwd.to_string_lossy().into_owned()).to_string();
         let block = format!(
             "[projects.{key}]\nenabled = true\ncwd = {cwd_toml}\n\
-             allow_agent_worktree_edit = true\nallow_approval_gated_merge = false\n"
+             allow_agent_worktree_edit = true\n"
         );
         let lines: Vec<&str> = updated.lines().collect();
         if let Some(agent_idx) = lines.iter().position(|l| is_agents_array_header(l.trim())) {

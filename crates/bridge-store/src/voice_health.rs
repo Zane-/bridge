@@ -14,6 +14,10 @@ pub(crate) struct VoiceHealth {
 }
 
 impl VoiceHealth {
+    pub(crate) fn worker_connected(&self) -> bool {
+        self.workers > 0
+    }
+
     /// Counts an opened stream. Returns whether calls now show something else.
     pub(crate) fn worker_opened(&mut self) -> bool {
         self.workers += 1;

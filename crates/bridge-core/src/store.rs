@@ -3263,6 +3263,11 @@ pub trait BridgeStore: Send + Sync {
         Box::new(())
     }
 
+    /// Whether a voice worker's events stream is open.
+    fn voice_worker_connected(&self) -> bool {
+        false
+    }
+
     /// Takes the voice worker's report on its speech vendors in a running call, and broadcasts
     /// [`HubEvent::CallUpdated`] when it changes what the call shows.
     async fn report_voice_status(

@@ -183,7 +183,7 @@ pub(crate) fn check_auto_merge_policy(
     let pr = item.pr_number.unwrap_or_default();
     if item.is_draft {
         return Err(BridgeError::Conflict(format!(
-            "auto-merge: PR #{pr} item is a draft"
+            "auto-merge: PR #{pr} item is a draft; mark it ready for review first (call bridge_pr_create with draft=false on your branch or run `gh pr ready`)"
         )));
     }
     if matches!(
@@ -273,7 +273,7 @@ fn check_pr_ready(pr: &PullRequestState, pr_number: u64, head_sha: &str) -> Brid
     }
     if pr.is_draft {
         return Err(BridgeError::Conflict(format!(
-            "PR #{pr_number} is still a draft; mark it ready for review first"
+            "PR #{pr_number} is still a draft; mark it ready for review first (call bridge_pr_create with draft=false on your branch or run `gh pr ready`)"
         )));
     }
     if !pr.head_sha.eq_ignore_ascii_case(head_sha) {

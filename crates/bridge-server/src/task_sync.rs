@@ -266,11 +266,7 @@ async fn export_and_apply(
     {
         require_descends(repo, last, sha).await?;
     }
-    let nanos = jiff::Timestamp::now().as_nanosecond();
-    let worktree = std::env::temp_dir().join(format!(
-        "bridge-task-sync-{}-{project_slug}-{nanos}",
-        std::process::id()
-    ));
+    let worktree = checkout_path(project_slug);
     prepare_worktree(repo, sha, &worktree)
         .await
         .map_err(BridgeError::Connector)?;
@@ -291,6 +287,15 @@ async fn export_and_apply(
             expected_commit: last,
         })
         .await
+}
+
+/// Where one sync checks its commit out. No two calls may get the same path, even for equal
+/// slugs in separate hubs of one process, which is how the tests run.
+fn checkout_path(project_slug: &str) -> PathBuf {
+    std::env::temp_dir().join(format!(
+        "bridge-task-sync-{project_slug}-{}",
+        uuid::Uuid::new_v4()
+    ))
 }
 
 /// Refuses a commit that would take the tasks back to an older or unrelated state.
@@ -441,6 +446,14 @@ mod tests {
     /// Runs `script` with room to spare, so a loaded machine doesn't time it out.
     async fn run(script: &str, cap: usize) -> BridgeResult<String> {
         run_export(&std::env::temp_dir(), &suite(script, 60), cap).await
+    }
+
+    /// Two checkouts at one path write over each other's git records, and the clock alone
+    /// repeats: macOS only advances it in microseconds.
+    #[test]
+    fn every_checkout_gets_its_own_path() {
+        let paths: BTreeSet<PathBuf> = (0..1000).map(|_| checkout_path("penny")).collect();
+        assert_eq!(paths.len(), 1000);
     }
 
     #[tokio::test]

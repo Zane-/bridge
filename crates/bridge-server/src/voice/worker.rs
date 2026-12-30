@@ -88,7 +88,7 @@ async fn events(State(state): State<AppState>) -> ApiResult<Response> {
     // Subscribe first, so a change made while the snapshot is read is not lost.
     let changes = state.store.subscribe();
     let speech = state.store.subscribe_speech();
-    let connected = state.store.connect_voice_worker();
+    let connection = state.store.connect_voice_worker();
     let calls = state
         .store
         .list_calls(None, true, MAX_SNAPSHOT_CALLS)
@@ -112,12 +112,12 @@ async fn events(State(state): State<AppState>) -> ApiResult<Response> {
         .filter_map(|item| future::ready(item.ok().flatten()));
     let frames = stream::once(future::ready(snapshot))
         .chain(live)
+        .take_until(wait_for_shutdown(state.shutdown_rx.clone()))
         .map(move |frame| {
-            // The stream holds the guard, so the worker counts as connected until it closes.
-            let _ = &connected;
+            // Held by the stream, so the worker counts as connected until it goes.
+            let _connected = &connection;
             Ok::<_, Infallible>(frame)
-        })
-        .take_until(wait_for_shutdown(state.shutdown_rx.clone()));
+        });
     Ok(Sse::new(frames)
         .keep_alive(KeepAlive::new().interval(Duration::from_secs(15)))
         .into_response())

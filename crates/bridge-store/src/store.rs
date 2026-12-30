@@ -527,6 +527,10 @@ impl BridgeStore for SqliteStore {
         Box::new(WorkerStream(self.clone()))
     }
 
+    fn voice_worker_connected(&self) -> bool {
+        self.voice_health().worker_connected()
+    }
+
     async fn report_voice_status(&self, call_id: &str, status: VendorStatus) -> BridgeResult<()> {
         let (id, this) = (call_id.to_string(), self.clone());
         self.with_conn(move |conn| {

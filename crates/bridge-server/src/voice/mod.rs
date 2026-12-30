@@ -3,6 +3,7 @@
 //! The protocol is in `docs/voice-protocol.md`.
 
 pub mod sessions;
+pub mod setup;
 pub mod token;
 pub mod worker;
 

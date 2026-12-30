@@ -437,7 +437,7 @@ fn claude_and_agy_drivers_enforce_isolation_and_honest_capabilities() {
         toolchains: vec![],
         extra_allowed_commands: vec![],
         extra_args: vec![],
-        shared_cargo_target_dir: None,
+        cargo_target_dir: None,
         hooks: TurnHooks::default(),
     };
     let spec = claude
@@ -518,7 +518,7 @@ fn agy_driver_enforces_sandbox_and_read_only_settings() {
         toolchains: vec![],
         extra_allowed_commands: vec![],
         extra_args: vec![],
-        shared_cargo_target_dir: None,
+        cargo_target_dir: None,
         hooks: TurnHooks::default(),
     };
     let mut resume_req = req.clone();
@@ -821,7 +821,7 @@ async fn claude_restricted_blocks_writes_despite_permissive_settings() {
         toolchains: vec![],
         extra_allowed_commands: vec![],
         extra_args: vec![],
-        shared_cargo_target_dir: None,
+        cargo_target_dir: None,
         hooks: TurnHooks::default(),
     };
     let out = driver
@@ -951,6 +951,7 @@ fn json_output_parser_and_prompt_provenance_headers() {
         worktree_rotated_from: None,
         worktree_dirty_warning: None,
         allow_approval_gated_merge: false,
+        merge_policy: bridge_dispatch::ProjectMergePolicy::ApprovalCardRequired,
         resumed: true,
         prior_context: &prior,
         new_messages: &new_msgs,
@@ -984,6 +985,7 @@ fn worktree_edit_prompt_includes_branch_and_boundaries() {
         worktree_rotated_from: None,
         worktree_dirty_warning: None,
         allow_approval_gated_merge: false,
+        merge_policy: bridge_dispatch::ProjectMergePolicy::ApprovalCardRequired,
         resumed: false,
         prior_context: &[],
         new_messages: &[],
@@ -996,11 +998,12 @@ fn worktree_edit_prompt_includes_branch_and_boundaries() {
     assert!(wt_prompt.contains("worktree_edit"));
     assert!(wt_prompt.contains("bridge-dispatched-edit"));
     assert!(wt_prompt.contains("NEVER merge to main/master"));
+    assert!(wt_prompt.contains("Auto-merge is OFF for this project"));
     assert!(wt_prompt.contains("bridge/neon-mac/*"));
     assert!(!wt_prompt.contains("main session"));
 
-    // Even if allow_approval_gated_merge is set on a project config, CLI prompt keeps raw
-    // `gh pr merge` hard-denied until a Hub-verified MCP merge tool exists.
+    // Even when auto-merge is enabled on the project, CLI prompt keeps raw `gh pr merge`
+    // hard-denied and explicitly tells the agent to use `bridge_pr_merge` directly without a card.
     let merge_prompt = build_turn_prompt(&TurnPromptInput {
         agent_id: "opus-mac",
         project: None,
@@ -1014,6 +1017,7 @@ fn worktree_edit_prompt_includes_branch_and_boundaries() {
         worktree_rotated_from: None,
         worktree_dirty_warning: None,
         allow_approval_gated_merge: true,
+        merge_policy: bridge_dispatch::ProjectMergePolicy::AutoMergeEnabled,
         resumed: true,
         prior_context: &[],
         new_messages: &[],
@@ -1023,6 +1027,8 @@ fn worktree_edit_prompt_includes_branch_and_boundaries() {
     });
     assert!(merge_prompt.contains("NEVER merge to main/master"));
     assert!(merge_prompt.contains("NEVER push directly to main/master"));
+    assert!(merge_prompt.contains("Auto-merge is ENABLED for this project"));
+    assert!(merge_prompt.contains("gh pr ready"));
     assert!(!merge_prompt.contains("[LEAD TRIAGE]"));
 
     let roster = vec!["neon-mac".to_string()];
@@ -1039,6 +1045,7 @@ fn worktree_edit_prompt_includes_branch_and_boundaries() {
         worktree_rotated_from: None,
         worktree_dirty_warning: None,
         allow_approval_gated_merge: false,
+        merge_policy: bridge_dispatch::ProjectMergePolicy::ApprovalCardRequired,
         resumed: true,
         prior_context: &[],
         new_messages: &[],
@@ -1227,7 +1234,7 @@ fn worktree_edit_driver_specs_enforce_mcp_profile_and_hard_denies() {
         toolchains: vec![],
         extra_allowed_commands: vec![],
         extra_args: vec![],
-        shared_cargo_target_dir: None,
+        cargo_target_dir: None,
         hooks: TurnHooks::default(),
     };
     let cspec = claude
@@ -1576,7 +1583,7 @@ fn approval_gated_merge_and_branch_push_driver_gates() {
         toolchains: vec![],
         extra_allowed_commands: vec![],
         extra_args: vec![],
-        shared_cargo_target_dir: None,
+        cargo_target_dir: None,
         hooks: TurnHooks::default(),
     };
     let cspec_merge = claude
@@ -2029,7 +2036,7 @@ fn drivers_emit_effort_flag_and_deduplicate_extra_args() {
             "--effort=medium".to_string(),
             "--verbose".to_string(),
         ],
-        shared_cargo_target_dir: None,
+        cargo_target_dir: None,
         hooks: TurnHooks::default(),
     };
 
@@ -2124,7 +2131,7 @@ fn agy_worktree_edit_allows_node_and_symlinked_node_modules_read_only() {
         toolchains: vec![],
         extra_allowed_commands: vec![],
         extra_args: vec![],
-        shared_cargo_target_dir: None,
+        cargo_target_dir: None,
         hooks: TurnHooks::default(),
     };
     let spec = agy
@@ -2272,6 +2279,7 @@ fn worktree_rotates_clean_merged_branch_and_refuses_dirty_merged_branch() {
         worktree_rotated_from: wt_dirty.rotated_from.as_deref(),
         worktree_dirty_warning: wt_dirty.dirty_warning.as_deref(),
         allow_approval_gated_merge: false,
+        merge_policy: bridge_dispatch::ProjectMergePolicy::ApprovalCardRequired,
         resumed: true,
         prior_context: &[],
         new_messages: &[],
@@ -2307,6 +2315,7 @@ fn worktree_rotates_clean_merged_branch_and_refuses_dirty_merged_branch() {
         worktree_rotated_from: rotated_wt.rotated_from.as_deref(),
         worktree_dirty_warning: rotated_wt.dirty_warning.as_deref(),
         allow_approval_gated_merge: false,
+        merge_policy: bridge_dispatch::ProjectMergePolicy::ApprovalCardRequired,
         resumed: true,
         prior_context: &[],
         new_messages: &[],
@@ -2527,6 +2536,7 @@ fn skills_prompt_injection_respects_mode_and_budget() {
         worktree_rotated_from: None,
         worktree_dirty_warning: None,
         allow_approval_gated_merge: false,
+        merge_policy: bridge_dispatch::ProjectMergePolicy::ApprovalCardRequired,
         resumed: false,
         prior_context: &[],
         new_messages: &[review_msg],
@@ -2653,7 +2663,7 @@ fn hub_system_work_wakeups_escalate_to_worktree_edit_only_when_allowed() {
 fn make_shared_target_request(
     cwd: PathBuf,
     profile: PermissionProfile,
-    shared_dir: PathBuf,
+    target_dir: PathBuf,
 ) -> DriverTurnRequest {
     DriverTurnRequest {
         agent_id: "neon-mac".to_string(),
@@ -2676,19 +2686,19 @@ fn make_shared_target_request(
         toolchains: vec![],
         extra_allowed_commands: vec![],
         extra_args: vec![],
-        shared_cargo_target_dir: Some(shared_dir),
+        cargo_target_dir: Some(target_dir),
         hooks: TurnHooks::default(),
     }
 }
 
 #[test]
-fn shared_cargo_target_dir_injected_only_for_worktree_edit() {
+fn worktree_cargo_target_dir_resolution_is_isolated_per_worktree() {
     use bridge_dispatch::{
-        build_agy_worktree_edit_settings_json_with_extra_dirs, ensure_shared_cargo_target_dir,
-        resolve_shared_cargo_target_dir,
+        cargo_target_dir_for_worktree_path, ensure_worktree_cargo_target_dir,
+        resolve_worktree_cargo_target_dir, resolve_worktree_location,
     };
 
-    let tmp = std::env::temp_dir().join(format!("bridge-shared-target-{}", uuid::Uuid::new_v4()));
+    let tmp = std::env::temp_dir().join(format!("bridge-isolated-res-{}", uuid::Uuid::new_v4()));
     let wt_root = tmp.join("worktrees");
     let rust_repo = tmp.join("rust-repo");
     let js_repo = tmp.join("js-repo");
@@ -2696,27 +2706,89 @@ fn shared_cargo_target_dir_injected_only_for_worktree_edit() {
     std::fs::create_dir_all(&js_repo).unwrap();
     std::fs::write(rust_repo.join("Cargo.toml"), "[workspace]\n").unwrap();
 
-    // Non-Rust repos do not get a shared CARGO_TARGET_DIR.
+    let wt_neon_pr = resolve_worktree_location(&wt_root, "Bridge", "neon-mac", "pr:123").path;
+    let wt_neon_item =
+        resolve_worktree_location(&wt_root, "Bridge", "neon-mac", "item:abc12345").path;
+    let wt_opus_pr = resolve_worktree_location(&wt_root, "Bridge", "opus-mac", "pr:123").path;
+
+    // Non-Rust repos and unmanaged paths do not get a CARGO_TARGET_DIR.
     assert_eq!(
-        ensure_shared_cargo_target_dir(&wt_root, &js_repo, "frontend"),
+        ensure_worktree_cargo_target_dir(&wt_root, &js_repo, &wt_neon_pr),
+        None
+    );
+    assert_eq!(
+        cargo_target_dir_for_worktree_path(&wt_root, &rust_repo),
+        None
+    );
+    assert_eq!(
+        cargo_target_dir_for_worktree_path(&wt_root, &wt_root.join("bridge/neon-mac")),
+        None
+    );
+    assert_eq!(
+        cargo_target_dir_for_worktree_path(
+            &wt_root,
+            &wt_root.join("bridge/neon-mac/../opus-mac/pr-1")
+        ),
         None
     );
 
-    // Rust repos share one deterministic sibling directory `<root>/../cargo-target/<project>`.
+    let expected_neon_pr = tmp
+        .join("cargo-target")
+        .join("bridge")
+        .join("worktrees")
+        .join("neon-mac")
+        .join("pr-123");
     assert_eq!(
-        resolve_shared_cargo_target_dir(&wt_root, "Bridge"),
-        tmp.join("cargo-target").join("bridge")
+        resolve_worktree_cargo_target_dir(&wt_root, "Bridge", "neon-mac", "pr:123"),
+        expected_neon_pr
     );
-    let created = ensure_shared_cargo_target_dir(&wt_root, &rust_repo, "Bridge")
-        .expect("rust repo gets shared cargo target dir");
-    assert!(created.is_dir());
-    let shared_str = created.to_string_lossy().to_string();
+    assert_eq!(
+        cargo_target_dir_for_worktree_path(&wt_root, &wt_neon_pr),
+        Some(expected_neon_pr)
+    );
 
-    // WorktreeEdit: both ClaudeDriver and AgyDriver pass --add-dir and CARGO_TARGET_DIR env.
+    let target_neon_pr = ensure_worktree_cargo_target_dir(&wt_root, &rust_repo, &wt_neon_pr)
+        .expect("neon pr gets isolated cargo target dir");
+    let target_neon_item = ensure_worktree_cargo_target_dir(&wt_root, &rust_repo, &wt_neon_item)
+        .expect("neon item gets isolated cargo target dir");
+    let target_opus_pr = ensure_worktree_cargo_target_dir(&wt_root, &rust_repo, &wt_opus_pr)
+        .expect("opus pr gets isolated cargo target dir");
+    assert!(target_neon_pr.is_dir());
+    assert_ne!(target_neon_pr, target_neon_item);
+    assert_ne!(target_neon_pr, target_opus_pr);
+    assert_ne!(target_neon_item, target_opus_pr);
+
+    let _ = std::fs::remove_dir_all(&tmp);
+}
+
+#[test]
+fn worktree_cargo_target_dir_injected_only_for_worktree_edit() {
+    use bridge_dispatch::{
+        build_agy_worktree_edit_settings_json_with_extra_dirs, ensure_worktree_cargo_target_dir,
+        resolve_worktree_location,
+    };
+
+    let tmp = std::env::temp_dir().join(format!("bridge-isolated-target-{}", uuid::Uuid::new_v4()));
+    let wt_root = tmp.join("worktrees");
+    let rust_repo = tmp.join("rust-repo");
+    std::fs::create_dir_all(&rust_repo).unwrap();
+    std::fs::write(rust_repo.join("Cargo.toml"), "[workspace]\n").unwrap();
+
+    let wt_neon_pr = resolve_worktree_location(&wt_root, "Bridge", "neon-mac", "pr:123").path;
+    let wt_opus_pr = resolve_worktree_location(&wt_root, "Bridge", "opus-mac", "pr:123").path;
+    let target_neon_pr = ensure_worktree_cargo_target_dir(&wt_root, &rust_repo, &wt_neon_pr)
+        .expect("neon pr target");
+    let target_opus_pr = ensure_worktree_cargo_target_dir(&wt_root, &rust_repo, &wt_opus_pr)
+        .expect("opus pr target");
+    let target_str = target_neon_pr.to_string_lossy().to_string();
+    let sibling_str = target_opus_pr.to_string_lossy().to_string();
+
+    // WorktreeEdit: both ClaudeDriver and AgyDriver pass --add-dir and CARGO_TARGET_DIR env
+    // strictly for this worktree's own directory.
     let wt_req = make_shared_target_request(
-        wt_root.join("bridge/neon-mac/pr-123"),
+        wt_neon_pr,
         PermissionProfile::WorktreeEdit,
-        created.clone(),
+        target_neon_pr.clone(),
     );
     for spec in [
         ClaudeDriver::new(None)
@@ -2728,13 +2800,14 @@ fn shared_cargo_target_dir_injected_only_for_worktree_edit() {
     ] {
         assert_eq!(
             spec.env_overrides.get("CARGO_TARGET_DIR"),
-            Some(&shared_str)
+            Some(&target_str)
         );
         assert!(
             spec.args
                 .windows(2)
-                .any(|w| w[0] == "--add-dir" && w[1] == shared_str)
+                .any(|w| w[0] == "--add-dir" && w[1] == target_str)
         );
+        assert!(!spec.args.contains(&sibling_str));
     }
 
     let settings: serde_json::Value =
@@ -2742,7 +2815,7 @@ fn shared_cargo_target_dir_injected_only_for_worktree_edit() {
             &wt_req.cwd,
             None,
             false,
-            &[created.as_path()],
+            &[target_neon_pr.as_path()],
         ))
         .expect("valid agy settings json");
     let allow_strs: Vec<&str> = settings["permissions"]["allow"]
@@ -2751,14 +2824,16 @@ fn shared_cargo_target_dir_injected_only_for_worktree_edit() {
         .iter()
         .filter_map(|v| v.as_str())
         .collect();
-    assert!(allow_strs.contains(&format!("read_file({shared_str})").as_str()));
-    assert!(allow_strs.contains(&format!("write_file({shared_str})").as_str()));
+    assert!(allow_strs.contains(&format!("read_file({target_str})").as_str()));
+    assert!(allow_strs.contains(&format!("write_file({target_str})").as_str()));
+    assert!(!allow_strs.contains(&format!("read_file({sibling_str})").as_str()));
+    assert!(!allow_strs.contains(&format!("write_file({sibling_str})").as_str()));
 
     // ReadReviewReply: NEVER injects CARGO_TARGET_DIR or write permissions even if set.
     let ro_req = make_shared_target_request(
         wt_req.cwd.clone(),
         PermissionProfile::ReadReviewReply,
-        created,
+        target_neon_pr,
     );
     for spec in [
         ClaudeDriver::new(None)
@@ -2769,7 +2844,7 @@ fn shared_cargo_target_dir_injected_only_for_worktree_edit() {
             .expect("agy ro spec"),
     ] {
         assert!(spec.env_overrides.is_empty());
-        assert!(!spec.args.contains(&shared_str));
+        assert!(!spec.args.contains(&target_str));
     }
 
     let _ = std::fs::remove_dir_all(&tmp);
@@ -2862,6 +2937,27 @@ fn create_merged_pr_worktree(wt_root: &Path, repo: &Path, merger: &Path) -> Path
     wt.path
 }
 
+fn make_worktree_target_dir(wt_root: &Path, wt_path: &Path) -> PathBuf {
+    let target = bridge_dispatch::cargo_target_dir_for_worktree_path(wt_root, wt_path)
+        .expect("worktree target path");
+    std::fs::create_dir_all(&target).unwrap();
+    target
+}
+
+fn set_target_last_used_age(target_dir: &Path, age: std::time::Duration) {
+    let marker = target_dir.join(bridge_dispatch::CARGO_TARGET_LAST_USED_MARKER);
+    let file = std::fs::OpenOptions::new()
+        .create(true)
+        .write(true)
+        .truncate(true)
+        .open(&marker)
+        .expect("open last-used marker");
+    let ts = std::time::SystemTime::now()
+        .checked_sub(age)
+        .expect("valid past timestamp");
+    file.set_modified(ts).expect("set marker mtime");
+}
+
 #[test]
 fn prune_merged_ephemeral_worktrees_removes_only_clean_idle_merged_pr_and_item_scopes() {
     use bridge_dispatch::{ensure_worktree_for_branch, prune_merged_ephemeral_worktrees};
@@ -2871,10 +2967,9 @@ fn prune_merged_ephemeral_worktrees_removes_only_clean_idle_merged_pr_and_item_s
     let tmp = std::env::temp_dir().join(format!("bridge-prune-wt-{}", uuid::Uuid::new_v4()));
     let (repo, merger, wt_root) = setup_prune_fixture_repo(&tmp);
 
-    // 1. Clean merged PR worktree (with a stray local target/ dir) -> MUST BE PRUNED.
     let wt_merged_path = create_merged_pr_worktree(&wt_root, &repo, &merger);
+    let target_merged = make_worktree_target_dir(&wt_root, &wt_merged_path);
 
-    // 2. Dirty merged item worktree -> MUST BE KEPT.
     let wt_dirty = ensure_worktree_for_branch(
         &wt_root,
         &repo,
@@ -2885,8 +2980,8 @@ fn prune_merged_ephemeral_worktrees_removes_only_clean_idle_merged_pr_and_item_s
     )
     .expect("dirty wt");
     std::fs::write(wt_dirty.path.join("wip.txt"), "uncommitted\n").unwrap();
+    let target_dirty = make_worktree_target_dir(&wt_root, &wt_dirty.path);
 
-    // 3. Unmerged item worktree (ahead of origin/main) -> MUST BE KEPT.
     let wt_unmerged = ensure_worktree_for_branch(
         &wt_root,
         &repo,
@@ -2899,11 +2994,12 @@ fn prune_merged_ephemeral_worktrees_removes_only_clean_idle_merged_pr_and_item_s
     std::fs::write(wt_unmerged.path.join("unmerged.txt"), "wip\n").unwrap();
     run_git_fixture(&wt_unmerged.path, &["add", "."]);
     run_git_fixture(&wt_unmerged.path, &["commit", "-m", "unmerged work"]);
+    let target_unmerged = make_worktree_target_dir(&wt_root, &wt_unmerged.path);
 
-    // 4. Active clean PR worktree + 5. Persistent channel worktree -> MUST BE KEPT.
     let wt_active =
         ensure_worktree_for_branch(&wt_root, &repo, "bridge", "opus-mac", "pr:99", "main")
             .expect("active wt");
+    let target_active = make_worktree_target_dir(&wt_root, &wt_active.path);
     let wt_channel = ensure_worktree_for_branch(
         &wt_root,
         &repo,
@@ -2913,11 +3009,9 @@ fn prune_merged_ephemeral_worktrees_removes_only_clean_idle_merged_pr_and_item_s
         "main",
     )
     .expect("channel wt");
+    let target_channel = make_worktree_target_dir(&wt_root, &wt_channel.path);
 
-    let mut active_paths = BTreeSet::new();
-    active_paths.insert(wt_active.path.clone());
-
-    // With a large min_idle_age, even wt_merged is skipped as recent.
+    let active_paths = BTreeSet::from([wt_active.path.clone()]);
     let recent = prune_merged_ephemeral_worktrees(
         &wt_root,
         &repo,
@@ -2929,15 +3023,17 @@ fn prune_merged_ephemeral_worktrees_removes_only_clean_idle_merged_pr_and_item_s
     assert_eq!(
         (
             recent.pruned,
+            recent.pruned_target_dirs,
             recent.kept_recent,
             recent.kept_active,
             recent.kept_persistent
         ),
-        (0, 3, 1, 1)
+        (0, 0, 3, 1, 1)
     );
-    assert!(wt_merged_path.exists());
+    assert!(wt_merged_path.exists() && target_merged.exists());
 
-    // With Duration::ZERO, ONLY wt_merged is pruned; every other worktree stays intact.
+    // With Duration::ZERO, only wt_merged is deleted as a worktree, while idle build folders for
+    // dirty, unmerged, and persistent scopes are also reclaimed (active scope stays untouched).
     let report = prune_merged_ephemeral_worktrees(
         &wt_root,
         &repo,
@@ -2949,20 +3045,341 @@ fn prune_merged_ephemeral_worktrees_removes_only_clean_idle_merged_pr_and_item_s
     assert_eq!(
         (
             report.pruned,
+            report.pruned_target_dirs,
             report.kept_dirty,
             report.kept_unmerged,
             report.kept_active,
             report.kept_persistent,
         ),
-        (1, 1, 1, 1, 1)
+        (1, 4, 1, 1, 1, 1)
     );
-    assert!(!wt_merged_path.exists(), "merged pr-42 should be removed");
-    assert!(wt_dirty.path.exists(), "dirty worktree must survive");
-    assert!(wt_unmerged.path.exists(), "unmerged worktree must survive");
-    assert!(wt_active.path.exists(), "active worktree must survive");
+    assert!(!wt_merged_path.exists() && !target_merged.exists());
+    assert!(wt_dirty.path.exists() && !target_dirty.exists());
+    assert!(wt_unmerged.path.exists() && !target_unmerged.exists());
+    assert!(wt_channel.path.exists() && !target_channel.exists());
+    assert!(wt_active.path.exists() && target_active.exists());
+
+    let _ = std::fs::remove_dir_all(&tmp);
+}
+
+#[test]
+fn prune_reclaims_idle_target_dirs_by_last_used_marker_and_keeps_recent_and_active() {
+    use bridge_dispatch::{
+        CARGO_TARGET_LAST_USED_MARKER, ensure_worktree_cargo_target_dir,
+        ensure_worktree_for_branch, prune_merged_ephemeral_worktrees,
+    };
+    use std::collections::BTreeSet;
+    use std::time::Duration;
+
+    let tmp = std::env::temp_dir().join(format!("bridge-prune-idle-{}", uuid::Uuid::new_v4()));
+    let (repo, _merger, wt_root) = setup_prune_fixture_repo(&tmp);
+    std::fs::write(repo.join("Cargo.toml"), "[workspace]\n").unwrap();
+
+    let wt_dirty = ensure_worktree_for_branch(
+        &wt_root,
+        &repo,
+        "bridge",
+        "neon-mac",
+        "item:dirty222",
+        "main",
+    )
+    .expect("dirty wt");
+    std::fs::write(wt_dirty.path.join("wip.txt"), "uncommitted\n").unwrap();
+    let target_dirty =
+        ensure_worktree_cargo_target_dir(&wt_root, &repo, &wt_dirty.path).expect("dirty target");
+
+    let wt_unmerged = ensure_worktree_for_branch(
+        &wt_root,
+        &repo,
+        "bridge",
+        "opus-mac",
+        "item:unmrg333",
+        "main",
+    )
+    .expect("unmerged wt");
+    std::fs::write(wt_unmerged.path.join("unmerged.txt"), "wip\n").unwrap();
+    run_git_fixture(&wt_unmerged.path, &["add", "."]);
+    run_git_fixture(&wt_unmerged.path, &["commit", "-m", "unmerged work"]);
+    let target_unmerged = ensure_worktree_cargo_target_dir(&wt_root, &repo, &wt_unmerged.path)
+        .expect("unmerged target");
+
+    let wt_thread = ensure_worktree_for_branch(
+        &wt_root,
+        &repo,
+        "bridge",
+        "neon-mac",
+        "thread:11111111",
+        "main",
+    )
+    .expect("thread wt");
+    let target_thread =
+        ensure_worktree_cargo_target_dir(&wt_root, &repo, &wt_thread.path).expect("thread target");
+
+    let wt_recent = ensure_worktree_for_branch(
+        &wt_root,
+        &repo,
+        "bridge",
+        "neon-mac",
+        "thread:22222222",
+        "main",
+    )
+    .expect("recent thread wt");
+    let target_recent =
+        ensure_worktree_cargo_target_dir(&wt_root, &repo, &wt_recent.path).expect("recent target");
+
+    let wt_active = ensure_worktree_for_branch(
+        &wt_root,
+        &repo,
+        "bridge",
+        "opus-mac",
+        "thread:33333333",
+        "main",
+    )
+    .expect("active thread wt");
+    let target_active =
+        ensure_worktree_cargo_target_dir(&wt_root, &repo, &wt_active.path).expect("active target");
+
+    let two_hours = Duration::from_hours(2);
+    for dir in [
+        &target_dirty,
+        &target_unmerged,
+        &target_thread,
+        &target_active,
+    ] {
+        set_target_last_used_age(dir, two_hours);
+    }
+    // Calling ensure_worktree_cargo_target_dir refreshes `.bridge-last-used` to now.
+    set_target_last_used_age(&target_recent, two_hours);
+    let _ = ensure_worktree_cargo_target_dir(&wt_root, &repo, &wt_recent.path)
+        .expect("refresh recent target");
+    assert!(target_recent.join(CARGO_TARGET_LAST_USED_MARKER).is_file());
+
+    let active_paths = BTreeSet::from([wt_active.path.clone()]);
+    let report = prune_merged_ephemeral_worktrees(
+        &wt_root,
+        &repo,
+        "bridge",
+        "main",
+        &active_paths,
+        Duration::from_hours(1),
+    );
+    assert_eq!((report.pruned, report.pruned_target_dirs), (0, 3));
+    assert!(wt_dirty.path.exists() && !target_dirty.exists());
+    assert!(wt_unmerged.path.exists() && !target_unmerged.exists());
+    assert!(wt_thread.path.exists() && !target_thread.exists());
+    assert!(wt_recent.path.exists() && target_recent.exists());
+    assert!(wt_active.path.exists() && target_active.exists());
+
+    let _ = std::fs::remove_dir_all(&tmp);
+}
+
+#[test]
+fn prune_removes_idle_orphaned_cargo_targets_for_all_scopes_and_clears_trash() {
+    use bridge_dispatch::prune_merged_ephemeral_worktrees;
+    use std::collections::BTreeSet;
+    use std::time::Duration;
+
+    let tmp = std::env::temp_dir().join(format!("bridge-prune-orphan-{}", uuid::Uuid::new_v4()));
+    let (repo, _merger, wt_root) = setup_prune_fixture_repo(&tmp);
+    let wt_targets = tmp.join("cargo-target/bridge/worktrees/neon-mac");
+
+    let target_orphan_item = wt_targets.join("item-orphan11");
+    let target_orphan_thread = wt_targets.join("thread-orphan22");
+    let target_orphan_channel = wt_targets.join("ch-orphan33");
+    let leftover_trash = tmp.join("cargo-target/bridge/.trash/leftover-1");
+    let legacy_flat_debug = tmp.join("cargo-target/bridge/debug");
+    for dir in [
+        &target_orphan_item,
+        &target_orphan_thread,
+        &target_orphan_channel,
+        &leftover_trash,
+        &legacy_flat_debug,
+    ] {
+        std::fs::create_dir_all(dir).unwrap();
+    }
+    std::fs::write(leftover_trash.join("stale.bin"), "trash").unwrap();
+    std::fs::write(legacy_flat_debug.join("sentinel.bin"), "legacy").unwrap();
+
+    let active_paths = BTreeSet::new();
+    let recent = prune_merged_ephemeral_worktrees(
+        &wt_root,
+        &repo,
+        "bridge",
+        "main",
+        &active_paths,
+        Duration::from_secs(3600),
+    );
+    assert_eq!(recent.pruned_target_dirs, 0);
+    assert!(target_orphan_item.exists());
+    assert!(target_orphan_thread.exists());
+    assert!(target_orphan_channel.exists());
+    assert!(leftover_trash.exists());
+
+    let report = prune_merged_ephemeral_worktrees(
+        &wt_root,
+        &repo,
+        "bridge",
+        "main",
+        &active_paths,
+        Duration::ZERO,
+    );
+    assert_eq!(report.pruned_target_dirs, 3);
+    assert!(!target_orphan_item.exists());
+    assert!(!target_orphan_thread.exists());
+    assert!(!target_orphan_channel.exists());
+    assert!(legacy_flat_debug.join("sentinel.bin").exists());
+
+    for _ in 0..40 {
+        if !leftover_trash.exists() {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    assert!(!leftover_trash.exists(), "leftover trash should be cleared");
+
+    let _ = std::fs::remove_dir_all(&tmp);
+}
+
+#[test]
+fn cleanup_worktree_if_clean_removes_only_matching_cargo_target_dir() {
+    use bridge_dispatch::{ensure_worktree_cargo_target_dir, ensure_worktree_for_branch};
+
+    let tmp = std::env::temp_dir().join(format!("bridge-cleanup-target-{}", uuid::Uuid::new_v4()));
+    let (repo, _merger, wt_root) = setup_prune_fixture_repo(&tmp);
+    std::fs::write(repo.join("Cargo.toml"), "[workspace]\n").unwrap();
+
+    let wt_a = ensure_worktree_for_branch(
+        &wt_root,
+        &repo,
+        "bridge",
+        "neon-mac",
+        "item:aaaa1111",
+        "main",
+    )
+    .expect("wt_a");
+    let wt_b = ensure_worktree_for_branch(
+        &wt_root,
+        &repo,
+        "bridge",
+        "neon-mac",
+        "item:bbbb2222",
+        "main",
+    )
+    .expect("wt_b");
+    let target_a = ensure_worktree_cargo_target_dir(&wt_root, &repo, &wt_a.path).expect("target_a");
+    let target_b = ensure_worktree_cargo_target_dir(&wt_root, &repo, &wt_b.path).expect("target_b");
+    assert_ne!(target_a, target_b);
+
+    // Dirty wt_a is skipped and keeps its target dir.
+    std::fs::write(wt_a.path.join("wip.txt"), "dirty\n").unwrap();
+    assert!(!cleanup_worktree_if_clean(&wt_root, &wt_a.path).expect("skip dirty"));
+    assert!(target_a.exists());
+
+    // Clean wt_b is removed along with its target dir (atomically moved to trash), leaving wt_a untouched.
+    assert!(cleanup_worktree_if_clean(&wt_root, &wt_b.path).expect("remove clean"));
+    assert!(!wt_b.path.exists());
+    assert!(!target_b.exists());
+    assert!(target_a.exists());
+
+    // Recreating target_b immediately after cleanup works cleanly with a fresh last-used marker.
+    let recreated_b =
+        ensure_worktree_cargo_target_dir(&wt_root, &repo, &wt_b.path).expect("recreated target_b");
+    assert_eq!(recreated_b, target_b);
     assert!(
-        wt_channel.path.exists(),
-        "persistent ch-general must survive"
+        recreated_b
+            .join(bridge_dispatch::CARGO_TARGET_LAST_USED_MARKER)
+            .is_file()
+    );
+
+    let _ = std::fs::remove_dir_all(&tmp);
+}
+
+#[test]
+fn two_worktrees_with_isolated_cargo_target_dirs_do_not_cross_compile() {
+    use bridge_dispatch::{ensure_worktree_cargo_target_dir, resolve_worktree_location};
+
+    let tmp = std::env::temp_dir().join(format!("bridge-no-cross-wt-{}", uuid::Uuid::new_v4()));
+    let wt_root = tmp.join("worktrees");
+    let wt_a = resolve_worktree_location(&wt_root, "bridge", "opus-mac", "thread:aaaaaaaa").path;
+    let wt_b = resolve_worktree_location(&wt_root, "bridge", "neon-mac", "item:bbbbbbbb").path;
+
+    for (wt, label) in [(&wt_b, "from-B"), (&wt_a, "from-A")] {
+        std::fs::create_dir_all(wt.join("liba/src")).unwrap();
+        std::fs::create_dir_all(wt.join("app/src")).unwrap();
+        std::fs::write(
+            wt.join("Cargo.toml"),
+            "[workspace]\nresolver = \"3\"\nmembers = [\"liba\", \"app\"]\n",
+        )
+        .unwrap();
+        std::fs::write(
+            wt.join("liba/Cargo.toml"),
+            "[package]\nname = \"liba\"\nversion = \"0.1.0\"\nedition = \"2024\"\n",
+        )
+        .unwrap();
+        std::fs::write(
+            wt.join("liba/src/lib.rs"),
+            format!("pub fn value() -> &'static str {{ \"{label}\" }}\n"),
+        )
+        .unwrap();
+        std::fs::write(
+            wt.join("app/Cargo.toml"),
+            "[package]\nname = \"app\"\nversion = \"0.1.0\"\nedition = \"2024\"\n\n[dependencies]\nliba = { path = \"../liba\" }\n",
+        )
+        .unwrap();
+        std::fs::write(
+            wt.join("app/src/lib.rs"),
+            format!("#[test]\nfn check_val() {{ assert_eq!(liba::value(), \"{label}\"); }}\n"),
+        )
+        .unwrap();
+    }
+
+    let target_a = ensure_worktree_cargo_target_dir(&wt_root, &wt_a, &wt_a).expect("target_a");
+    let target_b = ensure_worktree_cargo_target_dir(&wt_root, &wt_b, &wt_b).expect("target_b");
+    assert_ne!(target_a, target_b);
+
+    // Ensure wt_a is built after wt_b was written (the exact ordering that poisoned shared target dirs).
+    let out_a = std::process::Command::new("cargo")
+        .args(["test", "--offline"])
+        .current_dir(&wt_a)
+        .env("CARGO_TARGET_DIR", &target_a)
+        .output()
+        .expect("run cargo test in wt_a");
+    assert!(
+        out_a.status.success(),
+        "wt_a failed:\n{}",
+        String::from_utf8_lossy(&out_a.stderr)
+    );
+
+    // Even with wt_b's sources older than wt_a's build artifacts, wt_b must build and pass against liba = "from-B".
+    let out_b = std::process::Command::new("cargo")
+        .args(["test", "--offline"])
+        .current_dir(&wt_b)
+        .env("CARGO_TARGET_DIR", &target_b)
+        .output()
+        .expect("run cargo test in wt_b");
+    assert!(
+        out_b.status.success(),
+        "wt_b failed:\n{}\n{}",
+        String::from_utf8_lossy(&out_b.stdout),
+        String::from_utf8_lossy(&out_b.stderr)
+    );
+
+    // Also confirm touching wt_b/app alone still links against wt_b's own liba.
+    let app_rs = wt_b.join("app/src/lib.rs");
+    let mut app_src = std::fs::read_to_string(&app_rs).unwrap();
+    app_src.push_str("// touch\n");
+    std::fs::write(&app_rs, app_src).unwrap();
+    let out_b2 = std::process::Command::new("cargo")
+        .args(["test", "--offline"])
+        .current_dir(&wt_b)
+        .env("CARGO_TARGET_DIR", &target_b)
+        .output()
+        .expect("re-run cargo test in wt_b");
+    assert!(
+        out_b2.status.success(),
+        "wt_b re-run failed:\n{}\n{}",
+        String::from_utf8_lossy(&out_b2.stdout),
+        String::from_utf8_lossy(&out_b2.stderr)
     );
 
     let _ = std::fs::remove_dir_all(&tmp);
@@ -3189,6 +3606,7 @@ fn project_scoped_toolchains_and_extra_commands_flow_to_claude_and_agy_with_hard
         .iter()
         .filter_map(|v| v.as_str())
         .collect();
+    assert!(allow.contains(&"command(gh pr ready)"));
     assert!(allow.contains(&"command(swiftc)"));
     assert!(allow.contains(&"command(rtk swiftc)"));
     assert!(allow.contains(&"command(xcodebuild)"));
@@ -3199,6 +3617,30 @@ fn project_scoped_toolchains_and_extra_commands_flow_to_claude_and_agy_with_hard
     assert!(deny.contains(&"command(xcrun bash)"));
     assert!(deny.contains(&"command(xcrun devicectl)"));
     assert!(deny.contains(&"command(rtk xcrun bash)"));
+}
+
+#[test]
+fn tool_command_approval_options_include_description_for_recommended_choice() {
+    use bridge_core::{ApprovalOptionInput, ToolchainPreset};
+    use bridge_dispatch::build_tool_command_approval_options;
+
+    for (prefix, preset) in [("swift", Some(ToolchainPreset::SwiftIos)), ("just", None)] {
+        let options = build_tool_command_approval_options(prefix, "DemoApp", preset);
+        assert_eq!(options.len(), 3);
+        let first = match &options[0] {
+            ApprovalOptionInput::Structured(spec) => Some(spec),
+            ApprovalOptionInput::Label(_) => None,
+        }
+        .expect("expected structured option");
+        assert!(first.recommended);
+        assert!(
+            first
+                .description
+                .as_deref()
+                .is_some_and(|d| !d.trim().is_empty()),
+            "recommended option must carry a non-empty description"
+        );
+    }
 }
 
 #[test]

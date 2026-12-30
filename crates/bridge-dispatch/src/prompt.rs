@@ -8,6 +8,8 @@ use std::path::Path;
 
 use bridge_core::{ForumThread, Message, PermissionProfile, Project, ThreadWakeMode};
 
+use crate::config::ProjectMergePolicy;
+
 /// Maximum characters included for project conventions excerpt.
 const MAX_CONVENTIONS_CHARS: usize = 2_000;
 /// Maximum characters allocated to prior context messages.
@@ -45,6 +47,8 @@ pub struct TurnPromptInput<'a> {
     /// Reserved flag for Hub-side approval-gated PR merge execution. Raw CLI `gh pr merge`
     /// remains hard-denied in all drivers.
     pub allow_approval_gated_merge: bool,
+    /// Current hub-side PR merge policy for this project (`ApprovalCardRequired` vs `AutoMergeEnabled`).
+    pub merge_policy: ProjectMergePolicy,
     /// `true` when resuming an existing underlying CLI conversation.
     pub resumed: bool,
     /// Messages at or before the route's previous `last_dispatched_seq` (recent context only).
@@ -206,12 +210,20 @@ fn write_execution_contract(out: &mut String, input: &TurnPromptInput<'_>) {
             } else {
                 let _ = writeln!(
                     out,
-                    "1. You are running in 'worktree_edit' mode as a full scoped session inside an isolated git worktree on branch '{branch_note}'. You may claim/create/update Bridge work items, edit code, run local tests/checks, commit to '{branch_note}', cut a fresh `bridge/{agent}/*` branch off default via `bridge_git_branch`, push any `bridge/{agent}/*` branch you own (prefer `bridge_git_push` — hub-enforced and works even when shell network/SSH is sandboxed), open/update PRs (prefer `bridge_pr_create` — always pass `item_id` or `parent_id`, or include `Closes <item-id>` in the PR body so Bridge auto-completes the task when the PR merges), upload mockups/attachments, and submit structured reviews.",
+                    "1. You are running in 'worktree_edit' mode as a full scoped session inside an isolated git worktree on branch '{branch_note}'. You may claim/create/update Bridge work items, edit code, run local tests/checks, commit to '{branch_note}', cut a fresh `bridge/{agent}/*` branch off default via `bridge_git_branch`, push any `bridge/{agent}/*` branch you own (prefer `bridge_git_push` — hub-enforced and works even when shell network/SSH is sandboxed), open/update PRs (prefer `bridge_pr_create` — pass `draft: false` to open ready for review or mark an existing draft PR on your branch ready for review; always pass `item_id` or `parent_id`, or include `Closes <item-id>` in the PR body so Bridge auto-completes the task when the PR merges; `gh pr ready` is also allowed), upload mockups/attachments, and submit structured reviews.",
                     agent = input.agent_id
                 );
+                let merge_policy = match input.merge_policy {
+                    ProjectMergePolicy::AutoMergeEnabled => {
+                        "Auto-merge is ENABLED for this project: once cross-model review and any required hub verify suites pass (`bridge_verify`) on a non-draft PR, call `bridge_pr_merge` with project_slug, PR number, and full head SHA (omit `approval_id`; skip raising a merge_pr approval card unless the hub refuses, e.g. for a goal PR or delegated work)."
+                    }
+                    ProjectMergePolicy::ApprovalCardRequired => {
+                        "Auto-merge is OFF for this project: once cross-model review and any required hub verify suites pass on a non-draft PR, raise an approval card (`bridge_approval_request` with kind='approval', action_kind='merge_pr', target='<owner/repo> PR #<n> @ <head sha>'); after a human approves it, call `bridge_pr_merge` with that approval_id, PR number, and full head SHA."
+                    }
+                };
                 let _ = writeln!(
                     out,
-                    "2. Hard boundaries: NEVER merge to main/master via CLI (`gh pr merge` is hard-denied), NEVER push directly to main/master or force-push, NEVER restart services/deploy/trade (`launchctl`, production containers), and NEVER read `.env`, `*.token`, or `*.local.toml`. To merge a PR: once cross-model review is green at the exact head, raise an approval card (`bridge_approval_request` with kind='approval', action_kind='merge_pr', target='<owner/repo> PR #<n> @ <head sha>'); after a human approves it, call `bridge_pr_merge` with that approval_id, PR number and full head SHA (the hub verifies the card and merges pinned to that SHA). If a human enabled auto-merge for the project, skip the card: call `bridge_pr_merge` with project_slug, PR number and full head SHA (no approval_id) and the hub enforces its cross-model policy (if the project defines verify suites, first run `bridge_verify` on that head SHA and wait for the runs to pass); if it refuses, fall back to a card. For deploys or ambiguous direction, raise a Bridge Approval card and stop for human sign-off."
+                    "2. Hard boundaries: NEVER merge to main/master via CLI (`gh pr merge` is hard-denied), NEVER push directly to main/master or force-push, NEVER restart services/deploy/trade (`launchctl`, production containers), and NEVER read `.env`, `*.token`, or `*.local.toml`. {merge_policy} For deploys or ambiguous direction, raise a Bridge Approval card and stop for human sign-off."
                 );
             }
             let _ = writeln!(

@@ -10,15 +10,15 @@ use std::time::Duration;
 use anyhow::{Context, Result, bail};
 use bridge_core::{
     ActiveWaiter, AgentDispatchSettings, AgentRole, ApprovalKind, ApprovalOptionInput,
-    ClaimDispatch, CompleteDispatchRun, DEFAULT_FALLBACK_TOOLCHAINS,
-    DEFAULT_SKILLS_PROMPT_CHAR_BUDGET, DispatchRunState, GOAL_BUDGET_CLAIM_REASON, HubEvent,
-    MEMBER_LIMIT_CLAIM_REASON, Message, MessageSource, NotStartedReason, PermissionProfile,
-    Project, RunEventData, RunEventInput, SENDTO_EXTERNAL_REF_PREFIX, SessionRoute, SessionState,
-    TALK_ONLY_CLAIM_REASON, THREAD_OP_EXTERNAL_REF_PREFIX, TOOL_APPROVAL_ALLOW_ALWAYS_PREFIX,
-    TOOL_APPROVAL_ALLOW_ONCE, TOOL_APPROVAL_DENY, TOOL_COMMAND_APPROVAL_ACTION_KIND,
-    ThreadWakeMode, ToolchainPreset, TypingIndicator, UpdateDispatchRunWorkspace,
-    WORK_BUSY_CLAIM_REASON, extract_approvable_command, now_rfc3339, now_utc,
-    select_skills_for_mode, validate_allowed_command,
+    ClaimDispatch, CompleteDispatchRun, DEFAULT_SKILLS_PROMPT_CHAR_BUDGET, DispatchRunState,
+    GOAL_BUDGET_CLAIM_REASON, HubEvent, MEMBER_LIMIT_CLAIM_REASON, Message, MessageSource,
+    NotStartedReason, PermissionProfile, Project, RunEventData, RunEventInput,
+    SENDTO_EXTERNAL_REF_PREFIX, SessionRoute, SessionState, TALK_ONLY_CLAIM_REASON,
+    THREAD_OP_EXTERNAL_REF_PREFIX, TOOL_APPROVAL_ALLOW_ALWAYS_PREFIX, TOOL_APPROVAL_ALLOW_ONCE,
+    TOOL_APPROVAL_DENY, TOOL_COMMAND_APPROVAL_ACTION_KIND, ThreadWakeMode, ToolchainPreset,
+    TypingIndicator, UpdateDispatchRunWorkspace, WORK_BUSY_CLAIM_REASON,
+    extract_approvable_command, now_rfc3339, now_utc, select_skills_for_mode,
+    validate_allowed_command,
 };
 use tokio::sync::{Mutex, Notify, OnceCell, mpsc, watch};
 use tokio::task::JoinSet;
@@ -27,6 +27,7 @@ use uuid::Uuid;
 
 use crate::config::{
     AgentDispatchConfig, DispatchConfig, EffectiveProjectPolicy, ProjectDispatchConfig,
+    ProjectMergePolicy,
 };
 use crate::driver::{
     AgentDriver, DriverError, DriverTurnOutput, DriverTurnRequest, TurnHooks, driver_for_agent,
@@ -42,7 +43,7 @@ use crate::router::{
 };
 use crate::run_live::{CancelCause, LiveRun};
 use crate::worktree::{
-    default_worktree_root, ensure_shared_cargo_target_dir, ensure_worktree_for_branch,
+    default_worktree_root, ensure_worktree_cargo_target_dir, ensure_worktree_for_branch,
     existing_worktree, prune_merged_ephemeral_worktrees, resolve_worktree_location,
 };
 
@@ -584,7 +585,9 @@ impl CapHold {
         let project = live
             .config
             .projects
-            .get(project_slug)
+            .iter()
+            .find(|(slug, _)| slug.eq_ignore_ascii_case(project_slug))
+            .map(|(_, p)| p)
             .filter(|p| live.config.enabled && p.enabled)
             .ok_or(NotStartedReason::ProjectOff)?;
         Ok((Arc::clone(agent), project.clone()))
@@ -948,7 +951,7 @@ impl DispatcherRunner {
                     &active_paths,
                     WORKTREE_PRUNE_MIN_IDLE_AGE,
                 );
-                if report.pruned > 0 {
+                if report.pruned > 0 || report.pruned_target_dirs > 0 {
                     summary.push((slug, report));
                 }
             }
@@ -960,11 +963,12 @@ impl DispatcherRunner {
                 info!(
                     project = %slug,
                     pruned = report.pruned,
+                    pruned_target_dirs = report.pruned_target_dirs,
                     kept_dirty = report.kept_dirty,
                     kept_unmerged = report.kept_unmerged,
                     kept_active = report.kept_active,
                     kept_recent = report.kept_recent,
-                    "pruned clean merged ephemeral worktrees"
+                    "pruned clean merged ephemeral worktrees and idle cargo target dirs"
                 );
             }
         }
@@ -1794,7 +1798,7 @@ struct ResolvedWorkspace {
     branch: Option<String>,
     rotated_from: Option<String>,
     dirty_warning: Option<String>,
-    shared_cargo_target_dir: Option<PathBuf>,
+    cargo_target_dir: Option<PathBuf>,
 }
 
 impl ResolvedWorkspace {
@@ -1805,7 +1809,7 @@ impl ResolvedWorkspace {
             branch,
             rotated_from: None,
             dirty_warning: None,
-            shared_cargo_target_dir: None,
+            cargo_target_dir: None,
         }
     }
 }
@@ -1901,13 +1905,12 @@ async fn resolve_turn_workspace(
                 &scope_key,
                 &default_br,
             )?;
-            let shared_cargo_target_dir =
-                ensure_shared_cargo_target_dir(&root, &repo, &project_slug);
-            Ok::<_, crate::worktree::WorktreeError>((info, shared_cargo_target_dir))
+            let cargo_target_dir = ensure_worktree_cargo_target_dir(&root, &repo, &info.path);
+            Ok::<_, crate::worktree::WorktreeError>((info, cargo_target_dir))
         })
         .await
         {
-            Ok(Ok((info, shared_cargo_target_dir))) => {
+            Ok(Ok((info, cargo_target_dir))) => {
                 info!(
                     agent = %agent.config.agent_id,
                     scope = %trigger.scope.scope_key,
@@ -1915,7 +1918,7 @@ async fn resolve_turn_workspace(
                     rotated_from = ?info.rotated_from,
                     dirty_warning = ?info.dirty_warning,
                     worktree = %info.path.display(),
-                    shared_cargo_target_dir = ?shared_cargo_target_dir,
+                    cargo_target_dir = ?cargo_target_dir,
                     created = info.created,
                     "resolved isolated git worktree for worktree_edit turn"
                 );
@@ -1925,7 +1928,7 @@ async fn resolve_turn_workspace(
                     branch: Some(info.branch),
                     rotated_from: info.rotated_from,
                     dirty_warning: info.dirty_warning,
-                    shared_cargo_target_dir,
+                    cargo_target_dir,
                 };
             }
             Ok(Err(err)) => {
@@ -1971,6 +1974,7 @@ struct Admitted {
     effective: AgentDispatchConfig,
     toolchains: Vec<ToolchainPreset>,
     allowed_commands: Vec<String>,
+    merge_policy: ProjectMergePolicy,
 }
 
 /// Waits until `trigger` may be claimed.
@@ -1991,7 +1995,9 @@ async fn admit_turn(
     // How long the reason that this put on the message stands.
     let mut explained_until = None;
     loop {
-        // A held turn may have outlived the config its task started with.
+        // A held turn may have outlived the config its task started with; non-held turns still
+        // read the live project block so EffectiveProjectPolicy always resolves toolchains,
+        // extra allowed commands, and auto-merge settings.
         let (agent, cwd, project) = if hold.held {
             let (agent, project) = match hold.configured(agent_id, project_slug) {
                 Ok(found) => found,
@@ -2004,7 +2010,11 @@ async fn admit_turn(
             let cwd = DispatchConfig::expand_tilde(&project.cwd);
             (agent, cwd, Some(project))
         } else {
-            (Arc::clone(agent), cwd.to_path_buf(), None)
+            let project = hold
+                .configured(agent_id, project_slug)
+                .ok()
+                .map(|(_, project)| project);
+            (Arc::clone(agent), cwd.to_path_buf(), project)
         };
         let late = hold.held || trigger.replayed;
         match acquire_permit_after_waiters(&agent, trigger, late, explained_until).await {
@@ -2072,7 +2082,9 @@ async fn admit_turn(
                     hold.held = true;
                 } else {
                     let mut trigger = trigger.clone();
-                    let (toolchains, allowed_commands) = if let Some(project) = project {
+                    let (toolchains, allowed_commands, merge_policy) = if let Some(project) =
+                        project
+                    {
                         let policy = EffectiveProjectPolicy::resolve(
                             &project,
                             project_slug,
@@ -2089,9 +2101,27 @@ async fn admit_turn(
                             return Err(TriggerOutcome::Done);
                         }
                         narrow_permissions(&hold.hub, &agent, &mut trigger, &policy).await;
-                        (policy.toolchains, policy.allowed_commands)
+                        (
+                            policy.toolchains,
+                            policy.allowed_commands,
+                            policy.merge_policy,
+                        )
                     } else {
-                        (DEFAULT_FALLBACK_TOOLCHAINS.to_vec(), Vec::new())
+                        let fallback = ProjectDispatchConfig {
+                            enabled: true,
+                            cwd: cwd.clone(),
+                            ..ProjectDispatchConfig::default()
+                        };
+                        let policy = EffectiveProjectPolicy::resolve(
+                            &fallback,
+                            project_slug,
+                            &snapshot.project_settings,
+                        );
+                        (
+                            policy.toolchains,
+                            policy.allowed_commands,
+                            policy.merge_policy,
+                        )
                     };
                     return Ok(Admitted {
                         agent,
@@ -2102,6 +2132,7 @@ async fn admit_turn(
                         effective,
                         toolchains,
                         allowed_commands,
+                        merge_policy,
                     });
                 }
             }
@@ -2161,6 +2192,7 @@ async fn execute_single_trigger(
         effective,
         toolchains,
         allowed_commands,
+        merge_policy,
     } = {
         let mut stopping = hold.stopping.clone();
         let admitted = tokio::select! {
@@ -2338,9 +2370,9 @@ async fn execute_single_trigger(
     let worktree_branch = workspace.branch;
     let worktree_rotated_from = workspace.rotated_from;
     let worktree_dirty_warning = workspace.dirty_warning;
-    let shared_cargo_target_dir = toolchains
+    let cargo_target_dir = toolchains
         .contains(&ToolchainPreset::Rust)
-        .then_some(workspace.shared_cargo_target_dir)
+        .then_some(workspace.cargo_target_dir)
         .flatten();
 
     // If post-claim provisioning rotated the branch or failed closed into a different cwd/profile,
@@ -2600,6 +2632,7 @@ async fn execute_single_trigger(
             worktree_rotated_from: worktree_rotated_from.as_deref(),
             worktree_dirty_warning: worktree_dirty_warning.as_deref(),
             allow_approval_gated_merge,
+            merge_policy,
             resumed,
             prior_context,
             new_messages: &new_messages,
@@ -2673,7 +2706,7 @@ async fn execute_single_trigger(
         toolchains: toolchains.clone(),
         extra_allowed_commands: effective_extra_commands,
         extra_args: effective.extra_args.clone(),
-        shared_cargo_target_dir,
+        cargo_target_dir,
         hooks: TurnHooks::default(),
     };
     // The hub claims a message a second time only if its turn was cut off.
@@ -2976,6 +3009,53 @@ async fn execute_single_trigger(
 /// Starts the `external_ref` of the note below.
 const BOUNCE_CAP_REF: &str = "bounce-cap:";
 
+/// Builds the structured choice list for a Needs You `tool_command` approval card.
+///
+/// Every option includes a non-empty description (required by Bridge's approval validator whenever
+/// `recommended` is `true`).
+#[must_use]
+pub fn build_tool_command_approval_options(
+    prefix: &str,
+    project_name: &str,
+    preset: Option<ToolchainPreset>,
+) -> Vec<ApprovalOptionInput> {
+    let (allow_always_label, always_desc) = match preset {
+        Some(tc) => (
+            format!("{TOOL_APPROVAL_ALLOW_ALWAYS_PREFIX} ({})", tc.label()),
+            format!(
+                "Enables the {} toolchain for {project_name} and resumes this session",
+                tc.label()
+            ),
+        ),
+        None => (
+            TOOL_APPROVAL_ALLOW_ALWAYS_PREFIX.to_string(),
+            format!(
+                "Adds `{prefix}` to {project_name}'s allowed commands and resumes this session"
+            ),
+        ),
+    };
+    vec![
+        ApprovalOptionInput::Structured(bridge_core::ApprovalOptionSpec {
+            label: allow_always_label,
+            approves: Some(true),
+            description: Some(always_desc),
+            recommended: true,
+        }),
+        ApprovalOptionInput::Structured(bridge_core::ApprovalOptionSpec {
+            label: TOOL_APPROVAL_ALLOW_ONCE.to_string(),
+            approves: Some(true),
+            description: Some(format!("Permits `{prefix}` for the next resumed turn only")),
+            recommended: false,
+        }),
+        ApprovalOptionInput::Structured(bridge_core::ApprovalOptionSpec {
+            label: TOOL_APPROVAL_DENY.to_string(),
+            approves: Some(false),
+            description: Some(format!("Keeps `{prefix}` blocked and notifies the agent")),
+            recommended: false,
+        }),
+    ]
+}
+
 /// Surfaces one-tap "Allow always" / "Allow once" / "Deny" approval cards in Needs You for any
 /// safe, approvable commands blocked by the CLI sandbox during a `WorktreeEdit` turn.
 async fn maybe_request_tool_command_approvals(
@@ -3033,26 +3113,7 @@ async fn maybe_request_tool_command_approvals(
              • **{TOOL_APPROVAL_ALLOW_ONCE}** — permits `{prefix}` for the next resumed turn only.\n\
              • **{TOOL_APPROVAL_DENY}** — keeps it blocked and notifies @{agent_id}."
         );
-        let options = vec![
-            ApprovalOptionInput::Structured(bridge_core::ApprovalOptionSpec {
-                label: allow_always_label,
-                approves: Some(true),
-                description: None,
-                recommended: true,
-            }),
-            ApprovalOptionInput::Structured(bridge_core::ApprovalOptionSpec {
-                label: TOOL_APPROVAL_ALLOW_ONCE.to_string(),
-                approves: Some(true),
-                description: None,
-                recommended: false,
-            }),
-            ApprovalOptionInput::Structured(bridge_core::ApprovalOptionSpec {
-                label: TOOL_APPROVAL_DENY.to_string(),
-                approves: Some(false),
-                description: None,
-                recommended: false,
-            }),
-        ];
+        let options = build_tool_command_approval_options(&prefix, project_name, preset);
         match client
             .create_approval(
                 project_slug,

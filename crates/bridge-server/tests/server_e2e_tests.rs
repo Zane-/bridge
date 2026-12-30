@@ -2060,3 +2060,57 @@ async fn reconcile_stale_merge_approvals_cancels_merged_prs_and_keeps_open_ones(
     let open_after = srv.store.get_approval(open_id).await.unwrap().unwrap();
     assert_eq!(open_after.state, bridge_core::ApprovalState::Pending);
 }
+
+#[tokio::test]
+async fn bootstrap_always_includes_core_chat_channels_under_high_item_traffic() {
+    let srv = TestServer::spawn(AuthConfig::fail_closed(), vec![])
+        .await
+        .unwrap();
+    let (_, admin_tok) = srv.mint_token("zane", AgentRole::Admin).await.unwrap();
+
+    srv.post_expect_json(
+        "/api/projects",
+        Some(&admin_tok),
+        json!({ "slug": "demo", "name": "Demo" }),
+        StatusCode::OK,
+    )
+    .await
+    .unwrap();
+
+    // Post earlier #general messages, then flood #reviews with 70 newer messages (> 60 window).
+    for i in 0..3 {
+        srv.post_expect_json(
+            "/api/messages",
+            Some(&admin_tok),
+            json!({ "project_slug": "demo", "channel": "general", "body": format!("general hello {i}") }),
+            StatusCode::CREATED,
+        )
+        .await
+        .unwrap();
+    }
+    for i in 0..70 {
+        srv.post_expect_json(
+            "/api/messages",
+            Some(&admin_tok),
+            json!({ "project_slug": "demo", "channel": "reviews", "body": format!("review noise {i}") }),
+            StatusCode::CREATED,
+        )
+        .await
+        .unwrap();
+    }
+
+    let boot = srv
+        .get_json("/api/bootstrap?project=demo", Some(&admin_tok))
+        .await
+        .unwrap();
+    let msgs = boot["messages"].as_array().expect("bootstrap messages");
+    let general_msgs: Vec<&str> = msgs
+        .iter()
+        .filter(|m| m["channel"] == "general")
+        .filter_map(|m| m["body"].as_str())
+        .collect();
+    assert_eq!(
+        general_msgs,
+        vec!["general hello 0", "general hello 1", "general hello 2"]
+    );
+}

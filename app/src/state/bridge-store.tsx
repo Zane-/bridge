@@ -728,18 +728,22 @@ function reconcileBootstrapMessages(
   }
 
   const bySeq = new Map<number, Message>();
-  let minIncomingSeq = Number.POSITIVE_INFINITY;
+  const minIncomingByChannel = new Map<string, number>();
   for (const m of incoming) {
     if (isHiddenSendToMessage(m)) continue;
-    if (m.seq < minIncomingSeq) minIncomingSeq = m.seq;
+    const prevMin = minIncomingByChannel.get(m.channel);
+    if (prevMin === undefined || m.seq < prevMin) {
+      minIncomingByChannel.set(m.channel, m.seq);
+    }
     bySeq.set(m.seq, mergeSingleMessage(existingBySeq.get(m.seq), m));
   }
 
   if (preserveOlderForProject !== null) {
     for (const m of existing) {
+      const chMin = minIncomingByChannel.get(m.channel);
       if (
         m.project_slug === preserveOlderForProject &&
-        (incoming.length === 0 || m.seq < minIncomingSeq) &&
+        (chMin === undefined || m.seq < chMin) &&
         !bySeq.has(m.seq)
       ) {
         bySeq.set(m.seq, m);
@@ -1043,7 +1047,7 @@ export function BridgeStoreProvider({ children }: { children: React.ReactNode })
         latestReadAtRef.current = newestMsgCreated;
       }
       setMessages((prev) =>
-        reconcileBootstrapMessages(prev, incomingMessages, sameProject ? resolvedProject : null),
+        reconcileBootstrapMessages(prev, incomingMessages, resolvedProject || null),
       );
 
       if (resolvedProject) {
@@ -1855,6 +1859,7 @@ export function BridgeStoreProvider({ children }: { children: React.ReactNode })
 
   const selectProject = useCallback(
     async (slug: string) => {
+      setLoading(true);
       setActiveProjectSlug(slug);
       activeProjectRef.current = slug;
       latestReadAtRef.current = '';

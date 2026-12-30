@@ -6,7 +6,7 @@
 //! the operator's primary checkout.
 
 use std::collections::BTreeSet;
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant, SystemTime};
 
@@ -654,41 +654,209 @@ pub fn resolve_symlinked_node_modules_dirs(cwd: &Path) -> Vec<PathBuf> {
     out
 }
 
-/// Computes the shared per-project Cargo target directory derived as a sibling of `worktree_root`
-/// (`<worktree_root>/../cargo-target/<project>`, i.e. `~/.local/share/bridge/cargo-target/<project>`).
+/// Computes the isolated per-worktree Cargo target directory derived as a sibling tree of
+/// `worktree_root`:
+/// `<worktree_root>/../cargo-target/<project>/worktrees/<agent>/<scope>`.
 ///
-/// Sharing one Cargo target cache across all isolated worktrees of a Rust project prevents each
-/// PR/item worktree from compiling its own duplicate multi-gigabyte `target/` directory while
-/// Cargo's built-in lockfile serializes concurrent artifact writes safely.
+/// Cargo target directories MUST NOT be shared across worktrees: Cargo hashes workspace-relative
+/// path crates identically across checkouts and checks freshness by `mtime`, so a shared target
+/// directory lets one worktree compile against (or silently pass tests with) another worktree's
+/// crates and contend on `.cargo-build-lock`.
 #[must_use]
-pub fn resolve_shared_cargo_target_dir(worktree_root: &Path, project_slug: &str) -> PathBuf {
+pub fn resolve_worktree_cargo_target_dir(
+    worktree_root: &Path,
+    project_slug: &str,
+    agent_id: &str,
+    scope_key: &str,
+) -> PathBuf {
     let safe_project = sanitize_segment(project_slug, 24, "project");
+    let safe_agent = sanitize_segment(agent_id, 24, "agent");
+    let safe_scope = sanitize_scope_slug(scope_key);
     let base = worktree_root.parent().unwrap_or(worktree_root);
-    base.join("cargo-target").join(safe_project)
+    base.join("cargo-target")
+        .join(safe_project)
+        .join("worktrees")
+        .join(safe_agent)
+        .join(safe_scope)
 }
 
-/// Ensures the shared per-project Cargo target directory exists when `repo_root` is a Cargo
-/// workspace/crate (contains `Cargo.toml`). Returns `None` for non-Rust repositories or if the
-/// directory cannot be created.
+/// Marker file updated inside each per-worktree Cargo target directory whenever a `WorktreeEdit`
+/// turn uses it, so idle eviction does not depend on Cargo's top-level directory mtimes.
+pub const CARGO_TARGET_LAST_USED_MARKER: &str = ".bridge-last-used";
+
+/// Hidden sibling directory under `cargo-target/<project>/` where evicted build folders are
+/// atomically renamed before background deletion (preventing races with a new turn recreating
+/// the same target path and avoiding blocking the dispatcher run loop).
+const CARGO_TARGET_TRASH_DIR: &str = ".trash";
+
+/// Minimum age before the sweep retries deleting leftover entries already staged in `.trash/`.
+const TRASH_RETRY_MIN_AGE: Duration = Duration::from_secs(600);
+
+fn cargo_target_entry_for_worktree_path(
+    worktree_root: &Path,
+    worktree_path: &Path,
+) -> Option<(PathBuf, PathBuf)> {
+    let (root, rel) = worktree_path
+        .strip_prefix(worktree_root)
+        .ok()
+        .map(|rel| (worktree_root.to_path_buf(), rel.to_path_buf()))
+        .or_else(|| {
+            let canon_root = std::fs::canonicalize(worktree_root).ok()?;
+            let canon_path = std::fs::canonicalize(worktree_path).ok()?;
+            let rel = canon_path.strip_prefix(&canon_root).ok()?.to_path_buf();
+            Some((canon_root, rel))
+        })?;
+    let mut parts = Vec::with_capacity(3);
+    for component in rel.components() {
+        match component {
+            Component::Normal(seg) => parts.push(seg),
+            _ => return None,
+        }
+    }
+    if parts.len() != 3 {
+        return None;
+    }
+    let base = root.parent().unwrap_or(&root);
+    let project_segment = PathBuf::from(parts[0]);
+    let target_dir = base
+        .join("cargo-target")
+        .join(&project_segment)
+        .join("worktrees")
+        .join(parts[1])
+        .join(parts[2]);
+    Some((project_segment, target_dir))
+}
+
+/// Maps a Bridge-managed worktree path (`<worktree_root>/<project>/<agent>/<scope>`) to its
+/// isolated per-worktree Cargo target directory
+/// (`<worktree_root>/../cargo-target/<project>/worktrees/<agent>/<scope>`).
+///
+/// Returns `None` if `worktree_path` is not strictly 3 normal path segments beneath
+/// `worktree_root` (preventing fallback to a shared directory or deletion of unmanaged paths).
 #[must_use]
-pub fn ensure_shared_cargo_target_dir(
+pub fn cargo_target_dir_for_worktree_path(
+    worktree_root: &Path,
+    worktree_path: &Path,
+) -> Option<PathBuf> {
+    cargo_target_entry_for_worktree_path(worktree_root, worktree_path).map(|(_, dir)| dir)
+}
+
+fn touch_cargo_target_last_used(target_dir: &Path) {
+    let nanos = SystemTime::now()
+        .duration_since(SystemTime::UNIX_EPOCH)
+        .map_or(0, |d| d.as_nanos());
+    let _ = std::fs::write(
+        target_dir.join(CARGO_TARGET_LAST_USED_MARKER),
+        format!("{nanos}\n"),
+    );
+}
+
+/// Ensures the isolated per-worktree Cargo target directory exists when `repo_root` is a Cargo
+/// workspace/crate (contains `Cargo.toml`) and `worktree_path` is a Bridge-managed worktree
+/// beneath `worktree_root`, and refreshes its `.bridge-last-used` marker for idle eviction.
+/// Returns `None` for non-Rust repositories, unmanaged paths, or if the directory cannot be
+/// created.
+#[must_use]
+pub fn ensure_worktree_cargo_target_dir(
     worktree_root: &Path,
     repo_root: &Path,
-    project_slug: &str,
+    worktree_path: &Path,
 ) -> Option<PathBuf> {
     if !repo_root.join("Cargo.toml").is_file() {
         return None;
     }
-    let dir = resolve_shared_cargo_target_dir(worktree_root, project_slug);
+    let dir = cargo_target_dir_for_worktree_path(worktree_root, worktree_path)?;
     std::fs::create_dir_all(&dir).ok()?;
+    touch_cargo_target_last_used(&dir);
     std::fs::canonicalize(&dir).ok().or(Some(dir))
 }
 
-/// Summary of an automatic idle/merged ephemeral worktree cleanup sweep.
+fn is_real_dir(path: &Path) -> bool {
+    std::fs::symlink_metadata(path).is_ok_and(|m| m.is_dir() && !m.file_type().is_symlink())
+}
+
+fn cargo_target_trash_root(worktree_root: &Path, project_segment: &Path) -> PathBuf {
+    let canon_root =
+        std::fs::canonicalize(worktree_root).unwrap_or_else(|_| worktree_root.to_path_buf());
+    let base = canon_root.parent().unwrap_or(&canon_root);
+    base.join("cargo-target")
+        .join(project_segment)
+        .join(CARGO_TARGET_TRASH_DIR)
+}
+
+/// Atomically moves `target_dir` into `cargo-target/<project>/.trash/<uuid>` on the same
+/// filesystem so callers never race `remove_dir_all` against a new turn recreating `target_dir`.
+fn stage_cargo_target_for_trash(
+    worktree_root: &Path,
+    target_dir: &Path,
+    project_segment: &Path,
+) -> Option<PathBuf> {
+    if !is_real_dir(target_dir) {
+        return None;
+    }
+    let trash_root = cargo_target_trash_root(worktree_root, project_segment);
+    if trash_root
+        .symlink_metadata()
+        .is_ok_and(|m| m.file_type().is_symlink())
+    {
+        return None;
+    }
+    std::fs::create_dir_all(&trash_root).ok()?;
+    let staged = trash_root.join(uuid::Uuid::new_v4().to_string());
+    std::fs::rename(target_dir, &staged).ok()?;
+    Some(staged)
+}
+
+fn spawn_remove_dirs_in_background(dirs: Vec<PathBuf>) {
+    if dirs.is_empty() {
+        return;
+    }
+    let _ = std::thread::Builder::new()
+        .name("bridge-target-trash".to_string())
+        .spawn(move || {
+            for dir in dirs {
+                let _ = std::fs::remove_dir_all(&dir);
+            }
+        });
+}
+
+fn collect_leftover_trash_dirs(trash_root: &Path, min_age: Duration) -> Vec<PathBuf> {
+    if !is_real_dir(trash_root) {
+        return Vec::new();
+    }
+    let Ok(entries) = std::fs::read_dir(trash_root) else {
+        return Vec::new();
+    };
+    let now = SystemTime::now();
+    let mut dirs = Vec::new();
+    for entry in entries.filter_map(Result::ok) {
+        let path = entry.path();
+        if !is_real_dir(&path) {
+            continue;
+        }
+        let old_enough = if min_age.is_zero() {
+            true
+        } else {
+            std::fs::metadata(&path)
+                .and_then(|m| m.modified())
+                .is_ok_and(|ts| now.duration_since(ts).is_ok_and(|d| d >= min_age))
+        };
+        if old_enough {
+            dirs.push(path);
+        }
+    }
+    dirs.sort();
+    dirs
+}
+
+/// Summary of an automatic idle/merged ephemeral worktree and Cargo target cleanup sweep.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct PruneReport {
     /// Clean merged `pr-*`/`item-*` worktrees safely removed.
     pub pruned: usize,
+    /// Per-worktree Cargo target directories evicted (for pruned worktrees, idle inactive
+    /// worktrees of any git state/scope, or orphaned target dirs of any scope).
+    pub pruned_target_dirs: usize,
     /// Worktrees skipped because they had uncommitted or untracked changes.
     pub kept_dirty: usize,
     /// Worktrees skipped because `HEAD` was not yet merged into `origin/<default_branch>`.
@@ -703,6 +871,125 @@ pub struct PruneReport {
 
 fn is_ephemeral_scope_dir(name: &str) -> bool {
     name.starts_with("pr-") || name.starts_with("item-")
+}
+
+fn cargo_target_is_idle_enough(target_dir: &Path, min_idle_age: Duration) -> bool {
+    if min_idle_age.is_zero() {
+        return true;
+    }
+    let now = SystemTime::now();
+    let marker = target_dir.join(CARGO_TARGET_LAST_USED_MARKER);
+    if let Ok(mtime) = std::fs::metadata(&marker).and_then(|m| m.modified()) {
+        return now
+            .duration_since(mtime)
+            .is_ok_and(|elapsed| elapsed >= min_idle_age);
+    }
+    // Fallback for target dirs created before the `.bridge-last-used` marker existed.
+    let candidates = [
+        target_dir.to_path_buf(),
+        target_dir.join(".rustc_info.json"),
+        target_dir.join("debug"),
+        target_dir.join("debug").join(".cargo-lock"),
+        target_dir.join("debug").join(".cargo-build-lock"),
+        target_dir.join("debug").join(".cargo-artifact-lock"),
+        target_dir.join("debug").join("build"),
+        target_dir.join("debug").join("incremental"),
+        target_dir.join("release"),
+        target_dir.join("release").join(".cargo-lock"),
+        target_dir.join("release").join(".cargo-build-lock"),
+        target_dir.join("release").join(".cargo-artifact-lock"),
+        target_dir.join("release").join("build"),
+        target_dir.join("tmp"),
+    ];
+    let latest_mtime = candidates
+        .iter()
+        .filter_map(|p| std::fs::metadata(p).ok()?.modified().ok())
+        .max();
+    match latest_mtime {
+        Some(ts) => now
+            .duration_since(ts)
+            .is_ok_and(|elapsed| elapsed >= min_idle_age),
+        None => false,
+    }
+}
+
+/// Reclaims build folders under `cargo-target/<project>/worktrees/<agent>/<scope>` for any
+/// inactive scope (unmerged, dirty, persistent `ch-*`/`thread-*`, or orphaned after worktree
+/// removal) whose build folder has been idle for at least `min_idle_age`. Worktrees themselves
+/// are never deleted here, and legacy flat `cargo-target/<project>/{debug,release,...}` entries
+/// are never touched.
+fn stage_idle_and_orphaned_cargo_targets(
+    worktree_root: &Path,
+    safe_project: &str,
+    active_worktree_paths: &BTreeSet<PathBuf>,
+    canon_active: &BTreeSet<PathBuf>,
+    min_idle_age: Duration,
+    trash_dirs: &mut Vec<PathBuf>,
+) -> usize {
+    let canon_root =
+        std::fs::canonicalize(worktree_root).unwrap_or_else(|_| worktree_root.to_path_buf());
+    let base = canon_root.parent().unwrap_or(&canon_root);
+    let project_segment = Path::new(safe_project);
+    let targets_root = base
+        .join("cargo-target")
+        .join(project_segment)
+        .join("worktrees");
+    let Ok(agent_entries) = std::fs::read_dir(&targets_root) else {
+        return 0;
+    };
+    let mut agent_dirs: Vec<PathBuf> = agent_entries
+        .filter_map(Result::ok)
+        .map(|e| e.path())
+        .filter(|p| is_real_dir(p))
+        .collect();
+    agent_dirs.sort();
+
+    let mut staged_count = 0;
+    for agent_dir in agent_dirs {
+        let Some(agent_name) = agent_dir.file_name() else {
+            continue;
+        };
+        let Ok(scope_entries) = std::fs::read_dir(&agent_dir) else {
+            continue;
+        };
+        let mut scope_dirs: Vec<PathBuf> = scope_entries
+            .filter_map(Result::ok)
+            .map(|e| e.path())
+            .filter(|p| is_real_dir(p))
+            .collect();
+        scope_dirs.sort();
+
+        for target_dir in scope_dirs {
+            let Some(scope_name) = target_dir.file_name() else {
+                continue;
+            };
+            let wt_path = worktree_root
+                .join(safe_project)
+                .join(agent_name)
+                .join(scope_name);
+            let canon_wt = canon_root
+                .join(safe_project)
+                .join(agent_name)
+                .join(scope_name);
+            if active_worktree_paths.contains(&wt_path)
+                || active_worktree_paths.contains(&canon_wt)
+                || canon_active.contains(&wt_path)
+                || canon_active.contains(&canon_wt)
+            {
+                continue;
+            }
+            if !cargo_target_is_idle_enough(&target_dir, min_idle_age) {
+                continue;
+            }
+            if let Some(staged) =
+                stage_cargo_target_for_trash(worktree_root, &target_dir, project_segment)
+            {
+                trash_dirs.push(staged);
+                staged_count += 1;
+            }
+        }
+    }
+    staged_count
 }
 
 fn worktree_is_idle_enough(wt_path: &Path, min_idle_age: Duration) -> bool {
@@ -734,16 +1021,22 @@ fn worktree_is_idle_enough(wt_path: &Path, min_idle_age: Duration) -> bool {
 }
 
 /// Safely prunes clean, idle, merged ephemeral (`pr-*` and `item-*`) worktrees for `project_slug`
-/// under `worktree_root`.
+/// under `worktree_root`, and evicts idle or orphaned per-worktree Cargo build folders of any
+/// scope/git state (keeping the worktree itself intact when not eligible for removal).
 ///
 /// Guarantees:
-/// - Persistent `ch-*` and `thread-*` worktrees are never removed.
-/// - Any path listed in `active_worktree_paths` is skipped.
-/// - Any worktree modified within `min_idle_age` is skipped.
-/// - Any worktree with uncommitted/untracked files (`git status --porcelain`) is skipped.
-/// - Any worktree whose `HEAD` is not an ancestor of `origin/<default_branch>` (or `<default_branch>`)
-///   is skipped so unmerged commits are never lost.
+/// - Persistent `ch-*` and `thread-*` worktrees are never removed (only idle build folders are
+///   reclaimed).
+/// - Any path listed in `active_worktree_paths` is skipped for both worktree and build-folder
+///   eviction.
+/// - Any worktree modified within `min_idle_age` is kept; build folders are evicted only when
+///   idle for at least `min_idle_age` (measured from `.bridge-last-used`, or directory/lock mtimes
+///   when absent).
+/// - Any worktree with uncommitted/untracked files (`git status --porcelain`) or unmerged `HEAD`
+///   is kept (only its idle build folder may be reclaimed).
 /// - Merged `bridge/*` branches are deleted strictly with `git branch -d` (never `-D`).
+/// - Evicted build folders are atomically renamed into `.trash/<uuid>` and deleted in a background
+///   thread so neither `reset_route` nor the sweep blocks or races with a new turn.
 #[must_use]
 pub fn prune_merged_ephemeral_worktrees(
     worktree_root: &Path,
@@ -755,108 +1048,77 @@ pub fn prune_merged_ephemeral_worktrees(
 ) -> PruneReport {
     let mut report = PruneReport::default();
     let safe_project = sanitize_segment(project_slug, 24, "project");
-    let project_dir = worktree_root.join(&safe_project);
-    let Ok(agent_entries) = std::fs::read_dir(&project_dir) else {
-        return report;
-    };
-
-    let clean_default = {
-        let trimmed = default_branch.trim();
-        if is_safe_default_branch(trimmed) {
-            trimmed
-        } else {
-            "main"
-        }
-    };
-
-    refresh_default_branch_ref(repo_root, clean_default);
-    let Some((_, base_sha)) = resolve_default_base_commit(repo_root, clean_default) else {
-        return report;
-    };
-
     let canon_active: BTreeSet<PathBuf> = active_worktree_paths
         .iter()
         .map(|p| std::fs::canonicalize(p).unwrap_or_else(|_| p.clone()))
         .collect();
+    let project_dir = worktree_root.join(&safe_project);
+    let mut trash_dirs = Vec::new();
 
-    let mut agent_dirs: Vec<PathBuf> = agent_entries
-        .filter_map(Result::ok)
-        .map(|e| e.path())
-        .filter(|p| p.is_dir())
-        .collect();
-    agent_dirs.sort();
-
-    for agent_dir in agent_dirs {
-        let Ok(scope_entries) = std::fs::read_dir(&agent_dir) else {
-            continue;
+    if let Ok(agent_entries) = std::fs::read_dir(&project_dir) {
+        let clean_default = {
+            let trimmed = default_branch.trim();
+            if is_safe_default_branch(trimmed) {
+                trimmed
+            } else {
+                "main"
+            }
         };
-        let mut scope_dirs: Vec<PathBuf> = scope_entries
-            .filter_map(Result::ok)
-            .map(|e| e.path())
-            .filter(|p| p.is_dir())
-            .collect();
-        scope_dirs.sort();
 
-        for wt_path in scope_dirs {
-            let Some(scope_name) = wt_path.file_name().and_then(|s| s.to_str()) else {
-                continue;
-            };
-            if !is_ephemeral_scope_dir(scope_name) {
-                report.kept_persistent += 1;
-                continue;
-            }
-            let canon_wt = std::fs::canonicalize(&wt_path).unwrap_or_else(|_| wt_path.clone());
-            if canon_active.contains(&canon_wt) || active_worktree_paths.contains(&wt_path) {
-                report.kept_active += 1;
-                continue;
-            }
-            if !worktree_is_idle_enough(&wt_path, min_idle_age) {
-                report.kept_recent += 1;
-                continue;
-            }
-            if !wt_path.join(".git").exists() {
-                continue;
-            }
-            let Ok(porcelain) = run_git(&wt_path, &["status", "--porcelain"]) else {
-                report.kept_dirty += 1;
-                continue;
-            };
-            if !porcelain.trim().is_empty() {
-                report.kept_dirty += 1;
-                continue;
-            }
-            let Ok(head_raw) = run_git(&wt_path, &["rev-parse", "--verify", "--quiet", "HEAD"])
-            else {
-                report.kept_unmerged += 1;
-                continue;
-            };
-            let head_sha = head_raw.trim();
-            if run_git(
-                repo_root,
-                &["merge-base", "--is-ancestor", head_sha, &base_sha],
-            )
-            .is_err()
-            {
-                report.kept_unmerged += 1;
-                continue;
-            }
+        refresh_default_branch_ref(repo_root, clean_default);
+        if let Some((_, base_sha)) = resolve_default_base_commit(repo_root, clean_default) {
+            let mut agent_dirs: Vec<PathBuf> = agent_entries
+                .filter_map(Result::ok)
+                .map(|e| e.path())
+                .filter(|p| p.is_dir())
+                .collect();
+            agent_dirs.sort();
 
-            // Remove any leftover local Cargo target directory first so `git worktree remove`
-            // doesn't struggle over untracked build artifacts.
-            let local_target = wt_path.join("target");
-            if local_target.is_dir()
-                && !local_target
-                    .symlink_metadata()
-                    .is_ok_and(|m| m.file_type().is_symlink())
-            {
-                let _ = std::fs::remove_dir_all(&local_target);
-            }
+            for agent_dir in agent_dirs {
+                let Ok(scope_entries) = std::fs::read_dir(&agent_dir) else {
+                    continue;
+                };
+                let mut scope_dirs: Vec<PathBuf> = scope_entries
+                    .filter_map(Result::ok)
+                    .map(|e| e.path())
+                    .filter(|p| p.is_dir())
+                    .collect();
+                scope_dirs.sort();
 
-            if matches!(cleanup_worktree_if_clean(worktree_root, &wt_path), Ok(true)) {
-                report.pruned += 1;
+                for wt_path in scope_dirs {
+                    prune_single_ephemeral_worktree(
+                        worktree_root,
+                        repo_root,
+                        &wt_path,
+                        &base_sha,
+                        active_worktree_paths,
+                        &canon_active,
+                        min_idle_age,
+                        &mut report,
+                        &mut trash_dirs,
+                    );
+                }
             }
         }
     }
+
+    report.pruned_target_dirs += stage_idle_and_orphaned_cargo_targets(
+        worktree_root,
+        &safe_project,
+        active_worktree_paths,
+        &canon_active,
+        min_idle_age,
+        &mut trash_dirs,
+    );
+
+    let trash_root = cargo_target_trash_root(worktree_root, Path::new(&safe_project));
+    let trash_min_age = min_idle_age.min(TRASH_RETRY_MIN_AGE);
+    for leftover in collect_leftover_trash_dirs(&trash_root, trash_min_age) {
+        if !trash_dirs.contains(&leftover) {
+            trash_dirs.push(leftover);
+        }
+    }
+    spawn_remove_dirs_in_background(trash_dirs);
 
     if report.pruned > 0 {
         let _ = run_git(repo_root, &["worktree", "prune"]);
@@ -865,33 +1127,97 @@ pub fn prune_merged_ephemeral_worktrees(
     report
 }
 
-/// Safely removes a Bridge-managed isolated worktree ONLY if it lives strictly inside `root`
-/// and has zero uncommitted or untracked changes. Merged `bridge/*` branches are deleted with
-/// `-d` (never `-D`) so unpushed/unmerged commits are never lost.
-///
-/// Returns `Ok(true)` when a clean worktree was removed, `Ok(false)` when skipped (unmanaged path,
-/// already absent, or dirty).
-///
-/// # Errors
-/// Returns [`WorktreeError`] if git fails unexpectedly while removing a clean worktree.
-pub fn cleanup_worktree_if_clean(root: &Path, worktree_cwd: &Path) -> Result<bool, WorktreeError> {
+#[allow(clippy::too_many_arguments)]
+fn prune_single_ephemeral_worktree(
+    worktree_root: &Path,
+    repo_root: &Path,
+    wt_path: &Path,
+    base_sha: &str,
+    active_worktree_paths: &BTreeSet<PathBuf>,
+    canon_active: &BTreeSet<PathBuf>,
+    min_idle_age: Duration,
+    report: &mut PruneReport,
+    trash_dirs: &mut Vec<PathBuf>,
+) {
+    let Some(scope_name) = wt_path.file_name().and_then(|s| s.to_str()) else {
+        return;
+    };
+    if !is_ephemeral_scope_dir(scope_name) {
+        report.kept_persistent += 1;
+        return;
+    }
+    let canon_wt = std::fs::canonicalize(wt_path).unwrap_or_else(|_| wt_path.to_path_buf());
+    if canon_active.contains(&canon_wt) || active_worktree_paths.contains(wt_path) {
+        report.kept_active += 1;
+        return;
+    }
+    if !worktree_is_idle_enough(wt_path, min_idle_age) {
+        report.kept_recent += 1;
+        return;
+    }
+    if !wt_path.join(".git").exists() {
+        return;
+    }
+    let Ok(porcelain) = run_git(wt_path, &["status", "--porcelain"]) else {
+        report.kept_dirty += 1;
+        return;
+    };
+    if !porcelain.trim().is_empty() {
+        report.kept_dirty += 1;
+        return;
+    }
+    let Ok(head_raw) = run_git(wt_path, &["rev-parse", "--verify", "--quiet", "HEAD"]) else {
+        report.kept_unmerged += 1;
+        return;
+    };
+    let head_sha = head_raw.trim();
+    if run_git(
+        repo_root,
+        &["merge-base", "--is-ancestor", head_sha, base_sha],
+    )
+    .is_err()
+    {
+        report.kept_unmerged += 1;
+        return;
+    }
+
+    // Remove any leftover local Cargo target directory first so `git worktree remove`
+    // doesn't struggle over untracked build artifacts.
+    let local_target = wt_path.join("target");
+    if is_real_dir(&local_target) {
+        let _ = std::fs::remove_dir_all(&local_target);
+    }
+
+    if let Ok((true, staged_target)) = cleanup_worktree_and_stage_target(worktree_root, wt_path) {
+        report.pruned += 1;
+        if let Some(staged) = staged_target {
+            trash_dirs.push(staged);
+            report.pruned_target_dirs += 1;
+        }
+    }
+}
+
+fn cleanup_worktree_and_stage_target(
+    root: &Path,
+    worktree_cwd: &Path,
+) -> Result<(bool, Option<PathBuf>), WorktreeError> {
     if !root.exists() || !worktree_cwd.exists() {
-        return Ok(false);
+        return Ok((false, None));
     }
     let Ok(canon_root) = std::fs::canonicalize(root) else {
-        return Ok(false);
+        return Ok((false, None));
     };
     let Ok(canon_cwd) = std::fs::canonicalize(worktree_cwd) else {
-        return Ok(false);
+        return Ok((false, None));
     };
     if !canon_cwd.starts_with(&canon_root) || canon_cwd == canon_root {
-        return Ok(false);
+        return Ok((false, None));
     }
 
     // Never discard uncommitted or untracked changes on reset.
     let porcelain = run_git(&canon_cwd, &["status", "--porcelain"])?;
     if !porcelain.trim().is_empty() {
-        return Ok(false);
+        return Ok((false, None));
     }
 
     let common_dir = run_git(
@@ -924,6 +1250,11 @@ pub fn cleanup_worktree_if_clean(root: &Path, worktree_cwd: &Path) -> Result<boo
         });
     }
 
+    // Atomically move this worktree's isolated Cargo target dir into `.trash/<uuid>` so a new
+    // turn on the same scope never races with `remove_dir_all`.
+    let staged_target = cargo_target_entry_for_worktree_path(&canon_root, &canon_cwd)
+        .and_then(|(proj, dir)| stage_cargo_target_for_trash(&canon_root, &dir, &proj));
+
     // Delete the branch only if fully merged (`-d`, never `-D`).
     if branch.starts_with("bridge/") {
         let _ = Command::new("git")
@@ -933,5 +1264,25 @@ pub fn cleanup_worktree_if_clean(root: &Path, worktree_cwd: &Path) -> Result<boo
             .output();
     }
 
-    Ok(true)
+    Ok((true, staged_target))
+}
+
+/// Safely removes a Bridge-managed isolated worktree ONLY if it lives strictly inside `root`
+/// and has zero uncommitted or untracked changes. Merged `bridge/*` branches are deleted with
+/// `-d` (never `-D`) so unpushed/unmerged commits are never lost.
+///
+/// Any matching per-worktree Cargo target directory is atomically moved to `.trash/<uuid>` and
+/// deleted in a background thread so a subsequent turn never races with deletion.
+///
+/// Returns `Ok(true)` when a clean worktree was removed, `Ok(false)` when skipped (unmanaged path,
+/// already absent, or dirty).
+///
+/// # Errors
+/// Returns [`WorktreeError`] if git fails unexpectedly while removing a clean worktree.
+pub fn cleanup_worktree_if_clean(root: &Path, worktree_cwd: &Path) -> Result<bool, WorktreeError> {
+    let (removed, staged_target) = cleanup_worktree_and_stage_target(root, worktree_cwd)?;
+    if let Some(staged) = staged_target {
+        spawn_remove_dirs_in_background(vec![staged]);
+    }
+    Ok(removed)
 }

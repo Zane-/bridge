@@ -40,6 +40,7 @@ SECRET_RULES = (
     "Read(.env),Read(.env.*),Read(**/.env),Read(**/.env.*),"
     "Read(*.token),Read(**/*.token),Read(*.local.toml),Read(**/*.local.toml),"
     "Grep(.env),Grep(.env.*),Grep(**/.env),Grep(**/.env.*),"
+    "Grep(*.token),Grep(**/*.token),"
     "Grep(*.local.toml),Grep(**/*.local.toml)"
 )
 CODEWORD = "heron-42"

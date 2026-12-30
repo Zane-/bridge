@@ -84,6 +84,8 @@ pub const CLAUDE_WORKTREE_EDIT_DISALLOWED_TOOLS: &[&str] = &[
     "Read(**/*.local.toml)",
     "Grep(.env)",
     "Grep(.env.*)",
+    "Grep(**/.env)",
+    "Grep(**/.env.*)",
     "Grep(*.token)",
     "Grep(**/*.token)",
     "Grep(*.local.toml)",
@@ -134,6 +136,8 @@ pub const CLAUDE_READ_ONLY_DISALLOWED_TOOLS: &[&str] = &[
     "Grep(.env.*)",
     "Grep(**/.env)",
     "Grep(**/.env.*)",
+    "Grep(*.token)",
+    "Grep(**/*.token)",
     "Grep(*.local.toml)",
     "Grep(**/*.local.toml)",
 ];
@@ -2408,6 +2412,26 @@ mod allowlist_tests {
         assert!(CLAUDE_READ_ONLY_DISALLOWED_TOOLS.contains(&"Read(.env)"));
         assert!(CLAUDE_WORKTREE_EDIT_DISALLOWED_TOOLS.contains(&"Read(.env)"));
         assert!(CLAUDE_WORKTREE_EDIT_DISALLOWED_TOOLS.contains(&"Bash(gh pr merge:*)"));
+    }
+
+    #[test]
+    fn secret_file_rules_match_between_read_only_and_worktree_edit() {
+        fn secret_rules<'a>(rules: &[&'a str]) -> Vec<&'a str> {
+            rules
+                .iter()
+                .copied()
+                .filter(|rule| rule.starts_with("Read(") || rule.starts_with("Grep("))
+                .collect()
+        }
+        let read_only = secret_rules(CLAUDE_READ_ONLY_DISALLOWED_TOOLS);
+        let worktree_edit = secret_rules(CLAUDE_WORKTREE_EDIT_DISALLOWED_TOOLS);
+        assert_eq!(read_only, worktree_edit);
+        for rule in ["Grep(*.token)", "Grep(**/*.token)"] {
+            assert!(
+                read_only.contains(&rule),
+                "missing {rule} in CLAUDE_READ_ONLY_DISALLOWED_TOOLS"
+            );
+        }
     }
 
     #[test]

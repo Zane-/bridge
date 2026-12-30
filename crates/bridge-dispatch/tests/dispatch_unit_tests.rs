@@ -472,6 +472,8 @@ fn claude_and_agy_drivers_enforce_isolation_and_honest_capabilities() {
     assert!(disallowed.contains("Read(**/*.local.toml)"));
     assert!(disallowed.contains("Grep(**/*.local.toml)"));
     assert!(disallowed.contains("Read(*.token)"));
+    assert!(disallowed.contains("Grep(*.token)"));
+    assert!(disallowed.contains("Grep(**/*.token)"));
     // Prompt MUST NEVER appear in argv.
     assert!(spec.args.iter().all(|a| !a.contains("SECRET_PROMPT_BODY")));
     assert_eq!(spec.stdin_prompt, req.prompt);

@@ -20,11 +20,30 @@ class PlaybackReport:
     """Exact cutoff summary for storing the transcript and updating interrupted agent context."""
 
     spoken_text: str
+    played_chars: int
     interrupted: bool
     played_ms: float
     generated_ms: float
     unplayed_ms: float
     timing_source: Literal["word_aligned", "estimated"]
+
+
+def _scalar_offset_for_word_count(full_text: str, spoken_words: list[str]) -> int:
+    """Return the Unicode scalar offset into ``full_text`` ending after ``spoken_words``.
+
+    Preserves exact whitespace and non-ASCII characters (matching Rust ``str::chars().count()``
+    as specified by ``docs/voice-protocol.md``).
+    """
+    if not spoken_words:
+        return 0
+    cursor = 0
+    for word in spoken_words:
+        idx = full_text.find(word, cursor)
+        if idx < 0:
+            # Fallback when vendor normalizes punctuation/contractions differently from input text.
+            return min(len(full_text), len(" ".join(spoken_words)))
+        cursor = idx + len(word)
+    return cursor
 
 
 class PlaybackCutoffTracker:
@@ -69,6 +88,7 @@ class PlaybackCutoffTracker:
         if not interrupted:
             return PlaybackReport(
                 spoken_text=self.full_text,
+                played_chars=len(self.full_text),
                 interrupted=False,
                 played_ms=played_ms,
                 generated_ms=generated_ms,
@@ -79,6 +99,7 @@ class PlaybackCutoffTracker:
         if self._played_samples == 0:
             return PlaybackReport(
                 spoken_text="",
+                played_chars=0,
                 interrupted=True,
                 played_ms=0.0,
                 generated_ms=generated_ms,
@@ -91,8 +112,10 @@ class PlaybackCutoffTracker:
             # Strict `<` so a word whose start sits on the exact cutoff boundary (0 ms played)
             # is never reported as spoken.
             spoken = [t.word for t in ordered if t.start_ms < played_ms and t.word]
+            played_chars = _scalar_offset_for_word_count(self.full_text, spoken)
             return PlaybackReport(
-                spoken_text=" ".join(spoken).strip(),
+                spoken_text=self.full_text[:played_chars],
+                played_chars=played_chars,
                 interrupted=True,
                 played_ms=played_ms,
                 generated_ms=generated_ms,
@@ -103,13 +126,14 @@ class PlaybackCutoffTracker:
         # Fallback when vendor omits word timings (e.g., OpenAI tts-1 / local Kokoro).
         words = self.full_text.split()
         if not words or generated_ms <= 0:
-            estimated = ""
+            played_chars = 0
         else:
             ratio = min(1.0, max(0.0, played_ms / generated_ms))
             count = max(1, int(round(len(words) * ratio)))
-            estimated = " ".join(words[:count])
+            played_chars = _scalar_offset_for_word_count(self.full_text, words[:count])
         return PlaybackReport(
-            spoken_text=estimated,
+            spoken_text=self.full_text[:played_chars],
+            played_chars=played_chars,
             interrupted=True,
             played_ms=played_ms,
             generated_ms=generated_ms,

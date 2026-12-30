@@ -61,6 +61,7 @@ class SpeakResult:
     utterance_id: str
     agent_id: str
     spoken_text: str
+    played_chars: int
     interrupted: bool
     played_ms: float
     unplayed_ms: float
@@ -68,11 +69,18 @@ class SpeakResult:
     chars_synthesized: int
     full_text: str
 
+    def to_hub_speech_payload(self) -> dict[str, object]:
+        """Serialize to ``POST /api/voice/worker/calls/{id}/speech/{speech_id}`` body."""
+        return {
+            "state": "interrupted" if self.interrupted else "finished",
+            "played_chars": self.played_chars,
+        }
+
 
 def verify_worker_token(expected_token: str, auth_header: str | None) -> bool:
     """Constant-time bearer token check guarding Hub <-> Worker local RPC routes."""
     expected = expected_token.strip()
-    if not expected or not auth_header:
+    if len(expected) < 32 or not auth_header:
         return False
     prefix = "Bearer "
     if not auth_header.startswith(prefix):
@@ -84,8 +92,10 @@ def verify_worker_token(expected_token: str, auth_header: str | None) -> bool:
 
 
 def should_transcribe_track(participant_identity: str, participant_kind: str, own_identity: str) -> bool:
-    """Allow transcription strictly for remote human participants (never agent/worker tracks)."""
+    """Transcribe strictly remote ``user:*`` tracks (per ``docs/voice-protocol.md``)."""
     if not participant_identity or participant_identity == own_identity:
+        return False
+    if not participant_identity.startswith("user:"):
         return False
     return participant_kind == "human"
 

@@ -53,6 +53,7 @@ async def speak_with_cutoff(
         utterance_id=req.utterance_id,
         agent_id=req.agent_id,
         spoken_text=report.spoken_text,
+        played_chars=report.played_chars,
         interrupted=report.interrupted,
         played_ms=report.played_ms,
         unplayed_ms=report.unplayed_ms,
@@ -72,14 +73,14 @@ async def run_self_test() -> dict[str, Any]:
     tts = FakeTtsProvider(ms_per_word=250.0)
 
     deltas = []
-    if should_transcribe_track("human-zane", "human", "bridge-voice-worker"):
-        async for delta in stt.transcribe("call-1", "human-zane", "human", _one_frame()):
+    if should_transcribe_track("user:zane", "human", "worker"):
+        async for delta in stt.transcribe("call-1", "user:zane", "human", _one_frame()):
             deltas.append(delta)
 
     final_line = deltas[-1].text
     route_req = RouteRequest(
         call_id="call-1",
-        masked_window=f"[human-zane|admin]: {final_line}",
+        masked_window=f"[user:zane|admin]: {final_line}",
         allowed_agent_ids=("opus-mac", "neon-mac"),
     )
     raw_route = await router.route(route_req)
@@ -99,6 +100,7 @@ async def run_self_test() -> dict[str, Any]:
         "final_caption": final_line,
         "routed_wake": list(validated.wake),
         "spoken_text": speak_res.spoken_text,
+        "played_chars": speak_res.played_chars,
         "interrupted": speak_res.interrupted,
         "played_ms": speak_res.played_ms,
         "unplayed_ms": speak_res.unplayed_ms,

@@ -24,18 +24,21 @@ from bridge_voice_worker.worker import run_self_test, speak_with_cutoff  # noqa:
 
 class VoiceWorkerTests(unittest.TestCase):
     def test_verify_worker_token_constant_time(self) -> None:
-        self.assertTrue(verify_worker_token("s3cr3t", "Bearer s3cr3t"))
-        self.assertFalse(verify_worker_token("s3cr3t", "Bearer wrong"))
-        self.assertFalse(verify_worker_token("s3cr3t", "s3cr3t"))
-        self.assertFalse(verify_worker_token("s3cr3t", None))
+        token = "a" * 32
+        self.assertTrue(verify_worker_token(token, f"Bearer {token}"))
+        self.assertFalse(verify_worker_token(token, "Bearer " + "b" * 32))
+        self.assertFalse(verify_worker_token("short-token", "Bearer short-token"))
+        self.assertFalse(verify_worker_token(token, token))
+        self.assertFalse(verify_worker_token(token, None))
         self.assertFalse(verify_worker_token("", "Bearer "))
 
     def test_should_transcribe_only_remote_human_tracks(self) -> None:
-        self.assertTrue(should_transcribe_track("human-zane", "human", "worker-1"))
-        self.assertFalse(should_transcribe_track("worker-1", "human", "worker-1"))
-        self.assertFalse(should_transcribe_track("agent-opus", "agent", "worker-1"))
-        self.assertFalse(should_transcribe_track("agent-neon", "worker", "worker-1"))
-        self.assertFalse(should_transcribe_track("", "human", "worker-1"))
+        self.assertTrue(should_transcribe_track("user:zane", "human", "worker"))
+        self.assertFalse(should_transcribe_track("worker", "human", "worker"))
+        self.assertFalse(should_transcribe_track("human-zane", "human", "worker"))
+        self.assertFalse(should_transcribe_track("agent:opus-mac", "agent", "worker"))
+        self.assertFalse(should_transcribe_track("agent:neon-mac", "human", "worker"))
+        self.assertFalse(should_transcribe_track("", "human", "worker"))
 
     def test_validate_route_response_drops_unauthorized_agents(self) -> None:
         raw = RouteResponse(
@@ -50,11 +53,12 @@ class VoiceWorkerTests(unittest.TestCase):
         self.assertEqual(cleaned.withdraw, ("opus-mac",))
 
     def test_playback_cutoff_uses_played_samples_not_generated(self) -> None:
-        tracker = PlaybackCutoffTracker("alpha beta gamma delta", sample_rate_hz=1_000)
+        tracker = PlaybackCutoffTracker("alpha  —  beta gamma delta", sample_rate_hz=1_000)
         tracker.record_generated(
             1_000,
             [
-                WordTiming("alpha", 0.0, 250.0),
+                WordTiming("alpha", 0.0, 200.0),
+                WordTiming("—", 200.0, 250.0),
                 WordTiming("beta", 250.0, 500.0),
                 WordTiming("gamma", 500.0, 750.0),
                 WordTiming("delta", 750.0, 1_000.0),
@@ -63,7 +67,8 @@ class VoiceWorkerTests(unittest.TestCase):
         tracker.record_played(400)  # 400ms played; 600ms still buffered
         report = tracker.finish(interrupted=True)
         self.assertTrue(report.interrupted)
-        self.assertEqual(report.spoken_text, "alpha beta")
+        self.assertEqual(report.spoken_text, "alpha  —  beta")
+        self.assertEqual(report.played_chars, len("alpha  —  beta"))
         self.assertEqual(report.played_ms, 400.0)
         self.assertEqual(report.unplayed_ms, 600.0)
         self.assertEqual(report.timing_source, "word_aligned")
@@ -97,6 +102,11 @@ class VoiceWorkerTests(unittest.TestCase):
         res = asyncio.run(speak_with_cutoff(tts, req, cancel, play_chunks_limit=2))
         self.assertTrue(res.interrupted)
         self.assertEqual(res.spoken_text, "first second")
+        self.assertEqual(res.played_chars, len("first second"))
+        self.assertEqual(
+            res.to_hub_speech_payload(),
+            {"state": "interrupted", "played_chars": len("first second")},
+        )
         self.assertEqual(res.played_ms, 500.0)
         self.assertEqual(res.unplayed_ms, 250.0)
         self.assertEqual(res.timing_source, "word_aligned")
@@ -107,6 +117,7 @@ class VoiceWorkerTests(unittest.TestCase):
         self.assertEqual(out["routed_wake"], ["neon-mac"])
         self.assertTrue(out["interrupted"])
         self.assertEqual(out["spoken_text"], "one two")
+        self.assertEqual(out["played_chars"], len("one two"))
 
 
 if __name__ == "__main__":

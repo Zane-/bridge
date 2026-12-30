@@ -2314,6 +2314,16 @@ export function BridgeStoreProvider({ children }: { children: React.ReactNode })
           `Created ${res.repo.full_name}, but local clone failed: ${res.clone_error}`,
           'warning',
         );
+      } else if (res.dispatch_error) {
+        showToast(
+          `Created ${res.repo.full_name}, but agent routing needs setup: ${res.dispatch_error}`,
+          'warning',
+        );
+      } else if (res.dispatch_enrolled) {
+        showToast(
+          `Created ${res.repo.full_name} & enabled agents for "${res.project.name}"`,
+          'success',
+        );
       } else {
         showToast(`Created ${res.repo.full_name} & project "${res.project.name}"`, 'success');
       }

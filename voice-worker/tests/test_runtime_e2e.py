@@ -1093,6 +1093,218 @@ class Voice1bRuntimeTests(unittest.TestCase):
         asyncio.run(_run())
         self.assertIn(("call-1", {"stt": "ok", "tts": "down"}), hub.status_reports)
 
+    def test_single_conn_owner_handles_update_during_retry_drop_during_sync_and_reconcile(self) -> None:
+        class ManagedServer:
+            def __init__(self, *, fail_first: int = 0, join_secs: float = 0.0, agent_secs: float = 0.0) -> None:
+                self.fail_first = fail_first
+                self.join_secs = join_secs
+                self.agent_secs = agent_secs
+                self.opens = 0
+                self.current: ManagedRoom | None = None
+                self.rooms: list[ManagedRoom] = []
+                self.present_remote: set[str] = {"user:zane", "user:kim"}
+
+            async def open_call_room(self, call: HubCall, worker_ticket: HubTicket) -> ManagedRoom:
+                del call, worker_ticket
+                self.opens += 1
+                room = ManagedRoom(self, fail=self.opens <= self.fail_first)
+                self.rooms.append(room)
+                return room
+
+        class ManagedRoom:
+            def __init__(self, server: ManagedServer, *, fail: bool) -> None:
+                self.server = server
+                self.fail = fail
+                self.closed = False
+                self.live = False
+                self.agents: list[_FakeAgentPublisher] = []
+                self.on_left: Callable[[str], None] | None = None
+                self.on_disconnected: Callable[[], None] | None = None
+
+            async def start(
+                self,
+                on_human_track: Callable[[HumanAudioTrack], None],
+                on_human_left: Callable[[str], None],
+                on_disconnected: Callable[[], None] | None = None,
+            ) -> None:
+                del on_human_track
+                self.on_left = on_human_left
+                self.on_disconnected = on_disconnected
+                if self.server.join_secs:
+                    await asyncio.sleep(self.server.join_secs)
+                if self.fail:
+                    raise RuntimeError("livekit restarting")
+                prev = self.server.current
+                self.server.current = self
+                self.live = True
+                if prev is not None and prev.live:
+                    prev.drop()
+
+            def drop(self) -> None:
+                self.live = False
+                if self.server.current is self:
+                    self.server.current = None
+                if self.on_disconnected and not self.closed:
+                    self.on_disconnected()
+
+            def has_remote_identity(self, identity: str) -> bool:
+                return identity in self.server.present_remote
+
+            async def connect_agent(self, agent_id: str, ticket: HubTicket) -> _FakeAgentPublisher:
+                del ticket
+                if self.server.agent_secs:
+                    await asyncio.sleep(self.server.agent_secs)
+                pub = _FakeAgentPublisher(agent_id)
+                self.agents.append(pub)
+                return pub
+
+            async def disconnect_agent(self, agent_id: str) -> None:
+                del agent_id
+
+            async def close(self) -> None:
+                self.closed = True
+                self.live = False
+                for pub in self.agents:
+                    await pub.close()
+
+        # Case 1: call_updated during retry opens only once; drop during agent sync closes old room & rejoins.
+        server = ManagedServer(fail_first=1, join_secs=0.05, agent_secs=0.1)
+        hub = _InProcessHub()
+        hub.set_snapshot([_make_call_dict("call-1", humans=("zane", "kim"))])
+
+        async def _run() -> None:
+            runtime = VoiceWorkerRuntime(
+                self._config(participant_left_grace_secs=0.05),
+                hub,
+                server,  # type: ignore[arg-type]
+                FakeSttProvider(),
+                FakeTtsProvider(),
+            )
+            stop = asyncio.Event()
+            task = asyncio.create_task(runtime.run(stop))
+            try:
+                await _wait_until(lambda: server.opens == 2)
+                hub.push_event("call_updated", {"call": _make_call_dict("call-1", humans=("zane", "kim"))})
+                await _wait_until(lambda: server.current is not None and len(server.current.agents) == 2)
+                self.assertEqual(server.opens, 2)
+
+                old_room = server.current
+                assert old_room is not None
+                # Human kim left while worker drops & rejoins; zane is still present.
+                server.present_remote = {"user:zane"}
+                assert old_room.on_left is not None
+                old_room.on_left("zane")
+                old_room.drop()
+                await _wait_until(lambda: server.opens == 3 and server.current is not None)
+                self.assertTrue(old_room.closed)
+                self.assertTrue(all(pub.closed for pub in old_room.agents))
+                # Post-rejoin reconcile reports only absent kim, never zane.
+                await _wait_until(lambda: ("call-1", "kim") in hub.left_reports)
+                self.assertNotIn(("call-1", "zane"), hub.left_reports)
+            finally:
+                stop.set()
+                await task
+
+        asyncio.run(_run())
+
+    def test_failed_tts_clears_queued_audio_immediately(self) -> None:
+        sources: list[Any] = []
+
+        class FakeSource:
+            def __init__(self, rate: int, channels: int) -> None:
+                del channels
+                self.rate = rate
+                self.queued = 0
+                sources.append(self)
+
+            @property
+            def queued_duration(self) -> float:
+                return self.queued / self.rate
+
+            async def capture_frame(self, frame: Any) -> None:
+                self.queued += frame.samples_per_channel
+
+            def clear_queue(self) -> None:
+                self.queued = 0
+
+        class FakeLocal:
+            identity = "worker"
+
+            async def publish_track(self, track: Any, options: Any) -> None:
+                del track, options
+
+        class FakeRoom:
+            def __init__(self) -> None:
+                self.local_participant = FakeLocal()
+
+            def on(self, name: str):
+                del name
+                return lambda fn: fn
+
+            async def connect(self, url: str, token: str) -> None:
+                del url, token
+
+            async def disconnect(self) -> None:
+                pass
+
+        class FakeRtc:
+            Room = FakeRoom
+            AudioSource = FakeSource
+
+            @staticmethod
+            def AudioFrame(**kw: Any) -> Any:  # noqa: N802
+                import types
+
+                return types.SimpleNamespace(**kw)
+
+            class LocalAudioTrack:
+                @staticmethod
+                def create_audio_track(name: str, source: Any) -> object:
+                    del name, source
+                    return object()
+
+            @staticmethod
+            def TrackPublishOptions(**kw: Any) -> object:  # noqa: N802
+                del kw
+                return object()
+
+            class TrackSource:
+                SOURCE_MICROPHONE = 1
+
+        class StallAfterTwo:
+            async def synthesize_stream(self, text: str, voice_id: str, cancel_event: asyncio.Event):
+                del voice_id, cancel_event
+                for i, word in enumerate(text.split()):
+                    if i >= 2:
+                        await asyncio.Event().wait()
+                    yield TtsChunk(pcm_samples=2400, sample_rate_hz=24_000, timings=(WordTiming(word, i * 100.0, (i + 1) * 100.0),))
+
+        hub = _InProcessHub()
+        hub.set_snapshot([_make_call_dict("call-1")])
+        rooms = LiveKitCallRoomFactory(FakeRtc)
+
+        async def _run() -> None:
+            runtime = VoiceWorkerRuntime(
+                self._config(tts_chunk_timeout_secs=0.1), hub, rooms, FakeSttProvider(), StallAfterTwo()
+            )  # type: ignore[arg-type]
+            stop = asyncio.Event()
+            task = asyncio.create_task(runtime.run(stop))
+            try:
+                await _wait_until(lambda: bool(hub.status_reports))
+                hub.push_event(
+                    "speak",
+                    {"speech_id": "fail-buf", "call_id": "call-1", "agent_id": "neon-mac", "text": "one two three four"},
+                )
+                await _wait_until(
+                    lambda: any(sid == "fail-buf" and b["state"] == "failed" for _, sid, b in hub.speech_reports)
+                )
+            finally:
+                stop.set()
+                await task
+
+        asyncio.run(_run())
+        self.assertEqual(sources[0].queued, 0)
+
     def test_livekit_buffered_playout_waits_and_reports_only_played_on_stop(self) -> None:
         sources: list[Any] = []
 

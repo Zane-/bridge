@@ -163,13 +163,18 @@ class _CallSession:
     agent_tickets: dict[str, HubTicket] = field(default_factory=dict)
     human_tracks: dict[str, _HumanTrackState] = field(default_factory=dict)
     pending_left_tasks: dict[str, asyncio.Task[None]] = field(default_factory=dict)
+    reconcile_task: asyncio.Task[None] | None = None
     active_speech: _ActiveSpeech | None = None
     seen_speech_ids: deque[str] = field(default_factory=lambda: deque(maxlen=256))
     stt_health: VendorHealth = "ok"
     tts_health: VendorHealth = "ok"
     last_reported_status: tuple[VendorHealth, VendorHealth] | None = None
+    force_status_report: bool = False
+    needs_agent_sync: bool = True
+    needs_reconcile_humans: bool = False
+    conn_wakeup: asyncio.Event = field(default_factory=asyncio.Event)
+    conn_task: asyncio.Task[None] | None = None
     close_event: asyncio.Event = field(default_factory=asyncio.Event)
-    room_retry_task: asyncio.Task[None] | None = None
     closing: bool = False
     started_epoch_ms: int | None = None
     local_start_ms: float = 0.0
@@ -322,37 +327,103 @@ class VoiceWorkerRuntime:
             if existing_id not in active_by_id:
                 await self._close_call(existing_id)
         for call in active_by_id.values():
-            await self._ensure_call(call)
-            session = self._sessions.get(call.id)
-            if session is not None:
-                await self._report_status(session, force=True)
+            await self._ensure_call(call, force_status=True)
 
     async def _apply_call_update(self, call: HubCall) -> None:
         if not call.is_active:
             await self._close_call(call.id)
             return
-        await self._ensure_call(call)
+        await self._ensure_call(call, force_status=False)
 
-    async def _ensure_call(self, call: HubCall) -> None:
+    async def _ensure_call(self, call: HubCall, *, force_status: bool = False) -> None:
         session = self._sessions.get(call.id)
         if session is None:
             session = _CallSession(
                 call=call,
                 started_epoch_ms=call_started_epoch_ms(call.started_at),
                 local_start_ms=self._clock_ms(),
+                force_status_report=force_status,
+                needs_agent_sync=True,
             )
             self._sessions[call.id] = session
-            await self._open_worker_room(session)
-        else:
-            session.call = call
-            if session.room is None and not session.closing:
-                await self._open_worker_room(session)
-        if session.closing or call.id not in self._sessions:
+            session.conn_task = self._track_task(
+                self._run_call_connection(session), name=f"conn-{call.id}"
+            )
             return
-        if session.room_connected:
-            await self._sync_agents(session)
+        session.call = call
+        session.needs_agent_sync = True
+        if force_status:
+            session.force_status_report = True
+        session.conn_wakeup.set()
 
-    async def _open_worker_room(self, session: _CallSession) -> bool:
+    async def _run_call_connection(self, session: _CallSession) -> None:
+        """Single per-call owner task handling room join, agent sync, drop teardown, and rejoin."""
+        call_id = session.call.id
+        delay = self._config.room_retry_initial_secs
+        while not session.closing and call_id in self._sessions:
+            if not session.room_connected:
+                if session.room is not None:
+                    old_room = session.room
+                    session.room = None
+                    await self._teardown_room_state(session, old_room)
+                joined_room = await self._try_join_room_once(session)
+                if session.closing or call_id not in self._sessions:
+                    if joined_room is not None:
+                        try:
+                            await joined_room.close()
+                        except Exception as exc:  # noqa: BLE001
+                            logger.warning("error closing room for call %s: %s", call_id, exc)
+                    return
+                if joined_room is None:
+                    force = session.force_status_report
+                    session.force_status_report = False
+                    await self._report_status(session, force=force)
+                    if await self._sleep_fn(delay, session.close_event):
+                        return
+                    delay = min(self._config.room_retry_max_secs, delay * 2.0)
+                    continue
+                delay = self._config.room_retry_initial_secs
+                session.room = joined_room
+                session.room_connected = True
+                session.needs_agent_sync = True
+                session.needs_reconcile_humans = True
+                force = session.force_status_report
+                session.force_status_report = False
+                await self._report_status(session, force=force)
+
+            if session.force_status_report and session.room_connected:
+                session.force_status_report = False
+                await self._report_status(session, force=True)
+
+            if session.room_connected and session.needs_agent_sync:
+                session.needs_agent_sync = False
+                await self._sync_agents(session)
+                # Loop immediately so a disconnect fired during _sync_agents tears down & rejoins.
+                continue
+
+            if session.room_connected and session.needs_reconcile_humans:
+                session.needs_reconcile_humans = False
+                self._schedule_reconcile_missing_humans(session)
+
+            session.conn_wakeup.clear()
+            if (
+                not session.room_connected
+                or session.needs_agent_sync
+                or session.force_status_report
+                or session.closing
+            ):
+                continue
+            wake_task = asyncio.create_task(session.conn_wakeup.wait())
+            close_task = asyncio.create_task(session.close_event.wait())
+            _, pending = await asyncio.wait(
+                {wake_task, close_task}, return_when=asyncio.FIRST_COMPLETED
+            )
+            for task in pending:
+                task.cancel()
+            if pending:
+                await asyncio.gather(*pending, return_exceptions=True)
+
+    async def _try_join_room_once(self, session: _CallSession) -> CallRoom | None:
         call_id = session.call.id
         try:
             ticket = await self._hub.fetch_token(call_id, WORKER_IDENTITY)
@@ -360,100 +431,128 @@ class VoiceWorkerRuntime:
             if exc.status in (404, 409):
                 logger.info("call %s is no longer active during worker ticket fetch (HTTP %d)", call_id, exc.status)
                 self._schedule_close_call(call_id)
-                return False
+                return None
             logger.warning("failed to fetch worker ticket for call %s (HTTP %d)", call_id, exc.status)
-            await self._mark_room_disconnected(session, schedule_retry=True)
-            return False
+            return None
         except Exception as exc:  # noqa: BLE001
             logger.warning("failed to fetch worker ticket for call %s: %s", call_id, exc)
-            await self._mark_room_disconnected(session, schedule_retry=True)
-            return False
+            return None
 
         if session.closing or call_id not in self._sessions:
-            return False
+            return None
+        room: CallRoom | None = None
         try:
             room = await self._room_factory.open_call_room(session.call, ticket)
             on_track = lambda track, cid=call_id: self._schedule_human_track(cid, track)
-            on_left = lambda handle, cid=call_id: self._schedule_human_left(cid, handle)
+            on_left = lambda handle, r=room, cid=call_id: self._schedule_human_left(cid, handle, r)
             if _room_start_accepts_on_disconnected(room):
                 await room.start(
                     on_human_track=on_track,
                     on_human_left=on_left,
-                    on_disconnected=lambda cid=call_id: self._schedule_room_disconnected(cid),  # type: ignore[call-arg]
+                    on_disconnected=lambda r=room, cid=call_id: self._schedule_room_disconnected(cid, r),  # type: ignore[call-arg]
                 )
             else:
                 await room.start(on_human_track=on_track, on_human_left=on_left)
         except Exception as exc:  # noqa: BLE001
             logger.warning("failed to join LiveKit room for call %s: %s", call_id, exc)
-            await self._mark_room_disconnected(session, schedule_retry=True)
-            return False
+            if room is not None:
+                try:
+                    await room.close()
+                except Exception:  # noqa: BLE001
+                    pass
+            return None
+        return room
 
-        if session.closing or call_id not in self._sessions:
-            await room.close()
-            return False
-        session.room = room
-        session.room_connected = True
-        await self._report_status(session, force=False)
-        return True
-
-    async def _mark_room_disconnected(
-        self, session: _CallSession, *, schedule_retry: bool
-    ) -> None:
-        session.room_connected = False
-        await self._report_status(session, force=False)
-        if (
-            schedule_retry
-            and not session.closing
-            and session.call.id in self._sessions
-            and (session.room_retry_task is None or session.room_retry_task.done())
-        ):
-            session.room_retry_task = self._track_task(
-                self._retry_join_loop(session), name=f"room-retry-{session.call.id}"
-            )
-
-    def _schedule_room_disconnected(self, call_id: str) -> None:
+    def _schedule_room_disconnected(self, call_id: str, dropped_room: CallRoom) -> None:
         loop = self._loop
         if loop is None or loop.is_closed():
             return
 
-        def _spawn() -> None:
+        def _apply() -> None:
+            session = self._sessions.get(call_id)
+            if session is None or session.closing or session.room is not dropped_room:
+                return
+            session.room_connected = False
+            self._cancel_pending_left_tasks(session)
+            if session.active_speech is not None:
+                session.active_speech.cancel_event.set()
+            session.conn_wakeup.set()
             self._track_task(
-                self._handle_room_disconnected(call_id), name=f"room-drop-{call_id}"
+                self._report_status(session, force=False),
+                name=f"status-drop-{call_id}",
             )
 
-        loop.call_soon_threadsafe(_spawn)
+        loop.call_soon_threadsafe(_apply)
 
-    async def _handle_room_disconnected(self, call_id: str) -> None:
-        session = self._sessions.get(call_id)
-        if session is None or session.closing:
-            return
+    def _cancel_pending_left_tasks(self, session: _CallSession) -> None:
+        if session.reconcile_task is not None and session.reconcile_task is not asyncio.current_task():
+            session.reconcile_task.cancel()
+            session.reconcile_task = None
+        current = asyncio.current_task()
+        for task in list(session.pending_left_tasks.values()):
+            if task is not current:
+                task.cancel()
+        session.pending_left_tasks.clear()
+
+    async def _teardown_room_state(self, session: _CallSession, room: CallRoom | None) -> None:
+        self._cancel_pending_left_tasks(session)
         if session.active_speech is not None:
             await self._interrupt_speech_obj(session.active_speech, reason="room_disconnected")
+            await self._await_task_quietly(session.active_speech.task)
+            session.active_speech = None
         for identity in list(session.human_tracks):
             await self._stop_human_track(session, identity)
         session.agent_publishers.clear()
         session.agent_tickets.clear()
-        session.room = None
-        await self._mark_room_disconnected(session, schedule_retry=True)
+        if room is not None:
+            try:
+                await room.close()
+            except Exception as exc:  # noqa: BLE001
+                logger.warning("error closing room for call %s: %s", session.call.id, exc)
 
-    async def _retry_join_loop(self, session: _CallSession) -> None:
-        delay = self._config.room_retry_initial_secs
-        while not session.closing and session.call.id in self._sessions and not session.room_connected:
-            if await self._sleep_fn(delay, session.close_event):
-                return
-            if session.closing or session.call.id not in self._sessions or session.room_connected:
-                return
-            if await self._open_worker_room(session):
-                await self._sync_agents(session)
-                return
-            delay = min(self._config.room_retry_max_secs, delay * 2.0)
+    def _schedule_reconcile_missing_humans(self, session: _CallSession) -> None:
+        room = session.room
+        if room is None or not callable(getattr(room, "has_remote_identity", None)):
+            return
+        if session.reconcile_task is not None and not session.reconcile_task.done():
+            session.reconcile_task.cancel()
+        session.reconcile_task = self._track_task(
+            self._reconcile_missing_humans(session, room),
+            name=f"reconcile-{session.call.id}",
+        )
+
+    async def _reconcile_missing_humans(self, session: _CallSession, joined_room: CallRoom) -> None:
+        try:
+            grace = self._config.participant_left_grace_secs
+            if grace > 0.0:
+                if await self._sleep_fn(grace, session.close_event):
+                    return
+        except asyncio.CancelledError:
+            return
+        if session.closing or not session.room_connected or session.room is not joined_room:
+            return
+        has_remote = getattr(joined_room, "has_remote_identity", None)
+        if not callable(has_remote):
+            return
+        for handle in session.call.present_humans:
+            identity = f"user:{handle}"
+            if identity in session.human_tracks or has_remote(identity):
+                continue
+            await self._report_human_left_safe(session.call.id, handle)
 
     async def _sync_agents(self, session: _CallSession) -> None:
+        room = session.room
+        if room is None or not session.room_connected:
+            return
         present = set(session.call.present_agents)
         for existing_agent in list(session.agent_publishers):
+            if not session.room_connected or session.room is not room:
+                return
             if existing_agent not in present:
                 await self._disconnect_agent(session, existing_agent)
         for agent_id in sorted(present):
+            if not session.room_connected or session.room is not room:
+                return
             if agent_id not in session.agent_publishers:
                 await self._ensure_agent_publisher(session, agent_id)
 
@@ -525,38 +624,14 @@ class VoiceWorkerRuntime:
             session.close_event.set()
             self._echo_guard.clear_call(call_id)
 
-            if session.room_retry_task is not None and session.room_retry_task is not asyncio.current_task():
-                session.room_retry_task.cancel()
-                await self._await_task_quietly(session.room_retry_task)
-            session.room_retry_task = None
+            if session.conn_task is not None and session.conn_task is not asyncio.current_task():
+                session.conn_task.cancel()
+                await self._await_task_quietly(session.conn_task)
+            session.conn_task = None
 
-            for task in list(session.pending_left_tasks.values()):
-                if task is not asyncio.current_task():
-                    task.cancel()
-            if session.pending_left_tasks:
-                await asyncio.gather(
-                    *[t for t in session.pending_left_tasks.values() if t is not asyncio.current_task()],
-                    return_exceptions=True,
-                )
-            session.pending_left_tasks.clear()
-
-            if session.active_speech is not None:
-                await self._interrupt_speech_obj(session.active_speech, reason="call_ended")
-                await self._await_task_quietly(session.active_speech.task)
-                session.active_speech = None
-
-            for identity in list(session.human_tracks):
-                await self._stop_human_track(session, identity)
-
-            session.agent_publishers.clear()
-            session.agent_tickets.clear()
-            if session.room is not None:
-                room = session.room
-                session.room = None
-                try:
-                    await room.close()
-                except Exception as exc:  # noqa: BLE001
-                    logger.warning("error closing room for call %s: %s", call_id, exc)
+            room = session.room
+            session.room = None
+            await self._teardown_room_state(session, room)
         finally:
             self._closing_calls.discard(call_id)
 
@@ -573,20 +648,24 @@ class VoiceWorkerRuntime:
 
         loop.call_soon_threadsafe(_spawn)
 
-    def _schedule_human_left(self, call_id: str, handle: str) -> None:
+    def _schedule_human_left(
+        self, call_id: str, handle: str, source_room: CallRoom | None = None
+    ) -> None:
         loop = self._loop
         if loop is None or loop.is_closed():
             return
 
         def _spawn() -> None:
             session = self._sessions.get(call_id)
-            if session is None or session.closing:
+            if session is None or session.closing or not session.room_connected:
+                return
+            if source_room is not None and session.room is not source_room:
                 return
             existing = session.pending_left_tasks.pop(handle, None)
             if existing is not None:
                 existing.cancel()
             task = self._track_task(
-                self._handle_human_left(call_id, handle),
+                self._handle_human_left(call_id, handle, source_room),
                 name=f"left-{call_id}-{handle}",
             )
             session.pending_left_tasks[handle] = task
@@ -767,9 +846,13 @@ class VoiceWorkerRuntime:
             return max(0, now_epoch_ms - session.started_epoch_ms)
         return int(elapsed_ms)
 
-    async def _handle_human_left(self, call_id: str, handle: str) -> None:
+    async def _handle_human_left(
+        self, call_id: str, handle: str, source_room: CallRoom | None = None
+    ) -> None:
         session = self._sessions.get(call_id)
-        if session is None or session.closing:
+        if session is None or session.closing or not session.room_connected:
+            return
+        if source_room is not None and session.room is not source_room:
             return
         grace = self._config.participant_left_grace_secs
         try:
@@ -782,12 +865,17 @@ class VoiceWorkerRuntime:
             if session.pending_left_tasks.get(handle) is asyncio.current_task():
                 session.pending_left_tasks.pop(handle, None)
 
-        if session.closing or call_id not in self._sessions:
+        if session.closing or call_id not in self._sessions or not session.room_connected:
+            return
+        if session.room is None or (source_room is not None and session.room is not source_room):
             return
         has_remote = getattr(session.room, "has_remote_identity", None)
         if callable(has_remote) and has_remote(f"user:{handle}"):
             return
         await self._stop_human_track(session, f"user:{handle}")
+        await self._report_human_left_safe(call_id, handle)
+
+    async def _report_human_left_safe(self, call_id: str, handle: str) -> None:
         try:
             await self._hub.report_participant_left(call_id, handle)
         except HubHttpError as exc:
@@ -924,7 +1012,7 @@ class VoiceWorkerRuntime:
                         await asyncio.wait_for(aclose(), timeout=_TTS_ACLOSE_TIMEOUT_SECS)
                     except (asyncio.TimeoutError, Exception):  # noqa: BLE001
                         pass
-            if interrupted or cancel_event.is_set():
+            if failed or interrupted or cancel_event.is_set():
                 try:
                     # Freeze queued_duration -> played_samples before clear_queue() runs.
                     await publisher.interrupt()

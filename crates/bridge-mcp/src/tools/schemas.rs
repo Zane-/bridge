@@ -1,6 +1,10 @@
-//! Strict JSON Schema definitions for all 23 Bridge MCP tools.
+//! Strict JSON Schema definitions for all 61 Bridge MCP tools.
 
-use bridge_core::MAX_FINDING_NOTE_CHARS;
+use bridge_core::{
+    DEFAULT_SUBAGENT_WAIT_TIMEOUT_SECS, MAX_FINDING_NOTE_CHARS, MAX_MODEL_ID_CHARS,
+    MAX_STEER_CHARS, MAX_SUBAGENT_PROMPT_CHARS, MAX_SUBAGENT_ROLE_CHARS,
+    MAX_SUBAGENT_WAIT_TIMEOUT_SECS, PERMITTED_EFFORT_LEVELS,
+};
 use serde_json::{Value, json};
 
 use crate::protocol::ToolDefinition;
@@ -885,10 +889,225 @@ fn checks_tool_definition() -> ToolDefinition {
     )
 }
 
-/// Returns the complete deterministic list of all 49 Bridge MCP tool definitions.
+fn dispatch_run_state_schema() -> Value {
+    json!({
+        "type": "string",
+        "enum": [
+            "queued",
+            "claimed",
+            "running",
+            "succeeded",
+            "failed",
+            "timed_out",
+            "cancelled",
+            "retired"
+        ]
+    })
+}
+
+fn orchestrator_observability_tool_definitions() -> Vec<ToolDefinition> {
+    vec![
+        tool(
+            "bridge_runs_list",
+            "List dispatched agent runs newest-first with optional project, agent, scope, state, or active_only filters. Use to inspect active or recent turns across the hub before steering, cancelling, or delegating work.",
+            json!({
+                "type": "object",
+                "properties": {
+                    "project_slug": { "type": "string", "description": "Filter by project slug." },
+                    "agent_id": { "type": "string", "description": "Filter by agent handle (case-insensitive)." },
+                    "scope_key": { "type": "string", "description": "Filter by routing scope key (e.g. 'thread:<id>', 'item:<id>', 'subagent:<id>')." },
+                    "state": dispatch_run_state_schema(),
+                    "active_only": { "type": "boolean", "description": "When true, return only queued, claimed, or running turns." },
+                    "limit": { "type": "integer", "minimum": 1, "maximum": 100, "description": "Maximum runs to return (default 30, max 100)." }
+                },
+                "required": [],
+                "additionalProperties": false
+            }),
+        ),
+        tool(
+            "bridge_run_inspect",
+            "Inspect one dispatched run and the tail of its structured event stream (tool calls, text, usage, steers, errors) without loading the entire history.",
+            json!({
+                "type": "object",
+                "properties": {
+                    "run_id": { "type": "string", "description": "Target dispatch run ID." },
+                    "tail_events": { "type": "integer", "minimum": 1, "maximum": 200, "description": "Number of most recent events to return (default 40, max 200)." }
+                },
+                "required": ["run_id"],
+                "additionalProperties": false
+            }),
+        ),
+        tool(
+            "bridge_sessions_list",
+            "List persistent routed agent sessions across projects, including runtime, active worktree branch, permission profile, state, and turn counts.",
+            json!({
+                "type": "object",
+                "properties": {
+                    "project_slug": { "type": "string", "description": "Filter by project slug." },
+                    "agent_id": { "type": "string", "description": "Filter by agent handle." },
+                    "limit": { "type": "integer", "minimum": 1, "maximum": 200, "description": "Maximum sessions to return (default 50, max 200)." }
+                },
+                "required": [],
+                "additionalProperties": false
+            }),
+        ),
+        tool(
+            "bridge_leases_status",
+            "Inspect the live host build-lease pool: active holders, queued waiters, capacity, and host CPU load metrics.",
+            json!({
+                "type": "object",
+                "properties": {},
+                "required": [],
+                "additionalProperties": false
+            }),
+        ),
+        tool(
+            "bridge_subagent_status",
+            "Inspect one spawned subagent by subagent_id (returning its record, linked child_run, recent_events, and subagent channel messages) or list subagents matching filters.",
+            json!({
+                "type": "object",
+                "properties": {
+                    "subagent_id": { "type": "string", "description": "Inspect a single subagent task by ID." },
+                    "parent_run_id": { "type": "string", "description": "List subagents spawned by a specific parent run ID." },
+                    "project_slug": { "type": "string", "description": "List subagents in a specific project." },
+                    "active_only": { "type": "boolean", "description": "When listing, return only queued or running subagents." },
+                    "include_messages": { "type": "boolean", "description": "When subagent_id is set, include messages from its dedicated subagent channel (default true)." },
+                    "limit": { "type": "integer", "minimum": 1, "maximum": 200, "description": "Max subagents when listing (default 50) or max tail events when inspecting one subagent (default 40)." }
+                },
+                "required": [],
+                "additionalProperties": false
+            }),
+        ),
+    ]
+}
+
+fn orchestrator_run_control_tool_definitions() -> Vec<ToolDefinition> {
+    vec![
+        tool(
+            "bridge_run_cancel",
+            "Request cancellation of an active dispatched run. Requires owner/human-origin orchestrator authority; refuses to cancel your own active run unless allow_self=true.",
+            json!({
+                "type": "object",
+                "properties": {
+                    "run_id": { "type": "string", "description": "Target dispatch run ID to cancel." },
+                    "reason": { "type": "string", "description": "Optional cancellation reason (posted quietly to non-subagent reply channels)." },
+                    "allow_self": { "type": "boolean", "description": "Set true to explicitly permit cancelling the caller's own active run (default false)." }
+                },
+                "required": ["run_id"],
+                "additionalProperties": false
+            }),
+        ),
+        tool(
+            "bridge_run_steer",
+            "Steer a dispatched agent run by recording a steer event and posting `@<agent> [steer] <text>` to its reply channel. Use mode='queue' (default) for the next turn or mode='interrupt' to cancel an in-flight turn first.",
+            json!({
+                "type": "object",
+                "properties": {
+                    "run_id": { "type": "string", "description": "Target dispatch run ID." },
+                    "text": { "type": "string", "maxLength": MAX_STEER_CHARS, "description": "Concise steering instruction for the target agent." },
+                    "mode": { "type": "string", "enum": ["queue", "interrupt"], "description": "'queue' (default) delivers on the next turn; 'interrupt' cancels an active run first." }
+                },
+                "required": ["run_id", "text"],
+                "additionalProperties": false
+            }),
+        ),
+        tool(
+            "bridge_lease_cancel",
+            "Release or cancel a stuck or superseded host build lease by lease_id and return the updated pool snapshot. Requires orchestrator authority.",
+            json!({
+                "type": "object",
+                "properties": {
+                    "lease_id": { "type": "string", "description": "Active or queued build lease ID from bridge_leases_status." },
+                    "reason": { "type": "string", "description": "Optional operator reason logged with the cancellation." }
+                },
+                "required": ["lease_id"],
+                "additionalProperties": false
+            }),
+        ),
+        tool(
+            "bridge_dispatch_pause",
+            "Pause or resume global auto-routing dispatch across the hub (preventing dispatchers from claiming new turns while paused). Requires orchestrator authority.",
+            json!({
+                "type": "object",
+                "properties": {
+                    "paused": { "type": "boolean", "description": "True to pause dispatch globally; false to resume." },
+                    "reason": { "type": "string", "description": "Optional reason logged with the state change." }
+                },
+                "required": ["paused"],
+                "additionalProperties": false
+            }),
+        ),
+    ]
+}
+
+fn orchestrator_subagent_tool_definitions() -> Vec<ToolDefinition> {
+    vec![
+        tool(
+            "bridge_subagent_spawn",
+            "Spawn a dedicated cross-model or parallel subagent task on an isolated channel (`subagent:<id>`) for another configured agent. Use to fan out independent implementation slices (`worktree_mode='isolated'`), reviews, or verification passes (`worktree_mode='read_only'`) in parallel, then wait with bridge_subagent_wait. Enforces human-origin provenance, depth=1 (subagents cannot spawn nested subagents), and at most 6 concurrent active subagents per parent.",
+            json!({
+                "type": "object",
+                "properties": {
+                    "project_slug": { "type": "string", "description": "Owning project slug." },
+                    "target_agent_id": { "type": "string", "description": "Configured agent handle to execute the delegated slice." },
+                    "prompt": { "type": "string", "maxLength": MAX_SUBAGENT_PROMPT_CHARS, "description": "Complete self-contained task brief, scope boundaries, and verification expectations." },
+                    "role": { "type": "string", "maxLength": MAX_SUBAGENT_ROLE_CHARS, "description": "Optional short role label (e.g. 'builder', 'reviewer', 'verifier')." },
+                    "parent_item_id": { "type": "string", "description": "Optional parent work item ID associated with this slice." },
+                    "worktree_mode": { "type": "string", "enum": ["isolated", "read_only"], "description": "'isolated' (default) runs in an isolated git worktree branch; 'read_only' runs without file edits." },
+                    "model_override": { "type": "string", "maxLength": MAX_MODEL_ID_CHARS, "description": "Optional safe CLI model identifier override for this child turn." },
+                    "effort": { "type": "string", "enum": PERMITTED_EFFORT_LEVELS, "description": "Optional reasoning effort override for this child turn." }
+                },
+                "required": ["project_slug", "target_agent_id", "prompt"],
+                "additionalProperties": false
+            }),
+        ),
+        tool(
+            "bridge_subagent_wait",
+            "Zero-token blocking wait until any (`wait_all=false`, default) or all (`wait_all=true`) of the specified subagents reach a terminal state (completed, failed, or cancelled). Subscribes before reading initial state so completions are never missed, and includes each finished subagent's latest channel reply when its summary is short or absent.",
+            json!({
+                "type": "object",
+                "properties": {
+                    "subagent_ids": {
+                        "type": "array",
+                        "items": { "type": "string" },
+                        "minItems": 1,
+                        "maxItems": 20,
+                        "description": "One to twenty subagent IDs to wait on."
+                    },
+                    "wait_all": { "type": "boolean", "description": "When true, wait until all listed subagents finish; when false (default), return as soon as any finishes." },
+                    "timeout_secs": {
+                        "type": "integer",
+                        "minimum": 1,
+                        "maximum": MAX_SUBAGENT_WAIT_TIMEOUT_SECS,
+                        "description": format!(
+                            "Wait timeout in seconds, clamped to 1..={MAX_SUBAGENT_WAIT_TIMEOUT_SECS} (default {DEFAULT_SUBAGENT_WAIT_TIMEOUT_SECS})."
+                        )
+                    }
+                },
+                "required": ["subagent_ids"],
+                "additionalProperties": false
+            }),
+        ),
+        tool(
+            "bridge_subagent_cancel",
+            "Cancel a queued or running subagent task and request cancellation of its linked child dispatch run if one is active. Requires orchestrator authority.",
+            json!({
+                "type": "object",
+                "properties": {
+                    "subagent_id": { "type": "string", "description": "Target subagent task ID." },
+                    "reason": { "type": "string", "description": "Optional cancellation reason stored on the subagent record." }
+                },
+                "required": ["subagent_id"],
+                "additionalProperties": false
+            }),
+        ),
+    ]
+}
+
+/// Returns the complete deterministic list of all 61 Bridge MCP tool definitions.
 #[must_use]
 pub fn tool_definitions() -> Vec<ToolDefinition> {
-    let mut defs = Vec::with_capacity(49);
+    let mut defs = Vec::with_capacity(61);
     defs.extend(agent_and_project_tool_definitions());
     defs.extend(item_tool_definitions());
     let mut review_locks = review_and_lock_tool_definitions();
@@ -905,5 +1124,8 @@ pub fn tool_definitions() -> Vec<ToolDefinition> {
     defs.extend(verify_tool_definitions());
     defs.extend(goal_tool_definitions());
     defs.push(checks_tool_definition());
+    defs.extend(orchestrator_observability_tool_definitions());
+    defs.extend(orchestrator_run_control_tool_definitions());
+    defs.extend(orchestrator_subagent_tool_definitions());
     defs
 }

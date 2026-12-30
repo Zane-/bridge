@@ -7,9 +7,11 @@ use std::sync::{Arc, RwLock};
 use async_trait::async_trait;
 use bridge_connectors::{GitHubBridge, PrMergeState, extract_task_refs};
 use bridge_core::{
-    BridgeError, BridgeResult, BridgeStore, CreateGitHubRepo, GitHubRepoInfo, PrMergeMethod,
-    PullRequestChecks, ReviewRecord, VerificationRun, VerifySuite, WorkItem, now_rfc3339,
+    AgentDispatchSettings, BridgeError, BridgeResult, BridgeStore, BuildLeaseSnapshot,
+    CreateGitHubRepo, GitHubRepoInfo, PrMergeMethod, ProjectDispatchSettings, PullRequestChecks,
+    ReviewRecord, VerificationRun, VerifySuite, WorkItem, now_rfc3339,
 };
+use bridge_dispatch::{DispatchReloader, effective_agent_config};
 use bridge_mcp::{
     BranchCreateResult, BranchPushResult, BridgeHooks, CreatePullRequestSpec, CreatedPullRequest,
     PullRequestDiff, PullRequestState,
@@ -544,6 +546,165 @@ impl BridgeHooks for GitHubBridgeHooks {
     async fn project_repo_dir(&self, project: &str) -> BridgeResult<PathBuf> {
         self.resolve_project_repo_dir(project).await
     }
+
+    async fn build_leases_snapshot(&self) -> BridgeResult<BuildLeaseSnapshot> {
+        Ok(self.build_leases.snapshot())
+    }
+
+    async fn release_build_lease(
+        &self,
+        lease_id: &str,
+    ) -> BridgeResult<(bool, BuildLeaseSnapshot)> {
+        Ok(self.build_leases.release(lease_id.trim()))
+    }
+
+    async fn validate_subagent_target(
+        &self,
+        project_slug: &str,
+        target_agent_id: &str,
+    ) -> BridgeResult<()> {
+        let slug = project_slug.trim();
+        let target = target_agent_id.trim().trim_start_matches('@').trim();
+        if slug.is_empty() {
+            return Err(BridgeError::InvalidInput(
+                "project_slug must not be empty".to_string(),
+            ));
+        }
+        if target.is_empty() {
+            return Err(BridgeError::InvalidInput(
+                "target_agent_id must not be empty".to_string(),
+            ));
+        }
+
+        let project_settings = self.store.list_project_dispatch_settings().await?;
+        let project_row = project_settings
+            .iter()
+            .find(|row| row.project_slug.eq_ignore_ascii_case(slug));
+        if project_row.and_then(|row| row.enabled) == Some(false) {
+            return Err(BridgeError::InvalidInput(format!(
+                "dispatch is disabled for project '{slug}'"
+            )));
+        }
+        if let Some(allowed) = project_row.and_then(|row| row.allowed_agents.as_ref())
+            && !allowed.iter().any(|a| {
+                a.trim()
+                    .trim_start_matches('@')
+                    .eq_ignore_ascii_case(target)
+            })
+        {
+            return Err(BridgeError::InvalidInput(format!(
+                "agent '{target}' is not allowed on project '{slug}'"
+            )));
+        }
+
+        let agent_settings = self.store.list_agent_dispatch_settings().await?;
+        if let Some(reloader) = self.dispatch_baseline.reloader() {
+            return validate_target_against_reloader(&reloader, &agent_settings, slug, target);
+        }
+        self.validate_target_without_reloader(project_row, &agent_settings, slug, target)
+            .await
+    }
+}
+
+impl GitHubBridgeHooks {
+    async fn validate_target_without_reloader(
+        &self,
+        project_row: Option<&ProjectDispatchSettings>,
+        agent_settings: &[AgentDispatchSettings],
+        slug: &str,
+        target: &str,
+    ) -> BridgeResult<()> {
+        let agent_override = agent_settings
+            .iter()
+            .find(|row| row.agent_id.trim().eq_ignore_ascii_case(target));
+        if let Some(ov) = agent_override {
+            if ov.enabled == Some(false) {
+                return Err(BridgeError::InvalidInput(format!(
+                    "agent '{target}' is disabled in dispatch settings"
+                )));
+            }
+            if let Some(ref projects) = ov.allowed_projects
+                && !projects.iter().any(|p| p.trim().eq_ignore_ascii_case(slug))
+            {
+                return Err(BridgeError::InvalidInput(format!(
+                    "agent '{target}' is not allowed on project '{slug}'"
+                )));
+            }
+        }
+
+        let registered = self
+            .store
+            .list_owner_agents()
+            .await?
+            .iter()
+            .any(|agent| agent.agent_id.trim().eq_ignore_ascii_case(target));
+        let in_baseline = self
+            .dispatch_baseline
+            .model_catalog()
+            .agent_for(target)
+            .is_some();
+        let in_allowed = project_row
+            .and_then(|row| row.allowed_agents.as_ref())
+            .is_some_and(|list| {
+                list.iter().any(|a| {
+                    a.trim()
+                        .trim_start_matches('@')
+                        .eq_ignore_ascii_case(target)
+                })
+            });
+        if registered || agent_override.is_some() || in_baseline || in_allowed {
+            Ok(())
+        } else {
+            Err(BridgeError::InvalidInput(format!(
+                "agent '{target}' is not registered or configured for project '{slug}'"
+            )))
+        }
+    }
+}
+
+fn validate_target_against_reloader(
+    reloader: &DispatchReloader,
+    agent_settings: &[AgentDispatchSettings],
+    slug: &str,
+    target: &str,
+) -> BridgeResult<()> {
+    let cfg = reloader.current_config();
+    let Some(project_cfg) = cfg
+        .projects
+        .iter()
+        .find(|(k, _)| k.trim().eq_ignore_ascii_case(slug))
+        .map(|(_, v)| v)
+    else {
+        return Err(BridgeError::InvalidInput(format!(
+            "project '{slug}' is not configured in the dispatcher"
+        )));
+    };
+    if !project_cfg.enabled {
+        return Err(BridgeError::InvalidInput(format!(
+            "dispatch is disabled for project '{slug}'"
+        )));
+    }
+    let Some(base_agent) = cfg
+        .agents
+        .iter()
+        .find(|agent| agent.agent_id.trim().eq_ignore_ascii_case(target))
+    else {
+        return Err(BridgeError::InvalidInput(format!(
+            "agent '{target}' is not configured in the dispatcher"
+        )));
+    };
+    let effective = effective_agent_config(base_agent, agent_settings);
+    if !effective.enabled {
+        return Err(BridgeError::InvalidInput(format!(
+            "agent '{target}' is disabled in dispatch settings"
+        )));
+    }
+    if !effective.allows_project(slug) {
+        return Err(BridgeError::InvalidInput(format!(
+            "agent '{target}' is not allowed on project '{slug}'"
+        )));
+    }
+    Ok(())
 }
 
 fn to_hook_state(state: PrMergeState) -> PullRequestState {

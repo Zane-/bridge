@@ -147,6 +147,18 @@ fn sanitize_scope_slug(scope_key: &str) -> String {
         let slug = sanitize_segment(rest, 16, "id");
         return format!("item-{slug}-{}", short_hash_4(trimmed));
     }
+    if let Some(rest) = trimmed.strip_prefix(bridge_core::SUBAGENT_CHANNEL_PREFIX) {
+        let clean_rest = rest.trim();
+        let raw_body = clean_rest
+            .get(..4)
+            .filter(|prefix| prefix.eq_ignore_ascii_case("sub-"))
+            .map_or(clean_rest, |_| &clean_rest[4..]);
+        let slug = sanitize_segment(raw_body, 16, "id");
+        if !raw_body.is_empty() && raw_body.eq_ignore_ascii_case(&slug) {
+            return format!("sub-{slug}");
+        }
+        return format!("sub-{slug}-{}", short_hash_4(trimmed));
+    }
     if let Some(rest) = trimmed.strip_prefix("pr:") {
         let digits: String = rest.chars().filter(char::is_ascii_digit).take(8).collect();
         if !digits.is_empty() {
@@ -980,7 +992,7 @@ fn collect_leftover_trash_dirs(trash_root: &Path, min_age: Duration) -> Vec<Path
 /// Summary of an automatic idle/merged ephemeral worktree and Cargo target cleanup sweep.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct PruneReport {
-    /// Clean merged `pr-*`/`item-*` worktrees safely removed.
+    /// Clean merged `pr-*`/`item-*`/`sub-*` worktrees safely removed.
     pub pruned: usize,
     /// Per-worktree Cargo target directories evicted (for pruned worktrees, idle inactive
     /// worktrees of any git state/scope, or orphaned target dirs of any scope).
@@ -998,7 +1010,7 @@ pub struct PruneReport {
 }
 
 fn is_ephemeral_scope_dir(name: &str) -> bool {
-    name.starts_with("pr-") || name.starts_with("item-")
+    name.starts_with("pr-") || name.starts_with("item-") || name.starts_with("sub-")
 }
 
 fn cargo_target_is_idle_enough(target_dir: &Path, min_idle_age: Duration) -> bool {
@@ -1148,9 +1160,10 @@ fn worktree_is_idle_enough(wt_path: &Path, min_idle_age: Duration) -> bool {
     }
 }
 
-/// Safely prunes clean, idle, merged ephemeral (`pr-*` and `item-*`) worktrees for `project_slug`
-/// under `worktree_root`, and evicts idle or orphaned per-worktree Cargo build folders of any
-/// scope/git state (keeping the worktree itself intact when not eligible for removal).
+/// Safely prunes clean, idle, merged ephemeral (`pr-*`, `item-*`, and `sub-*`) worktrees for
+/// `project_slug` under `worktree_root`, and evicts idle or orphaned per-worktree Cargo build
+/// folders of any scope/git state (keeping the worktree itself intact when not eligible for
+/// removal).
 ///
 /// Guarantees:
 /// - Persistent `ch-*` and `thread-*` worktrees are never removed (only idle build folders are

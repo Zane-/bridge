@@ -242,6 +242,7 @@ fn lookup_message_by_seq(
            ON m.channel LIKE 'thread:%' AND t.id = substr(m.channel, 8)
          WHERE m.seq = ?1
            AND m.channel NOT LIKE 'item:%'
+           AND m.channel NOT LIKE 'subagent:%'
            AND COALESCE(m.external_ref, '') NOT LIKE ?2
            AND COALESCE(m.external_ref, '') NOT LIKE ?3",
     );
@@ -354,6 +355,7 @@ fn search_messages_fts(
            ON m.channel LIKE 'thread:%' AND t.id = substr(m.channel, 8)
          WHERE messages_fts MATCH ?1
            AND m.channel NOT LIKE 'item:%'
+           AND m.channel NOT LIKE 'subagent:%'
            AND COALESCE(m.external_ref, '') NOT LIKE ?2
            AND COALESCE(m.external_ref, '') NOT LIKE ?3",
     );
@@ -481,6 +483,7 @@ fn search_messages_fuzzy_recent(
          LEFT JOIN forum_threads t
            ON m.channel LIKE 'thread:%' AND t.id = substr(m.channel, 8)
          WHERE m.channel NOT LIKE 'item:%'
+           AND m.channel NOT LIKE 'subagent:%'
            AND COALESCE(m.external_ref, '') NOT LIKE ?1
            AND COALESCE(m.external_ref, '') NOT LIKE ?2",
     );

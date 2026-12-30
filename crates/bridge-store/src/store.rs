@@ -13,7 +13,7 @@ use bridge_core::{
     AttachmentStorageUsage, BridgeError, BridgeResult, BridgeStore, Call, CallLine, CallProposal,
     ChatSearchHit, ChatSearchQuery, ClaimDispatch, ClaimDispatchOutcome, ClaimItem, CloseHandout,
     CompleteDispatchRun, CreateApproval, CreateAttachment, CreateInvite, CreateItem,
-    CreateMilestone, CreateThread, CreateToken, CreatedInvite, CreatedToken,
+    CreateMilestone, CreateSubagentTask, CreateThread, CreateToken, CreatedInvite, CreatedToken,
     DEFAULT_MAX_ATTACHMENT_STORAGE_BYTES, DEFAULT_TYPING_TTL_SECS, DEFAULT_WAITER_GRACE_SECS,
     DecideApproval, DelegationGrant, DispatchControl, DispatchRouteFilter, DispatchRun,
     DispatchRunFilter, ForumThread, HandOutTask, HeardLine, HubEvent, ItemFilter,
@@ -25,11 +25,12 @@ use bridge_core::{
     RegisterPushDevice, ReleaseItem, ReleaseLock, ReleaseSeen, ReportNotStarted, ResourceLock,
     ReviewQueueFilter, ReviewRecord, RunEvent, RunEventInput, SessionRoute, SessionState,
     SetTyping, Speech, SpeechCommand, SpeechReport, SteerMode, StoredAttachment, StoredUserAvatar,
-    SubmitReview, TaskSyncReport, TaskSyncState, ThreadFilter, ThreadFollow, TokenRecord,
-    TypingIndicator, UpdateDispatchRunWorkspace, UpdateFinding, UpdateItem, UpdateMilestone,
-    UpdateNotificationPreferences, UpdateThread, UpsertProject, UpsertUserProfile, UserProfile,
-    VendorStatus, WorkItem, WorkQueueAgentOptIn, WorkQueueHandout, WorkQueueShift, is_expired,
-    is_typed_by_person, mask_agent_text, masked, now_rfc3339, now_utc, rfc3339_after_secs_from,
+    SubagentFilter, SubagentTask, SubmitReview, TaskSyncReport, TaskSyncState, ThreadFilter,
+    ThreadFollow, TokenRecord, TypingIndicator, UpdateDispatchRunWorkspace, UpdateFinding,
+    UpdateItem, UpdateMilestone, UpdateNotificationPreferences, UpdateSubagentTask, UpdateThread,
+    UpsertProject, UpsertUserProfile, UserProfile, VendorStatus, WorkItem, WorkQueueAgentOptIn,
+    WorkQueueHandout, WorkQueueShift, is_expired, is_typed_by_person, mask_agent_text, masked,
+    now_rfc3339, now_utc, rfc3339_after_secs_from,
 };
 use rusqlite::Connection;
 use tokio::sync::broadcast;
@@ -43,7 +44,7 @@ use crate::{
     approvals, attachments, autopilots, calls, claim_guards, delegation, dispatch, files, findings,
     goal_checkins, goals, invites, items, locks, members, messages, milestones, not_started,
     notifications, origin, profiles, projects, proposals, releases, reviews, runs, schema, search,
-    skills, task_sync, threads, tokens, transcript, verifications, work_queue,
+    skills, subagents, task_sync, threads, tokens, transcript, verifications, work_queue,
 };
 
 /// Broadcast channel capacity for live [`HubEvent`] notifications.
@@ -1562,9 +1563,9 @@ impl BridgeStore for SqliteStore {
     }
 
     async fn claim_dispatch(&self, input: ClaimDispatch) -> BridgeResult<ClaimDispatchOutcome> {
-        let (outcome, cleared) = self
+        let (outcome, synced_subagent, cleared) = self
             .with_conn(move |conn| {
-                let outcome = dispatch::claim_dispatch(conn, &input)?;
+                let (outcome, synced_subagent) = dispatch::claim_dispatch(conn, &input)?;
                 let has_run =
                     outcome.claimed || outcome.reason.as_deref() == Some("already_claimed");
                 let cleared = if has_run {
@@ -1576,7 +1577,7 @@ impl BridgeStore for SqliteStore {
                 } else {
                     Vec::new()
                 };
-                Ok((outcome, cleared))
+                Ok((outcome, synced_subagent, cleared))
             })
             .await?;
         for msg in cleared {
@@ -1586,6 +1587,9 @@ impl BridgeStore for SqliteStore {
             && let Some(ref route) = outcome.route
         {
             self.emit(HubEvent::SessionUpdated(route.clone()));
+        }
+        if let Some(subagent) = synced_subagent {
+            self.emit(HubEvent::SubagentUpdated(subagent));
         }
         Ok(outcome)
     }
@@ -1604,11 +1608,14 @@ impl BridgeStore for SqliteStore {
         &self,
         input: UpdateDispatchRunWorkspace,
     ) -> BridgeResult<(DispatchRun, SessionRoute)> {
-        let (run, route) = self
+        let (run, route, synced_subagent) = self
             .with_conn(move |conn| dispatch::update_dispatch_run_workspace(conn, &input))
             .await?;
         self.emit(HubEvent::SessionUpdated(route.clone()));
         self.emit(HubEvent::RunUpdated(run.clone()));
+        if let Some(subagent) = synced_subagent {
+            self.emit(HubEvent::SubagentUpdated(subagent));
+        }
         Ok((run, route))
     }
 
@@ -1617,12 +1624,15 @@ impl BridgeStore for SqliteStore {
         input: CompleteDispatchRun,
     ) -> BridgeResult<(DispatchRun, SessionRoute)> {
         let input = masked(input);
-        let (run, route, events) = self
+        let (run, route, events, synced_subagent) = self
             .with_conn(move |conn| dispatch::complete_dispatch_run(conn, &input))
             .await?;
         self.emit(HubEvent::SessionUpdated(route.clone()));
         self.emit_run_events(&run, events);
         self.emit(HubEvent::RunUpdated(run.clone()));
+        if let Some(subagent) = synced_subagent {
+            self.emit(HubEvent::SubagentUpdated(subagent));
+        }
         if let Err(err) = self.with_conn(|conn| runs::prune_run_events(conn)).await {
             debug!(error = %err, "failed to prune old run events");
         }
@@ -1680,6 +1690,16 @@ impl BridgeStore for SqliteStore {
     ) -> BridgeResult<(Vec<RunEvent>, bool)> {
         let id = run_id.to_string();
         self.with_conn(move |conn| runs::list_run_events(conn, &id, after_seq, limit))
+            .await
+    }
+
+    async fn list_run_events_tail(
+        &self,
+        run_id: &str,
+        limit: usize,
+    ) -> BridgeResult<(Vec<RunEvent>, bool)> {
+        let id = run_id.to_string();
+        self.with_conn(move |conn| runs::list_run_events_tail(conn, &id, limit))
             .await
     }
 
@@ -1777,13 +1797,16 @@ impl BridgeStore for SqliteStore {
     ) -> BridgeResult<usize> {
         let exclude = exclude_worker_id.map(ToString::to_string);
         let agent = agent_id.map(ToString::to_string);
-        let (retired, routes) = self
+        let (retired, routes, updated_subagents) = self
             .with_conn(move |conn| {
                 dispatch::retire_stale_dispatch_runs(conn, exclude.as_deref(), agent.as_deref())
             })
             .await?;
         for route in routes {
             self.emit(HubEvent::SessionUpdated(route));
+        }
+        for subagent in updated_subagents {
+            self.emit(HubEvent::SubagentUpdated(subagent));
         }
         Ok(retired)
     }
@@ -2990,6 +3013,92 @@ impl BridgeStore for SqliteStore {
             .await?;
         self.emit(HubEvent::UserProfileUpdated(profile.clone()));
         Ok(profile)
+    }
+
+    async fn create_subagent(&self, input: CreateSubagentTask) -> BridgeResult<SubagentTask> {
+        let input = mask_agent_text(input);
+        let created = self
+            .with_conn(move |conn| subagents::create_subagent(conn, &input))
+            .await?;
+        self.emit(HubEvent::SubagentUpdated(created.clone()));
+        Ok(created)
+    }
+
+    async fn get_subagent(&self, id: &str) -> BridgeResult<Option<SubagentTask>> {
+        let id = id.to_string();
+        self.with_conn(move |conn| subagents::get_subagent(conn, &id))
+            .await
+    }
+
+    async fn get_subagent_by_channel(&self, channel: &str) -> BridgeResult<Option<SubagentTask>> {
+        let channel = channel.to_string();
+        self.with_conn(move |conn| subagents::get_subagent_by_channel(conn, &channel))
+            .await
+    }
+
+    async fn list_subagents(&self, filter: SubagentFilter) -> BridgeResult<Vec<SubagentTask>> {
+        self.with_conn(move |conn| subagents::list_subagents(conn, &filter))
+            .await
+    }
+
+    async fn update_subagent(
+        &self,
+        id: &str,
+        patch: UpdateSubagentTask,
+    ) -> BridgeResult<SubagentTask> {
+        let id = id.to_string();
+        let patch = mask_agent_text(patch);
+        let updated = self
+            .with_conn(move |conn| subagents::update_subagent(conn, &id, &patch))
+            .await?;
+        self.emit(HubEvent::SubagentUpdated(updated.clone()));
+        Ok(updated)
+    }
+
+    async fn cancel_subagent(
+        &self,
+        id: &str,
+        cancelled_by: &str,
+        reason: Option<&str>,
+    ) -> BridgeResult<SubagentTask> {
+        let id = id.to_string();
+        let actor = cancelled_by.to_string();
+        let masked_reason = reason.map(|r| {
+            if bridge_core::request_by_person() {
+                r.to_string()
+            } else {
+                bridge_core::redact_secrets(r)
+            }
+        });
+        let (subagent, cancelled_run, subagent_changed) = self
+            .with_conn(move |conn| {
+                subagents::cancel_subagent(conn, &id, &actor, masked_reason.as_deref())
+            })
+            .await?;
+        if let Some(run) = cancelled_run {
+            self.emit(HubEvent::RunUpdated(run));
+        }
+        if subagent_changed {
+            self.emit(HubEvent::SubagentUpdated(subagent.clone()));
+        }
+        Ok(subagent)
+    }
+
+    async fn count_active_subagents_for_parent(
+        &self,
+        parent_run_id: Option<&str>,
+        parent_agent_id: &str,
+    ) -> BridgeResult<usize> {
+        let parent_run_id = parent_run_id.map(ToString::to_string);
+        let parent_agent_id = parent_agent_id.to_string();
+        self.with_conn(move |conn| {
+            subagents::count_active_subagents_for_parent(
+                conn,
+                parent_run_id.as_deref(),
+                &parent_agent_id,
+            )
+        })
+        .await
     }
 
     fn subscribe(&self) -> broadcast::Receiver<HubEvent> {

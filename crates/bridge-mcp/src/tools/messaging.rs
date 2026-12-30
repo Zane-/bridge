@@ -7,8 +7,8 @@ use std::time::Duration;
 use bridge_core::{
     ActingSession, AgentRole, BridgeError, BridgeResult, BridgeStore, DEFAULT_MCP_TYPING_TTL_SECS,
     DEFAULT_MESSAGE_LIMIT, DEFAULT_WAITER_GRACE_SECS, HubEvent, MAX_MESSAGE_LIMIT, MemberRole,
-    PostMessage, ReadMessagesFilter, SYSTEM_AUTHOR_ID, SetTyping, extract_mentions,
-    resolve_mentions_against_agents, thread_channel,
+    PostMessage, ReadMessagesFilter, SUBAGENT_CHANNEL_PREFIX, SYSTEM_AUTHOR_ID, SetTyping,
+    extract_mentions, resolve_mentions_against_agents, thread_channel,
 };
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -74,6 +74,9 @@ pub(crate) async fn handle_post(
     let args: PostArgs = parse_args(raw)?;
     let project_slug = require_non_empty("project_slug", &args.project_slug)?;
     let channel = require_non_empty("channel", &args.channel)?;
+    if caller.member.is_some() && channel.starts_with(SUBAGENT_CHANNEL_PREFIX) {
+        return Err(BridgeError::Forbidden);
+    }
     let body = require_non_empty("body", &args.body)?;
     let author_id = resolve_actor(args.author_id, caller, "author_id")?;
     if !author_id.eq_ignore_ascii_case(&caller.agent_id) && caller.role != AgentRole::Admin {
@@ -87,6 +90,9 @@ pub(crate) async fn handle_post(
     for prefix in [
         bridge_core::SENDTO_EXTERNAL_REF_PREFIX,
         bridge_core::THREAD_OP_EXTERNAL_REF_PREFIX,
+        bridge_core::SUBAGENT_WORK_EXTERNAL_REF_PREFIX,
+        bridge_core::SUBAGENT_READ_EXTERNAL_REF_PREFIX,
+        bridge_core::ORCH_STEER_EXTERNAL_REF_PREFIX,
         // The dispatcher's note that the bounce cap stopped a conversation (`BOUNCE_CAP_REF`).
         "bounce-cap:",
     ] {
@@ -226,6 +232,9 @@ pub(crate) async fn handle_typing(
     let args: TypingArgs = parse_args(raw)?;
     let project_slug = require_non_empty("project_slug", &args.project_slug)?;
     let channel = require_non_empty("channel", &args.channel)?;
+    if caller.member.is_some() && channel.starts_with(SUBAGENT_CHANNEL_PREFIX) {
+        return Err(BridgeError::Forbidden);
+    }
     let agent_id = resolve_actor(args.agent_id, caller, "agent_id")?;
     if !agent_id.eq_ignore_ascii_case(&caller.agent_id) && caller.role != AgentRole::Admin {
         return Err(BridgeError::Forbidden);
@@ -425,7 +434,8 @@ impl WaitMatcher {
             | HubEvent::ProjectUpdated(_)
             | HubEvent::CallUpdated(_)
             | HubEvent::ProposalUpdated(_)
-            | HubEvent::BuildLeasesUpdated(_) => Ok(false),
+            | HubEvent::BuildLeasesUpdated(_)
+            | HubEvent::SubagentUpdated(_) => Ok(false),
         }
     }
 
@@ -440,9 +450,12 @@ impl WaitMatcher {
         {
             return false;
         }
-        if let Some(ref channel) = self.channel
-            && msg.channel != *channel
-        {
+        if let Some(ref channel) = self.channel {
+            if msg.channel != *channel {
+                return false;
+            }
+        } else if msg.channel.trim().starts_with(SUBAGENT_CHANNEL_PREFIX) {
+            // Unscoped interactive bridge_wait listeners must never hijack internal subagent traffic.
             return false;
         }
         if let Some(ref mention) = self.mention {
@@ -502,7 +515,10 @@ async fn read_missed_messages(
     if let ProjectReach::Only(projects) = matcher.held_reach(store).await? {
         reach = reach.held_to(&projects);
     }
-    let msgs = reach::read_messages(store, &reach, filter).await?;
+    let mut msgs = reach::read_messages(store, &reach, filter).await?;
+    if matcher.channel.is_none() {
+        msgs.retain(|msg| !msg.channel.trim().starts_with(SUBAGENT_CHANNEL_PREFIX));
+    }
     Ok(msgs.into_iter().map(HubEvent::MessagePosted).collect())
 }
 

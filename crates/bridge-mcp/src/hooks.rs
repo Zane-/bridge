@@ -6,8 +6,8 @@ use std::path::{Path, PathBuf};
 
 use async_trait::async_trait;
 use bridge_core::{
-    BridgeError, BridgeResult, CreateGitHubRepo, GitHubRepoInfo, PrMergeMethod, PullRequestChecks,
-    ReviewRecord, VerificationRun, VerifySuite, WorkItem,
+    BridgeError, BridgeResult, BuildLeaseSnapshot, CreateGitHubRepo, GitHubRepoInfo, PrMergeMethod,
+    PullRequestChecks, ReviewRecord, VerificationRun, VerifySuite, WorkItem,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -253,6 +253,35 @@ pub trait BridgeHooks: Send + Sync {
         Err(BridgeError::Connector(
             "local repository access is not configured on this server".to_string(),
         ))
+    }
+
+    /// Returns a live snapshot of active and queued host build leases.
+    async fn build_leases_snapshot(&self) -> BridgeResult<BuildLeaseSnapshot> {
+        Err(BridgeError::InvalidInput(
+            "build lease pool is not attached to this server".to_string(),
+        ))
+    }
+
+    /// Releases or cancels a host build lease by ID, returning `(released, updated_snapshot)`.
+    async fn release_build_lease(
+        &self,
+        lease_id: &str,
+    ) -> BridgeResult<(bool, BuildLeaseSnapshot)> {
+        let _ = lease_id;
+        Err(BridgeError::InvalidInput(
+            "build lease pool is not attached to this server".to_string(),
+        ))
+    }
+
+    /// Validates that `target_agent_id` is configured and permitted to run subagent work for
+    /// `project_slug` (e.g. checked against live dispatcher config and `allowed_agents`).
+    async fn validate_subagent_target(
+        &self,
+        project_slug: &str,
+        target_agent_id: &str,
+    ) -> BridgeResult<()> {
+        let _ = (project_slug, target_agent_id);
+        Ok(())
     }
 }
 

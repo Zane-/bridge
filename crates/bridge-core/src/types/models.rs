@@ -874,6 +874,8 @@ pub enum HubEvent {
     ProposalUpdated(crate::voice::CallProposal),
     /// The hub's build-lease pool, priority queue, or host load state changed.
     BuildLeasesUpdated(crate::build_lease::BuildLeaseSnapshot),
+    /// A spawned cross-model subagent task was created, updated, or finished.
+    SubagentUpdated(crate::subagent::SubagentTask),
 }
 
 impl HubEvent {
@@ -909,6 +911,7 @@ impl HubEvent {
             Self::CallUpdated(_) => "call_updated",
             Self::ProposalUpdated(_) => "proposal_updated",
             Self::BuildLeasesUpdated(_) => "build_leases_updated",
+            Self::SubagentUpdated(_) => "subagent_updated",
         }
     }
 
@@ -938,6 +941,7 @@ impl HubEvent {
             Self::ProjectUpdated(project) => Some(project.slug.as_str()),
             Self::CallUpdated(call) => Some(call.project_slug.as_str()),
             Self::ProposalUpdated(proposal) => Some(proposal.project_slug.as_str()),
+            Self::SubagentUpdated(subagent) => Some(subagent.project_slug.as_str()),
             Self::ReviewSubmitted(_)
             | Self::AgentUpdated(_)
             | Self::DispatchControlUpdated(_)

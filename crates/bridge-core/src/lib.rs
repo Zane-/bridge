@@ -22,6 +22,7 @@ pub mod pr_refs;
 pub mod runs;
 pub mod skill;
 pub mod store;
+pub mod subagent;
 pub mod task_sync;
 pub mod time;
 pub mod toolchains;
@@ -145,6 +146,14 @@ pub use store::{
     WAKEUP_EXTERNAL_REF_PREFIX, thread_channel, thread_op_external_ref, validate_target_date,
 };
 pub use store::{GOAL_BUDGET_CLAIM_REASON, MEMBER_LIMIT_CLAIM_REASON, WORK_BUSY_CLAIM_REASON};
+pub use subagent::{
+    CreateSubagentTask, DEFAULT_SUBAGENT_WAIT_TIMEOUT_SECS, MAX_ACTIVE_SUBAGENTS_PER_PARENT,
+    MAX_SUBAGENT_DEPTH, MAX_SUBAGENT_PROMPT_CHARS, MAX_SUBAGENT_RESULT_SUMMARY_CHARS,
+    MAX_SUBAGENT_ROLE_CHARS, MAX_SUBAGENT_WAIT_TIMEOUT_SECS, ORCH_STEER_EXTERNAL_REF_PREFIX,
+    SUBAGENT_CHANNEL_PREFIX, SUBAGENT_READ_EXTERNAL_REF_PREFIX, SUBAGENT_WORK_EXTERNAL_REF_PREFIX,
+    SubagentFilter, SubagentStatus, SubagentTask, SubagentWorktreeMode, UpdateSubagentTask,
+    subagent_channel, subagent_external_ref, subagent_id_from_channel,
+};
 pub use task_sync::{
     ApplyTaskExport, DEFAULT_TASK_SYNC_TIMEOUT_SECS, DroppedBlocker, EXTERNAL_ID_TITLE_SEPARATOR,
     ExportedMilestone, ExportedTask, TASK_EXPORT_FORMAT, TaskExport, TaskSyncConfig,

@@ -88,6 +88,7 @@ import type {
   SessionState,
   SetProjectIconInput,
   SteerMode,
+  SubagentTask,
   TestPushReport,
   ThreadWakeMode,
   UpdateProjectSkillInput,
@@ -880,6 +881,16 @@ export function createBridgeApi(config: ApiClientConfig) {
         'POST',
         `/api/runs/${encodeURIComponent(id)}/steer`,
         payload,
+      ),
+
+    listSubagents: (params?: { project?: string; active_only?: boolean; limit?: number }) =>
+      request<{ subagents: SubagentTask[] }>('GET', `/api/subagents${buildQuery(params)}`),
+
+    cancelSubagent: (id: string, reason?: string) =>
+      request<{ subagent: SubagentTask }>(
+        'POST',
+        `/api/subagents/${encodeURIComponent(id)}/cancel`,
+        reason !== undefined ? { reason } : {},
       ),
 
     getAgentStats: (agentId: string, days = 7) =>

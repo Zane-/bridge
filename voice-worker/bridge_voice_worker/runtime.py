@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import inspect
 import logging
 import time
 import uuid
@@ -23,7 +24,6 @@ from .protocol import (
     VendorStatusPayload,
     call_started_epoch_ms,
     extract_human_handle,
-    is_ticket_valid,
     parse_call_updated_event,
     parse_snapshot_event,
     parse_speak_event,
@@ -40,6 +40,8 @@ logger = logging.getLogger("bridge_voice_worker")
 WORKER_IDENTITY = "worker"
 _FRAME_QUEUE_MAX = 64
 _CANCELLED_SPEECH_HISTORY = 128
+_TTS_CANCELLED = object()
+_TTS_ACLOSE_TIMEOUT_SECS = 0.5
 
 
 @dataclass(frozen=True)
@@ -52,8 +54,12 @@ class VoiceWorkerConfig:
     default_voice_id: str = "default"
     reconnect_initial_secs: float = 0.5
     reconnect_max_secs: float = 30.0
+    room_retry_initial_secs: float = 0.2
+    room_retry_max_secs: float = 15.0
     stt_retry_initial_secs: float = 0.5
     stt_retry_max_secs: float = 15.0
+    tts_chunk_timeout_secs: float = 10.0
+    participant_left_grace_secs: float = 2.0
     echo_guard_enabled: bool = True
     echo_tail_window_ms: float = 600.0
     barge_in_on_transcript: bool = True
@@ -86,6 +92,48 @@ async def _sleep_or_stop(delay_secs: float, stop_event: asyncio.Event) -> bool:
         return stop_event.is_set()
 
 
+async def _next_chunk_or_stop(
+    tts_iter: Any,
+    cancel_event: asyncio.Event,
+    timeout_secs: float,
+) -> Any:
+    """Await the next TTS chunk, cancelling immediately on ``cancel_event`` or stall timeout."""
+    if cancel_event.is_set():
+        return _TTS_CANCELLED
+    next_task = asyncio.create_task(tts_iter.__anext__())
+    cancel_task = asyncio.create_task(cancel_event.wait())
+    try:
+        done, pending = await asyncio.wait(
+            {next_task, cancel_task},
+            timeout=timeout_secs,
+            return_when=asyncio.FIRST_COMPLETED,
+        )
+        for task in pending:
+            task.cancel()
+        if pending:
+            await asyncio.gather(*pending, return_exceptions=True)
+        if cancel_event.is_set():
+            return _TTS_CANCELLED
+        if not done:
+            raise TimeoutError(f"TTS stream stalled for more than {timeout_secs:.1f}s")
+        return next_task.result()
+    except asyncio.CancelledError:
+        next_task.cancel()
+        cancel_task.cancel()
+        await asyncio.gather(next_task, cancel_task, return_exceptions=True)
+        raise
+
+
+def _room_start_accepts_on_disconnected(room: CallRoom) -> bool:
+    try:
+        params = inspect.signature(room.start).parameters
+    except (TypeError, ValueError):
+        return False
+    return "on_disconnected" in params or any(
+        p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values()
+    )
+
+
 @dataclass
 class _ActiveSpeech:
     speech_id: str
@@ -110,14 +158,18 @@ class _HumanTrackState:
 class _CallSession:
     call: HubCall
     room: CallRoom | None = None
+    room_connected: bool = False
     agent_publishers: dict[str, AgentPublisher] = field(default_factory=dict)
     agent_tickets: dict[str, HubTicket] = field(default_factory=dict)
     human_tracks: dict[str, _HumanTrackState] = field(default_factory=dict)
+    pending_left_tasks: dict[str, asyncio.Task[None]] = field(default_factory=dict)
     active_speech: _ActiveSpeech | None = None
     seen_speech_ids: deque[str] = field(default_factory=lambda: deque(maxlen=256))
     stt_health: VendorHealth = "ok"
     tts_health: VendorHealth = "ok"
     last_reported_status: tuple[VendorHealth, VendorHealth] | None = None
+    close_event: asyncio.Event = field(default_factory=asyncio.Event)
+    room_retry_task: asyncio.Task[None] | None = None
     closing: bool = False
     started_epoch_ms: int | None = None
     local_start_ms: float = 0.0
@@ -151,6 +203,7 @@ class VoiceWorkerRuntime:
             clock_ms=self._clock_ms,
         )
         self._sessions: dict[str, _CallSession] = {}
+        self._closing_calls: set[str] = set()
         self._cancelled_speech_ids: deque[str] = deque(maxlen=_CANCELLED_SPEECH_HISTORY)
         self._instance_id = uuid.uuid4().hex[:8]
         self._utt_seq = 0
@@ -171,17 +224,28 @@ class VoiceWorkerRuntime:
     def reconnect_attempts(self) -> int:
         return self._reconnect_attempts
 
+    def _effective_status(self, session: _CallSession) -> tuple[VendorHealth, VendorHealth]:
+        if not session.room_connected:
+            return ("down", "down")
+        return (session.stt_health, session.tts_health)
+
     def vendor_status_for(self, call_id: str) -> tuple[VendorHealth, VendorHealth] | None:
         session = self._sessions.get(call_id)
         if session is None:
             return None
-        return (session.stt_health, session.tts_health)
+        return self._effective_status(session)
 
     def _track_task(self, coro: Awaitable[None], *, name: str) -> asyncio.Task[None]:
         task = asyncio.create_task(coro, name=name)  # type: ignore[arg-type]
         self._bg_tasks.add(task)
         task.add_done_callback(self._bg_tasks.discard)
         return task
+
+    def _schedule_close_call(self, call_id: str) -> None:
+        if call_id in self._closing_calls or call_id not in self._sessions:
+            return
+        self._closing_calls.add(call_id)
+        self._track_task(self._close_call(call_id), name=f"close-{call_id}")
 
     async def run(self, stop_event: asyncio.Event) -> None:
         """Connect to the hub SSE stream, reconcile state on snapshots, and recover on drops."""
@@ -240,12 +304,14 @@ class VoiceWorkerRuntime:
             await self._apply_call_update(call)
         elif event.event == "speak":
             speak_ev = parse_speak_event(event.data)
-            self._track_task(self._handle_speak(speak_ev.call_id, speak_ev.speech_id, speak_ev.agent_id, speak_ev.text), name=f"speak-{speak_ev.speech_id}")
+            self._track_task(
+                self._handle_speak(speak_ev.call_id, speak_ev.speech_id, speak_ev.agent_id, speak_ev.text),
+                name=f"speak-{speak_ev.speech_id}",
+            )
         elif event.event == "stop_speech":
             stop_ev = parse_stop_speech_event(event.data)
             await self._handle_stop_speech(stop_ev.speech_id)
         elif event.event == "route":
-            # Task 2b handles stateless router calls once hub routing events land.
             logger.debug("ignoring route event until Voice 2b handler is configured")
         else:
             logger.debug("ignoring unknown worker SSE event %r", event.event)
@@ -283,39 +349,104 @@ class VoiceWorkerRuntime:
                 await self._open_worker_room(session)
         if session.closing or call.id not in self._sessions:
             return
-        await self._sync_agents(session)
+        if session.room_connected:
+            await self._sync_agents(session)
 
-    async def _open_worker_room(self, session: _CallSession) -> None:
+    async def _open_worker_room(self, session: _CallSession) -> bool:
         call_id = session.call.id
         try:
             ticket = await self._hub.fetch_token(call_id, WORKER_IDENTITY)
         except HubHttpError as exc:
             if exc.status in (404, 409):
                 logger.info("call %s is no longer active during worker ticket fetch (HTTP %d)", call_id, exc.status)
-                await self._close_call(call_id)
-                return
+                self._schedule_close_call(call_id)
+                return False
             logger.warning("failed to fetch worker ticket for call %s (HTTP %d)", call_id, exc.status)
-            return
+            await self._mark_room_disconnected(session, schedule_retry=True)
+            return False
         except Exception as exc:  # noqa: BLE001
             logger.warning("failed to fetch worker ticket for call %s: %s", call_id, exc)
-            return
+            await self._mark_room_disconnected(session, schedule_retry=True)
+            return False
 
         if session.closing or call_id not in self._sessions:
-            return
+            return False
         try:
             room = await self._room_factory.open_call_room(session.call, ticket)
-            await room.start(
-                on_human_track=lambda track, cid=call_id: self._schedule_human_track(cid, track),
-                on_human_left=lambda handle, cid=call_id: self._schedule_human_left(cid, handle),
-            )
+            on_track = lambda track, cid=call_id: self._schedule_human_track(cid, track)
+            on_left = lambda handle, cid=call_id: self._schedule_human_left(cid, handle)
+            if _room_start_accepts_on_disconnected(room):
+                await room.start(
+                    on_human_track=on_track,
+                    on_human_left=on_left,
+                    on_disconnected=lambda cid=call_id: self._schedule_room_disconnected(cid),  # type: ignore[call-arg]
+                )
+            else:
+                await room.start(on_human_track=on_track, on_human_left=on_left)
         except Exception as exc:  # noqa: BLE001
             logger.warning("failed to join LiveKit room for call %s: %s", call_id, exc)
-            return
+            await self._mark_room_disconnected(session, schedule_retry=True)
+            return False
 
         if session.closing or call_id not in self._sessions:
             await room.close()
-            return
+            return False
         session.room = room
+        session.room_connected = True
+        await self._report_status(session, force=False)
+        return True
+
+    async def _mark_room_disconnected(
+        self, session: _CallSession, *, schedule_retry: bool
+    ) -> None:
+        session.room_connected = False
+        await self._report_status(session, force=False)
+        if (
+            schedule_retry
+            and not session.closing
+            and session.call.id in self._sessions
+            and (session.room_retry_task is None or session.room_retry_task.done())
+        ):
+            session.room_retry_task = self._track_task(
+                self._retry_join_loop(session), name=f"room-retry-{session.call.id}"
+            )
+
+    def _schedule_room_disconnected(self, call_id: str) -> None:
+        loop = self._loop
+        if loop is None or loop.is_closed():
+            return
+
+        def _spawn() -> None:
+            self._track_task(
+                self._handle_room_disconnected(call_id), name=f"room-drop-{call_id}"
+            )
+
+        loop.call_soon_threadsafe(_spawn)
+
+    async def _handle_room_disconnected(self, call_id: str) -> None:
+        session = self._sessions.get(call_id)
+        if session is None or session.closing:
+            return
+        if session.active_speech is not None:
+            await self._interrupt_speech_obj(session.active_speech, reason="room_disconnected")
+        for identity in list(session.human_tracks):
+            await self._stop_human_track(session, identity)
+        session.agent_publishers.clear()
+        session.agent_tickets.clear()
+        session.room = None
+        await self._mark_room_disconnected(session, schedule_retry=True)
+
+    async def _retry_join_loop(self, session: _CallSession) -> None:
+        delay = self._config.room_retry_initial_secs
+        while not session.closing and session.call.id in self._sessions and not session.room_connected:
+            if await self._sleep_fn(delay, session.close_event):
+                return
+            if session.closing or session.call.id not in self._sessions or session.room_connected:
+                return
+            if await self._open_worker_room(session):
+                await self._sync_agents(session)
+                return
+            delay = min(self._config.room_retry_max_secs, delay * 2.0)
 
     async def _sync_agents(self, session: _CallSession) -> None:
         present = set(session.call.present_agents)
@@ -330,11 +461,10 @@ class VoiceWorkerRuntime:
         self, session: _CallSession, agent_id: str
     ) -> AgentPublisher | None:
         room = session.room
-        if room is None or session.closing:
+        if room is None or not session.room_connected or session.closing:
             return None
         existing = session.agent_publishers.get(agent_id)
-        ticket = session.agent_tickets.get(agent_id)
-        if existing is not None and ticket is not None and is_ticket_valid(ticket):
+        if existing is not None and getattr(existing, "is_connected", True):
             return existing
         if existing is not None:
             await self._disconnect_agent(session, agent_id)
@@ -348,7 +478,7 @@ class VoiceWorkerRuntime:
                 exc.status,
             )
             if exc.status == 409:
-                await self._close_call(session.call.id)
+                self._schedule_close_call(session.call.id)
             return None
         except Exception as exc:  # noqa: BLE001
             logger.warning(
@@ -387,27 +517,48 @@ class VoiceWorkerRuntime:
     async def _close_call(self, call_id: str) -> None:
         session = self._sessions.pop(call_id, None)
         if session is None:
+            self._closing_calls.discard(call_id)
             return
-        session.closing = True
-        self._echo_guard.clear_call(call_id)
+        try:
+            session.closing = True
+            session.room_connected = False
+            session.close_event.set()
+            self._echo_guard.clear_call(call_id)
 
-        if session.active_speech is not None:
-            await self._interrupt_speech_obj(session.active_speech, reason="call_ended")
-            await self._await_task_quietly(session.active_speech.task)
-            session.active_speech = None
+            if session.room_retry_task is not None and session.room_retry_task is not asyncio.current_task():
+                session.room_retry_task.cancel()
+                await self._await_task_quietly(session.room_retry_task)
+            session.room_retry_task = None
 
-        for identity in list(session.human_tracks):
-            await self._stop_human_track(session, identity)
+            for task in list(session.pending_left_tasks.values()):
+                if task is not asyncio.current_task():
+                    task.cancel()
+            if session.pending_left_tasks:
+                await asyncio.gather(
+                    *[t for t in session.pending_left_tasks.values() if t is not asyncio.current_task()],
+                    return_exceptions=True,
+                )
+            session.pending_left_tasks.clear()
 
-        session.agent_publishers.clear()
-        session.agent_tickets.clear()
-        if session.room is not None:
-            room = session.room
-            session.room = None
-            try:
-                await room.close()
-            except Exception as exc:  # noqa: BLE001
-                logger.warning("error closing room for call %s: %s", call_id, exc)
+            if session.active_speech is not None:
+                await self._interrupt_speech_obj(session.active_speech, reason="call_ended")
+                await self._await_task_quietly(session.active_speech.task)
+                session.active_speech = None
+
+            for identity in list(session.human_tracks):
+                await self._stop_human_track(session, identity)
+
+            session.agent_publishers.clear()
+            session.agent_tickets.clear()
+            if session.room is not None:
+                room = session.room
+                session.room = None
+                try:
+                    await room.close()
+                except Exception as exc:  # noqa: BLE001
+                    logger.warning("error closing room for call %s: %s", call_id, exc)
+        finally:
+            self._closing_calls.discard(call_id)
 
     def _schedule_human_track(self, call_id: str, track: HumanAudioTrack) -> None:
         loop = self._loop
@@ -428,10 +579,17 @@ class VoiceWorkerRuntime:
             return
 
         def _spawn() -> None:
-            self._track_task(
+            session = self._sessions.get(call_id)
+            if session is None or session.closing:
+                return
+            existing = session.pending_left_tasks.pop(handle, None)
+            if existing is not None:
+                existing.cancel()
+            task = self._track_task(
                 self._handle_human_left(call_id, handle),
                 name=f"left-{call_id}-{handle}",
             )
+            session.pending_left_tasks[handle] = task
 
         loop.call_soon_threadsafe(_spawn)
 
@@ -445,7 +603,11 @@ class VoiceWorkerRuntime:
         if handle is None:
             return
 
-        # Replace any stale task for the same identity (e.g., reconnect from a second device).
+        # A fresh track for the same human cancels any pending left grace period (e.g., second device).
+        pending_left = session.pending_left_tasks.pop(handle, None)
+        if pending_left is not None:
+            pending_left.cancel()
+
         if track.identity in session.human_tracks:
             await self._stop_human_track(session, track.identity)
 
@@ -501,9 +663,14 @@ class VoiceWorkerRuntime:
             state.queue.put_nowait(None)
         except asyncio.QueueFull:
             pass
+        current = asyncio.current_task()
+        to_await: list[asyncio.Task[None]] = []
         for task in (state.pump_task, state.stt_task):
             task.cancel()
-        await asyncio.gather(state.pump_task, state.stt_task, return_exceptions=True)
+            if task is not current:
+                to_await.append(task)
+        if to_await:
+            await asyncio.gather(*to_await, return_exceptions=True)
 
     async def _run_stt_loop(
         self,
@@ -547,11 +714,15 @@ class VoiceWorkerRuntime:
                             current_utterance_id = None
                         continue
 
-                    if self._config.echo_guard_enabled and self._echo_guard.is_echo(call_id, text):
-                        logger.debug("suppressed likely echo delta in call %s", call_id)
-                        if delta.is_final:
-                            current_utterance_id = None
-                        continue
+                    if self._config.echo_guard_enabled:
+                        decision = self._echo_guard.classify_delta(
+                            call_id, text, is_final=delta.is_final
+                        )
+                        if decision in ("echo", "hold"):
+                            logger.debug("suppressed (%s) delta in call %s", decision, call_id)
+                            if delta.is_final:
+                                current_utterance_id = None
+                            continue
 
                     if self._config.barge_in_on_transcript and session.active_speech is not None:
                         await self._interrupt_speech_obj(session.active_speech, reason="barge_in")
@@ -598,8 +769,25 @@ class VoiceWorkerRuntime:
 
     async def _handle_human_left(self, call_id: str, handle: str) -> None:
         session = self._sessions.get(call_id)
-        if session is not None:
-            await self._stop_human_track(session, f"user:{handle}")
+        if session is None or session.closing:
+            return
+        grace = self._config.participant_left_grace_secs
+        try:
+            if grace > 0.0:
+                if await self._sleep_fn(grace, session.close_event):
+                    return
+        except asyncio.CancelledError:
+            return
+        finally:
+            if session.pending_left_tasks.get(handle) is asyncio.current_task():
+                session.pending_left_tasks.pop(handle, None)
+
+        if session.closing or call_id not in self._sessions:
+            return
+        has_remote = getattr(session.room, "has_remote_identity", None)
+        if callable(has_remote) and has_remote(f"user:{handle}"):
+            return
+        await self._stop_human_track(session, f"user:{handle}")
         try:
             await self._hub.report_participant_left(call_id, handle)
         except HubHttpError as exc:
@@ -624,7 +812,6 @@ class VoiceWorkerRuntime:
             return
         session.seen_speech_ids.append(speech_id)
 
-        # Single speaking agent per call: interrupt any previous active speech first.
         while session.active_speech is not None:
             prev = session.active_speech
             await self._interrupt_speech_obj(prev, reason="replaced")
@@ -664,8 +851,13 @@ class VoiceWorkerRuntime:
             )
             return
 
+        begin_speech = getattr(publisher, "begin_speech", None)
+        if callable(begin_speech):
+            begin_speech()
+
         voice_id = self._config.voice_for_agent(agent_id)
-        tracker = PlaybackCutoffTracker(text)
+        tracker: PlaybackCutoffTracker | None = None
+        buffers_audio = bool(getattr(publisher, "buffers_audio", False))
         interrupted = False
         failed = False
         played_text = ""
@@ -679,25 +871,44 @@ class VoiceWorkerRuntime:
 
         try:
             tts_stream = self._tts.synthesize_stream(text, voice_id, cancel_event)
-            async for chunk in tts_stream:
+            tts_iter = tts_stream.__aiter__()
+            while True:
                 if cancel_event.is_set() or session.closing:
+                    interrupted = True
+                    break
+                try:
+                    chunk = await _next_chunk_or_stop(
+                        tts_iter, cancel_event, self._config.tts_chunk_timeout_secs
+                    )
+                except StopAsyncIteration:
+                    break
+                if chunk is _TTS_CANCELLED:
                     interrupted = True
                     break
                 if session.tts_health != "ok":
                     await self._set_vendor_health(session, tts="ok")
+                if tracker is None:
+                    tracker = PlaybackCutoffTracker(text, sample_rate_hz=chunk.sample_rate_hz)
                 tracker.record_generated(chunk.pcm_samples, list(chunk.timings))
                 played_now = await publisher.play_chunk(chunk, cancel_event)
                 tracker.record_played(played_now)
-                if cancel_event.is_set() or played_now < chunk.pcm_samples:
+                if cancel_event.is_set() or (not buffers_audio and played_now < chunk.pcm_samples):
                     interrupted = True
                     break
-            else:
-                if not cancel_event.is_set() and not session.closing:
-                    tracker.mark_generation_complete()
+
+            if not interrupted and not cancel_event.is_set() and not session.closing:
+                wait_playout = getattr(publisher, "wait_for_playout", None)
+                if callable(wait_playout):
+                    await wait_playout(cancel_event)
+                if cancel_event.is_set() or session.closing:
+                    interrupted = True
+                else:
+                    if tracker is not None:
+                        tracker.mark_generation_complete()
                     if session.tts_health != "ok":
                         await self._set_vendor_health(session, tts="ok")
-                else:
-                    interrupted = True
+            else:
+                interrupted = True
         except asyncio.CancelledError:
             interrupted = True
             raise
@@ -710,27 +921,45 @@ class VoiceWorkerRuntime:
                 aclose = getattr(tts_stream, "aclose", None)
                 if callable(aclose):
                     try:
-                        await aclose()
-                    except Exception:  # noqa: BLE001
+                        await asyncio.wait_for(aclose(), timeout=_TTS_ACLOSE_TIMEOUT_SECS)
+                    except (asyncio.TimeoutError, Exception):  # noqa: BLE001
                         pass
             if interrupted or cancel_event.is_set():
                 try:
+                    # Freeze queued_duration -> played_samples before clear_queue() runs.
                     await publisher.interrupt()
                 except Exception:  # noqa: BLE001
                     pass
 
+            if tracker is not None:
+                played_fn = getattr(publisher, "played_samples", None)
+                if callable(played_fn):
+                    tracker.set_played_samples(int(played_fn()))
+
             if failed:
-                report = tracker.finish(interrupted=True)
-                played_text = report.spoken_text
-                final_payload = SpeechReportPayload(state="failed", played_chars=report.played_chars)
+                if tracker is None:
+                    final_payload = SpeechReportPayload(state="failed", played_chars=0)
+                    played_text = ""
+                else:
+                    report = tracker.finish(interrupted=True)
+                    played_text = report.spoken_text
+                    final_payload = SpeechReportPayload(state="failed", played_chars=report.played_chars)
             elif interrupted or cancel_event.is_set():
-                report = tracker.finish(interrupted=True)
-                played_text = report.spoken_text
-                final_payload = SpeechReportPayload(state="interrupted", played_chars=report.played_chars)
+                if tracker is None:
+                    final_payload = SpeechReportPayload(state="interrupted", played_chars=0)
+                    played_text = ""
+                else:
+                    report = tracker.finish(interrupted=True)
+                    played_text = report.spoken_text
+                    final_payload = SpeechReportPayload(state="interrupted", played_chars=report.played_chars)
             else:
-                report = tracker.finish(interrupted=False)
-                played_text = report.spoken_text
-                final_payload = SpeechReportPayload(state="finished", played_chars=report.played_chars)
+                if tracker is None:
+                    played_text = text
+                    final_payload = SpeechReportPayload(state="finished", played_chars=len(text))
+                else:
+                    report = tracker.finish(interrupted=False)
+                    played_text = report.spoken_text
+                    final_payload = SpeechReportPayload(state="finished", played_chars=report.played_chars)
 
             if self._config.echo_guard_enabled:
                 self._echo_guard.end_speech(call_id, speech_id, played_text)
@@ -771,7 +1000,7 @@ class VoiceWorkerRuntime:
         await self._report_status(session, force=False)
 
     async def _report_status(self, session: _CallSession, *, force: bool) -> None:
-        current = (session.stt_health, session.tts_health)
+        current = self._effective_status(session)
         if not force and session.last_reported_status == current:
             return
         payload = VendorStatusPayload(stt=current[0], tts=current[1])
@@ -780,7 +1009,7 @@ class VoiceWorkerRuntime:
             session.last_reported_status = current
         except HubHttpError as exc:
             if exc.status == 409:
-                await self._close_call(session.call.id)
+                self._schedule_close_call(session.call.id)
                 return
             if exc.status == 404:
                 logger.debug("hub /status route unavailable (HTTP 404) for call %s", session.call.id)
@@ -794,7 +1023,7 @@ class VoiceWorkerRuntime:
             await self._hub.post_transcript(call_id, payload)
         except HubHttpError as exc:
             if exc.status == 409:
-                await self._close_call(call_id)
+                self._schedule_close_call(call_id)
                 return
             if exc.status == 404:
                 logger.debug("hub /transcript route unavailable (HTTP 404) for call %s", call_id)
@@ -810,7 +1039,7 @@ class VoiceWorkerRuntime:
             await self._hub.post_speech_report(call_id, speech_id, payload)
         except HubHttpError as exc:
             if exc.status == 409:
-                await self._close_call(call_id)
+                self._schedule_close_call(call_id)
                 return
             if exc.status == 404:
                 logger.debug("hub /speech route unavailable (HTTP 404) for call %s", call_id)

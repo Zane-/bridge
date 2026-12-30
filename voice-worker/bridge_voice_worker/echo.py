@@ -15,11 +15,41 @@ import time
 from collections.abc import Callable
 from dataclasses import dataclass
 
+from typing import Literal
+
 _TOKEN_RE = re.compile(r"\w+")
+_EXPLICIT_BARGE_IN_WORDS = frozenset(
+    {"stop", "wait", "no", "hey", "hold", "pause", "quiet", "cancel", "shh"}
+)
+EchoDecision = Literal["allow", "hold", "echo"]
 
 
 def normalize_tokens(text: str) -> tuple[str, ...]:
     return tuple(_TOKEN_RE.findall(text.lower()))
+
+
+def _is_explicit_barge_in(delta_tokens: tuple[str, ...]) -> bool:
+    if len(delta_tokens) == 1:
+        return delta_tokens[0] in _EXPLICIT_BARGE_IN_WORDS
+    if delta_tokens == ("hold", "on"):
+        return True
+    if (
+        len(delta_tokens) == 2
+        and delta_tokens[0] in _EXPLICIT_BARGE_IN_WORDS
+        and delta_tokens[1] in (_EXPLICIT_BARGE_IN_WORDS | {"on", "up", "second", "please"})
+    ):
+        return True
+    return False
+
+
+def _contains_contiguous(source_tokens: tuple[str, ...], needle: tuple[str, ...]) -> bool:
+    count = len(needle)
+    if count == 0 or count > len(source_tokens):
+        return False
+    for i in range(len(source_tokens) - count + 1):
+        if source_tokens[i : i + count] == needle:
+            return True
+    return False
 
 
 def _matches_active_tokens(
@@ -34,24 +64,19 @@ def _matches_active_tokens(
     if count == 0 or not source_tokens:
         return False
     if count == 1:
-        # Never swallow a single short barge-in word such as "stop" or "wait".
+        # Single words are never finalized as echo; partials are handled via classify_delta().
         return False
     if count == 2:
         joined_len = len(" ".join(delta_tokens))
         if joined_len < min_two_token_chars:
             return False
-        for i in range(len(source_tokens) - 1):
-            if source_tokens[i : i + 2] == delta_tokens:
-                return True
-        return False
+        return _contains_contiguous(source_tokens, delta_tokens)
     if count < min_phrase_tokens:
         return False
 
     # Contiguous exact window check first.
-    if count <= len(source_tokens):
-        for i in range(len(source_tokens) - count + 1):
-            if source_tokens[i : i + count] == delta_tokens:
-                return True
+    if _contains_contiguous(source_tokens, delta_tokens):
+        return True
 
     # Fuzzy ordered match within a tight span (tolerates a dropped word from mic bleed).
     needed = max(min_phrase_tokens, math.ceil(count * containment_threshold))
@@ -123,15 +148,18 @@ class EchoGuard:
         self._windows[call_id] = updated
         self._prune(call_id, now)
 
-    def is_echo(self, call_id: str, text: str) -> bool:
+    def classify_delta(self, call_id: str, text: str, *, is_final: bool) -> EchoDecision:
+        """Return ``'echo'``, ``'hold'`` (growing 1-2 word partial matching agent), or ``'allow'``."""
         now = self._clock_ms()
         entries = self._prune(call_id, now)
         if not entries:
-            return False
+            return "allow"
         delta_tokens = normalize_tokens(text)
         if not delta_tokens:
-            return False
-        return any(
+            return "echo"
+        if _is_explicit_barge_in(delta_tokens):
+            return "allow"
+        if any(
             _matches_active_tokens(
                 delta_tokens,
                 entry.tokens,
@@ -140,7 +168,19 @@ class EchoGuard:
                 containment_threshold=self.containment_threshold,
             )
             for entry in entries
-        )
+        ):
+            return "echo"
+        # Hold short 1-2 word partials that appear in an active/tail agent line until they grow or finalize.
+        if (
+            not is_final
+            and len(delta_tokens) <= 2
+            and any(_contains_contiguous(entry.tokens, delta_tokens) for entry in entries)
+        ):
+            return "hold"
+        return "allow"
+
+    def is_echo(self, call_id: str, text: str) -> bool:
+        return self.classify_delta(call_id, text, is_final=True) == "echo"
 
     def clear_call(self, call_id: str) -> None:
         self._windows.pop(call_id, None)

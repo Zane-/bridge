@@ -57,6 +57,8 @@ class CallRoomFactory(Protocol):
 class LiveKitAgentPublisher:
     """Streams PCM frames into a publish-only ``agent:<id>`` LiveKit room connection."""
 
+    buffers_audio = True
+
     def __init__(self, agent_id: str, ticket: HubTicket, rtc_module: Any) -> None:
         self._agent_id = agent_id
         self._ticket = ticket
@@ -65,10 +67,40 @@ class LiveKitAgentPublisher:
         self._source: Any = None
         self._sample_rate_hz: int | None = None
         self._connected = False
+        self._captured_samples = 0
+        self._played_floor_samples = 0
+        self._frozen_played_samples: int | None = None
+
+    @property
+    def is_connected(self) -> bool:
+        return self._connected
 
     async def connect(self) -> None:
+        @self._room.on("disconnected")
+        def _on_disconnected(*_args: Any) -> None:
+            self._connected = False
+
         await self._room.connect(self._ticket.url, self._ticket.token)
         self._connected = True
+
+    def begin_speech(self) -> None:
+        self._captured_samples = 0
+        self._played_floor_samples = 0
+        self._frozen_played_samples = None
+
+    def _compute_played_samples(self) -> int:
+        if self._frozen_played_samples is not None:
+            return self._frozen_played_samples
+        if self._captured_samples <= 0 or self._source is None or not self._sample_rate_hz:
+            return self._played_floor_samples
+        queued_secs = float(getattr(self._source, "queued_duration", 0.0) or 0.0)
+        queued_samples = max(0, int(round(queued_secs * self._sample_rate_hz)))
+        played = max(self._played_floor_samples, self._captured_samples - min(self._captured_samples, queued_samples))
+        self._played_floor_samples = min(self._captured_samples, played)
+        return self._played_floor_samples
+
+    def played_samples(self) -> int:
+        return self._compute_played_samples()
 
     async def _ensure_track(self, sample_rate_hz: int) -> Any:
         if self._source is not None:
@@ -94,16 +126,48 @@ class LiveKitAgentPublisher:
             num_channels=1,
             samples_per_channel=chunk.pcm_samples,
         )
+        prev_played = self._compute_played_samples()
         await source.capture_frame(frame)
+        self._captured_samples += chunk.pcm_samples
         if cancel_event.is_set():
-            queued_secs = float(getattr(source, "queued_duration", 0.0) or 0.0)
             await self.interrupt()
-            queued_samples = int(round(queued_secs * chunk.sample_rate_hz))
-            return max(0, chunk.pcm_samples - min(chunk.pcm_samples, queued_samples))
-        return chunk.pcm_samples
+        curr_played = self._compute_played_samples()
+        return max(0, curr_played - prev_played)
+
+    async def wait_for_playout(self, cancel_event: asyncio.Event) -> None:
+        """Wait until queued audio finishes playing or ``cancel_event`` fires."""
+        if self._source is None or cancel_event.is_set():
+            return
+        native_wait = getattr(self._source, "wait_for_playout", None)
+        if callable(native_wait):
+            wait_task = asyncio.create_task(native_wait())
+            cancel_task = asyncio.create_task(cancel_event.wait())
+            done, pending = await asyncio.wait(
+                {wait_task, cancel_task}, return_when=asyncio.FIRST_COMPLETED
+            )
+            for task in pending:
+                task.cancel()
+            if pending:
+                await asyncio.gather(*pending, return_exceptions=True)
+            if wait_task in done and not cancel_event.is_set():
+                self._played_floor_samples = self._captured_samples
+            return
+        while not cancel_event.is_set():
+            queued_secs = float(getattr(self._source, "queued_duration", 0.0) or 0.0)
+            if queued_secs <= 0.0:
+                self._played_floor_samples = self._captured_samples
+                return
+            try:
+                await asyncio.wait_for(cancel_event.wait(), timeout=min(0.05, max(0.005, queued_secs)))
+                return
+            except asyncio.TimeoutError:
+                self._compute_played_samples()
 
     async def interrupt(self) -> None:
         if self._source is not None:
+            # Measure queued_duration BEFORE clear_queue() resets it to 0.
+            if self._frozen_played_samples is None:
+                self._frozen_played_samples = self._compute_played_samples()
             clear = getattr(self._source, "clear_queue", None)
             if callable(clear):
                 clear()
@@ -115,6 +179,24 @@ class LiveKitAgentPublisher:
             await self._room.disconnect()
 
 
+def _is_duplicate_identity_reason(reason: Any, rtc_module: Any) -> bool:
+    if reason is None:
+        return False
+    reason_enum = getattr(rtc_module, "DisconnectReason", None)
+    duplicate_val = getattr(reason_enum, "DUPLICATE_IDENTITY", None) if reason_enum is not None else None
+    if duplicate_val is not None and reason == duplicate_val:
+        return True
+    name = getattr(reason, "name", None)
+    if isinstance(name, str) and name.upper() == "DUPLICATE_IDENTITY":
+        return True
+    if isinstance(reason, str) and reason.upper() == "DUPLICATE_IDENTITY":
+        return True
+    # LiveKit proto DisconnectReason.DUPLICATE_IDENTITY == 2.
+    if isinstance(reason, int) and not isinstance(reason, bool) and reason == 2:
+        return True
+    return False
+
+
 class LiveKitCallRoom:
     """Connects the subscribe-only ``worker`` ear and per-agent publish-only rooms."""
 
@@ -124,12 +206,35 @@ class LiveKitCallRoom:
         self._room: Any = rtc_module.Room()
         self._agents: dict[str, LiveKitAgentPublisher] = {}
         self._connected = False
+        self._closing = False
+
+    def has_remote_identity(self, identity: str) -> bool:
+        remotes = getattr(self._room, "remote_participants", None)
+        if not isinstance(remotes, dict):
+            return False
+        return any(getattr(p, "identity", None) == identity for p in remotes.values())
+
+    def _subscribe_if_human_audio(self, publication: Any, participant: Any) -> None:
+        if getattr(publication, "kind", None) != self._rtc.TrackKind.TRACK_KIND_AUDIO:
+            return
+        own_id = self._room.local_participant.identity
+        attrs = getattr(participant, "attributes", None) or {}
+        kind = str(attrs.get("bridge_kind", "human"))
+        if should_transcribe_track(participant.identity, kind, own_id):
+            set_sub = getattr(publication, "set_subscribed", None)
+            if callable(set_sub):
+                set_sub(True)
 
     async def start(
         self,
         on_human_track: Callable[[HumanAudioTrack], None],
         on_human_left: Callable[[str], None],
+        on_disconnected: Callable[[], None] | None = None,
     ) -> None:
+        @self._room.on("track_published")
+        def _on_track_published(publication: Any, participant: Any) -> None:
+            self._subscribe_if_human_audio(publication, participant)
+
         @self._room.on("track_subscribed")
         def _on_track_subscribed(
             track: Any,
@@ -139,7 +244,8 @@ class LiveKitCallRoom:
             if track.kind != self._rtc.TrackKind.TRACK_KIND_AUDIO:
                 return
             own_id = self._room.local_participant.identity
-            kind = str(participant.attributes.get("bridge_kind", "human"))
+            attrs = getattr(participant, "attributes", None) or {}
+            kind = str(attrs.get("bridge_kind", "human"))
             if not should_transcribe_track(participant.identity, kind, own_id):
                 return
             handle = extract_human_handle(participant.identity)
@@ -162,18 +268,45 @@ class LiveKitCallRoom:
             )
 
         @self._room.on("participant_disconnected")
-        def _on_participant_disconnected(participant: Any) -> None:
+        def _on_participant_disconnected(participant: Any, *args: Any) -> None:
+            reason = args[0] if args else getattr(participant, "disconnect_reason", None)
+            if _is_duplicate_identity_reason(reason, self._rtc):
+                return
+            if self.has_remote_identity(participant.identity):
+                return
             handle = extract_human_handle(participant.identity)
             if handle is not None:
                 on_human_left(handle)
 
-        await self._room.connect(self._worker_ticket.url, self._worker_ticket.token)
+        @self._room.on("disconnected")
+        def _on_disconnected(*_args: Any) -> None:
+            self._connected = False
+            if not self._closing and on_disconnected is not None:
+                on_disconnected()
+
+        room_options_cls = getattr(self._rtc, "RoomOptions", None)
+        if callable(room_options_cls):
+            options = room_options_cls(auto_subscribe=False)
+            await self._room.connect(self._worker_ticket.url, self._worker_ticket.token, options=options)
+        else:
+            await self._room.connect(self._worker_ticket.url, self._worker_ticket.token)
         self._connected = True
+
+        # Subscribe explicitly to audio tracks already published before the worker joined.
+        remotes = getattr(self._room, "remote_participants", None)
+        if isinstance(remotes, dict):
+            for participant in remotes.values():
+                pubs = getattr(participant, "track_publications", None)
+                if isinstance(pubs, dict):
+                    for publication in pubs.values():
+                        self._subscribe_if_human_audio(publication, participant)
 
     async def connect_agent(self, agent_id: str, ticket: HubTicket) -> AgentPublisher:
         existing = self._agents.get(agent_id)
-        if existing is not None:
+        if existing is not None and existing.is_connected:
             return existing
+        if existing is not None:
+            await self.disconnect_agent(agent_id)
         publisher = LiveKitAgentPublisher(agent_id, ticket, self._rtc)
         await publisher.connect()
         self._agents[agent_id] = publisher
@@ -185,6 +318,7 @@ class LiveKitCallRoom:
             await publisher.close()
 
     async def close(self) -> None:
+        self._closing = True
         for agent_id in list(self._agents):
             await self.disconnect_agent(agent_id)
         if self._connected:

@@ -137,6 +137,10 @@ class PlaybackCutoffTracker:
         if sample_count > 0:
             self._played_samples = min(self._generated_samples, self._played_samples + sample_count)
 
+    def set_played_samples(self, sample_count: int) -> None:
+        """Set exact played samples measured for the whole speech (clamped to generated)."""
+        self._played_samples = min(self._generated_samples, max(0, sample_count))
+
     @property
     def generated_ms(self) -> float:
         return (self._generated_samples * 1000.0) / self.sample_rate_hz

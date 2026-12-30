@@ -11,6 +11,7 @@ use std::time::Duration;
 use bridge_core::{Call, VoiceConfig, now_utc};
 use serde_json::json;
 use sha2::{Digest, Sha256};
+use subtle::ConstantTimeEq as _;
 use tracing::{info, warn};
 
 use crate::voice::token::{VideoGrant, mint};
@@ -100,8 +101,21 @@ impl VoiceRuntime {
         let api_url = match config.livekit_api_url.as_deref().map(str::trim) {
             Some(api) if !api.is_empty() => api.trim_end_matches('/').to_string(),
             // `ws://` becomes `http://` and `wss://` becomes `https://`.
-            _ => url.replacen("ws", "http", 1),
+            _ => url
+                .strip_prefix("ws://")
+                .map(|host| format!("http://{host}"))
+                .or_else(|| {
+                    url.strip_prefix("wss://")
+                        .map(|host| format!("https://{host}"))
+                })
+                .unwrap_or_else(|| url.clone()),
         };
+        if !api_url.starts_with("http://") && !api_url.starts_with("https://") {
+            return Err(
+                "voice.livekit_api_url (or livekit_url) must be an http, https, ws or wss URL"
+                    .to_string(),
+            );
+        }
         let worker_token = secret(&config.worker_token_env)?;
         if worker_token.len() < MIN_WORKER_TOKEN_CHARS {
             return Err(format!(
@@ -123,7 +137,7 @@ impl VoiceRuntime {
     pub fn is_worker(&self, presented: &str) -> bool {
         // Comparing digests keeps the timing independent of how much of the secret matched.
         let digest: [u8; 32] = Sha256::digest(presented.as_bytes()).into();
-        digest == self.worker_digest
+        digest.ct_eq(&self.worker_digest).into()
     }
 
     /// A token for one identity in one call's room.
@@ -218,6 +232,11 @@ mod tests {
             assert!(VoiceRuntime::from_config(&config, without).is_err());
         }
         assert!(VoiceRuntime::from_config(&config, |_| Some("short".to_string())).is_err());
+        let not_http = VoiceConfig {
+            livekit_api_url: Some("lk.example:7880".to_string()),
+            ..configured()
+        };
+        assert!(VoiceRuntime::from_config(&not_http, env).is_err());
     }
 
     #[test]

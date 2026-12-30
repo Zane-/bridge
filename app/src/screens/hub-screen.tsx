@@ -31,6 +31,7 @@ import {
   SettingsGroup,
   SettingsRow,
   ThemeSegmentedControl,
+  VoiceSettingsSection,
   type SettingsModuleId,
 } from '@/components/settings';
 import { useBridgeStore } from '@/state/bridge-store';
@@ -258,6 +259,8 @@ export function HubScreen() {
         return <AgentSetupSection />;
       case 'dispatch-config':
         return <DispatchConfigEditorSection />;
+      case 'voice':
+        return <VoiceSettingsSection />;
       case 'session':
         return (
           <SessionSettingsSection
@@ -400,7 +403,7 @@ export function HubScreen() {
               const mods = SETTINGS_MODULES.filter(
                 (m) =>
                   m.category === cat.id &&
-                  (m.id !== 'dispatch-config' || caller?.role === 'admin'),
+                  ((m.id !== 'dispatch-config' && m.id !== 'voice') || caller?.role === 'admin'),
               );
               return (
                 <View key={cat.id} style={{ gap: 4 }}>
@@ -658,15 +661,24 @@ export function HubScreen() {
           {/* Developer & Connection */}
           <SettingsGroup title="Developer & Connection">
             {caller?.role === 'admin' ? (
-              <SettingsRow
-                isFirst
-                icon="settings"
-                iconTone="accent"
-                title="Dispatch Config (TOML)"
-                value="Advanced"
-                showChevron
-                onPress={() => setSelectedModule('dispatch-config')}
-              />
+              <>
+                <SettingsRow
+                  isFirst
+                  icon="settings"
+                  iconTone="accent"
+                  title="Dispatch Config (TOML)"
+                  value="Advanced"
+                  showChevron
+                  onPress={() => setSelectedModule('dispatch-config')}
+                />
+                <SettingsRow
+                  icon="broadcast"
+                  iconTone="accent"
+                  title="Voice Calls"
+                  showChevron
+                  onPress={() => setSelectedModule('voice')}
+                />
+              </>
             ) : null}
             <SettingsRow
               isFirst={caller?.role !== 'admin'}

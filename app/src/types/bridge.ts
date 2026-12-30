@@ -464,6 +464,26 @@ export interface CallerInfo {
   approves_in?: string[];
 }
 
+/** How the hub is set up for voice calls. Holds no secret. */
+export interface VoiceSetupStatus {
+  enabled: boolean;
+  requested: boolean;
+  problem: string | null;
+  livekit_url: string | null;
+  secrets: { env: string; label: string; set: boolean }[];
+  worker_connected: boolean;
+}
+
+export interface VoiceCheck {
+  ok: boolean;
+  detail: string;
+}
+
+export interface VoiceCheckReport {
+  server: VoiceCheck;
+  address: VoiceCheck;
+}
+
 export interface TokenRecord {
   id: string;
   name: string;

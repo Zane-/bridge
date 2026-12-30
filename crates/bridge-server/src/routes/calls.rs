@@ -14,11 +14,12 @@ use bridge_mcp::McpCaller;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
-use crate::auth::require_write;
+use crate::auth::{require_admin, require_write};
 use crate::error::{ApiError, ApiResult};
 use crate::routes::extract_caller;
 use crate::state::AppState;
 use crate::voice::sessions::CallGrant;
+use crate::voice::setup::{self, CheckReport, SetupStatus};
 use crate::voice::token::VideoGrant;
 use crate::voice::{Ticket, VoiceRuntime};
 
@@ -30,6 +31,8 @@ const MAX_LINE_LIMIT: u32 = 1_000;
 pub fn routes() -> Router<AppState> {
     Router::new()
         .route("/api/voice", get(status))
+        .route("/api/voice/setup", get(setup_status))
+        .route("/api/voice/setup/check", post(setup_check))
         .route(
             "/api/projects/{slug}/calls",
             get(list_calls).post(start_call),
@@ -79,6 +82,28 @@ async fn status(
 ) -> ApiResult<Json<Value>> {
     let _caller = extract_caller(caller_ext)?;
     Ok(Json(json!({ "enabled": state.voice.is_some() })))
+}
+
+/// `GET /api/voice/setup`: what the hub owner has configured. Never a secret.
+async fn setup_status(
+    State(state): State<AppState>,
+    caller_ext: Option<Extension<McpCaller>>,
+) -> ApiResult<Json<SetupStatus>> {
+    require_admin(&extract_caller(caller_ext)?)?;
+    Ok(Json(setup::status(
+        &state.voice_config,
+        state.voice.as_deref(),
+        |name| std::env::var(name).ok(),
+    )))
+}
+
+/// `POST /api/voice/setup/check`: asks LiveKit whether it works.
+async fn setup_check(
+    State(state): State<AppState>,
+    caller_ext: Option<Extension<McpCaller>>,
+) -> ApiResult<Json<CheckReport>> {
+    require_admin(&extract_caller(caller_ext)?)?;
+    Ok(Json(setup::check(voice(&state)?).await))
 }
 
 #[derive(Debug, Default, Deserialize)]

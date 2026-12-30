@@ -145,6 +145,9 @@ pub const ROUTE_ACCESS: &[(Method, &str, MemberAccess)] = &[
     // Voice calls. Starting, joining, leaving and ending also take a person's sign-in. The voice
     // worker's routes take its own secret and no token (`voice/worker.rs`).
     (Method::GET, "/api/voice", MemberProjects(Viewer)),
+    // Names the hub's environment variables and LiveKit address, and makes it call LiveKit.
+    (Method::GET, "/api/voice/setup", OwnerOnly),
+    (Method::POST, "/api/voice/setup/check", OwnerOnly),
     (Method::GET, "/api/projects/{slug}/calls", Project(Named, Viewer)),
     (Method::POST, "/api/projects/{slug}/calls", Project(Named, Contributor)),
     (Method::GET, "/api/calls/{id}", Project(Call, Viewer)),

@@ -18,7 +18,6 @@ const PROJECT_SNIPPET = `
 enabled = true
 cwd = "~/Projects/my-project"
 allow_agent_worktree_edit = true
-allow_approval_gated_merge = false
 # lead_agent = "opus-mac"
 `;
 
@@ -66,7 +65,7 @@ const SCHEMA_REFERENCE_GROUPS: { title: string; items: { key: string; desc: stri
       },
       {
         key: 'allow_approval_gated_merge',
-        desc: 'Allow approval-card-gated hub PR merge for this project.',
+        desc: 'Deprecated (ignored); configure PR auto-merge in Settings → Projects → Auto-merge reviewed PRs.',
       },
       { key: 'lead_agent', desc: 'Optional @all triage lead agent handle.' },
     ],
@@ -467,7 +466,7 @@ export function DispatchConfigEditorSection() {
                 {summary.projects.map((p) => (
                   <Badge
                     key={p.slug}
-                    label={`${p.slug}${p.allow_agent_worktree_edit ? ' · Auto' : ''}${p.allow_approval_gated_merge ? ' · CardMerge' : ''}${!p.enabled ? ' · Off' : ''}`}
+                    label={`${p.slug}${p.allow_agent_worktree_edit ? ' · Auto' : ''}${!p.enabled ? ' · Off' : ''}`}
                     tone={p.enabled ? (p.allow_agent_worktree_edit ? 'accent' : 'neutral') : 'muted'}
                   />
                 ))}

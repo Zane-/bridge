@@ -101,6 +101,8 @@ import type {
   UpsertProjectInput,
   UserProfile,
   VerificationRun,
+  VoiceCheckReport,
+  VoiceSetupStatus,
   WorkItem,
   WorkQueueStatus,
 } from '@/types/bridge';
@@ -742,6 +744,9 @@ export function createBridgeApi(config: ApiClientConfig) {
 
     getDispatchConfig: () =>
       request<DispatchConfigDocumentResponse>('GET', '/api/dispatch/config'),
+
+    getVoiceSetup: () => request<VoiceSetupStatus>('GET', '/api/voice/setup'),
+    checkVoiceSetup: () => request<VoiceCheckReport>('POST', '/api/voice/setup/check'),
 
     validateDispatchConfig: (content: string) =>
       request<DispatchConfigValidation>('POST', '/api/dispatch/config/validate', { content }),

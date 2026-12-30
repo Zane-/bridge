@@ -7,8 +7,8 @@ use axum::http::Method;
 use bridge_core::MemberRole::{Admin, Contributor, Viewer};
 use bridge_core::access::MemberAccess::{self, MemberProjects, OwnData, OwnerOnly, Project};
 use bridge_core::access::ProjectFrom::{
-    Approval, Attachment, Autopilot, Goal, HandoffTarget, Item, Message, Milestone, Named, Route,
-    Run, Thread, Verification,
+    Approval, Attachment, Autopilot, Call, Goal, HandoffTarget, Item, Message, Milestone, Named,
+    Route, Run, Thread, Verification,
 };
 
 /// One row per method of every route in `routes/`.
@@ -142,6 +142,16 @@ pub const ROUTE_ACCESS: &[(Method, &str, MemberAccess)] = &[
     (Method::DELETE, "/api/push/devices", OwnData),
     (Method::POST, "/api/push/test", OwnData),
 
+    // Voice calls. Starting, joining, leaving and ending also take a person's sign-in. The voice
+    // worker's routes take its own secret and no token (`voice/worker.rs`).
+    (Method::GET, "/api/voice", MemberProjects(Viewer)),
+    (Method::GET, "/api/projects/{slug}/calls", Project(Named, Viewer)),
+    (Method::POST, "/api/projects/{slug}/calls", Project(Named, Contributor)),
+    (Method::GET, "/api/calls/{id}", Project(Call, Viewer)),
+    (Method::POST, "/api/calls/{id}/join", Project(Call, Contributor)),
+    (Method::POST, "/api/calls/{id}/leave", Project(Call, Contributor)),
+    (Method::POST, "/api/calls/{id}/end", Project(Call, Contributor)),
+
     // Approval cards. Deciding one can authorize a merge or deploy by the owner's agents, so it
     // takes the project's Admin role, and the handler takes the member's sign-in alone. The store
     // also holds it to projects that share no code with one the member isn't Admin on. Consuming
@@ -253,7 +263,27 @@ mod tests {
     /// Method handlers this test can't match to a rule, so a route using one fails it.
     const UNSUPPORTED_METHODS: [&str; 6] = ["any", "connect", "head", "on", "options", "trace"];
 
-    /// The only routes registered outside `routes/`. They need no token, so they have no rule.
+    /// The voice worker's routes take its own secret instead of a hub token, so they have no rule.
+    /// `route_layer` covers only the routes added before it.
+    #[test]
+    fn every_voice_worker_route_is_behind_the_worker_secret()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("src/voice/worker.rs");
+        let source = std::fs::read_to_string(path)?;
+        let (guarded, rest) = source
+            .split_once(".route_layer(")
+            .ok_or("the worker routes have no guard")?;
+        for (method, path) in registered_routes(guarded)? {
+            assert!(
+                path.starts_with("/api/voice/worker/"),
+                "{method} {path} is outside the worker's own paths"
+            );
+        }
+        assert_eq!(registered_routes(rest)?, Vec::new());
+        Ok(())
+    }
+
+    /// The routes registered in `http.rs`. They need no token, so they have no rule.
     const PUBLIC_ROUTES: [(&str, &str); 6] = [
         ("DELETE", "/api/auth/session"),
         ("GET", "/"),

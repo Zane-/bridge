@@ -10,23 +10,24 @@ use async_trait::async_trait;
 use bridge_core::{
     AcquireLock, ActingSession, ActiveWaiter, AgentActivity, AgentDispatchSettings, AgentPresence,
     AgentRunStats, ApplyTaskExport, ApprovalFilter, ApprovalRequest, AttachmentMeta,
-    AttachmentStorageUsage, BridgeError, BridgeResult, BridgeStore, ChatSearchHit, ChatSearchQuery,
-    ClaimDispatch, ClaimDispatchOutcome, ClaimItem, CloseHandout, CompleteDispatchRun,
-    CreateApproval, CreateAttachment, CreateInvite, CreateItem, CreateMilestone, CreateThread,
-    CreateToken, CreatedInvite, CreatedToken, DEFAULT_MAX_ATTACHMENT_STORAGE_BYTES,
-    DEFAULT_TYPING_TTL_SECS, DEFAULT_WAITER_GRACE_SECS, DecideApproval, DelegationGrant,
-    DispatchControl, DispatchRouteFilter, DispatchRun, DispatchRunFilter, ForumThread, HandOutTask,
-    HubEvent, ItemFilter, MAX_TYPING_STATUS_LEN, MAX_TYPING_TTL_SECS, MaskCredentials, Member,
-    MemberRole, MemberWorkGrant, Message, MessageReadEvent, MessageSource, Milestone,
-    NotificationPreferences, Origin, PostMessage, Project, ProjectChannel, ProjectDispatchSettings,
-    ProjectDispatchSettingsPatch, ProjectInvite, ProjectMembership, PushDevice, ReadMessagesFilter,
-    RedeemInvite, RedeemedInvite, RegisterAgent, RegisterPushDevice, ReleaseItem, ReleaseLock,
-    ReleaseSeen, ReportNotStarted, ResourceLock, ReviewQueueFilter, ReviewRecord, RunEvent,
-    RunEventInput, SessionRoute, SessionState, SetTyping, SteerMode, StoredAttachment,
-    StoredUserAvatar, SubmitReview, TaskSyncReport, TaskSyncState, ThreadFilter, ThreadFollow,
-    TokenRecord, TypingIndicator, UpdateDispatchRunWorkspace, UpdateFinding, UpdateItem,
-    UpdateMilestone, UpdateNotificationPreferences, UpdateThread, UpsertProject, UpsertUserProfile,
-    UserProfile, WorkItem, WorkQueueAgentOptIn, WorkQueueHandout, WorkQueueShift, is_expired,
+    AttachmentStorageUsage, BridgeError, BridgeResult, BridgeStore, Call, ChatSearchHit,
+    ChatSearchQuery, ClaimDispatch, ClaimDispatchOutcome, ClaimItem, CloseHandout,
+    CompleteDispatchRun, CreateApproval, CreateAttachment, CreateInvite, CreateItem,
+    CreateMilestone, CreateThread, CreateToken, CreatedInvite, CreatedToken,
+    DEFAULT_MAX_ATTACHMENT_STORAGE_BYTES, DEFAULT_TYPING_TTL_SECS, DEFAULT_WAITER_GRACE_SECS,
+    DecideApproval, DelegationGrant, DispatchControl, DispatchRouteFilter, DispatchRun,
+    DispatchRunFilter, ForumThread, HandOutTask, HubEvent, ItemFilter, MAX_TYPING_STATUS_LEN,
+    MAX_TYPING_TTL_SECS, MaskCredentials, Member, MemberRole, MemberWorkGrant, Message,
+    MessageReadEvent, MessageSource, Milestone, NotificationPreferences, Origin, ParticipantKind,
+    PostMessage, Project, ProjectChannel, ProjectDispatchSettings, ProjectDispatchSettingsPatch,
+    ProjectInvite, ProjectMembership, PushDevice, ReadMessagesFilter, RedeemInvite, RedeemedInvite,
+    RegisterAgent, RegisterPushDevice, ReleaseItem, ReleaseLock, ReleaseSeen, ReportNotStarted,
+    ResourceLock, ReviewQueueFilter, ReviewRecord, RunEvent, RunEventInput, SessionRoute,
+    SessionState, SetTyping, SteerMode, StoredAttachment, StoredUserAvatar, SubmitReview,
+    TaskSyncReport, TaskSyncState, ThreadFilter, ThreadFollow, TokenRecord, TypingIndicator,
+    UpdateDispatchRunWorkspace, UpdateFinding, UpdateItem, UpdateMilestone,
+    UpdateNotificationPreferences, UpdateThread, UpsertProject, UpsertUserProfile, UserProfile,
+    WorkItem, WorkQueueAgentOptIn, WorkQueueHandout, WorkQueueShift, is_expired,
     is_typed_by_person, mask_agent_text, masked, now_rfc3339, now_utc, rfc3339_after_secs_from,
 };
 use rusqlite::Connection;
@@ -37,7 +38,7 @@ use uuid::Uuid;
 use crate::helpers::{map_sqlite_err, storage_err};
 use crate::messages::Mentions;
 use crate::{
-    approvals, attachments, autopilots, claim_guards, delegation, dispatch, files, findings,
+    approvals, attachments, autopilots, calls, claim_guards, delegation, dispatch, files, findings,
     goal_checkins, goals, invites, items, locks, members, messages, milestones, not_started,
     notifications, origin, profiles, projects, releases, reviews, runs, schema, search, skills,
     task_sync, threads, tokens, verifications, work_queue,
@@ -311,6 +312,78 @@ impl SqliteStore {
 
 #[async_trait]
 impl BridgeStore for SqliteStore {
+    async fn start_call(
+        &self,
+        project_slug: &str,
+        title: &str,
+        started_by: &str,
+    ) -> BridgeResult<(Call, bool)> {
+        let (slug, title, by) = (
+            project_slug.to_string(),
+            title.to_string(),
+            started_by.to_string(),
+        );
+        let (call, new) = self
+            .with_conn(move |conn| calls::start_call(conn, &slug, &title, &by))
+            .await?;
+        if new {
+            self.emit(HubEvent::CallUpdated(call.clone()));
+        }
+        Ok((call, new))
+    }
+
+    async fn get_call(&self, id: &str) -> BridgeResult<Option<Call>> {
+        let id = id.to_string();
+        self.with_conn(move |conn| calls::get_call(conn, &id)).await
+    }
+
+    async fn list_calls(
+        &self,
+        project_slug: Option<&str>,
+        active_only: bool,
+        limit: u32,
+    ) -> BridgeResult<Vec<Call>> {
+        let slug = project_slug.map(str::to_string);
+        self.with_conn(move |conn| calls::list_calls(conn, slug.as_deref(), active_only, limit))
+            .await
+    }
+
+    async fn join_call(&self, id: &str, handle: &str, kind: ParticipantKind) -> BridgeResult<Call> {
+        let (id, handle) = (id.to_string(), handle.to_string());
+        let call = self
+            .with_conn(move |conn| calls::join_call(conn, &id, &handle, kind))
+            .await?;
+        self.emit(HubEvent::CallUpdated(call.clone()));
+        Ok(call)
+    }
+
+    async fn leave_call(
+        &self,
+        id: &str,
+        handle: &str,
+        kind: ParticipantKind,
+    ) -> BridgeResult<Call> {
+        let (id, handle) = (id.to_string(), handle.to_string());
+        let (call, changed) = self
+            .with_conn(move |conn| calls::leave_call(conn, &id, &handle, kind))
+            .await?;
+        if changed {
+            self.emit(HubEvent::CallUpdated(call.clone()));
+        }
+        Ok(call)
+    }
+
+    async fn end_call(&self, id: &str, ended_by: &str) -> BridgeResult<Call> {
+        let (id, by) = (id.to_string(), ended_by.to_string());
+        let (call, changed) = self
+            .with_conn(move |conn| calls::end_call(conn, &id, &by))
+            .await?;
+        if changed {
+            self.emit(HubEvent::CallUpdated(call.clone()));
+        }
+        Ok(call)
+    }
+
     async fn upsert_project(&self, input: UpsertProject) -> BridgeResult<Project> {
         let input = mask_agent_text(input);
         self.with_conn(move |conn| projects::upsert_project(conn, input))

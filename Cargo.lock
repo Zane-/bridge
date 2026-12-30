@@ -275,6 +275,7 @@ dependencies = [
  "clap",
  "futures-util",
  "hex",
+ "hmac",
  "include_dir",
  "jiff",
  "p256",

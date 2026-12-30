@@ -132,7 +132,7 @@ pub async fn stream_events(
     Ok(resp)
 }
 
-async fn wait_for_shutdown(mut rx: watch::Receiver<bool>) {
+pub(crate) async fn wait_for_shutdown(mut rx: watch::Receiver<bool>) {
     loop {
         if *rx.borrow() {
             return;

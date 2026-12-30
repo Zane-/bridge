@@ -794,6 +794,32 @@ CREATE TABLE IF NOT EXISTS user_profiles (
     avatar_version TEXT,
     updated_at TEXT NOT NULL
 );
+
+CREATE TABLE IF NOT EXISTS calls (
+    id TEXT PRIMARY KEY NOT NULL,
+    project_slug TEXT NOT NULL,
+    title TEXT NOT NULL DEFAULT '',
+    started_by TEXT NOT NULL,
+    started_at TEXT NOT NULL,
+    ended_at TEXT,
+    ended_by TEXT
+);
+
+-- A project has at most one running call.
+CREATE UNIQUE INDEX IF NOT EXISTS idx_calls_active_project
+    ON calls (project_slug) WHERE ended_at IS NULL;
+
+CREATE INDEX IF NOT EXISTS idx_calls_project_started
+    ON calls (project_slug, started_at DESC);
+
+CREATE TABLE IF NOT EXISTS call_participants (
+    call_id TEXT NOT NULL REFERENCES calls(id) ON DELETE CASCADE,
+    agent_id TEXT NOT NULL COLLATE NOCASE,
+    kind TEXT NOT NULL,
+    joined_at TEXT NOT NULL,
+    left_at TEXT,
+    PRIMARY KEY (call_id, kind, agent_id)
+);
 ";
 
 /// Configures `SQLite` pragmas and applies idempotent DDL + additive migrations.

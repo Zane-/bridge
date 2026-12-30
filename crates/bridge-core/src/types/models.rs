@@ -816,6 +816,8 @@ pub enum HubEvent {
     UserProfileUpdated(UserProfile),
     /// A project's metadata or custom icon changed.
     ProjectUpdated(Project),
+    /// A voice call started or ended, or someone joined or left it.
+    CallUpdated(crate::voice::Call),
 }
 
 impl HubEvent {
@@ -848,6 +850,7 @@ impl HubEvent {
             Self::DispatchControlUpdated(_) => "dispatch_control_updated",
             Self::UserProfileUpdated(_) => "user_profile_updated",
             Self::ProjectUpdated(_) => "project_updated",
+            Self::CallUpdated(_) => "call_updated",
         }
     }
 
@@ -875,6 +878,7 @@ impl HubEvent {
             Self::VerificationUpdated(run) => Some(run.project_slug.as_str()),
             Self::AutopilotUpdated(rule) => Some(rule.project_slug.as_str()),
             Self::ProjectUpdated(project) => Some(project.slug.as_str()),
+            Self::CallUpdated(call) => Some(call.project_slug.as_str()),
             Self::ReviewSubmitted(_)
             | Self::AgentUpdated(_)
             | Self::DispatchControlUpdated(_)

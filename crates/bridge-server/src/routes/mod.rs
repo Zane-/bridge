@@ -5,9 +5,10 @@ mod assign;
 mod attachments;
 mod autopilots;
 mod board;
+mod calls;
 mod dispatch;
 mod dispatch_config;
-mod events;
+pub(crate) mod events;
 mod files;
 mod findings;
 mod goals;
@@ -62,6 +63,7 @@ pub fn api_router() -> Router<AppState> {
         .merge(repos::routes())
         .merge(runs::routes())
         .merge(milestones::routes())
+        .merge(calls::routes())
         .merge(members::routes())
         .merge(me::routes())
         .merge(verifications::routes())

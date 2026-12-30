@@ -216,6 +216,48 @@ fn default_thread_category() -> String {
     DEFAULT_THREAD_CATEGORY.to_string()
 }
 
+/// Controls which replies in a [`ForumThread`] automatically wake dispatched agents.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ThreadWakeMode {
+    /// Wake agents only when explicitly `@mentioned` (or `@all`). Default.
+    #[default]
+    DirectMentions,
+    /// Wake allowed agents on every non-quiet message posted in this thread.
+    AllMessages,
+}
+
+impl ThreadWakeMode {
+    /// Canonical `snake_case` wire and SQLite representation.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::DirectMentions => "direct_mentions",
+            Self::AllMessages => "all_messages",
+        }
+    }
+}
+
+impl fmt::Display for ThreadWakeMode {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+impl std::str::FromStr for ThreadWakeMode {
+    type Err = crate::BridgeError;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "direct_mentions" | "mentions" | "" => Ok(Self::DirectMentions),
+            "all_messages" | "all" => Ok(Self::AllMessages),
+            other => Err(crate::BridgeError::InvalidInput(format!(
+                "invalid thread wake_mode '{other}' (expected 'direct_mentions' or 'all_messages')"
+            ))),
+        }
+    }
+}
+
 /// Project-organized forum discussion thread.
 ///
 /// Replies to a thread are stored as regular [`Message`]s on channel
@@ -248,6 +290,9 @@ pub struct ForumThread {
     /// RFC 3339 UTC timestamp when the thread was soft-archived, or `None` when active.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub archived_at: Option<String>,
+    /// Whether replies in this thread wake agents only on direct `@mentions` or on all messages.
+    #[serde(default)]
+    pub wake_mode: ThreadWakeMode,
     /// Categorization and search tags.
     #[serde(default)]
     pub tags: Vec<String>,
@@ -620,6 +665,9 @@ pub struct Message {
     /// Whether this message is pinned in its channel or thread.
     #[serde(default)]
     pub pinned: bool,
+    /// `true` when posted with `wake: false` so no agent is woken even in `all_messages` threads.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub quiet: bool,
     /// Read receipts from peers/humans who acknowledged this message, ordered by `read_at` ascending.
     #[serde(default)]
     pub reads: Vec<MessageRead>,

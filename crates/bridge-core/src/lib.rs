@@ -160,8 +160,8 @@ pub use types::{
     Priority, Project, ProjectChannel, ProjectDispatchSettings, ProjectInvite, ProjectMembership,
     PushDevice, RedeemInvite, ReleaseSeen, ResourceLock, ReviewFinding, ReviewRecord,
     ReviewVerdict, SearchHitKind, SearchScope, SessionRoute, SessionState, StoredAttachment,
-    StoredProjectIcon, StoredUserAvatar, ThreadFollow, TokenRecord, TypingIndicator, UserProfile,
-    WorkItem,
+    StoredProjectIcon, StoredUserAvatar, ThreadFollow, ThreadWakeMode, TokenRecord,
+    TypingIndicator, UserProfile, WorkItem,
 };
 pub use usage_limit::UsageLimit;
 pub use verify::{

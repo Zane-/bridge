@@ -72,6 +72,7 @@ fn push_classification_respects_all_preferences_and_deduplicates() {
         source: MessageSource::Mcp,
         external_ref: None,
         pinned: false,
+        quiet: false,
         reads: vec![],
         not_started: vec![],
         created_at: "2026-12-27T05:00:00Z".to_string(),

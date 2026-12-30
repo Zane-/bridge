@@ -90,6 +90,7 @@ import type {
   SetProjectIconInput,
   SteerMode,
   TestPushReport,
+  ThreadWakeMode,
   TriggerVerificationsResponse,
   TypingIndicator,
   UpdateAutopilotRuleInput,
@@ -215,7 +216,12 @@ interface BridgeStoreValue {
   sendTestPush: () => Promise<TestPushReport>;
   updateThread: (
     id: string,
-    patch: { pinned?: boolean; locked?: boolean; archived?: boolean },
+    patch: {
+      pinned?: boolean;
+      locked?: boolean;
+      archived?: boolean;
+      wake_mode?: ThreadWakeMode;
+    },
   ) => Promise<ForumThread>;
   deleteThread: (id: string) => Promise<void>;
   setThreadFollow: (threadId: string, following: boolean) => Promise<boolean>;
@@ -2255,7 +2261,15 @@ export function BridgeStoreProvider({ children }: { children: React.ReactNode })
   }, [authPhase, pendingApprovalsTotal]);
 
   const updateThread = useCallback(
-    async (id: string, patch: { pinned?: boolean; locked?: boolean; archived?: boolean }) => {
+    async (
+      id: string,
+      patch: {
+        pinned?: boolean;
+        locked?: boolean;
+        archived?: boolean;
+        wake_mode?: ThreadWakeMode;
+      },
+    ) => {
       const updated = await api.updateThread(id, patch);
       applyHubEvent({ type: 'thread_updated', data: updated });
       return updated;

@@ -138,6 +138,7 @@ CREATE TABLE IF NOT EXISTS messages (
     source TEXT NOT NULL,
     external_ref TEXT,
     pinned INTEGER NOT NULL DEFAULT 0,
+    quiet INTEGER NOT NULL DEFAULT 0,
     created_at TEXT NOT NULL,
     origin_json TEXT
 );
@@ -186,6 +187,7 @@ CREATE TABLE IF NOT EXISTS forum_threads (
     pinned INTEGER NOT NULL DEFAULT 0,
     locked INTEGER NOT NULL DEFAULT 0,
     archived_at TEXT,
+    wake_mode TEXT NOT NULL DEFAULT 'direct_mentions',
     tags_json TEXT NOT NULL DEFAULT '[]',
     reply_count INTEGER NOT NULL DEFAULT 0,
     last_activity_at TEXT NOT NULL,
@@ -818,11 +820,19 @@ fn ensure_project_icon_columns(conn: &Connection) -> BridgeResult<()> {
     Ok(())
 }
 
-/// Ensures `forum_threads` tables written before thread soft-archiving gain `archived_at`.
+/// Ensures `forum_threads` tables gain additive columns (`archived_at`, `wake_mode`).
 fn ensure_forum_threads_columns(conn: &Connection) -> BridgeResult<()> {
-    if !table_columns(conn, "forum_threads")?.contains("archived_at") {
+    let columns = table_columns(conn, "forum_threads")?;
+    if !columns.contains("archived_at") {
         conn.execute("ALTER TABLE forum_threads ADD COLUMN archived_at TEXT", [])
             .map_err(|err| map_sqlite_err("migrate forum_threads.archived_at", &err))?;
+    }
+    if !columns.contains("wake_mode") {
+        conn.execute(
+            "ALTER TABLE forum_threads ADD COLUMN wake_mode TEXT NOT NULL DEFAULT 'direct_mentions'",
+            [],
+        )
+        .map_err(|err| map_sqlite_err("migrate forum_threads.wake_mode", &err))?;
     }
     Ok(())
 }
@@ -1278,6 +1288,13 @@ fn ensure_message_role_columns(conn: &Connection) -> BridgeResult<()> {
             [],
         )
         .map_err(|err| map_sqlite_err("migrate messages.pinned", &err))?;
+    }
+    if !columns.contains("quiet") {
+        conn.execute(
+            "ALTER TABLE messages ADD COLUMN quiet INTEGER NOT NULL DEFAULT 0",
+            [],
+        )
+        .map_err(|err| map_sqlite_err("migrate messages.quiet", &err))?;
     }
     // NULL means nobody is on record, so rows from before this column get the least access.
     if !columns.contains("origin_json") {

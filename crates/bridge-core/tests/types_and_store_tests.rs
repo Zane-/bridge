@@ -205,6 +205,7 @@ fn sample_message() -> Message {
         source: MessageSource::Mcp,
         external_ref: Some("ext-7".to_string()),
         pinned: false,
+        quiet: false,
         reads: vec![],
         not_started: vec![],
         created_at: "2026-12-26T04:52:00.000Z".to_string(),
@@ -223,6 +224,7 @@ fn sample_thread() -> ForumThread {
         pinned: true,
         locked: false,
         archived_at: None,
+        wake_mode: bridge_core::ThreadWakeMode::DirectMentions,
         tags: vec!["forum".to_string(), "sqlite".to_string()],
         reply_count: 3,
         last_activity_at: "2026-12-26T05:05:00.000Z".to_string(),
@@ -600,6 +602,7 @@ fn project_context_and_forum_thread_defaults_and_dtos() {
         pinned: Some(false),
         locked: Some(true),
         archived: Some(true),
+        wake_mode: Some(bridge_core::ThreadWakeMode::AllMessages),
     };
     assert_eq!(
         serde_json::from_str::<UpdateThread>(&serde_json::to_string(&update_full).unwrap())

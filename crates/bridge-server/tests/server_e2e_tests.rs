@@ -1694,3 +1694,82 @@ async fn project_icon_mcp_tool_attachment_and_removal() {
         StatusCode::NOT_FOUND
     );
 }
+
+#[tokio::test]
+async fn thread_wake_mode_defaults_to_direct_mentions_and_is_admin_controlled() {
+    let srv = TestServer::spawn(AuthConfig::fail_closed(), vec![])
+        .await
+        .unwrap();
+    let (_, admin_tok) = srv
+        .mint_token("admin-user", AgentRole::Admin)
+        .await
+        .unwrap();
+    let (_, agent_tok) = srv
+        .mint_token("worker-bot", AgentRole::Agent)
+        .await
+        .unwrap();
+
+    srv.post_expect_json(
+        "/api/projects",
+        Some(&admin_tok),
+        json!({ "slug": "acme", "name": "Acme" }),
+        StatusCode::OK,
+    )
+    .await
+    .unwrap();
+
+    let created = srv
+        .post_expect_json(
+            "/api/threads",
+            Some(&admin_tok),
+            json!({ "project_slug": "acme", "title": "Group sync", "body": "Let's plan" }),
+            StatusCode::CREATED,
+        )
+        .await
+        .unwrap();
+    let tid = created["id"].as_str().unwrap();
+    assert_eq!(created["wake_mode"], "direct_mentions");
+
+    // Non-admin agent cannot flip wake_mode.
+    assert_eq!(
+        srv.patch_status(
+            &format!("/api/threads/{tid}"),
+            Some(&agent_tok),
+            json!({ "wake_mode": "all_messages" }),
+        )
+        .await
+        .unwrap(),
+        StatusCode::FORBIDDEN
+    );
+
+    // Admin can toggle to all_messages and back to direct_mentions.
+    let all_resp = srv
+        .patch_json(
+            &format!("/api/threads/{tid}"),
+            Some(&admin_tok),
+            json!({ "wake_mode": "all_messages" }),
+        )
+        .await
+        .unwrap();
+    assert_eq!(all_resp.status(), StatusCode::OK);
+    let all_json: Value = all_resp.json().await.unwrap();
+    assert_eq!(all_json["wake_mode"], "all_messages");
+
+    let fetched = srv
+        .get_json(&format!("/api/threads/{tid}"), Some(&admin_tok))
+        .await
+        .unwrap();
+    assert_eq!(fetched["thread"]["wake_mode"], "all_messages");
+
+    let back_resp = srv
+        .patch_json(
+            &format!("/api/threads/{tid}"),
+            Some(&admin_tok),
+            json!({ "wake_mode": "direct_mentions" }),
+        )
+        .await
+        .unwrap();
+    assert_eq!(back_resp.status(), StatusCode::OK);
+    let back_json: Value = back_resp.json().await.unwrap();
+    assert_eq!(back_json["wake_mode"], "direct_mentions");
+}

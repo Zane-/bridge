@@ -152,6 +152,8 @@ export interface GithubRepoOptionsResponse {
   licenses: GithubLicenseOption[];
 }
 
+export type ThreadWakeMode = 'direct_mentions' | 'all_messages';
+
 export interface ForumThread {
   id: string;
   project_slug: string;
@@ -163,6 +165,7 @@ export interface ForumThread {
   pinned: boolean;
   locked: boolean;
   archived_at?: string | null;
+  wake_mode?: ThreadWakeMode;
   tags: string[];
   reply_count: number;
   last_activity_at: string;

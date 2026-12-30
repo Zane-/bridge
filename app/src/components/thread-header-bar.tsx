@@ -23,7 +23,7 @@ import {
   type ThreadSearchMatch,
 } from '@/lib/fuzzy-search';
 import { MIN_TOUCH_TARGET, radius, spacing, typography, useAppTheme } from '@/theme';
-import type { ConnectionState, ForumThread } from '@/types/bridge';
+import type { ConnectionState, ForumThread, ThreadWakeMode } from '@/types/bridge';
 
 export interface ThreadHeaderBarProps {
   topInset: number;
@@ -37,7 +37,9 @@ export interface ThreadHeaderBarProps {
   getSearchCandidates?: () => ThreadSearchCandidate[];
   searchVersion?: number;
   canWrite?: boolean;
+  canManageWakeMode?: boolean;
   canDelete?: boolean;
+  updatingWakeMode?: boolean;
   togglingArchive?: boolean;
   deletingThread?: boolean;
   onBack: () => void;
@@ -45,6 +47,7 @@ export interface ThreadHeaderBarProps {
   onToggleFollow: () => void;
   onTogglePin: () => void;
   onToggleLock: () => void;
+  onSetWakeMode?: (mode: ThreadWakeMode) => void;
   onToggleArchive?: () => void;
   onDeleteThread?: () => void;
   onScrollToTop: () => void;
@@ -159,7 +162,9 @@ export const ThreadHeaderBar = React.memo(function ThreadHeaderBar({
   getSearchCandidates,
   searchVersion = 0,
   canWrite = true,
+  canManageWakeMode = false,
   canDelete = false,
+  updatingWakeMode = false,
   togglingArchive = false,
   deletingThread = false,
   onBack,
@@ -167,6 +172,7 @@ export const ThreadHeaderBar = React.memo(function ThreadHeaderBar({
   onToggleFollow,
   onTogglePin,
   onToggleLock,
+  onSetWakeMode,
   onToggleArchive,
   onDeleteThread,
   onScrollToTop,
@@ -761,6 +767,84 @@ export const ThreadHeaderBar = React.memo(function ThreadHeaderBar({
                     busy={togglingFollow}
                     onPress={() => runMenuAction(onToggleFollow)}
                   />
+                  {canManageWakeMode && onSetWakeMode ? (
+                    <>
+                      <View
+                        style={{
+                          height: 1,
+                          backgroundColor: colors.borderSubtle,
+                          marginVertical: 4,
+                        }}
+                      />
+                      <View
+                        style={{
+                          flexDirection: 'row',
+                          alignItems: 'center',
+                          justifyContent: 'space-between',
+                          paddingHorizontal: spacing.md,
+                          paddingTop: 4,
+                          paddingBottom: 2,
+                        }}
+                      >
+                        <Text
+                          style={[
+                            typography.caption,
+                            {
+                              color: colors.textMuted,
+                              fontWeight: '700',
+                              letterSpacing: 0.6,
+                              fontSize: 11,
+                            },
+                          ]}
+                        >
+                          AGENT WAKE
+                        </Text>
+                        {updatingWakeMode ? (
+                          <BridgeLoader size="xs" tone="accent" accessibilityLabel="Saving wake mode" />
+                        ) : null}
+                      </View>
+                      <OverflowMenuRow
+                        icon={
+                          (thread.wake_mode ?? 'direct_mentions') === 'direct_mentions'
+                            ? 'check'
+                            : 'message'
+                        }
+                        label="Direct mentions only"
+                        subtitle="Wake agents only on @mentions"
+                        active={(thread.wake_mode ?? 'direct_mentions') === 'direct_mentions'}
+                        busy={updatingWakeMode}
+                        onPress={() => {
+                          if ((thread.wake_mode ?? 'direct_mentions') !== 'direct_mentions') {
+                            runMenuAction(() => onSetWakeMode('direct_mentions'));
+                          } else {
+                            setMenuOpen(false);
+                          }
+                        }}
+                      />
+                      <OverflowMenuRow
+                        icon={thread.wake_mode === 'all_messages' ? 'check' : 'broadcast'}
+                        label="All messages"
+                        subtitle="Wake agents on every reply here"
+                        active={thread.wake_mode === 'all_messages'}
+                        tone={thread.wake_mode === 'all_messages' ? 'accent' : 'default'}
+                        busy={updatingWakeMode}
+                        onPress={() => {
+                          if (thread.wake_mode !== 'all_messages') {
+                            runMenuAction(() => onSetWakeMode('all_messages'));
+                          } else {
+                            setMenuOpen(false);
+                          }
+                        }}
+                      />
+                      <View
+                        style={{
+                          height: 1,
+                          backgroundColor: colors.borderSubtle,
+                          marginVertical: 4,
+                        }}
+                      />
+                    </>
+                  ) : null}
                   <OverflowMenuRow
                     icon="clipboard"
                     label={copyingHandoff ? 'Copying handoff…' : 'Copy handoff'}

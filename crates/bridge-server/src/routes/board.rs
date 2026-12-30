@@ -716,6 +716,9 @@ pub async fn update_thread(
 ) -> ApiResult<Json<ForumThread>> {
     let caller = extract_caller(caller_ext)?;
     require_write(&caller)?;
+    if patch.wake_mode.is_some() && caller.role != AgentRole::Admin {
+        return Err(ApiError(BridgeError::Forbidden));
+    }
     if patch.title.is_some() || patch.body.is_some() {
         let existing = state.store.get_thread(id.trim()).await?;
         if caller.role != AgentRole::Admin

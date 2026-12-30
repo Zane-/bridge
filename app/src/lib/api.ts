@@ -88,6 +88,7 @@ import type {
   SetProjectIconInput,
   SteerMode,
   TestPushReport,
+  ThreadWakeMode,
   UpdateProjectSkillInput,
   TaskSyncStatus,
   ThreadDetailResponse,
@@ -484,6 +485,7 @@ export function createBridgeApi(config: ApiClientConfig) {
         pinned?: boolean;
         locked?: boolean;
         archived?: boolean;
+        wake_mode?: ThreadWakeMode;
       },
     ) => request<ForumThread>('PATCH', `/api/threads/${encodeURIComponent(id)}`, patch),
 

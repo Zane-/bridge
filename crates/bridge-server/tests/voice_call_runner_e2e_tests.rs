@@ -1,0 +1,312 @@
+//! The dispatcher in a call: it starts a session for an invited agent, feeds it what was said and
+//! has the reply spoken. A shell script stands in for `claude`.
+
+#![cfg(unix)]
+
+mod common;
+
+use std::collections::BTreeMap;
+use std::os::unix::fs::PermissionsExt;
+use std::path::Path;
+use std::sync::Arc;
+use std::time::Duration;
+
+use anyhow::{Context, Result, ensure};
+use bridge_core::{AgentRole, RegisterAgent, SpeechCommand, VoiceConfig};
+use bridge_dispatch::{DispatchConfig, DispatcherRunner, RunOptions};
+use bridge_server::AuthConfig;
+use bridge_server::voice::VoiceRuntime;
+use common::TestServer;
+use reqwest::{Method, StatusCode};
+use serde_json::{Value, json};
+use tokio::sync::{broadcast, watch};
+use tokio::time::timeout;
+
+const WAIT: Duration = Duration::from_secs(30);
+
+/// Keeps its process id and every turn it is given, and answers each the same way.
+const FAKE_CLAUDE: &str = r#"#!/bin/sh
+echo $$ > pid
+printf '%s\n' '{"type":"system","subtype":"init","tools":["Read","Grep","Glob"]}'
+while IFS= read -r line; do
+  printf '%s\n' "$line" >> turns.jsonl
+  printf '%s\n' '{"type":"result","is_error":false,"result":"The build is green."}'
+done
+"#;
+
+async fn send(
+    server: &TestServer,
+    method: Method,
+    path: &str,
+    token: &str,
+    body: Value,
+) -> Result<(StatusCode, Value)> {
+    let response = server
+        .client
+        .request(method, server.url(path))
+        .bearer_auth(token)
+        .json(&body)
+        .send()
+        .await?;
+    let status = response.status();
+    let value = serde_json::from_str(&response.text().await?).unwrap_or(Value::Null);
+    Ok((status, value))
+}
+
+struct Call {
+    server: TestServer,
+    worker: String,
+    person: String,
+    agent: String,
+    id: String,
+}
+
+/// A running call in `alpha` with `builder-mac` invited to it.
+async fn call_with_an_agent() -> Result<Call> {
+    let config = VoiceConfig {
+        enabled: true,
+        livekit_url: Some("ws://127.0.0.1:1".to_string()),
+        ..VoiceConfig::default()
+    };
+    let worker = "w".repeat(40);
+    let token = worker.clone();
+    let voice = VoiceRuntime::from_config(&config, move |name| {
+        Some(if name.contains("WORKER") {
+            token.clone()
+        } else {
+            format!("{name}-{}", "x".repeat(32))
+        })
+    })
+    .map_err(anyhow::Error::msg)?
+    .context("voice is off")?;
+    let server = TestServer::spawn_with(AuthConfig::fail_closed(), Vec::new(), |state| {
+        state.with_voice(Some(Arc::new(voice)))
+    })
+    .await?;
+    let (_, person) = server.mint_token("owner", AgentRole::Admin).await?;
+    let (_, agent) = server.mint_token("builder-mac", AgentRole::Agent).await?;
+    server
+        .store
+        .register_agent(RegisterAgent {
+            agent_id: "builder-mac".to_string(),
+            display_name: "Builder".to_string(),
+            model: String::new(),
+            environment: String::new(),
+            capabilities: Vec::new(),
+            avatar_url: None,
+        })
+        .await?;
+    let post = |path: &'static str, body: Value| send(&server, Method::POST, path, &person, body);
+    let (status, body) = post("/api/projects", json!({ "slug": "alpha", "name": "alpha" })).await?;
+    ensure!(status.is_success(), "{status}: {body}");
+    let (status, call) = post("/api/projects/alpha/calls", json!({})).await?;
+    ensure!(status == StatusCode::CREATED, "{status}: {call}");
+    let id = call["id"].as_str().context("no call id")?.to_string();
+    let join = format!("/api/calls/{id}/join");
+    let (status, body) = send(&server, Method::POST, &join, &person, json!({})).await?;
+    ensure!(status == StatusCode::OK, "{status}: {body}");
+    let (status, body) = send(
+        &server,
+        Method::POST,
+        &format!("/api/calls/{id}/agents"),
+        &person,
+        json!({ "agent_id": "builder-mac" }),
+    )
+    .await?;
+    ensure!(status == StatusCode::OK, "{status}: {body}");
+    Ok(Call {
+        server,
+        worker,
+        person,
+        agent,
+        id,
+    })
+}
+
+impl Call {
+    /// What the voice worker posts when a person says something.
+    async fn hear(&self, utterance: &str, text: &str) -> Result<()> {
+        let (status, body) = send(
+            &self.server,
+            Method::POST,
+            &format!("/api/voice/worker/calls/{}/transcript", self.id),
+            &self.worker,
+            json!({
+                "identity": "user:owner",
+                "utterance_id": utterance,
+                "text": text,
+                "final": true,
+                // Well after the agent joined.
+                "started_at_ms": 600_000,
+            }),
+        )
+        .await?;
+        ensure!(status == StatusCode::NO_CONTENT, "{status}: {body}");
+        Ok(())
+    }
+
+    async fn pause(&self, paused: bool) -> Result<()> {
+        let body = json!({ "paused": paused });
+        let path = "/api/dispatch/pause";
+        let (status, body) = send(&self.server, Method::POST, path, &self.person, body).await?;
+        ensure!(status == StatusCode::OK, "{status}: {body}");
+        Ok(())
+    }
+
+    fn dispatcher(&self, dir: &Path) -> Result<DispatcherRunner> {
+        let claude = dir.join("claude");
+        std::fs::write(&claude, FAKE_CLAUDE)?;
+        std::fs::set_permissions(&claude, std::fs::Permissions::from_mode(0o755))?;
+        let config: DispatchConfig = serde_json::from_value(json!({
+            "enabled": true,
+            "hub_url": self.server.base_url,
+            "projects": { "alpha": { "enabled": true, "cwd": dir } },
+            "agents": [{
+                "agent_id": "builder-mac",
+                "runtime": "claude",
+                "enabled": true,
+                "binary": claude,
+                "allowed_projects": ["alpha"],
+                "daily_turn_cap": 0,
+            }],
+        }))?;
+        Ok(DispatcherRunner::with_tokens_and_drivers(
+            config,
+            &self.person,
+            &BTreeMap::from([("builder-mac".to_string(), self.agent.clone())]),
+            &BTreeMap::new(),
+            false,
+        )?
+        .with_worktree_root(dir.join("worktrees")))
+    }
+}
+
+async fn spoken(speech: &mut broadcast::Receiver<SpeechCommand>) -> Result<(String, String)> {
+    match timeout(WAIT, speech.recv()).await?? {
+        SpeechCommand::Speak(speech) => Ok((speech.agent_id, speech.text)),
+        other @ SpeechCommand::Stop { .. } => anyhow::bail!("expected speech, got {other:?}"),
+    }
+}
+
+#[tokio::test]
+async fn an_invited_agent_answers_when_it_is_named() -> Result<()> {
+    let call = call_with_an_agent().await?;
+    let dir = std::env::temp_dir().join(format!("bridge-call-runner-{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir_all(&dir)?;
+    let mut speech = call.server.store.subscribe_speech();
+    let runner = call.dispatcher(&dir)?;
+    let (stop, stopped) = watch::channel(false);
+    let running = tokio::spawn(async move {
+        runner
+            .run_until_shutdown(RunOptions::default(), stopped)
+            .await
+    });
+
+    call.hear("u1", "Let us look at the release.").await?;
+    call.hear("u2", "Builder, is the build green?").await?;
+    assert_eq!(
+        spoken(&mut speech).await?,
+        ("builder-mac".to_string(), "The build is green.".to_string())
+    );
+
+    let turns = std::fs::read_to_string(dir.join("turns.jsonl"))?;
+    let turns: Vec<&str> = turns.lines().collect();
+    assert_eq!(turns.len(), 1, "only the line naming it starts a turn");
+    let turn: Value = serde_json::from_str(turns[0])?;
+    let prompt = turn["message"]["content"]
+        .as_str()
+        .context("no prompt in the turn")?;
+    // It hears what came before it was named, with who said it.
+    for said in [
+        "Let us look at the release.",
+        "Builder, is the build green?",
+    ] {
+        let line = prompt
+            .lines()
+            .find(|line| line.contains(said))
+            .with_context(|| format!("'{said}' is not in {prompt}"))?;
+        let line: Value = serde_json::from_str(line)?;
+        assert_eq!(line["speaker"], "owner");
+        assert_eq!(line["role"], "person");
+    }
+
+    // Paused, it hears but does not answer. Resumed, it is told what it missed.
+    call.pause(true).await?;
+    call.hear("u3", "Builder, and the tests?").await?;
+    assert!(
+        timeout(Duration::from_secs(2), speech.recv())
+            .await
+            .is_err(),
+        "a paused dispatcher answered"
+    );
+    call.pause(false).await?;
+    call.hear("u4", "Builder?").await?;
+    spoken(&mut speech).await?;
+    let turns = std::fs::read_to_string(dir.join("turns.jsonl"))?;
+    let second = turns.lines().nth(1).context("no second turn")?;
+    assert!(second.contains("and the tests?"), "{second}");
+
+    // Ending the call ends the process.
+    let pid = std::fs::read_to_string(dir.join("pid"))?.trim().to_string();
+    assert!(alive(&pid)?, "the session is not running");
+    let end = format!("/api/calls/{}/end", call.id);
+    let (status, body) = send(&call.server, Method::POST, &end, &call.person, json!({})).await?;
+    ensure!(status == StatusCode::OK, "{status}: {body}");
+    timeout(WAIT, async {
+        while alive(&pid)? {
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        anyhow::Ok(())
+    })
+    .await??;
+
+    stop.send(true)?;
+    timeout(WAIT, running).await???;
+    std::fs::remove_dir_all(&dir)?;
+    Ok(())
+}
+
+fn alive(pid: &str) -> Result<bool> {
+    Ok(std::process::Command::new("/bin/kill")
+        .args(["-0", pid])
+        .stderr(std::process::Stdio::null())
+        .status()?
+        .success())
+}
+
+#[tokio::test]
+async fn only_an_invited_agents_own_token_speaks_for_it() -> Result<()> {
+    let call = call_with_an_agent().await?;
+    let path = format!("/api/calls/{}/speech", call.id);
+    let say = |token| {
+        send(
+            &call.server,
+            Method::POST,
+            &path,
+            token,
+            json!({ "text": "hi" }),
+        )
+    };
+    // The owner is in no call as an agent.
+    assert_eq!(say(&call.person).await?.0, StatusCode::FORBIDDEN);
+    let (status, body) = send(
+        &call.server,
+        Method::POST,
+        &format!("/api/calls/{}/session", call.id),
+        &call.agent,
+        json!({}),
+    )
+    .await?;
+    ensure!(status == StatusCode::OK, "{status}: {body}");
+    let session = body["token"].as_str().context("no token")?.to_string();
+    // A call session only reads.
+    let status = say(&session).await?.0;
+    assert!(
+        status == StatusCode::UNAUTHORIZED || status == StatusCode::FORBIDDEN,
+        "{status}"
+    );
+    let (status, body) = say(&call.agent).await?;
+    assert_eq!(status, StatusCode::ACCEPTED, "{body}");
+    assert_eq!(body["agent_id"], "builder-mac");
+    Ok(())
+}

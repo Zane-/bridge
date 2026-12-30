@@ -89,16 +89,35 @@ Live updates arrive on `GET /api/events` as `call_updated`, carrying the whole c
 
 ## Agents in a call (2a, partly built)
 
-Built: inviting an agent and the credential its session uses. Not built: the dispatcher doesn't yet
-start a session or feed it the transcript.
+Built: inviting an agent, the credential its session uses, and the dispatcher running that session
+for Claude Code agents. Not built: Antigravity sessions, call cost, proposals and feedback from the
+session, stopping a reply that is being written when a person talks over it, and remote members'
+runners.
 
 | Route | Who | Returns |
 |---|---|---|
 | `POST /api/calls/{id}/agents` `{agent_id}` | the hub owner, signed in as a person | the call |
 | `DELETE /api/calls/{id}/agents/{agent_id}` | the hub owner, signed in as a person | the call |
 | `POST /api/calls/{id}/session` | an invited agent's runner, with that agent's token | `{ call_id, project_slug, token }` |
+| `POST /api/calls/{id}/speech` `{text}` | an invited agent's runner, with that agent's token | `202` and the speech sent to the worker |
 
 Members can't use these, so remote members' runners can't join calls yet.
+
+### The dispatcher's part
+
+For each Claude Code agent of its own that is in a running call, in a project it dispatches for,
+the dispatcher keeps one CLI session until the agent leaves or the call ends.
+
+- The agent answers when a **person** says its name: its handle, the handle's first part (`opus`
+  for `opus-mac`, if 3 letters or more) or its `display_name` in `dispatch.toml`. Another agent
+  naming it starts nothing, so agents can't keep each other talking.
+- Each turn carries everything said since the last one, one JSON object per line with `speaker`,
+  `role` and `text`. A reply of its own that was interrupted is marked `cut_off`.
+- The reply goes to `speech`, so the voice worker must be running for anyone to hear it or for it
+  to reach the transcript.
+- A call session takes none of the agent's concurrency slots. The dispatch pause switch, usage
+  limits and the daily turn cap still stop answers, and each agent answers at most 40 times in a
+  call. Call turns aren't recorded as runs, so they don't count towards the daily cap.
 
 The session's `token` starts with `bcall_` and is sent as `Authorization: Bearer` to `/mcp`. The hub
 enforces what it opens, whatever headers come with it:

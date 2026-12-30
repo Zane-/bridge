@@ -85,6 +85,7 @@ import type {
   SessionResponse,
   SessionRoute,
   SessionState,
+  SetProjectIconInput,
   SteerMode,
   TestPushReport,
   UpdateProjectSkillInput,
@@ -717,6 +718,9 @@ export function createBridgeApi(config: ApiClientConfig) {
 
     upsertProject: (payload: UpsertProjectInput) =>
       request<Project>('POST', '/api/projects', payload),
+
+    setProjectIcon: (slug: string, payload: SetProjectIconInput) =>
+      request<Project>('PUT', `/api/projects/${encodeURIComponent(slug)}/icon`, payload),
 
     getGithubRepoOptions: () =>
       request<GithubRepoOptionsResponse>('GET', '/api/projects/github-repo/options'),

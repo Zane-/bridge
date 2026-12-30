@@ -4,12 +4,13 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use axum::Json;
 use axum::extract::{Extension, Path, Query, State};
-use axum::http::{HeaderMap, StatusCode, header};
+use axum::http::{HeaderMap, HeaderValue, StatusCode, header};
+use axum::response::{IntoResponse, Response};
 use bridge_core::{
     AgentPresence, AgentRole, ApprovalFilter, ApprovalState, BridgeError, CreateToken,
-    CreatedToken, DispatchRunFilter, MemberRole, Project, ReadMessagesFilter, RegisterAgent,
-    ThreadFilter, TokenRecord, UpsertProject, redact_webhook_url, validate_discord_webhook_url,
-    validate_http_url,
+    CreatedToken, DISPATCHED_SESSION_HEADER, DispatchRunFilter, MAX_PROJECT_ICON_BYTES, MemberRole,
+    Project, ReadMessagesFilter, RegisterAgent, ThreadFilter, TokenRecord, UpsertProject,
+    redact_webhook_url, validate_discord_webhook_url, validate_http_url,
 };
 use bridge_mcp::{
     McpCaller, ProjectReach, authorize_project_codepaths, authorize_project_default_branch,
@@ -22,7 +23,9 @@ use crate::auth::{require_admin, require_write};
 use crate::error::{ApiError, ApiResult};
 use crate::hooks::BridgesStatusResponse;
 use crate::review_summary::ReviewSummary;
+use crate::routes::attachments::decode_base64_payload;
 use crate::routes::dispatch::hide_admin_settings;
+use crate::routes::dispatch_config::{enroll_new_project_in_dispatch, resolve_local_checkout_dir};
 use crate::routes::telemetry::{
     TelemetrySignals, compute_agent_telemetry_with_loaded, load_signals,
 };
@@ -474,10 +477,13 @@ pub async fn list_projects(
 pub async fn upsert_project(
     State(state): State<AppState>,
     caller_ext: Option<Extension<McpCaller>>,
+    headers: HeaderMap,
     Json(mut input): Json<UpsertProject>,
 ) -> ApiResult<Json<Project>> {
     let caller = extract_caller(caller_ext)?;
     require_write(&caller)?;
+
+    let is_new_project = state.store.get_project(input.slug.trim()).await?.is_none();
 
     if let Some(raw_webhook) = input.discord_webhook_url.take() {
         let trimmed = raw_webhook.trim();
@@ -527,6 +533,18 @@ pub async fn upsert_project(
     .await?;
 
     let project = redact_project(state.store.upsert_project(input).await?);
+    if is_new_project
+        && caller.role == AgentRole::Admin
+        && !headers.contains_key(DISPATCHED_SESSION_HEADER)
+        && let Some(cwd) = resolve_local_checkout_dir(&project.slug, &project.codepaths)
+        && let Err(err) = enroll_new_project_in_dispatch(&state, &project.slug, &cwd).await
+    {
+        tracing::warn!(
+            slug = %project.slug,
+            error = %err,
+            "auto-enrolling newly created project in dispatch.toml failed"
+        );
+    }
     Ok(Json(project))
 }
 
@@ -544,6 +562,99 @@ pub async fn get_project(
         .map(redact_project)
         .ok_or_else(|| ApiError::not_found(format!("project '{slug}'")))?;
     Ok(Json(project))
+}
+
+#[derive(Debug, Deserialize)]
+pub struct SetProjectIconRequest {
+    #[serde(default)]
+    icon_base64: Option<String>,
+    #[serde(default)]
+    attachment_id: Option<String>,
+    #[serde(default)]
+    remove_icon: Option<bool>,
+}
+
+/// `GET /api/projects/{slug}/icon` streams the stored raster icon for a project.
+pub async fn get_project_icon(
+    State(state): State<AppState>,
+    caller_ext: Option<Extension<McpCaller>>,
+    Path(slug): Path<String>,
+) -> ApiResult<Response> {
+    let _caller = extract_caller(caller_ext)?;
+    let Some(stored) = state.store.get_project_icon(slug.trim()).await? else {
+        return Err(ApiError::not_found(format!("icon for project '{slug}'")));
+    };
+    let mut resp = Response::new(axum::body::Body::from(stored.data));
+    *resp.status_mut() = StatusCode::OK;
+    let headers = resp.headers_mut();
+    let content_type = HeaderValue::from_str(&stored.content_type)
+        .unwrap_or_else(|_| HeaderValue::from_static("application/octet-stream"));
+    headers.insert(header::CONTENT_TYPE, content_type);
+    headers.insert(
+        header::X_CONTENT_TYPE_OPTIONS,
+        HeaderValue::from_static("nosniff"),
+    );
+    headers.insert(
+        header::CONTENT_SECURITY_POLICY,
+        HeaderValue::from_static("sandbox; default-src 'none'"),
+    );
+    headers.insert(
+        header::CACHE_CONTROL,
+        HeaderValue::from_static("private, max-age=31536000, immutable"),
+    );
+    Ok(resp.into_response())
+}
+
+/// `PUT /api/projects/{slug}/icon` sets or clears a project's custom icon (owner/hub agents).
+pub async fn set_project_icon(
+    State(state): State<AppState>,
+    caller_ext: Option<Extension<McpCaller>>,
+    Path(slug): Path<String>,
+    Json(body): Json<SetProjectIconRequest>,
+) -> ApiResult<Json<Project>> {
+    let caller = extract_caller(caller_ext)?;
+    require_write(&caller)?;
+    let slug = slug.trim();
+
+    let icon_bytes = if body.remove_icon == Some(true) {
+        None
+    } else if let Some(raw_b64) = body
+        .icon_base64
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        let (_mime, bytes) = decode_base64_payload(raw_b64, MAX_PROJECT_ICON_BYTES)?;
+        Some(bytes)
+    } else if let Some(att_raw) = body
+        .attachment_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        let att_id = att_raw
+            .split(['?', '#'])
+            .next()
+            .unwrap_or(att_raw)
+            .rsplit_once("/api/attachments/")
+            .map_or(att_raw, |(_, tail)| tail)
+            .trim_matches('/');
+        let stored = state.store.get_attachment(att_id).await?;
+        if !stored.meta.project_slug.eq_ignore_ascii_case(slug) {
+            return Err(ApiError(BridgeError::InvalidInput(format!(
+                "attachment '{att_id}' belongs to project '{}', not '{slug}'",
+                stored.meta.project_slug
+            ))));
+        }
+        Some(stored.data)
+    } else {
+        return Err(ApiError(BridgeError::InvalidInput(
+            "provide icon_base64, attachment_id, or remove_icon=true".to_string(),
+        )));
+    };
+
+    let updated = redact_project(state.store.set_project_icon(slug, icon_bytes).await?);
+    Ok(Json(updated))
 }
 
 /// `GET /api/agents`

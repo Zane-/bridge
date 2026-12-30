@@ -35,12 +35,13 @@ pub use work::{
     authorize_project_codepaths, authorize_project_default_branch, authorize_project_repo,
 };
 
-/// All supported MCP tool names in deterministic order (48 tools).
-pub const TOOL_NAMES: [&str; 48] = [
+/// All supported MCP tool names in deterministic order (49 tools).
+pub const TOOL_NAMES: [&str; 49] = [
     "bridge_register",
     "bridge_who",
     "bridge_project_upsert",
     "bridge_project_get",
+    "bridge_project_icon_set",
     "bridge_item_create",
     "bridge_item_update",
     "bridge_item_list",
@@ -94,6 +95,7 @@ pub fn is_mutating_tool(tool_name: &str) -> bool {
         tool_name,
         "bridge_register"
             | "bridge_project_upsert"
+            | "bridge_project_icon_set"
             | "bridge_item_create"
             | "bridge_item_update"
             | "bridge_claim"
@@ -143,6 +145,7 @@ pub fn is_dispatched_session_tool_for_profile(tool_name: &str, profile: Permissi
         PermissionProfile::WorktreeEdit => matches!(
             tool_name,
             "bridge_item_create"
+                | "bridge_project_icon_set"
                 | "bridge_item_update"
                 | "bridge_claim"
                 | "bridge_release"
@@ -290,6 +293,7 @@ async fn invoke_json_tool(
         "bridge_who" => work::handle_who(state, caller, raw_args).await,
         "bridge_project_upsert" => work::handle_project_upsert(state, caller, raw_args).await,
         "bridge_project_get" => forum::handle_project_get(state, raw_args).await,
+        "bridge_project_icon_set" => work::handle_project_icon_set(state, raw_args).await,
         "bridge_item_create" => work::handle_item_create(state, caller, raw_args).await,
         "bridge_item_update" => work::handle_item_update(state, caller, raw_args).await,
         "bridge_item_list" => work::handle_item_list(state, caller, raw_args).await,

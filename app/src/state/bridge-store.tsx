@@ -87,6 +87,7 @@ import type {
   RunEvent,
   SendMessageToResponse,
   SessionRoute,
+  SetProjectIconInput,
   SteerMode,
   TestPushReport,
   TriggerVerificationsResponse,
@@ -228,6 +229,7 @@ interface BridgeStoreValue {
   cancelApproval: (id: string) => Promise<ApprovalRequest>;
   syncGitHub: (projectSlug?: string) => Promise<void>;
   upsertProject: (payload: UpsertProjectInput) => Promise<Project>;
+  setProjectIcon: (slug: string, payload: SetProjectIconInput) => Promise<Project>;
   getGithubRepoOptions: () => Promise<GithubRepoOptionsResponse>;
   createProjectWithGithubRepo: (
     payload: CreateGithubRepoProjectInput,
@@ -412,6 +414,7 @@ interface BridgeMediaValue {
   caller: CallerInfo | null;
   agentProfilesById: Map<string, AgentPresence>;
   humanMembersById: Map<string, ProjectMemberProfile>;
+  projectIconUrlBySlug: Map<string, string>;
   setQuickRef: (target: QuickRefTarget) => void;
   openFileAttachment: (target: OpenedFileAttachment) => void;
   copyText: (text: string, label?: string) => Promise<void>;
@@ -1550,6 +1553,12 @@ export function BridgeStoreProvider({ children }: { children: React.ReactNode })
           }
           break;
         }
+        case 'project_updated': {
+          const updated = event.data;
+          if (!updated?.slug) return;
+          setProjects((prev) => upsertByKey(prev, updated, (p) => p.slug.toLowerCase()));
+          break;
+        }
         case 'user_profile_updated': {
           const profile = event.data;
           if (!profile?.handle) return;
@@ -2301,6 +2310,21 @@ export function BridgeStoreProvider({ children }: { children: React.ReactNode })
     [api, showToast],
   );
 
+  const setProjectIconAction = useCallback(
+    async (slug: string, payload: SetProjectIconInput) => {
+      const updated = await api.setProjectIcon(slug, payload);
+      setProjects((prev) => upsertByKey(prev, updated, (p) => p.slug.toLowerCase()));
+      showToast(
+        payload.remove_icon
+          ? `Removed custom icon for "${updated.name}"`
+          : `Updated icon for "${updated.name}"`,
+        'success',
+      );
+      return updated;
+    },
+    [api, showToast],
+  );
+
   const getGithubRepoOptionsAction = useCallback(async () => {
     return api.getGithubRepoOptions();
   }, [api]);
@@ -2313,6 +2337,16 @@ export function BridgeStoreProvider({ children }: { children: React.ReactNode })
         showToast(
           `Created ${res.repo.full_name}, but local clone failed: ${res.clone_error}`,
           'warning',
+        );
+      } else if (res.dispatch_error) {
+        showToast(
+          `Created ${res.repo.full_name}, but agent routing needs setup: ${res.dispatch_error}`,
+          'warning',
+        );
+      } else if (res.dispatch_enrolled) {
+        showToast(
+          `Created ${res.repo.full_name} & enabled agents for "${res.project.name}"`,
+          'success',
         );
       } else {
         showToast(`Created ${res.repo.full_name} & project "${res.project.name}"`, 'success');
@@ -3268,6 +3302,7 @@ export function BridgeStoreProvider({ children }: { children: React.ReactNode })
       cancelApproval: cancelApprovalAction,
       syncGitHub,
       upsertProject: upsertProjectAction,
+      setProjectIcon: setProjectIconAction,
       getGithubRepoOptions: getGithubRepoOptionsAction,
       createProjectWithGithubRepo: createProjectWithGithubRepoAction,
       setDispatchPaused: setDispatchPausedAction,
@@ -3404,6 +3439,7 @@ export function BridgeStoreProvider({ children }: { children: React.ReactNode })
       cancelApprovalAction,
       syncGitHub,
       upsertProjectAction,
+      setProjectIconAction,
       getGithubRepoOptionsAction,
       createProjectWithGithubRepoAction,
       setDispatchPausedAction,
@@ -3545,6 +3581,16 @@ export function BridgeStoreProvider({ children }: { children: React.ReactNode })
     return next;
   }, [agents]);
 
+  const projectIconUrlBySlug = useMemo(() => {
+    const map = new Map<string, string>();
+    for (const p of projects) {
+      if (p.icon_url) {
+        map.set(p.slug.toLowerCase(), p.icon_url);
+      }
+    }
+    return map;
+  }, [projects]);
+
   const mediaValue = useMemo<BridgeMediaValue>(
     () => ({
       serverUrl,
@@ -3552,6 +3598,7 @@ export function BridgeStoreProvider({ children }: { children: React.ReactNode })
       caller,
       agentProfilesById,
       humanMembersById,
+      projectIconUrlBySlug,
       setQuickRef,
       openFileAttachment,
       copyText,
@@ -3571,6 +3618,7 @@ export function BridgeStoreProvider({ children }: { children: React.ReactNode })
       decideApprovalAction,
       humanMembersById,
       openFileAttachment,
+      projectIconUrlBySlug,
       resolveBridgeTarget,
       sendMessageTo,
       sendThreadTo,

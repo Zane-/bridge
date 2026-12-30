@@ -166,6 +166,21 @@ fn agent_and_project_tool_definitions() -> Vec<ToolDefinition> {
             }),
         ),
         project_get_tool_definition(),
+        tool(
+            "bridge_project_icon_set",
+            "Set or clear a project's custom square raster icon (PNG, JPEG, WebP, or GIF, up to 2 MiB) from either base64 image data or an existing project image attachment uploaded via bridge_attachment_upload.",
+            json!({
+                "type": "object",
+                "properties": {
+                    "project_slug": { "type": "string", "description": "Target project slug (e.g. key or bridge)." },
+                    "icon_base64": { "type": "string", "description": "Base64-encoded PNG/JPEG/WebP/GIF bytes (raw or data:image/...;base64,... URL)." },
+                    "attachment_id": { "type": "string", "description": "Attachment ID or /api/attachments/<id> URL of an image already uploaded to this project." },
+                    "remove": { "type": "boolean", "description": "Set true to clear the custom icon and restore the default emblem." }
+                },
+                "required": ["project_slug"],
+                "additionalProperties": false
+            }),
+        ),
     ]
 }
 
@@ -870,10 +885,10 @@ fn checks_tool_definition() -> ToolDefinition {
     )
 }
 
-/// Returns the complete deterministic list of all 48 Bridge MCP tool definitions.
+/// Returns the complete deterministic list of all 49 Bridge MCP tool definitions.
 #[must_use]
 pub fn tool_definitions() -> Vec<ToolDefinition> {
-    let mut defs = Vec::with_capacity(48);
+    let mut defs = Vec::with_capacity(49);
     defs.extend(agent_and_project_tool_definitions());
     defs.extend(item_tool_definitions());
     let mut review_locks = review_and_lock_tool_definitions();

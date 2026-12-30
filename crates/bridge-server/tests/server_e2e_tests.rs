@@ -490,7 +490,7 @@ async fn mcp_initialize_tools_project_thread_and_wait_wakeup() {
         .json()
         .await
         .unwrap();
-    assert_eq!(tools_json["result"]["tools"].as_array().unwrap().len(), 48);
+    assert_eq!(tools_json["result"]["tools"].as_array().unwrap().len(), 49);
 
     let proj = srv
         .mcp_tool_call(
@@ -1550,4 +1550,220 @@ async fn project_upsert_clears_repo_and_discord_channel_on_empty_string() {
         .unwrap();
     assert_eq!(bridges["github"]["repo"], "acme/other");
     assert_eq!(bridges["discord"]["channel_id"], "999888777666");
+}
+
+const TINY_PNG_B64: &str =
+    "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=";
+
+#[tokio::test]
+async fn project_icon_rest_upload_fetch_and_validation() {
+    let srv = TestServer::spawn(AuthConfig::fail_closed(), vec![])
+        .await
+        .unwrap();
+    let (_, admin_tok) = srv
+        .mint_token("admin-user", AgentRole::Admin)
+        .await
+        .unwrap();
+    let (_, ro_tok) = srv
+        .mint_token("viewer-bot", AgentRole::ReadOnly)
+        .await
+        .unwrap();
+
+    srv.post_expect_json(
+        "/api/projects",
+        Some(&admin_tok),
+        json!({ "slug": "acme", "name": "Acme" }),
+        StatusCode::OK,
+    )
+    .await
+    .unwrap();
+
+    // Missing icon returns 404.
+    let missing = srv
+        .get("/api/projects/acme/icon", Some(&admin_tok))
+        .await
+        .unwrap();
+    assert_eq!(missing.status(), StatusCode::NOT_FOUND);
+
+    // Non-image payload is rejected with 400.
+    let bad = srv
+        .client
+        .put(srv.url("/api/projects/acme/icon"))
+        .bearer_auth(&admin_tok)
+        .json(&json!({ "icon_base64": "aGVsbG8gd29ybGQ=" }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(bad.status(), StatusCode::BAD_REQUEST);
+
+    // Read-only caller cannot set a project icon.
+    let forbidden_ro = srv
+        .client
+        .put(srv.url("/api/projects/acme/icon"))
+        .bearer_auth(&ro_tok)
+        .json(&json!({ "icon_base64": TINY_PNG_B64 }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(forbidden_ro.status(), StatusCode::FORBIDDEN);
+
+    // Admin uploads data-URL PNG via PUT /api/projects/acme/icon.
+    let put_resp = srv
+        .client
+        .put(srv.url("/api/projects/acme/icon"))
+        .bearer_auth(&admin_tok)
+        .json(&json!({ "icon_base64": format!("data:image/png;base64,{TINY_PNG_B64}") }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(put_resp.status(), StatusCode::OK);
+    let updated: Value = put_resp.json().await.unwrap();
+    let icon_url = updated["icon_url"]
+        .as_str()
+        .expect("icon_url should be set");
+    assert!(
+        icon_url.starts_with("/api/projects/acme/icon?v="),
+        "{icon_url}"
+    );
+
+    // GET streams exact PNG bytes with security & caching headers.
+    let icon_resp = srv.get(icon_url, Some(&ro_tok)).await.unwrap();
+    assert_eq!(icon_resp.status(), StatusCode::OK);
+    assert_eq!(header_str(&icon_resp, "content-type"), Some("image/png"));
+    assert_eq!(
+        header_str(&icon_resp, "x-content-type-options"),
+        Some("nosniff")
+    );
+    assert_eq!(
+        header_str(&icon_resp, "cache-control"),
+        Some("private, max-age=31536000, immutable")
+    );
+    assert!(icon_resp.bytes().await.unwrap().starts_with(b"\x89PNG"));
+}
+
+async fn upload_tiny_png(
+    srv: &TestServer,
+    token: &str,
+    slug: &str,
+    filename: &str,
+) -> anyhow::Result<String> {
+    let att = srv
+        .post_expect_json(
+            "/api/attachments",
+            Some(token),
+            json!({
+                "project_slug": slug,
+                "filename": filename,
+                "content_type": "image/png",
+                "data_base64": TINY_PNG_B64,
+            }),
+            StatusCode::CREATED,
+        )
+        .await?;
+    att["id"]
+        .as_str()
+        .map(ToOwned::to_owned)
+        .ok_or_else(|| anyhow::anyhow!("missing attachment id"))
+}
+
+#[tokio::test]
+async fn project_icon_mcp_tool_attachment_and_removal() {
+    let srv = TestServer::spawn(AuthConfig::fail_closed(), vec![])
+        .await
+        .unwrap();
+    let (_, admin_tok) = srv
+        .mint_token("admin-user", AgentRole::Admin)
+        .await
+        .unwrap();
+    let (_, agent_tok) = srv
+        .mint_token("designer-bot", AgentRole::Agent)
+        .await
+        .unwrap();
+
+    for (slug, name) in [("acme", "Acme"), ("other", "Other")] {
+        srv.post_expect_json(
+            "/api/projects",
+            Some(&admin_tok),
+            json!({ "slug": slug, "name": name }),
+            StatusCode::OK,
+        )
+        .await
+        .unwrap();
+    }
+
+    let att_other_id = upload_tiny_png(&srv, &agent_tok, "other", "wrong.png")
+        .await
+        .unwrap();
+    let att_acme_id = upload_tiny_png(&srv, &agent_tok, "acme", "acme-icon.png")
+        .await
+        .unwrap();
+    let session = srv.mcp_initialize(&agent_tok).await.unwrap();
+
+    // Cross-project attachment is rejected.
+    let cross_raw = srv
+        .mcp_raw(
+            Some(&agent_tok),
+            Some(&session),
+            json!({
+                "jsonrpc": "2.0",
+                "id": 10,
+                "method": "tools/call",
+                "params": {
+                    "name": "bridge_project_icon_set",
+                    "arguments": { "project_slug": "acme", "attachment_id": att_other_id }
+                }
+            }),
+        )
+        .await
+        .unwrap();
+    let cross_res: Value = cross_raw.json().await.unwrap();
+    assert_eq!(cross_res["result"]["isError"], true);
+
+    // Base64 and same-project attachment both succeed and rotate cache-busting icon_url version.
+    let first_proj = srv
+        .mcp_tool_call(
+            &agent_tok,
+            &session,
+            11,
+            "bridge_project_icon_set",
+            json!({ "project_slug": "acme", "icon_base64": TINY_PNG_B64 }),
+        )
+        .await
+        .unwrap();
+    let icon_url_v1 = first_proj["icon_url"].as_str().unwrap();
+    assert!(icon_url_v1.starts_with("/api/projects/acme/icon?v="));
+
+    let second_proj = srv
+        .mcp_tool_call(
+            &agent_tok,
+            &session,
+            12,
+            "bridge_project_icon_set",
+            json!({ "project_slug": "acme", "attachment_id": att_acme_id }),
+        )
+        .await
+        .unwrap();
+    let icon_url_v2 = second_proj["icon_url"].as_str().unwrap();
+    assert!(icon_url_v2.starts_with("/api/projects/acme/icon?v="));
+    assert_ne!(icon_url_v2, icon_url_v1);
+
+    // Removing the icon clears icon_url and makes GET return 404.
+    let rm_proj = srv
+        .mcp_tool_call(
+            &agent_tok,
+            &session,
+            13,
+            "bridge_project_icon_set",
+            json!({ "project_slug": "acme", "remove": true }),
+        )
+        .await
+        .unwrap();
+    assert!(rm_proj["icon_url"].is_null());
+    assert_eq!(
+        srv.get("/api/projects/acme/icon", Some(&admin_tok))
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::NOT_FOUND
+    );
 }

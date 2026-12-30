@@ -412,6 +412,7 @@ mod tests {
             conventions: "Rust workspace with forbid(unsafe_code).".to_string(),
             discord_channel_id: None,
             discord_webhook_url: None,
+            icon_url: None,
             created_at: "2026-12-26T00:00:00Z".to_string(),
         }
     }

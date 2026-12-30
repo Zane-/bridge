@@ -12,6 +12,7 @@ import { BridgeTextInput } from '@/components/bridge-text-input';
 import { Badge } from '@/components/badge';
 import { BridgeLoader } from '@/components/bridge-loader';
 import { Icon } from '@/components/icon';
+import { ProjectIcon } from '@/components/project-icon';
 import { formatRelativeTime } from '@/lib/format';
 import { summarizeEffectiveSkills } from '@/lib/project-skills';
 import { useBridgeStore } from '@/state/bridge-store';
@@ -23,6 +24,7 @@ import type {
   UpsertProjectInput,
 } from '@/types/bridge';
 
+import { ProjectIconEditorModal } from './project-icon-editor-modal';
 import { SettingsGroup, SettingsRow, SettingsSectionCard } from './settings-primitives';
 import { TaskSyncCard } from './task-sync-card';
 import { VerifySuitesEditor } from './verify-suites-editor';
@@ -178,6 +180,7 @@ export function ProjectDetailView({
   const [savingMeta, setSavingMeta] = useState(false);
   const [savingPerms, setSavingPerms] = useState(false);
   const [confirmAutoMergeOpen, setConfirmAutoMergeOpen] = useState(false);
+  const [iconEditorOpen, setIconEditorOpen] = useState(false);
 
   // Sync form state whenever switching between projects or receiving fresh server updates
   useEffect(() => {
@@ -427,13 +430,84 @@ export function ProjectDetailView({
             gap: spacing.sm,
           }}
         >
-          <View style={{ flex: 1, minWidth: 160, gap: 2 }}>
-            <Text style={[typography.title, { color: colors.text, fontSize: 19 }]}>
-              {project.name}
-            </Text>
-            <Text selectable style={[typography.mono, { color: colors.textMuted, fontSize: 12 }]}>
-              {project.repo ? `${project.repo} · ${project.slug}` : project.slug}
-            </Text>
+          <View
+            style={{
+              flex: 1,
+              minWidth: 180,
+              flexDirection: 'row',
+              alignItems: 'center',
+              gap: spacing.sm + 4,
+            }}
+          >
+            {isAdmin ? (
+              <Pressable
+                accessibilityRole="button"
+                accessibilityLabel={`Project icon for ${project.name}`}
+                accessibilityHint={
+                  Platform.OS === 'web'
+                    ? 'Click or hold to change or generate a project icon'
+                    : 'Press and hold to change or generate a project icon'
+                }
+                delayLongPress={320}
+                onLongPress={() => {
+                  if (Platform.OS !== 'web') {
+                    void Haptics.impactAsync(Haptics.ImpactFeedbackStyle.Medium).catch(() => {});
+                  }
+                  setIconEditorOpen(true);
+                }}
+                onPress={() => {
+                  if (Platform.OS === 'web') {
+                    setIconEditorOpen(true);
+                  } else {
+                    showToast('Press and hold the icon to edit or generate a new one', 'info');
+                  }
+                }}
+                style={({ pressed }) => ({
+                  position: 'relative',
+                  opacity: pressed ? 0.8 : 1,
+                })}
+              >
+                <ProjectIcon
+                  slug={project.slug}
+                  name={project.name}
+                  iconUrl={project.icon_url}
+                  size={48}
+                />
+                <View
+                  style={{
+                    position: 'absolute',
+                    right: -4,
+                    bottom: -4,
+                    width: 20,
+                    height: 20,
+                    borderRadius: 10,
+                    backgroundColor: colors.surfaceRaised,
+                    borderWidth: 1.5,
+                    borderColor: colors.surface,
+                    alignItems: 'center',
+                    justifyContent: 'center',
+                  }}
+                >
+                  <Icon name="edit" size={10} color={colors.textSecondary} />
+                </View>
+              </Pressable>
+            ) : (
+              <ProjectIcon
+                slug={project.slug}
+                name={project.name}
+                iconUrl={project.icon_url}
+                size={48}
+              />
+            )}
+
+            <View style={{ flex: 1, minWidth: 0, gap: 2 }}>
+              <Text style={[typography.title, { color: colors.text, fontSize: 19 }]}>
+                {project.name}
+              </Text>
+              <Text selectable style={[typography.mono, { color: colors.textMuted, fontSize: 12 }]}>
+                {project.repo ? `${project.repo} · ${project.slug}` : project.slug}
+              </Text>
+            </View>
           </View>
 
           <Pressable
@@ -1162,6 +1236,12 @@ export function ProjectDetailView({
           </Pressable>
         </View>
       </SettingsSectionCard>
+
+      <ProjectIconEditorModal
+        visible={iconEditorOpen}
+        project={project}
+        onClose={() => setIconEditorOpen(false)}
+      />
     </View>
   );
 }

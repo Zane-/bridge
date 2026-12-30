@@ -1,9 +1,10 @@
 //! Project and agent presence persistence operations.
 
 use bridge_core::{
-    AgentPresence, BridgeResult, DEFAULT_AGENT_ONLINE_TTL_SECS, Project, RegisterAgent,
-    UpsertProject, format_timestamp, now_rfc3339, now_utc, parse_timestamp,
-    validate_discord_webhook_url, validate_http_url,
+    AgentPresence, BridgeError, BridgeResult, DEFAULT_AGENT_ONLINE_TTL_SECS,
+    MAX_PROJECT_ICON_BYTES, Project, RegisterAgent, StoredProjectIcon, UpsertProject,
+    format_timestamp, now_rfc3339, now_utc, parse_timestamp, validate_discord_webhook_url,
+    validate_http_url,
 };
 use jiff::{SignedDuration, Timestamp};
 use rusqlite::{Connection, OptionalExtension, Row, TransactionBehavior, params};
@@ -13,9 +14,17 @@ use crate::helpers::{decode_json, encode_json, map_sqlite_err, require_non_empty
 
 const PROJECT_SELECT: &str = "
     SELECT id, slug, name, repo, default_branch, goal, codepaths_json, conventions,
-           discord_channel_id, discord_webhook_url, created_at
+           discord_channel_id, discord_webhook_url, created_at, icon_version
     FROM projects
 ";
+
+fn format_project_icon_url(slug: &str, version: Option<&str>) -> Option<String> {
+    let ver = version?.trim();
+    if ver.is_empty() {
+        return None;
+    }
+    Some(format!("/api/projects/{slug}/icon?v={ver}"))
+}
 
 const AGENT_SELECT: &str = "
     SELECT agent_id, display_name, model, environment, capabilities_json, avatar_url, last_seen_at
@@ -28,13 +37,19 @@ fn row_to_project(row: &Row<'_>) -> BridgeResult<Project> {
         .map_err(|err| map_sqlite_err("read project.codepaths_json", &err))?;
     let codepaths = decode_json("project.codepaths", &codepaths_raw)?;
 
+    let slug: String = row
+        .get(1)
+        .map_err(|err| map_sqlite_err("read project.slug", &err))?;
+    let icon_version: Option<String> = row
+        .get(11)
+        .map_err(|err| map_sqlite_err("read project.icon_version", &err))?;
+    let icon_url = format_project_icon_url(&slug, icon_version.as_deref());
+
     Ok(Project {
         id: row
             .get(0)
             .map_err(|err| map_sqlite_err("read project.id", &err))?,
-        slug: row
-            .get(1)
-            .map_err(|err| map_sqlite_err("read project.slug", &err))?,
+        slug,
         name: row
             .get(2)
             .map_err(|err| map_sqlite_err("read project.name", &err))?,
@@ -57,6 +72,7 @@ fn row_to_project(row: &Row<'_>) -> BridgeResult<Project> {
         discord_webhook_url: row
             .get(9)
             .map_err(|err| map_sqlite_err("read project.discord_webhook_url", &err))?,
+        icon_url,
         created_at: row
             .get(10)
             .map_err(|err| map_sqlite_err("read project.created_at", &err))?,
@@ -174,6 +190,7 @@ fn update_existing_project(
         conventions,
         discord_channel_id,
         discord_webhook_url,
+        icon_url: existing.icon_url,
         created_at: existing.created_at,
     })
 }
@@ -237,6 +254,7 @@ fn insert_new_project(
         conventions,
         discord_channel_id,
         discord_webhook_url,
+        icon_url: None,
         created_at,
     })
 }
@@ -259,6 +277,97 @@ pub(crate) fn upsert_project(conn: &mut Connection, input: UpsertProject) -> Bri
     tx.commit()
         .map_err(|err| map_sqlite_err("commit upsert_project tx", &err))?;
     Ok(project)
+}
+
+/// Fetches raw raster icon bytes for a project slug, if stored.
+pub(crate) fn get_project_icon(
+    conn: &Connection,
+    slug: &str,
+) -> BridgeResult<Option<StoredProjectIcon>> {
+    let slug = require_non_empty("slug", slug)?;
+    conn.query_row(
+        "SELECT slug, icon_content_type, icon_data, created_at
+         FROM projects
+         WHERE slug = ?1
+           AND icon_data IS NOT NULL
+           AND icon_content_type IS NOT NULL",
+        params![slug],
+        |row| {
+            Ok(StoredProjectIcon {
+                slug: row.get(0)?,
+                content_type: row.get(1)?,
+                data: row.get(2)?,
+                updated_at: row.get(3)?,
+            })
+        },
+    )
+    .optional()
+    .map_err(|err| map_sqlite_err("query project icon", &err))
+}
+
+/// Sets (`Some(bytes)`) or clears (`None`) the stored raster icon for a project.
+pub(crate) fn set_project_icon(
+    conn: &mut Connection,
+    slug: &str,
+    icon: Option<Vec<u8>>,
+) -> BridgeResult<Project> {
+    let slug = require_non_empty("slug", slug)?.to_string();
+    let validated = match icon {
+        Some(bytes) => {
+            if bytes.is_empty() {
+                return Err(BridgeError::InvalidInput(
+                    "project icon image must not be empty".to_string(),
+                ));
+            }
+            if bytes.len() > MAX_PROJECT_ICON_BYTES {
+                return Err(BridgeError::InvalidInput(format!(
+                    "project icon exceeds maximum size of {MAX_PROJECT_ICON_BYTES} bytes"
+                )));
+            }
+            let mime = crate::profiles::detect_safe_image_mime(&bytes).ok_or_else(|| {
+                BridgeError::InvalidInput(
+                    "project icon must be a PNG, JPEG, WebP, or GIF image".to_string(),
+                )
+            })?;
+            Some((mime.to_string(), bytes, Uuid::new_v4().to_string()))
+        }
+        None => None,
+    };
+
+    let tx = conn
+        .transaction_with_behavior(TransactionBehavior::Immediate)
+        .map_err(|err| map_sqlite_err("begin set_project_icon tx", &err))?;
+
+    if fetch_project_by_slug(&tx, &slug)?.is_none() {
+        return Err(BridgeError::NotFound(format!("project '{slug}'")));
+    }
+
+    match validated {
+        Some((mime, bytes, ver)) => {
+            tx.execute(
+                "UPDATE projects
+                 SET icon_content_type = ?1, icon_data = ?2, icon_version = ?3
+                 WHERE slug = ?4",
+                params![mime, bytes, ver, slug],
+            )
+            .map_err(|err| map_sqlite_err("set project icon", &err))?;
+        }
+        None => {
+            tx.execute(
+                "UPDATE projects
+                 SET icon_content_type = NULL, icon_data = NULL, icon_version = NULL
+                 WHERE slug = ?1",
+                params![slug],
+            )
+            .map_err(|err| map_sqlite_err("clear project icon", &err))?;
+        }
+    }
+
+    let updated = fetch_project_by_slug(&tx, &slug)?
+        .ok_or_else(|| BridgeError::NotFound(format!("project '{slug}'")))?;
+    tx.commit()
+        .map_err(|err| map_sqlite_err("commit set_project_icon tx", &err))?;
+    Ok(updated)
 }
 
 /// Lists all projects ordered deterministically by `slug`.

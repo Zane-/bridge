@@ -3092,6 +3092,21 @@ pub trait BridgeStore: Send + Sync {
         ))
     }
 
+    /// Fetches raw icon image bytes for a project slug, if a custom icon is stored.
+    async fn get_project_icon(&self, slug: &str) -> BridgeResult<Option<crate::StoredProjectIcon>> {
+        let _ = slug;
+        Ok(None)
+    }
+
+    /// Sets (`Some(bytes)`) or clears (`None`) a project's custom raster icon and broadcasts
+    /// [`HubEvent::ProjectUpdated`].
+    async fn set_project_icon(&self, slug: &str, icon: Option<Vec<u8>>) -> BridgeResult<Project> {
+        let _ = (slug, icon);
+        Err(crate::BridgeError::Storage(
+            "set_project_icon is not implemented for this store".to_string(),
+        ))
+    }
+
     // --- User profiles ---
 
     /// Fetches a human user's customized profile by handle (case-insensitive), if any.

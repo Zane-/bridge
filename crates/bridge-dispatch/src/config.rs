@@ -102,6 +102,7 @@ pub const DEFAULT_CLAUDE_WORKTREE_EDIT_TOOLS: &[&str] = &[
     "mcp__bridge__bridge_typing",
     "mcp__bridge__bridge_who",
     "mcp__bridge__bridge_project_get",
+    "mcp__bridge__bridge_project_icon_set",
     "mcp__bridge__bridge_thread_get",
     "mcp__bridge__bridge_thread_list",
     "mcp__bridge__bridge_thread_create",

@@ -357,3 +357,112 @@ async fn dispatch_config_serializes_concurrent_force_saves() -> Result<()> {
     let _ = std::fs::remove_dir_all(&f.dir);
     Ok(())
 }
+
+#[tokio::test]
+#[allow(clippy::too_many_lines)]
+async fn creating_project_auto_enrolls_dispatch_config_and_reloads_live() -> Result<()> {
+    let f = setup_fixture().await?;
+    let checkout_dir = f.dir.join("atlas-checkout");
+    std::fs::create_dir_all(&checkout_dir)?;
+
+    // 1. Dispatched sessions (even with admin token) never mutate dispatch.toml.
+    let resp = f
+        .server
+        .client
+        .post(format!("{}/api/projects", f.server.base_url))
+        .bearer_auth(&f.admin_tok)
+        .header(bridge_core::DISPATCHED_SESSION_HEADER, "1")
+        .json(&json!({
+            "slug": "dispatched-proj",
+            "name": "Dispatched Proj",
+            "codepaths": [checkout_dir.display().to_string()],
+        }))
+        .send()
+        .await?;
+    assert_eq!(resp.status(), StatusCode::OK);
+    assert!(
+        !f.reloader
+            .current_config()
+            .projects
+            .contains_key("dispatched-proj")
+    );
+
+    // 2. Non-admin agent creating a project never mutates dispatch.toml.
+    let resp = f
+        .server
+        .post_json(
+            "/api/projects",
+            Some(&f.agent_tok),
+            json!({
+                "slug": "agent-proj",
+                "name": "Agent Proj",
+            }),
+        )
+        .await?;
+    assert_eq!(resp.status(), StatusCode::OK);
+    assert!(
+        !f.reloader
+            .current_config()
+            .projects
+            .contains_key("agent-proj")
+    );
+
+    // 3. Human admin creating a brand-new project with a local checkout dir enrolls it live.
+    let resp = f
+        .server
+        .post_json(
+            "/api/projects",
+            Some(&f.admin_tok),
+            json!({
+                "slug": "atlas",
+                "name": "Atlas",
+                "codepaths": [checkout_dir.display().to_string()],
+            }),
+        )
+        .await?;
+    assert_eq!(resp.status(), StatusCode::OK);
+
+    let live_cfg = f.reloader.current_config();
+    let enrolled = live_cfg.projects.get("atlas").expect("atlas enrolled live");
+    assert!(enrolled.enabled);
+    assert_eq!(enrolled.cwd, checkout_dir);
+    assert!(enrolled.allow_agent_worktree_edit);
+    assert!(!enrolled.allow_approval_gated_merge);
+    assert!(
+        live_cfg.agents.iter().all(|a| a.allows_project("atlas")),
+        "every configured agent must allow the newly created project"
+    );
+    let disk_cfg =
+        DispatchConfig::from_toml_str(&std::fs::read_to_string(f.dir.join("dispatch.toml"))?)?;
+    assert!(disk_cfg.projects.contains_key("atlas"));
+
+    // 4. Updating an existing project after manually removing it does NOT re-enroll it.
+    let reset = f
+        .server
+        .client
+        .put(format!("{}/api/dispatch/config", f.server.base_url))
+        .bearer_auth(&f.admin_tok)
+        .json(&json!({ "content": f.initial_toml, "force": true }))
+        .send()
+        .await?;
+    assert_eq!(reset.status(), StatusCode::OK);
+    assert!(!f.reloader.current_config().projects.contains_key("atlas"));
+
+    let resp = f
+        .server
+        .post_json(
+            "/api/projects",
+            Some(&f.admin_tok),
+            json!({
+                "slug": "atlas",
+                "name": "Atlas Renamed",
+                "codepaths": [checkout_dir.display().to_string()],
+            }),
+        )
+        .await?;
+    assert_eq!(resp.status(), StatusCode::OK);
+    assert!(!f.reloader.current_config().projects.contains_key("atlas"));
+
+    let _ = std::fs::remove_dir_all(&f.dir);
+    Ok(())
+}

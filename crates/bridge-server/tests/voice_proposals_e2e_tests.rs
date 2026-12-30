@@ -7,7 +7,7 @@ use std::sync::Arc;
 use anyhow::{Context, Result, ensure};
 use bridge_core::{
     AgentRole, CreateInvite, DISPATCHED_SESSION_HEADER, HubEvent, ItemStatus, MemberRole,
-    RedeemInvite, RegisterAgent, VoiceConfig,
+    NewProposal, ParticipantKind, ProposalKind, RedeemInvite, RegisterAgent, VoiceConfig,
 };
 use bridge_server::AuthConfig;
 use bridge_server::voice::VoiceRuntime;
@@ -473,6 +473,141 @@ async fn feedback_reaches_the_agent_and_its_revision_updates_the_same_proposal()
         )
         .await?;
     assert_eq!(status, StatusCode::CONFLICT);
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_repeated_title_names_revising_only_to_its_proposer() -> Result<()> {
+    let hub = hub().await?;
+    hub.invite_builder().await?;
+    let path = format!("/api/calls/{}/agents", hub.call);
+    let (status, body) = hub
+        .post(&path, &hub.person, json!({ "agent_id": "reviewer" }))
+        .await?;
+    assert_eq!(status, StatusCode::OK, "{body}");
+
+    let typed = hub.add(&hub.person, "Fix the header").await?;
+    let theirs = hub.add(&hub.other_agent, "Trim the logs").await?;
+    for proposal in [&typed, &theirs] {
+        let body = json!({ "kind": "task", "title": proposal["title"] });
+        let (status, refused) = hub.post(&hub.proposals(), &hub.agent, body).await?;
+        assert_eq!(status, StatusCode::CONFLICT, "{refused}");
+        let refused = refused.to_string();
+        assert!(refused.contains("already proposed"), "{refused}");
+        assert!(!refused.contains("revise"), "{refused}");
+    }
+
+    // A person's rewrite can give an earlier proposal the same title: the agent's own still counts.
+    let mine = hub.add(&hub.agent, "Cache the diff").await?;
+    let edit = format!(
+        "{}/{}",
+        hub.proposals(),
+        typed["id"].as_str().context("id")?
+    );
+    let (status, edited) = hub
+        .send(
+            Method::PATCH,
+            &edit,
+            &hub.person,
+            Some(json!({ "version": 1, "title": "Cache the diff" })),
+        )
+        .await?;
+    assert_eq!(status, StatusCode::OK, "{edited}");
+    let body = json!({ "kind": "task", "title": "cache the diff" });
+    let (status, refused) = hub.post(&hub.proposals(), &hub.agent, body).await?;
+    assert_eq!(status, StatusCode::CONFLICT, "{refused}");
+    let refused = refused.to_string();
+    assert!(refused.contains("revise it instead"), "{refused}");
+    assert!(
+        refused.contains(mine["id"].as_str().context("id")?),
+        "{refused}"
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_members_agent_token_changes_no_proposal() -> Result<()> {
+    let hub = hub().await?;
+    let contributor = hub.member("kim", MemberRole::Contributor).await?;
+    let (status, minted) = hub
+        .post(
+            "/api/me/agents",
+            &contributor,
+            json!({ "handle": "kim-bot" }),
+        )
+        .await?;
+    assert_eq!(status, StatusCode::CREATED, "{minted}");
+    let theirs = minted["token"].as_str().context("no token")?;
+    // Only the owner's agents can be invited, so the store puts theirs in the call with a proposal
+    // of its own. Nothing but whose token it is then stands in the way.
+    hub.server
+        .store
+        .join_call(&hub.call, "kim-bot", ParticipantKind::Agent)
+        .await?;
+    let proposal = hub
+        .server
+        .store
+        .add_call_proposal(
+            &hub.call,
+            NewProposal {
+                kind: ProposalKind::Task,
+                title: "Ship it".to_string(),
+                description: String::new(),
+                proposed_by: "kim-bot".to_string(),
+                proposed_by_kind: ParticipantKind::Agent,
+            },
+        )
+        .await?;
+    let proposal = serde_json::to_value(proposal)?;
+
+    let edit = format!(
+        "{}/{}",
+        hub.proposals(),
+        proposal["id"].as_str().context("id")?
+    );
+    let changes = [
+        (
+            Method::POST,
+            hub.proposals(),
+            json!({ "kind": "task", "title": "Another" }),
+        ),
+        (
+            Method::PATCH,
+            edit,
+            json!({ "version": 1, "title": "Rewritten" }),
+        ),
+        (
+            Method::POST,
+            hub.action(&proposal, "feedback")?,
+            json!({ "version": 1, "feedback": "shorter" }),
+        ),
+        (
+            Method::POST,
+            hub.action(&proposal, "revise")?,
+            json!({ "version": 1, "title": "Revised" }),
+        ),
+        (
+            Method::POST,
+            hub.action(&proposal, "approve")?,
+            json!({ "version": 1 }),
+        ),
+        (
+            Method::POST,
+            hub.action(&proposal, "deny")?,
+            json!({ "version": 1 }),
+        ),
+    ];
+    for (method, path, body) in changes {
+        let (status, refused) = hub.send(method, &path, theirs, Some(body)).await?;
+        assert_eq!(status, StatusCode::FORBIDDEN, "{path}: {refused}");
+    }
+
+    let (status, listed) = hub
+        .send(Method::GET, &hub.proposals(), &hub.person, None)
+        .await?;
+    assert_eq!(status, StatusCode::OK, "{listed}");
+    assert_eq!(listed, json!([proposal]));
+    assert_eq!(hub.items().await?, Vec::new());
     Ok(())
 }
 

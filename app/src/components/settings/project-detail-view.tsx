@@ -18,6 +18,7 @@ import { summarizeEffectiveSkills } from '@/lib/project-skills';
 import { useBridgeStore } from '@/state/bridge-store';
 import { MIN_TOUCH_TARGET, radius, spacing, typography, useAppTheme } from '@/theme';
 import type {
+  AgentDispatchSettings,
   Project,
   ProjectDispatchSettings,
   ProjectDispatchSettingsPatch,
@@ -98,6 +99,7 @@ export function ProjectDetailView({
   const {
     api,
     activeProjectSlug,
+    agentDispatchSettings,
     agents,
     autopilots,
     bridges,
@@ -107,6 +109,7 @@ export function ProjectDetailView({
     selectProject,
     syncGitHub,
     upsertProject,
+    updateAgentDispatchSettings,
     updateProjectDispatchSettings,
     copyText,
     showToast,
@@ -232,13 +235,30 @@ export function ProjectDetailView({
     [agents],
   );
 
+  const agentSettingsById = useMemo(() => {
+    const map = new Map<string, AgentDispatchSettings>();
+    for (const s of agentDispatchSettings) {
+      map.set(s.agent_id.toLowerCase(), s);
+    }
+    return map;
+  }, [agentDispatchSettings]);
+
+  const agentAllowsThisProject = (agentId: string): boolean => {
+    const row = agentSettingsById.get(agentId.toLowerCase());
+    if (!row || row.allowed_projects == null) return true;
+    return row.allowed_projects.some(
+      (p) => p.toLowerCase() === project.slug.toLowerCase(),
+    );
+  };
+
   const allowedAgentsOverride = settings?.allowed_agents ?? null;
-  const effectiveAllowedAgents = allowedAgentsOverride ?? agentIds;
+  const projectScopedAgents = allowedAgentsOverride ?? agentIds;
+  const effectiveAllowedAgents = projectScopedAgents.filter((a) => agentAllowsThisProject(a));
+  const anyBlockedByAgentAllowlist = agentIds.some((id) => !agentAllowsThisProject(id));
   const leadCandidateAgents = useMemo(() => {
-    if (!allowedAgentsOverride) return agentIds;
-    const set = new Set(allowedAgentsOverride.map((a) => a.toLowerCase()));
-    return agentIds.filter((a) => set.has(a.toLowerCase()));
-  }, [agentIds, allowedAgentsOverride]);
+    const allowedSet = new Set(effectiveAllowedAgents.map((a) => a.toLowerCase()));
+    return agentIds.filter((a) => allowedSet.has(a.toLowerCase()));
+  }, [agentIds, effectiveAllowedAgents]);
 
   const patchPerms = async (patch: ProjectDispatchSettingsPatch): Promise<boolean> => {
     if (!isAdmin || savingPerms) return false;
@@ -261,15 +281,39 @@ export function ProjectDetailView({
   };
 
   const toggleAllowedAgent = (agentId: string) => {
+    if (!isAdmin || savingPerms) return;
     const lower = agentId.toLowerCase();
-    const base = allowedAgentsOverride ?? agentIds;
-    const exists = base.some((a) => a.toLowerCase() === lower);
-    const next = exists
-      ? base.filter((a) => a.toLowerCase() !== lower)
-      : [...base, agentId];
+    const currentlyAllowed = effectiveAllowedAgents.some((a) => a.toLowerCase() === lower);
+    if (!currentlyAllowed && allowedAgentsOverride === null) {
+      const row = agentSettingsById.get(lower);
+      const existingProjects = row?.allowed_projects ?? [];
+      const nextProjects = existingProjects.some(
+        (p) => p.toLowerCase() === project.slug.toLowerCase(),
+      )
+        ? existingProjects
+        : [...existingProjects, project.slug];
+      if (Platform.OS !== 'web') {
+        void Haptics.selectionAsync().catch(() => {});
+      }
+      setSavingPerms(true);
+      void updateAgentDispatchSettings(agentId, { allowed_projects: nextProjects })
+        .catch((err) => {
+          showToast(
+            err instanceof Error ? err.message : 'Failed to update agent permissions',
+            'danger',
+          );
+        })
+        .finally(() => {
+          setSavingPerms(false);
+        });
+      return;
+    }
+    const next = currentlyAllowed
+      ? effectiveAllowedAgents.filter((a) => a.toLowerCase() !== lower)
+      : [...effectiveAllowedAgents, agentId];
     const patch: ProjectDispatchSettingsPatch = { allowed_agents: next };
     if (
-      exists &&
+      currentlyAllowed &&
       settings?.lead_agent &&
       settings.lead_agent.toLowerCase() === lower
     ) {
@@ -886,7 +930,7 @@ export function ProjectDetailView({
               <Text style={[typography.subhead, { color: colors.text, fontWeight: '600' }]}>
                 Allowed agents
               </Text>
-              {isAdmin && allowedAgentsOverride !== null ? (
+              {isAdmin && (allowedAgentsOverride !== null || anyBlockedByAgentAllowlist) ? (
                 <Pressable
                   accessibilityRole="button"
                   disabled={savingPerms}
@@ -898,6 +942,11 @@ export function ProjectDetailView({
                 </Pressable>
               ) : null}
             </View>
+            {anyBlockedByAgentAllowlist ? (
+              <Text style={[typography.caption, { color: colors.textMuted }]}>
+                Dimmed agents don&apos;t include this project in their allowed projects yet — tap one to allow it here.
+              </Text>
+            ) : null}
             <View style={{ flexDirection: 'row', flexWrap: 'wrap', gap: spacing.xs }}>
               {agentIds.map((agentId) => {
                 const selected = effectiveAllowedAgents.some(

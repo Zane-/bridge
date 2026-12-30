@@ -67,7 +67,7 @@ tokens and dispatched sessions get `403`.
 | `GET /api/calls/{id}` | viewer | the call |
 | `POST /api/calls/{id}/join` | contributor | `{ call, url, identity, token, expires_at }` |
 | `POST /api/calls/{id}/leave` | contributor | the call |
-| `POST /api/calls/{id}/end` | a participant, or a hub admin | the call |
+| `POST /api/calls/{id}/end` | someone in the call, its starter, or a hub admin | the call |
 
 `token` is a LiveKit token that works for 10 minutes to connect. Joining the same call from a
 second device disconnects the first, because both use one identity.

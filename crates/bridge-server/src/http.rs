@@ -10,7 +10,7 @@ use tower_http::trace::TraceLayer;
 use crate::auth::{auth_middleware, clear_session, create_session};
 use crate::routes::api_router;
 use crate::state::AppState;
-use crate::{assets, join};
+use crate::{assets, join, voice};
 
 /// Constructs the full Bridge HTTP/SSE/MCP Axum router.
 ///
@@ -19,6 +19,8 @@ use crate::{assets, join};
 /// - `POST /api/auth/session` and `DELETE /api/auth/session` (web `HttpOnly` session login/logout)
 /// - `POST /api/invites/preview` and `POST /api/invites/redeem` (the invite code is the credential)
 /// - Embedded UI static assets and SPA fallback
+///
+/// The voice worker's routes under `/api/voice/worker/` take its own secret (`voice/worker.rs`).
 ///
 /// Every other `/api/*` endpoint and `/mcp` (`POST`, `GET`, `DELETE`) is wrapped by
 /// [`auth_middleware`].
@@ -39,7 +41,13 @@ pub fn build_router(state: AppState) -> Router {
 
     let protected_routes = rest_routes
         .merge(mcp_routes)
-        .layer(middleware::from_fn_with_state(state, auth_middleware));
+        .layer(middleware::from_fn_with_state(
+            state.clone(),
+            auth_middleware,
+        ));
+
+    // The voice worker signs in with its own secret, which is not a hub token.
+    let worker_routes = voice::worker::router(state);
 
     let cors = CorsLayer::new()
         .allow_origin(Any)
@@ -60,6 +68,7 @@ pub fn build_router(state: AppState) -> Router {
 
     public_routes
         .merge(protected_routes)
+        .merge(worker_routes)
         .fallback(assets::serve_spa)
         .layer(cors)
         .layer(TraceLayer::new_for_http())

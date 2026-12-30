@@ -27,6 +27,7 @@ pub mod turn_reason;
 pub mod types;
 pub mod usage_limit;
 pub mod verify;
+pub mod voice;
 pub mod work_queue;
 
 pub use auth::{
@@ -45,7 +46,7 @@ pub use autopilot::{
     all_required_suites_passed_for_sha, render_autopilot_prompt, validate_autopilot_spec,
 };
 pub use checks::{FailedCheck, ItemChecks, PullRequestChecks, failure_log_tail};
-pub use config::{BridgeConfig, DiscordConfig, GitHubConfig};
+pub use config::{BridgeConfig, DiscordConfig, GitHubConfig, VoiceConfig};
 pub use diff::{
     DIFF_MAX_FILES, DIFF_MAX_LINE_CHARS, DIFF_MAX_LINES_PER_FILE, DIFF_MAX_TOTAL_BYTES, DiffFile,
     DiffFileStatus, DiffHunk, DiffLimits, DiffLine, DiffLineKind, DiffSource, ItemDiffResponse,
@@ -87,7 +88,7 @@ pub use handoff::{
 };
 pub use masking::{
     MaskCredentials, is_typed_by_person, mask_agent_text, masked, redact_known_credentials,
-    redact_secrets, typed_by_person,
+    redact_secrets, request_by_person, typed_by_person,
 };
 pub use model_catalog::{
     AgentHarnessInfo, AgentPhaseModelOverrides, DispatchModelCatalogResponse, HarnessCatalog,
@@ -169,6 +170,7 @@ pub use verify::{
     UpdateVerificationRun, VERIFY_LOG_TAIL_BYTES, VerificationFilter, VerificationRun,
     VerificationState, VerifySuite, is_full_commit_sha, normalize_verify_suites, tail_utf8,
 };
+pub use voice::{Call, CallParticipant, MAX_CALL_TITLE_CHARS, ParticipantKind};
 pub use work_queue::{
     CloseHandout, HandOutTask, HandoutState, WORK_QUEUE_EXTERNAL_REF_PREFIX, WorkQueueAgentOptIn,
     WorkQueueHandout, WorkQueueShift,

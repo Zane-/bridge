@@ -3110,6 +3110,64 @@ pub trait BridgeStore: Send + Sync {
         ))
     }
 
+    // --- Voice calls ---
+
+    /// Starts a call, or returns the project's running one. The flag says whether it is new.
+    async fn start_call(
+        &self,
+        project_slug: &str,
+        title: &str,
+        started_by: &str,
+    ) -> BridgeResult<(crate::Call, bool)> {
+        let _ = (project_slug, title, started_by);
+        Err(calls_unsupported())
+    }
+
+    /// Fetches one call with its participants.
+    async fn get_call(&self, id: &str) -> BridgeResult<Option<crate::Call>> {
+        let _ = id;
+        Ok(None)
+    }
+
+    /// Calls newest first, for one project or (`None`) every project.
+    async fn list_calls(
+        &self,
+        project_slug: Option<&str>,
+        active_only: bool,
+        limit: u32,
+    ) -> BridgeResult<Vec<crate::Call>> {
+        let _ = (project_slug, active_only, limit);
+        Ok(Vec::new())
+    }
+
+    /// Puts someone in a running call and broadcasts [`HubEvent::CallUpdated`].
+    async fn join_call(
+        &self,
+        id: &str,
+        handle: &str,
+        kind: crate::ParticipantKind,
+    ) -> BridgeResult<crate::Call> {
+        let _ = (id, handle, kind);
+        Err(calls_unsupported())
+    }
+
+    /// Takes someone out of a call, ending it when its last person leaves.
+    async fn leave_call(
+        &self,
+        id: &str,
+        handle: &str,
+        kind: crate::ParticipantKind,
+    ) -> BridgeResult<crate::Call> {
+        let _ = (id, handle, kind);
+        Err(calls_unsupported())
+    }
+
+    /// Ends a running call.
+    async fn end_call(&self, id: &str, ended_by: &str) -> BridgeResult<crate::Call> {
+        let _ = (id, ended_by);
+        Err(calls_unsupported())
+    }
+
     // --- User profiles ---
 
     /// Fetches a human user's customized profile by handle (case-insensitive), if any.
@@ -3147,4 +3205,8 @@ pub trait BridgeStore: Send + Sync {
 
     /// Subscribes to live [`HubEvent`] notifications for SSE streams and `bridge_wait`.
     fn subscribe(&self) -> broadcast::Receiver<HubEvent>;
+}
+
+fn calls_unsupported() -> crate::BridgeError {
+    crate::BridgeError::Storage("voice calls are not implemented for this store".to_string())
 }

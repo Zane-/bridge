@@ -39,6 +39,12 @@ pub fn is_typed_by_person<T: MaskCredentials>(input: &T) -> bool {
         .unwrap_or(false)
 }
 
+/// Whether the running request was made by a person (see [`typed_by_person`]).
+#[must_use]
+pub fn request_by_person() -> bool {
+    PERSON.try_with(|_| ()).is_ok()
+}
+
 /// Masks the free text of `input`, unless a person is writing it (see [`is_typed_by_person`]).
 #[must_use]
 pub fn mask_agent_text<T: MaskCredentials>(input: T) -> T {

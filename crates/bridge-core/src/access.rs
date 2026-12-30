@@ -37,6 +37,8 @@ pub enum ProjectFrom {
     Route,
     /// The verification run's row.
     Verification,
+    /// The voice call's row.
+    Call,
     /// The item, thread or channel a handoff packet is built from.
     HandoffTarget,
 }

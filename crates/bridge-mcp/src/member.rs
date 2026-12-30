@@ -123,6 +123,7 @@ enum Row {
     Run,
     Route,
     Verification,
+    Call,
 }
 
 /// Keys that point at a stored row, whatever the rule.
@@ -136,6 +137,7 @@ const fn referenced_row(key: &str) -> Option<Row> {
         b"milestone_id" => Some(Row::Milestone),
         b"goal_id" => Some(Row::Goal),
         b"verification_run_id" => Some(Row::Verification),
+        b"call_id" => Some(Row::Call),
         _ => None,
     }
 }
@@ -170,6 +172,7 @@ const fn anchor_row(from: ProjectFrom) -> Option<Row> {
         ProjectFrom::Run => Some(Row::Run),
         ProjectFrom::Route => Some(Row::Route),
         ProjectFrom::Verification => Some(Row::Verification),
+        ProjectFrom::Call => Some(Row::Call),
     }
 }
 
@@ -281,6 +284,7 @@ async fn row_project(store: &dyn BridgeStore, row: Row, id: &str) -> BridgeResul
             .get_verification_run(id)
             .await?
             .map(|r| r.project_slug),
+        Row::Call => store.get_call(id).await?.map(|c| c.project_slug),
     };
     Ok(found)
 }

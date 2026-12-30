@@ -100,6 +100,15 @@ pub struct TestServer {
 
 impl TestServer {
     pub async fn spawn(auth: AuthConfig, gh_responses: Vec<CommandOutput>) -> Result<Self> {
+        Self::spawn_with(auth, gh_responses, |state| state).await
+    }
+
+    /// Like [`Self::spawn`], with the state changed before the router is built.
+    pub async fn spawn_with(
+        auth: AuthConfig,
+        gh_responses: Vec<CommandOutput>,
+        configure: impl FnOnce(AppState) -> AppState,
+    ) -> Result<Self> {
         let store: Arc<dyn BridgeStore> = Arc::new(SqliteStore::open_in_memory()?);
         let gh_runner = Arc::new(FakeCommandRunner::new(gh_responses));
         let gh_bridge = Arc::new(GitHubBridge::new(
@@ -127,7 +136,13 @@ impl TestServer {
         let addr = listener.local_addr()?;
         let base_url = format!("http://{addr}");
 
-        let state = AppState::new(Arc::clone(&store), hooks, auth, bridges, base_url.clone());
+        let state = configure(AppState::new(
+            Arc::clone(&store),
+            hooks,
+            auth,
+            bridges,
+            base_url.clone(),
+        ));
         let dispatch_baseline = state.dispatch_baseline.clone();
         let router = build_router(state.clone());
         let handle = tokio::spawn(async move {

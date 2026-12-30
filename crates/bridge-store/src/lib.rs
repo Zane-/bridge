@@ -5,6 +5,7 @@
 mod approvals;
 mod attachments;
 mod autopilots;
+mod calls;
 mod claim_guards;
 mod delegation;
 mod dispatch;

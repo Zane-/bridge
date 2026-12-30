@@ -188,6 +188,7 @@ pub(super) async fn run_serve(args: ServeArgs) -> Result<()> {
         hub_public_url,
     )
     .with_push(Arc::clone(&push_service))
+    .with_voice(crate::voice::load(&cfg.voice))
     .with_shutdown(shutdown_rx.clone())
     .with_dispatch_baseline(dispatch_baseline.clone());
     let state_for_autopilots = state.clone();

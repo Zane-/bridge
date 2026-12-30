@@ -16,6 +16,7 @@ use crate::hooks::BridgeRuntimeStatus;
 use crate::item_diff::GithubDiffCache;
 use crate::push::PushService;
 use crate::task_sync::TaskSyncRunner;
+use crate::voice::VoiceRuntime;
 
 /// Shared state cloned across all REST, SSE, and auth middleware handlers.
 #[derive(Clone)]
@@ -42,6 +43,8 @@ pub struct AppState {
     pub work_queue_wake: Arc<Notify>,
     /// Task file syncs under way.
     pub task_sync: Arc<TaskSyncRunner>,
+    /// Voice call settings and secrets; `None` when calls are off.
+    pub voice: Option<Arc<VoiceRuntime>>,
 }
 
 #[derive(Debug, Default)]
@@ -229,7 +232,15 @@ impl AppState {
             github_diffs: Arc::default(),
             work_queue_wake: Arc::default(),
             task_sync: Arc::default(),
+            voice: None,
         }
+    }
+
+    /// Turns voice calls on.
+    #[must_use]
+    pub fn with_voice(mut self, voice: Option<Arc<VoiceRuntime>>) -> Self {
+        self.voice = voice;
+        self
     }
 
     /// Shares a [`DispatchBaseline`] that the embedded dispatcher fills once its config loads.

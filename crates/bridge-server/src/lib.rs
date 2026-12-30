@@ -27,6 +27,7 @@ pub mod state;
 pub mod task_sync;
 pub mod telemetry;
 mod verify;
+pub mod voice;
 pub mod work_queue;
 
 pub use auth::{AuthConfig, is_loopback_host, validate_startup_security};

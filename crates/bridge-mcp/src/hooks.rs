@@ -6,8 +6,9 @@ use std::path::{Path, PathBuf};
 
 use async_trait::async_trait;
 use bridge_core::{
-    BridgeError, BridgeResult, BuildLeaseSnapshot, CreateGitHubRepo, GitHubRepoInfo, PrMergeMethod,
-    PullRequestChecks, ReviewRecord, VerificationRun, VerifySuite, WorkItem,
+    BridgeError, BridgeResult, BuildLeaseSnapshot, CreateGitHubRepo, DefaultBranchChecks,
+    GitHubRepoInfo, PrMergeMethod, PullRequestChecks, ReviewRecord, VerificationRun, VerifySuite,
+    WorkItem,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -167,6 +168,18 @@ pub trait BridgeHooks: Send + Sync {
     ) -> BridgeResult<PullRequestChecks> {
         let _ = (project, pr_number);
         Err(github_not_configured())
+    }
+
+    /// Reads the latest CI check status for `project`'s default branch (e.g. `"main"`).
+    ///
+    /// Returns `Ok(None)` when the GitHub bridge is disabled or the repository has no checks on
+    /// its default branch.
+    async fn default_branch_checks_status(
+        &self,
+        project: &str,
+    ) -> BridgeResult<Option<DefaultBranchChecks>> {
+        let _ = project;
+        Ok(None)
     }
 
     /// Merges `pr_number` in `project`'s repository only if its head is exactly `head_sha`.

@@ -12,7 +12,8 @@ use bridge_connectors::{
     summarize_checks_status, truncate_discord_content,
 };
 use bridge_core::{
-    BridgeError, BridgeStore, HubEvent, ItemStatus, MessageSource, PrMergeMethod, ReviewVerdict,
+    BridgeError, BridgeStore, DefaultBranchChecks, HubEvent, ItemStatus, MessageSource,
+    PrMergeMethod, ReviewVerdict, parse_timestamp,
 };
 use common::InMemoryStore;
 use common::fake_runner::FakeCommandRunner;
@@ -1561,5 +1562,754 @@ async fn create_pr_with_draft_false_marks_existing_draft_pr_ready() {
             "--repo".to_string(),
             "org/demo".to_string(),
         ]
+    );
+}
+
+fn err_out(stderr: &str) -> CommandOutput {
+    CommandOutput {
+        status_code: 1,
+        stdout: String::new(),
+        stderr: stderr.to_string(),
+    }
+}
+
+fn failed_pr_view_json(repo: &str, job: u64) -> String {
+    serde_json::json!({
+        "headRefOid": MERGE_SHA,
+        "statusCheckRollup": [{
+            "__typename": "CheckRun",
+            "name": "ci / test",
+            "status": "COMPLETED",
+            "conclusion": "FAILURE",
+            "detailsUrl": format!("https://github.com/{repo}/actions/runs/50/job/{job}"),
+        }],
+    })
+    .to_string()
+}
+
+#[test]
+fn default_branch_checks_serde_omits_empty_optional_fields() {
+    let minimal = DefaultBranchChecks {
+        branch: "main".to_string(),
+        sha: MERGE_SHA.to_string(),
+        status: "green".to_string(),
+        failed_checks: Vec::new(),
+        commit_summary: None,
+        checked_at: None,
+    };
+    let json = serde_json::to_value(&minimal).unwrap();
+    let obj = json.as_object().unwrap();
+    assert_eq!(obj.get("branch").and_then(|v| v.as_str()), Some("main"));
+    assert_eq!(obj.get("status").and_then(|v| v.as_str()), Some("green"));
+    assert!(!obj.contains_key("failed_checks"));
+    assert!(!obj.contains_key("commit_summary"));
+    assert!(!obj.contains_key("checked_at"));
+
+    let round_trip: DefaultBranchChecks = serde_json::from_value(json).unwrap();
+    assert_eq!(round_trip, minimal);
+}
+
+#[tokio::test]
+async fn default_branch_checks_validates_inputs_and_returns_none_without_checks() {
+    // Rejects invalid repo or branch before spawning `gh`.
+    let empty_runner = FakeCommandRunner::new(Vec::new());
+    let empty_bridge = GitHubBridge::new(InMemoryStore::new(), empty_runner.clone());
+    assert!(matches!(
+        empty_bridge
+            .default_branch_checks("not-a-repo", "main")
+            .await,
+        Err(BridgeError::InvalidInput(_))
+    ));
+    assert!(matches!(
+        empty_bridge
+            .default_branch_checks("acme/widget", "--bad-flag")
+            .await,
+        Err(BridgeError::InvalidInput(_))
+    ));
+    assert!(matches!(
+        empty_bridge
+            .default_branch_checks("acme/widget", "main..other")
+            .await,
+        Err(BridgeError::InvalidInput(_))
+    ));
+    assert_eq!(empty_runner.calls().len(), 0);
+
+    // Malformed SHA returned by GitHub fails as Connector error.
+    let bad_sha_runner = FakeCommandRunner::new(vec![Ok(ok_out(
+        serde_json::json!({
+            "sha": "not-a-40-char-sha",
+            "commit": { "message": "initial" }
+        })
+        .to_string(),
+    ))]);
+    let bad_sha_bridge = GitHubBridge::new(InMemoryStore::new(), bad_sha_runner);
+    assert!(matches!(
+        bad_sha_bridge
+            .default_branch_checks("acme/widget", "main")
+            .await,
+        Err(BridgeError::Connector(_))
+    ));
+
+    // No check-runs and no commit statuses -> Ok(None).
+    let commit_json = serde_json::json!({
+        "sha": MERGE_SHA.to_uppercase(),
+        "commit": { "message": "feat: add watcher\n\nSecond paragraph ignored" }
+    })
+    .to_string();
+    let none_runner = FakeCommandRunner::new(vec![
+        Ok(ok_out(commit_json)),
+        Ok(ok_out(serde_json::json!({ "check_runs": [] }).to_string())),
+        Ok(ok_out(serde_json::json!({ "statuses": [] }).to_string())),
+    ]);
+    let none_bridge = GitHubBridge::new(InMemoryStore::new(), none_runner.clone());
+    assert_eq!(
+        none_bridge
+            .default_branch_checks("acme/widget", "main")
+            .await
+            .unwrap(),
+        None
+    );
+    let calls = none_runner.calls();
+    assert_eq!(calls.len(), 3);
+    assert_eq!(calls[0].args, ["api", "repos/acme/widget/commits/main"]);
+    assert_eq!(
+        calls[1].args,
+        [
+            "api",
+            &format!("repos/acme/widget/commits/{MERGE_SHA}/check-runs?per_page=100")
+        ]
+    );
+    assert_eq!(
+        calls[2].args,
+        [
+            "api",
+            &format!("repos/acme/widget/commits/{MERGE_SHA}/status")
+        ]
+    );
+}
+
+#[tokio::test]
+async fn default_branch_checks_summarizes_green_and_pending() {
+    let commit_json = serde_json::json!({
+        "sha": MERGE_SHA.to_uppercase(),
+        "commit": { "message": "feat: add watcher\n\nSecond paragraph ignored" }
+    })
+    .to_string();
+
+    // Green: completed success + skipped check runs and success commit status.
+    let green_runner = FakeCommandRunner::new(vec![
+        Ok(ok_out(commit_json.clone())),
+        Ok(ok_out(
+            serde_json::json!({
+                "check_runs": [
+                    {
+                        "name": "ci / test",
+                        "status": "completed",
+                        "conclusion": "success",
+                        "html_url": "https://github.com/acme/widget/runs/1"
+                    },
+                    {
+                        "name": "ci / docs",
+                        "status": "completed",
+                        "conclusion": "skipped",
+                        "details_url": "https://github.com/acme/widget/runs/2"
+                    }
+                ]
+            })
+            .to_string(),
+        )),
+        Ok(ok_out(
+            serde_json::json!({
+                "statuses": [{
+                    "context": "presubmit/local",
+                    "state": "success",
+                    "target_url": "https://ci.example.test/1"
+                }]
+            })
+            .to_string(),
+        )),
+    ]);
+    let green = GitHubBridge::new(InMemoryStore::new(), green_runner)
+        .default_branch_checks("acme/widget", "main")
+        .await
+        .unwrap()
+        .expect("green checks");
+    assert_eq!(green.branch, "main");
+    assert_eq!(green.sha, MERGE_SHA);
+    assert_eq!(green.status, "green");
+    assert_eq!(green.failed_checks, Vec::<String>::new());
+    assert_eq!(green.commit_summary.as_deref(), Some("feat: add watcher"));
+    assert!(parse_timestamp(green.checked_at.as_deref().unwrap()).is_ok());
+
+    // Pending: green check run + in_progress check run.
+    let pending_runner = FakeCommandRunner::new(vec![
+        Ok(ok_out(commit_json)),
+        Ok(ok_out(
+            serde_json::json!({
+                "check_runs": [
+                    {"name": "ci / lint", "status": "completed", "conclusion": "success"},
+                    {"name": "ci / build", "status": "in_progress", "conclusion": null}
+                ]
+            })
+            .to_string(),
+        )),
+        Ok(ok_out(serde_json::json!({ "statuses": [] }).to_string())),
+    ]);
+    let pending = GitHubBridge::new(InMemoryStore::new(), pending_runner)
+        .default_branch_checks("acme/widget", "main")
+        .await
+        .unwrap()
+        .expect("pending checks");
+    assert_eq!(pending.status, "pending");
+    assert_eq!(pending.failed_checks, Vec::<String>::new());
+}
+
+#[tokio::test]
+async fn default_branch_checks_reports_failing_deduped_capped_and_bounded_summary() {
+    let long_subject = format!("fix: {}", "x".repeat(180));
+    let mut failing_runs = vec![
+        serde_json::json!({"name": "ci / alpha", "status": "completed", "conclusion": "failure"}),
+        serde_json::json!({"name": "ci / alpha", "status": "completed", "conclusion": "timed_out"}),
+    ];
+    for idx in 1..=13 {
+        failing_runs.push(serde_json::json!({
+            "name": format!("ci / job-{idx:02}"),
+            "status": "completed",
+            "conclusion": "failure"
+        }));
+    }
+    let failing_runner = FakeCommandRunner::new(vec![
+        Ok(ok_out(
+            serde_json::json!({
+                "sha": MERGE_SHA,
+                "commit": { "message": format!("{long_subject}\n\nbody") }
+            })
+            .to_string(),
+        )),
+        Ok(ok_out(
+            serde_json::json!({ "check_runs": failing_runs }).to_string(),
+        )),
+        Ok(ok_out(
+            serde_json::json!({
+                "statuses": [{
+                    "context": "external/gate",
+                    "state": "error"
+                }]
+            })
+            .to_string(),
+        )),
+    ]);
+    let failing = GitHubBridge::new(InMemoryStore::new(), failing_runner)
+        .default_branch_checks("acme/widget", "main")
+        .await
+        .unwrap()
+        .expect("failing checks");
+    assert_eq!(failing.status, "failing");
+    assert_eq!(failing.failed_checks.len(), 12);
+    assert_eq!(failing.failed_checks[0], "ci / alpha");
+    assert_eq!(failing.failed_checks[1], "ci / job-01");
+    assert_eq!(failing.failed_checks[11], "ci / job-11");
+    let summary = failing.commit_summary.as_deref().unwrap();
+    assert!(
+        summary.chars().count() <= 140,
+        "summary too long: {summary}"
+    );
+    assert!(summary.ends_with('…'), "expected ellipsis: {summary}");
+}
+
+#[tokio::test]
+async fn default_branch_checks_fails_closed_on_malformed_running_or_errored_checks() {
+    let commit_json = serde_json::json!({
+        "sha": MERGE_SHA,
+        "commit": { "message": "chore: bump deps" }
+    })
+    .to_string();
+
+    // Re-running check with stale `conclusion: "success"` must fail closed as "pending".
+    let cases = [
+        (
+            "in_progress with stale success",
+            serde_json::json!({
+                "check_runs": [{
+                    "name": "ci / test",
+                    "status": "in_progress",
+                    "conclusion": "success"
+                }]
+            }),
+            serde_json::json!({ "statuses": [] }),
+        ),
+        (
+            "completed with null conclusion",
+            serde_json::json!({
+                "check_runs": [{
+                    "name": "ci / test",
+                    "status": "completed",
+                    "conclusion": null
+                }]
+            }),
+            serde_json::json!({ "statuses": [] }),
+        ),
+        (
+            "completed with unknown conclusion",
+            serde_json::json!({
+                "check_runs": [{
+                    "name": "ci / test",
+                    "status": "completed",
+                    "conclusion": "unrecognized_outcome"
+                }]
+            }),
+            serde_json::json!({ "statuses": [] }),
+        ),
+        (
+            "status context with unknown state",
+            serde_json::json!({ "check_runs": [] }),
+            serde_json::json!({
+                "statuses": [{
+                    "context": "ext/check",
+                    "state": "mystery"
+                }]
+            }),
+        ),
+        (
+            "status context with null state",
+            serde_json::json!({ "check_runs": [] }),
+            serde_json::json!({
+                "statuses": [{
+                    "context": "ext/check",
+                    "state": null
+                }]
+            }),
+        ),
+    ];
+
+    for (label, runs_json, status_json) in cases {
+        let runner = FakeCommandRunner::new(vec![
+            Ok(ok_out(commit_json.clone())),
+            Ok(ok_out(runs_json.to_string())),
+            Ok(ok_out(status_json.to_string())),
+        ]);
+        let res = GitHubBridge::new(InMemoryStore::new(), runner)
+            .default_branch_checks("acme/widget", "main")
+            .await
+            .expect(label)
+            .expect("expected Some");
+        assert_eq!(res.status, "pending", "{label}");
+        assert_eq!(res.failed_checks, Vec::<String>::new(), "{label}");
+    }
+
+    // Combined status endpoint failure must propagate an error rather than falsely reporting green.
+    let err_runner = FakeCommandRunner::new(vec![
+        Ok(ok_out(commit_json)),
+        Ok(ok_out(
+            serde_json::json!({
+                "check_runs": [{
+                    "name": "ci / test",
+                    "status": "completed",
+                    "conclusion": "success"
+                }]
+            })
+            .to_string(),
+        )),
+        Ok(err_out("HTTP 500 internal error")),
+    ]);
+    let err = GitHubBridge::new(InMemoryStore::new(), err_runner)
+        .default_branch_checks("acme/widget", "main")
+        .await
+        .expect_err("status API error must fail closed");
+    assert!(matches!(err, BridgeError::Connector(_)));
+}
+
+#[tokio::test]
+async fn failed_checks_read_job_log_retries_transient_error_once() {
+    let runner = FakeCommandRunner::new(vec![
+        Ok(ok_out(failed_pr_view_json("acme/widget", 101))),
+        Ok(err_out("HTTP 502 Bad Gateway")),
+        Ok(ok_out(
+            "2026-01-02T03:04:05Z running tests\n\
+             2026-01-02T03:04:06Z ##[error]assertion failed in unit test\n"
+                .to_string(),
+        )),
+    ]);
+    let bridge = GitHubBridge::new(InMemoryStore::new(), runner.clone());
+
+    let checks = bridge.failed_checks("acme/widget", 9).await.unwrap();
+    assert_eq!(checks.failed.len(), 1);
+    assert_eq!(checks.failed[0].log_note, None);
+    let tail = checks.failed[0].log_tail.as_deref().unwrap();
+    assert!(tail.contains("assertion failed in unit test"), "{tail}");
+
+    let calls = runner.calls();
+    assert_eq!(calls.len(), 3);
+    assert_eq!(
+        calls[1].args,
+        ["api", "repos/acme/widget/actions/jobs/101/logs"]
+    );
+    assert_eq!(
+        calls[2].args,
+        ["api", "repos/acme/widget/actions/jobs/101/logs"]
+    );
+}
+
+#[tokio::test]
+async fn failed_checks_read_job_log_falls_back_to_log_failed_on_error_oversized_and_empty() {
+    // (a) Primary log errors on both attempts -> falls back to `gh run view --job ... --log-failed`.
+    let err_runner = FakeCommandRunner::new(vec![
+        Ok(ok_out(failed_pr_view_json("acme/widget", 202))),
+        Ok(err_out("HTTP 500")),
+        Ok(err_out("HTTP 500")),
+        Ok(ok_out(
+            "ci / test\tRun tests\t2026-01-02T03:04:05Z token ghp_abcdefghijklmnopqrstuvwxyz0123456789\n\
+             ci / test\tRun tests\t2026-01-02T03:04:06Z test failure on line 99\n"
+                .to_string(),
+        )),
+    ]);
+    let err_checks = GitHubBridge::new(InMemoryStore::new(), err_runner.clone())
+        .failed_checks("acme/widget", 10)
+        .await
+        .unwrap();
+    assert_eq!(err_checks.failed[0].log_note, None);
+    let err_tail = err_checks.failed[0].log_tail.as_deref().unwrap();
+    assert!(err_tail.contains("test failure on line 99"), "{err_tail}");
+    assert!(!err_tail.contains("ghp_abcdefghij"), "{err_tail}");
+    let err_calls = err_runner.calls();
+    assert_eq!(err_calls.len(), 4);
+    assert_eq!(
+        err_calls[3].args,
+        [
+            "run",
+            "view",
+            "--job",
+            "202",
+            "--repo",
+            "acme/widget",
+            "--log-failed",
+        ]
+    );
+
+    // (b) Oversized raw log (>= 8 MiB) skips retry and falls straight through to `--log-failed`.
+    let huge_log = "a".repeat(8 * 1024 * 1024);
+    let huge_runner = FakeCommandRunner::new(vec![
+        Ok(ok_out(failed_pr_view_json("acme/widget", 203))),
+        Ok(ok_out(huge_log)),
+        Ok(ok_out(
+            "ci / test\tCargo test\tfailed: expected 2, got 3\n".to_string(),
+        )),
+    ]);
+    let huge_checks = GitHubBridge::new(InMemoryStore::new(), huge_runner.clone())
+        .failed_checks("acme/widget", 11)
+        .await
+        .unwrap();
+    assert_eq!(huge_checks.failed[0].log_note, None);
+    assert!(
+        huge_checks.failed[0]
+            .log_tail
+            .as_deref()
+            .unwrap()
+            .contains("expected 2, got 3")
+    );
+    let huge_calls = huge_runner.calls();
+    assert_eq!(huge_calls.len(), 3);
+    assert_eq!(
+        huge_calls[1].args,
+        ["api", "repos/acme/widget/actions/jobs/203/logs"]
+    );
+    assert_eq!(
+        huge_calls[2].args,
+        [
+            "run",
+            "view",
+            "--job",
+            "203",
+            "--repo",
+            "acme/widget",
+            "--log-failed",
+        ]
+    );
+
+    // (c) Whitespace-only raw log falls straight through to `--log-failed`.
+    let blank_runner = FakeCommandRunner::new(vec![
+        Ok(ok_out(failed_pr_view_json("acme/widget", 204))),
+        Ok(ok_out("   \n\t  ".to_string())),
+        Ok(ok_out("ci / test\tLint\tclippy failed\n".to_string())),
+    ]);
+    let blank_checks = GitHubBridge::new(InMemoryStore::new(), blank_runner.clone())
+        .failed_checks("acme/widget", 12)
+        .await
+        .unwrap();
+    assert_eq!(blank_checks.failed[0].log_note, None);
+    assert!(
+        blank_checks.failed[0]
+            .log_tail
+            .as_deref()
+            .unwrap()
+            .contains("clippy failed")
+    );
+    assert_eq!(blank_runner.calls().len(), 3);
+}
+
+#[tokio::test]
+async fn failed_checks_read_job_log_falls_back_to_annotations_and_failed_steps() {
+    let annotations_json = serde_json::json!([
+        {
+            "path": "src/lib.rs",
+            "start_line": 42,
+            "annotation_level": "failure",
+            "message": "mismatched types\nsecret ghp_abcdefghijklmnopqrstuvwxyz0123456789"
+        },
+        {
+            "path": ".github",
+            "start_line": 1,
+            "annotation_level": "warning",
+            "message": "deprecated action"
+        }
+    ])
+    .to_string();
+    let job_json = serde_json::json!({
+        "id": 303,
+        "steps": [
+            {"name": "Checkout", "conclusion": "success"},
+            {"name": "Run unit tests", "conclusion": "failure"},
+            {"name": "Upload artifacts", "conclusion": "cancelled"},
+            {"name": "Integration suite", "conclusion": "timed_out"},
+            {"name": "Post cleanup", "conclusion": "skipped"}
+        ]
+    })
+    .to_string();
+
+    let runner = FakeCommandRunner::new(vec![
+        Ok(ok_out(failed_pr_view_json("acme/widget", 303))),
+        Ok(err_out("HTTP 410 Gone")),
+        Ok(err_out("HTTP 410 Gone")),
+        Ok(err_out("log expired")),
+        Ok(ok_out(annotations_json)),
+        Ok(ok_out(job_json)),
+    ]);
+    let checks = GitHubBridge::new(InMemoryStore::new(), runner.clone())
+        .failed_checks("acme/widget", 13)
+        .await
+        .unwrap();
+
+    assert_eq!(
+        checks.failed[0].log_note.as_deref(),
+        Some("Raw job log unavailable; showing failed steps and check annotations.")
+    );
+    let summary = checks.failed[0].log_tail.as_deref().unwrap();
+    assert!(summary.contains("Failed steps:"), "{summary}");
+    assert!(summary.contains("- Run unit tests (failure)"), "{summary}");
+    assert!(
+        summary.contains("- Upload artifacts (cancelled)"),
+        "{summary}"
+    );
+    assert!(
+        summary.contains("- Integration suite (timed_out)"),
+        "{summary}"
+    );
+    assert!(!summary.contains("Checkout"), "{summary}");
+    assert!(!summary.contains("Post cleanup"), "{summary}");
+    assert!(summary.contains("Annotations:"), "{summary}");
+    assert!(
+        summary.contains("- src/lib.rs:42 [failure] mismatched types"),
+        "{summary}"
+    );
+    assert!(
+        summary.contains("- .github:1 [warning] deprecated action"),
+        "{summary}"
+    );
+    assert!(!summary.contains("ghp_abcdefghij"), "{summary}");
+
+    let calls = runner.calls();
+    assert_eq!(calls.len(), 6);
+    assert_eq!(
+        calls[4].args,
+        [
+            "api",
+            "repos/acme/widget/check-runs/303/annotations?per_page=30"
+        ]
+    );
+    assert_eq!(calls[5].args, ["api", "repos/acme/widget/actions/jobs/303"]);
+}
+
+#[tokio::test]
+async fn failed_checks_read_job_log_handles_partial_step_only_fallback() {
+    let partial_runner = FakeCommandRunner::new(vec![
+        Ok(ok_out(failed_pr_view_json("acme/widget", 304))),
+        Ok(err_out("HTTP 410")),
+        Ok(err_out("HTTP 410")),
+        Ok(err_out("log expired")),
+        Ok(err_out("HTTP 403")),
+        Ok(ok_out(
+            serde_json::json!({
+                "steps": [{"name": "Cargo clippy", "conclusion": "failure"}]
+            })
+            .to_string(),
+        )),
+    ]);
+    let partial = GitHubBridge::new(InMemoryStore::new(), partial_runner)
+        .failed_checks("acme/widget", 14)
+        .await
+        .unwrap();
+    assert_eq!(
+        partial.failed[0].log_note.as_deref(),
+        Some("Raw job log unavailable; showing failed steps and check annotations.")
+    );
+    assert!(
+        partial.failed[0]
+            .log_tail
+            .as_deref()
+            .unwrap()
+            .contains("- Cargo clippy (failure)")
+    );
+}
+
+#[tokio::test]
+async fn failed_checks_read_job_log_sets_final_note_when_all_tiers_yield_nothing() {
+    let runner = FakeCommandRunner::new(vec![
+        Ok(ok_out(failed_pr_view_json("acme/widget", 404))),
+        Ok(err_out("HTTP 410 Gone")),
+        Ok(err_out("HTTP 410 Gone")),
+        Ok(err_out("no failed logs")),
+        Ok(ok_out("[]".to_string())),
+        Ok(ok_out(
+            serde_json::json!({
+                "steps": [{"name": "Checkout", "conclusion": "success"}]
+            })
+            .to_string(),
+        )),
+    ]);
+    let checks = GitHubBridge::new(InMemoryStore::new(), runner.clone())
+        .failed_checks("acme/widget", 15)
+        .await
+        .unwrap();
+
+    assert_eq!(checks.failed[0].log_tail, None);
+    assert_eq!(
+        checks.failed[0].log_note.as_deref(),
+        Some("GitHub didn't return this log.")
+    );
+    assert_eq!(runner.calls().len(), 6);
+}
+
+#[tokio::test]
+async fn failed_checks_read_job_log_guards_oversized_log_failed_and_falls_back_to_tier3() {
+    let oversized_log = "x".repeat(8 * 1024 * 1024);
+
+    // Oversized Tier 2 `--log-failed` (>= 8 MiB) must NOT return head-truncated output;
+    // it falls through cleanly to Tier 3 check-run annotations and failed job steps.
+    let annotations_json = serde_json::json!([
+        {
+            "path": "src/worker.rs",
+            "start_line": 77,
+            "annotation_level": "failure",
+            "message": "assertion `left == right` failed"
+        }
+    ])
+    .to_string();
+    let job_json = serde_json::json!({
+        "id": 501,
+        "steps": [
+            {"name": "Checkout", "conclusion": "success"},
+            {"name": "Run verbose test suite", "conclusion": "failure"}
+        ]
+    })
+    .to_string();
+    let tier3_runner = FakeCommandRunner::new(vec![
+        Ok(ok_out(failed_pr_view_json("acme/widget", 501))),
+        Ok(ok_out(oversized_log.clone())),
+        Ok(ok_out(oversized_log)),
+        Ok(ok_out(annotations_json)),
+        Ok(ok_out(job_json)),
+    ]);
+    let tier3_checks = GitHubBridge::new(InMemoryStore::new(), tier3_runner.clone())
+        .failed_checks("acme/widget", 16)
+        .await
+        .unwrap();
+    assert_eq!(
+        tier3_checks.failed[0].log_note.as_deref(),
+        Some("Raw job log unavailable; showing failed steps and check annotations.")
+    );
+    let summary = tier3_checks.failed[0].log_tail.as_deref().unwrap();
+    assert!(
+        summary.contains("- Run verbose test suite (failure)"),
+        "{summary}"
+    );
+    assert!(
+        summary.contains("- src/worker.rs:77 [failure] assertion `left == right` failed"),
+        "{summary}"
+    );
+    assert!(
+        !summary.contains("xxxxxxxx"),
+        "head-truncated --log-failed output must not leak into log_tail: {summary}"
+    );
+    let tier3_calls = tier3_runner.calls();
+    assert_eq!(tier3_calls.len(), 5);
+    assert_eq!(
+        tier3_calls[2].args,
+        [
+            "run",
+            "view",
+            "--job",
+            "501",
+            "--repo",
+            "acme/widget",
+            "--log-failed",
+        ]
+    );
+    assert_eq!(
+        tier3_calls[3].args,
+        [
+            "api",
+            "repos/acme/widget/check-runs/501/annotations?per_page=30"
+        ]
+    );
+    assert_eq!(
+        tier3_calls[4].args,
+        ["api", "repos/acme/widget/actions/jobs/501"]
+    );
+}
+
+#[tokio::test]
+async fn failed_checks_read_job_log_notes_too_long_when_capped_and_tier3_empty() {
+    let oversized_log = "x".repeat(8 * 1024 * 1024);
+
+    // (a) Tier 2 hits the size cap and Tier 3 yields nothing -> size-cap note.
+    let cap_tier2_runner = FakeCommandRunner::new(vec![
+        Ok(ok_out(failed_pr_view_json("acme/widget", 502))),
+        Ok(err_out("HTTP 500")),
+        Ok(err_out("HTTP 500")),
+        Ok(ok_out(oversized_log.clone())),
+        Ok(ok_out("[]".to_string())),
+        Ok(ok_out(
+            serde_json::json!({
+                "steps": [{"name": "Checkout", "conclusion": "success"}]
+            })
+            .to_string(),
+        )),
+    ]);
+    let cap_tier2_checks = GitHubBridge::new(InMemoryStore::new(), cap_tier2_runner)
+        .failed_checks("acme/widget", 17)
+        .await
+        .unwrap();
+    assert_eq!(cap_tier2_checks.failed[0].log_tail, None);
+    assert_eq!(
+        cap_tier2_checks.failed[0].log_note.as_deref(),
+        Some("The log is too long to read here.")
+    );
+
+    // (b) Tier 1 hits the size cap, Tier 2 errors, and Tier 3 yields nothing -> size-cap note.
+    let cap_tier1_runner = FakeCommandRunner::new(vec![
+        Ok(ok_out(failed_pr_view_json("acme/widget", 503))),
+        Ok(ok_out(oversized_log)),
+        Ok(err_out("no failed logs")),
+        Ok(ok_out("[]".to_string())),
+        Ok(ok_out(serde_json::json!({ "steps": [] }).to_string())),
+    ]);
+    let cap_tier1_checks = GitHubBridge::new(InMemoryStore::new(), cap_tier1_runner)
+        .failed_checks("acme/widget", 18)
+        .await
+        .unwrap();
+    assert_eq!(cap_tier1_checks.failed[0].log_tail, None);
+    assert_eq!(
+        cap_tier1_checks.failed[0].log_note.as_deref(),
+        Some("The log is too long to read here.")
     );
 }

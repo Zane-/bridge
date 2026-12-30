@@ -18,8 +18,10 @@
 //! and an item that is not blocked or draft. A global dispatch pause suspends auto-merge
 //! entirely. When the admin configured `verify_suites`, every required suite must also have a
 //! passing hub run at the exact head (see [`check_verification_gate`]). The live-PR check also
-//! verifies live GitHub checks (failing closed whenever the repository uses CI), before the
-//! SHA-pinned merge and `[PR Auto-Merged]` audit posted to `#merges`.
+//! verifies live GitHub checks (failing closed whenever the repository uses CI) and pauses
+//! auto-merge whenever the default branch's CI is failing, before the SHA-pinned merge and
+//! `[PR Auto-Merged]` audit posted to `#merges`. Human `merge_pr` approval cards bypass the
+//! red-default-branch pause so fix PRs can still be approved and merged.
 //!
 //! Goal PRs need a card unless the hub owner turned auto-merge on for the goal: if a task tied to
 //! the PR, or its parent, was ever linked to a goal without it, or to a goal since deleted, only
@@ -553,6 +555,7 @@ async fn check_live_ci_status(
     pr_number: u64,
     live: &PullRequestState,
     item_had_checks: bool,
+    default_branch_had_checks: bool,
 ) -> BridgeResult<()> {
     match classify_checks_status(live.checks_status.as_deref()) {
         ChecksStatusClass::Green => Ok(()),
@@ -572,6 +575,7 @@ async fn check_live_ci_status(
             let repo_uses_ci = live.checks_count > 0
                 || live_has_status
                 || item_had_checks
+                || default_branch_had_checks
                 || state.store.project_has_observed_ci_checks(project).await?;
             if repo_uses_ci {
                 let status = live
@@ -589,10 +593,10 @@ async fn check_live_ci_status(
     }
 }
 
-/// Reads the live PR and checks it is ready at `head_sha`, its live GitHub checks are green
-/// (failing closed whenever the repository uses CI), and it is still not a goal's and not
-/// delegated work. The PR may name a task that no sync has recorded yet, so its live branch and
-/// body decide.
+/// Reads the live PR and checks it is ready at `head_sha`, still not a goal's and not delegated
+/// work, the repository's default branch CI is not failing, and the PR's live GitHub checks are
+/// green (failing closed whenever the repository uses CI). The PR may name a task that no sync
+/// has recorded yet, so its live branch and body decide.
 async fn check_live_auto_merge(
     state: &McpState,
     project: &str,
@@ -602,13 +606,38 @@ async fn check_live_auto_merge(
 ) -> BridgeResult<()> {
     let live = state.hooks.github_pr_state(project, pr_number).await?;
     check_pr_ready(&live, pr_number, head_sha)?;
-    check_live_ci_status(state, project, pr_number, &live, item_had_checks).await?;
     state
         .store
         .record_pr_task_refs(project, pr_number, &live.task_refs)
         .await?;
     refuse_goal_pr(state, project, pr_number).await?;
-    refuse_delegated_pr(state, project, pr_number, &live.head_branch).await
+    refuse_delegated_pr(state, project, pr_number, &live.head_branch).await?;
+
+    let main_checks = state.hooks.default_branch_checks_status(project).await?;
+    if let Some(ref main) = main_checks
+        && classify_checks_status(Some(&main.status)) == ChecksStatusClass::Failed
+    {
+        let branch = main.branch.trim();
+        let branch = if branch.is_empty() { "main" } else { branch };
+        let short_sha: String = main.sha.trim().chars().take(7).collect();
+        let failed_detail = if main.failed_checks.is_empty() {
+            String::new()
+        } else {
+            format!(" (failed: {})", main.failed_checks.join(", "))
+        };
+        return Err(BridgeError::Conflict(format!(
+            "auto-merge paused: default branch '{branch}' CI is failing @ {short_sha}{failed_detail}; wait until '{branch}' turns green, fix '{branch}', or raise a human merge_pr approval card"
+        )));
+    }
+    check_live_ci_status(
+        state,
+        project,
+        pr_number,
+        &live,
+        item_had_checks,
+        main_checks.is_some(),
+    )
+    .await
 }
 
 /// Verifies that every `required` configured suite has a hub verification run at exactly

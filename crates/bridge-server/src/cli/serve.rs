@@ -150,6 +150,7 @@ pub(super) async fn run_serve(args: ServeArgs) -> Result<()> {
         repo: cfg.github.default_repo.clone(),
         last_sync_at: None,
         error: None,
+        main_checks: None,
     };
 
     let resolved_default_project = resolve_project_slug(args.default_project.as_deref());
@@ -540,6 +541,15 @@ async fn run_github_sync_once(
             Ok(report) => {
                 synced_projects += 1;
                 status.record_github_sync_ok(repo);
+                let _ = crate::hooks::sync_default_branch_checks(
+                    store,
+                    bridge,
+                    status,
+                    &project.slug,
+                    repo,
+                    &project.default_branch,
+                )
+                .await;
                 let changes = report.created
                     + report.updated
                     + report.reviews_imported
@@ -1065,17 +1075,32 @@ mod tests {
         }])
         .to_string();
 
+        let main_sha = "1111222233334444555566667777888899990000";
+        let ok = |stdout: String| CommandOutput {
+            status_code: 0,
+            stdout,
+            stderr: String::new(),
+        };
+        let main_commit = serde_json::json!({
+            "sha": main_sha,
+            "commit": { "message": "Ship default branch fix (#1520)" }
+        })
+        .to_string();
+        let main_check_runs = serde_json::json!({
+            "check_runs": [{ "name": "ci", "status": "completed", "conclusion": "success" }]
+        })
+        .to_string();
+
         let runner = QueuedGhRunner::new(vec![
             CommandOutput {
                 status_code: 1,
                 stdout: String::new(),
                 stderr: "HTTP 500 temporary".to_string(),
             },
-            CommandOutput {
-                status_code: 0,
-                stdout: penny_pr,
-                stderr: String::new(),
-            },
+            ok(penny_pr),
+            ok(main_commit),
+            ok(main_check_runs),
+            ok(serde_json::json!({ "statuses": [] }).to_string()),
         ]);
         let bridge = Arc::new(GitHubBridge::new(
             Arc::clone(&store),
@@ -1088,6 +1113,7 @@ mod tests {
                 repo: None,
                 last_sync_at: None,
                 error: None,
+                main_checks: None,
             },
             DiscordBridgeStatus::default(),
         );
@@ -1102,11 +1128,7 @@ mod tests {
         ));
 
         let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
-        while store
-            .find_item_by_pr("penny", 1524)
-            .await
-            .unwrap()
-            .is_none()
+        while status.snapshot().github.main_checks.is_none()
             && tokio::time::Instant::now() < deadline
         {
             tokio::time::sleep(Duration::from_millis(10)).await;
@@ -1118,13 +1140,17 @@ mod tests {
             .unwrap()
             .unwrap();
 
-        assert_eq!(runner.calls().len(), 2);
+        assert_eq!(runner.calls().len(), 5);
         let synced_item = store.find_item_by_pr("penny", 1524).await.unwrap().unwrap();
         assert_eq!(synced_item.pr_number, Some(1524));
         let snap = status.snapshot();
         assert_eq!(snap.github.repo.as_deref(), Some("Zane-/penny"));
         assert!(snap.github.last_sync_at.is_some());
         assert_eq!(snap.github.error, None);
+        let main_checks = snap.github.main_checks.expect("main_checks populated");
+        assert_eq!(main_checks.branch, "main");
+        assert_eq!(main_checks.sha, main_sha);
+        assert_eq!(main_checks.status, "green");
     }
 
     #[tokio::test]

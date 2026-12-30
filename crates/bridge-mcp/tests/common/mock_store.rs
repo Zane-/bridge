@@ -5,14 +5,14 @@ use std::sync::{Mutex, MutexGuard};
 
 use async_trait::async_trait;
 use bridge_core::{
-    AcquireLock, ActingSession, AgentPresence, BridgeError, BridgeResult, BridgeStore, ClaimItem,
-    CreateItem, CreateSubagentTask, CreateThread, CreateToken, CreatedToken, DispatchControl,
-    DispatchRouteFilter, DispatchRun, DispatchRunFilter, ForumThread, HubEvent, ItemFilter,
-    Message, MessageSource, PostMessage, Project, ProjectDispatchSettings, ReadMessagesFilter,
-    RegisterAgent, ReleaseItem, ReleaseLock, ResourceLock, ReviewQueueFilter, ReviewRecord,
-    RunEvent, SessionRoute, SteerMode, SubagentFilter, SubagentTask, SubmitReview, ThreadFilter,
-    TokenRecord, UpdateItem, UpdateSubagentTask, UpdateThread, UpsertProject, WorkItem,
-    generate_token, now_rfc3339,
+    AcquireLock, ActingSession, AgentPresence, ApprovalRequest, BridgeError, BridgeResult,
+    BridgeStore, ClaimItem, CreateItem, CreateSubagentTask, CreateThread, CreateToken,
+    CreatedToken, DispatchControl, DispatchRouteFilter, DispatchRun, DispatchRunFilter,
+    ForumThread, HubEvent, ItemFilter, Message, MessageSource, PostMessage, Project,
+    ProjectDispatchSettings, ReadMessagesFilter, RegisterAgent, ReleaseItem, ReleaseLock,
+    ResourceLock, ReviewQueueFilter, ReviewRecord, RunEvent, SessionRoute, SteerMode,
+    SubagentFilter, SubagentTask, SubmitReview, ThreadFilter, TokenRecord, UpdateItem,
+    UpdateSubagentTask, UpdateThread, UpsertProject, WorkItem, generate_token, now_rfc3339,
 };
 use tokio::sync::broadcast;
 use uuid::Uuid;
@@ -38,6 +38,7 @@ pub(super) struct StoreData {
     pub delegated_prs: BTreeSet<(String, u64)>,
     pub acting_for_others: bool,
     pub recorded_pr_task_refs: Vec<(String, u64, Vec<String>)>,
+    pub approvals: BTreeMap<String, ApprovalRequest>,
     pub next_seq: i64,
     pub touch_calls: Vec<String>,
     pub fail_touch_agent: bool,
@@ -89,6 +90,13 @@ impl MockStore {
     pub fn clear_touch_calls(&self) {
         if let Ok(mut data) = self.lock_data() {
             data.touch_calls.clear();
+        }
+    }
+
+    #[allow(dead_code)]
+    pub fn insert_approval(&self, card: ApprovalRequest) {
+        if let Ok(mut data) = self.lock_data() {
+            data.approvals.insert(card.id.clone(), card);
         }
     }
 
@@ -547,6 +555,28 @@ impl BridgeStore for MockStore {
         parent_agent_id: &str,
     ) -> BridgeResult<usize> {
         self.op_count_active_subagents_for_parent(parent_run_id, parent_agent_id)
+    }
+
+    async fn get_approval(&self, id: &str) -> BridgeResult<Option<ApprovalRequest>> {
+        Ok(self.lock_data()?.approvals.get(id).cloned())
+    }
+
+    async fn consume_approval(&self, id: &str, actor_id: &str) -> BridgeResult<ApprovalRequest> {
+        let mut data = self.lock_data()?;
+        let card = data
+            .approvals
+            .get_mut(id)
+            .ok_or_else(|| BridgeError::NotFound(format!("approval '{id}'")))?;
+        if card.used_at.is_some() {
+            return Err(BridgeError::Conflict(format!(
+                "approval '{id}' was already used"
+            )));
+        }
+        let now = now_rfc3339();
+        card.used_at = Some(now.clone());
+        card.used_by = Some(actor_id.to_string());
+        card.updated_at = now;
+        Ok(card.clone())
     }
 
     fn subscribe(&self) -> broadcast::Receiver<HubEvent> {

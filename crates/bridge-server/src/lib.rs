@@ -12,6 +12,7 @@ pub mod build_lease;
 pub mod build_lease_sock;
 pub mod cli;
 pub mod daily_report;
+mod default_branch_ci;
 pub mod error;
 pub mod goal_checkins;
 pub mod health_watchdog;

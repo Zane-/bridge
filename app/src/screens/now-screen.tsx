@@ -18,6 +18,7 @@ import {
 import { BridgeRefreshScrollView } from '@/components/bridge-refresh-scroll-view';
 import { BuildPoolCard } from '@/components/build-pool-card';
 import { ConflictRadarCard } from '@/components/conflict-radar-card';
+import { DefaultBranchCiBanner } from '@/components/default-branch-ci-banner';
 import { Icon, type IconName } from '@/components/icon';
 import { isRunActive, LiveRunCard } from '@/components/live-run-card';
 import { RelativeTime } from '@/components/relative-time';
@@ -156,6 +157,7 @@ export function NowScreen() {
     lastSyncedAt,
     refreshAll,
     activeProject,
+    bridges,
     copyText,
     showToast,
   } = useBridgeStore();
@@ -619,6 +621,8 @@ export function NowScreen() {
           alignSelf: 'center',
         }}
       >
+        <DefaultBranchCiBanner checks={bridges.github.main_checks} onCopySha={copyText} />
+
         {activeTab === 'needs_you' ? (
           <>
             {/* Hero Answer: Does anything need you? */}

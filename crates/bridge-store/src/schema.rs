@@ -26,6 +26,9 @@ CREATE TABLE IF NOT EXISTS projects (
     conventions TEXT NOT NULL DEFAULT '',
     discord_channel_id TEXT,
     discord_webhook_url TEXT,
+    icon_content_type TEXT,
+    icon_data BLOB,
+    icon_version TEXT,
     created_at TEXT NOT NULL
 );
 
@@ -775,6 +778,7 @@ pub(crate) fn init_schema(conn: &Connection) -> BridgeResult<()> {
     conn.execute_batch(SCHEMA_SQL)
         .map_err(|err| map_sqlite_err("initialize sqlite schema", &err))?;
     ensure_project_context_columns(conn)?;
+    ensure_project_icon_columns(conn)?;
     ensure_agent_profile_columns(conn)?;
     ensure_message_role_columns(conn)?;
     ensure_approval_columns(conn)?;
@@ -795,6 +799,22 @@ pub(crate) fn init_schema(conn: &Connection) -> BridgeResult<()> {
     ensure_forum_threads_columns(conn)?;
     ensure_search_fts(conn)?;
     ensure_shared_projects(conn)?;
+    Ok(())
+}
+
+/// Ensures `projects` tables written before custom project icons gain icon storage columns.
+fn ensure_project_icon_columns(conn: &Connection) -> BridgeResult<()> {
+    let columns = table_columns(conn, "projects")?;
+    for (col, ty) in [
+        ("icon_content_type", "TEXT"),
+        ("icon_data", "BLOB"),
+        ("icon_version", "TEXT"),
+    ] {
+        if !columns.contains(col) {
+            conn.execute(&format!("ALTER TABLE projects ADD COLUMN {col} {ty}"), [])
+                .map_err(|err| map_sqlite_err("migrate projects icon columns", &err))?;
+        }
+    }
     Ok(())
 }
 

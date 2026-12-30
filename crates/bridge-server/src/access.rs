@@ -31,6 +31,8 @@ pub const ROUTE_ACCESS: &[(Method, &str, MemberAccess)] = &[
     (Method::GET, "/api/projects", MemberProjects(Viewer)),
     (Method::POST, "/api/projects", OwnerOnly),
     (Method::GET, "/api/projects/{slug}", Project(Named, Viewer)),
+    (Method::GET, "/api/projects/{slug}/icon", Project(Named, Viewer)),
+    (Method::PUT, "/api/projects/{slug}/icon", OwnerOnly),
     (Method::POST, "/api/projects/github-repo", OwnerOnly),
     (Method::GET, "/api/projects/github-repo/options", OwnerOnly),
     (Method::GET, "/api/projects/{slug}/files", Project(Named, Viewer)),

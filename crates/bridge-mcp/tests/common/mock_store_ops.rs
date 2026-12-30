@@ -44,6 +44,7 @@ impl MockStore {
                 conventions: String::new(),
                 discord_channel_id: None,
                 discord_webhook_url: None,
+                icon_url: None,
                 created_at: now,
             });
         entry.name = input.name;

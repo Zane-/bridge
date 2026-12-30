@@ -267,6 +267,21 @@ fn error_display_messages_are_clear() {
 }
 
 #[test]
+fn voice_urls_must_use_the_right_scheme() {
+    let voice = |url: &str, api: &str| {
+        BridgeConfig::from_toml_str(&format!(
+            "[voice]\nenabled = true\nlivekit_url = \"{url}\"\nlivekit_api_url = \"{api}\""
+        ))
+        .and_then(|config| config.validate())
+    };
+    assert!(voice("wss://hub:7880", "").is_ok());
+    assert!(voice("ws://hub:7880", "http://127.0.0.1:7880").is_ok());
+    assert!(voice("http://hub:7880", "").is_err());
+    assert!(voice("wss://hub:7880", "127.0.0.1:7880").is_err());
+    assert!(voice("wss://hub:7880", "ws://127.0.0.1:7880").is_err());
+}
+
+#[test]
 fn url_validators_enforce_discord_hosts_and_redact_credentials() {
     for good in [
         "https://discord.com/api/webhooks/123456789/abc_DEF-123",

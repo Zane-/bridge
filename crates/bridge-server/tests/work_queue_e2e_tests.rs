@@ -1096,3 +1096,45 @@ async fn work_queue_shifts_and_opt_ins_are_strictly_project_scoped() -> Result<(
     assert!(beta_handouts.iter().all(|h| h.project_slug == "beta"));
     Ok(())
 }
+
+#[tokio::test]
+async fn a_task_cut_off_by_a_restart_stays_handed_out_during_replay_grace() -> Result<()> {
+    let server = on_shift().await?;
+    let work = task(&server, "work", Priority::P1).await?;
+    task(&server, "more", Priority::P2).await?;
+    let mut cfg = config(true, 0);
+    cfg.agents.truncate(1);
+    cfg.agents[0].max_concurrent = 1;
+    assert_eq!(pass(&server, &cfg).await?, 1);
+    let first = handouts(&server).await?.remove(0);
+
+    end_turn(
+        &server,
+        &first,
+        DispatchRunState::Retired,
+        Some("cut off by a dispatcher restart"),
+    )
+    .await?;
+
+    // Immediately after restart (inside the 60s replay grace window), the handout stays open,
+    // keeps its claim, and holds the agent's concurrency slot so no duplicate task is handed out.
+    let during_grace = Timestamp::now().checked_add(15.seconds())?;
+    assert_eq!(pass_at(&server, &cfg, during_grace).await?, 0);
+    assert_eq!(handouts(&server).await?[0].state, HandoutState::Open);
+    assert_eq!(
+        item(&server, &work.id).await?.status,
+        ItemStatus::InProgress
+    );
+
+    // If the replay never comes after the grace window, the handout returns and releases the claim.
+    let after_grace = Timestamp::now().checked_add(90.seconds())?;
+    assert_eq!(pass_at(&server, &cfg, after_grace).await?, 1);
+    let all = handouts(&server).await?;
+    assert_eq!(all[0].state, HandoutState::Returned);
+    assert_eq!(
+        all[0].note.as_deref(),
+        Some("the dispatcher restarted mid-turn")
+    );
+    assert_eq!(all[1].item_id, work.id);
+    Ok(())
+}

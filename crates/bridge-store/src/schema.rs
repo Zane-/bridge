@@ -812,11 +812,11 @@ CREATE INDEX IF NOT EXISTS idx_calls_project_started
 
 CREATE TABLE IF NOT EXISTS call_participants (
     call_id TEXT NOT NULL REFERENCES calls(id) ON DELETE CASCADE,
-    handle TEXT NOT NULL COLLATE NOCASE,
+    agent_id TEXT NOT NULL COLLATE NOCASE,
     kind TEXT NOT NULL,
     joined_at TEXT NOT NULL,
     left_at TEXT,
-    PRIMARY KEY (call_id, kind, handle)
+    PRIMARY KEY (call_id, kind, agent_id)
 );
 ";
 

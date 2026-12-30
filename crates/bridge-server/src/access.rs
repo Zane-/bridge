@@ -263,7 +263,27 @@ mod tests {
     /// Method handlers this test can't match to a rule, so a route using one fails it.
     const UNSUPPORTED_METHODS: [&str; 6] = ["any", "connect", "head", "on", "options", "trace"];
 
-    /// The only routes registered outside `routes/`. They need no token, so they have no rule.
+    /// The voice worker's routes take its own secret instead of a hub token, so they have no rule.
+    /// `route_layer` covers only the routes added before it.
+    #[test]
+    fn every_voice_worker_route_is_behind_the_worker_secret()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("src/voice/worker.rs");
+        let source = std::fs::read_to_string(path)?;
+        let (guarded, rest) = source
+            .split_once(".route_layer(")
+            .ok_or("the worker routes have no guard")?;
+        for (method, path) in registered_routes(guarded)? {
+            assert!(
+                path.starts_with("/api/voice/worker/"),
+                "{method} {path} is outside the worker's own paths"
+            );
+        }
+        assert_eq!(registered_routes(rest)?, Vec::new());
+        Ok(())
+    }
+
+    /// The routes registered in `http.rs`. They need no token, so they have no rule.
     const PUBLIC_ROUTES: [(&str, &str); 6] = [
         ("DELETE", "/api/auth/session"),
         ("GET", "/"),

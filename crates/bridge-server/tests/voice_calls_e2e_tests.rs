@@ -8,7 +8,10 @@ use std::sync::Arc;
 use anyhow::{Context, Result, ensure};
 use base64::Engine as _;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
-use bridge_core::{AgentRole, DISPATCHED_SESSION_HEADER, HubEvent, VoiceConfig};
+use bridge_core::{
+    AgentRole, CreateInvite, DISPATCHED_SESSION_HEADER, HubEvent, MemberRole, RedeemInvite,
+    VoiceConfig,
+};
 use bridge_server::AuthConfig;
 use bridge_server::voice::VoiceRuntime;
 use common::TestServer;
@@ -225,6 +228,40 @@ async fn agents_and_dispatched_sessions_cannot_change_calls() -> Result<()> {
     }
     let call = hub.server.store.get_call(&id).await?.context("no call")?;
     assert!(call.is_active() && call.participants.is_empty());
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_member_ends_only_a_call_they_are_in() -> Result<()> {
+    let hub = hub().await?;
+    let store = &hub.server.store;
+    let invite = store
+        .create_invite(CreateInvite {
+            project_slug: "alpha".to_string(),
+            role: MemberRole::Contributor,
+            created_by: "owner".to_string(),
+            expires_in_secs: None,
+        })
+        .await?;
+    let kim = store
+        .redeem_invite(RedeemInvite {
+            code: invite.code,
+            handle: "kim".to_string(),
+            display_name: None,
+        })
+        .await?
+        .token
+        .plaintext;
+    let id = start(&hub).await?;
+    let end = format!("/api/calls/{id}/end");
+
+    let (status, _) = post(&hub, &end, &kim, json!({})).await?;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+    let (status, joined) = post(&hub, &format!("/api/calls/{id}/join"), &kim, json!({})).await?;
+    assert_eq!(status, StatusCode::OK, "{joined}");
+    let (status, call) = post(&hub, &end, &kim, json!({})).await?;
+    assert_eq!(status, StatusCode::OK, "{call}");
+    assert_eq!(call["ended_by"], "kim");
     Ok(())
 }
 

@@ -27,8 +27,8 @@ fn row_to_call(row: &Row<'_>) -> rusqlite::Result<Call> {
 fn participants(conn: &Connection, call_id: &str) -> BridgeResult<Vec<CallParticipant>> {
     let mut stmt = conn
         .prepare(
-            "SELECT handle, kind, joined_at, left_at FROM call_participants \
-             WHERE call_id = ?1 ORDER BY joined_at, handle",
+            "SELECT agent_id, kind, joined_at, left_at FROM call_participants \
+             WHERE call_id = ?1 ORDER BY joined_at, agent_id",
         )
         .map_err(|err| map_sqlite_err("prepare call participants", &err))?;
     stmt.query_map(params![call_id], |row| {
@@ -157,9 +157,9 @@ pub(crate) fn join_call(
         .map_err(|err| map_sqlite_err("begin call join", &err))?;
     require_active_call(&tx, id)?;
     tx.execute(
-        "INSERT INTO call_participants (call_id, handle, kind, joined_at) \
+        "INSERT INTO call_participants (call_id, agent_id, kind, joined_at) \
          VALUES (?1, ?2, ?3, ?4) \
-         ON CONFLICT (call_id, kind, handle) \
+         ON CONFLICT (call_id, kind, agent_id) \
          DO UPDATE SET joined_at = excluded.joined_at, left_at = NULL",
         params![id, handle, kind.as_str(), now_rfc3339()],
     )
@@ -202,7 +202,7 @@ pub(crate) fn leave_call(
     let now = now_rfc3339();
     tx.execute(
         "UPDATE call_participants SET left_at = ?4 \
-         WHERE call_id = ?1 AND handle = ?2 AND kind = ?3",
+         WHERE call_id = ?1 AND agent_id = ?2 AND kind = ?3",
         params![id, handle, kind.as_str(), now],
     )
     .map_err(|err| map_sqlite_err("leave call", &err))?;

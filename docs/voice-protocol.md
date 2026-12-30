@@ -74,6 +74,34 @@ second device disconnects the first, because both use one identity.
 
 Live updates arrive on `GET /api/events` as `call_updated`, carrying the whole call.
 
+## Agents in a call (2a, partly built)
+
+Built: inviting an agent and the credential its session uses. Not built: the dispatcher doesn't yet
+start a session or feed it the transcript.
+
+| Route | Who | Returns |
+|---|---|---|
+| `POST /api/calls/{id}/agents` `{agent_id}` | the hub owner, signed in as a person | the call |
+| `DELETE /api/calls/{id}/agents/{agent_id}` | the hub owner, signed in as a person | the call |
+| `POST /api/calls/{id}/session` | an invited agent's runner, with that agent's token | `{ call_id, project_slug, token }` |
+
+Members can't use these, so remote members' runners can't join calls yet.
+
+The session's `token` starts with `bcall_` and is sent as `Authorization: Bearer` to `/mcp`. The hub
+enforces what it opens, whatever headers come with it:
+
+- It only reads. The tools are `CALL_SESSION_TOOLS` in `bridge-mcp/src/tools/mod.rs`, so
+  `bridge_post`, `bridge_ack` and `bridge_typing` are refused. What the agent says goes back as the
+  text of its reply.
+- It reads only the call's project.
+- The REST API is closed to it.
+- It stops working when its agent leaves the call, when the call ends, or when the hub restarts.
+  A new one replaces the agent's earlier one. Revoking the agent's own token doesn't end it: take
+  the agent out of the call.
+
+This limits Bridge only. What the agent's CLI may do on the machine is the session's permission
+profile, which the dispatcher half sets.
+
 ## Worker routes (1a)
 
 `Authorization: Bearer <worker token>`. This secret opens these routes and nothing else, and no

@@ -2,6 +2,7 @@
 //!
 //! The protocol is in `docs/voice-protocol.md`.
 
+pub mod sessions;
 pub mod token;
 pub mod worker;
 
@@ -13,6 +14,7 @@ use serde_json::json;
 use sha2::{Digest, Sha256};
 use tracing::{info, warn};
 
+use crate::voice::sessions::CallSessions;
 use crate::voice::token::{VideoGrant, mint};
 
 /// How long a LiveKit token can be used to connect.
@@ -28,6 +30,8 @@ pub struct VoiceRuntime {
     api_key: String,
     api_secret: String,
     worker_digest: [u8; 32],
+    /// Credentials of the agents' sessions in calls.
+    pub sessions: CallSessions,
 }
 
 impl std::fmt::Debug for VoiceRuntime {
@@ -115,6 +119,7 @@ impl VoiceRuntime {
             api_key: secret(&config.api_key_env)?,
             api_secret: secret(&config.api_secret_env)?,
             worker_digest: Sha256::digest(worker_token.as_bytes()).into(),
+            sessions: CallSessions::default(),
         }))
     }
 

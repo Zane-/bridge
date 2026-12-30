@@ -97,7 +97,50 @@ export function dropNonFinalCaptions(lines: readonly CallLine[]): CallLine[] {
 }
 
 /**
- * Drops unfinished captions that have not received an update within `staleMs`.
+ * Returns true if the agent has a participant row with `left_at !== null` and no currently active row.
+ * Returns false if the agent is not yet listed (avoiding races before `call_updated` arrives).
+ */
+export function hasAgentLeftCall(
+  call: Pick<Call, 'participants'> | null | undefined,
+  handle: string,
+): boolean {
+  if (!call || !handle.trim()) return false;
+  const target = handle.trim().toLowerCase();
+  let sawLeft = false;
+  for (const p of call.participants) {
+    if (p.kind !== 'agent' || p.handle.toLowerCase() !== target) continue;
+    if (p.left_at === null) return false;
+    sawLeft = true;
+  }
+  return sawLeft;
+}
+
+/**
+ * Reconciles unfinished captions against current call state:
+ * - Call ended: drop all unfinished captions (human and agent).
+ * - Worker down: drop all unfinished agent captions.
+ * - Agent left: drop that agent's unfinished captions.
+ */
+export function reconcileCallLiveCaptions(
+  lines: readonly CallLine[],
+  call: Pick<Call, 'ended_at' | 'health' | 'participants'>,
+): CallLine[] {
+  if (call.ended_at !== null) {
+    return dropNonFinalCaptions(lines);
+  }
+  const workerDown = call.health?.worker === 'down';
+  const kept = lines.filter((line) => {
+    if (line.final || line.kind !== 'agent') return true;
+    if (workerDown) return false;
+    return !hasAgentLeftCall(call, line.speaker);
+  });
+  return kept.length === lines.length ? [...lines] : kept;
+}
+
+/**
+ * Drops unfinished human captions that have not received an update within `staleMs`.
+ * Unfinished agent captions are NOT expired by silence because the hub emits a single
+ * non-final caption when an agent starts speaking and nothing else until playback finishes.
  */
 export function pruneStaleLiveCaptions(
   lines: readonly CallLine[],
@@ -107,7 +150,7 @@ export function pruneStaleLiveCaptions(
 ): CallLine[] {
   let dropped = false;
   const kept = lines.filter((line) => {
-    if (line.final) return true;
+    if (line.final || line.kind !== 'human') return true;
     const seenAt = updatedAtByKey[utteranceKey(line)];
     if (seenAt === undefined) return true;
     if (nowMs - seenAt >= staleMs) {
@@ -153,6 +196,14 @@ export async function fetchTranscriptPages(
 
 export function isDefiniteVoiceUnavailable(status: number | null | undefined): boolean {
   return status === 404 || status === 409;
+}
+
+/**
+ * Call and project routes return 404 for an unknown call or project, not because voice is off.
+ * Only 409 means voice calls are disabled on those routes.
+ */
+export function isVoiceRouteDisabledStatus(status: number | null | undefined): boolean {
+  return status === 409;
 }
 
 export function hasProposalVersionDrift(
@@ -248,7 +299,7 @@ export function getActiveSpeakerLine(
   for (let i = lines.length - 1; i >= 0; i -= 1) {
     const line = lines[i];
     if (line.final || line.text.trim().length === 0) continue;
-    if (updatedAtByKey && nowMs !== undefined) {
+    if (line.kind === 'human' && updatedAtByKey && nowMs !== undefined) {
       const seenAt = updatedAtByKey[utteranceKey(line)];
       if (seenAt !== undefined && nowMs - seenAt >= staleMs) {
         continue;

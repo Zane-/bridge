@@ -15,10 +15,13 @@ import {
   dropNonFinalCaptions,
   fetchTranscriptPages,
   getActiveCallForProject,
+  hasAgentLeftCall,
   isDefiniteVoiceUnavailable,
+  isVoiceRouteDisabledStatus,
   mergeCallCaption,
   mergeSavedTranscript,
   pruneStaleLiveCaptions,
+  reconcileCallLiveCaptions,
   upsertCall,
   upsertCallProposal,
   utteranceKey,
@@ -107,8 +110,14 @@ const EMPTY_CALLS: Call[] = [];
 const EMPTY_LINES: CallLine[] = [];
 const EMPTY_TIMESTAMPS: Record<string, number> = {};
 
-function isDefiniteVoiceError(err: unknown): boolean {
+/** Only for `GET /api/voice` — 404 means older hub without voice routes; 409 means disabled. */
+function isVoiceStatusError(err: unknown): boolean {
   return err instanceof ApiError && isDefiniteVoiceUnavailable(err.status);
+}
+
+/** For call/project routes — 404 means that call/project was not found, NOT that voice is off. */
+function isVoiceDisabledConflict(err: unknown): boolean {
+  return err instanceof ApiError && isVoiceRouteDisabledStatus(err.status);
 }
 
 export function VoiceStoreProvider({ children }: { children: React.ReactNode }) {
@@ -140,6 +149,8 @@ export function VoiceStoreProvider({ children }: { children: React.ReactNode }) 
 
   const activeProjectRef = useRef(activeProjectSlug);
   activeProjectRef.current = activeProjectSlug;
+  const callsByIdRef = useRef(callsById);
+  callsByIdRef.current = callsById;
   const voiceEnabledRef = useRef(voiceEnabled);
   voiceEnabledRef.current = voiceEnabled;
   const prevConnectionRef = useRef(connectionState);
@@ -148,10 +159,6 @@ export function VoiceStoreProvider({ children }: { children: React.ReactNode }) 
   const fetchedSeqByCallIdRef = useRef<Record<string, number>>({});
   // Track open CallScreen IDs (even from other projects or already ended) for reconnect refresh.
   const openCallIdsRef = useRef<Set<string>>(new Set());
-
-  const storeCall = useCallback((call: Call) => {
-    setCallsById((prev) => ({ ...prev, [call.id]: call }));
-  }, []);
 
   const clearLiveCaptionsForCall = useCallback((callId: string) => {
     setLinesByCallId((prev) => {
@@ -166,6 +173,33 @@ export function VoiceStoreProvider({ children }: { children: React.ReactNode }) 
       return next;
     });
   }, []);
+
+  const reconcileCaptionsForCall = useCallback((call: Call) => {
+    setLinesByCallId((prev) => {
+      const current = prev[call.id];
+      if (!current || current.every((l) => l.final)) return prev;
+      const next = reconcileCallLiveCaptions(current, call);
+      if (next.length === current.length) return prev;
+      return { ...prev, [call.id]: next };
+    });
+    if (call.ended_at !== null) {
+      setCaptionUpdatedAtByCallId((prev) => {
+        if (!(call.id in prev)) return prev;
+        const next = { ...prev };
+        delete next[call.id];
+        return next;
+      });
+    }
+  }, []);
+
+  const storeCall = useCallback(
+    (call: Call) => {
+      callsByIdRef.current = { ...callsByIdRef.current, [call.id]: call };
+      setCallsById((prev) => ({ ...prev, [call.id]: call }));
+      reconcileCaptionsForCall(call);
+    },
+    [reconcileCaptionsForCall],
+  );
 
   const registerOpenCall = useCallback((callId: string) => {
     if (!callId) return () => {};
@@ -182,16 +216,20 @@ export function VoiceStoreProvider({ children }: { children: React.ReactNode }) 
       setLoadingCalls(true);
       try {
         const list = await api.listCalls(slug, 20);
+        for (const call of list) {
+          reconcileCaptionsForCall(call);
+        }
         setCallsById((prev) => {
           const next = { ...prev };
           for (const call of list) {
             next[call.id] = call;
           }
+          callsByIdRef.current = next;
           return next;
         });
         return list;
       } catch (err) {
-        if (isDefiniteVoiceError(err)) {
+        if (isVoiceDisabledConflict(err)) {
           voiceEnabledRef.current = false;
           setVoiceEnabled(false);
           return [];
@@ -201,7 +239,7 @@ export function VoiceStoreProvider({ children }: { children: React.ReactNode }) 
         setLoadingCalls(false);
       }
     },
-    [api],
+    [api, reconcileCaptionsForCall],
   );
 
   const refreshCallProposals = useCallback(
@@ -253,7 +291,9 @@ export function VoiceStoreProvider({ children }: { children: React.ReactNode }) 
 
         const shouldDropLive = Boolean(opts?.dropLiveCaptions || call.ended_at !== null);
         setLinesByCallId((prev) => {
-          const base = shouldDropLive ? dropNonFinalCaptions(prev[callId] ?? []) : (prev[callId] ?? []);
+          const base = shouldDropLive
+            ? dropNonFinalCaptions(prev[callId] ?? [])
+            : reconcileCallLiveCaptions(prev[callId] ?? [], call);
           return {
             ...prev,
             [callId]: mergeSavedTranscript(base, transcriptResult.lines),
@@ -277,7 +317,7 @@ export function VoiceStoreProvider({ children }: { children: React.ReactNode }) 
         });
         return call;
       } catch (err) {
-        if (isDefiniteVoiceError(err)) {
+        if (isVoiceDisabledConflict(err)) {
           voiceEnabledRef.current = false;
           setVoiceEnabled(false);
         }
@@ -289,39 +329,53 @@ export function VoiceStoreProvider({ children }: { children: React.ReactNode }) 
 
   const refreshVoice = useCallback(async (): Promise<Call | null> => {
     if (authPhase !== 'authenticated') return null;
+    let enabled: boolean;
     try {
       const status = await api.getVoiceStatus();
-      const enabled = Boolean(status?.enabled);
+      enabled = Boolean(status?.enabled);
       voiceEnabledRef.current = enabled;
       setVoiceEnabled(enabled);
       setVoiceChecked(true);
-      if (!enabled || !activeProjectRef.current) {
-        return null;
-      }
-      const list = await api.listCalls(activeProjectRef.current, 20);
-      setCallsById((prev) => {
-        const next = { ...prev };
-        for (const call of list) {
-          next[call.id] = call;
-        }
-        return next;
-      });
-      return getActiveCallForProject(list, activeProjectRef.current);
     } catch (err) {
-      if (isDefiniteVoiceError(err)) {
+      if (isVoiceStatusError(err)) {
         voiceEnabledRef.current = false;
         setVoiceEnabled(false);
       }
       setVoiceChecked(true);
       return null;
     }
-  }, [api, authPhase]);
+    if (!enabled || !activeProjectRef.current) {
+      return null;
+    }
+    try {
+      const list = await api.listCalls(activeProjectRef.current, 20);
+      for (const call of list) {
+        reconcileCaptionsForCall(call);
+      }
+      setCallsById((prev) => {
+        const next = { ...prev };
+        for (const call of list) {
+          next[call.id] = call;
+        }
+        callsByIdRef.current = next;
+        return next;
+      });
+      return getActiveCallForProject(list, activeProjectRef.current);
+    } catch (err) {
+      if (isVoiceDisabledConflict(err)) {
+        voiceEnabledRef.current = false;
+        setVoiceEnabled(false);
+      }
+      return null;
+    }
+  }, [api, authPhase, reconcileCaptionsForCall]);
 
   // Reset on sign-out; check availability on sign-in or project switch.
   useEffect(() => {
     if (authPhase !== 'authenticated') {
       fetchedSeqByCallIdRef.current = {};
       openCallIdsRef.current.clear();
+      callsByIdRef.current = {};
       voiceEnabledRef.current = false;
       setVoiceChecked(false);
       setVoiceEnabled(false);
@@ -365,6 +419,16 @@ export function VoiceStoreProvider({ children }: { children: React.ReactNode }) 
       if (event.type === 'caption') {
         const line = event.data;
         if (!line?.call_id) return;
+        const call = callsByIdRef.current[line.call_id];
+        if (!line.final && call) {
+          if (call.ended_at !== null) return;
+          if (
+            line.kind === 'agent' &&
+            (call.health?.worker === 'down' || hasAgentLeftCall(call, line.speaker))
+          ) {
+            return;
+          }
+        }
         const key = utteranceKey(line);
         const now = Date.now();
         // NOTE: Do NOT advance fetchedSeqByCallIdRef here; live SSE seqs can skip ahead of REST.
@@ -372,37 +436,51 @@ export function VoiceStoreProvider({ children }: { children: React.ReactNode }) 
           ...prev,
           [line.call_id]: mergeCallCaption(prev[line.call_id] ?? [], line),
         }));
-        setCaptionUpdatedAtByCallId((prev) => {
-          const callMap = prev[line.call_id];
-          if (line.final) {
-            if (!callMap || !(key in callMap)) return prev;
-            const nextCallMap = { ...callMap };
-            delete nextCallMap[key];
-            if (Object.keys(nextCallMap).length === 0) {
-              const next = { ...prev };
-              delete next[line.call_id];
-              return next;
+        // Only expire quiet human captions on the 15s timer; agent replies emit once until playback ends.
+        if (line.final || line.kind === 'human') {
+          setCaptionUpdatedAtByCallId((prev) => {
+            const callMap = prev[line.call_id];
+            if (line.final) {
+              if (!callMap || !(key in callMap)) return prev;
+              const nextCallMap = { ...callMap };
+              delete nextCallMap[key];
+              if (Object.keys(nextCallMap).length === 0) {
+                const next = { ...prev };
+                delete next[line.call_id];
+                return next;
+              }
+              return { ...prev, [line.call_id]: nextCallMap };
             }
-            return { ...prev, [line.call_id]: nextCallMap };
-          }
-          return {
-            ...prev,
-            [line.call_id]: {
-              ...(callMap ?? {}),
-              [key]: now,
-            },
-          };
-        });
+            return {
+              ...prev,
+              [line.call_id]: {
+                ...(callMap ?? {}),
+                [key]: now,
+              },
+            };
+          });
+        }
       }
     };
     return subscribeHubEvents(onHubEvent);
   }, [authPhase, clearLiveCaptionsForCall, storeCall, subscribeHubEvents]);
 
-  // Re-check voice and catch up active + open calls (including other projects or ended calls) on reconnect.
+  // Re-check voice, drop stale live captions, and catch up active + open calls on reconnect.
   useEffect(() => {
     const prev = prevConnectionRef.current;
     prevConnectionRef.current = connectionState;
     if (authPhase === 'authenticated' && connectionState === 'live' && prev !== 'live') {
+      setLinesByCallId((linesPrev) => {
+        let changed = false;
+        const next: Record<string, CallLine[]> = {};
+        for (const [id, list] of Object.entries(linesPrev)) {
+          const cleaned = dropNonFinalCaptions(list);
+          next[id] = cleaned;
+          if (cleaned.length !== list.length) changed = true;
+        }
+        return changed ? next : linesPrev;
+      });
+      setCaptionUpdatedAtByCallId({});
       void refreshVoice().then((running) => {
         const idsToRefresh = new Set<string>(openCallIdsRef.current);
         if (running?.id) idsToRefresh.add(running.id);

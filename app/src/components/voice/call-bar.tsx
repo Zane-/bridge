@@ -1,6 +1,7 @@
 import { usePathname, useRouter } from 'expo-router';
 import React from 'react';
 import { Pressable, Text, useWindowDimensions, View } from 'react-native';
+import { useSafeAreaInsets } from 'react-native-safe-area-context';
 
 import {
   countOpenProposals,
@@ -19,13 +20,23 @@ import { radius, spacing, typography, useAppTheme } from '@/theme';
 
 import { CallControlsCapsule } from './call-controls-capsule';
 
+export function isCallBarVisible(
+  voiceEnabled: boolean | undefined,
+  activeCall: unknown,
+  pathname: string,
+): boolean {
+  const onCallRoute = pathname === '/call' || pathname.startsWith('/call/');
+  return Boolean(voiceEnabled && activeCall && !onCallRoute);
+}
+
 /**
- * Persistent mini Call Bar shown while browsing Activity, Chat, Reviews, or Work.
+ * Persistent mini Call Bar shown while browsing Activity, Chat, Reviews, Work, Items, or Threads.
  * Matches approved Mockup v4 (`voice-huddles-mockup-v4.html`) and stays crisp at 375px.
  */
-export function PersistentCallBar() {
+export function PersistentCallBar({ topInset }: { topInset?: number } = {}) {
   const { colors } = useAppTheme();
   const { width } = useWindowDimensions();
+  const insets = useSafeAreaInsets();
   const pathname = usePathname();
   const router = useRouter();
   const { caller, showToast } = useBridgeStore();
@@ -44,8 +55,8 @@ export function PersistentCallBar() {
   } = useVoiceStore();
   const { lines, updatedAtByKey } = useVoiceCaptions(activeCall?.id);
 
-  const onCallRoute = pathname === '/call' || pathname.startsWith('/call/');
-  const visible = Boolean(voiceEnabled && activeCall && !onCallRoute);
+  const visible = isCallBarVisible(voiceEnabled, activeCall, pathname);
+  const resolvedTopInset = topInset ?? insets.top;
   const nowMs = useCallNowTick(visible);
 
   if (!visible || !activeCall) return null;
@@ -93,7 +104,8 @@ export function PersistentCallBar() {
     <View
       style={{
         paddingHorizontal: spacing.md,
-        paddingVertical: spacing.xs + 2,
+        paddingTop: resolvedTopInset > 0 ? resolvedTopInset + spacing.xs : spacing.xs + 2,
+        paddingBottom: spacing.xs + 2,
         backgroundColor: colors.canvas,
         borderBottomWidth: 1,
         borderBottomColor: colors.borderSubtle,

@@ -14,13 +14,16 @@ import {
   getActiveSpeakerLine,
   getCallHealthSummary,
   getDisclosureSummary,
+  hasAgentLeftCall,
   hasProposalVersionDrift,
   isCallParticipantPresent,
   isDefiniteVoiceUnavailable,
+  isVoiceRouteDisabledStatus,
   lastTranscriptSeq,
   mergeCallCaption,
   mergeSavedTranscript,
   pruneStaleLiveCaptions,
+  reconcileCallLiveCaptions,
   splitRedactedSegments,
   upsertCall,
   upsertCallProposal,
@@ -267,7 +270,7 @@ test('fetchTranscriptPages paginates across multiple 500-line pages and guards c
   assert.equal(stalled.fetchedSeq, 3);
 });
 
-test('dropNonFinalCaptions and stale caption expiry clear stuck speakers', () => {
+test('dropNonFinalCaptions and stale caption expiry clear stuck human speakers only', () => {
   const live = line({ seq: null, utterance_id: 'u-live', text: 'uhh...', final: false });
   const saved = line({ seq: 1, utterance_id: 'u-1', text: 'done', final: true });
   const updatedAt = { [utteranceKey(live)]: 10_000 };
@@ -282,6 +285,88 @@ test('dropNonFinalCaptions and stale caption expiry clear stuck speakers', () =>
     dropNonFinalCaptions([saved, live]).map((l) => l.utterance_id),
     ['u-1'],
   );
+});
+
+test('long agent captions stay active past 15s and clear on end, worker down, or agent leaving', () => {
+  const agentReply = line({
+    seq: null,
+    utterance_id: 'u-agent-long',
+    speaker: 'opus-mac',
+    kind: 'agent',
+    text: 'Walking through all three review findings in detail...',
+    final: false,
+    started_at_ms: 10_000,
+  });
+  const staleHuman = line({
+    seq: null,
+    utterance_id: 'u-human-stale',
+    speaker: 'zane',
+    kind: 'human',
+    text: 'partial',
+    final: false,
+    started_at_ms: 10_000,
+  });
+  const updatedAt = {
+    [utteranceKey(agentReply)]: 10_000,
+    [utteranceKey(staleHuman)]: 10_000,
+  };
+  const twentySecondsLater = 10_000 + CAPTION_STALE_MS + 5_000;
+
+  assert.deepEqual(
+    pruneStaleLiveCaptions([agentReply, staleHuman], updatedAt, twentySecondsLater).map((l) => l.utterance_id),
+    ['u-agent-long'],
+  );
+  assert.equal(
+    getActiveSpeakerLine([agentReply, staleHuman], updatedAt, twentySecondsLater)?.utterance_id,
+    'u-agent-long',
+  );
+
+  const activeCall = {
+    ended_at: null,
+    health: { worker: 'ok', stt: 'ok', tts: 'ok' },
+    participants: [
+      { handle: 'opus-mac', kind: 'agent', joined_at: '2026-12-30T10:00:00Z', left_at: null },
+    ],
+  };
+  assert.equal(reconcileCallLiveCaptions([agentReply], activeCall).length, 1);
+
+  // Worker down clears unfinished agent captions, keeps unfinished human captions for timer handling.
+  const workerDown = {
+    ...activeCall,
+    health: { worker: 'down', stt: 'down', tts: 'down' },
+  };
+  assert.deepEqual(
+    reconcileCallLiveCaptions([agentReply, staleHuman], workerDown).map((l) => l.utterance_id),
+    ['u-human-stale'],
+  );
+
+  // Agent leaving clears that agent's unfinished caption; re-invite preserves it.
+  const agentLeft = {
+    ...activeCall,
+    participants: [
+      { handle: 'opus-mac', kind: 'agent', joined_at: '2026-12-30T10:00:00Z', left_at: '2026-12-30T10:01:00Z' },
+    ],
+  };
+  assert.equal(hasAgentLeftCall(agentLeft, 'opus-mac'), true);
+  assert.deepEqual(reconcileCallLiveCaptions([agentReply], agentLeft), []);
+
+  const agentReinvited = {
+    ...activeCall,
+    participants: [
+      ...agentLeft.participants,
+      { handle: 'opus-mac', kind: 'agent', joined_at: '2026-12-30T10:02:00Z', left_at: null },
+    ],
+  };
+  assert.equal(hasAgentLeftCall(agentReinvited, 'opus-mac'), false);
+  assert.equal(reconcileCallLiveCaptions([agentReply], agentReinvited).length, 1);
+
+  // Agent not yet in participants (race before call_updated) is kept.
+  assert.equal(hasAgentLeftCall({ participants: [] }, 'opus-mac'), false);
+  assert.equal(reconcileCallLiveCaptions([agentReply], { ...activeCall, participants: [] }).length, 1);
+
+  // Ended call clears both unfinished agent and human captions.
+  const ended = { ...activeCall, ended_at: '2026-12-30T10:05:00Z' };
+  assert.deepEqual(reconcileCallLiveCaptions([agentReply, staleHuman], ended), []);
 });
 
 test('getDisclosureSummary reflects call/worker state without Tailscale claims and distinguishes audio vs masked text', () => {
@@ -324,4 +409,8 @@ test('proposal version drift and definite voice unavailability helpers', () => {
   assert.equal(isDefiniteVoiceUnavailable(500), false);
   assert.equal(isDefiniteVoiceUnavailable(503), false);
   assert.equal(isDefiniteVoiceUnavailable(undefined), false);
+  assert.equal(isVoiceRouteDisabledStatus(404), false);
+  assert.equal(isVoiceRouteDisabledStatus(409), true);
+  assert.equal(isVoiceRouteDisabledStatus(500), false);
+  assert.equal(isVoiceRouteDisabledStatus(undefined), false);
 });

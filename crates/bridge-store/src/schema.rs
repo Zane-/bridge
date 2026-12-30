@@ -820,6 +820,31 @@ CREATE TABLE IF NOT EXISTS call_participants (
     left_at TEXT,
     PRIMARY KEY (call_id, kind, agent_id)
 );
+
+-- Finished transcript lines only. They are not messages: nothing here wakes an agent or is mirrored.
+CREATE TABLE IF NOT EXISTS call_lines (
+    call_id TEXT NOT NULL REFERENCES calls(id) ON DELETE CASCADE,
+    utterance_id TEXT NOT NULL,
+    agent_id TEXT NOT NULL COLLATE NOCASE,
+    kind TEXT NOT NULL,
+    text TEXT NOT NULL,
+    interrupted INTEGER NOT NULL DEFAULT 0,
+    started_at_ms INTEGER NOT NULL,
+    PRIMARY KEY (call_id, utterance_id)
+);
+
+CREATE INDEX IF NOT EXISTS idx_call_lines_time ON call_lines (call_id, started_at_ms);
+
+-- What agents were asked to say, so an interrupted line can be cut where playback stopped.
+CREATE TABLE IF NOT EXISTS call_speech (
+    id TEXT PRIMARY KEY NOT NULL,
+    call_id TEXT NOT NULL REFERENCES calls(id) ON DELETE CASCADE,
+    agent_id TEXT NOT NULL COLLATE NOCASE,
+    text TEXT NOT NULL,
+    state TEXT NOT NULL,
+    played_chars INTEGER,
+    started_at_ms INTEGER
+);
 ";
 
 /// Configures `SQLite` pragmas and applies idempotent DDL + additive migrations.

@@ -3199,6 +3199,48 @@ pub trait BridgeStore: Send + Sync {
         Err(calls_unsupported())
     }
 
+    /// Takes a person's speech from the voice worker: broadcasts it as [`HubEvent::Caption`] and
+    /// stores it once final. Returns `None` for a revision that arrives too late to matter.
+    async fn add_caption(&self, caption: crate::Caption) -> BridgeResult<Option<crate::CallLine>> {
+        let _ = caption;
+        Err(calls_unsupported())
+    }
+
+    /// A call's stored transcript, in the order the lines were begun.
+    async fn list_call_lines(
+        &self,
+        call_id: &str,
+        limit: u32,
+        offset: u32,
+    ) -> BridgeResult<Vec<crate::CallLine>> {
+        let _ = (call_id, limit, offset);
+        Ok(Vec::new())
+    }
+
+    /// Records a line an agent in the call is about to speak.
+    async fn create_speech(
+        &self,
+        call_id: &str,
+        agent_id: &str,
+        text: &str,
+    ) -> BridgeResult<crate::Speech> {
+        let _ = (call_id, agent_id, text);
+        Err(calls_unsupported())
+    }
+
+    /// Takes the worker's report on a spoken line. A report that ends it adds what was played to
+    /// the transcript; reports after that change nothing.
+    async fn report_speech(
+        &self,
+        call_id: &str,
+        speech_id: &str,
+        state: crate::SpeechState,
+        played_chars: Option<u32>,
+    ) -> BridgeResult<crate::Speech> {
+        let _ = (call_id, speech_id, state, played_chars);
+        Err(calls_unsupported())
+    }
+
     // --- User profiles ---
 
     /// Fetches a human user's customized profile by handle (case-insensitive), if any.

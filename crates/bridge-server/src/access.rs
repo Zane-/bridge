@@ -148,6 +148,7 @@ pub const ROUTE_ACCESS: &[(Method, &str, MemberAccess)] = &[
     (Method::GET, "/api/projects/{slug}/calls", Project(Named, Viewer)),
     (Method::POST, "/api/projects/{slug}/calls", Project(Named, Contributor)),
     (Method::GET, "/api/calls/{id}", Project(Call, Viewer)),
+    (Method::GET, "/api/calls/{id}/transcript", Project(Call, Viewer)),
     (Method::POST, "/api/calls/{id}/join", Project(Call, Contributor)),
     (Method::POST, "/api/calls/{id}/leave", Project(Call, Contributor)),
     (Method::POST, "/api/calls/{id}/end", Project(Call, Contributor)),

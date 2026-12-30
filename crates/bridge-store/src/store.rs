@@ -10,8 +10,8 @@ use async_trait::async_trait;
 use bridge_core::{
     AcquireLock, ActingSession, ActiveWaiter, AgentActivity, AgentDispatchSettings, AgentPresence,
     AgentRunStats, ApplyTaskExport, ApprovalFilter, ApprovalRequest, AttachmentMeta,
-    AttachmentStorageUsage, BridgeError, BridgeResult, BridgeStore, Call, ChatSearchHit,
-    ChatSearchQuery, ClaimDispatch, ClaimDispatchOutcome, ClaimItem, CloseHandout,
+    AttachmentStorageUsage, BridgeError, BridgeResult, BridgeStore, Call, CallLine, Caption,
+    ChatSearchHit, ChatSearchQuery, ClaimDispatch, ClaimDispatchOutcome, ClaimItem, CloseHandout,
     CompleteDispatchRun, CreateApproval, CreateAttachment, CreateInvite, CreateItem,
     CreateMilestone, CreateThread, CreateToken, CreatedInvite, CreatedToken,
     DEFAULT_MAX_ATTACHMENT_STORAGE_BYTES, DEFAULT_TYPING_TTL_SECS, DEFAULT_WAITER_GRACE_SECS,
@@ -23,9 +23,9 @@ use bridge_core::{
     ProjectInvite, ProjectMembership, PushDevice, ReadMessagesFilter, RedeemInvite, RedeemedInvite,
     RegisterAgent, RegisterPushDevice, ReleaseItem, ReleaseLock, ReleaseSeen, ReportNotStarted,
     ResourceLock, ReviewQueueFilter, ReviewRecord, RunEvent, RunEventInput, SessionRoute,
-    SessionState, SetTyping, SteerMode, StoredAttachment, StoredUserAvatar, SubmitReview,
-    TaskSyncReport, TaskSyncState, ThreadFilter, ThreadFollow, TokenRecord, TypingIndicator,
-    UpdateDispatchRunWorkspace, UpdateFinding, UpdateItem, UpdateMilestone,
+    SessionState, SetTyping, Speech, SpeechState, SteerMode, StoredAttachment, StoredUserAvatar,
+    SubmitReview, TaskSyncReport, TaskSyncState, ThreadFilter, ThreadFollow, TokenRecord,
+    TypingIndicator, UpdateDispatchRunWorkspace, UpdateFinding, UpdateItem, UpdateMilestone,
     UpdateNotificationPreferences, UpdateThread, UpsertProject, UpsertUserProfile, UserProfile,
     WorkItem, WorkQueueAgentOptIn, WorkQueueHandout, WorkQueueShift, is_expired,
     is_typed_by_person, mask_agent_text, masked, now_rfc3339, now_utc, rfc3339_after_secs_from,
@@ -41,7 +41,7 @@ use crate::{
     approvals, attachments, autopilots, calls, claim_guards, delegation, dispatch, files, findings,
     goal_checkins, goals, invites, items, locks, members, messages, milestones, not_started,
     notifications, origin, profiles, projects, releases, reviews, runs, schema, search, skills,
-    task_sync, threads, tokens, verifications, work_queue,
+    task_sync, threads, tokens, transcript, verifications, work_queue,
 };
 
 /// Broadcast channel capacity for live [`HubEvent`] notifications.
@@ -382,6 +382,61 @@ impl BridgeStore for SqliteStore {
             self.emit(HubEvent::CallUpdated(call.clone()));
         }
         Ok(call)
+    }
+
+    async fn add_caption(&self, caption: Caption) -> BridgeResult<Option<CallLine>> {
+        let events = self.events.clone();
+        self.with_conn(move |conn| {
+            let line = transcript::add_caption(conn, &caption)?;
+            if let Some(line) = &line {
+                // Sent under the connection lock, so a revision can't overtake the finished line.
+                let _ = events.send(HubEvent::Caption(line.clone()));
+            }
+            Ok(line)
+        })
+        .await
+    }
+
+    async fn list_call_lines(
+        &self,
+        call_id: &str,
+        limit: u32,
+        offset: u32,
+    ) -> BridgeResult<Vec<CallLine>> {
+        let id = call_id.to_string();
+        self.with_conn(move |conn| transcript::list_lines(conn, &id, limit, offset))
+            .await
+    }
+
+    async fn create_speech(
+        &self,
+        call_id: &str,
+        agent_id: &str,
+        text: &str,
+    ) -> BridgeResult<Speech> {
+        let (id, agent, text) = (call_id.to_string(), agent_id.to_string(), text.to_string());
+        self.with_conn(move |conn| transcript::create_speech(conn, &id, &agent, &text))
+            .await
+    }
+
+    async fn report_speech(
+        &self,
+        call_id: &str,
+        speech_id: &str,
+        state: SpeechState,
+        played_chars: Option<u32>,
+    ) -> BridgeResult<Speech> {
+        let (call, speech) = (call_id.to_string(), speech_id.to_string());
+        let events = self.events.clone();
+        self.with_conn(move |conn| {
+            let (speech, line) =
+                transcript::report_speech(conn, &call, &speech, state, played_chars)?;
+            if let Some(line) = line {
+                let _ = events.send(HubEvent::Caption(line));
+            }
+            Ok(speech)
+        })
+        .await
     }
 
     async fn upsert_project(&self, input: UpsertProject) -> BridgeResult<Project> {

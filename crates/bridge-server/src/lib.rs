@@ -5,6 +5,7 @@
 pub mod access;
 pub mod assets;
 pub mod auth;
+mod autopilot_checks;
 mod autopilot_health;
 pub mod autopilots;
 pub mod build_lease;

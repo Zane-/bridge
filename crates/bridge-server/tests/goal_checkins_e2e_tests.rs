@@ -353,6 +353,7 @@ async fn checkin_measures_default_branch_ignores_side_branch_and_stops_when_met(
             external_readonly: false,
             milestone_id: None,
             from_github_sync: false,
+            allow_checks_event: false,
         })
         .await?;
     let active_item = srv
@@ -379,6 +380,7 @@ async fn checkin_measures_default_branch_ignores_side_branch_and_stops_when_met(
             external_readonly: false,
             milestone_id: None,
             from_github_sync: false,
+            allow_checks_event: false,
         })
         .await?;
     for id in [&blocked_item.id, &active_item.id] {
@@ -682,6 +684,7 @@ async fn budget_exhaustion_stops_goal_counting_only_today_non_retired_goal_turns
             external_readonly: false,
             milestone_id: None,
             from_github_sync: false,
+            allow_checks_event: false,
         })
         .await?;
     let goal = srv
@@ -873,6 +876,7 @@ async fn on_merge_checkin_respects_pause_and_unparseable_metric_does_not_stall()
             external_readonly: false,
             milestone_id: None,
             from_github_sync: false,
+            allow_checks_event: false,
         })
         .await?;
     srv.store
@@ -944,6 +948,7 @@ async fn on_merge_checkin_respects_pause_and_unparseable_metric_does_not_stall()
             external_readonly: false,
             milestone_id: None,
             from_github_sync: false,
+            allow_checks_event: false,
         })
         .await?;
     srv.store
@@ -1034,6 +1039,7 @@ async fn mk_item(srv: &GoalTestServer, goal_id: &str, kind: ItemKind, pr: u64) -
             external_readonly: false,
             milestone_id: None,
             from_github_sync: false,
+            allow_checks_event: false,
         })
         .await?;
     srv.store
@@ -1248,6 +1254,7 @@ async fn daily_turn_budget_counts_pr_review_turns_and_child_items() -> Result<()
             external_readonly: false,
             milestone_id: None,
             from_github_sync: false,
+            allow_checks_event: false,
         })
         .await?;
 

@@ -183,6 +183,7 @@ async fn a_mirrored_tasks_pr_wakes_the_agent_that_opened_it_not_the_claim_holder
                 external_readonly: true,
                 milestone_id: None,
                 from_github_sync: false,
+                allow_checks_event: false,
             })
             .await
             .unwrap();

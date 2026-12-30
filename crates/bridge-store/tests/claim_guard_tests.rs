@@ -53,6 +53,7 @@ async fn item(store: &SqliteStore, parent: Option<&str>, pr: Option<u64>) -> Wor
             external_readonly: false,
             milestone_id: None,
             from_github_sync: false,
+            allow_checks_event: false,
         })
         .await
         .expect("item")

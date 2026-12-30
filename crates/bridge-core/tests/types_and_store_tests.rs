@@ -343,6 +343,27 @@ fn domain_structs_and_hub_events_round_trip_json() {
 }
 
 #[test]
+fn pr_checks_changed_hub_event_round_trips_json() {
+    let event = HubEvent::PrChecksChanged {
+        project_slug: "bridge".to_string(),
+        item_id: "item-1".to_string(),
+        pr_number: 42,
+        head_sha: "abc1234".to_string(),
+        previous_status: Some("pending".to_string()),
+        new_status: "green".to_string(),
+    };
+    assert_eq!(event.event_name(), "pr_checks_changed");
+    assert_eq!(event.project_slug(), Some("bridge"));
+
+    let value = serde_json::to_value(&event).unwrap();
+    assert_eq!(value["type"], "pr_checks_changed");
+    assert!(value.get("data").is_some());
+
+    let decoded: HubEvent = serde_json::from_value(value).unwrap();
+    assert_eq!(decoded, event);
+}
+
+#[test]
 fn store_project_agent_and_item_dtos_round_trip() {
     let upsert: UpsertProject =
         serde_json::from_str(r#"{"slug":"bridge","name":"Bridge"}"#).unwrap();

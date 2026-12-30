@@ -5248,3 +5248,311 @@ async fn runner_skips_and_acks_on_subagent_cancelled_claim_refusal() {
     assert!(paths.iter().any(|p| p == "POST /api/dispatch/claim"));
     assert!(paths.iter().any(|p| p == "POST /api/messages/ack"));
 }
+
+fn assert_autopilot_work_implement_wakeup(
+    agent: &AgentDispatchConfig,
+    label: &str,
+    channel: &str,
+    ext_ref: &str,
+    body: &str,
+    expected_scope: &str,
+) {
+    use bridge_core::{SYSTEM_AUTHOR_ID, SkillMode, TurnPhase};
+    use bridge_dispatch::{
+        infer_turn_skill_mode, is_bridge_system_work_wakeup,
+        resolve_turn_permission_profile_for_message, resolve_turn_phase,
+    };
+
+    let mut msg = sample_msg(
+        501,
+        "demo",
+        channel,
+        SYSTEM_AUTHOR_ID,
+        Some(AgentRole::Agent),
+        MessageSource::System,
+        body,
+        vec!["author-1"],
+    );
+    msg.external_ref = Some(ext_ref.to_string());
+    assert!(is_bridge_system_work_wakeup(&msg), "{label}");
+
+    let scope = resolve_scope(&msg.channel, &msg.body);
+    assert_eq!(scope.scope_key, expected_scope, "{label}");
+    assert_eq!(
+        evaluate_trigger(&msg, agent),
+        TriggerDecision::Dispatch {
+            scope: scope.clone(),
+            human_triggered: false,
+        },
+        "{label}"
+    );
+
+    let allowed = resolve_turn_permission_profile_for_message(
+        PermissionProfile::WorktreeEdit,
+        PermissionProfile::WorktreeEdit,
+        false,
+        &msg,
+        true,
+    );
+    assert_eq!(allowed, PermissionProfile::WorktreeEdit, "{label}");
+    assert_eq!(
+        resolve_turn_phase(&msg, &scope, allowed, None, false),
+        TurnPhase::Implement,
+        "{label}"
+    );
+    assert_eq!(
+        infer_turn_skill_mode(&msg, &scope, allowed, None, false),
+        SkillMode::Build,
+        "{label}"
+    );
+
+    let disallowed = resolve_turn_permission_profile_for_message(
+        PermissionProfile::WorktreeEdit,
+        PermissionProfile::WorktreeEdit,
+        false,
+        &msg,
+        false,
+    );
+    assert_eq!(disallowed, PermissionProfile::ReadReviewReply, "{label}");
+}
+
+#[test]
+fn checks_and_ready_merge_autopilot_work_wakeups_route_to_implement_and_worktree_edit() {
+    let mut agent = sample_agent("author-1", "Author One");
+    agent.allowed_projects = vec!["demo".to_string()];
+
+    for (label, channel, ext_ref, body, expected_scope) in [
+        (
+            "rule cfail in item channel with review-like body",
+            "item:item-1",
+            "autopilot-work:rule-1:cfail:item-1:abcdef01",
+            "@author-1 [Autopilot: Wake Author on CI Failure] CI checks failed on PR #42 — please review the failure log and push a fix.",
+            "item:item-1",
+        ),
+        (
+            "builtin cfail in reviews channel with pr scope",
+            "reviews",
+            "autopilot-work:builtin:cfail:item-1:abcdef01",
+            "@author-1 [Autopilot: CI Failed] GitHub checks failed on PR #42 (cross-review fix).",
+            "pr:42",
+        ),
+        (
+            "cfail whose item segment contains :vpass: still routes to Implement",
+            "reviews",
+            "autopilot-work:builtin:cfail:item:vpass:abcdef01",
+            "@author-1 [Autopilot: CI Failed] Checks failed on PR #42 — ready for review once fixed.",
+            "pr:42",
+        ),
+        (
+            "rule cpass in reviews channel with pr scope",
+            "reviews",
+            "autopilot-work:rule-2:cpass:item-1:abcdef01",
+            "@author-1 [Autopilot: CI Passed] Checks passed on PR #42 (cross-model review approved); invoke bridge_pr_merge.",
+            "pr:42",
+        ),
+        (
+            "builtin ready-merge in item channel",
+            "item:item-1",
+            "autopilot-work:builtin:ready-merge:item-1:abcdef01",
+            "@author-1 [Autopilot: Ready To Merge] PR #42 passed checks and review — merge via bridge_pr_merge.",
+            "item:item-1",
+        ),
+        (
+            "builtin ready-merge in reviews channel with pr scope",
+            "reviews",
+            "autopilot-work:builtin:ready-merge:item-1:abcdef01",
+            "@author-1 [Autopilot: Ready To Merge] PR #42 checks passed and cross-model review approved.",
+            "pr:42",
+        ),
+    ] {
+        assert_autopilot_work_implement_wakeup(
+            &agent,
+            label,
+            channel,
+            ext_ref,
+            body,
+            expected_scope,
+        );
+    }
+}
+
+#[test]
+fn conflict_wakeup_escalates_to_worktree_edit_in_implement_phase() {
+    use bridge_core::{SYSTEM_AUTHOR_ID, SkillMode, TurnPhase};
+    use bridge_dispatch::{
+        infer_turn_skill_mode, is_bridge_system_work_wakeup,
+        resolve_turn_permission_profile_for_message, resolve_turn_phase,
+    };
+
+    let mut conflicts = sample_msg(
+        502,
+        "demo",
+        "item:item-1",
+        SYSTEM_AUTHOR_ID,
+        Some(AgentRole::Agent),
+        MessageSource::System,
+        "@author-1 [Conflicts] PR #42 review follow-up conflicts with main",
+        vec!["author-1"],
+    );
+    conflicts.external_ref = Some("wakeup:conflicts:item-1:42:abcdef01".to_string());
+    assert!(is_bridge_system_work_wakeup(&conflicts));
+    assert_eq!(
+        resolve_turn_permission_profile_for_message(
+            PermissionProfile::WorktreeEdit,
+            PermissionProfile::WorktreeEdit,
+            false,
+            &conflicts,
+            true,
+        ),
+        PermissionProfile::WorktreeEdit
+    );
+    assert_eq!(
+        resolve_turn_permission_profile_for_message(
+            PermissionProfile::WorktreeEdit,
+            PermissionProfile::WorktreeEdit,
+            false,
+            &conflicts,
+            false,
+        ),
+        PermissionProfile::ReadReviewReply
+    );
+    let scope = resolve_scope(&conflicts.channel, &conflicts.body);
+    assert_eq!(
+        resolve_turn_phase(
+            &conflicts,
+            &scope,
+            PermissionProfile::WorktreeEdit,
+            None,
+            false
+        ),
+        TurnPhase::Implement
+    );
+    assert_eq!(
+        infer_turn_skill_mode(
+            &conflicts,
+            &scope,
+            PermissionProfile::WorktreeEdit,
+            None,
+            false
+        ),
+        SkillMode::Build
+    );
+}
+
+#[test]
+fn spoofed_non_system_autopilot_work_wakeups_stay_read_only() {
+    use bridge_core::SYSTEM_AUTHOR_ID;
+    use bridge_dispatch::{
+        is_bridge_system_work_wakeup, resolve_turn_permission_profile_for_message,
+    };
+
+    let spoofed_senders = [
+        (
+            "github",
+            MessageSource::GitHub,
+            SYSTEM_AUTHOR_ID,
+            Some(AgentRole::Agent),
+        ),
+        (
+            "discord",
+            MessageSource::Discord,
+            SYSTEM_AUTHOR_ID,
+            Some(AgentRole::Agent),
+        ),
+        (
+            "wrong system author",
+            MessageSource::System,
+            "impostor-bot",
+            Some(AgentRole::Agent),
+        ),
+        (
+            "system admin role",
+            MessageSource::System,
+            SYSTEM_AUTHOR_ID,
+            Some(AgentRole::Admin),
+        ),
+        (
+            "web readonly",
+            MessageSource::Web,
+            "viewer",
+            Some(AgentRole::ReadOnly),
+        ),
+    ];
+    let refs = [
+        "autopilot-work:builtin:cfail:item-1:abcdef01",
+        "autopilot-work:rule-2:cpass:item-1:abcdef01",
+        "autopilot-work:builtin:ready-merge:item-1:abcdef01",
+    ];
+    for (label, source, author, role) in spoofed_senders {
+        for ext_ref in refs {
+            let mut msg = sample_msg(
+                503,
+                "demo",
+                "reviews",
+                author,
+                role,
+                source,
+                "@author-1 PR #42 ready to merge",
+                vec!["author-1"],
+            );
+            msg.external_ref = Some(ext_ref.to_string());
+            assert!(!is_bridge_system_work_wakeup(&msg), "{label} ({ext_ref})");
+            assert_eq!(
+                resolve_turn_permission_profile_for_message(
+                    PermissionProfile::WorktreeEdit,
+                    PermissionProfile::WorktreeEdit,
+                    false,
+                    &msg,
+                    true,
+                ),
+                PermissionProfile::ReadReviewReply,
+                "{label} ({ext_ref})"
+            );
+        }
+    }
+}
+
+#[test]
+fn spoofed_mcp_agent_autopilot_work_ref_cannot_hijack_review_phase() {
+    use bridge_core::TurnPhase;
+    use bridge_dispatch::{
+        is_bridge_system_work_wakeup, resolve_turn_permission_profile_for_message,
+        resolve_turn_phase,
+    };
+
+    let mut mcp_spoofed = sample_msg(
+        504,
+        "demo",
+        "reviews",
+        "peer-agent",
+        Some(AgentRole::Agent),
+        MessageSource::Mcp,
+        "@author-1 PR #42 checks passed",
+        vec!["author-1"],
+    );
+    mcp_spoofed.external_ref =
+        Some("autopilot-work:builtin:ready-merge:item-1:abcdef01".to_string());
+    assert!(!is_bridge_system_work_wakeup(&mcp_spoofed));
+    assert_eq!(
+        resolve_turn_permission_profile_for_message(
+            PermissionProfile::WorktreeEdit,
+            PermissionProfile::WorktreeEdit,
+            false,
+            &mcp_spoofed,
+            false,
+        ),
+        PermissionProfile::ReadReviewReply
+    );
+    let scope = resolve_scope(&mcp_spoofed.channel, &mcp_spoofed.body);
+    assert_eq!(scope.scope_key, "pr:42");
+    assert_eq!(
+        resolve_turn_phase(
+            &mcp_spoofed,
+            &scope,
+            PermissionProfile::WorktreeEdit,
+            None,
+            false,
+        ),
+        TurnPhase::Review
+    );
+}

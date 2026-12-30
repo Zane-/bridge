@@ -716,10 +716,12 @@ export type AutopilotTrigger =
   | 'pr_head_updated'
   | 'verification_failed'
   | 'verification_passed'
+  | 'checks_failed'
+  | 'checks_passed'
   | 'changes_requested'
   | 'schedule';
 
-export type AutopilotAction = 'run_verify' | 'post_wakeup' | 'health_check';
+export type AutopilotAction = 'run_verify' | 'post_wakeup' | 'health_check' | 'auto_merge';
 
 export type AutopilotRunOutcome =
   | 'fired'

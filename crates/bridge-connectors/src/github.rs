@@ -29,7 +29,8 @@ const PR_LIST_JSON_FIELDS: &str = "number,title,url,headRefName,headRefOid,isDra
 const PR_VIEW_JSON_FIELDS: &str = "number,title,url,headRefName,headRefOid,isDraft,body,statusCheckRollup,comments,reviews,mergeable,isCrossRepository,state,mergedAt";
 const PR_MERGED_LIST_JSON_FIELDS: &str = "number,mergedAt,headRefOid";
 const PR_STATE_VIEW_JSON_FIELDS: &str = "number,state,mergedAt,headRefOid";
-const PR_MERGE_VIEW_JSON_FIELDS: &str = "number,state,mergedAt,headRefOid,isDraft,headRefName,body";
+const PR_MERGE_VIEW_JSON_FIELDS: &str =
+    "number,state,mergedAt,headRefOid,isDraft,headRefName,body,statusCheckRollup";
 const PR_CREATE_LOOKUP_JSON_FIELDS: &str = "number,url,isDraft,headRefOid,baseRefName,headRefName";
 const MAX_PR_TITLE_CHARS: usize = 256;
 const MAX_PR_BODY_BYTES: usize = 64 * 1024;
@@ -198,6 +199,13 @@ pub struct PrMergeState {
     /// Name of the PR's head branch on GitHub; empty if GitHub did not report one.
     #[serde(default)]
     pub head_branch: String,
+    /// Summarized GitHub `statusCheckRollup` verdict (`"green"`, `"pending"`, `"failed"`), or
+    /// `None` when no checks are attached to the pull request.
+    #[serde(default)]
+    pub checks_status: Option<String>,
+    /// Number of entries in GitHub's `statusCheckRollup` for this pull request.
+    #[serde(default)]
+    pub checks_count: usize,
 }
 
 /// One PR head's diff as computed by GitHub, returned by [`GitHubBridge::pr_diff`].
@@ -450,6 +458,8 @@ impl GitHubBridge {
             task_refs: extract_task_refs(&pr.head_ref_name, &pr.body),
             head_sha: pr.head_ref_oid,
             head_branch: pr.head_ref_name,
+            checks_status: summarize_checks_status(&pr.status_check_rollup),
+            checks_count: pr.status_check_rollup.len(),
         })
     }
 
@@ -2030,6 +2040,9 @@ fn build_pr_create_input(
         external_readonly: false,
         milestone_id: None,
         from_github_sync: true,
+        // Fork PRs (`isCrossRepository != Some(false)`) must never trigger CI autopilot wakeups
+        // or `WorktreeEdit` agent turns.
+        allow_checks_event: pr.is_cross_repository == Some(false),
     }
 }
 
@@ -2083,6 +2096,9 @@ fn build_pr_update_patch(
     };
 
     let mut patch = conflicts_patch(existing, pr);
+    // Fork PRs (`isCrossRepository != Some(false)`) must never emit `PrChecksChanged` or trigger
+    // `autopilot-work:` agent turns.
+    patch.allow_checks_event = pr.is_cross_repository == Some(false);
     // A mirrored task's title comes from its file, and its description isn't the PR's either.
     if !existing.external_readonly {
         // The store masks credentials, so compare with what it would keep.

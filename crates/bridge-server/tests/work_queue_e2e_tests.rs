@@ -91,6 +91,7 @@ fn new_task(title: &str, priority: Priority) -> CreateItem {
         external_readonly: false,
         milestone_id: None,
         from_github_sync: false,
+        allow_checks_event: false,
     }
 }
 

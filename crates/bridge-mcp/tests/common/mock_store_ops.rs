@@ -264,6 +264,12 @@ impl MockStore {
         if let Some(v) = patch.is_draft {
             item.is_draft = v;
         }
+        if let Some(v) = patch.checks_status {
+            item.checks_status = Some(v);
+        }
+        if let Some(v) = patch.has_conflicts {
+            item.has_conflicts = Some(v);
+        }
         item.updated_at = now_rfc3339();
         let cloned = item.clone();
         let _ = self.tx.send(HubEvent::ItemUpdated(cloned.clone()));

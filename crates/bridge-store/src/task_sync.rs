@@ -452,6 +452,7 @@ impl Sync<'_> {
                 external_readonly: true,
                 milestone_id,
                 from_github_sync: false,
+                allow_checks_event: false,
             },
         )?;
         self.created.insert(item.id.clone());

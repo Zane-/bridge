@@ -41,12 +41,13 @@ pub use auth::{
 pub use autopilot::{
     AUTOPILOT_EXTERNAL_REF_PREFIX, AUTOPILOT_HEALTH_EXTERNAL_REF_PREFIX,
     AUTOPILOT_WORK_EXTERNAL_REF_PREFIX, AutopilotAction, AutopilotRule, AutopilotRun,
-    AutopilotRunOutcome, AutopilotTrigger, CreateAutopilotRule, DEFAULT_AUTOPILOT_COOLDOWN_SECS,
-    MAX_AUTOPILOT_COOLDOWN_SECS, MAX_AUTOPILOT_DESCRIPTION_CHARS, MAX_AUTOPILOT_NAME_CHARS,
-    MAX_AUTOPILOT_PROMPT_CHARS, MAX_AUTOPILOT_RULES_PER_PROJECT, MAX_AUTOPILOT_RUNS_PER_RULE,
-    MAX_SCHEDULE_INTERVAL_MINS, MIN_AUTOPILOT_COOLDOWN_SECS, MIN_SCHEDULE_INTERVAL_MINS,
-    RecordAutopilotRun, UpdateAutopilotRule, ValidatedAutopilotSpec,
-    all_required_suites_passed_for_sha, render_autopilot_prompt, validate_autopilot_spec,
+    AutopilotRunOutcome, AutopilotTrigger, ChecksStatusClass, CreateAutopilotRule,
+    DEFAULT_AUTOPILOT_COOLDOWN_SECS, MAX_AUTOPILOT_COOLDOWN_SECS, MAX_AUTOPILOT_DESCRIPTION_CHARS,
+    MAX_AUTOPILOT_NAME_CHARS, MAX_AUTOPILOT_PROMPT_CHARS, MAX_AUTOPILOT_RULES_PER_PROJECT,
+    MAX_AUTOPILOT_RUNS_PER_RULE, MAX_SCHEDULE_INTERVAL_MINS, MIN_AUTOPILOT_COOLDOWN_SECS,
+    MIN_SCHEDULE_INTERVAL_MINS, RecordAutopilotRun, UpdateAutopilotRule, ValidatedAutopilotSpec,
+    all_required_suites_passed_for_sha, classify_checks_status, render_autopilot_prompt,
+    validate_autopilot_spec,
 };
 pub use build_lease::{
     AcquireBuildLeaseRequest, AcquireBuildLeaseResponse, ActiveBuildLease,

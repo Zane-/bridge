@@ -33,6 +33,13 @@ pub struct PullRequestState {
     /// Name of the PR's live head branch; empty if GitHub did not report one.
     #[serde(default)]
     pub head_branch: String,
+    /// Summarized live GitHub `statusCheckRollup` verdict (`"green"`, `"pending"`, `"failed"`),
+    /// or `None` when no checks are attached to the pull request.
+    #[serde(default)]
+    pub checks_status: Option<String>,
+    /// Number of entries in GitHub's `statusCheckRollup` for this pull request.
+    #[serde(default)]
+    pub checks_count: usize,
 }
 
 /// One PR head's diff as computed by GitHub, returned by [`BridgeHooks::github_pr_diff`].

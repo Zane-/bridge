@@ -198,6 +198,7 @@ async fn subscribe_broadcasts_all_write_events_in_order() {
             external_readonly: false,
             milestone_id: None,
             from_github_sync: false,
+            allow_checks_event: false,
         })
         .await
         .expect("create item");
@@ -300,6 +301,7 @@ async fn multi_connection_wal_claim_race_allows_exactly_one_winner() {
             external_readonly: false,
             milestone_id: None,
             from_github_sync: false,
+            allow_checks_event: false,
         })
         .await
         .expect("create item");

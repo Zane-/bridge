@@ -166,6 +166,7 @@ async fn bridge_wait_wakes_on_review_item_and_thread_events() {
             external_readonly: false,
             milestone_id: None,
             from_github_sync: false,
+            allow_checks_event: false,
         })
         .await
         .unwrap();

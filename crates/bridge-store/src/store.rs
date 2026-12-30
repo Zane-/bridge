@@ -671,11 +671,34 @@ impl BridgeStore for SqliteStore {
 
     async fn create_item(&self, input: CreateItem) -> BridgeResult<WorkItem> {
         let from_github = input.from_github_sync;
+        let emit_checks = !input.from_github_sync || input.allow_checks_event;
         let input = mask_unless_typed(input, from_github);
         let item = self
             .with_conn(move |conn| items::create_item(conn, input))
             .await?;
         self.emit(HubEvent::ItemUpdated(item.clone()));
+        if emit_checks
+            && let (Some(pr_number), Some(head_sha), Some(new_status)) = (
+                item.pr_number,
+                item.head_sha
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty()),
+                item.checks_status
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty()),
+            )
+        {
+            self.emit(HubEvent::PrChecksChanged {
+                project_slug: item.project_slug.clone(),
+                item_id: item.id.clone(),
+                pr_number,
+                head_sha: head_sha.to_string(),
+                previous_status: None,
+                new_status: new_status.to_string(),
+            });
+        }
         self.emit_milestone_rollups([item.milestone_id.clone(), None])
             .await;
         Ok(item)
@@ -694,6 +717,16 @@ impl BridgeStore for SqliteStore {
             .await?;
         let mut milestones_to_emit = vec![outcome.item.milestone_id.clone(), previous_milestone];
         self.emit(HubEvent::ItemUpdated(outcome.item.clone()));
+        if let Some(transition) = outcome.checks_changed {
+            self.emit(HubEvent::PrChecksChanged {
+                project_slug: transition.project_slug,
+                item_id: transition.item_id,
+                pr_number: transition.pr_number,
+                head_sha: transition.head_sha,
+                previous_status: transition.previous_status,
+                new_status: transition.new_status,
+            });
+        }
         for parent in outcome.auto_completed {
             milestones_to_emit.push(parent.milestone_id.clone());
             self.emit(HubEvent::ItemUpdated(parent));
@@ -979,6 +1012,12 @@ impl BridgeStore for SqliteStore {
     ) -> BridgeResult<Option<WorkItem>> {
         let project_slug = project_slug.to_string();
         self.with_conn(move |conn| items::find_item_by_pr(conn, &project_slug, pr_number))
+            .await
+    }
+
+    async fn project_has_observed_ci_checks(&self, project_slug: &str) -> BridgeResult<bool> {
+        let project_slug = project_slug.to_string();
+        self.with_conn(move |conn| items::project_has_observed_ci_checks(conn, &project_slug))
             .await
     }
 

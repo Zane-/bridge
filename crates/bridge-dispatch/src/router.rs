@@ -188,16 +188,14 @@ pub fn resolve_turn_phase(
         };
     }
 
-    // Hub-generated work wakeups (`changes_requested`, `verification_failed`, blocker unblocked)
-    // executing in `worktree_edit` are always implementation turns even when an untrusted PR title
-    // mentions "review". Verified-PR wakeups (`:vpass:`) keep `TurnPhase::Review` so opposite-model
-    // reviewers use the review phase while still having `worktree_edit` access to call
-    // `bridge_review_submit`.
+    // Hub-generated work wakeups (`changes_requested`, `verification_failed`, `checks_failed`
+    // (`:cfail:`), `checks_passed` (`:cpass:`), `:ready-merge:`, conflict and blocker-unblocked
+    // wakeups) executing in `worktree_edit` are always implementation turns even when posted in
+    // `#reviews`, scoped to `pr:<num>`, or when an untrusted PR title/body mentions "review".
+    // Verified-PR wakeups (`:vpass:`) keep `TurnPhase::Review` so opposite-model reviewers use the
+    // review phase while still having `worktree_edit` access to call `bridge_review_submit`.
     if is_bridge_system_work_wakeup(trigger_message)
-        && !trigger_message
-            .external_ref
-            .as_deref()
-            .is_some_and(|r| r.contains(":vpass:"))
+        && !is_autopilot_work_event(trigger_message, "vpass")
         && matches!(turn_profile, PermissionProfile::WorktreeEdit)
     {
         return TurnPhase::Implement;
@@ -386,11 +384,12 @@ pub const fn resolve_turn_permission_profile(
 ///   when `allow_agent_worktree_edit = false`, because the Hub already verified human-origin owner
 ///   authority).
 /// - Other hub-generated work wakeups ([`is_bridge_system_work_wakeup`]: authenticated Bridge
-///   `changes_requested` reviews, hub-executed `verification_failed` runs, blocker-unblocked
-///   `wakeup:` notifications, `work-queue:` handouts, and `subagent-work:` kickoffs) escalate to
-///   [`PermissionProfile::WorktreeEdit`] when the agent, driver, and project
-///   (`allow_agent_worktree_edit = true`) all opt in.
-/// - Review wakeups (`PrHeadUpdated`, `VerificationPassed`), read-only subagent kickoffs
+///   `changes_requested` reviews, hub-executed `verification_failed` / `verification_passed` runs,
+///   CI `checks_failed` (`:cfail:`), `checks_passed` (`:cpass:`), and `:ready-merge:` wakeups,
+///   blocker-unblocked and conflict `wakeup:` notifications, `work-queue:` handouts, and
+///   `subagent-work:` kickoffs) escalate to [`PermissionProfile::WorktreeEdit`] when the agent,
+///   driver, and project (`allow_agent_worktree_edit = true`) all opt in.
+/// - Read-only review wakeups (`autopilot:` / `PrHeadUpdated`), read-only subagent kickoffs
 ///   (`subagent-read:`), scheduled health checks (`autopilot-health:`), GitHub-synced reviews,
 ///   and all other `System` messages stay strictly [`PermissionProfile::ReadReviewReply`].
 #[must_use]
@@ -463,8 +462,10 @@ pub fn is_bridge_system_orch_steer(msg: &Message) -> bool {
 
 /// Returns `true` strictly for hub-generated system **work** wakeups whose reserved
 /// `external_ref` prefix authorizes `worktree_edit`:
-/// - `autopilot-work:...` (internal `changes_requested` or `verification_failed` autopilot wakeups)
-/// - `wakeup:...` (in-transaction blocker-unblocked task wakeups)
+/// - `autopilot-work:...` (internal `changes_requested`, `verification_failed`,
+///   `verification_passed`, `checks_failed`/`:cfail:`, `checks_passed`/`:cpass:`, and
+///   `:ready-merge:` autopilot wakeups)
+/// - `wakeup:...` (in-transaction blocker-unblocked and `wakeup:conflicts:` task wakeups)
 /// - `work-queue:...` (tasks the hub hands out during a shift the owner started)
 /// - `subagent-work:...` (isolated-worktree subagent tasks spawned by an authorized orchestrator)
 /// - `orch-steer:...` (authorized human-origin orchestrator steer messages)
@@ -479,6 +480,19 @@ pub fn is_bridge_system_work_wakeup(msg: &Message) -> bool {
                 || trimmed.starts_with(SUBAGENT_WORK_EXTERNAL_REF_PREFIX)
                 || trimmed.starts_with(ORCH_STEER_EXTERNAL_REF_PREFIX)
         })
+}
+
+/// Returns `true` when `msg` is a hub-generated `autopilot-work:` wakeup whose event segment
+/// (`autopilot-work:<rule>:<event>:...`) equals `event`.
+fn is_autopilot_work_event(msg: &Message, event: &str) -> bool {
+    is_bridge_system_message(msg)
+        && msg
+            .external_ref
+            .as_deref()
+            .map(str::trim_start)
+            .and_then(|raw| raw.strip_prefix(AUTOPILOT_WORK_EXTERNAL_REF_PREFIX))
+            .and_then(|rest| rest.split(':').nth(1))
+            == Some(event)
 }
 
 /// How an `@all` message reaches `agent` when its project has a triage lead.

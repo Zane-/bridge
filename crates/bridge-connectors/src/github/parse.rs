@@ -119,6 +119,12 @@ pub(super) struct GhPrLifecycle {
     pub(super) head_ref_name: String,
     #[serde(default, deserialize_with = "deserialize_null_default")]
     pub(super) body: String,
+    #[serde(
+        default,
+        rename = "statusCheckRollup",
+        deserialize_with = "deserialize_null_default"
+    )]
+    pub(super) status_check_rollup: Vec<GhStatusCheck>,
 }
 
 impl GhPrLifecycle {
@@ -352,10 +358,23 @@ fn classify_check(check: &GhStatusCheck) -> CheckOutcome {
     {
         return match state.to_ascii_uppercase().as_str() {
             "SUCCESS" => CheckOutcome::Success,
-            "PENDING" | "EXPECTED" | "QUEUED" | "IN_PROGRESS" => CheckOutcome::Pending,
             "FAILURE" | "ERROR" | "TIMED_OUT" | "CANCELLED" => CheckOutcome::Failed,
-            _ => CheckOutcome::Neutral,
+            // Pending states (`PENDING`, `EXPECTED`, `QUEUED`, `IN_PROGRESS`) and any
+            // unrecognized/malformed `StatusContext` states fail closed as `Pending`.
+            _ => CheckOutcome::Pending,
         };
+    }
+
+    // For CheckRun entries, any non-COMPLETED status must fail closed as Pending BEFORE inspecting
+    // `conclusion` so a stale `conclusion: "SUCCESS"` on a re-running check never looks green.
+    if let Some(status) = check
+        .status
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        && !status.eq_ignore_ascii_case("COMPLETED")
+    {
+        return CheckOutcome::Pending;
     }
 
     if let Some(conclusion) = check
@@ -373,15 +392,8 @@ fn classify_check(check: &GhStatusCheck) -> CheckOutcome {
         };
     }
 
-    match check
-        .status
-        .as_deref()
-        .map(|s| s.trim().to_ascii_uppercase())
-        .as_deref()
-    {
-        Some("COMPLETED") => CheckOutcome::Neutral,
-        _ => CheckOutcome::Pending,
-    }
+    // A CheckRun with missing/blank conclusion (even when status == "COMPLETED") must fail closed.
+    CheckOutcome::Pending
 }
 
 /// The failed entries of a `statusCheckRollup`, without logs, each with the ID of its GitHub
@@ -1022,9 +1034,82 @@ pub(crate) fn extract_linked_item_ref(branch: &str, body: &str) -> Option<String
 #[cfg(test)]
 mod tests {
     use super::{
-        detect_author_model, extract_closing_item_refs, extract_linked_item_ref, extract_task_refs,
-        parse_bridge_branch_agent,
+        GhStatusCheck, detect_author_model, extract_closing_item_refs, extract_linked_item_ref,
+        extract_task_refs, parse_bridge_branch_agent, summarize_checks_status,
     };
+
+    #[test]
+    fn summarize_checks_status_fails_closed_on_malformed_or_running_checks() {
+        // Unrecognized StatusContext.state must fail closed as pending, never green.
+        for bad_state in ["ACTION_REQUIRED", "UNKNOWN", "MALFORMED"] {
+            let check = GhStatusCheck {
+                typename: Some("StatusContext".to_string()),
+                context: Some("external/check".to_string()),
+                state: Some(bad_state.to_string()),
+                ..GhStatusCheck::default()
+            };
+            assert_eq!(
+                summarize_checks_status(&[check]).as_deref(),
+                Some("pending"),
+                "expected unrecognized StatusContext.state {bad_state:?} to be pending"
+            );
+        }
+
+        // Re-running CheckRun with non-COMPLETED status + stale conclusion: "SUCCESS" -> pending.
+        for status in [
+            "IN_PROGRESS",
+            "QUEUED",
+            "WAITING",
+            "PENDING",
+            "REQUESTED",
+            "UNRECOGNIZED",
+        ] {
+            let check = GhStatusCheck {
+                typename: Some("CheckRun".to_string()),
+                name: Some("ci / test".to_string()),
+                status: Some(status.to_string()),
+                conclusion: Some("SUCCESS".to_string()),
+                ..GhStatusCheck::default()
+            };
+            assert_eq!(
+                summarize_checks_status(&[check]).as_deref(),
+                Some("pending"),
+                "expected non-completed CheckRun status {status:?} with stale SUCCESS to be pending"
+            );
+        }
+
+        // COMPLETED CheckRun with missing, blank, or unknown conclusion -> pending (fail closed).
+        for conclusion in [None, Some(""), Some("   "), Some("UNKNOWN_CONCLUSION")] {
+            let check = GhStatusCheck {
+                typename: Some("CheckRun".to_string()),
+                name: Some("ci / test".to_string()),
+                status: Some("COMPLETED".to_string()),
+                conclusion: conclusion.map(str::to_string),
+                ..GhStatusCheck::default()
+            };
+            assert_eq!(
+                summarize_checks_status(&[check]).as_deref(),
+                Some("pending"),
+                "expected COMPLETED CheckRun with conclusion {conclusion:?} to be pending"
+            );
+        }
+
+        // COMPLETED CheckRun with explicit SKIPPED / NEUTRAL remains green.
+        for neutral in ["SKIPPED", "NEUTRAL"] {
+            let check = GhStatusCheck {
+                typename: Some("CheckRun".to_string()),
+                name: Some("ci / docs-only".to_string()),
+                status: Some("COMPLETED".to_string()),
+                conclusion: Some(neutral.to_string()),
+                ..GhStatusCheck::default()
+            };
+            assert_eq!(
+                summarize_checks_status(&[check]).as_deref(),
+                Some("green"),
+                "expected COMPLETED CheckRun with conclusion {neutral:?} to be green"
+            );
+        }
+    }
 
     #[test]
     fn task_refs_include_every_named_item_and_survive_multibyte_text() {

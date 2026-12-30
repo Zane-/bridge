@@ -50,6 +50,7 @@ fn task_item(
         external_readonly: false,
         milestone_id: None,
         from_github_sync: true,
+        allow_checks_event: false,
     }
 }
 

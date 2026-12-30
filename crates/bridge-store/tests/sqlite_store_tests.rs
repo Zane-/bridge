@@ -56,6 +56,7 @@ fn task_input(project: &str, title: &str, status: Option<ItemStatus>) -> CreateI
         external_readonly: false,
         milestone_id: None,
         from_github_sync: false,
+        allow_checks_event: false,
     }
 }
 

@@ -314,7 +314,8 @@ impl DiscordBridge {
             | HubEvent::CallUpdated(_)
             | HubEvent::ProposalUpdated(_)
             | HubEvent::BuildLeasesUpdated(_)
-            | HubEvent::SubagentUpdated(_) => Ok(None),
+            | HubEvent::SubagentUpdated(_)
+            | HubEvent::PrChecksChanged { .. } => Ok(None),
         }
     }
 

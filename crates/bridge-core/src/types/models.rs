@@ -225,6 +225,48 @@ impl fmt::Debug for Project {
 
 /// Default category assigned to a [`ForumThread`] when none is specified.
 pub const DEFAULT_THREAD_CATEGORY: &str = "general";
+/// Dedicated forum thread category for milestone tracking threads.
+pub const THREAD_CATEGORY_MILESTONES: &str = "milestones";
+/// Dedicated forum thread category for goal tracking & check-in threads.
+pub const THREAD_CATEGORY_GOALS: &str = "goals";
+
+/// `action_kind` values accepted as a PR merge approval (normalized lowercase, `-` → `_`).
+pub const MERGE_APPROVAL_ACTION_KINDS: [&str; 3] = ["merge_pr", "pr_merge", "merge"];
+
+/// Returns `true` when `action_kind` identifies a PR merge approval card.
+#[must_use]
+pub fn is_merge_approval_action_kind(action_kind: &str) -> bool {
+    let normalized = action_kind.trim().to_ascii_lowercase().replace('-', "_");
+    MERGE_APPROVAL_ACTION_KINDS.contains(&normalized.as_str())
+}
+
+fn find_first_pr_number(text: &str) -> Option<u64> {
+    let bytes = text.as_bytes();
+    for prefix in ["/pull/", "#"] {
+        for (start, _) in text.match_indices(prefix) {
+            if prefix == "#" && start > 0 && bytes[start - 1].is_ascii_digit() {
+                continue;
+            }
+            let rest = &text[start + prefix.len()..];
+            let digits_len = rest.bytes().take_while(u8::is_ascii_digit).count();
+            if digits_len == 0 {
+                continue;
+            }
+            if let Ok(num) = rest[..digits_len].parse::<u64>()
+                && num > 0
+            {
+                return Some(num);
+            }
+        }
+    }
+    None
+}
+
+/// Extracts a GitHub PR number (`#N` or `/pull/N`) from a merge approval card's `target` or `title`.
+#[must_use]
+pub fn extract_merge_approval_pr_number(target: &str, title: &str) -> Option<u64> {
+    find_first_pr_number(target).or_else(|| find_first_pr_number(title))
+}
 
 fn default_thread_category() -> String {
     DEFAULT_THREAD_CATEGORY.to_string()
@@ -527,6 +569,9 @@ pub struct Milestone {
     pub target_date: Option<String>,
     /// Ascending display order within the project.
     pub sort_order: i64,
+    /// Optional linked forum thread ID (`category = "milestones"`) for tracking this milestone.
+    #[serde(default)]
+    pub thread_id: Option<String>,
     /// Handle that created the milestone.
     pub created_by: String,
     /// RFC 3339 UTC creation timestamp.

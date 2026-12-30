@@ -2243,6 +2243,27 @@ pub trait BridgeStore: Send + Sync {
         ))
     }
 
+    /// System-cancels a still-pending approval card with a human-readable `note` (e.g. when the
+    /// target PR was already merged or closed). Returns `Ok(None)` if no longer pending.
+    async fn auto_cancel_approval(
+        &self,
+        id: &str,
+        note: &str,
+    ) -> BridgeResult<Option<ApprovalRequest>> {
+        let _ = (id, note);
+        Ok(None)
+    }
+
+    /// Cancels any pending PR-merge approval cards whose target PR is already marked `merged` or
+    /// `closed` in Bridge's work-item table, returning the updated cards.
+    async fn reconcile_stale_merge_approvals(
+        &self,
+        project_slug: Option<&str>,
+    ) -> BridgeResult<Vec<ApprovalRequest>> {
+        let _ = project_slug;
+        Ok(Vec::new())
+    }
+
     // --- Push notifications & per-user preferences ---
 
     /// Loads per-user notification preferences, falling back to enabled defaults when unset.

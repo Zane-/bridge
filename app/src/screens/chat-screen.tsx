@@ -81,6 +81,8 @@ const ARCHIVED_FORUM_CATEGORY = '__archived__';
 const DEFAULT_FORUM_CATEGORIES: { key: string; label: string }[] = [
   { key: 'all', label: 'All' },
   { key: 'general', label: 'General' },
+  { key: 'milestones', label: 'Milestones' },
+  { key: 'goals', label: 'Goals' },
   { key: 'architecture', label: 'Architecture' },
   { key: 'rfcs', label: 'RFCs' },
   { key: 'incidents', label: 'Incidents' },
@@ -272,6 +274,8 @@ export function ChatScreen() {
   const desktopThreadListRef = useRef<FlatList<Message>>(null);
   const webScrolledKeyRef = useRef<string>('');
   const webShouldPinRef = useRef<boolean>(true);
+  const hydratedChannelsRef = useRef<Set<string>>(new Set());
+  const hydratedProjectRef = useRef<string>('');
   const highlightTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const channelScrollTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const desktopScrollTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
@@ -394,6 +398,30 @@ export function ChatScreen() {
   const serverHasMore = hasMoreMessages(activeChannel);
   const webHasHiddenBuffered = !isNative && channelMessages.length > webVisibleCount;
   const canLoadOlder = webHasHiddenBuffered || serverHasMore;
+
+  // Auto-hydrate the active channel when project-wide bootstrap history was crowded out by
+  // high-volume #reviews or item:* traffic so #general always shows its real recent history.
+  useEffect(() => {
+    if (!activeProjectSlug) return;
+    if (hydratedProjectRef.current !== activeProjectSlug) {
+      hydratedProjectRef.current = activeProjectSlug;
+      hydratedChannelsRef.current.clear();
+    }
+    if (mode !== 'channels' || !activeChannel || !serverHasMore || isLoadingOlder) return;
+    if (channelMessages.length >= 25) return;
+    if (hydratedChannelsRef.current.has(activeChannelKey)) return;
+    hydratedChannelsRef.current.add(activeChannelKey);
+    void loadOlderMessages(activeChannel);
+  }, [
+    activeChannel,
+    activeChannelKey,
+    activeProjectSlug,
+    channelMessages.length,
+    isLoadingOlder,
+    loadOlderMessages,
+    mode,
+    serverHasMore,
+  ]);
 
   const pinnedChannelMessages = useMemo(
     () => channelMessages.filter((m) => Boolean(m.pinned)),

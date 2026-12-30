@@ -321,6 +321,10 @@ impl BridgeHooks for GitHubBridgeHooks {
         {
             Ok(report) => {
                 self.status.record_github_sync_ok(&repo);
+                let _ = self
+                    .store
+                    .reconcile_stale_merge_approvals(Some(project_slug))
+                    .await;
                 let mut payload = serde_json::to_value(&report)
                     .map_err(|err| BridgeError::Storage(err.to_string()))?;
                 if let Some(obj) = payload.as_object_mut() {

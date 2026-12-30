@@ -242,6 +242,7 @@ export interface Milestone {
   status: MilestoneStatus;
   target_date?: string | null;
   sort_order: number;
+  thread_id?: string | null;
   created_by: string;
   created_at: string;
   updated_at: string;

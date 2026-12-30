@@ -14,6 +14,7 @@ mod schemas;
 mod verify;
 mod work;
 
+use std::collections::BTreeSet;
 use std::sync::Arc;
 
 use bridge_core::{BridgeError, PermissionProfile};
@@ -87,6 +88,37 @@ pub const TOOL_NAMES: [&str; 49] = [
     "bridge_goal_evidence_record",
     "bridge_pr_checks",
 ];
+
+/// The only tools a voice call session may call. All of them read, and each either names a project
+/// or filters what it returns to the caller's. A tool added later stays closed to calls until it is
+/// listed here.
+///
+/// Left out on purpose: `bridge_who` (the roster spans every project), `bridge_wait` (the hub feeds
+/// a call session its turns) and `bridge_pr_checks` (CI logs, fetched with the hub's GitHub login).
+pub const CALL_SESSION_TOOLS: &[&str] = &[
+    "bridge_project_get",
+    "bridge_item_list",
+    "bridge_item_get",
+    "bridge_review_queue",
+    "bridge_read",
+    "bridge_handoff",
+    "bridge_attachment_read",
+    "bridge_file_list",
+    "bridge_thread_list",
+    "bridge_thread_get",
+    "bridge_approval_get",
+    "bridge_approval_list",
+    "bridge_milestone_list",
+    "bridge_verification_list",
+    "bridge_goal_list",
+    "bridge_goal_get",
+];
+
+/// Returns `true` if a voice call session may call `tool_name`.
+#[must_use]
+pub fn is_call_session_tool(tool_name: &str) -> bool {
+    CALL_SESSION_TOOLS.contains(&tool_name)
+}
 
 /// Returns `true` if `tool_name` mutates state and requires `caller.role.can_write()`.
 #[must_use]
@@ -186,6 +218,17 @@ pub fn is_known_tool(tool_name: &str) -> bool {
 }
 
 fn enforce_tool_access(caller: &McpCaller, name: &str) -> Option<ToolCallResult> {
+    if caller.call.is_some() && !is_call_session_tool(name) {
+        return Some(ToolCallResult::error_json(
+            "forbidden",
+            format!(
+                "'{name}' is closed to a call session: it only reads the call's project, and \
+                 what it says goes back as the text of its reply"
+            ),
+            None,
+        ));
+    }
+
     if is_mutating_tool(name) && !caller.role.can_write() {
         return Some(ToolCallResult::error_json(
             "forbidden",
@@ -254,7 +297,9 @@ pub(crate) async fn dispatch_tool(
         Err(err) => return Ok(held_refusal(&err)),
     };
 
+    // A call session changes nothing on the hub, its own presence included.
     if name != "bridge_register"
+        && caller.call.is_none()
         && let Err(err) = state.store.touch_agent(&caller.agent_id).await
     {
         debug!(
@@ -403,8 +448,12 @@ async fn hold_turn(
     if !caller.dispatched {
         return Ok(None);
     }
-    let Some(projects) = state.store.session_projects(caller.session()).await? else {
-        return Ok(None);
+    let projects = match &caller.call {
+        Some(call) => BTreeSet::from([call.project_slug.clone()]),
+        None => match state.store.session_projects(caller.session()).await? {
+            Some(projects) => projects,
+            None => return Ok(None),
+        },
     };
     let fields = tool_fields(name, arguments)?;
     authorize_held_turn(state.store.as_ref(), &projects, tool_access(name), &fields).await?;

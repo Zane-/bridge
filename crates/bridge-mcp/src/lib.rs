@@ -21,7 +21,7 @@ pub use protocol::{
 };
 pub use reach::ProjectReach;
 pub use server::mcp_router;
-pub use state::{McpCaller, McpState};
+pub use state::{CallScope, McpCaller, McpState};
 pub use stdio::{run_stdio_bridge, run_stdio_bridge_with_io};
 pub use tools::{
     VerifyRequest, WAIT_PRESENCE_HEARTBEAT_INTERVAL, authorize_goal_create,

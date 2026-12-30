@@ -27,6 +27,9 @@ const CHECK_INTERVAL: Duration = Duration::from_secs(30);
 const LEASE_SECS: u64 = 7_200;
 /// A handout with no turn after this long, on an idle agent, was never picked up.
 const NEVER_STARTED_MINUTES: i64 = 30;
+/// How long an open handout stays held after a restart retires its turn, giving the dispatcher
+/// time to replay the handout message before the queue returns the task.
+const RESTART_REPLAY_GRACE_SECS: i64 = 60;
 /// How long a rate limited agent is left alone.
 const RATE_LIMIT_BACKOFF_HOURS: i64 = 1;
 /// Turns in a row that must fail before an agent gets no more tasks this shift.
@@ -148,8 +151,12 @@ async fn settle(store: &dyn BridgeStore, now: Timestamp) -> BridgeResult<()> {
         let runs = store
             .list_dispatch_runs(None, Some(&handout.agent_id), RECENT_RUNS)
             .await?;
+        let control = store.get_dispatch_control().await?;
         let outcome = match turn_for(&runs, handout) {
-            Some(run) if held_by_limit(&runs, run, &store.get_dispatch_control().await?, now) => {
+            Some(run)
+                if held_by_limit(&runs, run, &control, now)
+                    || held_by_restart(run, &control, now) =>
+            {
                 None
             }
             Some(run) => finished_turn(run),
@@ -198,6 +205,29 @@ fn held_by_limit(
     free_since
         .checked_add(NEVER_STARTED_MINUTES.minutes())
         .is_ok_and(|end| now <= end)
+}
+
+/// Whether a turn cut off by a restart is still inside the short startup window where the
+/// dispatcher replays its handout message. Keeping the handout open avoids releasing the claim
+/// and handing the task out a second time right before the replay starts.
+fn held_by_restart(run: &DispatchRun, control: &DispatchControl, now: Timestamp) -> bool {
+    if run.state != DispatchRunState::Retired || UsageLimit::of_run(run).is_some() {
+        return false;
+    }
+    if control.paused {
+        return true;
+    }
+    let Ok(ended) = parse_timestamp(ended_at(run)) else {
+        return false;
+    };
+    let resumed = control
+        .updated_by
+        .as_ref()
+        .and_then(|_| parse_timestamp(&control.updated_at).ok());
+    let since = resumed.map_or(ended, |at| ended.max(at));
+    since
+        .checked_add(RESTART_REPLAY_GRACE_SECS.seconds())
+        .is_ok_and(|deadline| now <= deadline)
 }
 
 fn finished_turn(run: &DispatchRun) -> Option<Ending> {
@@ -462,7 +492,7 @@ async fn build_worker_slot(
     let waiting = all_open_handouts
         .iter()
         .filter(|h| h.state == HandoutState::Open && h.agent_id.eq_ignore_ascii_case(agent_id))
-        .filter(|h| turn_for(&runs, h).is_none())
+        .filter(|h| turn_for(&runs, h).is_none_or(|r| r.state.is_terminal()))
         .count();
     let running = runs.iter().filter(|r| !r.state.is_terminal()).count();
     let mut free = slots.saturating_sub(running + waiting) as u64;

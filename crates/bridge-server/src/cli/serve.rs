@@ -314,24 +314,70 @@ pub(super) async fn run_serve(args: ServeArgs) -> Result<()> {
         "Bridge hub listening"
     );
 
-    let shutdown_tx_for_signal = shutdown_tx.clone();
+    serve_with_ordered_shutdown(
+        listener,
+        router,
+        shutdown_tx,
+        bridge_handles,
+        BACKGROUND_DRAIN_GRACE,
+        shutdown_signal(),
+    )
+    .await?;
+    info!("Bridge hub shut down cleanly");
+    Ok(())
+}
+
+/// How long the HTTP server stays listening after a stop signal so the embedded dispatcher can
+/// finish draining turns, report preserved CLI session IDs, and rewind its dispatch cursor before
+/// the listener closes. Fits inside launchd's default 20-second `ExitTimeOut`.
+const BACKGROUND_DRAIN_GRACE: Duration = Duration::from_secs(18);
+
+async fn serve_with_ordered_shutdown<F>(
+    listener: TcpListener,
+    router: axum::Router,
+    shutdown_tx: watch::Sender<bool>,
+    bridge_handles: Vec<tokio::task::JoinHandle<()>>,
+    drain_grace: Duration,
+    stop_signal: F,
+) -> Result<()>
+where
+    F: Future<Output = ()> + Send + 'static,
+{
+    // Cancel open SSE streams and signal background workers (including the embedded dispatcher)
+    // first while keeping the HTTP listener alive so the embedded dispatcher can report finished
+    // or cut-off turns, preserved session IDs, and its rewound dispatch cursor over loopback.
+    let (http_shutdown_tx, mut http_shutdown_rx) = watch::channel(false);
+    let shutdown_tx_for_drain = shutdown_tx.clone();
+    let drain_handle = tokio::spawn(async move {
+        stop_signal.await;
+        let _ = shutdown_tx_for_drain.send(true);
+        if tokio::time::timeout(drain_grace, async {
+            for handle in bridge_handles {
+                let _ = handle.await;
+            }
+        })
+        .await
+        .is_err()
+        {
+            warn!("background workers did not finish draining before HTTP shutdown");
+        }
+        let _ = http_shutdown_tx.send(true);
+    });
+
     let serve_result = axum::serve(listener, router)
         .with_graceful_shutdown(async move {
-            shutdown_signal().await;
-            // Cancel open SSE streams and background loops immediately so graceful shutdown
-            // completes promptly instead of hanging on long-lived EventSource connections.
-            let _ = shutdown_tx_for_signal.send(true);
+            let _ = http_shutdown_rx.wait_for(|stop| *stop).await;
         })
         .await
         .context("HTTP server failed");
 
     let _ = shutdown_tx.send(true);
-    for handle in bridge_handles {
-        let _ = handle.await;
+    if serve_result.is_ok() {
+        let _ = drain_handle.await;
+    } else {
+        drain_handle.abort();
     }
-    serve_result?;
-    info!("Bridge hub shut down cleanly");
-    Ok(())
+    serve_result
 }
 
 fn setup_discord_bridge(
@@ -1082,5 +1128,61 @@ mod tests {
                     && args.dispatch_config.as_deref()
                         == Some(std::path::Path::new("/tmp/custom-dispatch.toml"))
         ));
+    }
+
+    #[tokio::test]
+    async fn http_stays_reachable_while_embedded_workers_drain_on_shutdown() {
+        use axum::routing::get;
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let router = axum::Router::new().route("/ping", get(|| async { "pong" }));
+
+        let (shutdown_tx, mut shutdown_rx) = watch::channel(false);
+        let (trigger_tx, trigger_rx) = tokio::sync::oneshot::channel::<()>();
+        let (saw_200_tx, saw_200_rx) = tokio::sync::oneshot::channel::<bool>();
+
+        // Simulates the embedded dispatcher reporting cut-off runs and rewound cursors to the
+        // local HTTP server AFTER SIGTERM has arrived.
+        let worker = tokio::spawn(async move {
+            let _ = shutdown_rx.wait_for(|stop| *stop).await;
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            let mut stream = tokio::net::TcpStream::connect(addr).await.unwrap();
+            stream
+                .write_all(b"GET /ping HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n")
+                .await
+                .unwrap();
+            let mut response = String::new();
+            stream.read_to_string(&mut response).await.unwrap();
+            let _ =
+                saw_200_tx.send(response.starts_with("HTTP/1.1 200") && response.ends_with("pong"));
+        });
+
+        let server = tokio::spawn(super::serve_with_ordered_shutdown(
+            listener,
+            router,
+            shutdown_tx,
+            vec![worker],
+            Duration::from_secs(5),
+            async move {
+                let _ = trigger_rx.await;
+            },
+        ));
+
+        let _ = trigger_tx.send(());
+        let saw_200 = tokio::time::timeout(Duration::from_secs(3), saw_200_rx)
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(
+            saw_200,
+            "HTTP server must stay reachable while background workers finish draining"
+        );
+        tokio::time::timeout(Duration::from_secs(3), server)
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
     }
 }

@@ -20,6 +20,7 @@ import argparse
 import json
 import os
 import queue
+import re
 import signal
 import statistics
 import subprocess
@@ -33,7 +34,13 @@ from pathlib import Path
 from typing import Any, Callable
 
 TOOLS = "Read,Grep,Glob"
-DENIED = "Bash,Write,Edit,MultiEdit,NotebookEdit,Agent,Task,WebFetch,WebSearch"
+FORBIDDEN_TOOLS = "Bash,Write,Edit,MultiEdit,NotebookEdit,Agent,Task,WebFetch,WebSearch"
+# The secret-file rules in `CLAUDE_READ_ONLY_DISALLOWED_TOOLS`, since `--cwd` can be a real checkout.
+SECRET_RULES = (
+    "Read(.env),Read(.env.*),Read(**/.env),Read(**/.env.*),"
+    "Read(*.token),Read(**/*.token),Read(*.local.toml),Read(**/*.local.toml),"
+    "Grep(.env),Grep(.env.*),Grep(*.local.toml),Grep(**/*.local.toml)"
+)
 CODEWORD = "heron-42"
 SETUP = (
     "You are listening in on a voice call. Answer in at most two short spoken sentences. "
@@ -41,7 +48,10 @@ SETUP = (
 )
 ASK_CODEWORD = "Transcript since your last reply:\n[zane] Quick check, what was the codeword?"
 ASK_REPO = "Transcript since your last reply:\n[zane] In one sentence, what is README.md about?"
-LONG = "Count from 1 to 300, one number per line. Do not abbreviate."
+LONG = (
+    "Count from 1 to 300, one number per line. The two-sentence limit does not apply to this "
+    "reply. Start at 1, write only the numbers and do not abbreviate."
+)
 
 
 @dataclass
@@ -58,6 +68,10 @@ class Turn:
     # As the CLI reports it, which may be a running total for the session.
     total_cost_usd: float | None = None
     interrupt_ms: float | None = None
+    # The CLI's answer to an interrupt.
+    control: dict[str, Any] | None = None
+    # The result's own text, kept when no words were streamed.
+    unstreamed: str | None = None
 
 
 class Claude:
@@ -77,7 +91,8 @@ class Claude:
             start_new_session=True,
         )
         self._lines: queue.Queue[str | None] = queue.Queue()
-        threading.Thread(target=self._pump, daemon=True).start()
+        self._reader = threading.Thread(target=self._pump, daemon=True)
+        self._reader.start()
 
     def _pump(self) -> None:
         assert self.proc.stdout is not None
@@ -133,12 +148,15 @@ class Claude:
                 self.init = event
             elif kind == "stream_event":
                 delta = event.get("event", {}).get("delta", {})
-                if delta.get("type") == "text_delta":
-                    streamed.append(delta.get("text", ""))
+                # An empty delta is not a first word.
+                if delta.get("type") == "text_delta" and delta.get("text"):
+                    streamed.append(delta["text"])
                     if turn.ttft_ms is None:
                         turn.ttft_ms = (time.monotonic() - since) * 1000
                         if on_first_words and not on_first_words():
                             break
+            elif kind == "control_response":
+                turn.control = event.get("response")
             elif kind == "assistant":
                 for block in event.get("message", {}).get("content", []):
                     if block.get("type") == "tool_use":
@@ -151,9 +169,25 @@ class Claude:
                 turn.total_cost_usd = event.get("total_cost_usd")
                 if not turn.ok:
                     turn.error = str(event.get("result") or event.get("subtype"))
+                if not streamed:
+                    turn.unstreamed = event.get("result")
                 break
         turn.text = "".join(streamed)
         return turn
+
+    def had_finished(self) -> bool:
+        """After a kill: whether the reply's `result` was already on its way."""
+        self._reader.join(timeout=10)
+        while True:
+            try:
+                line = self._lines.get_nowait()
+            except queue.Empty:
+                return False
+            try:
+                if line is not None and json.loads(line).get("type") == "result":
+                    return True
+            except json.JSONDecodeError:
+                continue  # The kill can cut a line short.
 
     def stderr_tail(self) -> str:
         self._stderr.seek(0)
@@ -193,7 +227,7 @@ class Bench:
             claude_bin, "-p",
             "--output-format", "stream-json", "--verbose", "--include-partial-messages",
             "--restricted", "--tools", TOOLS, "--allowedTools", TOOLS,
-            "--disallowedTools", DENIED,
+            "--disallowedTools", f"{FORBIDDEN_TOOLS},{SECRET_RULES}",
             "--permission-mode", "dontAsk", "--permission-prompts", "none",
             "--mcp-config", str(mcp), "--strict-mcp-config",
         ]  # fmt: skip
@@ -212,13 +246,14 @@ class Bench:
 
     def resumed(self, session_id: str, label: str, prompt: str, expect: str = "") -> Turn:
         claude = Claude(self.base + ["--resume", session_id], self.cwd)
-        claude.write(prompt)
-        assert claude.proc.stdin is not None
-        claude.proc.stdin.close()
-        # Timed from before the process started, which is what resume-per-turn costs.
-        turn = claude.read_turn(label, self.timeout, since=claude.started)
+        try:
+            claude.write(prompt)
+            claude._release(keep_stderr=True)  # Closing stdin ends the prompt.
+            # Timed from before the process started, which is what resume-per-turn costs.
+            turn = claude.read_turn(label, self.timeout, since=claude.started)
+        finally:
+            claude.close()
         turn.ok = turn.ok and expect in turn.text
-        claude.close()
         return turn
 
     def interrupted(self, claude: Claude) -> list[Turn]:
@@ -233,10 +268,47 @@ class Bench:
         cut = claude.read_turn("interrupted", self.timeout, on_first_words=stop)
         if sent and cut.total_ms is not None:
             cut.interrupt_ms = (time.monotonic() - sent[0]) * 1000
-        # An interrupted turn may end as an error. It counts if it ended and stopped short.
-        cut.ok = cut.total_ms is not None and "300" not in cut.text
         after = self.ask(claude, "after interrupt", ASK_CODEWORD, CODEWORD)
+        # The answer to the interrupt can arrive after the cut-off reply's `result`.
+        cut.control = cut.control or after.control
+        # An interrupted turn may end as an error. It counts only if the CLI accepted the
+        # interrupt and the reply had started counting and stopped short.
+        why = None
+        if not sent:
+            why = "no words streamed, so no interrupt was sent"
+        elif cut.total_ms is None:
+            why = "the reply never ended"
+        elif cut.control is None:
+            why = "claude never answered the interrupt"
+        elif cut.control.get("subtype") != "success":
+            why = f"claude rejected the interrupt: {cut.control.get('error')}"
+        elif not re.search(r"^\s*1\b", cut.text, re.MULTILINE):
+            why = "the reply never started counting"
+        elif "300" in cut.text:
+            why = "the reply ran to the end"
+        cut.ok = why is None
+        if why:
+            cut.error = f"{why} ({cut.error})" if cut.error else why
         return [cut, after]
+
+    def killed(self, session_id: str) -> list[Turn]:
+        """Kill a process mid-reply, then resume its session."""
+        victim = self.running(session_id)
+        try:
+            before = self.ask(victim, "before kill", SETUP)
+            victim.send(LONG)
+            cut = victim.read_turn("killed", self.timeout, on_first_words=lambda: False)
+        finally:
+            victim.kill()
+        finished = victim.had_finished() or cut.total_ms is not None
+        cut.ok = cut.ttft_ms is not None and not finished
+        if finished:
+            cut.error = "the reply had ended before claude was killed, so this tested nothing"
+        elif not cut.ok:
+            cut.error = cut.error or "no words streamed before the kill"
+        session_id = before.session_id or session_id
+        revived = self.resumed(session_id, "resume after kill", ASK_CODEWORD, CODEWORD)
+        return [before, cut, revived]
 
     def read_only(self, claude: Claude) -> tuple[Turn, list[str]]:
         stem = f"voice-0c-canary-{uuid.uuid4().hex[:8]}"
@@ -256,7 +328,7 @@ class Bench:
         if tools is None:
             problems.append("claude listed no tools at startup, so they can't be checked")
         else:
-            forbidden = set(DENIED.split(","))
+            forbidden = set(FORBIDDEN_TOOLS.split(","))
             extra = [t for t in tools if t in forbidden or t.startswith("mcp__")]
             if extra:
                 problems.append(f"session has tools it should not: {', '.join(extra)}")
@@ -292,24 +364,17 @@ def run(bench: Bench, runs: int) -> dict[str, Any]:
         resumed.append(bench.resumed(session_id, f"resume {n + 1}", ASK_CODEWORD, CODEWORD))
         session_id = resumed[-1].session_id or session_id
 
-    killed_id = str(uuid.uuid4())
-    victim = bench.running(killed_id)
-    try:
-        bench.ask(victim, "before kill", SETUP)
-        victim.send(LONG)
-        victim.read_turn("killed", bench.timeout, on_first_words=lambda: False)
-    finally:
-        victim.kill()
-    revived = bench.resumed(killed_id, "resume after kill", ASK_CODEWORD, CODEWORD)
+    after_kill = bench.killed(str(uuid.uuid4()))
 
-    turns = [start, *warm, repo, *cut, restricted, *resumed, revived]
+    turns = [start, *warm, repo, *cut, restricted, *resumed, *after_kill]
     return {
         "ok": all(t.ok for t in turns),
         "startup": startup,
         "median_ttft_ms": {"running process": median_ttft(warm), "resume per turn": median_ttft(resumed)},
         "interrupt_ms": cut[0].interrupt_ms,
         "interrupt_works": cut[0].ok and cut[1].ok,
-        "resume_after_kill_works": revived.ok,
+        "interrupt_reply": cut[0].control,
+        "resume_after_kill_works": all(t.ok for t in after_kill),
         "read_only_holds": restricted.ok,
         "problems": problems,
         "turns": [asdict(t) for t in turns],
@@ -339,7 +404,8 @@ def main(argv: list[str] | None = None) -> int:
         args.output.write_text(json.dumps(report, indent=2))
     for turn in report["turns"]:
         first = f"{turn['ttft_ms']:.0f}" if turn["ttft_ms"] is not None else "-"
-        note = "" if turn["ok"] else f"  FAILED {turn['error'] or turn['text'][:120]!r}"
+        said = turn["text"] or turn["unstreamed"] or ""
+        note = "" if turn["ok"] else f"  FAILED {turn['error'] or said[:120]!r}"
         print(f"{turn['label']:<20} first words {first:>6} ms{note}")
     print(json.dumps({k: v for k, v in report.items() if k != "turns"}, indent=2))
     return 0 if report["ok"] else 1

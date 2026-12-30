@@ -434,6 +434,8 @@ fn claude_and_agy_drivers_enforce_isolation_and_honest_capabilities() {
             "mcp__bridge__bridge_read".to_string(),
             "mcp__bridge__bridge_post".to_string(),
         ],
+        toolchains: vec![],
+        extra_allowed_commands: vec![],
         extra_args: vec![],
         shared_cargo_target_dir: None,
         hooks: TurnHooks::default(),
@@ -513,6 +515,8 @@ fn agy_driver_enforces_sandbox_and_read_only_settings() {
         model: None,
         effort: None,
         allowed_tools: vec![],
+        toolchains: vec![],
+        extra_allowed_commands: vec![],
         extra_args: vec![],
         shared_cargo_target_dir: None,
         hooks: TurnHooks::default(),
@@ -814,6 +818,8 @@ async fn claude_restricted_blocks_writes_despite_permissive_settings() {
             .iter()
             .map(|s| (*s).to_string())
             .collect(),
+        toolchains: vec![],
+        extra_allowed_commands: vec![],
         extra_args: vec![],
         shared_cargo_target_dir: None,
         hooks: TurnHooks::default(),
@@ -1218,6 +1224,8 @@ fn worktree_edit_driver_specs_enforce_mcp_profile_and_hard_denies() {
             .iter()
             .map(|s| (*s).to_string())
             .collect(),
+        toolchains: vec![],
+        extra_allowed_commands: vec![],
         extra_args: vec![],
         shared_cargo_target_dir: None,
         hooks: TurnHooks::default(),
@@ -1565,6 +1573,8 @@ fn approval_gated_merge_and_branch_push_driver_gates() {
             .iter()
             .map(|s| (*s).to_string())
             .collect(),
+        toolchains: vec![],
+        extra_allowed_commands: vec![],
         extra_args: vec![],
         shared_cargo_target_dir: None,
         hooks: TurnHooks::default(),
@@ -1760,6 +1770,7 @@ fn live_project_settings_only_narrow_dispatch_toml() {
         allow_agent_worktree_edit: true,
         allow_approval_gated_merge: false,
         lead_agent: Some("neon-mac".to_string()),
+        ..ProjectDispatchConfig::default()
     };
 
     // No live row: the local block applies unchanged.
@@ -2010,6 +2021,8 @@ fn drivers_emit_effort_flag_and_deduplicate_extra_args() {
         model: Some("claude-opus-5-6".to_string()),
         effort: Some("high".to_string()),
         allowed_tools: vec!["Read".to_string()],
+        toolchains: vec![],
+        extra_allowed_commands: vec![],
         extra_args: vec![
             "--effort".to_string(),
             "low".to_string(),
@@ -2108,6 +2121,8 @@ fn agy_worktree_edit_allows_node_and_symlinked_node_modules_read_only() {
         model: None,
         effort: None,
         allowed_tools: vec![],
+        toolchains: vec![],
+        extra_allowed_commands: vec![],
         extra_args: vec![],
         shared_cargo_target_dir: None,
         hooks: TurnHooks::default(),
@@ -2658,6 +2673,8 @@ fn make_shared_target_request(
         model: None,
         effort: None,
         allowed_tools: vec![],
+        toolchains: vec![],
+        extra_allowed_commands: vec![],
         extra_args: vec![],
         shared_cargo_target_dir: Some(shared_dir),
         hooks: TurnHooks::default(),
@@ -3109,5 +3126,106 @@ fn thread_wake_mode_all_messages_wakes_unmentioned_peers_and_respects_guards() {
     assert_eq!(
         evaluate_trigger_with_wake_mode(&unmentioned, &agent, ThreadWakeMode::AllMessages),
         TriggerDecision::Skip(SkipReason::NotAddressed)
+    );
+}
+
+#[test]
+fn project_scoped_toolchains_and_extra_commands_flow_to_claude_and_agy_with_hard_denies() {
+    use bridge_core::ToolchainPreset;
+    use bridge_dispatch::build_agy_worktree_edit_settings_json_with_toolchains;
+
+    let mut agent = sample_agent("opus-mac", "Tuppence");
+    agent.permission_profile = PermissionProfile::WorktreeEdit;
+    let claude_tools = agent.effective_allowed_tools_for_project(
+        PermissionProfile::WorktreeEdit,
+        &[ToolchainPreset::SwiftIos],
+        &[
+            "just".to_string(),
+            "bash".to_string(),
+            "xcrun bash".to_string(),
+        ],
+    );
+    assert!(claude_tools.contains(&"Bash(swiftc:*)".to_string()));
+    assert!(claude_tools.contains(&"Bash(xcodebuild:*)".to_string()));
+    assert!(claude_tools.contains(&"Bash(xcrun simctl:*)".to_string()));
+    assert!(claude_tools.contains(&"Bash(just:*)".to_string()));
+    assert!(
+        !claude_tools.contains(&"Bash(cargo:*)".to_string()),
+        "Rust tools should not leak into a Swift-only project"
+    );
+    assert!(!claude_tools.contains(&"Bash(bash:*)".to_string()));
+    assert!(!claude_tools.contains(&"Bash(xcrun bash:*)".to_string()));
+
+    // ReadReviewReply ignores toolchains and custom edit commands completely.
+    let ro_tools = agent.effective_allowed_tools_for_project(
+        PermissionProfile::ReadReviewReply,
+        &[ToolchainPreset::SwiftIos],
+        &["just".to_string()],
+    );
+    assert!(!ro_tools.contains(&"Bash(swiftc:*)".to_string()));
+    assert!(!ro_tools.contains(&"Bash(just:*)".to_string()));
+
+    // Agy settings JSON layers only the project's active toolchains + validated extra commands,
+    // mirrors them with rtk, and hard-denies xcrun shell escapes.
+    let settings: serde_json::Value =
+        serde_json::from_str(&build_agy_worktree_edit_settings_json_with_toolchains(
+            Path::new("/tmp/ios-app"),
+            None,
+            false,
+            &[],
+            &[ToolchainPreset::SwiftIos],
+            &["just".to_string(), "rm".to_string()],
+        ))
+        .expect("valid agy settings json");
+    let allow: Vec<&str> = settings["permissions"]["allow"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|v| v.as_str())
+        .collect();
+    let deny: Vec<&str> = settings["permissions"]["deny"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|v| v.as_str())
+        .collect();
+    assert!(allow.contains(&"command(swiftc)"));
+    assert!(allow.contains(&"command(rtk swiftc)"));
+    assert!(allow.contains(&"command(xcodebuild)"));
+    assert!(allow.contains(&"command(xcrun simctl)"));
+    assert!(allow.contains(&"command(just)"));
+    assert!(!allow.contains(&"command(cargo)"));
+    assert!(!allow.contains(&"command(rm)"));
+    assert!(deny.contains(&"command(xcrun bash)"));
+    assert!(deny.contains(&"command(xcrun devicectl)"));
+    assert!(deny.contains(&"command(rtk xcrun bash)"));
+}
+
+#[test]
+fn parse_cli_json_output_extracts_claude_permission_denials_and_agy_transcript_denials() {
+    use bridge_dispatch::{AgyTranscriptParser, parse_cli_json_output};
+
+    let claude_result = r#"{
+        "type": "result",
+        "session_id": "sid-claude-1",
+        "result": "Could not run swiftc",
+        "permission_denials": [
+            {"tool_name": "Bash", "tool_input": {"command": "swiftc -version"}},
+            {"tool_name": "Read", "tool_input": {"file_path": "/etc/passwd"}}
+        ]
+    }"#;
+    let parsed = parse_cli_json_output(claude_result);
+    assert_eq!(parsed.denied_commands, vec!["swiftc -version".to_string()]);
+
+    let mut parser = AgyTranscriptParser::new(None);
+    let _ = parser.parse_line(
+        r#"{"step_index":1,"source":"MODEL","type":"PLANNER_RESPONSE","tool_calls":[{"name":"run_command","args":{"CommandLine":"swiftc -version"}}]}"#,
+    );
+    let _ = parser.parse_line(
+        r#"{"step_index":2,"source":"MODEL","type":"GENERIC","status":"ERROR","error":"permission check failed for command \"swiftc -version\": user denied permission to run command:"}"#,
+    );
+    assert_eq!(
+        parser.denied_commands(),
+        vec!["swiftc -version".to_string()]
     );
 }

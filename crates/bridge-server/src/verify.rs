@@ -41,7 +41,7 @@ const DRAIN_GRACE: Duration = Duration::from_secs(5);
 /// Upper bound for the git plumbing commands (fetch/worktree) run around a job.
 const GIT_TIMEOUT: Duration = Duration::from_secs(300);
 /// Host environment variables passed through to suites (everything else is cleared).
-pub(crate) const PASSTHROUGH_ENV: [&str; 8] = [
+pub(crate) const PASSTHROUGH_ENV: [&str; 9] = [
     "PATH",
     "HOME",
     "USER",
@@ -50,6 +50,7 @@ pub(crate) const PASSTHROUGH_ENV: [&str; 8] = [
     "TMPDIR",
     "CARGO_HOME",
     "RUSTUP_HOME",
+    "DEVELOPER_DIR",
 ];
 
 /// A scheduled verification job for one commit.

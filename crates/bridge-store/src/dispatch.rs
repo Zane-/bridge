@@ -581,23 +581,32 @@ pub(crate) fn upsert_agent_dispatch_settings(
 const PROJECT_SETTINGS_COLUMNS: &str = "
     project_slug, enabled, allow_agent_worktree_edit, max_permission_profile,
     allowed_agents_json, lead_agent, updated_at, updated_by, auto_merge, verify_suites_json,
-    model_overrides_json, task_sync_json
+    model_overrides_json, task_sync_json, toolchains_json, allowed_commands_json
 ";
 
+fn read_json_col<T: serde::de::DeserializeOwned>(
+    row: &Row<'_>,
+    idx: usize,
+    col: &str,
+) -> BridgeResult<Option<T>> {
+    let raw: Option<String> = row
+        .get(idx)
+        .map_err(|err| map_sqlite_err(&format!("read dispatch_project_settings.{col}"), &err))?;
+    raw.as_deref()
+        .map(|json| decode_json::<T>(&format!("dispatch_project_settings.{col}"), json))
+        .transpose()
+}
+
 fn row_to_project_settings(row: &Row<'_>) -> BridgeResult<ProjectDispatchSettings> {
-    let read = |idx: usize, col: &str| -> BridgeResult<Option<i64>> {
+    let read_i64 = |idx: usize, col: &str| -> BridgeResult<Option<i64>> {
         row.get(idx)
             .map_err(|err| map_sqlite_err(&format!("read dispatch_project_settings.{col}"), &err))
     };
-    let enabled = read(1, "enabled")?;
-    let allow_edit = read(2, "allow_agent_worktree_edit")?;
-    let profile_raw: Option<String> = row.get(3).map_err(|err| {
-        map_sqlite_err(
-            "read dispatch_project_settings.max_permission_profile",
-            &err,
-        )
-    })?;
-    let max_permission_profile = profile_raw
+    let read_opt_str = |idx: usize, col: &str| -> BridgeResult<Option<String>> {
+        row.get(idx)
+            .map_err(|err| map_sqlite_err(&format!("read dispatch_project_settings.{col}"), &err))
+    };
+    let max_permission_profile = read_opt_str(3, "max_permission_profile")?
         .as_deref()
         .map(|raw| {
             parse_stored_enum::<PermissionProfile>(
@@ -606,70 +615,23 @@ fn row_to_project_settings(row: &Row<'_>) -> BridgeResult<ProjectDispatchSetting
             )
         })
         .transpose()?;
-    let agents_raw: Option<String> = row.get(4).map_err(|err| {
-        map_sqlite_err("read dispatch_project_settings.allowed_agents_json", &err)
-    })?;
-    let allowed_agents = agents_raw
-        .as_deref()
-        .map(|raw| decode_json::<Vec<String>>("dispatch_project_settings.allowed_agents_json", raw))
-        .transpose()?;
-    let suites_raw: Option<String> = row
-        .get(9)
-        .map_err(|err| map_sqlite_err("read dispatch_project_settings.verify_suites_json", &err))?;
-    let verify_suites = suites_raw
-        .as_deref()
-        .map(|raw| {
-            decode_json::<Vec<bridge_core::VerifySuite>>(
-                "dispatch_project_settings.verify_suites_json",
-                raw,
-            )
-        })
-        .transpose()?;
-    let model_overrides_raw: Option<String> = row.get(10).map_err(|err| {
-        map_sqlite_err("read dispatch_project_settings.model_overrides_json", &err)
-    })?;
-    let model_overrides =
-        model_overrides_raw
-            .as_deref()
-            .map(|raw| {
-                decode_json::<
-                    std::collections::BTreeMap<String, bridge_core::AgentPhaseModelOverrides>,
-                >("dispatch_project_settings.model_overrides_json", raw)
-            })
-            .transpose()?;
-    let task_sync_raw: Option<String> = row
-        .get(11)
-        .map_err(|err| map_sqlite_err("read dispatch_project_settings.task_sync_json", &err))?;
-    let task_sync = task_sync_raw
-        .as_deref()
-        .map(|raw| {
-            decode_json::<bridge_core::TaskSyncConfig>(
-                "dispatch_project_settings.task_sync_json",
-                raw,
-            )
-        })
-        .transpose()?;
     Ok(ProjectDispatchSettings {
         project_slug: row
             .get(0)
             .map_err(|err| map_sqlite_err("read dispatch_project_settings.project_slug", &err))?,
-        enabled: enabled.map(|v| v != 0),
-        allow_agent_worktree_edit: allow_edit.map(|v| v != 0),
+        enabled: read_i64(1, "enabled")?.map(|v| v != 0),
+        allow_agent_worktree_edit: read_i64(2, "allow_agent_worktree_edit")?.map(|v| v != 0),
         max_permission_profile,
-        allowed_agents,
-        lead_agent: row
-            .get(5)
-            .map_err(|err| map_sqlite_err("read dispatch_project_settings.lead_agent", &err))?,
-        updated_at: row
-            .get(6)
-            .map_err(|err| map_sqlite_err("read dispatch_project_settings.updated_at", &err))?,
-        updated_by: row
-            .get(7)
-            .map_err(|err| map_sqlite_err("read dispatch_project_settings.updated_by", &err))?,
-        auto_merge: read(8, "auto_merge")?.map(|v| v != 0),
-        verify_suites,
-        task_sync,
-        model_overrides,
+        allowed_agents: read_json_col(row, 4, "allowed_agents_json")?,
+        lead_agent: read_opt_str(5, "lead_agent")?,
+        updated_at: read_opt_str(6, "updated_at")?,
+        updated_by: read_opt_str(7, "updated_by")?,
+        auto_merge: read_i64(8, "auto_merge")?.map(|v| v != 0),
+        verify_suites: read_json_col(row, 9, "verify_suites_json")?,
+        model_overrides: read_json_col(row, 10, "model_overrides_json")?,
+        task_sync: read_json_col(row, 11, "task_sync_json")?,
+        toolchains: read_json_col(row, 12, "toolchains_json")?,
+        allowed_commands: read_json_col(row, 13, "allowed_commands_json")?,
         local: None,
     })
 }
@@ -766,6 +728,17 @@ fn normalize_project_dispatch_settings(
             Some(normalized)
         };
     }
+    if let Some(toolchains) = settings.toolchains.take() {
+        settings.toolchains = Some(bridge_core::normalize_toolchains(toolchains));
+    }
+    if let Some(commands) = settings.allowed_commands.take() {
+        let normalized = bridge_core::normalize_allowed_commands(commands)?;
+        settings.allowed_commands = if normalized.is_empty() {
+            None
+        } else {
+            Some(normalized)
+        };
+    }
     Ok(settings)
 }
 
@@ -821,12 +794,23 @@ pub(crate) fn patch_project_dispatch_settings(
         .as_ref()
         .map(|config| encode_json("dispatch_project_settings.task_sync_json", config))
         .transpose()?;
+    let toolchains_json = row
+        .toolchains
+        .as_ref()
+        .map(|list| encode_json("dispatch_project_settings.toolchains_json", list))
+        .transpose()?;
+    let allowed_commands_json = row
+        .allowed_commands
+        .as_ref()
+        .map(|list| encode_json("dispatch_project_settings.allowed_commands_json", list))
+        .transpose()?;
     tx.execute(
         "INSERT INTO dispatch_project_settings (
             project_slug, enabled, allow_agent_worktree_edit, max_permission_profile,
             allowed_agents_json, lead_agent, updated_at, updated_by, auto_merge,
-            verify_suites_json, model_overrides_json, task_sync_json
-         ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)
+            verify_suites_json, model_overrides_json, task_sync_json,
+            toolchains_json, allowed_commands_json
+         ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14)
          ON CONFLICT(project_slug) DO UPDATE SET
             enabled = excluded.enabled,
             allow_agent_worktree_edit = excluded.allow_agent_worktree_edit,
@@ -838,7 +822,9 @@ pub(crate) fn patch_project_dispatch_settings(
             auto_merge = excluded.auto_merge,
             verify_suites_json = excluded.verify_suites_json,
             model_overrides_json = excluded.model_overrides_json,
-            task_sync_json = excluded.task_sync_json",
+            task_sync_json = excluded.task_sync_json,
+            toolchains_json = excluded.toolchains_json,
+            allowed_commands_json = excluded.allowed_commands_json",
         params![
             row.project_slug,
             row.enabled.map(i64::from),
@@ -852,6 +838,8 @@ pub(crate) fn patch_project_dispatch_settings(
             suites_json,
             model_overrides_json,
             task_sync_json,
+            toolchains_json,
+            allowed_commands_json,
         ],
     )
     .map_err(|err| map_sqlite_err("upsert dispatch_project_settings", &err))?;

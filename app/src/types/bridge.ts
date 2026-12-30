@@ -808,10 +808,14 @@ export interface DispatchModelCatalogResponse {
   harnesses: HarnessCatalog[];
 }
 
+export type ToolchainPreset = 'rust' | 'node' | 'python' | 'swift_ios' | 'go';
+
 export interface ProjectDispatchLocalBaseline {
   enabled: boolean;
   allow_agent_worktree_edit: boolean;
   lead_agent?: string | null;
+  toolchains?: ToolchainPreset[] | null;
+  detected_toolchains?: ToolchainPreset[];
 }
 
 export interface ProjectDispatchSettings {
@@ -825,6 +829,8 @@ export interface ProjectDispatchSettings {
   verify_suites?: VerifySuite[] | null;
   task_sync?: TaskSyncConfig | null;
   model_overrides?: Record<string, AgentPhaseModelOverrides> | null;
+  toolchains?: ToolchainPreset[] | null;
+  allowed_commands?: string[] | null;
   local?: ProjectDispatchLocalBaseline | null;
   updated_at?: string | null;
   updated_by?: string | null;
@@ -842,6 +848,8 @@ export type ProjectDispatchSettingsPatch = Partial<
     | 'verify_suites'
     | 'task_sync'
     | 'model_overrides'
+    | 'toolchains'
+    | 'allowed_commands'
   >
 >;
 

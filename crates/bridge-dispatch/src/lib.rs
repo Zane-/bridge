@@ -20,13 +20,13 @@ pub use agy_stream::{
     AgyTranscriptParser, default_agy_brain_dir, prompt_fingerprint, transcript_path_for_session,
 };
 pub use config::{
-    AgentDispatchConfig, ConfigError, DEFAULT_CLAUDE_READ_REVIEW_TOOLS,
-    DEFAULT_CLAUDE_WORKTREE_EDIT_TOOLS, DEFAULT_DAILY_TURN_CAP, DEFAULT_DISPATCH_HUB_URL,
-    DEFAULT_DISPATCH_WAITER_GRACE_SECS, DEFAULT_MAX_AGENT_BOUNCES, DEFAULT_MAX_CONCURRENT,
-    DEFAULT_POLL_INTERVAL_SECS, DEFAULT_ROTATE_AFTER_IDLE_SECS, DEFAULT_ROTATE_AFTER_TURNS,
-    DEFAULT_TURN_TIMEOUT_SECS, DispatchConfig, DriverRuntime, EffectiveProjectPolicy,
-    PERMITTED_READ_REVIEW_TOOLS, PERMITTED_WORKTREE_EDIT_TOOLS, ProjectDispatchConfig,
-    starter_config_toml,
+    AgentDispatchConfig, CLAUDE_WORKTREE_EDIT_CORE_TOOLS, ConfigError,
+    DEFAULT_CLAUDE_READ_REVIEW_TOOLS, DEFAULT_CLAUDE_WORKTREE_EDIT_TOOLS, DEFAULT_DAILY_TURN_CAP,
+    DEFAULT_DISPATCH_HUB_URL, DEFAULT_DISPATCH_WAITER_GRACE_SECS, DEFAULT_MAX_AGENT_BOUNCES,
+    DEFAULT_MAX_CONCURRENT, DEFAULT_POLL_INTERVAL_SECS, DEFAULT_ROTATE_AFTER_IDLE_SECS,
+    DEFAULT_ROTATE_AFTER_TURNS, DEFAULT_TURN_TIMEOUT_SECS, DispatchConfig, DriverRuntime,
+    EffectiveProjectPolicy, PERMITTED_READ_REVIEW_TOOLS, PERMITTED_WORKTREE_EDIT_TOOLS,
+    ProjectDispatchConfig, starter_config_toml,
 };
 pub use driver::{
     AgentDriver, AgyDriver, CLAUDE_READ_ONLY_DISALLOWED_TOOLS, CLAUDE_READ_ONLY_TOOLS,
@@ -35,7 +35,8 @@ pub use driver::{
     build_agy_read_only_settings_json, build_agy_read_only_settings_json_with_git_dir,
     build_agy_worktree_edit_settings_json, build_agy_worktree_edit_settings_json_with_extra_dirs,
     build_agy_worktree_edit_settings_json_with_git_dir,
-    build_agy_worktree_edit_settings_json_with_options, build_bridge_only_mcp_json,
+    build_agy_worktree_edit_settings_json_with_options,
+    build_agy_worktree_edit_settings_json_with_toolchains, build_bridge_only_mcp_json,
     build_bridge_only_mcp_json_for_profile, driver_for_agent, execute_command_spec,
     execute_command_spec_with_hooks, parse_cli_json_output, usage_from_result,
 };

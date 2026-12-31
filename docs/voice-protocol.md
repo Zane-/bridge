@@ -132,9 +132,10 @@ call ends (`claude` `stream-json` for Claude; `agy acp --gemini-dir <tmp>
   40 times per stay in a call (enforced by both runner and hub, and carried across dispatcher
   restarts), after which its session ends. Call turns aren't recorded as runs, so they don't count
   towards the daily cap.
-- Antigravity call sessions currently ignore a configured `model` (logged once at startup) until
-  ACP `session/set_model` is supported, and don't auto-detect ACP quota errors yet (no real `agy
-  acp` quota error payload has been captured).
+- Antigravity call sessions select a configured `model` with ACP `session/set_model` (an ID from
+  `agy models`); one the CLI refuses is logged and the session stays on the CLI's default. They
+  don't auto-detect ACP quota errors yet (no real `agy acp` quota error payload has been captured),
+  so every ACP JSON-RPC error is logged for the first one to be read from.
 
 The automated tests use a stand-in for `claude`. To check the session against the real CLI, run
 this signed in to it; it costs a little:

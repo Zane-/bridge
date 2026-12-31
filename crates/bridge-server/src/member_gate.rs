@@ -4,6 +4,7 @@
 //! It runs inside auth middleware, before any handler. MCP tool calls are checked at tool
 //! dispatch instead, against `bridge_mcp::access::TOOL_ACCESS`.
 
+use std::collections::BTreeSet;
 use std::sync::Arc;
 
 use axum::Json;
@@ -13,7 +14,7 @@ use axum::extract::{MatchedPath, Query, RawPathParams, Request};
 use axum::http::{Method, StatusCode};
 use axum::response::{IntoResponse, Response};
 use bridge_core::access::MemberAccess;
-use bridge_core::{BridgeError, BridgeStore};
+use bridge_core::{ActingSession, BridgeError, BridgeStore};
 use bridge_mcp::{
     ITEM_GITHUB_FIELDS, MILESTONE_ADMIN_FIELDS, McpCaller, authorize_held_turn, authorize_member,
 };
@@ -88,9 +89,14 @@ async fn extract_request_fields(
         .map_err(IntoResponse::into_response)?;
     // POST, PATCH and PUT handlers read the body, the others read the query. A value sent in the
     // half a handler ignores could name a project it never sees, so restricted callers may not send
-    // one.
+    // one. Exception: `POST /api/projects/{slug}/context/post-turn` permits the boolean `sync`
+    // query flag and nothing else.
     let reads_body = matches!(*method, Method::POST | Method::PATCH | Method::PUT);
-    if reads_body && !query.is_empty() {
+    let allowed_post_query = matches!(
+        (method, path),
+        (&Method::POST, "/api/projects/{slug}/context/post-turn")
+    ) && query.iter().all(|(key, _)| key == "sync");
+    if reads_body && !query.is_empty() && !allowed_post_query {
         return Err(refuse(BridgeError::InvalidInput(
             "this request takes no query string".into(),
         )));
@@ -119,14 +125,72 @@ async fn extract_request_fields(
             )));
         }
         // Only an object: serde would also build a request struct from an array, by position.
-        let Ok(Value::Object(map)) = serde_json::from_slice(&bytes) else {
+        let Ok(Value::Object(mut map)) = serde_json::from_slice(&bytes) else {
             return Err(refuse(BridgeError::InvalidInput(
                 "request body must be a JSON object".into(),
             )));
         };
+        if matches!(
+            path,
+            "/api/projects/{slug}/context/pre-turn"
+                | "/api/projects/{slug}/context/post-turn"
+                | "/api/projects/{slug}/context/session-event"
+        ) && map
+            .get("project_slug")
+            .and_then(Value::as_str)
+            .is_some_and(|s| s.trim().is_empty())
+        {
+            // Path `{slug}` is authoritative and already in `fields`; ignore default blank body
+            // `project_slug: ""` while still checking any non-empty body slug for cross-project mismatches.
+            map.remove("project_slug");
+        }
         fields.extend(map);
     }
     Ok((parts, bytes, fields))
+}
+
+/// Resolves the set of projects a dispatched request is held to, or `None` when unrestricted.
+///
+/// A Hub-owner dispatcher running with a shared Admin `hub_token` (whose handle differs from
+/// `run.agent_id`) attaches `X-Bridge-Dispatched*` on `POST /context/post-turn` so the Hub
+/// derives `trusted_origin` from the active run. Resolve that run's held-project scope under
+/// `run.agent_id` so owner-only runs pass cleanly while member-started runs stay held to their
+/// own project and unknown run IDs remain rejected.
+async fn resolve_held_projects(
+    store: &dyn BridgeStore,
+    caller: &McpCaller,
+    method: &Method,
+    path: &str,
+) -> Result<Option<BTreeSet<String>>, Response> {
+    if !caller.dispatched {
+        return Ok(None);
+    }
+    let held_projects = store
+        .session_projects(caller.session())
+        .await
+        .map_err(refuse)?;
+    if held_projects.as_ref().is_some_and(BTreeSet::is_empty)
+        && matches!(
+            (method, path),
+            (&Method::POST, "/api/projects/{slug}/context/post-turn")
+        )
+        && caller.member.is_none()
+        && caller.role.is_admin()
+        && let Some(ref run_id) = caller.dispatched_run_id
+        && let Some(run) = store.get_dispatch_run(run_id).await.map_err(refuse)?
+        && !run
+            .agent_id
+            .trim()
+            .eq_ignore_ascii_case(caller.agent_id.trim())
+    {
+        let run_session = ActingSession {
+            agent_id: run.agent_id,
+            dispatched: true,
+            run_id: Some(run.id),
+        };
+        return store.session_projects(run_session).await.map_err(refuse);
+    }
+    Ok(held_projects)
 }
 
 /// Returns the request, with its body intact, if the caller may make it.
@@ -154,14 +218,7 @@ pub(crate) async fn authorize_request(
         return Err(refuse(BridgeError::Forbidden));
     }
 
-    let held_projects = if caller.dispatched {
-        store
-            .session_projects(caller.session())
-            .await
-            .map_err(refuse)?
-    } else {
-        None
-    };
+    let held_projects = resolve_held_projects(store, caller, &method, &path).await?;
 
     if caller.member.is_none() && held_projects.is_none() {
         return Ok(req);
@@ -194,14 +251,25 @@ pub(crate) async fn authorize_request(
         }
         if matches!(
             (&method, path.as_str()),
-            (&Method::POST, "/api/projects/{slug}/memories/recall")
+            (
+                &Method::POST,
+                "/api/projects/{slug}/memories/recall" | "/api/projects/{slug}/context/pre-turn"
+            )
         ) {
-            let writes_telemetry = member_fields
+            let wants_telemetry = member_fields
                 .iter()
                 .any(|(key, value)| key == "record_telemetry" && value.as_bool() == Some(true));
+            let has_run_id = member_fields.iter().any(|(key, value)| {
+                key == "run_id" && value.as_str().is_some_and(|s| !s.trim().is_empty())
+            });
+            let writes_telemetry = if path == "/api/projects/{slug}/context/pre-turn" {
+                wants_telemetry && has_run_id
+            } else {
+                wants_telemetry
+            };
             if !writes_telemetry {
-                // Read-only Live Recall Tester lets viewers simulate any agent's scope without
-                // writing.
+                // Read-only Live Recall / Pre-Turn Tester lets viewers simulate any agent's scope
+                // without writing.
                 member_fields.retain(|(key, _)| key != "agent_id");
             }
         }

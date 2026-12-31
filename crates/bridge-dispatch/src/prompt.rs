@@ -64,8 +64,9 @@ pub struct TurnPromptInput<'a> {
     pub lead_roster: Option<&'a [String]>,
     /// Pre-budgeted `[PROJECT SKILLS]` section selected from trusted sources for this turn's mode.
     pub skills_section: Option<&'a str>,
-    /// Pre-budgeted Project Memory section (`[PINNED MEMORIES]`, `[RECALLED MEMORIES]`, and
-    /// `[MEMORY INDEX]`) recalled from the Hub for this turn.
+    /// Pre-budgeted pre-turn context hook section(s) (e.g. `[PROJECT MEMORY]`, `[ACTIVE SKILLS]`,
+    /// or custom hook sections from `POST /api/projects/{slug}/context/pre-turn`), or legacy
+    /// Project Memory recall output (`[PINNED MEMORIES]`, `[RECALLED MEMORIES]`, `[MEMORY INDEX]`).
     pub project_memory_section: Option<String>,
     /// `true` on a member's machine, where the hub's git, merge and verify tools are refused and
     /// the hub's own file paths mean nothing.
@@ -462,6 +463,36 @@ fn write_thread_context(out: &mut String, thread: &ForumThread) {
     }
 }
 
+/// Inner sub-headers emitted by legacy `POST /api/projects/{slug}/memories/recall` without an
+/// outer `[PROJECT MEMORY]` wrapper.
+const LEGACY_MEMORY_SUBHEADERS: &[&str] =
+    &["[PINNED MEMORIES]", "[RECALLED MEMORIES]", "[MEMORY INDEX]"];
+
+/// Returns `true` when `section` already begins with a top-level context-hook `[SECTION TAG]`
+/// header (such as `[PROJECT MEMORY]` or `[ACTIVE SKILLS]` produced by
+/// `bridge_core::format_context_injections`), or already embeds a standalone `[PROJECT MEMORY]`
+/// header line, so `build_turn_prompt` never double-wraps or prepends a misplaced header.
+fn has_outer_context_section_header(section: &str) -> bool {
+    let first_line = section.lines().next().map_or_default(str::trim);
+    if LEGACY_MEMORY_SUBHEADERS.contains(&first_line) {
+        return false;
+    }
+    if first_line.starts_with('[') && first_line.ends_with(']') && first_line.len() > 2 {
+        let inner = &first_line[1..first_line.len() - 1];
+        if inner.bytes().any(|b| b.is_ascii_alphabetic())
+            && inner.bytes().all(|b| {
+                b.is_ascii_alphanumeric()
+                    || matches!(b, b' ' | b'_' | b'-' | b':' | b'/' | b'(' | b')')
+            })
+        {
+            return true;
+        }
+    }
+    section
+        .lines()
+        .any(|line| line.trim() == "[PROJECT MEMORY]")
+}
+
 /// Builds the complete, provenance-preserving stdin prompt delivered to the CLI driver.
 #[must_use]
 pub fn build_turn_prompt(input: &TurnPromptInput<'_>) -> String {
@@ -520,7 +551,7 @@ pub fn build_turn_prompt(input: &TurnPromptInput<'_>) -> String {
         .filter(|s| !s.is_empty())
     {
         let _ = writeln!(out);
-        if !memories.starts_with("[PROJECT MEMORY]") {
+        if !has_outer_context_section_header(memories) {
             let _ = writeln!(out, "[PROJECT MEMORY]");
         }
         let _ = writeln!(out, "{memories}");

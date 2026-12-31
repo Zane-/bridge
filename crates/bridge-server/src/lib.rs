@@ -15,6 +15,7 @@ pub mod build_lease;
 pub mod build_lease_sock;
 pub mod cache;
 pub mod cli;
+pub mod context;
 pub mod daily_report;
 mod default_branch_ci;
 pub mod error;

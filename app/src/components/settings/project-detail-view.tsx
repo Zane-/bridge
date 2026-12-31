@@ -33,6 +33,7 @@ import type {
 
 import { ProjectBuildTab } from './project-build-tab';
 import { ProjectGeneralTab } from './project-general-tab';
+import { ProjectHooksCard } from './project-hooks-card';
 import { ProjectIconEditorModal } from './project-icon-editor-modal';
 import { ProjectPermissionsTab } from './project-permissions-tab';
 import { resolveEffectiveToolchains } from './project-toolchains-card';
@@ -832,6 +833,8 @@ export function ProjectDetailView({
               accessibilityLabel={`Configure Memory for ${project.name}`}
             />
           </SettingsGroup>
+
+          <ProjectHooksCard projectSlug={project.slug} />
 
           {isAdmin ? (
             <TaskSyncCard

@@ -3883,6 +3883,60 @@ pub trait BridgeStore: Send + Sync {
         Err(memories_unsupported())
     }
 
+    // --- Context lifecycle hooks ---
+
+    /// Atomically records or updates per-run context hook execution traces (deduplicating on
+    /// `(project_slug, run_id, hook_id, phase)`), defensively scrubs secrets, and prunes old
+    /// rows beyond [`crate::MAX_RUN_HOOK_TRACES_PER_PROJECT`] per project.
+    async fn record_hook_traces(
+        &self,
+        entries: &[crate::RecordHookTrace],
+    ) -> BridgeResult<Vec<crate::HookExecutionTrace>> {
+        let _ = entries;
+        Ok(Vec::new())
+    }
+
+    /// Lists persisted context hook execution traces for `run_id`, ordered chronologically.
+    async fn list_run_hook_traces(
+        &self,
+        run_id: &str,
+    ) -> BridgeResult<Vec<crate::HookExecutionTrace>> {
+        let _ = run_id;
+        Ok(Vec::new())
+    }
+
+    /// Lists persisted per-project context hook setting overrides for `project_slug`, ordered by
+    /// `hook_id` ascending.
+    async fn list_project_hook_settings(
+        &self,
+        project_slug: &str,
+    ) -> BridgeResult<Vec<crate::ProjectHookSetting>> {
+        let _ = project_slug;
+        Ok(Vec::new())
+    }
+
+    /// Creates or updates a per-project context hook setting override after validating `hook_id`
+    /// and all numeric override bounds.
+    async fn upsert_project_hook_setting(
+        &self,
+        project_slug: &str,
+        hook_id: &str,
+        patch: crate::UpdateProjectHookSetting,
+    ) -> BridgeResult<crate::ProjectHookSetting> {
+        let _ = (project_slug, hook_id, patch);
+        Err(context_hooks_unsupported())
+    }
+
+    /// Deletes a per-project context hook setting override, returning `true` if a row existed.
+    async fn delete_project_hook_setting(
+        &self,
+        project_slug: &str,
+        hook_id: &str,
+    ) -> BridgeResult<bool> {
+        let _ = (project_slug, hook_id);
+        Ok(false)
+    }
+
     // --- Live event stream ---
 
     /// Subscribes to live [`HubEvent`] notifications for SSE streams and `bridge_wait`.
@@ -3895,4 +3949,10 @@ fn calls_unsupported() -> crate::BridgeError {
 
 fn memories_unsupported() -> crate::BridgeError {
     crate::BridgeError::Storage("project memories are not implemented for this store".to_string())
+}
+
+fn context_hooks_unsupported() -> crate::BridgeError {
+    crate::BridgeError::Storage(
+        "context hook settings are not implemented for this store".to_string(),
+    )
 }

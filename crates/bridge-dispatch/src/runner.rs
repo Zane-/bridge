@@ -12,8 +12,9 @@ use bridge_core::{
     ActiveWaiter, AgentDispatchSettings, AgentRole, ApprovalKind, ApprovalOptionInput,
     BuildPriority, ClaimDispatch, CompleteDispatchRun, DEFAULT_SKILLS_PROMPT_CHAR_BUDGET,
     DispatchRunState, GOAL_BUDGET_CLAIM_REASON, HubEvent, MEMBER_LIMIT_CLAIM_REASON, Message,
-    MessageSource, NotStartedReason, PermissionProfile, Project, RunEventData, RunEventInput,
-    SENDTO_EXTERNAL_REF_PREFIX, SessionRoute, SessionState, SubagentTask, SubagentWorktreeMode,
+    MessageSource, NotStartedReason, PermissionProfile, PostTurnContext, PreTurnContext, Project,
+    RunEventData, RunEventInput, SENDTO_EXTERNAL_REF_PREFIX, SessionLifecycleEvent,
+    SessionLifecycleKind, SessionRoute, SessionState, SubagentTask, SubagentWorktreeMode,
     TALK_ONLY_CLAIM_REASON, THREAD_OP_EXTERNAL_REF_PREFIX, TOOL_APPROVAL_ALLOW_ALWAYS_PREFIX,
     TOOL_APPROVAL_ALLOW_ONCE, TOOL_APPROVAL_DENY, TOOL_COMMAND_APPROVAL_ACTION_KIND,
     ThreadWakeMode, ToolchainPreset, TypingIndicator, UpdateDispatchRunWorkspace,
@@ -32,7 +33,7 @@ use crate::config::{
 use crate::driver::{
     AgentDriver, DriverError, DriverTurnOutput, DriverTurnRequest, TurnHooks, driver_for_agent,
 };
-use crate::hub_client::{HubClient, RecallProjectMemoriesRequest, is_refusal};
+use crate::hub_client::{DispatchedHeaders, HubClient, is_refusal};
 use crate::lease_shims::{
     TurnLeaseEnv, ensure_lease_shims, lease_shim_dir_for_worktree_root,
     lease_socket_path_for_worktree_root, resolve_bridge_binary,
@@ -63,10 +64,16 @@ mod usage_limit;
 
 use completion::{Start, record_start, report_completion};
 pub use memory::{
-    MAX_MEMORY_RECALL_QUERY_CHARS, MAX_RECENTLY_INJECTED_MEMORY_IDS, SessionMemoryState,
-    build_memory_recall_query, extract_touched_paths_from_turn,
+    MAX_MEMORY_RECALL_QUERY_CHARS, MAX_POST_TURN_SUMMARY_CHARS, MAX_RECENTLY_INJECTED_MEMORY_IDS,
+    MEMORY_RECALL_HOOK_ID, MemoryInjectionMeta, SessionMemoryState, TurnContextOutcome,
+    build_memory_recall_query, build_post_turn_trigger_summary, extract_memory_injection_meta,
+    extract_touched_paths_from_turn, legacy_recall_request_from_pre_turn, truncate_utf8_summary,
 };
-use memory::{collect_worktree_changed_paths, merge_touched_paths};
+use memory::{
+    TurnStartSessionTransition, build_turn_start_session_event, collect_worktree_changed_paths,
+    fetch_pre_turn_context, merge_touched_paths, non_empty_trimmed, notify_post_turn_context,
+    spawn_session_lifecycle_event,
+};
 use notes::{note, note_dropped, note_trigger, note_trigger_until};
 use retry::{DEFAULT_RETRY_DELAYS, RetryWait, is_retryable, session_missing, wait_to_retry};
 use shutdown::{DEFAULT_DRAIN_GRACE, keep_asking, stop_signal};
@@ -2419,7 +2426,8 @@ async fn execute_single_trigger(
             && r.project_slug == *project_slug
             && r.scope_key == scope.scope_key
     });
-    let force_rotate = match evaluate_route_policy(
+    let prior_session_id = existing_route.and_then(|r| non_empty_trimmed(&r.session_id));
+    let policy_force_rotate = match evaluate_route_policy(
         existing_route,
         trigger.human_triggered,
         &effective,
@@ -2556,7 +2564,7 @@ async fn execute_single_trigger(
 
     let cwd_changed = existing_route
         .is_some_and(|r| !r.cwd.trim().is_empty() && Path::new(&r.cwd) != preview_cwd.as_path());
-    let force_rotate = force_rotate || cwd_changed;
+    let force_rotate = policy_force_rotate || cwd_changed;
 
     // 5. Record-first atomic dispatch claim ("record first, act second").
     let caps = agent.driver.capabilities();
@@ -2958,8 +2966,25 @@ async fn execute_single_trigger(
     let skills_section = (!selected_skills.prompt_section.is_empty())
         .then_some(selected_skills.prompt_section.as_str());
 
-    // Recall scoped project memories (`[PINNED MEMORIES]`, `[RECALLED MEMORIES]`, `[MEMORY INDEX]`).
-    // Always fails open (`None` on 404/timeout/transient error) so turns never stall or fail.
+    // Emit best-effort session lifecycle transition (Started / Resumed / Rotated).
+    spawn_session_lifecycle_event(
+        agent.client.clone(),
+        project_slug.clone(),
+        build_turn_start_session_event(&TurnStartSessionTransition {
+            project_slug,
+            agent_id,
+            run_id: &run.id,
+            resume_existing,
+            current_session_id: &route.session_id,
+            prior_session_id: prior_session_id.as_deref(),
+            policy_force_rotate,
+            workspace_changed: cwd_changed || cwd_diverged,
+        }),
+    );
+
+    // Run M2 pre-turn context hooks (`POST /api/projects/{slug}/context/pre-turn`) with
+    // transparent 404 fallback to legacy `/memories/recall`. Always fails open on transient errors
+    // or timeouts so turns never stall or fail.
     let recall_query = build_memory_recall_query(
         thread_meta.as_ref(),
         &scope.scope_key,
@@ -2991,29 +3016,22 @@ async fn execute_single_trigger(
     } else {
         (None, Vec::new())
     };
-    let mut memory_recall_req = RecallProjectMemoriesRequest {
-        query: recall_query,
+    let mut pre_turn_req = PreTurnContext {
+        project_slug: project_slug.clone(),
+        run_id: Some(run.id.clone()),
+        session_id: non_empty_trimmed(&route.session_id),
         agent_id: Some(agent_id.clone()),
         mode: Some(skill_mode),
+        query: recall_query,
         touched_paths,
         known_pinned_revision,
         recently_injected_ids,
-        run_id: Some(run.id.clone()),
         record_telemetry: true,
+        total_char_budget: None,
     };
-    let mut used_resume_memory_dedup = memory_recall_req.known_pinned_revision.is_some()
-        || !memory_recall_req.recently_injected_ids.is_empty();
-    let mut recalled_memories = agent
-        .client
-        .recall_project_memories(project_slug, &memory_recall_req)
-        .await
-        .ok()
-        .flatten();
-    let mut project_memory_section = recalled_memories
-        .as_ref()
-        .map(|r| r.prompt_section.trim())
-        .filter(|s| !s.is_empty())
-        .map(ToString::to_string);
+    let mut used_resume_memory_dedup = pre_turn_req.known_pinned_revision.is_some()
+        || !pre_turn_req.recently_injected_ids.is_empty();
+    let mut turn_context = fetch_pre_turn_context(&agent.client, project_slug, &pre_turn_req).await;
 
     // The session already has the earlier messages, unless its last turn ended before it had read
     // them all.
@@ -3047,12 +3065,12 @@ async fn execute_single_trigger(
         })
     };
     let mut first_prompt = if already_seen {
-        prompt_with(true, &[], project_memory_section.as_deref())
+        prompt_with(true, &[], turn_context.prompt_section.as_deref())
     } else {
         prompt_with(
             resume_existing,
             &prior_context,
-            project_memory_section.as_deref(),
+            turn_context.prompt_section.as_deref(),
         )
     };
 
@@ -3145,6 +3163,7 @@ async fn execute_single_trigger(
     let attempts = hold.retry_delays.len() + 1;
     let mut attempt = 1;
     let mut changed_session = false;
+    let mut emitted_retry_rotation = false;
     let mut interrupted = false;
     let mut lost_session = false;
     let (driver_res, streamed_lines) = loop {
@@ -3231,38 +3250,62 @@ async fn execute_single_trigger(
         }
         // A turn cut off by the clock carries on in the session it started. After any other
         // failure that session may not exist, so a cold start is made cold again.
+        let was_resuming = turn_req.resume_existing;
+        let had_lost_session = lost_session;
+        let prev_attempt_sid = non_empty_trimmed(&turn_req.session_id);
         turn_req.resume_existing = !lost_session
             && (turn_req.resume_existing
                 || (timed_out && streamed_lines > 0 && !turn_req.session_id.trim().is_empty()));
         if !turn_req.resume_existing {
             changed_session = true;
             lost_session = false;
-            if used_resume_memory_dedup {
-                // Attempt 1 skipped pinned/recent memories assuming an existing CLI session;
-                // re-recall the full fresh memory block for the new cold session and keep
-                // telemetry enabled (the store deduplicates `(run_id, memory_id)` so pinned and
-                // re-recalled ambient entries are captured without double-counting).
-                used_resume_memory_dedup = false;
-                memory_recall_req.known_pinned_revision = None;
-                memory_recall_req.recently_injected_ids.clear();
-                memory_recall_req.record_telemetry = true;
-                recalled_memories = agent
-                    .client
-                    .recall_project_memories(project_slug, &memory_recall_req)
-                    .await
-                    .ok()
-                    .flatten();
-                project_memory_section = recalled_memories
-                    .as_ref()
-                    .map(|r| r.prompt_section.trim())
-                    .filter(|s| !s.is_empty())
-                    .map(ToString::to_string);
-            }
-            // A new session has none of the earlier messages.
-            first_prompt = prompt_with(false, &prior_context, project_memory_section.as_deref());
             if caps.supports_preassigned_session_id {
                 turn_req.session_id = Uuid::new_v4().to_string();
+                pre_turn_req.session_id = Some(turn_req.session_id.clone());
+            } else {
+                pre_turn_req.session_id = None;
             }
+            if was_resuming || had_lost_session {
+                emitted_retry_rotation = true;
+                let rotated_sid = non_empty_trimmed(&turn_req.session_id).or(prev_attempt_sid);
+                spawn_session_lifecycle_event(
+                    agent.client.clone(),
+                    project_slug.clone(),
+                    SessionLifecycleEvent {
+                        kind: SessionLifecycleKind::Rotated,
+                        project_slug: project_slug.clone(),
+                        session_id: rotated_sid,
+                        agent_id: Some(agent_id.clone()),
+                        run_id: Some(run.id.clone()),
+                        reason: Some(
+                            if had_lost_session {
+                                "lost_session"
+                            } else {
+                                "retry_cold_session"
+                            }
+                            .to_string(),
+                        ),
+                    },
+                );
+            }
+            if used_resume_memory_dedup {
+                // Attempt 1 skipped pinned/recent memories assuming an existing CLI session;
+                // re-run pre-turn hooks for the new cold session and keep telemetry enabled (the
+                // store deduplicates `(run_id, memory_id)` and `(project_slug, run_id, hook_id,
+                // phase)` in place without double-counting).
+                used_resume_memory_dedup = false;
+                pre_turn_req.known_pinned_revision = None;
+                pre_turn_req.recently_injected_ids.clear();
+                pre_turn_req.record_telemetry = true;
+                turn_context =
+                    fetch_pre_turn_context(&agent.client, project_slug, &pre_turn_req).await;
+            }
+            // A new session has none of the earlier messages.
+            first_prompt = prompt_with(
+                false,
+                &prior_context,
+                turn_context.prompt_section.as_deref(),
+            );
         }
         let ended = if timed_out { "timed out" } else { "failed" };
         turn_req.prompt = retry_prompt(&first_prompt, ended);
@@ -3452,27 +3495,22 @@ async fn execute_single_trigger(
         }
     };
 
+    let confirmed_sid = completion
+        .session_id
+        .as_deref()
+        .and_then(non_empty_trimmed)
+        .or_else(|| non_empty_trimmed(&attempted_session_id));
+
     {
         let mut guard = hold.session_memories.lock().await;
         if completion.run_state == DispatchRunState::Succeeded && !completion.clear_session_id {
-            let confirmed_sid = completion
-                .session_id
-                .as_deref()
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-                .unwrap_or_else(|| attempted_session_id.trim());
             let entry = guard.entry(scope_map_key.clone()).or_default();
-            if let Some(ref recalled) = recalled_memories {
-                let ambient_ids: Vec<String> = recalled
-                    .ambient
-                    .iter()
-                    .map(|hit| hit.memory.id.clone())
-                    .collect();
+            if let Some(ref meta) = turn_context.memory_meta {
                 entry.record_injection(
-                    confirmed_sid,
+                    confirmed_sid.as_deref().unwrap_or_default(),
                     turn_req.resume_existing,
-                    &recalled.pinned_revision,
-                    &ambient_ids,
+                    &meta.pinned_revision,
+                    &meta.injected_memory_ids,
                 );
             } else if !turn_req.resume_existing {
                 entry.reset();
@@ -3483,6 +3521,86 @@ async fn execute_single_trigger(
             entry.reset();
         }
     }
+
+    if (completion.clear_session_id || lost_session)
+        && !emitted_retry_rotation
+        && (lost_session
+            || context_missing
+            || prior_session_id.is_some()
+            || confirmed_sid.is_some())
+    {
+        spawn_session_lifecycle_event(
+            agent.client.clone(),
+            project_slug.clone(),
+            SessionLifecycleEvent {
+                kind: SessionLifecycleKind::Rotated,
+                project_slug: project_slug.clone(),
+                session_id: confirmed_sid.clone().or_else(|| prior_session_id.clone()),
+                agent_id: Some(agent_id.clone()),
+                run_id: Some(completion.run_id.clone()),
+                reason: Some(
+                    if lost_session {
+                        "lost_session"
+                    } else {
+                        "session_cleared"
+                    }
+                    .to_string(),
+                ),
+            },
+        );
+    }
+
+    let mut post_turn_paths = pre_turn_req.touched_paths.clone();
+    if completion.worktree_branch.is_some() && completion.run_state == DispatchRunState::Succeeded {
+        let wt_cwd = effective_cwd.clone();
+        let wt_default_branch = default_branch.to_string();
+        if let Ok(wt_paths) = tokio::task::spawn_blocking(move || {
+            collect_worktree_changed_paths(&wt_cwd, &wt_default_branch)
+        })
+        .await
+        {
+            post_turn_paths = merge_touched_paths(post_turn_paths, wt_paths);
+        }
+    }
+    let trigger_summary = build_post_turn_trigger_summary(
+        thread_meta.as_ref(),
+        &scope.scope_key,
+        subagent_context.as_ref(),
+        &new_messages,
+    );
+    let raw_response_summary = if completion.run_state == DispatchRunState::Succeeded {
+        completion.summary.as_deref().unwrap_or_default()
+    } else {
+        completion
+            .error
+            .as_deref()
+            .or(completion.summary.as_deref())
+            .unwrap_or_default()
+    };
+    let response_summary = truncate_utf8_summary(raw_response_summary, MAX_POST_TURN_SUMMARY_CHARS);
+    // Await the fast fail-open async-accept POST /context/post-turn BEFORE `report_completion` so
+    // the Hub validates `trusted_origin` while `run.state` is still `Claimed | Running`.
+    notify_post_turn_context(
+        &agent.client,
+        project_slug,
+        PostTurnContext {
+            project_slug: project_slug.clone(),
+            run_id: Some(completion.run_id.clone()),
+            session_id: confirmed_sid,
+            agent_id: Some(agent_id.clone()),
+            mode: Some(skill_mode),
+            trigger_summary,
+            response_summary,
+            touched_paths: post_turn_paths,
+            success: completion.run_state == DispatchRunState::Succeeded,
+            trusted_origin: false,
+        },
+        Some(DispatchedHeaders {
+            profile: turn_profile,
+            run_id: &completion.run_id,
+        }),
+    )
+    .await;
 
     let recorded = report_completion(&agent.client, &completion, worker_id, hold).await;
     // Release the OS worktree lock only after the CLI process group has exited and completion has

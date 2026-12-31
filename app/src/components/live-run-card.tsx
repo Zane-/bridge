@@ -6,12 +6,18 @@ import { Badge, type BadgeTone } from '@/components/badge';
 import { BridgeLoader } from '@/components/bridge-loader';
 import { Icon, type IconName } from '@/components/icon';
 import { RelativeTime } from '@/components/relative-time';
+import { RunContextTracePanel } from '@/components/run-context-trace-panel';
 import {
-  formatRecallModeMeta,
-  formatSimilarityPercent,
+  adaptLegacyRunMemoriesToTraces,
+  isAbortError,
+  isLegacyAdaptedTrace,
+  isUnsupportedContextHooksError,
+  normalizeRunContextTraceResponse,
+  summarizeRunContextTraces,
+} from '@/lib/context-hooks';
+import {
   isUnsupportedMemoriesError,
   normalizeRunMemoriesResponse,
-  summarizeRunMemories,
 } from '@/lib/project-memory';
 import {
   findSubagentForScope,
@@ -24,7 +30,7 @@ import { radius, spacing, typography, useAppTheme } from '@/theme';
 import type {
   DispatchRun,
   DispatchRunState,
-  MemoryRecallLogEntry,
+  HookExecutionTrace,
   RunEvent,
 } from '@/types/bridge';
 
@@ -153,59 +159,139 @@ export function LiveRunCard({
   const events = useRunEvents(run.id);
   const [cancelling, setCancelling] = useState(false);
 
-  // Lazy-fetched collapsible per-run memory recall trace (only requested when expanded)
-  const [memoriesOpen, setMemoriesOpen] = useState(false);
-  const [memoriesLoading, setMemoriesLoading] = useState(false);
-  const [memoriesLoaded, setMemoriesLoaded] = useState(false);
-  const [memoriesError, setMemoriesError] = useState<string | null>(null);
-  const [runMemories, setRunMemories] = useState<MemoryRecallLogEntry[]>([]);
-  const memoriesReqIdRef = useRef(0);
+  // Lazy-fetched collapsible per-run unified context & memory trace (only requested when expanded)
+  const [contextOpen, setContextOpen] = useState(false);
+  const [contextLoading, setContextLoading] = useState(false);
+  const [contextLoaded, setContextLoaded] = useState(false);
+  const [contextError, setContextError] = useState<string | null>(null);
+  const [contextTraces, setContextTraces] = useState<HookExecutionTrace[]>([]);
+  const contextReqIdRef = useRef(0);
+  const contextAbortRef = useRef<AbortController | null>(null);
+  const activeRunIdRef = useRef(run.id);
+  activeRunIdRef.current = run.id;
 
   useEffect(() => {
-    setMemoriesOpen(false);
-    setMemoriesLoaded(false);
-    setMemoriesLoading(false);
-    setMemoriesError(null);
-    setRunMemories([]);
-    memoriesReqIdRef.current += 1;
+    contextAbortRef.current?.abort();
+    contextAbortRef.current = null;
+    contextReqIdRef.current += 1;
+    setContextOpen(false);
+    setContextLoaded(false);
+    setContextLoading(false);
+    setContextError(null);
+    setContextTraces([]);
+    return () => {
+      contextAbortRef.current?.abort();
+      contextAbortRef.current = null;
+      contextReqIdRef.current += 1;
+    };
   }, [run.id]);
 
-  const fetchRunMemories = useCallback(async () => {
-    const reqId = memoriesReqIdRef.current + 1;
-    memoriesReqIdRef.current = reqId;
-    setMemoriesLoading(true);
-    setMemoriesError(null);
+  const fetchRunContextTrace = useCallback(async () => {
+    const requestRunId = run.id;
+    const requestProjectSlug = run.project_slug;
+    contextAbortRef.current?.abort();
+    const controller = typeof AbortController !== 'undefined' ? new AbortController() : null;
+    contextAbortRef.current = controller;
+    const reqId = contextReqIdRef.current + 1;
+    contextReqIdRef.current = reqId;
+    const isCurrent = () =>
+      contextReqIdRef.current === reqId &&
+      activeRunIdRef.current === requestRunId &&
+      !(controller?.signal.aborted ?? false);
+
+    setContextLoading(true);
+    setContextError(null);
     try {
-      const raw = await api.listRunMemories(run.id);
-      if (memoriesReqIdRef.current !== reqId) return;
-      setRunMemories(normalizeRunMemoriesResponse(raw));
-      setMemoriesLoaded(true);
+      let traces: HookExecutionTrace[] = [];
+      let shouldTryLegacy = false;
+      let traceEndpointSucceeded = false;
+
+      try {
+        const rawTrace = await api.listRunContextTrace(requestRunId, {
+          signal: controller?.signal,
+        });
+        if (!isCurrent()) return;
+        traceEndpointSucceeded = true;
+        traces = normalizeRunContextTraceResponse(
+          rawTrace,
+          requestRunId,
+          requestProjectSlug,
+        ).traces;
+        if (traces.length === 0) {
+          shouldTryLegacy = true;
+        }
+      } catch (traceErr) {
+        if (!isCurrent() || isAbortError(traceErr)) return;
+        if (isUnsupportedContextHooksError(traceErr)) {
+          shouldTryLegacy = true;
+        } else {
+          throw traceErr;
+        }
+      }
+
+      if (shouldTryLegacy) {
+        try {
+          const rawMemories = await api.listRunMemories(requestRunId, {
+            signal: controller?.signal,
+          });
+          if (!isCurrent()) return;
+          const entries = normalizeRunMemoriesResponse(rawMemories);
+          traces = adaptLegacyRunMemoriesToTraces(entries, requestRunId, requestProjectSlug);
+        } catch (legacyErr) {
+          if (!isCurrent() || isAbortError(legacyErr)) return;
+          if (traceEndpointSucceeded || isUnsupportedMemoriesError(legacyErr)) {
+            traces = [];
+          } else {
+            throw legacyErr;
+          }
+        }
+      }
+
+      if (!isCurrent()) return;
+      setContextTraces(traces);
+      setContextLoaded(true);
     } catch (err) {
-      if (memoriesReqIdRef.current !== reqId) return;
-      if (isUnsupportedMemoriesError(err)) {
-        setRunMemories([]);
-        setMemoriesLoaded(true);
+      if (!isCurrent() || isAbortError(err)) return;
+      if (isUnsupportedContextHooksError(err) || isUnsupportedMemoriesError(err)) {
+        setContextTraces([]);
+        setContextLoaded(true);
       } else {
-        setMemoriesError(err instanceof Error ? err.message : 'Unable to load memory trace');
+        setContextError(err instanceof Error ? err.message : 'Unable to load context trace');
       }
     } finally {
-      if (memoriesReqIdRef.current === reqId) {
-        setMemoriesLoading(false);
+      if (contextReqIdRef.current === reqId && activeRunIdRef.current === requestRunId) {
+        setContextLoading(false);
       }
     }
-  }, [api, run.id]);
+  }, [api, run.id, run.project_slug]);
 
-  const handleToggleMemoriesTrace = useCallback(() => {
-    setMemoriesOpen((prev) => {
-      const next = !prev;
-      if (next && (!memoriesLoaded || (isRunActive(run.state) && runMemories.length === 0))) {
-        void fetchRunMemories();
+  const handleToggleContextTrace = useCallback(() => {
+    const next = !contextOpen;
+    setContextOpen(next);
+    if (next) {
+      if (!contextLoaded || (isRunActive(run.state) && contextTraces.length === 0)) {
+        void fetchRunContextTrace();
       }
-      return next;
-    });
-  }, [fetchRunMemories, memoriesLoaded, run.state, runMemories.length]);
+    } else if (contextLoading) {
+      contextAbortRef.current?.abort();
+      contextAbortRef.current = null;
+      contextReqIdRef.current += 1;
+      setContextLoading(false);
+    }
+  }, [
+    contextLoaded,
+    contextLoading,
+    contextOpen,
+    contextTraces.length,
+    fetchRunContextTrace,
+    run.state,
+  ]);
 
-  const memoriesSummary = useMemo(() => summarizeRunMemories(runMemories), [runMemories]);
+  const traceSummary = useMemo(() => summarizeRunContextTraces(contextTraces), [contextTraces]);
+  const allLegacyTraces = useMemo(
+    () => contextTraces.length > 0 && contextTraces.every((trace) => isLegacyAdaptedTrace(trace)),
+    [contextTraces],
+  );
 
   const agent = useMemo(
     () => agents.find((a) => a.agent_id.toLowerCase() === run.agent_id.toLowerCase()),
@@ -528,11 +614,11 @@ export function LiveRunCard({
         <View style={{ flexDirection: 'row', alignItems: 'center', gap: spacing.xs, flexWrap: 'wrap' }}>
           <Pressable
             accessibilityRole="button"
-            accessibilityLabel={`Toggle memories used in session by ${displayName}`}
-            accessibilityState={{ expanded: memoriesOpen }}
+            accessibilityLabel={`Toggle Context & Memories used in session by ${displayName}`}
+            accessibilityState={{ expanded: contextOpen }}
             onPress={(e) => {
               e.stopPropagation?.();
-              handleToggleMemoriesTrace();
+              handleToggleContextTrace();
             }}
             style={({ pressed }) => ({
               flexDirection: 'row',
@@ -542,15 +628,29 @@ export function LiveRunCard({
               paddingVertical: 3,
               borderRadius: radius.full,
               borderWidth: 1,
-              borderColor: memoriesOpen ? colors.accentBorder : colors.borderSubtle,
-              backgroundColor: memoriesOpen ? colors.accentSoft : colors.surfaceRaised,
+              borderColor: traceSummary.hasWarnings
+                ? colors.warningBorder
+                : contextOpen
+                  ? colors.accentBorder
+                  : colors.borderSubtle,
+              backgroundColor: traceSummary.hasWarnings
+                ? colors.warningSoft
+                : contextOpen
+                  ? colors.accentSoft
+                  : colors.surfaceRaised,
               opacity: pressed ? 0.75 : 1,
             })}
           >
             <Icon
-              name="layers"
+              name={traceSummary.hasWarnings ? 'alert' : 'layers'}
               size={11}
-              color={memoriesOpen ? colors.accent : colors.textSecondary}
+              color={
+                traceSummary.hasWarnings
+                  ? colors.warning
+                  : contextOpen
+                    ? colors.accent
+                    : colors.textSecondary
+              }
             />
             <Text
               style={[
@@ -558,19 +658,31 @@ export function LiveRunCard({
                 typography.tabular,
                 {
                   fontSize: 11,
-                  color: memoriesOpen ? colors.accent : colors.textSecondary,
+                  color: traceSummary.hasWarnings
+                    ? colors.warning
+                    : contextOpen
+                      ? colors.accent
+                      : colors.textSecondary,
                   fontWeight: '600',
                 },
               ]}
             >
-              {memoriesLoaded
-                ? `Memories used (${memoriesSummary.total})`
-                : 'Memories used'}
+              {contextLoaded
+                ? traceSummary.totalItemsInjected > 0
+                  ? `Context (${traceSummary.totalItemsInjected})`
+                  : `Context (${traceSummary.hookCount})`
+                : 'Context'}
             </Text>
             <Icon
-              name={memoriesOpen ? 'chevron-up' : 'chevron-down'}
+              name={contextOpen ? 'chevron-up' : 'chevron-down'}
               size={10}
-              color={memoriesOpen ? colors.accent : colors.textMuted}
+              color={
+                traceSummary.hasWarnings
+                  ? colors.warning
+                  : contextOpen
+                    ? colors.accent
+                    : colors.textMuted
+              }
             />
           </Pressable>
 
@@ -582,115 +694,15 @@ export function LiveRunCard({
         </View>
       </View>
 
-      {/* Collapsible Per-Run Memory Recall Trace */}
-      {memoriesOpen ? (
-        <Pressable
-          onPress={(e) => {
-            e.stopPropagation?.();
-          }}
-          style={{
-            padding: spacing.sm,
-            borderRadius: radius.sm,
-            backgroundColor: colors.canvas,
-            borderWidth: 1,
-            borderColor: colors.borderSubtle,
-            gap: 6,
-          }}
-        >
-          {memoriesLoading ? (
-            <View style={{ flexDirection: 'row', alignItems: 'center', gap: 6 }}>
-              <BridgeLoader size={12} tone="accent" accessibilityLabel="Loading memories used" />
-              <Text style={[typography.caption, { color: colors.textMuted }]}>
-                Loading recalled memories…
-              </Text>
-            </View>
-          ) : memoriesError ? (
-            <Text style={[typography.caption, { color: colors.danger }]}>{memoriesError}</Text>
-          ) : memoriesSummary.total === 0 ? (
-            <Text style={[typography.caption, { color: colors.textMuted }]}>
-              No project memories were recalled for this run.
-            </Text>
-          ) : (
-            <>
-              <View style={{ flexDirection: 'row', flexWrap: 'wrap', gap: 5 }}>
-                {memoriesSummary.pinned.length > 0 ? (
-                  <Badge
-                    label={`${memoriesSummary.pinned.length} pinned`}
-                    tone="accent"
-                    icon="pin"
-                  />
-                ) : null}
-                {memoriesSummary.ambient.length > 0 ? (
-                  <Badge
-                    label={`${memoriesSummary.ambient.length} ambient`}
-                    tone="success"
-                    icon="sparkles"
-                  />
-                ) : null}
-                {memoriesSummary.other.length > 0 ? (
-                  <Badge
-                    label={`${memoriesSummary.other.length} other`}
-                    tone="neutral"
-                    icon="layers"
-                  />
-                ) : null}
-              </View>
-              {[
-                ...memoriesSummary.pinned,
-                ...memoriesSummary.ambient,
-                ...memoriesSummary.other,
-              ].map((entry) => {
-                const modeMeta = formatRecallModeMeta(entry.recall_mode);
-                return (
-                  <View
-                    key={`${entry.id}-${entry.memory_id}-${entry.recall_mode}`}
-                    style={{
-                      paddingTop: 5,
-                      borderTopWidth: 1,
-                      borderTopColor: colors.borderSubtle,
-                      gap: 2,
-                    }}
-                  >
-                    <View
-                      style={{
-                        flexDirection: 'row',
-                        alignItems: 'center',
-                        flexWrap: 'wrap',
-                        gap: 5,
-                      }}
-                    >
-                      <Badge label={modeMeta.shortLabel} tone={modeMeta.tone} icon={modeMeta.icon} />
-                      <Text
-                        numberOfLines={1}
-                        style={[
-                          typography.caption,
-                          { color: colors.text, fontWeight: '600', flexShrink: 1 },
-                        ]}
-                      >
-                        {entry.memory_title}
-                      </Text>
-                      {entry.score != null ? (
-                        <Badge
-                          label={formatSimilarityPercent(entry.score)}
-                          tone="neutral"
-                          mono
-                        />
-                      ) : null}
-                    </View>
-                    {entry.reason ? (
-                      <Text
-                        numberOfLines={2}
-                        style={[typography.caption, { color: colors.textMuted, fontSize: 11 }]}
-                      >
-                        {entry.reason}
-                      </Text>
-                    ) : null}
-                  </View>
-                );
-              })}
-            </>
-          )}
-        </Pressable>
+      {/* Collapsible Per-Run Unified Context Hook & Memory Trace */}
+      {contextOpen ? (
+        <RunContextTracePanel
+          loading={contextLoading}
+          error={contextError}
+          summary={traceSummary}
+          allLegacy={allLegacyTraces}
+          onRetry={() => void fetchRunContextTrace()}
+        />
       ) : null}
     </Pressable>
   );

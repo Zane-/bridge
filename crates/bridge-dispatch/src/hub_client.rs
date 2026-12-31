@@ -7,10 +7,12 @@ use anyhow::{Context, Result};
 use bridge_core::{
     ActiveWaiter, AgentDispatchSettings, ApprovalKind, ApprovalOptionInput, ApprovalRequest, Call,
     CallAgentState, CallLine, CallProposal, ClaimDispatch, ClaimDispatchOutcome,
-    CompleteDispatchRun, DispatchControl, DispatchRun, DispatchRunState, ForumThread, HubEvent,
-    MemoryRecallResponse, Message, MessageSource, NotStartedReason, Project,
+    CompleteDispatchRun, DISPATCHED_PROFILE_HEADER, DISPATCHED_RUN_HEADER,
+    DISPATCHED_SESSION_HEADER, DispatchControl, DispatchRun, DispatchRunState, ForumThread,
+    HubEvent, MemoryRecallResponse, Message, MessageSource, NotStartedReason, PermissionProfile,
+    PostTurnContext, PostTurnHookResponse, PreTurnContext, PreTurnHookResponse, Project,
     ProjectDispatchSettings, ProjectSkill, ProjectSkillsResponse, ProposalKind, RunEventInput,
-    SessionRoute, SessionState, SkillMode, SubagentTask, TypingIndicator,
+    SessionLifecycleEvent, SessionRoute, SessionState, SkillMode, SubagentTask, TypingIndicator,
     UpdateDispatchRunWorkspace,
 };
 use jiff::Timestamp;
@@ -116,6 +118,59 @@ pub struct RecallProjectMemoriesRequest {
 
 /// Default timeout for best-effort project memory recall requests so slow hubs never stall turns.
 const MEMORY_RECALL_TIMEOUT: Duration = Duration::from_secs(5);
+/// Default timeout for M2 pre-turn context hook execution so slow hubs never stall turns.
+const CONTEXT_PRE_TURN_TIMEOUT: Duration = Duration::from_secs(5);
+/// Short timeout for best-effort async-accept post-turn context hook notifications.
+///
+/// Awaited before `report_completion` so the Hub validates `trusted_origin` while the run is
+/// still active (`Claimed | Running`), while bounding worst-case turn-completion overhead.
+const CONTEXT_POST_TURN_TIMEOUT: Duration = Duration::from_millis(1_500);
+/// Short timeout for best-effort session lifecycle notifications.
+const SESSION_LIFECYCLE_EVENT_TIMEOUT: Duration = Duration::from_secs(2);
+
+/// Dispatched-session metadata attached as `X-Bridge-Dispatched*` HTTP headers when the
+/// dispatcher posts turn-scoped context requests on behalf of an active dispatch run.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct DispatchedHeaders<'a> {
+    /// Active [`PermissionProfile`] enforced for the dispatched turn.
+    pub profile: PermissionProfile,
+    /// Active dispatch run ID whose server-side origin governs `trusted_origin`.
+    pub run_id: &'a str,
+}
+
+/// Structured outcome of `POST /api/projects/{slug}/context/pre-turn` distinguishing a `404 Not
+/// Found` (pre-M2 Hub eligible for legacy `/memories/recall` fallback) from transient failures.
+#[derive(Debug, Clone, PartialEq)]
+pub enum PreTurnContextOutcome {
+    /// M2 Hub returned a valid [`PreTurnHookResponse`].
+    Resolved(PreTurnHookResponse),
+    /// Hub returned `404 Not Found` (older Hub predating M2 context hooks or unknown project).
+    NotFound,
+    /// Invalid slug, timeout, transport error, non-2xx status other than `404`, or malformed JSON.
+    FailedOpen,
+}
+
+#[derive(Debug, Deserialize)]
+struct SessionLifecycleEventResponse {
+    #[serde(default = "default_true")]
+    accepted: bool,
+    #[serde(default)]
+    dispatched_hooks: usize,
+}
+
+const fn default_true() -> bool {
+    true
+}
+
+fn is_valid_project_path_slug(slug: &str) -> bool {
+    !slug.is_empty()
+        && slug != "."
+        && slug != ".."
+        && !slug.contains("..")
+        && !slug
+            .chars()
+            .any(|c| c.is_whitespace() || matches!(c, '/' | '?' | '#'))
+}
 
 impl HubClient {
     /// Constructs a new `HubClient` for `base_url` and `token`.
@@ -409,11 +464,7 @@ impl HubClient {
         timeout: Duration,
     ) -> Result<Option<MemoryRecallResponse>> {
         let slug = project_slug.trim();
-        if slug.is_empty()
-            || slug
-                .chars()
-                .any(|c| c.is_whitespace() || matches!(c, '/' | '?' | '#'))
-        {
+        if !is_valid_project_path_slug(slug) {
             warn!(
                 project = %project_slug,
                 "skipping project memory recall for invalid project slug"
@@ -473,6 +524,334 @@ impl HubClient {
                     "failed to decode project memory recall response; continuing without project memories"
                 );
                 Ok(None)
+            }
+        }
+    }
+
+    /// Executes registered pre-turn context hooks on the Hub via
+    /// `POST /api/projects/{slug}/context/pre-turn` with a 5-second timeout.
+    ///
+    /// Always fails open: returns `Ok(None)` on `404 Not Found` (older hubs), timeouts, network
+    /// errors, non-2xx statuses, or malformed JSON so turns never fail due to context hook
+    /// unavailability. Call [`Self::run_pre_turn_context_outcome`] when callers need to distinguish
+    /// `404 Not Found` (for transparent fallback to legacy `/memories/recall`) from transient
+    /// failures.
+    ///
+    /// # Errors
+    /// Currently infallible (always degrades to `Ok(None)` on failure).
+    pub async fn run_pre_turn_context(
+        &self,
+        project_slug: &str,
+        request: &PreTurnContext,
+    ) -> Result<Option<PreTurnHookResponse>> {
+        Ok(
+            match self
+                .run_pre_turn_context_with_timeout(project_slug, request, CONTEXT_PRE_TURN_TIMEOUT)
+                .await
+            {
+                PreTurnContextOutcome::Resolved(resp) => Some(resp),
+                PreTurnContextOutcome::NotFound | PreTurnContextOutcome::FailedOpen => None,
+            },
+        )
+    }
+
+    /// Executes `POST /api/projects/{slug}/context/pre-turn` and distinguishes `404 Not Found`
+    /// (pre-M2 Hub eligible for legacy `/memories/recall` fallback) from transient fail-open errors.
+    pub async fn run_pre_turn_context_outcome(
+        &self,
+        project_slug: &str,
+        request: &PreTurnContext,
+    ) -> PreTurnContextOutcome {
+        self.run_pre_turn_context_with_timeout(project_slug, request, CONTEXT_PRE_TURN_TIMEOUT)
+            .await
+    }
+
+    pub(crate) async fn run_pre_turn_context_with_timeout(
+        &self,
+        project_slug: &str,
+        request: &PreTurnContext,
+        timeout: Duration,
+    ) -> PreTurnContextOutcome {
+        let slug = project_slug.trim();
+        if !is_valid_project_path_slug(slug) {
+            warn!(
+                project = %project_slug,
+                "skipping pre-turn context hook call for invalid project slug"
+            );
+            return PreTurnContextOutcome::FailedOpen;
+        }
+
+        let resp = match self
+            .http
+            .post(format!(
+                "{}/api/projects/{slug}/context/pre-turn",
+                self.base_url
+            ))
+            .bearer_auth(&self.token)
+            .json(request)
+            .timeout(timeout)
+            .send()
+            .await
+        {
+            Ok(resp) => resp,
+            Err(err) => {
+                warn!(
+                    project = %slug,
+                    error = %err,
+                    "pre-turn context hook request failed; continuing without hook context"
+                );
+                return PreTurnContextOutcome::FailedOpen;
+            }
+        };
+
+        let status = resp.status();
+        if status == StatusCode::NOT_FOUND {
+            debug!(
+                project = %slug,
+                "pre-turn context hook endpoint returned 404 Not Found (older hub or unknown project)"
+            );
+            return PreTurnContextOutcome::NotFound;
+        }
+        if !status.is_success() {
+            let body = resp.text().await.unwrap_or_default();
+            let excerpt: String = body.trim().chars().take(300).collect();
+            warn!(
+                project = %slug,
+                status = %status,
+                excerpt = %excerpt,
+                "pre-turn context hook returned non-2xx; continuing without hook context"
+            );
+            return PreTurnContextOutcome::FailedOpen;
+        }
+
+        match resp.json::<PreTurnHookResponse>().await {
+            Ok(parsed) => PreTurnContextOutcome::Resolved(parsed),
+            Err(err) => {
+                warn!(
+                    project = %slug,
+                    error = %err,
+                    "failed to decode pre-turn context hook response; continuing without hook context"
+                );
+                PreTurnContextOutcome::FailedOpen
+            }
+        }
+    }
+
+    /// Fires best-effort post-turn context hooks on the Hub via
+    /// `POST /api/projects/{slug}/context/post-turn` with a 1.5-second timeout.
+    ///
+    /// When `dispatched` is `Some(...)`, attaches `X-Bridge-Dispatched`, `X-Bridge-Dispatched-Profile`,
+    /// and `X-Bridge-Dispatched-Run` so the Hub can verify the active dispatch run and derive
+    /// `trusted_origin` server-side for both scoped agent tokens and shared-admin tokens.
+    ///
+    /// Always forces `trusted_origin: false` on the wire (the Hub derives trust strictly
+    /// server-side) and always fails open (`Ok(false)` on 404, timeout, error, or malformed JSON)
+    /// so a completed turn is never failed.
+    ///
+    /// # Errors
+    /// Currently infallible (always degrades to `Ok(false)` on failure).
+    pub async fn run_post_turn_context(
+        &self,
+        project_slug: &str,
+        request: &PostTurnContext,
+        dispatched: Option<DispatchedHeaders<'_>>,
+    ) -> Result<bool> {
+        self.run_post_turn_context_with_timeout(
+            project_slug,
+            request,
+            dispatched,
+            CONTEXT_POST_TURN_TIMEOUT,
+        )
+        .await
+    }
+
+    pub(crate) async fn run_post_turn_context_with_timeout(
+        &self,
+        project_slug: &str,
+        request: &PostTurnContext,
+        dispatched: Option<DispatchedHeaders<'_>>,
+        timeout: Duration,
+    ) -> Result<bool> {
+        let slug = project_slug.trim();
+        if !is_valid_project_path_slug(slug) {
+            warn!(
+                project = %project_slug,
+                "skipping post-turn context hook call for invalid project slug"
+            );
+            return Ok(false);
+        }
+
+        let mut sanitized = request.clone();
+        if sanitized.project_slug.trim().is_empty() {
+            sanitized.project_slug = slug.to_string();
+        }
+        // Client must never assert trusted_origin; the Hub derives trust strictly server-side.
+        sanitized.trusted_origin = false;
+
+        let mut req_builder = self
+            .http
+            .post(format!(
+                "{}/api/projects/{slug}/context/post-turn",
+                self.base_url
+            ))
+            .bearer_auth(&self.token);
+        if let Some(meta) = dispatched {
+            req_builder = req_builder
+                .header(DISPATCHED_SESSION_HEADER, "1")
+                .header(DISPATCHED_PROFILE_HEADER, meta.profile.as_str());
+            let run_id = meta.run_id.trim();
+            if !run_id.is_empty() {
+                req_builder = req_builder.header(DISPATCHED_RUN_HEADER, run_id);
+            }
+        }
+
+        let resp = match req_builder.json(&sanitized).timeout(timeout).send().await {
+            Ok(resp) => resp,
+            Err(err) => {
+                warn!(
+                    project = %slug,
+                    error = %err,
+                    "post-turn context hook request failed; continuing"
+                );
+                return Ok(false);
+            }
+        };
+
+        let status = resp.status();
+        if status == StatusCode::NOT_FOUND {
+            debug!(
+                project = %slug,
+                "post-turn context hook endpoint returned 404 Not Found (older hub or unknown project); ignoring"
+            );
+            return Ok(false);
+        }
+        if !status.is_success() {
+            let body = resp.text().await.unwrap_or_default();
+            let excerpt: String = body.trim().chars().take(300).collect();
+            warn!(
+                project = %slug,
+                status = %status,
+                excerpt = %excerpt,
+                "post-turn context hook returned non-2xx; continuing"
+            );
+            return Ok(false);
+        }
+
+        match resp.json::<PostTurnHookResponse>().await {
+            Ok(parsed) => Ok(parsed.accepted),
+            Err(err) => {
+                warn!(
+                    project = %slug,
+                    error = %err,
+                    "failed to decode post-turn context hook response; continuing"
+                );
+                Ok(false)
+            }
+        }
+    }
+
+    /// Emits a best-effort session lifecycle event to the Hub via
+    /// `POST /api/projects/{slug}/context/session-event` with a 2-second timeout.
+    ///
+    /// Ignores unknown response fields and always fails open (`Ok(false)` on 404, timeout, error,
+    /// or malformed JSON).
+    ///
+    /// # Errors
+    /// Currently infallible (always degrades to `Ok(false)` on failure).
+    pub async fn emit_session_lifecycle_event(
+        &self,
+        project_slug: &str,
+        event: &SessionLifecycleEvent,
+    ) -> Result<bool> {
+        self.emit_session_lifecycle_event_with_timeout(
+            project_slug,
+            event,
+            SESSION_LIFECYCLE_EVENT_TIMEOUT,
+        )
+        .await
+    }
+
+    pub(crate) async fn emit_session_lifecycle_event_with_timeout(
+        &self,
+        project_slug: &str,
+        event: &SessionLifecycleEvent,
+        timeout: Duration,
+    ) -> Result<bool> {
+        let slug = project_slug.trim();
+        if !is_valid_project_path_slug(slug) {
+            warn!(
+                project = %project_slug,
+                kind = %event.kind,
+                "skipping session lifecycle event for invalid project slug"
+            );
+            return Ok(false);
+        }
+
+        let resp = match self
+            .http
+            .post(format!(
+                "{}/api/projects/{slug}/context/session-event",
+                self.base_url
+            ))
+            .bearer_auth(&self.token)
+            .json(event)
+            .timeout(timeout)
+            .send()
+            .await
+        {
+            Ok(resp) => resp,
+            Err(err) => {
+                warn!(
+                    project = %slug,
+                    kind = %event.kind,
+                    error = %err,
+                    "session lifecycle event request failed; continuing"
+                );
+                return Ok(false);
+            }
+        };
+
+        let status = resp.status();
+        if status == StatusCode::NOT_FOUND {
+            debug!(
+                project = %slug,
+                kind = %event.kind,
+                "session lifecycle event endpoint returned 404 Not Found (older hub or unknown project); ignoring"
+            );
+            return Ok(false);
+        }
+        if !status.is_success() {
+            let body = resp.text().await.unwrap_or_default();
+            let excerpt: String = body.trim().chars().take(300).collect();
+            warn!(
+                project = %slug,
+                kind = %event.kind,
+                status = %status,
+                excerpt = %excerpt,
+                "session lifecycle event returned non-2xx; continuing"
+            );
+            return Ok(false);
+        }
+
+        match resp.json::<SessionLifecycleEventResponse>().await {
+            Ok(parsed) => {
+                debug!(
+                    project = %slug,
+                    kind = %event.kind,
+                    accepted = parsed.accepted,
+                    dispatched_hooks = parsed.dispatched_hooks,
+                    "emitted session lifecycle event"
+                );
+                Ok(parsed.accepted)
+            }
+            Err(err) => {
+                warn!(
+                    project = %slug,
+                    kind = %event.kind,
+                    error = %err,
+                    "failed to decode session lifecycle event response; continuing"
+                );
+                Ok(false)
             }
         }
     }
@@ -1564,6 +1943,98 @@ mod tests {
             .await
             .expect("invalid slug must degrade to Ok(None)");
         assert!(bad_slug.is_none());
+
+        let _ = stall.await;
+    }
+
+    #[tokio::test]
+    async fn context_hook_methods_fail_open_on_timeout_and_invalid_slug() {
+        use bridge_core::SessionLifecycleKind;
+        use tokio::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind loopback");
+        let addr = listener.local_addr().expect("local addr");
+
+        // Accept 3 connections and stall longer than each client timeout without replying.
+        let stall = tokio::spawn(async move {
+            let mut socks = Vec::new();
+            for _ in 0..3 {
+                let (sock, _) = listener.accept().await.expect("accept");
+                socks.push(sock);
+            }
+            tokio::time::sleep(Duration::from_millis(250)).await;
+            drop(socks);
+        });
+
+        let client = HubClient::new(format!("http://{addr}"), "agent-tok").expect("client");
+
+        let pre_req = PreTurnContext {
+            project_slug: "demo".to_string(),
+            query: "timeout check".to_string(),
+            ..PreTurnContext::default()
+        };
+        assert_eq!(
+            client
+                .run_pre_turn_context_with_timeout("demo", &pre_req, Duration::from_millis(40))
+                .await,
+            PreTurnContextOutcome::FailedOpen
+        );
+        assert_eq!(
+            client
+                .run_pre_turn_context_outcome("../escape", &pre_req)
+                .await,
+            PreTurnContextOutcome::FailedOpen
+        );
+
+        let post_req = PostTurnContext {
+            project_slug: "demo".to_string(),
+            trusted_origin: true,
+            ..PostTurnContext::default()
+        };
+        assert!(
+            !client
+                .run_post_turn_context_with_timeout(
+                    "demo",
+                    &post_req,
+                    None,
+                    Duration::from_millis(40)
+                )
+                .await
+                .expect("post-turn timeout must fail open")
+        );
+        assert!(
+            !client
+                .run_post_turn_context("../escape", &post_req, None)
+                .await
+                .expect("post-turn invalid slug must fail open")
+        );
+
+        let sess_event = SessionLifecycleEvent {
+            kind: SessionLifecycleKind::Started,
+            project_slug: "demo".to_string(),
+            session_id: Some("sid-1".to_string()),
+            agent_id: Some("agent-1".to_string()),
+            run_id: Some("run-1".to_string()),
+            reason: None,
+        };
+        assert!(
+            !client
+                .emit_session_lifecycle_event_with_timeout(
+                    "demo",
+                    &sess_event,
+                    Duration::from_millis(40),
+                )
+                .await
+                .expect("session event timeout must fail open")
+        );
+        assert!(
+            !client
+                .emit_session_lifecycle_event("../escape", &sess_event)
+                .await
+                .expect("session event invalid slug must fail open")
+        );
 
         let _ = stall.await;
     }

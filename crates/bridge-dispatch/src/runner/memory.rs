@@ -6,10 +6,24 @@ use std::fmt::Write as _;
 use std::path::Path;
 use std::process::Command;
 
-use bridge_core::{ForumThread, Message, SubagentTask};
+use bridge_core::{
+    ForumThread, Message, PostTurnContext, PreTurnContext, PreTurnHookResponse,
+    SessionLifecycleEvent, SessionLifecycleKind, SubagentTask,
+};
+use tracing::debug;
 
-/// Hard Unicode character cap for the query string sent to `POST /api/projects/{slug}/memories/recall`.
+use crate::hub_client::{
+    DispatchedHeaders, HubClient, PreTurnContextOutcome, RecallProjectMemoriesRequest,
+};
+
+/// Canonical hook ID of the built-in Project Memory Recall hook (`memory.recall`).
+pub const MEMORY_RECALL_HOOK_ID: &str = "memory.recall";
+
+/// Hard Unicode character cap for the query string sent to pre-turn context / memory recall.
 pub const MAX_MEMORY_RECALL_QUERY_CHARS: usize = 1_500;
+
+/// Hard Unicode character cap for `trigger_summary` and `response_summary` in [`PostTurnContext`].
+pub const MAX_POST_TURN_SUMMARY_CHARS: usize = 1_000;
 
 /// Maximum number of recently injected ambient memory IDs tracked per resumed session.
 pub const MAX_RECENTLY_INJECTED_MEMORY_IDS: usize = 24;
@@ -444,6 +458,302 @@ pub(crate) fn collect_worktree_changed_paths(cwd: &Path, default_branch: &str) -
     merge_touched_paths(paths, working_tree)
 }
 
+/// Memory deduplication metadata extracted from either an M2 [`PreTurnHookResponse`] (from the
+/// `memory.recall` injection's `meta` JSON) or a legacy `MemoryRecallResponse`.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct MemoryInjectionMeta {
+    /// Latest pinned-memory revision hash reported by the Hub.
+    pub pinned_revision: String,
+    /// Ambient memory IDs injected during this turn.
+    pub injected_memory_ids: Vec<String>,
+}
+
+/// Combined pre-turn prompt context and memory deduplication metadata fetched from the Hub.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct TurnContextOutcome {
+    /// Assembled pre-turn prompt section(s) ready for `TurnPromptInput.project_memory_section`.
+    pub prompt_section: Option<String>,
+    /// Extracted `memory.recall` revision and ambient memory IDs when memory recall participated.
+    pub memory_meta: Option<MemoryInjectionMeta>,
+    /// `true` when the Hub returned `404` on `/context/pre-turn` and legacy `/memories/recall` ran.
+    pub used_legacy_fallback: bool,
+}
+
+/// Extracts `pinned_revision` and `injected_memory_ids` from the `memory.recall` injection's
+/// `meta` JSON inside a [`PreTurnHookResponse`].
+///
+/// Returns `None` when no `memory.recall` injection is present (e.g. disabled, skipped, or
+/// timed-out hook).
+#[must_use]
+pub fn extract_memory_injection_meta(resp: &PreTurnHookResponse) -> Option<MemoryInjectionMeta> {
+    let injection = resp
+        .injections
+        .iter()
+        .find(|inj| inj.hook_id.eq_ignore_ascii_case(MEMORY_RECALL_HOOK_ID))?;
+    let pinned_revision = injection
+        .meta
+        .get("pinned_revision")
+        .and_then(serde_json::Value::as_str)
+        .map_or_default(str::trim)
+        .to_string();
+    let injected_memory_ids = injection
+        .meta
+        .get("injected_memory_ids")
+        .and_then(serde_json::Value::as_array)
+        .map_or_default(|arr| {
+            arr.iter()
+                .filter_map(serde_json::Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(ToString::to_string)
+                .collect()
+        });
+    Some(MemoryInjectionMeta {
+        pinned_revision,
+        injected_memory_ids,
+    })
+}
+
+/// Converts an M2 [`PreTurnContext`] into a legacy [`RecallProjectMemoriesRequest`] for
+/// transparent `404 Not Found` fallback against older Hubs predating Milestone M2.
+#[must_use]
+pub fn legacy_recall_request_from_pre_turn(req: &PreTurnContext) -> RecallProjectMemoriesRequest {
+    RecallProjectMemoriesRequest {
+        query: req.query.clone(),
+        agent_id: req.agent_id.clone(),
+        mode: req.mode,
+        touched_paths: req.touched_paths.clone(),
+        known_pinned_revision: req.known_pinned_revision.clone(),
+        recently_injected_ids: req.recently_injected_ids.clone(),
+        run_id: req.run_id.clone(),
+        record_telemetry: req.record_telemetry,
+    }
+}
+
+/// Fetches pre-turn hook context via `POST /api/projects/{slug}/context/pre-turn`, falling back
+/// transparently to legacy `POST /api/projects/{slug}/memories/recall` when the Hub responds
+/// `404 Not Found`. Always fails open on transient errors or timeouts.
+pub(crate) async fn fetch_pre_turn_context(
+    client: &HubClient,
+    project_slug: &str,
+    request: &PreTurnContext,
+) -> TurnContextOutcome {
+    match client
+        .run_pre_turn_context_outcome(project_slug, request)
+        .await
+    {
+        PreTurnContextOutcome::Resolved(resp) => {
+            let trimmed = resp.prompt_section.trim();
+            let prompt_section = (!trimmed.is_empty()).then(|| trimmed.to_string());
+            let memory_meta = extract_memory_injection_meta(&resp);
+            TurnContextOutcome {
+                prompt_section,
+                memory_meta,
+                used_legacy_fallback: false,
+            }
+        }
+        PreTurnContextOutcome::NotFound => {
+            debug!(
+                project = %project_slug,
+                "pre-turn context endpoint returned 404 Not Found; falling back to legacy /memories/recall"
+            );
+            let legacy_req = legacy_recall_request_from_pre_turn(request);
+            let recalled = client
+                .recall_project_memories(project_slug, &legacy_req)
+                .await
+                .ok()
+                .flatten();
+            let Some(recalled) = recalled else {
+                return TurnContextOutcome {
+                    prompt_section: None,
+                    memory_meta: None,
+                    used_legacy_fallback: true,
+                };
+            };
+            let trimmed = recalled.prompt_section.trim();
+            let prompt_section = (!trimmed.is_empty()).then(|| trimmed.to_string());
+            let injected_memory_ids = recalled
+                .ambient
+                .into_iter()
+                .map(|hit| hit.memory.id)
+                .collect();
+            TurnContextOutcome {
+                prompt_section,
+                memory_meta: Some(MemoryInjectionMeta {
+                    pinned_revision: recalled.pinned_revision,
+                    injected_memory_ids,
+                }),
+                used_legacy_fallback: true,
+            }
+        }
+        PreTurnContextOutcome::FailedOpen => TurnContextOutcome {
+            prompt_section: None,
+            memory_meta: None,
+            used_legacy_fallback: false,
+        },
+    }
+}
+
+/// Truncates `text` to at most `max_chars` Unicode scalar values without ever splitting a UTF-8
+/// codepoint boundary. Appends `'…'` when truncated and `max_chars > 1`.
+#[must_use]
+pub fn truncate_utf8_summary(text: &str, max_chars: usize) -> String {
+    let trimmed = text.trim();
+    if trimmed.is_empty() || max_chars == 0 {
+        return String::new();
+    }
+    let mut chars = trimmed.chars();
+    let mut collected: String = chars.by_ref().take(max_chars).collect();
+    if chars.next().is_some() && max_chars > 1 {
+        collected.pop();
+        collected.push('…');
+    }
+    collected
+}
+
+/// Builds a concise, UTF-8-safe trigger summary for [`PostTurnContext`] from the turn's optional
+/// forum thread title, triggering messages, subagent prompt, and scope fallback.
+#[must_use]
+pub fn build_post_turn_trigger_summary(
+    thread: Option<&ForumThread>,
+    scope_key: &str,
+    subagent: Option<&SubagentTask>,
+    new_messages: &[Message],
+) -> String {
+    let mut out = String::new();
+    let mut used = 0_usize;
+
+    if let Some(t) = thread {
+        let title = t.title.trim();
+        if !title.is_empty() {
+            let mut header = String::new();
+            let _ = write!(header, "Thread: {title}");
+            push_truncated_part(&mut out, &mut used, &header, MAX_POST_TURN_SUMMARY_CHARS);
+        }
+    }
+    for msg in new_messages.iter().rev() {
+        push_truncated_part(&mut out, &mut used, &msg.body, MAX_POST_TURN_SUMMARY_CHARS);
+        if used >= MAX_POST_TURN_SUMMARY_CHARS {
+            break;
+        }
+    }
+    if let Some(sub) = subagent
+        && used < MAX_POST_TURN_SUMMARY_CHARS
+    {
+        push_truncated_part(
+            &mut out,
+            &mut used,
+            &sub.prompt,
+            MAX_POST_TURN_SUMMARY_CHARS,
+        );
+    }
+    if out.is_empty() {
+        push_truncated_part(&mut out, &mut used, scope_key, MAX_POST_TURN_SUMMARY_CHARS);
+    }
+    out
+}
+
+pub(crate) fn non_empty_trimmed(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    (!trimmed.is_empty()).then(|| trimmed.to_string())
+}
+
+/// Inputs describing a route's session transition at the start of a claimed turn.
+pub(crate) struct TurnStartSessionTransition<'a> {
+    pub project_slug: &'a str,
+    pub agent_id: &'a str,
+    pub run_id: &'a str,
+    pub resume_existing: bool,
+    pub current_session_id: &'a str,
+    pub prior_session_id: Option<&'a str>,
+    pub policy_force_rotate: bool,
+    pub workspace_changed: bool,
+}
+
+/// Classifies the initial [`SessionLifecycleEvent`] to emit at turn start:
+/// - `Resumed` when resuming an existing CLI session,
+/// - `Rotated` when starting fresh on a route that previously carried a session (idle/turn policy,
+///   workspace change, or hub-side rotation),
+/// - `Started` when starting a brand-new session with no prior session on the route.
+#[must_use]
+pub(crate) fn build_turn_start_session_event(
+    info: &TurnStartSessionTransition<'_>,
+) -> SessionLifecycleEvent {
+    let current_sid = non_empty_trimmed(info.current_session_id);
+    let prior_sid = info.prior_session_id.and_then(non_empty_trimmed);
+
+    if info.resume_existing {
+        return SessionLifecycleEvent {
+            kind: SessionLifecycleKind::Resumed,
+            project_slug: info.project_slug.to_string(),
+            session_id: current_sid,
+            agent_id: Some(info.agent_id.to_string()),
+            run_id: Some(info.run_id.to_string()),
+            reason: None,
+        };
+    }
+
+    if let Some(old_sid) = prior_sid {
+        let base_reason = if info.policy_force_rotate {
+            "idle_or_turn_rotation"
+        } else if info.workspace_changed {
+            "workspace_changed"
+        } else {
+            "session_rotated"
+        };
+        return SessionLifecycleEvent {
+            kind: SessionLifecycleKind::Rotated,
+            project_slug: info.project_slug.to_string(),
+            session_id: current_sid.or_else(|| Some(old_sid.clone())),
+            agent_id: Some(info.agent_id.to_string()),
+            run_id: Some(info.run_id.to_string()),
+            reason: Some(format!("{base_reason} (previous_session={old_sid})")),
+        };
+    }
+
+    SessionLifecycleEvent {
+        kind: SessionLifecycleKind::Started,
+        project_slug: info.project_slug.to_string(),
+        session_id: current_sid,
+        agent_id: Some(info.agent_id.to_string()),
+        run_id: Some(info.run_id.to_string()),
+        reason: None,
+    }
+}
+
+/// Awaits a fast, fail-open async-accept `POST /api/projects/{slug}/context/post-turn` call.
+///
+/// Invoked **before** `report_completion` transitions the run out of `Claimed | Running` so the
+/// Hub validates the active run and derives `trusted_origin` server-side using the attached
+/// [`DispatchedHeaders`]. Always forces `trusted_origin = false` on the wire and fails open so a
+/// slow, 404, or unavailable Hub never delays or breaks completion.
+pub(crate) async fn notify_post_turn_context(
+    client: &HubClient,
+    project_slug: &str,
+    mut ctx: PostTurnContext,
+    dispatched: Option<DispatchedHeaders<'_>>,
+) {
+    ctx.project_slug = project_slug.to_string();
+    ctx.trusted_origin = false;
+    let _ = client
+        .run_post_turn_context(project_slug, &ctx, dispatched)
+        .await;
+}
+
+/// Spawns a best-effort, non-blocking `POST /api/projects/{slug}/context/session-event` call.
+pub(crate) fn spawn_session_lifecycle_event(
+    client: HubClient,
+    project_slug: String,
+    mut event: SessionLifecycleEvent,
+) {
+    event.project_slug.clone_from(&project_slug);
+    tokio::spawn(async move {
+        let _ = client
+            .emit_session_lifecycle_event(&project_slug, &event)
+            .await;
+    });
+}
+
 #[cfg(test)]
 mod tests {
     use bridge_core::{AgentRole, MessageSource, ThreadWakeMode};
@@ -582,6 +892,122 @@ mod tests {
                 "crates/bridge-dispatch/src/runner.rs".to_string(),
                 "Cargo.toml".to_string(),
             ]
+        );
+    }
+
+    #[test]
+    fn extract_memory_injection_meta_parses_memory_recall_and_ignores_other_hooks() {
+        use bridge_core::ContextInjection;
+        use serde_json::json;
+
+        let resp = PreTurnHookResponse {
+            project_slug: "demo".to_string(),
+            prompt_section: "[ACTIVE SKILLS]\nSkill body\n\n[PROJECT MEMORY]\nMem body".to_string(),
+            total_chars: 56,
+            total_char_budget: 16_000,
+            truncated: false,
+            injections: vec![
+                ContextInjection {
+                    hook_id: "skills.trigger".to_string(),
+                    section_tag: "ACTIVE SKILLS".to_string(),
+                    priority: 50,
+                    char_budget: 4_000,
+                    content: "Skill body".to_string(),
+                    trace_items: Vec::new(),
+                    cache_hit: false,
+                    meta: json!({ "pinned_revision": "wrong-hook" }),
+                },
+                ContextInjection {
+                    hook_id: "memory.recall".to_string(),
+                    section_tag: "PROJECT MEMORY".to_string(),
+                    priority: 100,
+                    char_budget: 8_000,
+                    content: "Mem body".to_string(),
+                    trace_items: Vec::new(),
+                    cache_hit: true,
+                    meta: json!({
+                        "pinned_revision": "sha256-xyz",
+                        "injected_memory_ids": ["mem-1", "  mem-2  ", ""],
+                        "pinned_count": 2,
+                        "ambient_count": 2
+                    }),
+                },
+            ],
+            traces: Vec::new(),
+        };
+
+        let meta = extract_memory_injection_meta(&resp).expect("memory.recall meta");
+        assert_eq!(meta.pinned_revision, "sha256-xyz");
+        assert_eq!(
+            meta.injected_memory_ids,
+            vec!["mem-1".to_string(), "mem-2".to_string()]
+        );
+
+        let no_mem_resp = PreTurnHookResponse {
+            injections: vec![resp.injections[0].clone()],
+            ..resp
+        };
+        assert_eq!(extract_memory_injection_meta(&no_mem_resp), None);
+    }
+
+    #[test]
+    fn truncate_utf8_summary_preserves_multibyte_boundaries() {
+        let input = "🚀日本語テスト summary line with emoji 🎉✨";
+        let truncated = truncate_utf8_summary(input, 8);
+        assert_eq!(truncated.chars().count(), 8);
+        assert!(truncated.ends_with('…'));
+        assert!(truncated.starts_with("🚀日本語テスト"));
+
+        assert_eq!(truncate_utf8_summary("  short  ", 20), "short");
+        assert_eq!(truncate_utf8_summary("abcdef", 1), "a");
+        assert_eq!(truncate_utf8_summary("abcdef", 0), "");
+    }
+
+    #[test]
+    fn turn_start_session_event_classifies_started_resumed_and_rotated() {
+        let started = build_turn_start_session_event(&TurnStartSessionTransition {
+            project_slug: "demo",
+            agent_id: "worker-1",
+            run_id: "run-1",
+            resume_existing: false,
+            current_session_id: "sid-1",
+            prior_session_id: None,
+            policy_force_rotate: false,
+            workspace_changed: false,
+        });
+        assert_eq!(started.kind, SessionLifecycleKind::Started);
+        assert_eq!(started.session_id.as_deref(), Some("sid-1"));
+
+        let resumed = build_turn_start_session_event(&TurnStartSessionTransition {
+            project_slug: "demo",
+            agent_id: "worker-1",
+            run_id: "run-2",
+            resume_existing: true,
+            current_session_id: "sid-1",
+            prior_session_id: Some("sid-1"),
+            policy_force_rotate: false,
+            workspace_changed: false,
+        });
+        assert_eq!(resumed.kind, SessionLifecycleKind::Resumed);
+        assert_eq!(resumed.session_id.as_deref(), Some("sid-1"));
+
+        let rotated = build_turn_start_session_event(&TurnStartSessionTransition {
+            project_slug: "demo",
+            agent_id: "worker-1",
+            run_id: "run-3",
+            resume_existing: false,
+            current_session_id: "sid-2",
+            prior_session_id: Some("sid-1"),
+            policy_force_rotate: true,
+            workspace_changed: false,
+        });
+        assert_eq!(rotated.kind, SessionLifecycleKind::Rotated);
+        assert_eq!(rotated.session_id.as_deref(), Some("sid-2"));
+        assert!(
+            rotated
+                .reason
+                .as_deref()
+                .is_some_and(|r| r.contains("idle_or_turn_rotation") && r.contains("sid-1"))
         );
     }
 }

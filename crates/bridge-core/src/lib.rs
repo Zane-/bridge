@@ -8,6 +8,7 @@ pub mod build_lease;
 pub mod cache;
 pub mod checks;
 pub mod config;
+pub mod context_hooks;
 pub mod diff;
 pub mod error;
 pub mod files;
@@ -78,6 +79,17 @@ pub use config::{
     DEFAULT_MEMORY_THROTTLE_HIGH_WATERMARK_PERCENT, DEFAULT_MEMORY_THROTTLE_MAX_RETRY_SECS,
     DEFAULT_MEMORY_THROTTLE_MIN_AVAILABLE_MIB, DEFAULT_MEMORY_THROTTLE_SAMPLE_CACHE_MS,
     DiscordConfig, GitHubConfig, MemoryThrottleConfig, VoiceConfig,
+};
+pub use context_hooks::{
+    ContextHook, ContextInjection, DEFAULT_HOOK_CHAR_BUDGET, DEFAULT_HOOK_PRIORITY,
+    DEFAULT_HOOK_TIMEOUT_MS, DEFAULT_TOTAL_CONTEXT_CHAR_BUDGET, HookExecutionTrace, HookPhase,
+    HookRunStatus, HookTraceItem, MAX_HOOK_CHAR_BUDGET, MAX_HOOK_ID_CHARS, MAX_HOOK_TIMEOUT_MS,
+    MAX_HOOK_TRACE_ITEMS, MAX_RUN_HOOK_TRACES_PER_PROJECT, MAX_TOTAL_CONTEXT_CHAR_BUDGET,
+    MIN_HOOK_TIMEOUT_MS, PostTurnContext, PostTurnHookResponse, PostTurnReport, PreTurnContext,
+    PreTurnHookResponse, ProjectHookDescriptor, ProjectHookSetting, ProjectHooksSettingsResponse,
+    RecordHookTrace, RunContextTraceResponse, SessionLifecycleEvent, SessionLifecycleKind,
+    UpdateProjectHookSetting, apply_hook_setting_patch, format_context_injections,
+    validate_hook_id, validate_hook_setting_patch,
 };
 pub use diff::{
     DIFF_MAX_FILES, DIFF_MAX_LINE_CHARS, DIFF_MAX_LINES_PER_FILE, DIFF_MAX_TOTAL_BYTES, DiffFile,

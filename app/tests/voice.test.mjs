@@ -11,11 +11,16 @@ import {
   describeVoiceDisconnect,
   dropNonFinalCaptions,
   fetchTranscriptPages,
+  formatCallAudioDuration,
+  formatCallCostUsd,
   formatCallDuration,
   formatUtteranceOffset,
   getActiveCallForProject,
   getActiveSpeakerLine,
+  getCallAgentReplyBudget,
+  getCallAgentStateDisplay,
   getCallHealthSummary,
+  getCallUsageSummary,
   getDisclosureSummary,
   hasProposalVersionDrift,
   isAudioAttemptCurrent,
@@ -601,4 +606,158 @@ test('isPointerPressEvent distinguishes pointer clicks from keyboard activation'
   assert.equal(isPointerPressEvent(false, { detail: 0, type: 'keydown' }), false);
   assert.equal(isPointerPressEvent(false, { detail: 0, type: 'click' }), false);
   assert.equal(isPointerPressEvent(false, null), false);
+});
+
+test('getCallAgentStateDisplay maps all Voice 2a agent states and suppresses active detail', () => {
+  assert.equal(getCallAgentStateDisplay({}), null);
+  assert.equal(getCallAgentStateDisplay({ state: null, state_detail: 'ignored' }), null);
+
+  assert.deepEqual(
+    getCallAgentStateDisplay({ state: 'active', state_detail: 'stale detail' }),
+    { label: 'Active', tone: 'success', detail: null, isHeld: false },
+  );
+  assert.deepEqual(
+    getCallAgentStateDisplay({ state: 'paused', state_detail: 'dispatching is paused' }),
+    { label: 'Paused', tone: 'warning', detail: 'dispatching is paused', isHeld: true },
+  );
+  assert.deepEqual(getCallAgentStateDisplay({ state: 'paused', state_detail: null }), {
+    label: 'Paused',
+    tone: 'warning',
+    detail: 'Dispatching is paused',
+    isHeld: true,
+  });
+  assert.deepEqual(
+    getCallAgentStateDisplay({ state: 'usage_limit', state_detail: 'limit resets at 14:00' }),
+    { label: 'Usage limit', tone: 'danger', detail: 'limit resets at 14:00', isHeld: true },
+  );
+  assert.deepEqual(
+    getCallAgentStateDisplay({ state: 'daily_cap', state_detail: 'its daily turn cap is reached' }),
+    { label: 'Daily cap', tone: 'warning', detail: 'its daily turn cap is reached', isHeld: true },
+  );
+  assert.deepEqual(
+    getCallAgentStateDisplay({ state: 'turn_budget', state_detail: 'reply budget reached (40/40)' }),
+    { label: 'Turn budget', tone: 'danger', detail: 'reply budget reached (40/40)', isHeld: true },
+  );
+  assert.deepEqual(
+    getCallAgentStateDisplay({ state: 'rate_cooled', state_detail: 'cooling off' }),
+    { label: 'Rate cooled', tone: 'neutral', detail: 'cooling off', isHeld: false },
+  );
+});
+
+test('getCallAgentReplyBudget formats stay progress and clamps overflow safely', () => {
+  assert.equal(getCallAgentReplyBudget({}), null);
+  assert.equal(getCallAgentReplyBudget({ replies_used: 3, reply_budget: 0 }), null);
+  assert.equal(getCallAgentReplyBudget({ replies_used: 3, reply_budget: null }), null);
+
+  assert.deepEqual(getCallAgentReplyBudget({ replies_used: null, reply_budget: 40 }), {
+    used: 0,
+    budget: 40,
+    label: '0 / 40 replies',
+    exhausted: false,
+    ratio: 0,
+  });
+  assert.deepEqual(getCallAgentReplyBudget({ replies_used: 3, reply_budget: 40 }), {
+    used: 3,
+    budget: 40,
+    label: '3 / 40 replies',
+    exhausted: false,
+    ratio: 0.075,
+  });
+  assert.deepEqual(getCallAgentReplyBudget({ replies_used: 40, reply_budget: 40 }), {
+    used: 40,
+    budget: 40,
+    label: '40 / 40 replies',
+    exhausted: true,
+    ratio: 1,
+  });
+  assert.deepEqual(getCallAgentReplyBudget({ replies_used: 42, reply_budget: 40 }), {
+    used: 42,
+    budget: 40,
+    label: '42 / 40 replies',
+    exhausted: true,
+    ratio: 1,
+  });
+});
+
+test('formatCallCostUsd and formatCallAudioDuration preserve zero and small voice estimates', () => {
+  assert.equal(formatCallCostUsd(0), '$0.00');
+  assert.equal(formatCallCostUsd(-0.5), '$0.00');
+  assert.equal(formatCallCostUsd(Number.NaN), '$0.00');
+  assert.equal(formatCallCostUsd(0.00004), '<$0.0001');
+  assert.equal(formatCallCostUsd(0.0024), '$0.0024');
+  assert.equal(formatCallCostUsd(0.02), '$0.02');
+  assert.equal(formatCallCostUsd(1.234), '$1.23');
+
+  assert.equal(formatCallAudioDuration(0), '0s');
+  assert.equal(formatCallAudioDuration(20), '<0.1s');
+  assert.equal(formatCallAudioDuration(500), '0.5s');
+  assert.equal(formatCallAudioDuration(12_400), '12.4s');
+  assert.equal(formatCallAudioDuration(125_000), '02:05');
+  assert.equal(formatCallAudioDuration(3_661_000), '1:01:01');
+});
+
+test('getCallUsageSummary formats all four buckets and trusts hub total_cost_usd', () => {
+  assert.equal(getCallUsageSummary(null), null);
+  assert.equal(getCallUsageSummary(undefined), null);
+
+  assert.deepEqual(
+    getCallUsageSummary({
+      stt_audio_ms: 0,
+      tts_characters: 0,
+      router_input_tokens: 0,
+      router_output_tokens: 0,
+      agent_turns: 0,
+      stt_cost_usd: 0,
+      tts_cost_usd: 0,
+      router_cost_usd: 0,
+      agent_cost_usd: 0,
+      total_cost_usd: 0,
+    }),
+    {
+      totalCostUsd: 0,
+      totalCostLabel: '$0.00',
+      buckets: [
+        { key: 'stt', label: 'STT audio', metric: '0s', costUsd: 0, costLabel: '$0.00' },
+        { key: 'tts', label: 'TTS speech', metric: '0 chars', costUsd: 0, costLabel: '$0.00' },
+        {
+          key: 'router',
+          label: 'Router tokens',
+          metric: '0 in · 0 out',
+          costUsd: 0,
+          costLabel: '$0.00',
+        },
+        { key: 'agent', label: 'Agent turns', metric: '0 turns', costUsd: 0, costLabel: '$0.00' },
+      ],
+    },
+  );
+
+  // Deliberately distinct total_cost_usd verifies the UI trusts the hub value instead of summing.
+  const summary = getCallUsageSummary({
+    stt_audio_ms: 92_000,
+    tts_characters: 1,
+    router_input_tokens: 2_400,
+    router_output_tokens: 320,
+    agent_turns: 1,
+    stt_cost_usd: 0.0024,
+    tts_cost_usd: 0,
+    router_cost_usd: 0.0009,
+    agent_cost_usd: 0.05,
+    total_cost_usd: 0.09,
+  });
+  assert.deepEqual(summary, {
+    totalCostUsd: 0.09,
+    totalCostLabel: '$0.09',
+    buckets: [
+      { key: 'stt', label: 'STT audio', metric: '01:32', costUsd: 0.0024, costLabel: '$0.0024' },
+      { key: 'tts', label: 'TTS speech', metric: '1 char', costUsd: 0, costLabel: '$0.00' },
+      {
+        key: 'router',
+        label: 'Router tokens',
+        metric: '2.4k in · 320 out',
+        costUsd: 0.0009,
+        costLabel: '$0.0009',
+      },
+      { key: 'agent', label: 'Agent turns', metric: '1 turn', costUsd: 0.05, costLabel: '$0.05' },
+    ],
+  });
 });

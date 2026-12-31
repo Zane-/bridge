@@ -2248,11 +2248,35 @@ export interface CallHealth {
   tts: ServiceHealth;
 }
 
+export type CallAgentState =
+  | 'active'
+  | 'paused'
+  | 'usage_limit'
+  | 'daily_cap'
+  | 'turn_budget';
+
+export interface CallUsage {
+  stt_audio_ms: number;
+  tts_characters: number;
+  router_input_tokens: number;
+  router_output_tokens: number;
+  agent_turns: number;
+  stt_cost_usd: number;
+  tts_cost_usd: number;
+  router_cost_usd: number;
+  agent_cost_usd: number;
+  total_cost_usd: number;
+}
+
 export interface CallParticipant {
   handle: string;
   kind: ParticipantKind;
   joined_at: string;
   left_at: string | null;
+  state?: CallAgentState | null;
+  state_detail?: string | null;
+  replies_used?: number | null;
+  reply_budget?: number | null;
 }
 
 export interface Call {
@@ -2265,6 +2289,7 @@ export interface Call {
   ended_by: string | null;
   participants: CallParticipant[];
   health?: CallHealth | null;
+  usage?: CallUsage | null;
 }
 
 export interface VoiceStatus {

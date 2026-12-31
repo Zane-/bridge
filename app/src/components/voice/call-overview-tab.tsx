@@ -3,7 +3,12 @@ import { Pressable, Text, useWindowDimensions, View } from 'react-native';
 
 import { Avatar } from '@/components/avatar';
 import { Badge } from '@/components/badge';
-import type { VoiceIdentity } from '@/lib/voice';
+import {
+  getCallAgentReplyBudget,
+  getCallAgentStateDisplay,
+  getCallUsageSummary,
+  type VoiceIdentity,
+} from '@/lib/voice';
 import { radius, spacing, typography, useAppTheme } from '@/theme';
 import type { Call, CallLine } from '@/types/bridge';
 
@@ -36,6 +41,26 @@ export function CallOverviewTab({
   const { width } = useWindowDimensions();
   const twoColumn = width >= 720;
   const recentLines = lines.slice(-2);
+  const usageSummary = getCallUsageSummary(call.usage);
+  const heldAgents =
+    call.ended_at === null
+      ? call.participants
+          .filter((p) => p.kind === 'agent' && p.left_at === null)
+          .map((agent) => ({
+            agent,
+            state: getCallAgentStateDisplay(agent),
+            budget: getCallAgentReplyBudget(agent),
+          }))
+          .filter(
+            (
+              entry,
+            ): entry is {
+              agent: (typeof call.participants)[number];
+              state: NonNullable<ReturnType<typeof getCallAgentStateDisplay>>;
+              budget: ReturnType<typeof getCallAgentReplyBudget>;
+            } => Boolean(entry.state?.isHeld),
+          )
+      : [];
   const floorSpeaker = activeSpeaker
     ? {
         handle: activeSpeaker.speaker,
@@ -317,6 +342,244 @@ export function CallOverviewTab({
               </View>
             </View>
           ))
+        )}
+      </View>
+
+      {/* Held/stopped agent alert when an invited agent cannot answer */}
+      {heldAgents.length > 0 ? (
+        <View
+          style={{
+            padding: spacing.md,
+            borderRadius: radius.lg,
+            backgroundColor: colors.surfaceRaised,
+            borderWidth: 1,
+            borderColor: heldAgents.some((entry) => entry.state.tone === 'danger')
+              ? colors.dangerBorder
+              : colors.warningBorder,
+            gap: spacing.sm,
+          }}
+        >
+          <View
+            style={{
+              flexDirection: 'row',
+              alignItems: 'center',
+              justifyContent: 'space-between',
+              flexWrap: 'wrap',
+              gap: spacing.xs,
+            }}
+          >
+            <Text style={[typography.sectionTitle, { color: colors.textMuted, fontSize: 11.5 }]}>
+              Agent status
+            </Text>
+            <Text style={[typography.caption, { color: colors.textMuted }]}>
+              {`${heldAgents.length} ${heldAgents.length === 1 ? 'agent' : 'agents'} paused or limited`}
+            </Text>
+          </View>
+          <View style={{ gap: spacing.xs + 2 }}>
+            {heldAgents.map(({ agent, state, budget }) => {
+              const detailColor =
+                state.tone === 'danger' ? colors.danger : colors.warning;
+              return (
+                <View
+                  key={`held-${agent.handle}`}
+                  style={{
+                    paddingHorizontal: spacing.sm + 2,
+                    paddingVertical: spacing.sm,
+                    borderRadius: radius.md,
+                    backgroundColor: colors.surface,
+                    borderWidth: 1,
+                    borderColor: colors.borderSubtle,
+                    gap: 3,
+                  }}
+                >
+                  <View
+                    style={{
+                      flexDirection: 'row',
+                      alignItems: 'center',
+                      justifyContent: 'space-between',
+                      flexWrap: 'wrap',
+                      gap: spacing.xs,
+                    }}
+                  >
+                    <View
+                      style={{
+                        flexDirection: 'row',
+                        alignItems: 'center',
+                        flexWrap: 'wrap',
+                        gap: 6,
+                        flex: 1,
+                        minWidth: 0,
+                      }}
+                    >
+                      <Text style={[typography.caption, { color: colors.text, fontWeight: '700' }]}>
+                        {agent.handle}
+                      </Text>
+                      <Badge label={state.label} tone={state.tone} />
+                    </View>
+                    {budget ? (
+                      <Text
+                        style={[
+                          typography.caption,
+                          typography.tabular,
+                          { color: budget.exhausted ? colors.danger : colors.textMuted, fontWeight: '600' },
+                        ]}
+                      >
+                        {budget.label}
+                      </Text>
+                    ) : null}
+                  </View>
+                  {state.detail ? (
+                    <Text style={[typography.caption, { color: detailColor, lineHeight: 17 }]}>
+                      {state.detail}
+                    </Text>
+                  ) : null}
+                </View>
+              );
+            })}
+          </View>
+        </View>
+      ) : null}
+
+      {/* Usage & cost breakdown card */}
+      <View
+        style={{
+          padding: spacing.md,
+          borderRadius: radius.lg,
+          backgroundColor: colors.surfaceRaised,
+          borderWidth: 1,
+          borderColor: colors.border,
+          gap: spacing.sm + 2,
+        }}
+      >
+        <View
+          style={{
+            flexDirection: 'row',
+            alignItems: 'center',
+            justifyContent: 'space-between',
+            flexWrap: 'wrap',
+            gap: spacing.xs,
+          }}
+        >
+          <Text style={[typography.sectionTitle, { color: colors.textMuted, fontSize: 11.5 }]}>
+            Usage &amp; cost
+          </Text>
+          <Text style={[typography.caption, { color: colors.textMuted }]}>
+            {usageSummary ? 'API-equivalent estimate' : 'No usage yet'}
+          </Text>
+        </View>
+
+        {!usageSummary ? (
+          <Text style={[typography.caption, { color: colors.textMuted, lineHeight: 18 }]}>
+            {call.ended_at !== null
+              ? 'No usage was recorded for this call.'
+              : 'STT audio, TTS characters, router tokens, agent turns, and estimated cost appear here once recorded.'}
+          </Text>
+        ) : (
+          <>
+            <View style={{ gap: spacing.sm }}>
+              {(twoColumn
+                ? [usageSummary.buckets.slice(0, 2), usageSummary.buckets.slice(2, 4)]
+                : usageSummary.buckets.map((bucket) => [bucket])
+              ).map((row, rowIdx) => (
+                <View
+                  key={`usage-row-${rowIdx}`}
+                  style={{
+                    flexDirection: twoColumn ? 'row' : 'column',
+                    gap: spacing.sm,
+                  }}
+                >
+                  {row.map((bucket) => (
+                    <View
+                      key={bucket.key}
+                      style={{
+                        flex: twoColumn ? 1 : undefined,
+                        minWidth: 0,
+                        paddingHorizontal: spacing.sm + 2,
+                        paddingVertical: spacing.sm,
+                        borderRadius: radius.md,
+                        backgroundColor: colors.surface,
+                        borderWidth: 1,
+                        borderColor: colors.borderSubtle,
+                        gap: 2,
+                      }}
+                    >
+                      <View
+                        style={{
+                          flexDirection: 'row',
+                          alignItems: 'center',
+                          justifyContent: 'space-between',
+                          flexWrap: 'wrap',
+                          gap: spacing.xs,
+                        }}
+                      >
+                        <Text
+                          style={[
+                            typography.caption,
+                            { color: colors.textMuted, fontWeight: '600' },
+                          ]}
+                        >
+                          {bucket.label}
+                        </Text>
+                        <Text
+                          style={[
+                            typography.caption,
+                            typography.tabular,
+                            { color: colors.text, fontWeight: '700' },
+                          ]}
+                        >
+                          {bucket.costLabel}
+                        </Text>
+                      </View>
+                      <Text
+                        style={[
+                          typography.caption,
+                          typography.tabular,
+                          { color: colors.textSecondary },
+                        ]}
+                      >
+                        {bucket.metric}
+                      </Text>
+                    </View>
+                  ))}
+                </View>
+              ))}
+            </View>
+
+            <View
+              style={{
+                borderTopWidth: 1,
+                borderTopColor: colors.borderSubtle,
+                paddingTop: spacing.xs + 2,
+                gap: 2,
+              }}
+            >
+              <View
+                style={{
+                  flexDirection: 'row',
+                  alignItems: 'center',
+                  justifyContent: 'space-between',
+                  flexWrap: 'wrap',
+                  gap: spacing.xs,
+                }}
+              >
+                <Text style={[typography.subhead, { color: colors.text, fontWeight: '700', fontSize: 13.5 }]}>
+                  Total estimated cost
+                </Text>
+                <Text
+                  style={[
+                    typography.subhead,
+                    typography.tabular,
+                    { color: colors.text, fontWeight: '700', fontSize: 14 },
+                  ]}
+                >
+                  {usageSummary.totalCostLabel}
+                </Text>
+              </View>
+              <Text style={[typography.caption, { color: colors.textMuted }]}>
+                Local speech and unreported provider costs count as $0.00.
+              </Text>
+            </View>
+          </>
         )}
       </View>
     </View>

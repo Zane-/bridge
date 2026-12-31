@@ -3,7 +3,13 @@ import { Pressable, Text, View } from 'react-native';
 
 import { Avatar } from '@/components/avatar';
 import { Badge } from '@/components/badge';
-import { getCallHealthSummary, isAudioSpeakerActive, type VoiceIdentity } from '@/lib/voice';
+import {
+  getCallAgentReplyBudget,
+  getCallAgentStateDisplay,
+  getCallHealthSummary,
+  isAudioSpeakerActive,
+  type VoiceIdentity,
+} from '@/lib/voice';
 import { useBridgeStore } from '@/state/bridge-store';
 import { useVoiceStore } from '@/state/voice-store';
 import { radius, spacing, typography, useAppTheme } from '@/theme';
@@ -328,6 +334,28 @@ export function CallParticipantsTab({
                   activeSpeaker.speaker.toLowerCase() === agent.handle.toLowerCase()) ||
                   (audioOnThisCall &&
                     isAudioSpeakerActive(activeAudioSpeakers, 'agent', agent.handle)));
+              const stateDisplay = getCallAgentStateDisplay(agent);
+              const replyBudget = getCallAgentReplyBudget(agent);
+              const showStateDetail = Boolean(stateDisplay?.detail);
+              const detailColor =
+                stateDisplay?.tone === 'danger'
+                  ? colors.danger
+                  : stateDisplay?.tone === 'warning'
+                    ? colors.warning
+                    : colors.textSecondary;
+              const primaryBadge = !present
+                ? { label: isCallActive ? 'Removed' : 'Left', tone: 'muted' as const }
+                : isSpeaking && !stateDisplay?.isHeld
+                  ? { label: 'Speaking', tone: 'accent' as const }
+                  : stateDisplay
+                    ? { label: stateDisplay.label, tone: stateDisplay.tone }
+                    : { label: 'In call', tone: 'neutral' as const };
+              const showSecondaryStateBadge = !present && Boolean(stateDisplay?.isHeld);
+              const budgetBarColor = replyBudget?.exhausted
+                ? colors.danger
+                : replyBudget && replyBudget.ratio >= 0.8
+                  ? colors.warning
+                  : colors.accent;
 
               return (
                 <View
@@ -337,11 +365,13 @@ export function CallParticipantsTab({
                     borderRadius: radius.md,
                     backgroundColor: colors.surface,
                     borderWidth: 1,
-                    borderColor: isSpeaking ? colors.accentBorder : colors.border,
-                    flexDirection: 'row',
-                    alignItems: 'center',
-                    justifyContent: 'space-between',
-                    flexWrap: 'wrap',
+                    borderColor: isSpeaking
+                      ? colors.accentBorder
+                      : present && stateDisplay?.tone === 'danger'
+                        ? colors.dangerBorder
+                        : present && stateDisplay?.tone === 'warning'
+                          ? colors.warningBorder
+                          : colors.border,
                     gap: spacing.sm,
                   }}
                 >
@@ -349,55 +379,136 @@ export function CallParticipantsTab({
                     style={{
                       flexDirection: 'row',
                       alignItems: 'center',
-                      gap: spacing.sm + 2,
-                      flex: 1,
-                      minWidth: 180,
+                      justifyContent: 'space-between',
+                      flexWrap: 'wrap',
+                      gap: spacing.sm,
                     }}
                   >
-                    <Avatar name={agent.handle} agentId={agent.handle} size={36} />
-                    <View style={{ flex: 1, minWidth: 0, gap: 2 }}>
+                    <View
+                      style={{
+                        flexDirection: 'row',
+                        alignItems: 'center',
+                        gap: spacing.sm + 2,
+                        flex: 1,
+                        minWidth: 180,
+                      }}
+                    >
+                      <Avatar name={agent.handle} agentId={agent.handle} size={36} />
+                      <View style={{ flex: 1, minWidth: 0, gap: 2 }}>
+                        <View
+                          style={{
+                            flexDirection: 'row',
+                            alignItems: 'center',
+                            flexWrap: 'wrap',
+                            gap: 6,
+                          }}
+                        >
+                          <Text style={[typography.subhead, { color: colors.text, fontWeight: '700' }]}>
+                            {agent.handle}
+                          </Text>
+                          <Badge label={primaryBadge.label} tone={primaryBadge.tone} />
+                          {showSecondaryStateBadge && stateDisplay ? (
+                            <Badge label={stateDisplay.label} tone={stateDisplay.tone} />
+                          ) : null}
+                          <Badge label="read-only" tone="muted" />
+                        </View>
+                        {showStateDetail && stateDisplay?.detail ? (
+                          <Text style={[typography.caption, { color: detailColor, lineHeight: 17 }]}>
+                            {stateDisplay.detail}
+                          </Text>
+                        ) : !replyBudget ? (
+                          <Text style={[typography.caption, { color: colors.textMuted }]}>
+                            Read-only call session
+                          </Text>
+                        ) : null}
+                      </View>
+                    </View>
+
+                    {isOwner && isCallActive && present ? (
+                      <Pressable
+                        accessibilityRole="button"
+                        disabled={busyHandle === agent.handle}
+                        onPress={() => void handleRemove(agent.handle)}
+                        style={({ pressed }) => ({
+                          paddingHorizontal: spacing.sm + 2,
+                          paddingVertical: 5,
+                          borderRadius: radius.sm,
+                          backgroundColor: colors.dangerSoft,
+                          borderWidth: 1,
+                          borderColor: colors.dangerBorder,
+                          opacity: busyHandle === agent.handle ? 0.55 : pressed ? 0.78 : 1,
+                        })}
+                      >
+                        <Text style={[typography.caption, { color: colors.danger, fontWeight: '600' }]}>
+                          Remove
+                        </Text>
+                      </Pressable>
+                    ) : null}
+                  </View>
+
+                  {replyBudget ? (
+                    <View
+                      style={{
+                        borderTopWidth: 1,
+                        borderTopColor: colors.borderSubtle,
+                        paddingTop: spacing.xs + 2,
+                        gap: 5,
+                      }}
+                    >
                       <View
                         style={{
                           flexDirection: 'row',
                           alignItems: 'center',
+                          justifyContent: 'space-between',
                           flexWrap: 'wrap',
-                          gap: 6,
+                          gap: spacing.xs,
                         }}
                       >
-                        <Text style={[typography.subhead, { color: colors.text, fontWeight: '700' }]}>
-                          {agent.handle}
+                        <Text style={[typography.caption, { color: colors.textMuted }]}>
+                          Stay reply budget
                         </Text>
-                        <Badge
-                          label={!present ? 'Removed' : isSpeaking ? 'Speaking' : 'In call'}
-                          tone={!present ? 'muted' : isSpeaking ? 'accent' : 'neutral'}
-                        />
-                        <Badge label="read-only" tone="muted" />
+                        <Text
+                          style={[
+                            typography.caption,
+                            typography.tabular,
+                            {
+                              color: replyBudget.exhausted
+                                ? colors.danger
+                                : replyBudget.ratio >= 0.8
+                                  ? colors.warning
+                                  : colors.textSecondary,
+                              fontWeight: '600',
+                            },
+                          ]}
+                        >
+                          {replyBudget.label}
+                        </Text>
                       </View>
-                      <Text style={[typography.caption, { color: colors.textMuted }]}>
-                        Runner speech &amp; voice session attach in Voice 2a / 2c
-                      </Text>
+                      <View
+                        accessibilityRole="progressbar"
+                        accessibilityLabel={`${agent.handle} reply budget: ${replyBudget.label}`}
+                        accessibilityValue={{
+                          min: 0,
+                          max: replyBudget.budget,
+                          now: replyBudget.used,
+                        }}
+                        style={{
+                          height: 4,
+                          borderRadius: radius.full,
+                          backgroundColor: colors.neutralSoft,
+                          overflow: 'hidden',
+                        }}
+                      >
+                        <View
+                          style={{
+                            width: `${Math.round(replyBudget.ratio * 100)}%`,
+                            height: '100%',
+                            borderRadius: radius.full,
+                            backgroundColor: budgetBarColor,
+                          }}
+                        />
+                      </View>
                     </View>
-                  </View>
-
-                  {isOwner && isCallActive && present ? (
-                    <Pressable
-                      accessibilityRole="button"
-                      disabled={busyHandle === agent.handle}
-                      onPress={() => void handleRemove(agent.handle)}
-                      style={({ pressed }) => ({
-                        paddingHorizontal: spacing.sm + 2,
-                        paddingVertical: 5,
-                        borderRadius: radius.sm,
-                        backgroundColor: colors.dangerSoft,
-                        borderWidth: 1,
-                        borderColor: colors.dangerBorder,
-                        opacity: busyHandle === agent.handle ? 0.55 : pressed ? 0.78 : 1,
-                      })}
-                    >
-                      <Text style={[typography.caption, { color: colors.danger, fontWeight: '600' }]}>
-                        Remove
-                      </Text>
-                    </Pressable>
                   ) : null}
                 </View>
               );

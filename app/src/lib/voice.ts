@@ -1,4 +1,11 @@
-import type { Call, CallLine, CallProposal, ParticipantKind } from '../types/bridge.ts';
+import type {
+  Call,
+  CallLine,
+  CallParticipant,
+  CallProposal,
+  CallUsage,
+  ParticipantKind,
+} from '../types/bridge.ts';
 
 export const DEFAULT_AUDIO_CAPTURE_OPTIONS = {
   echoCancellation: true,
@@ -686,4 +693,193 @@ export function getDisclosureSummary(
     (mediaAvailable ? '' : " Audio isn't available in this version yet.");
 
   return { headline, servicesDetail, safetyNote };
+}
+
+export interface CallAgentStateDisplay {
+  label: string;
+  tone: 'success' | 'warning' | 'danger' | 'neutral';
+  detail: string | null;
+  isHeld: boolean;
+}
+
+/**
+ * Maps a Voice 2a agent participant's `state` and `state_detail` to a badge and readable copy.
+ * Returns `null` when the hub omitted `state` (older hubs or human participants).
+ */
+export function getCallAgentStateDisplay(
+  participant: Pick<CallParticipant, 'state' | 'state_detail'>,
+): CallAgentStateDisplay | null {
+  const state = participant.state ?? null;
+  if (!state) return null;
+  const rawDetail = participant.state_detail?.trim() || null;
+  switch (state) {
+    case 'active':
+      return { label: 'Active', tone: 'success', detail: null, isHeld: false };
+    case 'paused':
+      return {
+        label: 'Paused',
+        tone: 'warning',
+        detail: rawDetail ?? 'Dispatching is paused',
+        isHeld: true,
+      };
+    case 'usage_limit':
+      return {
+        label: 'Usage limit',
+        tone: 'danger',
+        detail: rawDetail ?? 'Provider reported a usage limit',
+        isHeld: true,
+      };
+    case 'daily_cap':
+      return {
+        label: 'Daily cap',
+        tone: 'warning',
+        detail: rawDetail ?? 'Daily turn cap reached',
+        isHeld: true,
+      };
+    case 'turn_budget':
+      return {
+        label: 'Turn budget',
+        tone: 'danger',
+        detail: rawDetail ?? 'Stay reply budget reached',
+        isHeld: true,
+      };
+    default: {
+      const fallback = String(state).replace(/_/g, ' ').trim();
+      if (!fallback) return null;
+      return {
+        label: fallback.charAt(0).toUpperCase() + fallback.slice(1),
+        tone: 'neutral',
+        detail: rawDetail,
+        isHeld: false,
+      };
+    }
+  }
+}
+
+export interface CallAgentReplyBudget {
+  used: number;
+  budget: number;
+  label: string;
+  exhausted: boolean;
+  ratio: number;
+}
+
+/**
+ * Formats an agent's per-stay reply budget (`replies_used / reply_budget`).
+ * Returns `null` when `reply_budget` is missing or non-positive.
+ */
+export function getCallAgentReplyBudget(
+  participant: Pick<CallParticipant, 'replies_used' | 'reply_budget'>,
+): CallAgentReplyBudget | null {
+  const rawUsed = participant.replies_used;
+  const rawBudget = participant.reply_budget;
+  if (rawBudget == null || !Number.isFinite(rawBudget) || rawBudget <= 0) {
+    return null;
+  }
+  const budget = Math.floor(rawBudget);
+  if (budget <= 0) return null;
+  const used =
+    rawUsed != null && Number.isFinite(rawUsed) && rawUsed > 0 ? Math.floor(rawUsed) : 0;
+  return {
+    used,
+    budget,
+    label: `${used} / ${budget} replies`,
+    exhausted: used >= budget,
+    ratio: Math.min(1, used / budget),
+  };
+}
+
+/**
+ * Formats a call cost bucket in USD. Preserves `$0.00` for zero/local usage and shows
+ * four decimals below one cent so small STT/TTS/router estimates stay distinguishable.
+ */
+export function formatCallCostUsd(usd: number | null | undefined): string {
+  if (usd == null || !Number.isFinite(usd) || usd <= 0) return '$0.00';
+  if (usd < 0.0001) return '<$0.0001';
+  if (usd < 0.01) return `$${usd.toFixed(4)}`;
+  return `$${usd.toFixed(2)}`;
+}
+
+/** Formats transcribed STT audio duration cleanly for compact usage tiles. */
+export function formatCallAudioDuration(ms: number | null | undefined): string {
+  if (ms == null || !Number.isFinite(ms) || ms <= 0) return '0s';
+  if (ms < 50) return '<0.1s';
+  if (ms < 60_000) return `${(ms / 1000).toFixed(1)}s`;
+  return formatElapsed(ms / 1000);
+}
+
+function formatCallCount(count: number | null | undefined): string {
+  if (count == null || !Number.isFinite(count) || count <= 0) return '0';
+  const safe = Math.round(count);
+  if (safe < 1000) return String(safe);
+  if (safe < 1_000_000) return `${(safe / 1000).toFixed(1).replace(/\.0$/, '')}k`;
+  return `${(safe / 1_000_000).toFixed(2).replace(/\.?0+$/, '')}M`;
+}
+
+export interface CallUsageBucket {
+  key: 'stt' | 'tts' | 'router' | 'agent';
+  label: string;
+  metric: string;
+  costUsd: number;
+  costLabel: string;
+}
+
+export interface CallUsageSummary {
+  totalCostUsd: number;
+  totalCostLabel: string;
+  buckets: CallUsageBucket[];
+}
+
+function safeNonNeg(value: number | null | undefined): number {
+  return typeof value === 'number' && Number.isFinite(value) && value > 0 ? value : 0;
+}
+
+/**
+ * Builds the four-bucket usage and cost summary directly from the hub's `call.usage` record.
+ * Never recomputes `total_cost_usd` client-side.
+ */
+export function getCallUsageSummary(usage: CallUsage | null | undefined): CallUsageSummary | null {
+  if (!usage) return null;
+  const sttCost = safeNonNeg(usage.stt_cost_usd);
+  const ttsCost = safeNonNeg(usage.tts_cost_usd);
+  const routerCost = safeNonNeg(usage.router_cost_usd);
+  const agentCost = safeNonNeg(usage.agent_cost_usd);
+  const totalCost = safeNonNeg(usage.total_cost_usd);
+  const turns = Math.round(safeNonNeg(usage.agent_turns));
+  const chars = Math.round(safeNonNeg(usage.tts_characters));
+
+  return {
+    totalCostUsd: totalCost,
+    totalCostLabel: formatCallCostUsd(totalCost),
+    buckets: [
+      {
+        key: 'stt',
+        label: 'STT audio',
+        metric: formatCallAudioDuration(usage.stt_audio_ms),
+        costUsd: sttCost,
+        costLabel: formatCallCostUsd(sttCost),
+      },
+      {
+        key: 'tts',
+        label: 'TTS speech',
+        metric: `${formatCallCount(chars)} ${chars === 1 ? 'char' : 'chars'}`,
+        costUsd: ttsCost,
+        costLabel: formatCallCostUsd(ttsCost),
+      },
+      {
+        key: 'router',
+        label: 'Router tokens',
+        metric: `${formatCallCount(usage.router_input_tokens)} in · ${formatCallCount(usage.router_output_tokens)} out`,
+        costUsd: routerCost,
+        costLabel: formatCallCostUsd(routerCost),
+      },
+      {
+        key: 'agent',
+        label: 'Agent turns',
+        metric: `${formatCallCount(turns)} ${turns === 1 ? 'turn' : 'turns'}`,
+        costUsd: agentCost,
+        costLabel: formatCallCostUsd(agentCost),
+      },
+    ],
+  };
 }

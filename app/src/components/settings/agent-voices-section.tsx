@@ -15,8 +15,11 @@ function errorText(err: unknown): string {
   return err instanceof Error ? err.message : 'Could not reach the hub';
 }
 
-/** Settings → Voice Calls: the voice each agent speaks with. Shown to the hub owner. */
-export function AgentVoicesSection() {
+/**
+ * Settings → Voice Calls: the voice each agent speaks with. Shown to the hub owner. The list is
+ * read again whenever `refreshOn` changes.
+ */
+export function AgentVoicesSection({ refreshOn }: { refreshOn: unknown }) {
   const { colors } = useAppTheme();
   const { api, showToast } = useBridgeStore();
   const [data, setData] = useState<AgentVoices | null>(null);
@@ -36,7 +39,7 @@ export function AgentVoicesSection() {
 
   useEffect(() => {
     void load();
-  }, [load]);
+  }, [load, refreshOn]);
 
   const choose = async (agentId: string, voiceId: string | null) => {
     setSaving(true);

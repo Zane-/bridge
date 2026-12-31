@@ -82,6 +82,7 @@ export function CallScreen({ callId }: { callId: string }) {
     joinCall,
     leaveCall,
     endCall,
+    interruptCall,
   } = useVoiceStore();
   const { lines, updatedAtByKey, activeAudioSpeakers } = useVoiceCaptions(callId);
 
@@ -195,6 +196,15 @@ export function CallScreen({ callId }: { callId: string }) {
       showToast('Left call — undecided proposals stay available', 'info');
     } catch (err) {
       showToast(err instanceof Error ? err.message : 'Could not leave call', 'danger');
+    }
+  };
+
+  const handleInterrupt = async () => {
+    if (!call) return;
+    try {
+      await interruptCall(call.id);
+    } catch (err) {
+      showToast(err instanceof Error ? err.message : 'Could not cut off the agent', 'danger');
     }
   };
 
@@ -518,7 +528,7 @@ export function CallScreen({ callId }: { callId: string }) {
             micMode={micMode}
             micMuted={effectiveMicMuted}
             pttHeld={pttHeld}
-            hasActiveSpeaker={Boolean(activeSpeaker?.kind === 'agent')}
+            hasActiveSpeaker={Boolean(call.speaking) || activeSpeaker?.kind === 'agent'}
             disclosureOpen={disclosureOpen}
             busy={busyCallId === call.id}
             onToggleMode={() => setMicMode(micMode === 'open' ? 'ptt' : 'open')}
@@ -526,6 +536,7 @@ export function CallScreen({ callId }: { callId: string }) {
             onPttChange={setPttHeld}
             onToggleDisclosure={() => setDisclosureOpen(!disclosureOpen)}
             onLeave={() => void handleLeave()}
+            onInterrupt={() => void handleInterrupt()}
           />
         </View>
 

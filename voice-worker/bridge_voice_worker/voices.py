@@ -27,6 +27,8 @@ def voices_for_language(available: Iterable[str], lang: str, default_voice: str)
     else:
         first = {"es": "e", "fr": "f", "hi": "h", "it": "i", "ja": "j", "pt": "p", "zh": "z", "cmn": "z"}
         prefixes = (first.get(code.split("-")[0], default_voice[:1]),)
+    # Read once: ``available`` may be an iterator, and each prefix goes through it.
+    available = list(available)
     ordered: list[str] = []
     for prefix in prefixes:
         of_prefix = [v for v in available if v[:1] == prefix and v != default_voice]

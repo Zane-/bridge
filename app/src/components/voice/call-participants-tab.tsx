@@ -8,8 +8,10 @@ import {
   getCallAgentStateDisplay,
   getCallHealthSummary,
   isAudioSpeakerActive,
+  isCallParticipantPresent,
   type VoiceIdentity,
 } from '@/lib/voice';
+import { FLOOR_STATE_DISPLAY, getAgentFloorState } from '@/lib/voice-hands';
 import { useBridgeStore } from '@/state/bridge-store';
 import { useVoiceStore } from '@/state/voice-store';
 import { radius, spacing, typography, useAppTheme } from '@/theme';
@@ -36,6 +38,7 @@ export function CallParticipantsTab({
     audioError,
     inviteAgent,
     removeAgent,
+    callOnAgent,
     micMode,
     micMuted,
     pttHeld,
@@ -49,7 +52,19 @@ export function CallParticipantsTab({
   const [inviteOpen, setInviteOpen] = useState(false);
   const [busyHandle, setBusyHandle] = useState<string | null>(null);
 
+  const handleAsk = async (agentId: string) => {
+    setBusyHandle(agentId);
+    try {
+      await callOnAgent(call.id, agentId);
+    } catch (err) {
+      showToast(err instanceof Error ? err.message : 'Could not ask the agent', 'danger');
+    } finally {
+      setBusyHandle(null);
+    }
+  };
+
   const isCallActive = call.ended_at === null;
+  const inCall = isCallParticipantPresent(call, caller?.agent_id ?? '', 'human');
   const isOwner = caller?.role === 'admin';
   const health = getCallHealthSummary(call);
 
@@ -343,13 +358,20 @@ export function CallParticipantsTab({
                   : stateDisplay?.tone === 'warning'
                     ? colors.warning
                     : colors.textSecondary;
+              const floorState = getAgentFloorState(call, agent.handle, isSpeaking);
               const primaryBadge = !present
                 ? { label: isCallActive ? 'Removed' : 'Left', tone: 'muted' as const }
-                : isSpeaking && !stateDisplay?.isHeld
-                  ? { label: 'Speaking', tone: 'accent' as const }
-                  : stateDisplay
-                    ? { label: stateDisplay.label, tone: stateDisplay.tone }
+                : stateDisplay?.isHeld
+                  ? { label: stateDisplay.label, tone: stateDisplay.tone }
+                  : isCallActive
+                    ? FLOOR_STATE_DISPLAY[floorState]
                     : { label: 'In call', tone: 'neutral' as const };
+              const canAsk =
+                isCallActive &&
+                present &&
+                inCall &&
+                !stateDisplay?.isHeld &&
+                (floorState === 'listening' || floorState === 'hand_up');
               const showSecondaryStateBadge = !present && Boolean(stateDisplay?.isHeld);
               const budgetBarColor = replyBudget?.exhausted
                 ? colors.danger
@@ -423,6 +445,30 @@ export function CallParticipantsTab({
                         ) : null}
                       </View>
                     </View>
+
+                    {canAsk ? (
+                      <Pressable
+                        accessibilityRole="button"
+                        accessibilityLabel={`${floorState === 'hand_up' ? 'Call on' : 'Ask'} ${agent.handle}`}
+                        disabled={busyHandle === agent.handle}
+                        onPress={() => void handleAsk(agent.handle)}
+                        style={({ pressed }) => ({
+                          paddingHorizontal: spacing.sm + 2,
+                          paddingVertical: 5,
+                          borderRadius: radius.sm,
+                          backgroundColor: colors.accentSoft,
+                          borderWidth: 1,
+                          borderColor: colors.accentBorder,
+                          opacity: busyHandle === agent.handle ? 0.55 : pressed ? 0.78 : 1,
+                        })}
+                      >
+                        <Text
+                          style={[typography.caption, { color: colors.accent, fontWeight: '700' }]}
+                        >
+                          {floorState === 'hand_up' ? 'Call on' : 'Ask'}
+                        </Text>
+                      </Pressable>
+                    ) : null}
 
                     {isOwner && isCallActive && present ? (
                       <Pressable

@@ -9,16 +9,17 @@ use std::time::Duration;
 
 use anyhow::{Context, Result};
 use bridge_core::{
-    AUTOPILOT_EXTERNAL_REF_PREFIX, AUTOPILOT_WORK_EXTERNAL_REF_PREFIX, AgentRole, ApprovalFilter,
-    ApprovalKind, ApprovalOptionInput, ApprovalState, AutopilotAction, AutopilotTrigger,
-    ClaimDispatch, ClaimItem, CompleteDispatchRun, CreateApproval, CreateAutopilotRule,
-    CreateInvite, CreateItem, CreateMilestone, DispatchRunState, HandoutState, ItemKind,
-    ItemStatus, MAX_AUTO_DRIVE_FINISHED_ATTEMPTS, MILESTONE_HUMAN_CHECK_ACTION_KIND,
+    AUTOPILOT_EXTERNAL_REF_PREFIX, AUTOPILOT_WORK_EXTERNAL_REF_PREFIX, AcceptanceCriterion,
+    AgentRole, ApprovalFilter, ApprovalKind, ApprovalOptionInput, ApprovalState, AutopilotAction,
+    AutopilotTrigger, ClaimDispatch, ClaimItem, CompleteDispatchRun, CreateApproval,
+    CreateAutopilotRule, CreateInvite, CreateItem, CreateMilestone, DispatchRunState, HandoutState,
+    ItemKind, ItemStatus, MAX_AUTO_DRIVE_FINISHED_ATTEMPTS, MILESTONE_HUMAN_CHECK_ACTION_KIND,
     MILESTONE_HUMAN_CHECK_PAUSE_OPTION, MILESTONE_HUMAN_CHECK_RESUME_OPTION, MemberRole,
     MessageSource, MilestoneStatus, Origin, PermissionProfile, PostMessage, Priority,
     ProjectDispatchSettingsPatch, ReadMessagesFilter, RedeemInvite, RegisterAgent, ReleaseItem,
     ReviewVerdict, SYSTEM_AUTHOR_ID, SessionState, StallKind, StalledItem, SubmitReview,
     UpdateItem, UpdateMilestone, UpsertProject, WORK_QUEUE_EXTERNAL_REF_PREFIX, WorkItem,
+    ac_open_on_merge_children_external_ref, ac_open_on_merge_pr_external_ref,
     milestone_auto_drive_shift_id,
 };
 use bridge_dispatch::{DispatchConfig, is_bridge_system_work_wakeup};
@@ -3066,5 +3067,370 @@ async fn milestone_human_check_defangs_mentions_and_ignores_forged_cards() -> Re
         Vec::<String>::new(),
         "untrusted @mentions in title/external_id must be defanged before posting"
     );
+    Ok(())
+}
+
+#[tokio::test]
+async fn ac_open_on_merge_suppresses_pr_stalls_watches_followup_pr_and_surfaces_in_needs_you()
+-> Result<()> {
+    let server = TestServer::spawn(AuthConfig::default(), vec![]).await?;
+    seed_project(&server, "alpha", Some("acme/alpha")).await?;
+    register_agent(&server, "ada", "claude-sonnet-4").await?;
+    register_agent(&server, "gemi", "gemini-3-pro").await?;
+    let cfg = dispatch_config_for_alpha(true);
+
+    let m = server
+        .store
+        .create_milestone(CreateMilestone {
+            project_slug: "alpha".to_string(),
+            title: "Live QA Verification".to_string(),
+            description: String::new(),
+            status: Some(MilestoneStatus::Active),
+            target_date: None,
+            sort_order: Some(1),
+            auto_drive: true,
+            created_by: "owner".to_string(),
+        })
+        .await?;
+
+    // Task kept open in `in_progress` after PR #264 merged because live-QA ACs are unchecked.
+    let mut task_in = new_item("alpha", "Wire live audio calls", ItemKind::Task);
+    task_in.external_id = Some("1d".to_string());
+    task_in.status = Some(ItemStatus::InProgress);
+    task_in.author_id = "gemi".to_string();
+    task_in.author_model = Some("gemini-3-pro".to_string());
+    task_in.pr_number = Some(264);
+    task_in.head_sha = Some(SHA_A.to_string());
+    task_in.checks_status = Some("green".to_string());
+    task_in.milestone_id = Some(m.id.clone());
+    task_in.acceptance_criteria = vec![AcceptanceCriterion {
+        id: "ac-qa-1".to_string(),
+        text: "Verify live audio in browser".to_string(),
+        done: false,
+        proof: None,
+    }];
+    let task = server.store.create_item(task_in).await?;
+
+    // Cross-model approval on the already-merged PR #264 head SHA.
+    server
+        .store
+        .submit_review(SubmitReview {
+            item_id: task.id.clone(),
+            reviewer_id: "ada".to_string(),
+            reviewer_model: Some("claude-sonnet-4".to_string()),
+            head_sha: SHA_A.to_string(),
+            verdict: ReviewVerdict::Approved,
+            summary: "LGTM".to_string(),
+            findings: vec![],
+            github_comment_url: None,
+            from_github_sync: false,
+        })
+        .await?;
+
+    // Hub records `ac-open-on-merge:<item>:pr:264` when GitHub sync sees PR #264 merged.
+    server
+        .store
+        .post_message(PostMessage {
+            project_slug: "alpha".to_string(),
+            channel: format!("item:{}", task.id),
+            author_id: SYSTEM_AUTHOR_ID.to_string(),
+            author_display: Some("Bridge".to_string()),
+            author_role: Some(AgentRole::Agent),
+            body: "[Open ACs Remaining] PR #264 merged, leaving task open for unchecked ACs."
+                .to_string(),
+            mentions: vec![],
+            source: MessageSource::System,
+            external_ref: Some(ac_open_on_merge_pr_external_ref(&task.id, 264)),
+        })
+        .await?;
+
+    // (1) AC #1: No PR stalls (`ApprovedUnmerged`, `AwaitingReview`, etc.) and 0 watchdog wakeups!
+    let t_50m = Timestamp::now().checked_add(50.minutes())?;
+    let stalled = detect_stalled_items(server.store.as_ref(), Some("alpha"), t_50m).await?;
+    assert!(
+        !stalled.iter().any(|s| s.item_id == task.id),
+        "merged PR kept open for unchecked ACs must not trigger PR stalls: {stalled:?}"
+    );
+    assert_eq!(
+        run_stall_watchdog_pass(server.store.as_ref(), t_50m).await?,
+        0
+    );
+
+    // (2) Fix D synergy: auto-drive recognizes PR #264 merged and surfaces unchecked ACs in Needs You.
+    assert_eq!(
+        run_queue_pass(server.store.as_ref(), Some(&cfg), Timestamp::now()).await?,
+        0
+    );
+    let cards = server
+        .store
+        .list_approvals_with_kind(
+            ApprovalFilter {
+                project_slug: Some("alpha".to_string()),
+                state: Some(ApprovalState::Pending),
+                ..ApprovalFilter::default()
+            },
+            Some(ApprovalKind::Decision),
+        )
+        .await?;
+    assert_eq!(cards.len(), 1);
+    assert_eq!(cards[0].action_kind, MILESTONE_HUMAN_CHECK_ACTION_KIND);
+    assert!(
+        cards[0]
+            .details
+            .contains("(PR merged — unchecked acceptance criteria)"),
+        "expected merged-PR AC note in Needs You card: {}",
+        cards[0].details
+    );
+
+    // (3) AC #2: A later open follow-up PR #290 on the SAME task IS watched normally!
+    server
+        .store
+        .update_item(
+            &task.id,
+            UpdateItem {
+                pr_number: Some(290),
+                head_sha: Some(SHA_B.to_string()),
+                checks_status: Some("green".to_string()),
+                ..UpdateItem::default()
+            },
+        )
+        .await?;
+    server
+        .store
+        .submit_review(SubmitReview {
+            item_id: task.id.clone(),
+            reviewer_id: "ada".to_string(),
+            reviewer_model: Some("claude-sonnet-4".to_string()),
+            head_sha: SHA_B.to_string(),
+            verdict: ReviewVerdict::Approved,
+            summary: "Follow-up LGTM".to_string(),
+            findings: vec![],
+            github_comment_url: None,
+            from_github_sync: false,
+        })
+        .await?;
+
+    let stalled_followup =
+        detect_stalled_items(server.store.as_ref(), Some("alpha"), t_50m).await?;
+    assert!(
+        stalled_followup.iter().any(|s| {
+            s.item_id == task.id
+                && s.kind == StallKind::ApprovedUnmerged
+                && s.pr_number == Some(290)
+        }),
+        "follow-up open PR #290 on same task must still be watched: {stalled_followup:?}"
+    );
+    assert_eq!(
+        run_stall_watchdog_pass(server.store.as_ref(), t_50m).await?,
+        1
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn ac_open_on_merge_children_not_reclaimed_and_surfaces_in_needs_you() -> Result<()> {
+    let server = TestServer::spawn(AuthConfig::default(), vec![]).await?;
+    seed_project(&server, "alpha", Some("acme/alpha")).await?;
+    register_agent(&server, "ada", "claude-sonnet-4").await?;
+    register_agent(&server, "gemi", "gemini-3-pro").await?;
+    let cfg = dispatch_config_for_alpha(true);
+
+    let ms = server
+        .store
+        .create_milestone(CreateMilestone {
+            project_slug: "alpha".to_string(),
+            title: "v1.0".to_string(),
+            description: String::new(),
+            status: Some(MilestoneStatus::Active),
+            target_date: None,
+            sort_order: Some(1),
+            auto_drive: true,
+            created_by: "owner".to_string(),
+        })
+        .await?;
+
+    // Unassigned `in_progress` parent task whose children resolved while ACs remain unchecked.
+    let mut parent_in = new_item(
+        "alpha",
+        "Parent task with merged children and manual QA",
+        ItemKind::Task,
+    );
+    parent_in.status = Some(ItemStatus::InProgress);
+    parent_in.milestone_id = Some(ms.id.clone());
+    parent_in.acceptance_criteria = vec![AcceptanceCriterion {
+        id: "ac-child-qa".to_string(),
+        text: "Verify end-to-end on device".to_string(),
+        done: false,
+        proof: None,
+    }];
+    let parent = server.store.create_item(parent_in).await?;
+    server
+        .store
+        .post_message(PostMessage {
+            project_slug: "alpha".to_string(),
+            channel: format!("item:{}", parent.id),
+            author_id: SYSTEM_AUTHOR_ID.to_string(),
+            author_display: Some("Bridge".to_string()),
+            author_role: Some(AgentRole::Agent),
+            body: "[Open ACs Remaining] All child items resolved; leaving parent open for ACs."
+                .to_string(),
+            mentions: vec![],
+            source: MessageSource::System,
+            external_ref: Some(ac_open_on_merge_children_external_ref(&parent.id)),
+        })
+        .await?;
+
+    // Must NOT be reclaimed to `ready` or re-handed out, and MUST surface in Needs You.
+    assert_eq!(
+        run_queue_pass(server.store.as_ref(), Some(&cfg), Timestamp::now()).await?,
+        0
+    );
+    let refreshed_parent = server
+        .store
+        .get_item(&parent.id)
+        .await?
+        .context("parent task missing")?;
+    assert_eq!(
+        refreshed_parent.status,
+        ItemStatus::InProgress,
+        "parent with ac-open-on-merge:children must not be reclaimed back to ready"
+    );
+    assert!(refreshed_parent.assignee_id.is_none());
+
+    let cards = server
+        .store
+        .list_approvals_with_kind(
+            ApprovalFilter {
+                project_slug: Some("alpha".to_string()),
+                state: Some(ApprovalState::Pending),
+                ..ApprovalFilter::default()
+            },
+            Some(ApprovalKind::Decision),
+        )
+        .await?;
+    assert_eq!(cards.len(), 1);
+    assert_eq!(cards[0].action_kind, MILESTONE_HUMAN_CHECK_ACTION_KIND);
+    assert!(cards[0].details.contains(&parent.title));
+    Ok(())
+}
+
+#[tokio::test]
+async fn open_followup_child_pr_suppresses_needs_you_until_merged() -> Result<()> {
+    let server = TestServer::spawn(AuthConfig::default(), vec![]).await?;
+    seed_project(&server, "alpha", Some("acme/alpha")).await?;
+    register_agent(&server, "ada", "claude-sonnet-4").await?;
+    register_agent(&server, "gemi", "gemini-3-pro").await?;
+    let cfg = dispatch_config_for_alpha(true);
+
+    let ms = server
+        .store
+        .create_milestone(CreateMilestone {
+            project_slug: "alpha".to_string(),
+            title: "v2.0".to_string(),
+            description: String::new(),
+            status: Some(MilestoneStatus::Active),
+            target_date: None,
+            sort_order: Some(1),
+            auto_drive: true,
+            created_by: "owner".to_string(),
+        })
+        .await?;
+
+    let mut task_in = new_item(
+        "alpha",
+        "Task with merged PR and follow-up child PR",
+        ItemKind::Task,
+    );
+    task_in.status = Some(ItemStatus::InProgress);
+    task_in.milestone_id = Some(ms.id.clone());
+    task_in.branch = Some("feat/first-pr".to_string());
+    task_in.pr_number = Some(264);
+    task_in.head_sha = Some(SHA_A.to_string());
+    task_in.acceptance_criteria = vec![AcceptanceCriterion {
+        id: "ac-qa-followup".to_string(),
+        text: "Live QA verification".to_string(),
+        done: false,
+        proof: None,
+    }];
+    let task = server.store.create_item(task_in).await?;
+    server
+        .store
+        .post_message(PostMessage {
+            project_slug: "alpha".to_string(),
+            channel: format!("item:{}", task.id),
+            author_id: SYSTEM_AUTHOR_ID.to_string(),
+            author_display: Some("Bridge".to_string()),
+            author_role: Some(AgentRole::Agent),
+            body: "[Open ACs Remaining] PR #264 merged.".to_string(),
+            mentions: vec![],
+            source: MessageSource::System,
+            external_ref: Some(ac_open_on_merge_pr_external_ref(&task.id, 264)),
+        })
+        .await?;
+
+    // Follow-up child PR created with `parent_id = Some(task.id)` and `milestone_id = None`
+    // (matching `bridge_pr_create`) must suppress Needs You while open.
+    let mut child_in = new_item("alpha", "Follow-up child PR #291", ItemKind::Pr);
+    child_in.status = Some(ItemStatus::InReview);
+    child_in.parent_id = Some(task.id.clone());
+    child_in.milestone_id = None;
+    child_in.branch = Some("feat/followup-pr".to_string());
+    child_in.pr_number = Some(291);
+    child_in.head_sha = Some(SHA_B.to_string());
+    let child_pr = server.store.create_item(child_in).await?;
+
+    assert_eq!(
+        run_queue_pass(server.store.as_ref(), Some(&cfg), Timestamp::now()).await?,
+        0
+    );
+    let cards_while_open = server
+        .store
+        .list_approvals_with_kind(
+            ApprovalFilter {
+                project_slug: Some("alpha".to_string()),
+                state: Some(ApprovalState::Pending),
+                ..ApprovalFilter::default()
+            },
+            Some(ApprovalKind::Decision),
+        )
+        .await?;
+    assert!(
+        cards_while_open.is_empty(),
+        "open follow-up child PR must suppress Needs You: {cards_while_open:?}"
+    );
+
+    // Once the follow-up child PR merges, remaining unchecked ACs surface in Needs You.
+    server
+        .store
+        .update_item(
+            &child_pr.id,
+            UpdateItem {
+                status: Some(ItemStatus::Merged),
+                from_github_sync: true,
+                ..UpdateItem::default()
+            },
+        )
+        .await?;
+    assert_eq!(
+        run_queue_pass(server.store.as_ref(), Some(&cfg), Timestamp::now()).await?,
+        0
+    );
+    let cards_after_merge = server
+        .store
+        .list_approvals_with_kind(
+            ApprovalFilter {
+                project_slug: Some("alpha".to_string()),
+                state: Some(ApprovalState::Pending),
+                ..ApprovalFilter::default()
+            },
+            Some(ApprovalKind::Decision),
+        )
+        .await?;
+    assert_eq!(cards_after_merge.len(), 1);
+    assert_eq!(
+        cards_after_merge[0].action_kind,
+        MILESTONE_HUMAN_CHECK_ACTION_KIND
+    );
+    assert!(cards_after_merge[0].details.contains(&task.title));
     Ok(())
 }

@@ -551,6 +551,50 @@ impl BridgeStore for SqliteStore {
         .await
     }
 
+    async fn record_worker_call_usage(
+        &self,
+        call_id: &str,
+        usage: bridge_core::WorkerCallUsage,
+    ) -> BridgeResult<Call> {
+        let (id, this) = (call_id.to_string(), self.clone());
+        self.with_conn(move |conn| {
+            let (call, changed) = calls::record_worker_usage(conn, &id, &usage)?;
+            Ok(this.show_call(call, changed))
+        })
+        .await
+    }
+
+    async fn record_agent_call_usage(
+        &self,
+        call_id: &str,
+        agent_id: &str,
+        usage: bridge_core::AgentCallUsage,
+    ) -> BridgeResult<Call> {
+        let (id, agent, this) = (call_id.to_string(), agent_id.to_string(), self.clone());
+        self.with_conn(move |conn| {
+            let (call, changed) = calls::record_agent_usage(conn, &id, &agent, &usage)?;
+            Ok(this.show_call(call, changed))
+        })
+        .await
+    }
+
+    async fn set_call_agent_state(
+        &self,
+        call_id: &str,
+        agent_id: &str,
+        state: bridge_core::CallAgentState,
+        detail: Option<&str>,
+    ) -> BridgeResult<Call> {
+        let (id, agent, this) = (call_id.to_string(), agent_id.to_string(), self.clone());
+        let detail = detail.map(ToString::to_string);
+        self.with_conn(move |conn| {
+            let (call, changed) =
+                calls::set_agent_state(conn, &id, &agent, state, detail.as_deref())?;
+            Ok(this.show_call(call, changed))
+        })
+        .await
+    }
+
     async fn add_call_proposal(
         &self,
         call_id: &str,

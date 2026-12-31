@@ -8,8 +8,8 @@ use axum::extract::{Extension, Path, Query, State};
 use axum::http::{HeaderMap, StatusCode};
 use axum::routing::{delete, get, post};
 use bridge_core::{
-    BridgeError, Call, CallLine, DISPATCHED_SESSION_HEADER, ParticipantKind, Speech,
-    request_by_person,
+    AgentCallUsage, BridgeError, Call, CallAgentState, CallLine, DISPATCHED_SESSION_HEADER,
+    ParticipantKind, Speech, UsdCost, request_by_person,
 };
 use bridge_mcp::McpCaller;
 use serde::{Deserialize, Serialize};
@@ -47,6 +47,8 @@ pub fn routes() -> Router<AppState> {
         .route("/api/calls/{id}/agents/{agent_id}", delete(remove_agent))
         .route("/api/calls/{id}/session", post(start_session))
         .route("/api/calls/{id}/speech", post(say))
+        .route("/api/calls/{id}/usage", post(agent_usage))
+        .route("/api/calls/{id}/agent-state", post(agent_state))
 }
 
 pub(super) fn voice(state: &AppState) -> ApiResult<&Arc<VoiceRuntime>> {
@@ -406,4 +408,79 @@ async fn say(
         .request_speech(&id, &caller.agent_id, &body.text)
         .await?;
     Ok((StatusCode::ACCEPTED, Json(speech)))
+}
+
+fn parse_non_negative_usd(field: &str, value: Option<f64>) -> ApiResult<Option<UsdCost>> {
+    match value {
+        None => Ok(None),
+        Some(usd) if usd.is_finite() && (0.0..=1.0e9).contains(&usd) => {
+            Ok(Some(UsdCost::from_usd(usd)))
+        }
+        Some(_) => Err(ApiError::bad_request(format!(
+            "{field} must be a finite non-negative number"
+        ))),
+    }
+}
+
+#[derive(Debug, Deserialize)]
+struct AgentUsageRequest {
+    session_id: String,
+    session_cost_usd: Option<f64>,
+    #[serde(default)]
+    replies_used: u32,
+    #[serde(default)]
+    reply_budget: u32,
+}
+
+/// `POST /api/calls/{id}/usage`: records an invited agent's CLI session running-cost delta and
+/// stay reply count.
+async fn agent_usage(
+    State(state): State<AppState>,
+    caller_ext: Option<Extension<McpCaller>>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+    Json(body): Json<AgentUsageRequest>,
+) -> ApiResult<Json<Call>> {
+    voice(&state)?;
+    let caller = runner(caller_ext, &headers)?;
+    let session_cost_usd = parse_non_negative_usd("session_cost_usd", body.session_cost_usd)?;
+    let call = state
+        .store
+        .record_agent_call_usage(
+            &id,
+            &caller.agent_id,
+            AgentCallUsage {
+                session_id: body.session_id,
+                session_cost_usd,
+                replies_used: body.replies_used,
+                reply_budget: body.reply_budget,
+            },
+        )
+        .await?;
+    Ok(Json(call))
+}
+
+#[derive(Debug, Deserialize)]
+struct AgentStateRequest {
+    state: CallAgentState,
+    #[serde(default)]
+    detail: Option<String>,
+}
+
+/// `POST /api/calls/{id}/agent-state`: updates an invited agent's availability in a running call
+/// (active, paused, usage limit, daily cap, or turn budget).
+async fn agent_state(
+    State(state): State<AppState>,
+    caller_ext: Option<Extension<McpCaller>>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+    Json(body): Json<AgentStateRequest>,
+) -> ApiResult<Json<Call>> {
+    voice(&state)?;
+    let caller = runner(caller_ext, &headers)?;
+    let call = state
+        .store
+        .set_call_agent_state(&id, &caller.agent_id, body.state, body.detail.as_deref())
+        .await?;
+    Ok(Json(call))
 }

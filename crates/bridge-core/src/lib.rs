@@ -236,11 +236,13 @@ pub use verify::{
     VerificationState, VerifySuite, is_full_commit_sha, normalize_verify_suites, tail_utf8,
 };
 pub use voice::{
-    Call, CallHealth, CallLine, CallParticipant, CallProposal, HeardLine, LATE_LINE_SECS,
-    MAX_CALL_LINE_CHARS, MAX_CALL_TITLE_CHARS, MAX_OPEN_PROPOSALS, MAX_PROPOSAL_DESCRIPTION_CHARS,
-    MAX_PROPOSAL_FEEDBACK_CHARS, MAX_PROPOSAL_TITLE_CHARS, MAX_UTTERANCE_ID_CHARS, NewProposal,
-    ParticipantKind, ProposalChange, ProposalKind, ProposalState, ServiceHealth, Speech,
-    SpeechCommand, SpeechReport, SpeechState, VendorStatus,
+    AgentCallUsage, CALL_SESSION_TOOLS, Call, CallAgentState, CallHealth, CallLine,
+    CallParticipant, CallProposal, CallUsage, HeardLine, LATE_LINE_SECS, MAX_CALL_AGENT_REPLIES,
+    MAX_CALL_LINE_CHARS, MAX_CALL_STATE_DETAIL_CHARS, MAX_CALL_TITLE_CHARS, MAX_OPEN_PROPOSALS,
+    MAX_PROPOSAL_DESCRIPTION_CHARS, MAX_PROPOSAL_FEEDBACK_CHARS, MAX_PROPOSAL_TITLE_CHARS,
+    MAX_UTTERANCE_ID_CHARS, MAX_WORKER_USAGE_AUDIO_MS, NewProposal, ParticipantKind,
+    ProposalChange, ProposalKind, ProposalState, ServiceHealth, Speech, SpeechCommand,
+    SpeechReport, SpeechState, VendorStatus, WorkerCallUsage, WorkerUsageKind,
 };
 pub use work_queue::{
     CloseHandout, HandOutTask, HandoutState, MILESTONE_AUTO_DRIVE_SHIFT_PREFIX,

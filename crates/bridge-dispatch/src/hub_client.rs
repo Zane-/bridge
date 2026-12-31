@@ -6,11 +6,12 @@ use std::time::Duration;
 use anyhow::{Context, Result};
 use bridge_core::{
     ActiveWaiter, AgentDispatchSettings, ApprovalKind, ApprovalOptionInput, ApprovalRequest, Call,
-    CallLine, ClaimDispatch, ClaimDispatchOutcome, CompleteDispatchRun, DispatchControl,
-    DispatchRun, DispatchRunState, ForumThread, HubEvent, MemoryRecallResponse, Message,
-    MessageSource, NotStartedReason, Project, ProjectDispatchSettings, ProjectSkill,
-    ProjectSkillsResponse, RunEventInput, SessionRoute, SessionState, SkillMode, SubagentTask,
-    TypingIndicator, UpdateDispatchRunWorkspace,
+    CallAgentState, CallLine, CallProposal, ClaimDispatch, ClaimDispatchOutcome,
+    CompleteDispatchRun, DispatchControl, DispatchRun, DispatchRunState, ForumThread, HubEvent,
+    MemoryRecallResponse, Message, MessageSource, NotStartedReason, Project,
+    ProjectDispatchSettings, ProjectSkill, ProjectSkillsResponse, ProposalKind, RunEventInput,
+    SessionRoute, SessionState, SkillMode, SubagentTask, TypingIndicator,
+    UpdateDispatchRunWorkspace,
 };
 use jiff::Timestamp;
 use reqwest::header::HeaderValue;
@@ -1190,6 +1191,147 @@ impl HubClient {
             .context("POST /api/calls/{id}/speech")?;
         ensure_ok(resp, "POST /api/calls/{id}/speech").await?;
         Ok(())
+    }
+
+    /// Reports an invited agent's CLI session running cost and reply count for a call.
+    ///
+    /// # Errors
+    /// Returns an error on HTTP failure or non-2xx status.
+    pub async fn record_call_agent_usage(
+        &self,
+        call_id: &str,
+        session_id: &str,
+        session_cost_usd: Option<f64>,
+        replies_used: u32,
+        reply_budget: u32,
+    ) -> Result<()> {
+        let resp = self
+            .http
+            .post(format!("{}/api/calls/{call_id}/usage", self.base_url))
+            .bearer_auth(&self.token)
+            .json(&json!({
+                "session_id": session_id,
+                "session_cost_usd": session_cost_usd,
+                "replies_used": replies_used,
+                "reply_budget": reply_budget,
+            }))
+            .timeout(Duration::from_secs(15))
+            .send()
+            .await
+            .context("POST /api/calls/{id}/usage")?;
+        ensure_ok(resp, "POST /api/calls/{id}/usage").await?;
+        Ok(())
+    }
+
+    /// Reports an invited agent's live availability state in a running call.
+    ///
+    /// # Errors
+    /// Returns an error on HTTP failure or non-2xx status.
+    pub async fn set_call_agent_state(
+        &self,
+        call_id: &str,
+        state: CallAgentState,
+        detail: Option<&str>,
+    ) -> Result<()> {
+        let resp = self
+            .http
+            .post(format!("{}/api/calls/{call_id}/agent-state", self.base_url))
+            .bearer_auth(&self.token)
+            .json(&json!({ "state": state, "detail": detail }))
+            .timeout(Duration::from_secs(15))
+            .send()
+            .await
+            .context("POST /api/calls/{id}/agent-state")?;
+        ensure_ok(resp, "POST /api/calls/{id}/agent-state").await?;
+        Ok(())
+    }
+
+    /// Lists proposals in a call.
+    ///
+    /// # Errors
+    /// Returns an error on HTTP failure or non-2xx status.
+    pub async fn call_proposals(&self, call_id: &str) -> Result<Vec<CallProposal>> {
+        let resp = self
+            .http
+            .get(format!("{}/api/calls/{call_id}/proposals", self.base_url))
+            .bearer_auth(&self.token)
+            .timeout(Duration::from_secs(15))
+            .send()
+            .await
+            .context("GET /api/calls/{id}/proposals")?;
+        ensure_ok(resp, "GET /api/calls/{id}/proposals")
+            .await?
+            .json()
+            .await
+            .context("decode call proposals")
+    }
+
+    /// Submits a new task or bug proposal on behalf of the invited agent.
+    ///
+    /// # Errors
+    /// Returns an error on HTTP failure or non-2xx status.
+    pub async fn propose_in_call(
+        &self,
+        call_id: &str,
+        kind: ProposalKind,
+        title: &str,
+        description: &str,
+    ) -> Result<CallProposal> {
+        let resp = self
+            .http
+            .post(format!("{}/api/calls/{call_id}/proposals", self.base_url))
+            .bearer_auth(&self.token)
+            .json(&json!({
+                "kind": kind,
+                "title": title,
+                "description": description,
+            }))
+            .timeout(Duration::from_secs(15))
+            .send()
+            .await
+            .context("POST /api/calls/{id}/proposals")?;
+        ensure_ok(resp, "POST /api/calls/{id}/proposals")
+            .await?
+            .json()
+            .await
+            .context("decode created call proposal")
+    }
+
+    /// Posts a revised version of an existing proposal belonging to the invited agent.
+    ///
+    /// # Errors
+    /// Returns an error on HTTP failure or non-2xx status.
+    pub async fn revise_call_proposal(
+        &self,
+        call_id: &str,
+        proposal_id: &str,
+        version: i64,
+        kind: Option<ProposalKind>,
+        title: Option<&str>,
+        description: Option<&str>,
+    ) -> Result<CallProposal> {
+        let resp = self
+            .http
+            .post(format!(
+                "{}/api/calls/{call_id}/proposals/{proposal_id}/revise",
+                self.base_url
+            ))
+            .bearer_auth(&self.token)
+            .json(&json!({
+                "version": version,
+                "kind": kind,
+                "title": title,
+                "description": description,
+            }))
+            .timeout(Duration::from_secs(15))
+            .send()
+            .await
+            .context("POST /api/calls/{id}/proposals/{proposal_id}/revise")?;
+        ensure_ok(resp, "POST /api/calls/{id}/proposals/{proposal_id}/revise")
+            .await?
+            .json()
+            .await
+            .context("decode revised call proposal")
     }
 
     /// Streams live [`HubEvent`] notifications from `GET /api/events` into `tx` until the stream

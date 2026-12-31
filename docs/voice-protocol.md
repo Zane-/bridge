@@ -87,38 +87,50 @@ second device disconnects the first, because both use one identity.
 
 Live updates arrive on `GET /api/events` as `call_updated`, carrying the whole call.
 
-## Agents in a call (2a, partly built)
+## Agents in a call (2a)
 
-Built: inviting an agent, the credential its session uses, and the dispatcher running that session
-for Claude Code agents. Not built: Antigravity sessions, call cost, proposals and feedback from the
-session, stopping a reply that is being written when a person talks over it, and remote members'
-runners.
+Built: inviting an agent, the read-only single-project call credential, Claude Code and
+Antigravity (`agy acp`) dispatcher call sessions, speech sanitization, structured proposal
+directives, call usage/cost recording, per-stay reply budgets, and agent availability status.
+Not built: stopping a reply that is being written when a person talks over it (2b), and remote
+members' runners.
 
 | Route | Who | Returns |
 |---|---|---|
 | `POST /api/calls/{id}/agents` `{agent_id}` | the hub owner, signed in as a person | the call |
 | `DELETE /api/calls/{id}/agents/{agent_id}` | the hub owner, signed in as a person | the call |
 | `POST /api/calls/{id}/session` | an invited agent's runner, with that agent's token | `{ call_id, project_slug, token }` |
-| `POST /api/calls/{id}/speech` `{text}` | an invited agent's runner, with that agent's token | `202` and the speech sent to the worker |
+| `POST /api/calls/{id}/speech` `{text}` | an invited agent's runner, with that agent's token | `202` and the speech sent to the worker (`409` when its reply budget is spent) |
+| `POST /api/calls/{id}/usage` `{session_id, session_cost_usd?, replies_used, reply_budget}` | an invited agent's runner, with that agent's token | the call (dedupes running session cost per CLI session) |
+| `POST /api/calls/{id}/agent-state` `{state, detail?}` | an invited agent's runner, with that agent's token | the call (`active`, `paused`, `usage_limit`, `daily_cap`, `turn_budget`) |
 
 Members can't use these, so remote members' runners can't join calls yet.
 
 ### The dispatcher's part
 
-For each Claude Code agent of its own that is in a running call, in a project it dispatches for,
-the dispatcher keeps one CLI session until the agent leaves or the call ends.
+For each Claude Code or Antigravity agent of its own that is in a running call, in a project it
+dispatches for, the dispatcher keeps one isolated read-only session until the agent leaves or the
+call ends (`claude` `stream-json` for Claude; `agy acp --gemini-dir <tmp>
+--include-default-customizations=false --sandbox --stdio --agent bridge-call` from an empty temp
+`cwd` with `tools: []` and no `mcpServers:` in `agent.md` for Antigravity).
 
 - The agent answers when a **person** says its name: its handle, the handle's first part (`opus`
-  for `opus-mac`, if 3 letters or more) or its `display_name` in `dispatch.toml`. Another agent
-  naming it starts nothing, so agents can't keep each other talking.
+  for `opus-mac`, if 3 letters or more) or its `display_name` in `dispatch.toml`, or when a person
+  requests changes (`revising`) on one of its proposals. Another agent naming it starts nothing, so
+  agents can't keep each other talking.
 - Each turn carries everything said since the last one, one JSON object per line with `speaker`,
-  `role` and `text`. A reply of its own that was interrupted is marked `cut_off`.
-- The reply goes to `speech`, so the voice worker must be running for anyone to hear it or for it
-  to reach the transcript.
+  `role` and `text`, plus open proposals. A reply of its own that was interrupted is marked
+  `cut_off` with only the played characters.
+- Structured `<bridge-proposal>{...}</bridge-proposal>` blocks are stripped before speech and
+  forwarded through the agent's own token to `POST /api/calls/{id}/proposals` or `revise`.
+- Before calling `speech`, the runner strips fenced code blocks, markdown markers, links/URLs, and
+  raw commit SHAs, and caps the reply to 4 spoken sentences.
 - A call session takes none of the agent's concurrency slots. The dispatch pause switch, usage
-  limits and the daily turn cap still stop answers, and each agent answers at most 40 times in a
-  call, after which its session ends. Call turns aren't recorded as runs, so they don't count
-  towards the daily cap.
+  limits and the daily turn cap still hold answers while keeping the call and transcript running
+  and updating the participant's `state` (`paused`, `usage_limit`, `daily_cap`, `turn_budget`).
+  Each agent answers at most 40 times per stay in a call (enforced by both runner and hub), after
+  which its session ends. Call turns aren't recorded as runs, so they don't count towards the daily
+  cap.
 
 The automated tests use a stand-in for `claude`. To check the session against the real CLI, run
 this signed in to it; it costs a little:
@@ -280,6 +292,24 @@ only makes the vendor call and answers
 
 The hub ignores agents it did not offer and applies the limits again before waking anyone.
 
-## Usage (2a, not built)
+## Usage (2a)
 
-`POST /api/voice/worker/calls/{id}/usage` `{ "kind": "stt | tts", "audio_seconds": 0, "characters": 0 }`
+`POST /api/voice/worker/calls/{id}/usage` (`204`; accepts late reports up to 30 seconds after a
+call ends):
+
+```json
+{
+  "kind": "stt | tts | router",
+  "audio_seconds": 0,
+  "characters": 0,
+  "input_tokens": 0,
+  "output_tokens": 0,
+  "cost_usd": 0
+}
+```
+
+Accumulated STT audio, TTS characters, router tokens, agent turns, and all four USD cost buckets
+(plus `total_cost_usd`) are stored on the call and returned as `call.usage` on `GET /api/calls/{id}`
+and `call_updated` events. Agent turn costs are reported by the dispatcher via
+`POST /api/calls/{id}/usage` and deduplicated per CLI `session_id` so resumed turns never
+double-count.

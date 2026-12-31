@@ -1458,6 +1458,9 @@ fn try_pause_for_tool_approval(
 }
 
 impl AgyDriver {
+    /// Used only for `ReadReviewReply` and `WorktreeEdit` turns. Voice call sessions run via
+    /// [`crate::call_session_agy::AgyCallSession`] (`agy acp`) and never ask the model to call
+    /// `bridge_post`.
     #[allow(clippy::too_many_arguments)]
     async fn run_sandbox_recovery_turn(
         &self,

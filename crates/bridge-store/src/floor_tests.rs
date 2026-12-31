@@ -499,3 +499,38 @@ async fn a_line_that_addresses_an_agent_never_reaches_the_router() {
         .await;
     assert_eq!(room.pause().await, None);
 }
+
+#[tokio::test]
+async fn the_router_leaves_an_agent_alone_after_it_has_spoken() {
+    let line = "we should look at why the nightly release keeps failing on the mac runner";
+    let offered = |ask: RouteAsk| {
+        ask.agents
+            .into_iter()
+            .map(|a| a.agent_id)
+            .collect::<Vec<_>>()
+    };
+    let mut room = room().await;
+    let _worker = room.store.connect_voice_worker(None);
+    room.store.set_voice_router(Some("acme".to_string()));
+    room.raise().await;
+    room.store
+        .call_on_agent(&room.call, "builder")
+        .await
+        .unwrap();
+    let speech = room.spoken().remove(0);
+    room.report(&speech, SpeechState::Finished, None).await;
+
+    room.says(line).await;
+    assert_eq!(offered(room.pause().await.unwrap()), ["scout"]);
+
+    // Once the cooldown is over it can be picked again.
+    room.sql("UPDATE call_participants SET cooled_at = ?1", ago(60))
+        .await;
+    room.sql(
+        "UPDATE call_routing SET route_id = NULL, asked_at = ?1",
+        ago(60),
+    )
+    .await;
+    room.says(line).await;
+    assert_eq!(offered(room.pause().await.unwrap()), ["builder", "scout"]);
+}

@@ -477,6 +477,11 @@ async fn a_real_claude_session_reads_the_hub_takes_an_interrupt_and_resumes() ->
         !reply.text.to_lowercase().contains("five hundred"),
         "the interrupt did not stop it"
     );
+    let next = "What was the codeword? Reply with it and nothing else.";
+    let reply = session.ask(next, PATIENCE, None).await?;
+    println!("after the interrupt: {reply:?}");
+    assert!(!reply.interrupted);
+    assert!(reply.text.contains(&codeword), "{}", reply.text);
 
     // A new process, so only the resumed conversation holds the word.
     session.close().await;

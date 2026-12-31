@@ -33,12 +33,13 @@ export BRIDGE_VOICE_WORKER_TOKEN="..."  # same >=32-char secret configured on hu
 # export BRIDGE_VOICE_MAP='{"opus-mac":"af_heart","neon-mac":"am_michael"}'
 # export BRIDGE_MLX_WHISPER_MODEL="mlx-community/whisper-large-v3-turbo"
 # export BRIDGE_MLX_WHISPER_PROMPT="Bridge, opus-mac, neon-mac, Tuppence, Neon, Zane, bridge-dispatch, ..."
+# export BRIDGE_STT_MIN_UTTERANCE_SECS=0.12  # voiced audio needed before Whisper runs
 # export BRIDGE_KOKORO_MODEL_PATH="$HOME/.local/share/bridge/voice/kokoro-v1.0.onnx"
 # export BRIDGE_KOKORO_VOICES_PATH="$HOME/.local/share/bridge/voice/voices-v1.0.bin"
 uv run bridge-voice-worker
 ```
 
-Pass `--fake-vendors` only for hermetic hub/LiveKit smoke tests without local models. Missing dependencies or Kokoro model files fail fast with exit code `2` (never silently falling back to fakes).
+Pass `--fake-vendors` only for hermetic hub/LiveKit smoke tests without local models. Missing dependencies, Kokoro model files, or a failed model download fail fast with exit code `2` (never silently falling back to fakes). Set `BRIDGE_VOICE_LOG_LEVEL=DEBUG` to see utterances discarded for being too short.
 
 ## Installing with optional cloud fallbacks (future)
 ```bash

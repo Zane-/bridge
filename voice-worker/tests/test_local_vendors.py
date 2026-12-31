@@ -8,6 +8,7 @@ import asyncio
 import contextlib
 import io
 import json
+import os
 import sys
 import tempfile
 import threading
@@ -16,6 +17,7 @@ import unittest
 from collections.abc import AsyncIterator, Callable
 from pathlib import Path
 from typing import Any
+from unittest import mock
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
@@ -364,6 +366,127 @@ class LocalVendorsTests(unittest.TestCase):
             )
         finally:
             stt.close()
+
+    def test_default_minimum_keeps_a_short_word_and_logs_a_discarded_click(self) -> None:
+        calls: list[int] = []
+
+        def fake_transcribe(audio: Any, **kwargs: Any) -> dict[str, Any]:
+            del kwargs
+            calls.append(len(audio))
+            return {"text": "stop"}
+
+        stt = MlxWhisperSttProvider(LocalSttConfig(), transcribe_fn=fake_transcribe)
+        silence = [_silence_pcm16(160) for _ in range(100)]  # 1 s of 10 ms frames at 16 kHz
+        try:
+
+            async def _run(voiced_frames: int) -> list[Any]:
+                frames = [_tone_pcm16(160) for _ in range(voiced_frames)] + silence
+                return [d async for d in stt.transcribe("call-1", "user:zane", "human", _iter_frames(frames))]
+
+            with self.assertLogs("bridge_voice_worker.local", level="DEBUG") as logs:
+                self.assertEqual(asyncio.run(_run(1)), [])  # single 10 ms click
+            self.assertEqual(calls, [])
+            self.assertEqual(len(logs.records), 1)
+            self.assertIn("discarding utterance from user:zane", logs.output[0])
+
+            deltas = asyncio.run(_run(20))  # 0.2 s word
+            self.assertEqual([(d.text, d.is_final) for d in deltas], [("stop", True)])
+        finally:
+            stt.close()
+
+    def test_short_tail_after_max_length_split_is_transcribed(self) -> None:
+        calls: list[int] = []
+
+        def fake_transcribe(audio: Any, **kwargs: Any) -> dict[str, Any]:
+            del kwargs
+            calls.append(len(audio))
+            return {"text": f"len={len(audio)}"}
+
+        cfg = LocalSttConfig(
+            sample_rate_hz=1_000,
+            min_utterance_secs=0.25,
+            partial_interval_secs=5.0,
+            silence_finalize_secs=0.3,
+            max_utterance_secs=1.0,
+            pre_roll_secs=0.0,
+        )
+        stt = MlxWhisperSttProvider(cfg, transcribe_fn=fake_transcribe)
+
+        async def _run(frames: list[bytes]) -> list[str]:
+            return [d.text async for d in stt.transcribe("call-1", "user:zane", "human", _iter_frames(frames))]
+
+        long_speech = [_tone_pcm16(100) for _ in range(10)]
+        silence = [_silence_pcm16(100) for _ in range(5)]
+        click = [_tone_pcm16(10)]
+        try:
+            # 0.1 s of speech left over after the split, ended by silence and then by EOF.
+            tail = [_tone_pcm16(100)]
+            self.assertEqual(asyncio.run(_run(long_speech + tail + silence)), ["len=1000", "len=400"])
+            self.assertEqual(asyncio.run(_run(long_speech + tail)), ["len=1000", "len=100"])
+
+            # A split followed only by silence sends nothing more, and the next click is
+            # measured against the minimum again.
+            calls.clear()
+            self.assertEqual(asyncio.run(_run(long_speech + silence + click + silence)), ["len=1000"])
+            self.assertEqual(calls, [1_000])
+        finally:
+            stt.close()
+
+    def test_min_utterance_secs_reads_env(self) -> None:
+        with mock.patch.dict(os.environ, {"BRIDGE_STT_MIN_UTTERANCE_SECS": "0.4"}):
+            self.assertEqual(LocalSttConfig.from_env().min_utterance_secs, 0.4)
+        with mock.patch.dict(os.environ, {"BRIDGE_STT_MIN_UTTERANCE_SECS": ""}):
+            self.assertEqual(LocalSttConfig.from_env().min_utterance_secs, LocalSttConfig().min_utterance_secs)
+
+    def test_worker_exits_cleanly_when_model_warmup_raises_oserror(self) -> None:
+        def failing_download(*_args: Any, **_kwargs: Any) -> dict[str, Any]:
+            raise ConnectionError("connection reset while downloading")
+
+        fake_mlx = mock.Mock(transcribe=failing_download)
+        stderr = io.StringIO()
+        module = "bridge_voice_worker.local_vendors"
+        with (
+            mock.patch(f"{module}._import_numpy", return_value=None),
+            mock.patch(f"{module}._import_mlx_whisper", return_value=fake_mlx),
+            contextlib.redirect_stderr(stderr),
+        ):
+            code = asyncio.run(
+                _run_hub_worker(
+                    "http://127.0.0.1:4100",
+                    WORKER_SECRET,
+                    voice_map={},
+                    default_voice_id="default",
+                    fake_vendors=False,
+                )
+            )
+        self.assertEqual(code, 2)
+        self.assertIn("Failed to load the local speech models", stderr.getvalue())
+        self.assertIn("ConnectionError: connection reset while downloading", stderr.getvalue())
+
+    def test_worker_exits_cleanly_on_httpx_download_error(self) -> None:
+        class FakeHttpError(Exception):
+            pass
+
+        def failing_loader(_stt: LocalSttConfig, _tts: LocalTtsConfig) -> tuple[Any, Any]:
+            raise FakeHttpError("peer closed connection")
+
+        stderr = io.StringIO()
+        with (
+            mock.patch.dict(sys.modules, {"httpx": mock.Mock(HTTPError=FakeHttpError)}),
+            contextlib.redirect_stderr(stderr),
+        ):
+            code = asyncio.run(
+                _run_hub_worker(
+                    "http://127.0.0.1:4100",
+                    WORKER_SECRET,
+                    voice_map={},
+                    default_voice_id="default",
+                    fake_vendors=False,
+                    provider_loader=failing_loader,
+                )
+            )
+        self.assertEqual(code, 2)
+        self.assertIn("peer closed connection", stderr.getvalue())
 
     def test_mlx_whisper_executor_stays_serialized_across_cancellation(self) -> None:
         active = 0

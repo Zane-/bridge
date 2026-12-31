@@ -10,8 +10,9 @@ use bridge_core::{
     ItemStatus, MAX_AUTO_DRIVE_FINISHED_ATTEMPTS, MAX_WORK_QUEUE_RETURNS,
     MILESTONE_AUTO_DRIVE_SHIFT_PREFIX, MessageSource, MilestoneStatus, Origin, PostMessage,
     SYSTEM_AUTHOR_ID, WORK_QUEUE_EXTERNAL_REF_PREFIX, WorkItem, WorkQueueAgentOptIn,
-    WorkQueueHandout, WorkQueueShift, format_timestamp, is_expired, milestone_auto_drive_shift_id,
-    now_rfc3339, now_utc, parse_timestamp, rfc3339_after_secs_from,
+    WorkQueueHandout, WorkQueueShift, ac_open_on_merge_children_external_ref, format_timestamp,
+    has_unchecked_acceptance_criteria, is_expired, milestone_auto_drive_shift_id, now_rfc3339,
+    now_utc, parse_timestamp, rfc3339_after_secs_from,
 };
 use jiff::SignedDuration;
 use rusqlite::{Connection, OptionalExtension, Row, TransactionBehavior, params};
@@ -356,6 +357,25 @@ pub(crate) fn list_handouts(
         .collect()
 }
 
+/// Returns `true` when `item` is a non-PR parent task whose children already resolved while
+/// acceptance criteria remain unchecked (`ac-open-on-merge:<id>:children`), so auto-drive must
+/// leave it for human verification rather than reclaiming or re-handing it out.
+fn is_kept_open_for_children_acs(conn: &Connection, item: &WorkItem) -> BridgeResult<bool> {
+    if item.kind == ItemKind::Pr || !has_unchecked_acceptance_criteria(item) {
+        return Ok(false);
+    }
+    let marker = ac_open_on_merge_children_external_ref(&item.id);
+    conn.query_row(
+        "SELECT EXISTS(
+             SELECT 1 FROM messages
+             WHERE source = 'system' AND external_ref = ?1
+         )",
+        params![marker],
+        |row| row.get(0),
+    )
+    .map_err(|err| map_sqlite_err("check ac-open-on-merge children marker", &err))
+}
+
 /// Whether the task is one an agent can be handed right now.
 fn is_free_to_take(conn: &Connection, item: &WorkItem) -> BridgeResult<bool> {
     if item.archived_at.is_some()
@@ -363,6 +383,9 @@ fn is_free_to_take(conn: &Connection, item: &WorkItem) -> BridgeResult<bool> {
         || item.pr_number.is_some()
         || !matches!(item.kind, ItemKind::Task | ItemKind::Bug)
     {
+        return Ok(false);
+    }
+    if is_kept_open_for_children_acs(conn, item)? {
         return Ok(false);
     }
     if item.assignee_id.is_some() {
@@ -533,6 +556,11 @@ pub(crate) fn reclaim_unassigned_in_progress_tasks(
             continue;
         }
         if active_scopes.contains(&format!("item:{item_id}")) {
+            continue;
+        }
+        if let Some(existing) = fetch_item_by_id(&tx, &item_id)?
+            && is_kept_open_for_children_acs(&tx, &existing)?
+        {
             continue;
         }
         let next_updated_at = bump_past_closed_handouts(&tx, &item_id, base_now.clone())?;

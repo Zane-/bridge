@@ -676,6 +676,7 @@ async fn execute_command_spec_streams_lines_and_cancel_stops_the_process_group()
         cancel: Some(cancel_rx),
         stdout_lines: Some(line_tx),
         run_events: None,
+        worktree_lock: None,
     };
     let run = tokio::spawn(async move {
         bridge_dispatch::execute_command_spec_with_hooks(&spec, 60, &hooks).await
@@ -969,6 +970,7 @@ fn json_output_parser_and_prompt_provenance_headers() {
         new_messages: &new_msgs,
         lead_roster: None,
         skills_section: None,
+        project_memory_section: None,
         collaborator: false,
         subagent: None,
     });
@@ -1004,6 +1006,7 @@ fn worktree_edit_prompt_includes_branch_and_boundaries() {
         new_messages: &[],
         lead_roster: None,
         skills_section: None,
+        project_memory_section: None,
         collaborator: false,
         subagent: None,
     });
@@ -1037,6 +1040,7 @@ fn worktree_edit_prompt_includes_branch_and_boundaries() {
         new_messages: &[],
         lead_roster: None,
         skills_section: None,
+        project_memory_section: None,
         collaborator: false,
         subagent: None,
     });
@@ -1066,6 +1070,7 @@ fn worktree_edit_prompt_includes_branch_and_boundaries() {
         new_messages: &[],
         lead_roster: Some(&roster),
         skills_section: None,
+        project_memory_section: None,
         collaborator: false,
         subagent: None,
     });
@@ -2309,6 +2314,7 @@ fn worktree_rotates_clean_merged_branch_and_refuses_dirty_merged_branch() {
         new_messages: &[],
         lead_roster: None,
         skills_section: None,
+        project_memory_section: None,
         collaborator: false,
         subagent: None,
     });
@@ -2346,6 +2352,7 @@ fn worktree_rotates_clean_merged_branch_and_refuses_dirty_merged_branch() {
         new_messages: &[],
         lead_roster: None,
         skills_section: None,
+        project_memory_section: None,
         collaborator: false,
         subagent: None,
     });
@@ -2568,6 +2575,7 @@ fn skills_prompt_injection_respects_mode_and_budget() {
         new_messages: &[review_msg],
         lead_roster: None,
         skills_section: Some(&selected.prompt_section),
+        project_memory_section: None,
         collaborator: false,
         subagent: None,
     });
@@ -3703,6 +3711,274 @@ fn parse_cli_json_output_extracts_claude_permission_denials_and_agy_transcript_d
 }
 
 #[test]
+#[allow(clippy::too_many_lines)]
+fn worktree_lock_serializes_exclusive_and_shared_access_and_guards_cleanup() {
+    use bridge_dispatch::{
+        ensure_worktree_for_branch, prune_merged_ephemeral_worktrees, read_worktree_lock_holder,
+        try_acquire_worktree_lock, try_acquire_worktree_lock_at,
+    };
+    use std::collections::BTreeSet;
+    use std::time::Duration;
+
+    let tmp = std::env::temp_dir().join(format!("bridge-wt-lock-{}", uuid::Uuid::new_v4()));
+    let repo = tmp.join("repo");
+    let wt_root = tmp.join("worktrees");
+    std::fs::create_dir_all(&repo).expect("create repo");
+    run_git_fixture(&repo, &["init", "-b", "main"]);
+    run_git_fixture(&repo, &["config", "user.email", "test@example.com"]);
+    run_git_fixture(&repo, &["config", "user.name", "Test"]);
+    std::fs::write(repo.join("README.md"), "# test\n").expect("write readme");
+    run_git_fixture(&repo, &["add", "."]);
+    run_git_fixture(&repo, &["commit", "-m", "initial"]);
+
+    let wt = ensure_worktree_for_branch(&wt_root, &repo, "bridge", "opus-mac", "pr:77", "main")
+        .expect("create worktree");
+
+    // Lock files live outside both the worktree working tree and `<wt_root>/<project>`.
+    let excl = try_acquire_worktree_lock(
+        &wt_root,
+        "bridge",
+        "opus-mac",
+        "pr:77",
+        true,
+        Some("pid=123 worker=w1 scope=pr:77\n"),
+    )
+    .expect("lock io")
+    .expect("acquire exclusive");
+    assert!(excl.path().starts_with(wt_root.join(".locks")));
+    assert_eq!(
+        read_worktree_lock_holder(excl.path()).as_deref(),
+        Some("pid=123 worker=w1 scope=pr:77")
+    );
+    let status_out = std::process::Command::new("git")
+        .arg("-C")
+        .arg(&wt.path)
+        .args(["status", "--porcelain"])
+        .output()
+        .expect("git status");
+    assert!(
+        String::from_utf8_lossy(&status_out.stdout)
+            .trim()
+            .is_empty(),
+        "lock file must never dirty git status"
+    );
+
+    let target_dir = wt.path.join("target");
+    std::fs::create_dir_all(&target_dir).expect("create fake target");
+    std::fs::write(target_dir.join("artifact"), "keep").expect("write artifact");
+
+    // Exclusive lock blocks both exclusive and shared locks — including case/scope aliases
+    // that resolve to the same worktree directory.
+    assert!(
+        try_acquire_worktree_lock(&wt_root, "BRIDGE", "Opus-Mac", "pr:77", true, None)
+            .expect("lock io")
+            .is_none()
+    );
+    assert!(
+        try_acquire_worktree_lock(&wt_root, "bridge", "opus-mac", "pr:77", false, None)
+            .expect("lock io")
+            .is_none()
+    );
+    assert!(
+        try_acquire_worktree_lock_at(&wt_root, &wt.path, true, None)
+            .expect("lock io")
+            .is_none()
+    );
+
+    // Cleanup and prune must skip the locked worktree and keep its `target/` directory intact.
+    assert!(
+        !cleanup_worktree_if_clean(&wt_root, &wt.path).expect("cleanup while locked"),
+        "cleanup must skip locked worktree"
+    );
+    let locked_prune = prune_merged_ephemeral_worktrees(
+        &wt_root,
+        &repo,
+        "bridge",
+        "main",
+        &BTreeSet::new(),
+        Duration::ZERO,
+    );
+    assert_eq!((locked_prune.pruned, locked_prune.kept_active), (0, 1));
+    assert!(wt.path.exists());
+    assert!(target_dir.join("artifact").exists());
+
+    // Dropping the exclusive guard releases the lock and clears its diagnostic text.
+    let lock_path = excl.path().to_path_buf();
+    drop(excl);
+    assert_eq!(read_worktree_lock_holder(&lock_path), None);
+
+    // Shared locks coexist with each other, yet block exclusive writers and cleanup.
+    let sh1 = try_acquire_worktree_lock(&wt_root, "bridge", "opus-mac", "pr:77", false, None)
+        .expect("lock io")
+        .expect("acquire shared 1");
+    let sh2 = try_acquire_worktree_lock(&wt_root, "bridge", "opus-mac", "pr:77", false, None)
+        .expect("lock io")
+        .expect("acquire shared 2");
+    assert!(
+        try_acquire_worktree_lock(&wt_root, "bridge", "opus-mac", "pr:77", true, None)
+            .expect("lock io")
+            .is_none()
+    );
+    assert!(!cleanup_worktree_if_clean(&wt_root, &wt.path).expect("cleanup while shared-locked"));
+    drop(sh1);
+    assert!(
+        try_acquire_worktree_lock(&wt_root, "bridge", "opus-mac", "pr:77", true, None)
+            .expect("lock io")
+            .is_none()
+    );
+    drop(sh2);
+
+    // Once all guards are released, cleanup succeeds cleanly.
+    std::fs::remove_dir_all(&target_dir).expect("remove fake target");
+    assert!(cleanup_worktree_if_clean(&wt_root, &wt.path).expect("cleanup after unlock"));
+    assert!(!wt.path.exists());
+
+    let _ = std::fs::remove_dir_all(&tmp);
+}
+
+#[cfg(unix)]
+#[test]
+fn worktree_lock_drop_unlocks_immediately_under_concurrent_spawns() {
+    use bridge_dispatch::try_acquire_worktree_lock;
+    use std::process::{Command, Stdio};
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    let tmp = std::env::temp_dir().join(format!(
+        "bridge-wt-lock-unlock-race-{}-{}",
+        std::process::id(),
+        uuid::Uuid::new_v4()
+    ));
+    let wt_root = tmp.join("worktrees");
+    std::fs::create_dir_all(&wt_root).expect("create wt_root");
+
+    let stop = Arc::new(AtomicBool::new(false));
+    let spawners: Vec<_> = (0..4)
+        .map(|_| {
+            let stop = Arc::clone(&stop);
+            std::thread::spawn(move || {
+                while !stop.load(Ordering::Relaxed) {
+                    if let Ok(mut child) = Command::new("/usr/bin/true")
+                        .stdin(Stdio::null())
+                        .stdout(Stdio::null())
+                        .stderr(Stdio::null())
+                        .spawn()
+                    {
+                        let _ = child.wait();
+                    }
+                }
+            })
+        })
+        .collect();
+
+    for i in 0..250 {
+        let excl = try_acquire_worktree_lock(
+            &wt_root,
+            "bridge",
+            "neon-mac",
+            "pr:99",
+            true,
+            Some("pid=test\n"),
+        )
+        .expect("lock io");
+        assert!(excl.is_some(), "exclusive lock appeared held on iter {i}");
+        drop(excl);
+
+        let shared =
+            try_acquire_worktree_lock(&wt_root, "bridge", "neon-mac", "pr:99", false, None)
+                .expect("lock io");
+        assert!(
+            shared.is_some(),
+            "shared lock appeared held right after exclusive drop on iter {i}"
+        );
+        drop(shared);
+
+        let excl2 = try_acquire_worktree_lock(&wt_root, "bridge", "neon-mac", "pr:99", true, None)
+            .expect("lock io");
+        assert!(
+            excl2.is_some(),
+            "exclusive lock appeared held right after shared drop on iter {i}"
+        );
+        drop(excl2);
+    }
+
+    stop.store(true, Ordering::Relaxed);
+    for handle in spawners {
+        handle.join().expect("join spawner");
+    }
+
+    let _ = std::fs::remove_dir_all(&tmp);
+}
+
+#[test]
+fn ensure_worktree_does_not_detach_locked_sibling_worktree() {
+    use bridge_dispatch::{ensure_worktree_for_branch, try_acquire_worktree_lock_at};
+
+    let tmp = std::env::temp_dir().join(format!(
+        "bridge-wt-lock-handoff-{}-{}",
+        std::process::id(),
+        uuid::Uuid::new_v4()
+    ));
+    let repo = tmp.join("repo");
+    let wt_root = tmp.join("wt");
+    std::fs::create_dir_all(&repo).expect("create repo");
+    run_git_fixture(&repo, &["init", "-b", "main"]);
+    run_git_fixture(&repo, &["config", "user.email", "test@bridge.local"]);
+    run_git_fixture(&repo, &["config", "user.name", "Test"]);
+    std::fs::write(repo.join("README.md"), "hello\n").expect("write readme");
+    run_git_fixture(&repo, &["add", "."]);
+    run_git_fixture(&repo, &["commit", "-m", "init"]);
+
+    let ch_wt = ensure_worktree_for_branch(
+        &wt_root,
+        &repo,
+        "demo",
+        "neon-mac",
+        "channel:general",
+        "main",
+    )
+    .expect("create ch-general");
+    run_git_fixture(
+        &ch_wt.path,
+        &["checkout", "-b", "bridge/neon-mac/item-55667788"],
+    );
+    std::fs::write(ch_wt.path.join("feat.txt"), "v1\n").expect("write feat");
+    run_git_fixture(&ch_wt.path, &["add", "."]);
+    run_git_fixture(&ch_wt.path, &["commit", "-m", "feat"]);
+
+    // Hold the sibling worktree's lock (simulating a live turn in ch-general).
+    let _holder_lock = try_acquire_worktree_lock_at(&wt_root, &ch_wt.path, true, None)
+        .expect("lock io")
+        .expect("acquire sibling lock");
+
+    let item_wt = ensure_worktree_for_branch(
+        &wt_root,
+        &repo,
+        "demo",
+        "neon-mac",
+        "item:55667788-aaaa-bbbb-cccc-000000000000",
+        "main",
+    )
+    .expect("create item worktree without detaching locked sibling");
+    assert_eq!(item_wt.branch, "bridge/neon-mac/item-55667788-r2");
+    assert!(item_wt.dirty_warning.is_some());
+
+    let head_out = std::process::Command::new("git")
+        .arg("-C")
+        .arg(&ch_wt.path)
+        .args(["rev-parse", "--abbrev-ref", "HEAD"])
+        .output()
+        .expect("git rev-parse");
+    assert_eq!(
+        String::from_utf8_lossy(&head_out.stdout).trim(),
+        "bridge/neon-mac/item-55667788",
+        "locked sibling worktree must not be detached"
+    );
+
+    let _ = std::fs::remove_dir_all(&tmp);
+}
+
+#[test]
 fn ensure_worktree_hands_over_clean_branch_from_sibling_and_branches_cleanly_when_dirty() {
     use bridge_dispatch::ensure_worktree_for_branch;
     use std::process::Command;
@@ -4419,6 +4695,239 @@ fn subagent_worktree_naming_and_ephemeral_pruning() {
     let _ = std::fs::remove_dir_all(&tmp);
 }
 
+#[cfg(unix)]
+#[tokio::test]
+async fn dropping_in_flight_command_kills_its_entire_process_group() {
+    use bridge_dispatch::{CommandSpec, TurnHooks, execute_command_spec_with_hooks};
+    use std::process::Command;
+    use std::time::Duration;
+
+    let tmp = std::env::temp_dir().join(format!("bridge-pg-drop-{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir_all(&tmp).expect("create tmp");
+    let pid_file = tmp.join("grandchild.pid");
+    let script = format!("sleep 30 & echo $! > '{}' ; wait", pid_file.display());
+    let spec = CommandSpec {
+        program: PathBuf::from("/bin/sh"),
+        args: vec!["-c".to_string(), script],
+        cwd: tmp.clone(),
+        stdin_prompt: String::new(),
+        env_overrides: std::collections::BTreeMap::new(),
+        nice_level: None,
+    };
+
+    let task = tokio::spawn(async move {
+        let _ = execute_command_spec_with_hooks(&spec, 60, &TurnHooks::default()).await;
+    });
+
+    let mut grandchild_pid: Option<String> = None;
+    for _ in 0..100 {
+        if let Ok(raw) = std::fs::read_to_string(&pid_file)
+            && !raw.trim().is_empty()
+        {
+            grandchild_pid = Some(raw.trim().to_string());
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    let pid = grandchild_pid.expect("grandchild pid written");
+    task.abort();
+    let _ = task.await;
+
+    let mut dead = false;
+    for _ in 0..100 {
+        let alive = Command::new("/bin/kill")
+            .args(["-0", &pid])
+            .status()
+            .is_ok_and(|s| s.success());
+        if !alive {
+            dead = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert!(
+        dead,
+        "grandchild process {pid} survived aborted command future"
+    );
+
+    let _ = std::fs::remove_dir_all(&tmp);
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn clean_exit_sweeps_background_processes_left_in_process_group() {
+    use bridge_dispatch::{CommandSpec, TurnHooks, execute_command_spec_with_hooks};
+    use std::process::Command;
+    use std::time::Duration;
+
+    let tmp = std::env::temp_dir().join(format!("bridge-pg-clean-{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir_all(&tmp).expect("create tmp");
+    let bg_pid_file = tmp.join("bg.pid");
+    let late_file = tmp.join("late.txt");
+    let script = format!(
+        "(sleep 1; echo late > '{}'; sleep 20) >/dev/null 2>&1 &\necho $! > '{}'\nexit 0",
+        late_file.display(),
+        bg_pid_file.display()
+    );
+    let spec = CommandSpec {
+        program: PathBuf::from("/bin/sh"),
+        args: vec!["-c".to_string(), script],
+        cwd: tmp.clone(),
+        stdin_prompt: String::new(),
+        env_overrides: std::collections::BTreeMap::new(),
+        nice_level: None,
+    };
+
+    execute_command_spec_with_hooks(&spec, 30, &TurnHooks::default())
+        .await
+        .expect("clean exit succeeds");
+
+    let bg_pid = std::fs::read_to_string(&bg_pid_file)
+        .expect("bg pid written")
+        .trim()
+        .to_string();
+    let still_alive = Command::new("/bin/kill")
+        .args(["-0", &bg_pid])
+        .status()
+        .is_ok_and(|s| s.success());
+    assert!(
+        !still_alive,
+        "background process {bg_pid} survived clean CLI exit"
+    );
+
+    tokio::time::sleep(Duration::from_millis(1200)).await;
+    assert!(
+        !late_file.exists(),
+        "background process wrote late.txt after turn ended"
+    );
+
+    let _ = std::fs::remove_dir_all(&tmp);
+}
+
+#[cfg(unix)]
+#[tokio::test]
+#[ignore = "subprocess helper invoked by sigkilled_lock_holder_orphaned_cli_is_reaped_before_next_lock_is_granted"]
+async fn sigkilled_holder_helper() {
+    use bridge_dispatch::{
+        CommandSpec, TurnHooks, execute_command_spec_with_hooks, try_acquire_worktree_lock,
+    };
+
+    let wt_root = PathBuf::from(std::env::var("BRIDGE_TEST_WT_ROOT").expect("wt root env"));
+    let cli_pid_file =
+        PathBuf::from(std::env::var("BRIDGE_TEST_CLI_PID_FILE").expect("cli pid env"));
+    let cwd = PathBuf::from(std::env::var("BRIDGE_TEST_CWD").expect("cwd env"));
+
+    let lock = try_acquire_worktree_lock(
+        &wt_root,
+        "bridge",
+        "opus-mac",
+        "thread:deadbeef",
+        true,
+        Some("pid=helper worker=old\n"),
+    )
+    .expect("lock io")
+    .expect("acquire exclusive");
+
+    let spec = CommandSpec {
+        program: PathBuf::from("/bin/sh"),
+        args: vec![
+            "-c".to_string(),
+            format!("echo $$ > '{}'; sleep 30", cli_pid_file.display()),
+        ],
+        cwd,
+        stdin_prompt: String::new(),
+        env_overrides: std::collections::BTreeMap::new(),
+        nice_level: None,
+    };
+    let hooks = TurnHooks {
+        worktree_lock: Some(lock.handle()),
+        ..TurnHooks::default()
+    };
+    let _ = execute_command_spec_with_hooks(&spec, 60, &hooks).await;
+    drop(lock);
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn sigkilled_lock_holder_orphaned_cli_is_reaped_before_next_lock_is_granted() {
+    use bridge_dispatch::{
+        process_group_has_live_members, read_worktree_lock_holder, try_acquire_worktree_lock,
+        worktree_lock_path_for_scope,
+    };
+    use std::process::{Command, Stdio};
+    use std::time::Duration;
+
+    let tmp = std::env::temp_dir().join(format!("bridge-sigkill-lock-{}", uuid::Uuid::new_v4()));
+    let wt_root = tmp.join("worktrees");
+    std::fs::create_dir_all(&wt_root).expect("create wt_root");
+    let exe = std::env::current_exe().expect("current test binary");
+
+    for next_exclusive in [true, false] {
+        let cli_pid_file = tmp.join(format!("cli-{next_exclusive}.pid"));
+        let mut helper = Command::new(&exe)
+            .args([
+                "--ignored",
+                "--exact",
+                "sigkilled_holder_helper",
+                "--nocapture",
+            ])
+            .env("BRIDGE_TEST_WT_ROOT", &wt_root)
+            .env("BRIDGE_TEST_CLI_PID_FILE", &cli_pid_file)
+            .env("BRIDGE_TEST_CWD", &tmp)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .expect("spawn helper");
+
+        let lock_path =
+            worktree_lock_path_for_scope(&wt_root, "bridge", "opus-mac", "thread:deadbeef");
+        let mut cli_pgid: Option<u32> = None;
+        for _ in 0..200 {
+            if let Ok(raw) = std::fs::read_to_string(&cli_pid_file)
+                && let Ok(pid) = raw.trim().parse::<u32>()
+                && read_worktree_lock_holder(&lock_path)
+                    .is_some_and(|text| text.contains(&format!("pgid={pid}")))
+            {
+                cli_pgid = Some(pid);
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+        let cli_pgid = cli_pgid.expect("helper spawned CLI and recorded pgid in lock file");
+
+        // SIGKILL the lock-holding dispatcher process (unclean death: no Drop runs).
+        helper.kill().expect("SIGKILL helper");
+        let _ = helper.wait();
+
+        // Confirm the orphaned CLI process group actually survived the parent's SIGKILL.
+        assert!(
+            process_group_has_live_members(cli_pgid),
+            "expected orphaned CLI pgid {cli_pgid} to outlive SIGKILLed dispatcher"
+        );
+
+        // Acquiring the next lock (exclusive OR shared) must reap the orphaned CLI first.
+        let next_lock = try_acquire_worktree_lock(
+            &wt_root,
+            "bridge",
+            "opus-mac",
+            "thread:deadbeef",
+            next_exclusive,
+            next_exclusive.then_some("pid=next worker=new\n"),
+        )
+        .expect("next lock io")
+        .expect("next lock granted after reaping orphan");
+
+        assert!(
+            !process_group_has_live_members(cli_pgid),
+            "orphaned CLI pgid {cli_pgid} must be dead before next lock (exclusive={next_exclusive}) is granted"
+        );
+        drop(next_lock);
+    }
+
+    let _ = std::fs::remove_dir_all(&tmp);
+}
+
 fn sample_subagent_task(
     id: &str,
     mode: bridge_core::SubagentWorktreeMode,
@@ -4474,6 +4983,7 @@ fn sample_prompt_input<'a>(
         new_messages: &[],
         lead_roster: None,
         skills_section: None,
+        project_memory_section: None,
         collaborator: false,
         subagent,
     }
@@ -5823,4 +6333,877 @@ fn rendered_prompts_include_branch_ownership_and_single_command_directives() {
             "unexpected orchestrator directive presence in {label}"
         );
     }
+}
+
+#[test]
+fn project_memory_prompt_section_and_directive_render_cleanly() {
+    let skills = "[PROJECT SKILLS (mode: build)]\n- rust-conventions: Run cargo fmt.";
+    let memory_block = "\
+[PINNED MEMORIES]
+Always follow these project rules:
+
+### Release Build Hygiene [workflow · slug:release-build-hygiene]
+Isolate derived data paths for Release builds.
+
+[RECALLED MEMORIES]
+Relevant project knowledge for this turn:
+
+### Cache Flag [gotcha · slug:cache-flag · score:0.84 · cosine=0.84]
+Pass --cache /tmp/npm-cache-bridge for local installs.
+
+[MEMORY INDEX]
+4 indexed memories (use bridge_memory_search/get for details).
+Concepts: builds, caching, release";
+
+    let mut edit_input = sample_prompt_input(
+        "agent-1",
+        "thread:t1",
+        PermissionProfile::WorktreeEdit,
+        None,
+    );
+    edit_input.skills_section = Some(skills);
+    edit_input.project_memory_section = Some(memory_block.to_string());
+
+    let edit_prompt = build_turn_prompt(&edit_input);
+    assert!(edit_prompt.contains("Project Memory:"));
+    assert!(edit_prompt.contains("bridge_memory_remember"));
+    assert!(edit_prompt.contains("`pinned`"));
+    assert!(edit_prompt.contains("`ambient`"));
+    assert!(edit_prompt.contains("`indexed`"));
+    assert!(edit_prompt.contains("`concepts` and `triggers`"));
+    assert!(edit_prompt.contains("staged for admin review"));
+    assert!(edit_prompt.contains("bridge_memory_search"));
+    assert!(edit_prompt.contains("bridge_memory_index"));
+    assert!(edit_prompt.contains("NEVER store secrets"));
+
+    // Memory section sits strictly after [PROJECT SKILLS] and before [NEW MESSAGES REQUIRING RESPONSE].
+    let skills_idx = edit_prompt
+        .find("[PROJECT SKILLS (mode: build)]")
+        .expect("skills section");
+    let memory_idx = edit_prompt
+        .find("[PROJECT MEMORY]")
+        .expect("project memory section");
+    let pinned_idx = edit_prompt
+        .find("[PINNED MEMORIES]")
+        .expect("pinned memories");
+    let recalled_idx = edit_prompt
+        .find("[RECALLED MEMORIES]")
+        .expect("recalled memories");
+    let index_idx = edit_prompt.find("[MEMORY INDEX]").expect("memory index");
+    let new_msg_idx = edit_prompt
+        .find("[NEW MESSAGES REQUIRING RESPONSE]")
+        .expect("new messages section");
+    assert!(skills_idx < memory_idx);
+    assert!(memory_idx < pinned_idx);
+    assert!(pinned_idx < recalled_idx);
+    assert!(recalled_idx < index_idx);
+    assert!(index_idx < new_msg_idx);
+
+    // Without project_memory_section (None or whitespace-only), [PROJECT MEMORY] is omitted while
+    // the Project Memory directive remains present.
+    let mut empty_input = sample_prompt_input(
+        "agent-1",
+        "thread:t1",
+        PermissionProfile::WorktreeEdit,
+        None,
+    );
+    empty_input.project_memory_section = Some("   \n\t  ".to_string());
+    let empty_prompt = build_turn_prompt(&empty_input);
+    assert!(empty_prompt.contains("Project Memory:"));
+    assert!(!empty_prompt.contains("[PROJECT MEMORY]"));
+
+    // ReadReviewReply directive encourages read-only lookup and does NOT instruct calling
+    // bridge_memory_remember directly.
+    let ro_input = sample_prompt_input(
+        "agent-1",
+        "thread:t1",
+        PermissionProfile::ReadReviewReply,
+        None,
+    );
+    let ro_prompt = build_turn_prompt(&ro_input);
+    assert!(ro_prompt.contains("Project Memory:"));
+    assert!(ro_prompt.contains("bridge_memory_search"));
+    assert!(ro_prompt.contains("bridge_memory_index"));
+    assert!(ro_prompt.contains("bridge_memory_get"));
+    assert!(ro_prompt.contains("NEVER store secrets"));
+    assert!(!ro_prompt.contains("bridge_memory_remember"));
+}
+
+#[test]
+fn project_memory_mcp_tool_allowlists_separate_read_from_write() {
+    use bridge_dispatch::{
+        CLAUDE_WORKTREE_EDIT_CORE_TOOLS, DEFAULT_CLAUDE_READ_REVIEW_TOOLS,
+        DEFAULT_CLAUDE_WORKTREE_EDIT_TOOLS, PERMITTED_READ_REVIEW_TOOLS,
+        PERMITTED_WORKTREE_EDIT_TOOLS,
+    };
+
+    const READ_ONLY_MEMORY_TOOLS: &[&str] = &[
+        "mcp__bridge__bridge_memory_search",
+        "mcp__bridge__bridge_memory_get",
+        "mcp__bridge__bridge_memory_index",
+    ];
+    const WRITE_MEMORY_TOOLS: &[&str] = &[
+        "mcp__bridge__bridge_memory_remember",
+        "mcp__bridge__bridge_memory_update",
+        "mcp__bridge__bridge_memory_forget",
+    ];
+
+    for tool in READ_ONLY_MEMORY_TOOLS {
+        assert!(
+            DEFAULT_CLAUDE_READ_REVIEW_TOOLS.contains(tool),
+            "expected {tool} in DEFAULT_CLAUDE_READ_REVIEW_TOOLS"
+        );
+        assert!(
+            PERMITTED_READ_REVIEW_TOOLS.contains(tool),
+            "expected {tool} in PERMITTED_READ_REVIEW_TOOLS"
+        );
+        assert!(
+            CLAUDE_WORKTREE_EDIT_CORE_TOOLS.contains(tool),
+            "expected {tool} in CLAUDE_WORKTREE_EDIT_CORE_TOOLS"
+        );
+        assert!(
+            DEFAULT_CLAUDE_WORKTREE_EDIT_TOOLS.contains(tool),
+            "expected {tool} in DEFAULT_CLAUDE_WORKTREE_EDIT_TOOLS"
+        );
+        assert!(
+            PERMITTED_WORKTREE_EDIT_TOOLS.contains(tool),
+            "expected {tool} in PERMITTED_WORKTREE_EDIT_TOOLS"
+        );
+    }
+
+    for tool in WRITE_MEMORY_TOOLS {
+        assert!(
+            !DEFAULT_CLAUDE_READ_REVIEW_TOOLS.contains(tool),
+            "{tool} must NEVER appear in DEFAULT_CLAUDE_READ_REVIEW_TOOLS"
+        );
+        assert!(
+            !PERMITTED_READ_REVIEW_TOOLS.contains(tool),
+            "{tool} must NEVER appear in PERMITTED_READ_REVIEW_TOOLS"
+        );
+        assert!(
+            CLAUDE_WORKTREE_EDIT_CORE_TOOLS.contains(tool),
+            "expected {tool} in CLAUDE_WORKTREE_EDIT_CORE_TOOLS"
+        );
+        assert!(
+            DEFAULT_CLAUDE_WORKTREE_EDIT_TOOLS.contains(tool),
+            "expected {tool} in DEFAULT_CLAUDE_WORKTREE_EDIT_TOOLS"
+        );
+        assert!(
+            PERMITTED_WORKTREE_EDIT_TOOLS.contains(tool),
+            "expected {tool} in PERMITTED_WORKTREE_EDIT_TOOLS"
+        );
+    }
+
+    // Config validation rejects write memory tools in read_review_reply and accepts them in worktree_edit.
+    let bad_ro = r#"
+enabled = true
+[[agents]]
+agent_id = "worker-ro"
+runtime = "claude"
+permission_profile = "read_review_reply"
+allowed_tools = ["Read", "mcp__bridge__bridge_memory_remember"]
+"#;
+    assert!(DispatchConfig::from_toml_str(bad_ro).is_err());
+
+    let ok_ro = r#"
+enabled = true
+[[agents]]
+agent_id = "worker-ro"
+runtime = "claude"
+permission_profile = "read_review_reply"
+allowed_tools = ["Read", "mcp__bridge__bridge_memory_search", "mcp__bridge__bridge_memory_get", "mcp__bridge__bridge_memory_index"]
+"#;
+    assert!(DispatchConfig::from_toml_str(ok_ro).is_ok());
+
+    let ok_edit = r#"
+enabled = true
+[[agents]]
+agent_id = "worker-edit"
+runtime = "claude"
+permission_profile = "worktree_edit"
+allowed_tools = [
+  "Read",
+  "mcp__bridge__bridge_memory_remember",
+  "mcp__bridge__bridge_memory_search",
+  "mcp__bridge__bridge_memory_get",
+  "mcp__bridge__bridge_memory_index",
+  "mcp__bridge__bridge_memory_update",
+  "mcp__bridge__bridge_memory_forget",
+]
+"#;
+    assert!(DispatchConfig::from_toml_str(ok_edit).is_ok());
+}
+
+async fn read_http_request(sock: &mut tokio::net::TcpStream) -> String {
+    use tokio::io::AsyncReadExt as _;
+    let mut data = Vec::new();
+    let mut chunk = [0_u8; 4096];
+    let mut header_end = None;
+    let mut content_len = 0_usize;
+
+    while let Ok(n) = sock.read(&mut chunk).await {
+        if n == 0 {
+            break;
+        }
+        data.extend_from_slice(&chunk[..n]);
+        if header_end.is_none()
+            && let Some(pos) = data.windows(4).position(|w| w == b"\r\n\r\n")
+        {
+            let end = pos + 4;
+            header_end = Some(end);
+            let headers = String::from_utf8_lossy(&data[..pos]);
+            for line in headers.lines() {
+                if let Some((k, v)) = line.split_once(':')
+                    && k.trim().eq_ignore_ascii_case("content-length")
+                {
+                    content_len = v.trim().parse().unwrap_or(0);
+                }
+            }
+        }
+        if let Some(end) = header_end
+            && data.len() >= end + content_len
+        {
+            break;
+        }
+    }
+    String::from_utf8_lossy(&data).to_string()
+}
+
+async fn write_http_response(
+    sock: &mut tokio::net::TcpStream,
+    status: &str,
+    content_type: &str,
+    body: &str,
+) {
+    use tokio::io::AsyncWriteExt as _;
+    let resp = format!(
+        "HTTP/1.1 {status}\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+        body.len(),
+        body
+    );
+    sock.write_all(resp.as_bytes()).await.expect("write resp");
+    let _ = sock.shutdown().await;
+}
+
+#[tokio::test]
+async fn hub_client_recall_project_memories_serializes_contract_and_handles_fallbacks() {
+    use bridge_core::SkillMode;
+    use bridge_dispatch::{HubClient, RecallProjectMemoriesRequest};
+    use tokio::net::TcpListener;
+
+    let listener = TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind loopback");
+    let addr = listener.local_addr().expect("local addr");
+
+    let server = tokio::spawn(async move {
+        let body = serde_json::json!({
+            "project_slug": "demo",
+            "pinned": [],
+            "pinned_chars": 0,
+            "pinned_budget": 4000,
+            "pinned_dropped": 0,
+            "pinned_revision": "sha256-rev-abc",
+            "ambient": [],
+            "ambient_chars": 0,
+            "ambient_budget": 4000,
+            "indexed_concepts": ["builds", "testing"],
+            "indexed_count": 2,
+            "retrieval_mode": "hybrid",
+            "embedding_provider": "ollama",
+            "embedding_model": "nomic-embed-text",
+            "prompt_section": "[MEMORY INDEX]\n2 indexed memories.\nConcepts: builds, testing\n"
+        })
+        .to_string();
+
+        let (mut sock, _) = listener.accept().await.expect("accept 1");
+        let raw_req = read_http_request(&mut sock).await;
+        write_http_response(&mut sock, "200 OK", "application/json", &body).await;
+
+        for (status, ctype, payload) in [
+            ("404 Not Found", "text/plain", "not found"),
+            ("503 Service Unavailable", "text/plain", "busy"),
+            ("200 OK", "application/json", "{{{"),
+        ] {
+            let (mut s, _) = listener.accept().await.expect("accept fallback");
+            let _ = read_http_request(&mut s).await;
+            write_http_response(&mut s, status, ctype, payload).await;
+        }
+        raw_req
+    });
+
+    let client = HubClient::new(format!("http://{addr}"), "agent-bearer-tok").expect("client");
+    let req = RecallProjectMemoriesRequest {
+        query: "Fix iOS build derived data path".to_string(),
+        agent_id: Some("neon-mac".to_string()),
+        mode: Some(SkillMode::Build),
+        touched_paths: vec!["app/ios/App/Info.plist".to_string()],
+        known_pinned_revision: Some("sha256-prev".to_string()),
+        recently_injected_ids: vec!["mem-1".to_string(), "mem-2".to_string()],
+        run_id: Some("run-uuid-1".to_string()),
+        record_telemetry: true,
+    };
+
+    let recalled = client
+        .recall_project_memories("demo", &req)
+        .await
+        .expect("happy path recall")
+        .expect("expected Some(MemoryRecallResponse)");
+    assert_eq!(recalled.project_slug, "demo");
+    assert_eq!(recalled.pinned_revision, "sha256-rev-abc");
+    assert_eq!(recalled.indexed_concepts, vec!["builds", "testing"]);
+    assert!(recalled.prompt_section.contains("[MEMORY INDEX]"));
+
+    for label in ["404", "503", "malformed json"] {
+        assert!(
+            client
+                .recall_project_memories("demo", &req)
+                .await
+                .expect(label)
+                .is_none(),
+            "expected Ok(None) on {label}"
+        );
+    }
+
+    let raw_req = server.await.expect("server task");
+    assert!(raw_req.starts_with("POST /api/projects/demo/memories/recall HTTP/1.1"));
+    assert!(
+        raw_req
+            .to_ascii_lowercase()
+            .contains("authorization: bearer agent-bearer-tok")
+    );
+    let json_body = raw_req.split("\r\n\r\n").nth(1).expect("http body");
+    let parsed: serde_json::Value = serde_json::from_str(json_body).expect("json body");
+    assert_eq!(parsed["query"], "Fix iOS build derived data path");
+    assert_eq!(parsed["agent_id"], "neon-mac");
+    assert_eq!(parsed["mode"], "build");
+    assert_eq!(
+        parsed["touched_paths"],
+        serde_json::json!(["app/ios/App/Info.plist"])
+    );
+    assert_eq!(parsed["known_pinned_revision"], "sha256-prev");
+    assert_eq!(
+        parsed["recently_injected_ids"],
+        serde_json::json!(["mem-1", "mem-2"])
+    );
+    assert_eq!(parsed["run_id"], "run-uuid-1");
+    assert_eq!(parsed["record_telemetry"], true);
+}
+
+#[test]
+fn session_memory_state_resume_dedup_and_fresh_reset_lifecycle() {
+    use bridge_dispatch::{MAX_RECENTLY_INJECTED_MEMORY_IDS, SessionMemoryState};
+
+    let mut state = SessionMemoryState::new();
+    // Fresh session starts clean.
+    assert_eq!(state.dedup_inputs(false, "sess-a"), (None, Vec::new()));
+
+    // Turn 1 (fresh): stores pinned revision + ambient IDs for sess-a.
+    state.record_injection(
+        "sess-a",
+        false,
+        "rev-1",
+        &["mem-1".to_string(), "mem-2".to_string()],
+    );
+    assert_eq!(state.last_pinned_revision(), Some("rev-1"));
+    assert_eq!(
+        state.dedup_inputs(true, "sess-a"),
+        (
+            Some("rev-1".to_string()),
+            vec!["mem-1".to_string(), "mem-2".to_string()]
+        )
+    );
+
+    // Turn 2 (resumed on sess-a): keeps prior IDs, appends new IDs, updates revision.
+    state.record_injection("sess-a", true, "rev-2", &["mem-3".to_string()]);
+    assert_eq!(
+        state.dedup_inputs(true, "sess-a"),
+        (
+            Some("rev-2".to_string()),
+            vec![
+                "mem-1".to_string(),
+                "mem-2".to_string(),
+                "mem-3".to_string()
+            ]
+        )
+    );
+
+    // Turn 3 (fresh session / rotated onto sess-b): dedup_inputs returns empty and recording resets old state.
+    assert_eq!(state.dedup_inputs(false, "sess-b"), (None, Vec::new()));
+    assert_eq!(state.dedup_inputs(true, "sess-b"), (None, Vec::new()));
+    state.record_injection("sess-b", false, "rev-2", &["mem-10".to_string()]);
+    assert_eq!(state.session_id(), Some("sess-b"));
+    assert_eq!(
+        state.dedup_inputs(true, "sess-b"),
+        (Some("rev-2".to_string()), vec!["mem-10".to_string()])
+    );
+
+    // Cap enforcement across resumed turns.
+    let many: Vec<String> = (1..=30).map(|i| format!("mem-extra-{i}")).collect();
+    state.record_injection("sess-b", true, "rev-2", &many);
+    let (_, recent) = state.dedup_inputs(true, "sess-b");
+    assert_eq!(recent.len(), MAX_RECENTLY_INJECTED_MEMORY_IDS);
+    assert_eq!(recent.first().map(String::as_str), Some("mem-extra-7"));
+    assert_eq!(recent.last().map(String::as_str), Some("mem-extra-30"));
+
+    state.reset();
+    assert_eq!(state.session_id(), None);
+    assert_eq!(state.last_pinned_revision(), None);
+    assert!(state.recently_injected_memory_ids().is_empty());
+}
+
+struct MemoryMockHubState {
+    turn: std::sync::atomic::AtomicUsize,
+    completed_runs: std::sync::atomic::AtomicUsize,
+    recall_payloads: std::sync::Mutex<Vec<serde_json::Value>>,
+    turn1_msg: Message,
+    turn2_msg: Message,
+    turn3_msg: Message,
+}
+
+fn memory_mock_route(
+    cwd: &str,
+    seq: i64,
+    state: &str,
+    session_id: &str,
+    updated_at: &str,
+) -> serde_json::Value {
+    serde_json::json!({
+        "id": "rt-mem-1",
+        "agent_id": "worker-1",
+        "project_slug": "demo",
+        "scope_key": "channel:general",
+        "reply_channel": "general",
+        "runtime": "mock",
+        "session_id": session_id,
+        "cwd": cwd,
+        "worktree_branch": null,
+        "state": state,
+        "permission_profile": "read_review_reply",
+        "turn_count": if seq <= 100 { 1 } else { 2 },
+        "consecutive_agent_turns": 0,
+        "last_dispatched_seq": seq,
+        "last_error": null,
+        "created_at": updated_at,
+        "updated_at": updated_at,
+        "reset_at": null,
+    })
+}
+
+fn memory_mock_run(run_id: &str, seq: i64) -> serde_json::Value {
+    serde_json::json!({
+        "id": run_id,
+        "route_id": "rt-mem-1",
+        "agent_id": "worker-1",
+        "project_slug": "demo",
+        "scope_key": "channel:general",
+        "trigger_seq": seq,
+        "trigger_source": "web",
+        "trigger_author_id": "user",
+        "trigger_author_role": "admin",
+        "state": "claimed",
+        "worker_id": "w-test",
+        "started_at": "2026-12-30T17:00:00Z",
+        "reply_channel": "general",
+        "permission_profile": "read_review_reply",
+        "runtime": "mock",
+    })
+}
+
+fn memory_mock_recall_body(has_known_revision: bool) -> String {
+    if has_known_revision {
+        serde_json::json!({
+            "project_slug": "demo",
+            "pinned": [],
+            "pinned_chars": 0,
+            "pinned_budget": 4000,
+            "pinned_dropped": 0,
+            "pinned_revision": "sha256-pin-rev-1",
+            "ambient": [],
+            "ambient_chars": 0,
+            "ambient_budget": 4000,
+            "indexed_concepts": ["prompts"],
+            "indexed_count": 1,
+            "retrieval_mode": "hybrid",
+            "embedding_provider": "ollama",
+            "embedding_model": "nomic-embed-text",
+            "prompt_section": "[MEMORY INDEX]\n1 indexed memory.\nConcepts: prompts\n"
+        })
+        .to_string()
+    } else {
+        let amb_mem = serde_json::json!({
+            "id": "mem-amb-1",
+            "project_slug": "demo",
+            "slug": "prompt-order",
+            "title": "Prompt Order",
+            "body": "Keep memory right after skills.",
+            "recall": "ambient",
+            "kind": "architecture",
+            "concepts": ["prompts"],
+            "triggers": ["crates/bridge-dispatch/src/prompt.rs"],
+            "scope": {"agents": [], "modes": []},
+            "priority": 60,
+            "source": "human",
+            "author_id": "user",
+            "confidence": "confirmed",
+            "links": [],
+            "meta": {},
+            "content_hash": "hash-1",
+            "recall_count": 1,
+            "embedded": true,
+            "created_at": "2026-12-30T17:00:00Z",
+            "updated_at": "2026-12-30T17:00:00Z"
+        });
+        serde_json::json!({
+            "project_slug": "demo",
+            "pinned": [],
+            "pinned_chars": 40,
+            "pinned_budget": 4000,
+            "pinned_dropped": 0,
+            "pinned_revision": "sha256-pin-rev-1",
+            "ambient": [{
+                "memory": amb_mem,
+                "score": 0.91,
+                "vector_score": 0.88,
+                "lexical_score": 0.72,
+                "trigger_boost": 0.15,
+                "reason": "trigger=crates/bridge-dispatch/src/prompt.rs"
+            }],
+            "ambient_chars": 80,
+            "ambient_budget": 4000,
+            "indexed_concepts": ["prompts"],
+            "indexed_count": 1,
+            "retrieval_mode": "hybrid",
+            "embedding_provider": "ollama",
+            "embedding_model": "nomic-embed-text",
+            "prompt_section": "[PINNED MEMORIES]\nAlways follow rules.\n\n[RECALLED MEMORIES]\nKeep memory right after skills.\n"
+        })
+        .to_string()
+    }
+}
+
+fn memory_mock_hub_response(
+    method: &str,
+    path: &str,
+    body_str: &str,
+    state: &MemoryMockHubState,
+) -> (&'static str, String) {
+    use std::sync::atomic::Ordering;
+
+    let cwd = std::env::temp_dir().to_string_lossy().to_string();
+    let now = bridge_core::now_rfc3339();
+    let turn = state.turn.load(Ordering::SeqCst);
+    let (seq, run_id, claim_sid) = match turn {
+        0 => (100, "drun-mem-1", "sid-mem-1"),
+        1 => (101, "drun-mem-2", "sid-mem-1"),
+        _ => (102, "drun-mem-3", "sid-mem-2"),
+    };
+    let route_working = memory_mock_route(&cwd, seq, "working", claim_sid, &now);
+    let route_idle = if turn == 1 {
+        memory_mock_route(&cwd, 100, "idle", "sid-mem-1", &now)
+    } else {
+        // Stale timestamp (> 4h) triggers idle rotation on Turn 3.
+        memory_mock_route(&cwd, 101, "idle", "sid-mem-1", "2020-01-01T00:00:00Z")
+    };
+    let run = memory_mock_run(run_id, seq);
+
+    match (method, path) {
+        ("GET", "/api/me") => ("404 Not Found", "{}".to_string()),
+        ("GET", p) if p.starts_with("/api/dispatch/status") => {
+            let routes = if turn == 0 {
+                serde_json::json!([])
+            } else {
+                serde_json::json!([route_idle])
+            };
+            (
+                "200 OK",
+                serde_json::json!({
+                    "control": {"paused": false, "cursor_seq": seq - 1, "updated_at": now},
+                    "waiters": [],
+                    "routes": routes,
+                    "agent_settings": [],
+                    "project_settings": [],
+                    "teammates": []
+                })
+                .to_string(),
+            )
+        }
+        ("POST", "/api/dispatch/runs/retire-stale") => ("200 OK", r#"{"retired":0}"#.to_string()),
+        ("GET", p) if p.starts_with("/api/runs/drun-mem-") => (
+            "200 OK",
+            serde_json::json!({ "run": run }).to_string(),
+        ),
+        ("GET", p) if p.starts_with("/api/runs") => ("200 OK", r#"{"runs":[]}"#.to_string()),
+        ("GET", p) if p.starts_with("/api/messages") => {
+            let msgs = match turn {
+                0 => vec![state.turn1_msg.clone()],
+                1 => vec![state.turn1_msg.clone(), state.turn2_msg.clone()],
+                _ => vec![
+                    state.turn1_msg.clone(),
+                    state.turn2_msg.clone(),
+                    state.turn3_msg.clone(),
+                ],
+            };
+            ("200 OK", serde_json::to_string(&msgs).unwrap())
+        }
+        ("GET", p) if p.starts_with("/api/dispatch/daily-count") => {
+            ("200 OK", r#"{"count":0}"#.to_string())
+        }
+        ("POST", "/api/dispatch/claim") => (
+            "200 OK",
+            serde_json::json!({"claimed": true, "reason": null, "route": route_working, "run": run})
+                .to_string(),
+        ),
+        ("GET", "/api/projects") => ("200 OK", "[]".to_string()),
+        ("GET", p) if p.starts_with("/api/threads") => ("200 OK", "[]".to_string()),
+        ("GET", p) if p.ends_with("/skills") => ("200 OK", r#"{"skills":[]}"#.to_string()),
+        ("POST", "/api/projects/demo/memories/recall") => {
+            let parsed: serde_json::Value = serde_json::from_str(body_str).unwrap_or_default();
+            let has_known_rev = parsed
+                .get("known_pinned_revision")
+                .and_then(serde_json::Value::as_str)
+                .is_some_and(|s| !s.is_empty());
+            state.recall_payloads.lock().unwrap().push(parsed);
+            ("200 OK", memory_mock_recall_body(has_known_rev))
+        }
+        ("POST", p) if p.ends_with("/events") => ("200 OK", "{}".to_string()),
+        ("POST", p) if p.ends_with("/complete") => {
+            state.completed_runs.fetch_add(1, Ordering::SeqCst);
+            (
+                "200 OK",
+                serde_json::json!({ "run": run, "route": route_working }).to_string(),
+            )
+        }
+        ("POST", "/api/typing" | "/api/dispatch/not-started") => ("200 OK", "{}".to_string()),
+        ("POST", "/api/dispatch/cursor") => (
+            "200 OK",
+            r#"{"paused":false,"cursor_seq":101,"updated_at":"2026-12-30T17:00:01Z"}"#.to_string(),
+        ),
+        _ => ("404 Not Found", "{}".to_string()),
+    }
+}
+
+async fn spawn_memory_mock_hub(
+    state: std::sync::Arc<MemoryMockHubState>,
+) -> (std::net::SocketAddr, tokio::task::JoinHandle<()>) {
+    use tokio::net::TcpListener;
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+    let addr = listener.local_addr().expect("addr");
+    let server = tokio::spawn(async move {
+        loop {
+            let Ok((mut sock, _)) = listener.accept().await else {
+                break;
+            };
+            let st = std::sync::Arc::clone(&state);
+            tokio::spawn(async move {
+                let raw = read_http_request(&mut sock).await;
+                if raw.is_empty() {
+                    return;
+                }
+                let first = raw.lines().next().unwrap_or_default();
+                let mut parts = first.split_whitespace();
+                let method = parts.next().unwrap_or_default();
+                let path = parts.next().unwrap_or_default();
+                let body = raw.split("\r\n\r\n").nth(1).unwrap_or_default();
+                let (status, resp_body) = memory_mock_hub_response(method, path, body, &st);
+                write_http_response(&mut sock, status, "application/json", &resp_body).await;
+            });
+        }
+    });
+    (addr, server)
+}
+
+fn memory_mock_state(turn2_body: &str) -> std::sync::Arc<MemoryMockHubState> {
+    use std::sync::{Arc, Mutex, atomic::AtomicUsize};
+
+    Arc::new(MemoryMockHubState {
+        turn: AtomicUsize::new(0),
+        completed_runs: AtomicUsize::new(0),
+        recall_payloads: Mutex::new(Vec::new()),
+        turn1_msg: sample_msg(
+            100,
+            "demo",
+            "general",
+            "user",
+            Some(AgentRole::Admin),
+            MessageSource::Web,
+            "@worker-1 check crates/bridge-dispatch/src/prompt.rs ordering",
+            vec!["worker-1"],
+        ),
+        turn2_msg: sample_msg(
+            101,
+            "demo",
+            "general",
+            "user",
+            Some(AgentRole::Admin),
+            MessageSource::Web,
+            turn2_body,
+            vec!["worker-1"],
+        ),
+        turn3_msg: sample_msg(
+            102,
+            "demo",
+            "general",
+            "user",
+            Some(AgentRole::Admin),
+            MessageSource::Web,
+            "@worker-1 fresh turn after idle rotation",
+            vec!["worker-1"],
+        ),
+    })
+}
+
+#[tokio::test]
+async fn runner_recalls_project_memories_and_deduplicates_resumed_turns() {
+    use std::collections::BTreeMap;
+    use std::sync::{Arc, atomic::Ordering};
+
+    use bridge_dispatch::{DispatcherRunner, MockDriver, RunOptions};
+
+    let state = memory_mock_state("@worker-1 follow up on tests");
+
+    let (addr, server) = spawn_memory_mock_hub(Arc::clone(&state)).await;
+    let mock_driver = Arc::new(MockDriver::new(true));
+    let mut drivers: BTreeMap<String, Arc<dyn AgentDriver>> = BTreeMap::new();
+    drivers.insert("worker-1".to_string(), mock_driver.clone());
+
+    let runner = DispatcherRunner::with_tokens_and_drivers(
+        subagent_runner_config(addr),
+        "tok-hub",
+        &BTreeMap::new(),
+        &drivers,
+        false,
+    )
+    .expect("build runner");
+
+    // Turn 1 (fresh), Turn 2 (resumed on sid-mem-1), Turn 3 (idle rotation -> fresh sid-mem-2).
+    for (turn_idx, since_seq) in [(0, 99), (1, 100), (2, 101)] {
+        state.turn.store(turn_idx, Ordering::SeqCst);
+        runner
+            .run(RunOptions {
+                dry_run: false,
+                once: true,
+                since_seq: Some(since_seq),
+            })
+            .await
+            .expect("dispatch turn");
+    }
+    server.abort();
+
+    let recalls = state.recall_payloads.lock().unwrap().clone();
+    assert_eq!(recalls.len(), 3, "expected 3 recall calls: {recalls:?}");
+    assert!(recalls[0].get("known_pinned_revision").is_none());
+    assert_eq!(recalls[0]["recently_injected_ids"], serde_json::json!([]));
+    assert_eq!(recalls[0]["run_id"], "drun-mem-1");
+    assert_eq!(recalls[0]["record_telemetry"], true);
+    assert_eq!(
+        recalls[0]["touched_paths"],
+        serde_json::json!(["crates/bridge-dispatch/src/prompt.rs"])
+    );
+
+    assert_eq!(recalls[1]["known_pinned_revision"], "sha256-pin-rev-1");
+    assert_eq!(
+        recalls[1]["recently_injected_ids"],
+        serde_json::json!(["mem-amb-1"])
+    );
+    assert_eq!(recalls[1]["run_id"], "drun-mem-2");
+    assert_eq!(recalls[1]["record_telemetry"], true);
+
+    // Turn 3 rotated to a fresh session, so dedup inputs reset cleanly.
+    assert!(recalls[2].get("known_pinned_revision").is_none());
+    assert_eq!(recalls[2]["recently_injected_ids"], serde_json::json!([]));
+    assert_eq!(recalls[2]["run_id"], "drun-mem-3");
+
+    let recorded = mock_driver.recorded_calls();
+    assert_eq!(recorded.len(), 3);
+    assert!(recorded[0].prompt.contains("[PROJECT MEMORY]"));
+    assert!(recorded[0].prompt.contains("[PINNED MEMORIES]"));
+    assert!(recorded[0].prompt.contains("[RECALLED MEMORIES]"));
+    assert!(recorded[1].prompt.contains("[PROJECT MEMORY]"));
+    assert!(recorded[1].prompt.contains("[MEMORY INDEX]"));
+    assert!(!recorded[1].prompt.contains("[PINNED MEMORIES]"));
+}
+
+#[tokio::test]
+async fn runner_cold_retry_on_session_missing_keeps_recall_telemetry_enabled() {
+    use std::collections::BTreeMap;
+    use std::sync::{Arc, atomic::Ordering};
+    use std::time::Duration;
+
+    use bridge_dispatch::{DispatcherRunner, MockDriver, RunOptions};
+    use tokio::sync::watch;
+
+    let state = memory_mock_state("@worker-1 follow up on cold retry telemetry");
+    let (addr, server) = spawn_memory_mock_hub(Arc::clone(&state)).await;
+    let mock_driver = Arc::new(MockDriver::new(true));
+    let mut drivers: BTreeMap<String, Arc<dyn AgentDriver>> = BTreeMap::new();
+    drivers.insert("worker-1".to_string(), mock_driver.clone());
+
+    let mut cfg = subagent_runner_config(addr);
+    cfg.poll_interval_secs = 1;
+    let runner = DispatcherRunner::with_tokens_and_drivers(
+        cfg,
+        "tok-hub",
+        &BTreeMap::new(),
+        &drivers,
+        false,
+    )
+    .expect("build runner")
+    .with_retry_delays(&[Duration::from_millis(20)]);
+
+    let (stop_tx, stop_rx) = watch::channel(false);
+    let runner_task = tokio::spawn(async move {
+        let opts = RunOptions {
+            dry_run: false,
+            once: false,
+            since_seq: Some(99),
+        };
+        runner.run_until_shutdown(opts, stop_rx).await
+    });
+
+    tokio::time::timeout(Duration::from_secs(10), async {
+        while state.completed_runs.load(Ordering::SeqCst) < 1 {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("turn 1 should complete");
+
+    mock_driver.fail_next("Error: No conversation found with session ID: sid-mem-1");
+    state.turn.store(1, Ordering::SeqCst);
+
+    tokio::time::timeout(Duration::from_secs(10), async {
+        while state.completed_runs.load(Ordering::SeqCst) < 2 {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("turn 2 cold retry should complete");
+
+    let _ = stop_tx.send(true);
+    let _ = tokio::time::timeout(Duration::from_secs(5), runner_task).await;
+    server.abort();
+
+    let recalls = state.recall_payloads.lock().unwrap().clone();
+    assert_eq!(recalls.len(), 3, "expected 3 recall calls: {recalls:?}");
+    assert_eq!(recalls[1]["run_id"], "drun-mem-2");
+    assert_eq!(recalls[1]["known_pinned_revision"], "sha256-pin-rev-1");
+    assert_eq!(
+        recalls[1]["recently_injected_ids"],
+        serde_json::json!(["mem-amb-1"])
+    );
+    assert_eq!(recalls[1]["record_telemetry"], true);
+
+    assert_eq!(recalls[2]["run_id"], "drun-mem-2");
+    assert!(recalls[2].get("known_pinned_revision").is_none());
+    assert_eq!(recalls[2]["recently_injected_ids"], serde_json::json!([]));
+    assert_eq!(recalls[2]["record_telemetry"], true);
+
+    let recorded = mock_driver.recorded_calls();
+    assert_eq!(recorded.len(), 3);
+    assert!(recorded[1].resume_existing);
+    assert!(!recorded[2].resume_existing);
+    assert!(recorded[2].prompt.contains("[PINNED MEMORIES]"));
+    assert!(recorded[2].prompt.contains("[RECALLED MEMORIES]"));
 }

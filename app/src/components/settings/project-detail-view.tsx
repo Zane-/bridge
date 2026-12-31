@@ -15,6 +15,10 @@ import { Icon } from '@/components/icon';
 import { ProjectIcon } from '@/components/project-icon';
 import { formatDefaultBranchChecksBadge } from '@/lib/default-branch-checks';
 import { formatRelativeTime } from '@/lib/format';
+import {
+  formatMemorySummaryLine,
+  normalizeProjectMemoriesResponse,
+} from '@/lib/project-memory';
 import { summarizeEffectiveSkills } from '@/lib/project-skills';
 import { useBridgeStore } from '@/state/bridge-store';
 import { MIN_TOUCH_TARGET, radius, spacing, typography, useAppTheme } from '@/theme';
@@ -24,6 +28,7 @@ import type {
   Project,
   ProjectDispatchSettings,
   ProjectDispatchSettingsPatch,
+  ProjectMemoriesCounts,
   UpsertProjectInput,
 } from '@/types/bridge';
 
@@ -96,6 +101,7 @@ export function ProjectDetailView({
   onOpenAutopilots,
   onOpenModelRouting,
   onOpenSkills,
+  onOpenMemory,
   onOpenMembers,
   onOpenDispatchConfig,
 }: {
@@ -105,6 +111,7 @@ export function ProjectDetailView({
   onOpenAutopilots: () => void;
   onOpenModelRouting: () => void;
   onOpenSkills: () => void;
+  onOpenMemory: () => void;
   onOpenMembers: () => void;
   onOpenDispatchConfig?: () => void;
 }) {
@@ -117,6 +124,7 @@ export function ProjectDetailView({
     autopilots,
     bridges,
     caller,
+    memoryRevision,
     syncingGitHub,
     loadAutopilots,
     selectProject,
@@ -132,6 +140,7 @@ export function ProjectDetailView({
     active: number;
     total: number;
   } | null>(null);
+  const [memoryCounts, setMemoryCounts] = useState<ProjectMemoriesCounts | null>(null);
 
   useEffect(() => {
     void loadAutopilots(project.slug);
@@ -153,6 +162,23 @@ export function ProjectDetailView({
       cancelled = true;
     };
   }, [api, project.slug]);
+
+  useEffect(() => {
+    let cancelled = false;
+    void api
+      .listProjectMemories(project.slug)
+      .then((res) => {
+        if (cancelled) return;
+        const normalized = normalizeProjectMemoriesResponse(res, project.slug);
+        setMemoryCounts(normalized.counts);
+      })
+      .catch(() => {
+        if (!cancelled) setMemoryCounts(null);
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [api, project.slug, memoryRevision]);
 
   const activeAutopilotsCount = useMemo(
     () =>
@@ -1243,6 +1269,28 @@ export function ProjectDetailView({
           showChevron
           onPress={onOpenSkills}
           accessibilityLabel={`Configure Skills for ${project.name}`}
+        />
+        <SettingsRow
+          icon="layers"
+          iconTone={
+            memoryCounts && memoryCounts.needs_review > 0
+              ? 'warning'
+              : memoryCounts && memoryCounts.pinned + memoryCounts.ambient > 0
+                ? 'accent'
+                : 'neutral'
+          }
+          title="Memory"
+          subtitle={formatMemorySummaryLine(memoryCounts)}
+          badge={
+            memoryCounts && memoryCounts.needs_review > 0
+              ? { label: `${memoryCounts.needs_review} to review`, tone: 'warning' }
+              : memoryCounts && memoryCounts.pinned > 0
+                ? { label: `${memoryCounts.pinned} pinned`, tone: 'accent' }
+                : undefined
+          }
+          showChevron
+          onPress={onOpenMemory}
+          accessibilityLabel={`Configure Memory for ${project.name}`}
         />
         <SettingsRow
           icon="sparkles"

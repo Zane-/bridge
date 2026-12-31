@@ -14,11 +14,13 @@ pub mod goal;
 pub mod goal_checkin;
 pub mod handoff;
 pub mod masking;
+pub mod memory;
 pub mod model_catalog;
 pub mod model_family;
 pub mod not_started;
 pub mod origin;
 pub mod pr_refs;
+pub mod report;
 pub mod runs;
 pub mod skill;
 pub mod store;
@@ -58,7 +60,12 @@ pub use build_lease::{
     default_load_high_watermark, default_pool_capacity,
 };
 pub use checks::{FailedCheck, ItemChecks, PullRequestChecks, failure_log_tail};
-pub use config::{BridgeConfig, DiscordConfig, GitHubConfig, VoiceConfig};
+pub use config::{
+    BridgeConfig, DEFAULT_MEMORY_THROTTLE_BASE_RETRY_SECS,
+    DEFAULT_MEMORY_THROTTLE_HIGH_WATERMARK_PERCENT, DEFAULT_MEMORY_THROTTLE_MAX_RETRY_SECS,
+    DEFAULT_MEMORY_THROTTLE_MIN_AVAILABLE_MIB, DEFAULT_MEMORY_THROTTLE_SAMPLE_CACHE_MS,
+    DiscordConfig, GitHubConfig, MemoryThrottleConfig, VoiceConfig,
+};
 pub use diff::{
     DIFF_MAX_FILES, DIFF_MAX_LINE_CHARS, DIFF_MAX_LINES_PER_FILE, DIFF_MAX_TOTAL_BYTES, DiffFile,
     DiffFileStatus, DiffHunk, DiffLimits, DiffLine, DiffLineKind, DiffSource, ItemDiffResponse,
@@ -102,6 +109,29 @@ pub use masking::{
     MaskCredentials, is_typed_by_person, mask_agent_text, masked, redact_known_credentials,
     redact_secrets, request_by_person, typed_by_person,
 };
+pub use memory::{
+    BUILTIN_MEMORY_KINDS, CreateProjectMemory, DEFAULT_AMBIENT_CHAR_BUDGET, DEFAULT_AMBIENT_TOP_K,
+    DEFAULT_MEMORY_KIND, DEFAULT_MEMORY_PRIORITY, DEFAULT_MIN_SIMILARITY_BPS,
+    DEFAULT_PINNED_CHAR_BUDGET, FormattedMemoryPrompt, MAX_AMBIENT_CHAR_BUDGET, MAX_AMBIENT_TOP_K,
+    MAX_CUSTOM_MEMORY_KIND_SLUG_CHARS, MAX_MEMORY_BODY_CHARS, MAX_MEMORY_CONCEPT_CHARS,
+    MAX_MEMORY_CONCEPTS, MAX_MEMORY_INDEX_PROMPT_CHARS, MAX_MEMORY_LINK_TARGET_CHARS,
+    MAX_MEMORY_LINKS, MAX_MEMORY_PRIORITY, MAX_MEMORY_RECALL_LOG_PER_PROJECT,
+    MAX_MEMORY_SLUG_CHARS, MAX_MEMORY_TITLE_CHARS, MAX_MEMORY_TRIGGER_CHARS, MAX_MEMORY_TRIGGERS,
+    MAX_PINNED_CHAR_BUDGET, MAX_SIMILARITY_BPS, MEMORY_SCHEMA_V1, MIN_AMBIENT_CHAR_BUDGET,
+    MIN_AMBIENT_TOP_K, MIN_PINNED_CHAR_BUDGET, MIN_SIMILARITY_BPS, MemoryConfidence,
+    MemoryEmbeddingRecord, MemoryEmbeddingStatus, MemoryExportFile, MemoryFilter, MemoryIndexEntry,
+    MemoryIndexResponse, MemoryLink, MemoryLinkRel, MemoryPromptInput, MemoryRecallCounts,
+    MemoryRecallHit, MemoryRecallLogEntry, MemoryRecallMode, MemoryRecallResponse, MemoryScope,
+    MemorySource, ParsedMemoryDocument, ProjectMemoriesResponse, ProjectMemory,
+    ProjectMemorySettings, RecordMemoryRecall, RepoMemoryOverride, UpdateProjectMemory,
+    UpdateProjectMemorySettings, UpsertRepoMemoryOverride, ValidatedMemorySpec,
+    apply_memory_settings_patch, compute_memory_content_hash, compute_pinned_revision,
+    cosine_similarity, count_memory_concepts, count_memory_modes, decode_vector_f32,
+    encode_vector_f32, format_memory_prompt_section, l2_normalize, normalize_memory_concepts,
+    normalize_memory_scope, normalize_memory_triggers, parse_memory_markdown,
+    render_memory_markdown, scrub_memory_meta, slugify_memory_title, validate_memory_kind,
+    validate_memory_links, validate_memory_slug, validate_memory_spec,
+};
 pub use model_catalog::{
     AgentHarnessInfo, AgentPhaseModelOverrides, DispatchModelCatalogResponse, HarnessCatalog,
     HarnessModelOption, MAX_MODEL_ID_CHARS, MAX_MODEL_OVERRIDE_AGENTS, ModelSelection,
@@ -115,6 +145,10 @@ pub use model_family::{
 pub use not_started::{NotStarted, NotStartedReason, ReportNotStarted};
 pub use origin::Origin;
 pub use pr_refs::extract_pr_numbers;
+pub use report::{
+    DEFAULT_REPORT_CHANNEL, DEFAULT_REPORTS_LIMIT, DailyReport, MAX_REPORTS_LIMIT, ReportSettings,
+    SaveDailyReport, UpdateReportSettings, normalize_report_channel, parse_report_time,
+};
 pub use runs::{
     AgentActivity, AgentRunStats, EVENTS_TRUNCATED_REASON, MAX_RUN_EVENT_BATCH, MAX_RUN_EVENTS,
     MAX_STEER_CHARS, RunEvent, RunEventData, RunEventInput, RunUsage, SessionCost, SteerMode,

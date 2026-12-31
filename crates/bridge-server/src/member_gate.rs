@@ -176,20 +176,35 @@ pub(crate) async fn authorize_request(
     let (parts, bytes, fields) = extract_request_fields(&method, &path, req).await?;
 
     if let Some(scope) = caller.member.as_deref() {
-        let is_profile_update = matches!(
+        let mut member_fields = fields.clone();
+        if matches!(
             (&method, path.as_str()),
             (&Method::PATCH, "/api/me/profile")
-        );
-        let member_fields: Vec<(String, Value)> = if is_profile_update {
+        ) {
             // Human profile display names never touch the agent roster or mention routing.
-            fields
+            member_fields.retain(|(key, _)| key != "display_name");
+        }
+        if matches!(
+            (&method, path.as_str()),
+            (&Method::GET, "/api/projects/{slug}/memories")
+        ) {
+            // `source` here is a read-only facet filter (`human`/`agent`/`repo`/`import`), not a
+            // write-side message/evidence source.
+            member_fields.retain(|(key, _)| key != "source");
+        }
+        if matches!(
+            (&method, path.as_str()),
+            (&Method::POST, "/api/projects/{slug}/memories/recall")
+        ) {
+            let writes_telemetry = member_fields
                 .iter()
-                .filter(|(key, _)| key != "display_name")
-                .cloned()
-                .collect()
-        } else {
-            fields.clone()
-        };
+                .any(|(key, value)| key == "record_telemetry" && value.as_bool() == Some(true));
+            if !writes_telemetry {
+                // Read-only Live Recall Tester lets viewers simulate any agent's scope without
+                // writing.
+                member_fields.retain(|(key, _)| key != "agent_id");
+            }
+        }
         let locked = match (&method, path.as_str()) {
             (&Method::POST, "/api/items") | (&Method::PATCH, "/api/items/{id}") => {
                 ITEM_GITHUB_FIELDS

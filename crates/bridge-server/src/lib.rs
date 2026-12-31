@@ -21,6 +21,7 @@ pub mod http;
 pub mod item_diff;
 mod join;
 mod member_gate;
+pub mod memory;
 pub mod push;
 pub mod releases;
 pub mod review_summary;

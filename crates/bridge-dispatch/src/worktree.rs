@@ -6,14 +6,30 @@
 //! the operator's primary checkout.
 
 use std::collections::BTreeSet;
+use std::fmt::Write as _;
+use std::fs::{File, OpenOptions, TryLockError};
+use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::{Component, Path, PathBuf};
 use std::process::{Command, Stdio};
+use std::sync::{Arc, Mutex, Weak};
 use std::time::{Duration, Instant, SystemTime};
 
 use thiserror::Error;
 
 /// Maximum time allowed for the best-effort `git fetch origin <default>` before reusing a worktree.
 const FETCH_TIMEOUT: Duration = Duration::from_secs(15);
+
+/// Grace period after `SIGTERM` when reaping an orphaned process group left by a killed dispatcher.
+#[cfg(unix)]
+const STALE_PGID_TERM_GRACE: Duration = Duration::from_secs(2);
+
+/// Maximum wait after `SIGKILL` for an orphaned process group to vanish before failing closed.
+#[cfg(unix)]
+const STALE_PGID_KILL_GRACE: Duration = Duration::from_secs(2);
+
+/// Polling interval while waiting for a terminated process group to exit.
+#[cfg(unix)]
+const PGID_POLL_INTERVAL: Duration = Duration::from_millis(25);
 
 /// Errors returned while provisioning or cleaning up an isolated git worktree.
 #[derive(Debug, Error)]
@@ -191,6 +207,515 @@ pub fn resolve_worktree_location(
         path: root.join(&safe_project).join(&safe_agent).join(&safe_scope),
         branch: format!("bridge/{safe_agent}/{safe_scope}"),
     }
+}
+
+/// Advisory OS lock held for the lifetime of a turn (or cleanup sweep) using an isolated worktree.
+///
+/// Lock files live under `<worktree_root>/.locks/<project>/<agent>/<scope>.lock` — strictly outside
+/// both the git working tree (so `git status` stays clean) and every `<project>` directory (so
+/// prune sweeps never mistake lock files for worktrees). The inode is never unlinked on drop to
+/// avoid the POSIX `flock` unlink race.
+///
+/// Exclusive holders write key=value metadata (including the live CLI's process group ID and OS
+/// start time once spawned) and truncate the file to zero bytes on clean drop. If a dispatcher is
+/// killed uncleanly (e.g. `SIGKILL`), the next acquirer detects the leftover `pgid`/`pgid_lstart`
+/// record, terminates any surviving members of that process group, and waits for them to exit
+/// before granting the lock.
+#[derive(Debug)]
+pub struct WorktreeLock {
+    file: Arc<Mutex<File>>,
+    path: PathBuf,
+    exclusive: bool,
+    base_note: String,
+}
+
+/// Lightweight cloneable handle that updates the live CLI's process group metadata inside an
+/// exclusive [`WorktreeLock`] without extending the lock's OS lifetime (backed by a [`Weak`] ref).
+#[derive(Debug, Clone)]
+pub struct WorktreeLockHandle {
+    file: Weak<Mutex<File>>,
+    exclusive: bool,
+    base_note: String,
+}
+
+impl WorktreeLock {
+    /// Absolute path to the advisory lock file backing this guard.
+    #[must_use]
+    pub fn path(&self) -> &Path {
+        &self.path
+    }
+
+    /// Returns a lightweight handle for recording the spawned CLI's process group ID and start
+    /// time in the lock file while this guard is held.
+    #[must_use]
+    pub fn handle(&self) -> WorktreeLockHandle {
+        WorktreeLockHandle {
+            file: Arc::downgrade(&self.file),
+            exclusive: self.exclusive,
+            base_note: self.base_note.clone(),
+        }
+    }
+
+    /// Records the live CLI child's process group ID and OS start time inside this exclusive lock
+    /// file so a restarted dispatcher can reap an orphaned CLI if this process is killed.
+    pub fn record_process_group(&self, pgid: u32, lstart: Option<&str>) {
+        self.handle().record_process_group(pgid, lstart);
+    }
+
+    /// Clears the recorded CLI process group once the child group has cleanly exited.
+    pub fn clear_process_group(&self) {
+        self.handle().clear_process_group();
+    }
+}
+
+impl WorktreeLockHandle {
+    /// Writes `pgid` (and optional `pgid_lstart`) alongside the lock's base metadata.
+    pub fn record_process_group(&self, pgid: u32, lstart: Option<&str>) {
+        if !self.exclusive {
+            return;
+        }
+        let Some(arc) = self.file.upgrade() else {
+            return;
+        };
+        let mut content = self.base_note.clone();
+        if !content.is_empty() && !content.ends_with('\n') {
+            content.push('\n');
+        }
+        let _ = writeln!(content, "pgid={pgid}");
+        if let Some(started) = lstart.map(str::trim).filter(|s| !s.is_empty()) {
+            let _ = writeln!(content, "pgid_lstart={started}");
+        }
+        if let Ok(mut file) = arc.lock() {
+            write_lock_metadata(&mut file, &content);
+        }
+    }
+
+    /// Restores the lock file to its base metadata (no active CLI process group).
+    pub fn clear_process_group(&self) {
+        if !self.exclusive {
+            return;
+        }
+        let Some(arc) = self.file.upgrade() else {
+            return;
+        };
+        if let Ok(mut file) = arc.lock() {
+            write_lock_metadata(&mut file, &self.base_note);
+        }
+    }
+}
+
+impl Drop for WorktreeLock {
+    fn drop(&mut self) {
+        if let Ok(mut file) = self.file.lock() {
+            if self.exclusive {
+                let _ = file.set_len(0);
+                let _ = file.flush();
+            }
+            // Explicitly release the BSD flock before closing the descriptor: if another thread
+            // is concurrently spawning a subprocess (`fork` + `exec` before `O_CLOEXEC` runs),
+            // the short-lived child inherits a dup of this open file description, which would
+            // keep an implicit close-on-drop flock alive until the child execs or exits.
+            let _ = file.unlock();
+        }
+    }
+}
+
+fn write_lock_metadata(file: &mut File, content: &str) {
+    let _ = file.set_len(0);
+    let _ = file.seek(SeekFrom::Start(0));
+    let _ = file.write_all(content.as_bytes());
+    let _ = file.flush();
+}
+
+fn read_lock_file_text(file: &mut File) -> String {
+    let _ = file.seek(SeekFrom::Start(0));
+    let mut buf = String::new();
+    let _ = file.take(1024).read_to_string(&mut buf);
+    buf
+}
+
+fn parse_recorded_pgid(text: &str) -> Option<(u32, Option<String>)> {
+    let mut pgid: Option<u32> = None;
+    let mut lstart: Option<String> = None;
+    for line in text.lines() {
+        let trimmed = line.trim();
+        if let Some(raw) = trimmed.strip_prefix("pgid=") {
+            pgid = raw.trim().parse::<u32>().ok();
+        } else if let Some(raw) = trimmed.strip_prefix("pgid_lstart=") {
+            let val = raw.trim();
+            if !val.is_empty() {
+                lstart = Some(val.to_string());
+            }
+        }
+    }
+    pgid.map(|id| (id, lstart))
+}
+
+/// Queries the OS start timestamp (`LC_ALL=C ps -o lstart= -p <pid>`) for `pid`.
+///
+/// Used to guard against PID reuse before signaling a recorded process group.
+#[must_use]
+pub fn process_start_time(pid: u32) -> Option<String> {
+    #[cfg(unix)]
+    {
+        let out = Command::new("ps")
+            .env("LC_ALL", "C")
+            .args(["-o", "lstart=", "-p", &pid.to_string()])
+            .stdin(Stdio::null())
+            .stderr(Stdio::null())
+            .output()
+            .ok()?;
+        if !out.status.success() {
+            return None;
+        }
+        let text = String::from_utf8_lossy(&out.stdout).trim().to_string();
+        (!text.is_empty()).then_some(text)
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = pid;
+        None
+    }
+}
+
+/// Returns `true` if at least one live process currently belongs to Unix process group `pgid`.
+#[must_use]
+pub fn process_group_has_live_members(pgid: u32) -> bool {
+    #[cfg(unix)]
+    {
+        if pgid <= 1 {
+            return false;
+        }
+        Command::new("/bin/kill")
+            .args(["-0", "--", &format!("-{pgid}")])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status()
+            .is_ok_and(|s| s.success())
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = pgid;
+        false
+    }
+}
+
+#[cfg(unix)]
+fn own_process_group_id() -> Option<u32> {
+    let out = Command::new("ps")
+        .env("LC_ALL", "C")
+        .args(["-o", "pgid=", "-p", &std::process::id().to_string()])
+        .stdin(Stdio::null())
+        .stderr(Stdio::null())
+        .output()
+        .ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    String::from_utf8_lossy(&out.stdout)
+        .trim()
+        .parse::<u32>()
+        .ok()
+}
+
+/// Returns `true` when `pgid` has live members, is not PID 1 or the caller's own process group,
+/// and (when the leader PID is still alive and `recorded_lstart` was captured) its start time
+/// matches `recorded_lstart` so recycled PIDs are never signaled.
+#[must_use]
+pub fn process_group_matches_recorded(pgid: u32, recorded_lstart: Option<&str>) -> bool {
+    #[cfg(unix)]
+    {
+        if pgid <= 1 || pgid == std::process::id() || own_process_group_id() == Some(pgid) {
+            return false;
+        }
+        if !process_group_has_live_members(pgid) {
+            return false;
+        }
+        if let Some(expected) = recorded_lstart.map(str::trim).filter(|s| !s.is_empty())
+            && let Some(actual) = process_start_time(pgid)
+        {
+            return actual == expected;
+        }
+        true
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = (pgid, recorded_lstart);
+        false
+    }
+}
+
+/// Sends `SIGTERM` then `SIGKILL` to Unix process group `pgid` and waits until no member remains.
+/// Returns `true` once the group has fully exited (or was already gone), `false` if members still
+/// survive after `SIGKILL` + `kill_grace`.
+#[must_use]
+pub fn terminate_and_wait_process_group(
+    pgid: u32,
+    term_grace: Duration,
+    kill_grace: Duration,
+) -> bool {
+    #[cfg(unix)]
+    {
+        if !process_group_has_live_members(pgid) {
+            return true;
+        }
+        let target = format!("-{pgid}");
+        if !term_grace.is_zero() {
+            let _ = Command::new("/bin/kill")
+                .args(["-TERM", "--", &target])
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .status();
+            let term_deadline = Instant::now() + term_grace;
+            while Instant::now() < term_deadline {
+                if !process_group_has_live_members(pgid) {
+                    return true;
+                }
+                std::thread::sleep(PGID_POLL_INTERVAL);
+            }
+        }
+        let _ = Command::new("/bin/kill")
+            .args(["-KILL", "--", &target])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status();
+        let kill_deadline = Instant::now() + kill_grace;
+        while Instant::now() < kill_deadline {
+            if !process_group_has_live_members(pgid) {
+                return true;
+            }
+            std::thread::sleep(PGID_POLL_INTERVAL);
+        }
+        !process_group_has_live_members(pgid)
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = (pgid, term_grace, kill_grace);
+        true
+    }
+}
+
+/// Reaps any surviving orphaned CLI process group recorded in a lock file after an unclean
+/// dispatcher exit. Returns `true` if the worktree is clear to use, `false` if an old process
+/// group could not be terminated.
+fn reap_stale_lock_owner(existing_text: &str) -> bool {
+    let Some((pgid, lstart)) = parse_recorded_pgid(existing_text) else {
+        return true;
+    };
+    if !process_group_matches_recorded(pgid, lstart.as_deref()) {
+        return true;
+    }
+    #[cfg(unix)]
+    {
+        terminate_and_wait_process_group(pgid, STALE_PGID_TERM_GRACE, STALE_PGID_KILL_GRACE)
+    }
+    #[cfg(not(unix))]
+    {
+        true
+    }
+}
+
+/// Computes the advisory OS lock file path for a Bridge-managed worktree under `root`.
+///
+/// Returns `None` if `worktree_cwd` is not a direct `<project>/<agent>/<scope>` child of `root`.
+#[must_use]
+pub fn resolve_worktree_lock_path(root: &Path, worktree_cwd: &Path) -> Option<PathBuf> {
+    let rel = worktree_cwd.strip_prefix(root).ok()?;
+    let mut parts = rel.components();
+    let (
+        Some(Component::Normal(project)),
+        Some(Component::Normal(agent)),
+        Some(Component::Normal(scope)),
+        None,
+    ) = (parts.next(), parts.next(), parts.next(), parts.next())
+    else {
+        return None;
+    };
+    Some(
+        root.join(".locks")
+            .join(project)
+            .join(agent)
+            .join(format!("{}.lock", scope.to_string_lossy())),
+    )
+}
+
+/// Computes the advisory OS lock file path for `(project_slug, agent_id, scope_key)` under `root`.
+#[must_use]
+pub fn worktree_lock_path_for_scope(
+    root: &Path,
+    project_slug: &str,
+    agent_id: &str,
+    scope_key: &str,
+) -> PathBuf {
+    let loc = resolve_worktree_location(root, project_slug, agent_id, scope_key);
+    resolve_worktree_lock_path(root, &loc.path).unwrap_or_else(|| {
+        let safe_project = sanitize_segment(project_slug, 24, "project");
+        let safe_agent = sanitize_segment(agent_id, 24, "agent");
+        let safe_scope = sanitize_scope_slug(scope_key);
+        root.join(".locks")
+            .join(safe_project)
+            .join(safe_agent)
+            .join(format!("{safe_scope}.lock"))
+    })
+}
+
+fn try_acquire_lock_file(
+    lock_path: PathBuf,
+    exclusive: bool,
+    owner_note: Option<&str>,
+) -> Result<Option<WorktreeLock>, WorktreeError> {
+    if let Some(parent) = lock_path.parent() {
+        std::fs::create_dir_all(parent).map_err(|source| WorktreeError::Io {
+            context: format!("create worktree lock dir '{}'", parent.display()),
+            source,
+        })?;
+    }
+    let mut file = OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(&lock_path)
+        .map_err(|source| WorktreeError::Io {
+            context: format!("open worktree lock '{}'", lock_path.display()),
+            source,
+        })?;
+    let lock_res = if exclusive {
+        file.try_lock()
+    } else {
+        file.try_lock_shared()
+    };
+    match lock_res {
+        Ok(()) => {
+            let existing = read_lock_file_text(&mut file);
+            if !exclusive && parse_recorded_pgid(&existing).is_some() {
+                // A previous exclusive writer died uncleanly; atomically upgrade this open file
+                // description to exclusive, reap the orphaned CLI process group, clear the file,
+                // and atomically downgrade back to shared in place (avoids any drop/re-open race
+                // with concurrent `fork()`/`exec()` in multi-threaded callers).
+                match file.try_lock() {
+                    Ok(()) => {
+                        let latest = read_lock_file_text(&mut file);
+                        if !reap_stale_lock_owner(&latest) {
+                            let _ = file.unlock();
+                            return Ok(None);
+                        }
+                        write_lock_metadata(&mut file, "");
+                        match file.try_lock_shared() {
+                            Ok(()) => {}
+                            Err(TryLockError::WouldBlock) => {
+                                let _ = file.unlock();
+                                return Ok(None);
+                            }
+                            Err(TryLockError::Error(source)) => {
+                                let _ = file.unlock();
+                                return Err(WorktreeError::Io {
+                                    context: format!(
+                                        "downgrade worktree lock '{}'",
+                                        lock_path.display()
+                                    ),
+                                    source,
+                                });
+                            }
+                        }
+                    }
+                    Err(TryLockError::WouldBlock) => {
+                        let _ = file.unlock();
+                        return Ok(None);
+                    }
+                    Err(TryLockError::Error(source)) => {
+                        let _ = file.unlock();
+                        return Err(WorktreeError::Io {
+                            context: format!("upgrade worktree lock '{}'", lock_path.display()),
+                            source,
+                        });
+                    }
+                }
+            } else if exclusive {
+                if !reap_stale_lock_owner(&existing) {
+                    let _ = file.unlock();
+                    return Ok(None);
+                }
+                let base_note = owner_note.unwrap_or_default().to_string();
+                write_lock_metadata(&mut file, &base_note);
+                return Ok(Some(WorktreeLock {
+                    file: Arc::new(Mutex::new(file)),
+                    path: lock_path,
+                    exclusive: true,
+                    base_note,
+                }));
+            }
+            Ok(Some(WorktreeLock {
+                file: Arc::new(Mutex::new(file)),
+                path: lock_path,
+                exclusive: false,
+                base_note: String::new(),
+            }))
+        }
+        Err(TryLockError::WouldBlock) => Ok(None),
+        Err(TryLockError::Error(source)) => Err(WorktreeError::Io {
+            context: format!("lock worktree '{}'", lock_path.display()),
+            source,
+        }),
+    }
+}
+
+/// Attempts to acquire a non-blocking exclusive or shared OS advisory lock for the worktree
+/// mapped to `(project_slug, agent_id, scope_key)`.
+///
+/// Returns `Ok(Some(guard))` when acquired, `Ok(None)` when another live handle holds a
+/// conflicting lock, or `Err` on filesystem/OS failure.
+///
+/// # Errors
+/// Returns [`WorktreeError::Io`] if the lock file cannot be created, opened, or locked.
+pub fn try_acquire_worktree_lock(
+    root: &Path,
+    project_slug: &str,
+    agent_id: &str,
+    scope_key: &str,
+    exclusive: bool,
+    owner_note: Option<&str>,
+) -> Result<Option<WorktreeLock>, WorktreeError> {
+    let lock_path = worktree_lock_path_for_scope(root, project_slug, agent_id, scope_key);
+    try_acquire_lock_file(lock_path, exclusive, owner_note)
+}
+
+/// Attempts to acquire a non-blocking exclusive or shared OS advisory lock for an existing
+/// Bridge-managed worktree path strictly under `root`.
+///
+/// Returns `Ok(None)` when the path is not a 3-segment `<project>/<agent>/<scope>` child of `root`
+/// or when another live handle holds a conflicting lock.
+///
+/// # Errors
+/// Returns [`WorktreeError::Io`] if the lock file cannot be created, opened, or locked.
+pub fn try_acquire_worktree_lock_at(
+    root: &Path,
+    worktree_cwd: &Path,
+    exclusive: bool,
+    owner_note: Option<&str>,
+) -> Result<Option<WorktreeLock>, WorktreeError> {
+    let Some(lock_path) = resolve_worktree_lock_path(root, worktree_cwd) else {
+        return Ok(None);
+    };
+    try_acquire_lock_file(lock_path, exclusive, owner_note)
+}
+
+/// Best-effort reads the diagnostic holder string written to a worktree lock file (bounded).
+#[must_use]
+pub fn read_worktree_lock_holder(lock_path: &Path) -> Option<String> {
+    let file = File::open(lock_path).ok()?;
+    let mut buf = String::new();
+    file.take(512).read_to_string(&mut buf).ok()?;
+    let compact = buf
+        .lines()
+        .map(str::trim)
+        .filter(|l| !l.is_empty())
+        .collect::<Vec<_>>()
+        .join(" ");
+    (!compact.is_empty()).then_some(compact)
 }
 
 /// Returns the existing on-disk isolated worktree for `(project, agent, scope)` if one is
@@ -547,7 +1072,13 @@ fn attach_existing_branch_worktree(
     let safe_project = sanitize_segment(project_slug, 24, "project");
     let safe_agent = sanitize_segment(agent_id, 24, "agent");
     let agent_root = root.join(&safe_project).join(&safe_agent);
+    let canon_root = std::fs::canonicalize(root).unwrap_or_else(|_| root.to_path_buf());
+    let canon_holder = std::fs::canonicalize(&holder).unwrap_or_else(|_| holder.clone());
+    // Hold the sibling worktree's exclusive advisory lock while checking cleanliness and
+    // detaching HEAD so we never switch a checkout out from under a live turn.
     if is_path_within(&holder, &agent_root)
+        && let Ok(Some(_holder_lock)) =
+            try_acquire_worktree_lock_at(&canon_root, &canon_holder, true, None)
         && is_worktree_clean(&holder)
         && run_git(&holder, &["checkout", "--detach", "HEAD"]).is_ok()
     {
@@ -1121,6 +1652,11 @@ fn stage_idle_and_orphaned_cargo_targets(
             if !cargo_target_is_idle_enough(&target_dir, min_idle_age) {
                 continue;
             }
+            // Skip targets whose scope worktree is currently locked by a live turn.
+            let Ok(Some(_lock)) = try_acquire_worktree_lock_at(&canon_root, &canon_wt, true, None)
+            else {
+                continue;
+            };
             if let Some(staged) =
                 stage_cargo_target_for_trash(worktree_root, &target_dir, project_segment)
             {
@@ -1160,6 +1696,86 @@ fn worktree_is_idle_enough(wt_path: &Path, min_idle_age: Duration) -> bool {
     }
 }
 
+struct PruneContext<'a> {
+    canon_root: &'a Path,
+    repo_root: &'a Path,
+    base_sha: &'a str,
+    active_worktree_paths: &'a BTreeSet<PathBuf>,
+    canon_active: &'a BTreeSet<PathBuf>,
+    min_idle_age: Duration,
+}
+
+fn prune_ephemeral_worktree_entry(
+    ctx: &PruneContext<'_>,
+    wt_path: &Path,
+    report: &mut PruneReport,
+    trash_dirs: &mut Vec<PathBuf>,
+) {
+    let Some(scope_name) = wt_path.file_name().and_then(|s| s.to_str()) else {
+        return;
+    };
+    if !is_ephemeral_scope_dir(scope_name) {
+        report.kept_persistent += 1;
+        return;
+    }
+    let canon_wt = std::fs::canonicalize(wt_path).unwrap_or_else(|_| wt_path.to_path_buf());
+    if ctx.canon_active.contains(&canon_wt) || ctx.active_worktree_paths.contains(wt_path) {
+        report.kept_active += 1;
+        return;
+    }
+    if !worktree_is_idle_enough(wt_path, ctx.min_idle_age) {
+        report.kept_recent += 1;
+        return;
+    }
+    if !wt_path.join(".git").exists() {
+        return;
+    }
+    let Ok(Some(_lock)) = try_acquire_worktree_lock_at(ctx.canon_root, &canon_wt, true, None)
+    else {
+        report.kept_active += 1;
+        return;
+    };
+    let Ok(porcelain) = run_git(wt_path, &["status", "--porcelain"]) else {
+        report.kept_dirty += 1;
+        return;
+    };
+    if !porcelain.trim().is_empty() {
+        report.kept_dirty += 1;
+        return;
+    }
+    let Ok(head_raw) = run_git(wt_path, &["rev-parse", "--verify", "--quiet", "HEAD"]) else {
+        report.kept_unmerged += 1;
+        return;
+    };
+    let head_sha = head_raw.trim();
+    if run_git(
+        ctx.repo_root,
+        &["merge-base", "--is-ancestor", head_sha, ctx.base_sha],
+    )
+    .is_err()
+    {
+        report.kept_unmerged += 1;
+        return;
+    }
+
+    // Remove any leftover local Cargo target directory first so `git worktree remove`
+    // doesn't struggle over untracked build artifacts.
+    let local_target = wt_path.join("target");
+    if is_real_dir(&local_target) {
+        let _ = std::fs::remove_dir_all(&local_target);
+    }
+
+    if let Ok((true, staged_target)) =
+        cleanup_worktree_and_stage_target_locked(ctx.canon_root, &canon_wt)
+    {
+        report.pruned += 1;
+        if let Some(staged) = staged_target {
+            trash_dirs.push(staged);
+            report.pruned_target_dirs += 1;
+        }
+    }
+}
+
 /// Safely prunes clean, idle, merged ephemeral (`pr-*`, `item-*`, and `sub-*`) worktrees for
 /// `project_slug` under `worktree_root`, and evicts idle or orphaned per-worktree Cargo build
 /// folders of any scope/git state (keeping the worktree itself intact when not eligible for
@@ -1195,6 +1811,8 @@ pub fn prune_merged_ephemeral_worktrees(
         .collect();
     let project_dir = worktree_root.join(&safe_project);
     let mut trash_dirs = Vec::new();
+    let canon_root =
+        std::fs::canonicalize(worktree_root).unwrap_or_else(|_| worktree_root.to_path_buf());
 
     if let Ok(agent_entries) = std::fs::read_dir(&project_dir) {
         let clean_default = {
@@ -1215,6 +1833,14 @@ pub fn prune_merged_ephemeral_worktrees(
                 .collect();
             agent_dirs.sort();
 
+            let prune_ctx = PruneContext {
+                canon_root: &canon_root,
+                repo_root,
+                base_sha: &base_sha,
+                active_worktree_paths,
+                canon_active: &canon_active,
+                min_idle_age,
+            };
             for agent_dir in agent_dirs {
                 let Ok(scope_entries) = std::fs::read_dir(&agent_dir) else {
                     continue;
@@ -1227,14 +1853,9 @@ pub fn prune_merged_ephemeral_worktrees(
                 scope_dirs.sort();
 
                 for wt_path in scope_dirs {
-                    prune_single_ephemeral_worktree(
-                        worktree_root,
-                        repo_root,
+                    prune_ephemeral_worktree_entry(
+                        &prune_ctx,
                         &wt_path,
-                        &base_sha,
-                        active_worktree_paths,
-                        &canon_active,
-                        min_idle_age,
                         &mut report,
                         &mut trash_dirs,
                     );
@@ -1268,76 +1889,6 @@ pub fn prune_merged_ephemeral_worktrees(
     report
 }
 
-#[allow(clippy::too_many_arguments)]
-fn prune_single_ephemeral_worktree(
-    worktree_root: &Path,
-    repo_root: &Path,
-    wt_path: &Path,
-    base_sha: &str,
-    active_worktree_paths: &BTreeSet<PathBuf>,
-    canon_active: &BTreeSet<PathBuf>,
-    min_idle_age: Duration,
-    report: &mut PruneReport,
-    trash_dirs: &mut Vec<PathBuf>,
-) {
-    let Some(scope_name) = wt_path.file_name().and_then(|s| s.to_str()) else {
-        return;
-    };
-    if !is_ephemeral_scope_dir(scope_name) {
-        report.kept_persistent += 1;
-        return;
-    }
-    let canon_wt = std::fs::canonicalize(wt_path).unwrap_or_else(|_| wt_path.to_path_buf());
-    if canon_active.contains(&canon_wt) || active_worktree_paths.contains(wt_path) {
-        report.kept_active += 1;
-        return;
-    }
-    if !worktree_is_idle_enough(wt_path, min_idle_age) {
-        report.kept_recent += 1;
-        return;
-    }
-    if !wt_path.join(".git").exists() {
-        return;
-    }
-    let Ok(porcelain) = run_git(wt_path, &["status", "--porcelain"]) else {
-        report.kept_dirty += 1;
-        return;
-    };
-    if !porcelain.trim().is_empty() {
-        report.kept_dirty += 1;
-        return;
-    }
-    let Ok(head_raw) = run_git(wt_path, &["rev-parse", "--verify", "--quiet", "HEAD"]) else {
-        report.kept_unmerged += 1;
-        return;
-    };
-    let head_sha = head_raw.trim();
-    if run_git(
-        repo_root,
-        &["merge-base", "--is-ancestor", head_sha, base_sha],
-    )
-    .is_err()
-    {
-        report.kept_unmerged += 1;
-        return;
-    }
-
-    // Remove any leftover local Cargo target directory first so `git worktree remove`
-    // doesn't struggle over untracked build artifacts.
-    let local_target = wt_path.join("target");
-    if is_real_dir(&local_target) {
-        let _ = std::fs::remove_dir_all(&local_target);
-    }
-
-    if let Ok((true, staged_target)) = cleanup_worktree_and_stage_target(worktree_root, wt_path) {
-        report.pruned += 1;
-        if let Some(staged) = staged_target {
-            trash_dirs.push(staged);
-            report.pruned_target_dirs += 1;
-        }
-    }
-}
-
 fn cleanup_worktree_and_stage_target(
     root: &Path,
     worktree_cwd: &Path,
@@ -1354,20 +1905,29 @@ fn cleanup_worktree_and_stage_target(
     if !canon_cwd.starts_with(&canon_root) || canon_cwd == canon_root {
         return Ok((false, None));
     }
+    let Some(_lock) = try_acquire_worktree_lock_at(&canon_root, &canon_cwd, true, None)? else {
+        return Ok((false, None));
+    };
+    cleanup_worktree_and_stage_target_locked(&canon_root, &canon_cwd)
+}
 
+fn cleanup_worktree_and_stage_target_locked(
+    canon_root: &Path,
+    canon_cwd: &Path,
+) -> Result<(bool, Option<PathBuf>), WorktreeError> {
     // Never discard uncommitted or untracked changes on reset.
-    let porcelain = run_git(&canon_cwd, &["status", "--porcelain"])?;
+    let porcelain = run_git(canon_cwd, &["status", "--porcelain"])?;
     if !porcelain.trim().is_empty() {
         return Ok((false, None));
     }
 
     let common_dir = run_git(
-        &canon_cwd,
+        canon_cwd,
         &["rev-parse", "--path-format=absolute", "--git-common-dir"],
     )?
     .trim()
     .to_string();
-    let branch = run_git(&canon_cwd, &["rev-parse", "--abbrev-ref", "HEAD"])
+    let branch = run_git(canon_cwd, &["rev-parse", "--abbrev-ref", "HEAD"])
         .ok()
         .map_or_default(|s| s.trim().to_string());
 
@@ -1375,7 +1935,7 @@ fn cleanup_worktree_and_stage_target(
         .arg("--git-dir")
         .arg(&common_dir)
         .args(["worktree", "remove"])
-        .arg(&canon_cwd)
+        .arg(canon_cwd)
         .output()
         .map_err(|source| WorktreeError::Io {
             context: "spawn git worktree remove".to_string(),
@@ -1393,8 +1953,8 @@ fn cleanup_worktree_and_stage_target(
 
     // Atomically move this worktree's isolated Cargo target dir into `.trash/<uuid>` so a new
     // turn on the same scope never races with `remove_dir_all`.
-    let staged_target = cargo_target_entry_for_worktree_path(&canon_root, &canon_cwd)
-        .and_then(|(proj, dir)| stage_cargo_target_for_trash(&canon_root, &dir, &proj));
+    let staged_target = cargo_target_entry_for_worktree_path(canon_root, canon_cwd)
+        .and_then(|(proj, dir)| stage_cargo_target_for_trash(canon_root, &dir, &proj));
 
     // Delete the branch only if fully merged (`-d`, never `-D`).
     if branch.starts_with("bridge/") {
@@ -1408,15 +1968,16 @@ fn cleanup_worktree_and_stage_target(
     Ok((true, staged_target))
 }
 
-/// Safely removes a Bridge-managed isolated worktree ONLY if it lives strictly inside `root`
-/// and has zero uncommitted or untracked changes. Merged `bridge/*` branches are deleted with
-/// `-d` (never `-D`) so unpushed/unmerged commits are never lost.
+/// Safely removes a Bridge-managed isolated worktree ONLY if it lives strictly inside `root`,
+/// no live turn holds its OS advisory lock, and it has zero uncommitted or untracked changes.
+/// Merged `bridge/*` branches are deleted with `-d` (never `-D`) so unpushed/unmerged commits
+/// are never lost.
 ///
 /// Any matching per-worktree Cargo target directory is atomically moved to `.trash/<uuid>` and
 /// deleted in a background thread so a subsequent turn never races with deletion.
 ///
 /// Returns `Ok(true)` when a clean worktree was removed, `Ok(false)` when skipped (unmanaged path,
-/// already absent, or dirty).
+/// already absent, locked by a live turn, or dirty).
 ///
 /// # Errors
 /// Returns [`WorktreeError`] if git fails unexpectedly while removing a clean worktree.

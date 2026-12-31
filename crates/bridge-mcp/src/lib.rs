@@ -8,6 +8,7 @@ pub mod reach;
 pub mod server;
 pub mod state;
 pub mod stdio;
+pub mod throttle;
 pub mod tools;
 
 pub use hooks::{
@@ -25,6 +26,11 @@ pub use reach::ProjectReach;
 pub use server::{apply_dispatched_headers, mcp_router};
 pub use state::{CallScope, McpCaller, McpState};
 pub use stdio::{run_stdio_bridge, run_stdio_bridge_with_io};
+pub use throttle::{
+    HostMemoryMetrics, MemoryPressureLevel, MemoryThrottler, ThrottleRejection, is_heavy_tool,
+    is_throttle_exempt_tool, parse_macos_sysctl_memory, parse_macos_vm_stat, parse_proc_meminfo,
+    sample_host_memory,
+};
 pub use tools::{
     VerifyRequest, WAIT_PRESENCE_HEARTBEAT_INTERVAL, authorize_goal_create,
     authorize_goal_evidence, authorize_goal_update, authorize_project_codepaths,

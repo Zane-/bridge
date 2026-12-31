@@ -1,0 +1,95 @@
+# proto-file: ../../schema/context_test.proto
+# proto-message: TestSuite
+#
+# What main does today. Trigger cases join this file with task 4a.
+
+cases {
+  name: "skills.only_matching_modes_are_injected"
+  description: "A skill with modes fires only in them; one without fires in all."
+  interface: INTERFACE_SKILL_SELECTOR
+  steps {
+    call {
+      select_skills {
+        mode: MODE_REVIEW
+        char_budget: 6000
+        skills { name: "build-only" modes: MODE_BUILD body: "b" }
+        skills { name: "everywhere" body: "e" }
+        skills { name: "review-only" modes: MODE_REVIEW body: "r" }
+      }
+    }
+    expect { selected_skills { names: "everywhere" names: "review-only" } }
+  }
+}
+
+cases {
+  name: "skills.admin_overrides_a_repo_skill_of_the_same_name"
+  description: "Names match without case, and a disabled admin skill switches the repo one off."
+  interface: INTERFACE_SKILL_SELECTOR
+  steps {
+    call {
+      select_skills {
+        mode: MODE_BUILD
+        char_budget: 6000
+        skills { name: "Deploy" body: "repo" }
+        skills { name: "deploy" body: "admin" origin: ORIGIN_ADMIN disabled: true }
+        skills { name: "zeta" body: "z" origin: ORIGIN_ADMIN }
+        skills { name: "alpha" body: "a" }
+      }
+    }
+    expect { selected_skills { names: "zeta" names: "alpha" } }
+  }
+}
+
+cases {
+  name: "skills.budget_drops_what_does_not_fit"
+  description: "A skill that does not fit is counted as dropped, not cut in half."
+  interface: INTERFACE_SKILL_SELECTOR
+  steps {
+    call {
+      select_skills {
+        mode: MODE_BUILD
+        char_budget: 200
+        skills { name: "a" body: "short" }
+        skills {
+          name: "b"
+          body: "0123456789012345678901234567890123456789012345678901234567890123456789012345678901234567890123456789012345678901234567890123456789012345678901234567890123456789012345678901234567890123456789"
+        }
+      }
+    }
+    expect { selected_skills { names: "a" dropped: 1 } }
+  }
+}
+
+cases {
+  name: "skills.first_oversized_skill_is_truncated"
+  description: "When even the first skill does not fit, it is cut to the budget and reported."
+  interface: INTERFACE_SKILL_SELECTOR
+  steps {
+    call {
+      select_skills {
+        mode: MODE_BUILD
+        char_budget: 200
+        skills {
+          name: "big"
+          body: "0123456789012345678901234567890123456789012345678901234567890123456789012345678901234567890123456789012345678901234567890123456789012345678901234567890123456789012345678901234567890123456789"
+        }
+      }
+    }
+    expect { selected_skills { names: "big" truncated: "big" } }
+  }
+}
+
+cases {
+  name: "skills.zero_budget_injects_nothing"
+  description: "No budget means no prompt text."
+  interface: INTERFACE_SKILL_SELECTOR
+  steps {
+    call {
+      select_skills {
+        mode: MODE_PLAN
+        skills { name: "a" body: "a" }
+      }
+    }
+    expect { selected_skills { dropped: 1 } }
+  }
+}

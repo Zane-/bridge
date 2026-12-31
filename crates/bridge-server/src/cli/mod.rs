@@ -1,5 +1,8 @@
 //! Clap CLI definitions and subcommand dispatch for the `bridge` binary.
 
+mod backup;
+mod backup_io;
+mod backup_verify;
 mod commands;
 mod doctor;
 pub mod lease;
@@ -33,6 +36,14 @@ pub const ENV_BRIDGE_HUB_URL: &str = "BRIDGE_HUB_URL";
 pub const ENV_BRIDGE_DB: &str = "BRIDGE_DB";
 /// Environment variable overriding the Hub-wide total attachment storage quota in bytes.
 pub const ENV_BRIDGE_MAX_ATTACHMENT_STORAGE_BYTES: &str = "BRIDGE_MAX_ATTACHMENT_STORAGE_BYTES";
+/// Environment variable toggling MCP host memory-pressure throttling (`true`/`false`/`1`/`0`).
+pub const ENV_BRIDGE_MEMORY_THROTTLE_ENABLED: &str = "BRIDGE_MEMORY_THROTTLE_ENABLED";
+/// Environment variable overriding the MCP memory throttling high-watermark percentage (`1..=99`).
+pub const ENV_BRIDGE_MEMORY_THROTTLE_HIGH_WATERMARK_PERCENT: &str =
+    "BRIDGE_MEMORY_THROTTLE_HIGH_WATERMARK_PERCENT";
+/// Environment variable overriding the MCP memory throttling minimum available RAM floor (MiB).
+pub const ENV_BRIDGE_MEMORY_THROTTLE_MIN_AVAILABLE_MIB: &str =
+    "BRIDGE_MEMORY_THROTTLE_MIN_AVAILABLE_MIB";
 /// Default Discord bot token environment variable name.
 pub const CLI_DEFAULT_DISCORD_TOKEN_ENV: &str = DEFAULT_DISCORD_BOT_TOKEN_ENV;
 /// Fallback Discord bot token environment variable name.
@@ -164,6 +175,10 @@ pub enum Commands {
     Doctor(DoctorArgs),
     /// Run the Auto-Routing Session Dispatcher daemon (ships disabled until opted in).
     Dispatch(DispatchArgs),
+    /// Create a WAL-safe backup of the hub database and referenced attachments.
+    Backup(BackupArgs),
+    /// Verify a backup directory and restore the hub database and attachments.
+    Restore(RestoreArgs),
     /// Inspect or acquire Hub build leases for coordinating heavy compilation and test commands.
     Lease {
         /// Build-lease subcommand.
@@ -480,6 +495,32 @@ pub struct DispatchArgs {
     pub since_seq: Option<i64>,
 }
 
+/// Arguments for `bridge backup`.
+#[derive(Debug, Args)]
+pub struct BackupArgs {
+    /// Destination directory for the backup bundle (must not already exist).
+    pub output: PathBuf,
+    /// SQLite database path (env `BRIDGE_DB`, default `~/.local/share/bridge/bridge.db`).
+    #[arg(long)]
+    pub db: Option<PathBuf>,
+}
+
+/// Arguments for `bridge restore`.
+#[derive(Debug, Args)]
+pub struct RestoreArgs {
+    /// Backup directory created by `bridge backup`.
+    pub backup: PathBuf,
+    /// SQLite database path to restore into (env `BRIDGE_DB`, default `~/.local/share/bridge/bridge.db`).
+    #[arg(long)]
+    pub db: Option<PathBuf>,
+    /// Replace an existing database and attachments (previous data is moved to a rollback folder).
+    #[arg(long)]
+    pub force: bool,
+    /// Verify the backup manifest, checksums, integrity, and attachments without modifying data.
+    #[arg(long)]
+    pub verify_only: bool,
+}
+
 /// Returns the default dispatcher config path (`~/.local/share/bridge/dispatch.toml`).
 #[must_use]
 pub fn default_dispatch_config_path() -> PathBuf {
@@ -530,6 +571,14 @@ pub async fn run(cli: Cli) -> Result<ExitCode> {
         }
         Commands::Dispatch(args) => {
             commands::run_dispatch(args).await?;
+            Ok(ExitCode::SUCCESS)
+        }
+        Commands::Backup(args) => {
+            backup::run_backup(&args)?;
+            Ok(ExitCode::SUCCESS)
+        }
+        Commands::Restore(args) => {
+            backup::run_restore(&args)?;
             Ok(ExitCode::SUCCESS)
         }
         Commands::Lease { action } => lease::run_lease(action).await,

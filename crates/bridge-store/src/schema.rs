@@ -305,6 +305,33 @@ CREATE TABLE IF NOT EXISTS attachments (
 CREATE INDEX IF NOT EXISTS idx_attachments_project_created
     ON attachments (project_slug, created_at DESC);
 
+CREATE TABLE IF NOT EXISTS daily_reports (
+    project_slug TEXT NOT NULL,
+    report_date TEXT NOT NULL,
+    revision INTEGER NOT NULL DEFAULT 1,
+    attachment_id TEXT NOT NULL,
+    summary TEXT NOT NULL,
+    window_start TEXT NOT NULL,
+    window_end TEXT NOT NULL,
+    channel TEXT NOT NULL DEFAULT 'general',
+    message_seq INTEGER,
+    generated_by TEXT NOT NULL,
+    includes_private_activity INTEGER NOT NULL DEFAULT 1,
+    created_at TEXT NOT NULL,
+    PRIMARY KEY (project_slug, report_date)
+);
+
+CREATE INDEX IF NOT EXISTS idx_daily_reports_unannounced
+    ON daily_reports (created_at)
+    WHERE message_seq IS NULL;
+
+CREATE TABLE IF NOT EXISTS daily_report_settings (
+    project_slug TEXT PRIMARY KEY NOT NULL,
+    enabled INTEGER NOT NULL DEFAULT 1,
+    time_utc TEXT,
+    channel TEXT NOT NULL DEFAULT 'general'
+);
+
 CREATE TABLE IF NOT EXISTS runner_cursors (
     agent_id TEXT PRIMARY KEY,
     cursor_seq INTEGER NOT NULL
@@ -906,6 +933,115 @@ CREATE INDEX IF NOT EXISTS idx_subagents_parent_run_status
 
 CREATE INDEX IF NOT EXISTS idx_subagents_parent_agent_status
     ON subagents (LOWER(parent_agent_id), status);
+
+CREATE TABLE IF NOT EXISTS project_memories (
+    id TEXT PRIMARY KEY NOT NULL,
+    project_slug TEXT NOT NULL,
+    slug TEXT NOT NULL,
+    title TEXT NOT NULL,
+    body TEXT NOT NULL,
+    recall_mode TEXT NOT NULL DEFAULT 'ambient',
+    kind TEXT NOT NULL DEFAULT 'decision',
+    concepts_json TEXT NOT NULL DEFAULT '[]',
+    triggers_json TEXT NOT NULL DEFAULT '[]',
+    scope_json TEXT NOT NULL DEFAULT '{}',
+    priority INTEGER NOT NULL DEFAULT 50,
+    source TEXT NOT NULL DEFAULT 'human',
+    repo_path TEXT,
+    author_id TEXT NOT NULL,
+    confidence TEXT NOT NULL DEFAULT 'confirmed',
+    links_json TEXT NOT NULL DEFAULT '[]',
+    meta_json TEXT NOT NULL DEFAULT '{}',
+    content_hash TEXT NOT NULL,
+    recall_count INTEGER NOT NULL DEFAULT 0,
+    last_recalled_at TEXT,
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL
+);
+
+CREATE UNIQUE INDEX IF NOT EXISTS idx_project_memories_project_slug
+    ON project_memories (project_slug, LOWER(slug));
+
+CREATE INDEX IF NOT EXISTS idx_project_memories_recall_priority
+    ON project_memories (project_slug, recall_mode, priority DESC, updated_at DESC);
+
+CREATE TABLE IF NOT EXISTS memory_concepts (
+    memory_id TEXT NOT NULL REFERENCES project_memories(id) ON DELETE CASCADE,
+    project_slug TEXT NOT NULL,
+    concept TEXT NOT NULL,
+    PRIMARY KEY (memory_id, concept)
+);
+
+CREATE INDEX IF NOT EXISTS idx_memory_concepts_project_concept
+    ON memory_concepts (project_slug, concept);
+
+CREATE TABLE IF NOT EXISTS memory_links (
+    memory_id TEXT NOT NULL REFERENCES project_memories(id) ON DELETE CASCADE,
+    project_slug TEXT NOT NULL,
+    rel TEXT NOT NULL,
+    target TEXT NOT NULL,
+    PRIMARY KEY (memory_id, rel, target)
+);
+
+CREATE INDEX IF NOT EXISTS idx_memory_links_project_target
+    ON memory_links (project_slug, target);
+
+CREATE TABLE IF NOT EXISTS memory_embeddings (
+    memory_id TEXT PRIMARY KEY NOT NULL REFERENCES project_memories(id) ON DELETE CASCADE,
+    project_slug TEXT NOT NULL,
+    provider TEXT NOT NULL,
+    model TEXT NOT NULL,
+    dims INTEGER NOT NULL,
+    content_hash TEXT NOT NULL,
+    vector_blob BLOB NOT NULL,
+    updated_at TEXT NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_memory_embeddings_project_provider_model
+    ON memory_embeddings (project_slug, provider, model);
+
+CREATE TABLE IF NOT EXISTS memory_recall_log (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    project_slug TEXT NOT NULL,
+    memory_id TEXT NOT NULL,
+    memory_title TEXT NOT NULL DEFAULT '',
+    memory_slug TEXT NOT NULL DEFAULT '',
+    run_id TEXT,
+    agent_id TEXT NOT NULL,
+    recall_mode TEXT NOT NULL,
+    score REAL,
+    reason TEXT NOT NULL DEFAULT '',
+    created_at TEXT NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_memory_recall_log_run
+    ON memory_recall_log (run_id, id);
+
+CREATE INDEX IF NOT EXISTS idx_memory_recall_log_project_memory_created
+    ON memory_recall_log (project_slug, memory_id, created_at);
+
+CREATE TABLE IF NOT EXISTS project_memory_settings (
+    project_slug TEXT PRIMARY KEY NOT NULL,
+    pinned_char_budget INTEGER NOT NULL DEFAULT 4000,
+    ambient_char_budget INTEGER NOT NULL DEFAULT 4000,
+    ambient_top_k INTEGER NOT NULL DEFAULT 5,
+    min_similarity_bps INTEGER NOT NULL DEFAULT 3500,
+    require_pin_approval INTEGER NOT NULL DEFAULT 1,
+    mirror_to_disk INTEGER NOT NULL DEFAULT 0,
+    embedding_provider TEXT,
+    embedding_model TEXT,
+    updated_at TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS repo_memory_overrides (
+    project_slug TEXT NOT NULL,
+    repo_path TEXT NOT NULL,
+    recall_mode TEXT,
+    priority INTEGER,
+    updated_by TEXT NOT NULL,
+    updated_at TEXT NOT NULL,
+    PRIMARY KEY (project_slug, repo_path)
+);
 ";
 
 /// Configures `SQLite` pragmas and applies idempotent DDL + additive migrations.
@@ -922,6 +1058,8 @@ pub(crate) fn init_schema(conn: &Connection) -> BridgeResult<()> {
     ensure_review_columns(conn)?;
     ensure_work_item_task_columns(conn)?;
     ensure_goal_merge_holds(conn)?;
+    ensure_daily_report_columns(conn)?;
+    ensure_item_merge_times(conn)?;
     ensure_goal_autonomy_columns(conn)?;
     ensure_session_route_columns(conn)?;
     ensure_dispatch_control_columns(conn)?;
@@ -935,6 +1073,7 @@ pub(crate) fn init_schema(conn: &Connection) -> BridgeResult<()> {
     ensure_milestone_columns(conn)?;
     ensure_forum_threads_columns(conn)?;
     ensure_search_fts(conn)?;
+    ensure_memories_fts(conn)?;
     crate::milestones::backfill_milestone_threads(conn)?;
     ensure_shared_projects(conn)?;
     Ok(())
@@ -1692,6 +1831,51 @@ fn ensure_goal_merge_holds(conn: &Connection) -> BridgeResult<()> {
     .map_err(|err| map_sqlite_err("init goal merge holds", &err))
 }
 
+/// Ensures `daily_reports` rows record whether they include agent or goal data. Defaults to `1`
+/// (fail-closed) so rows created before this column stay hidden from Viewers added later.
+fn ensure_daily_report_columns(conn: &Connection) -> BridgeResult<()> {
+    let columns = table_columns(conn, "daily_reports")?;
+    if !columns.contains("includes_private_activity") {
+        conn.execute(
+            "ALTER TABLE daily_reports ADD COLUMN includes_private_activity INTEGER NOT NULL DEFAULT 1",
+            [],
+        )
+        .map_err(|err| map_sqlite_err("migrate daily_reports.includes_private_activity", &err))?;
+    }
+    Ok(())
+}
+
+/// Records when each work item first reached `merged`, so daily reports do not depend on
+/// `updated_at` once a merged item is later edited. Triggers cover every write path; the trailing
+/// insert backfills items merged before this table existed with their last update.
+fn ensure_item_merge_times(conn: &Connection) -> BridgeResult<()> {
+    conn.execute_batch(
+        "CREATE TABLE IF NOT EXISTS item_merge_times (
+            item_id TEXT PRIMARY KEY NOT NULL REFERENCES work_items(id) ON DELETE CASCADE,
+            merged_at TEXT NOT NULL
+        );
+
+        CREATE INDEX IF NOT EXISTS idx_item_merge_times_merged_at
+            ON item_merge_times (merged_at);
+
+        CREATE TRIGGER IF NOT EXISTS item_merge_times_ai AFTER INSERT ON work_items
+        WHEN new.status = 'merged' BEGIN
+            INSERT OR IGNORE INTO item_merge_times (item_id, merged_at)
+            VALUES (new.id, new.updated_at);
+        END;
+
+        CREATE TRIGGER IF NOT EXISTS item_merge_times_au AFTER UPDATE OF status ON work_items
+        WHEN new.status = 'merged' AND old.status != 'merged' BEGIN
+            INSERT OR IGNORE INTO item_merge_times (item_id, merged_at)
+            VALUES (new.id, new.updated_at);
+        END;
+
+        INSERT OR IGNORE INTO item_merge_times (item_id, merged_at)
+        SELECT id, updated_at FROM work_items WHERE status = 'merged';",
+    )
+    .map_err(|err| map_sqlite_err("init item merge times", &err))
+}
+
 /// Ensures `goals` tables written before per-goal autonomy gain its columns. The defaults keep
 /// existing goals as they were: agent edits follow the project, and PRs need an approval card.
 fn ensure_goal_autonomy_columns(conn: &Connection) -> BridgeResult<()> {
@@ -1842,6 +2026,70 @@ fn ensure_search_fts(conn: &Connection) -> BridgeResult<()> {
             [],
         )
         .map_err(|err| map_sqlite_err("backfill threads_fts", &err))?;
+    }
+
+    Ok(())
+}
+
+/// Creates the standalone `memories_fts` virtual table (`memory_id`/`project_slug` unindexed,
+/// maintained transactionally by `crate::memories`) and backfills any pre-existing rows once.
+fn ensure_memories_fts(conn: &Connection) -> BridgeResult<()> {
+    let had_memories_fts = sqlite_object_exists(conn, "memories_fts")?;
+
+    conn.execute_batch(
+        "CREATE VIRTUAL TABLE IF NOT EXISTS memories_fts USING fts5(
+            memory_id UNINDEXED,
+            project_slug UNINDEXED,
+            title,
+            body,
+            concepts_text,
+            triggers_text,
+            tokenize='unicode61 remove_diacritics 2'
+        );",
+    )
+    .map_err(|err| map_sqlite_err("init memories_fts schema", &err))?;
+
+    if !had_memories_fts {
+        let mut stmt = conn
+            .prepare(
+                "SELECT id, project_slug, title, body, concepts_json, triggers_json
+                 FROM project_memories",
+            )
+            .map_err(|err| map_sqlite_err("prepare memories_fts backfill", &err))?;
+        let rows = stmt
+            .query_map([], |row| {
+                Ok((
+                    row.get::<_, String>(0)?,
+                    row.get::<_, String>(1)?,
+                    row.get::<_, String>(2)?,
+                    row.get::<_, String>(3)?,
+                    row.get::<_, String>(4)?,
+                    row.get::<_, String>(5)?,
+                ))
+            })
+            .map_err(|err| map_sqlite_err("query memories_fts backfill", &err))?;
+        let mut pending = Vec::new();
+        for row in rows {
+            pending
+                .push(row.map_err(|err| map_sqlite_err("read memories_fts backfill row", &err))?);
+        }
+        for (id, project_slug, title, body, concepts_json, triggers_json) in pending {
+            let concepts: Vec<String> = serde_json::from_str(&concepts_json).unwrap_or_default();
+            let triggers: Vec<String> = serde_json::from_str(&triggers_json).unwrap_or_default();
+            conn.execute(
+                "INSERT INTO memories_fts (memory_id, project_slug, title, body, concepts_text, triggers_text)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+                rusqlite::params![
+                    id,
+                    project_slug,
+                    title,
+                    body,
+                    concepts.join(" "),
+                    triggers.join(" ")
+                ],
+            )
+            .map_err(|err| map_sqlite_err("backfill memories_fts row", &err))?;
+        }
     }
 
     Ok(())

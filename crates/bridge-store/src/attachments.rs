@@ -78,7 +78,7 @@ fn normalize_content_type(raw: &str, filename: &str) -> String {
     }
 }
 
-fn sanitize_filename(raw: &str) -> String {
+pub(crate) fn sanitize_filename(raw: &str) -> String {
     let leaf = raw
         .trim()
         .rsplit(['/', '\\'])
@@ -276,20 +276,17 @@ pub(crate) fn remove_blob_best_effort(dir: &Path, rel_id: &str) {
     }
 }
 
-/// Persists attachment metadata inside an `IMMEDIATE` transaction, enforcing `max_total_bytes`
-/// atomically and finalizing any staged disk blob before commit.
-pub(crate) fn insert_prepared_attachment(
-    conn: &mut Connection,
+/// Inserts a prepared attachment inside an existing transaction, enforcing `max_total_bytes`
+/// atomically and finalizing any staged disk blob. Returns the metadata plus the finalized blob
+/// path (if any) so the caller can remove it if the outer transaction fails to commit.
+pub(crate) fn insert_prepared_attachment_in_tx(
+    tx: &Connection,
     prepared: &PreparedAttachment,
     inline_data: &[u8],
     staged_blob: Option<(&Path, &Path)>,
     max_total_bytes: u64,
-) -> BridgeResult<AttachmentMeta> {
-    let tx = conn
-        .transaction_with_behavior(TransactionBehavior::Immediate)
-        .map_err(|err| map_sqlite_err("begin create_attachment tx", &err))?;
-
-    ensure_quota(&tx, prepared.meta.size_bytes, max_total_bytes)?;
+) -> BridgeResult<(AttachmentMeta, Option<PathBuf>)> {
+    ensure_quota(tx, prepared.meta.size_bytes, max_total_bytes)?;
 
     let (stored_inline, blob_key): (&[u8], Option<&str>) = if staged_blob.is_some() {
         (&[], Some(prepared.meta.id.as_str()))
@@ -325,6 +322,25 @@ pub(crate) fn insert_prepared_attachment(
         moved_to = Some(final_path);
     }
 
+    Ok((prepared.meta.clone(), moved_to))
+}
+
+/// Persists attachment metadata inside an `IMMEDIATE` transaction, enforcing `max_total_bytes`
+/// atomically and finalizing any staged disk blob before commit.
+pub(crate) fn insert_prepared_attachment(
+    conn: &mut Connection,
+    prepared: &PreparedAttachment,
+    inline_data: &[u8],
+    staged_blob: Option<(&Path, &Path)>,
+    max_total_bytes: u64,
+) -> BridgeResult<AttachmentMeta> {
+    let tx = conn
+        .transaction_with_behavior(TransactionBehavior::Immediate)
+        .map_err(|err| map_sqlite_err("begin create_attachment tx", &err))?;
+
+    let (meta, moved_to) =
+        insert_prepared_attachment_in_tx(&tx, prepared, inline_data, staged_blob, max_total_bytes)?;
+
     if let Err(err) = tx.commit() {
         if let Some(final_path) = moved_to {
             let _ = fs::remove_file(final_path);
@@ -332,10 +348,10 @@ pub(crate) fn insert_prepared_attachment(
         return Err(map_sqlite_err("commit create_attachment tx", &err));
     }
 
-    Ok(prepared.meta.clone())
+    Ok(meta)
 }
 
-fn validate_attachment_id(id: &str) -> BridgeResult<&str> {
+pub(crate) fn validate_attachment_id(id: &str) -> BridgeResult<&str> {
     let trimmed = id.trim();
     if trimmed.is_empty()
         || trimmed.len() > 64

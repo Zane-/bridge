@@ -1,4 +1,4 @@
-import React, { useEffect, useMemo, useState } from 'react';
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { Pressable, Text, View } from 'react-native';
 
 import { Avatar } from '@/components/avatar';
@@ -7,6 +7,13 @@ import { BridgeLoader } from '@/components/bridge-loader';
 import { Icon, type IconName } from '@/components/icon';
 import { RelativeTime } from '@/components/relative-time';
 import {
+  formatRecallModeMeta,
+  formatSimilarityPercent,
+  isUnsupportedMemoriesError,
+  normalizeRunMemoriesResponse,
+  summarizeRunMemories,
+} from '@/lib/project-memory';
+import {
   findSubagentForScope,
   resolveAgentDisplayName,
   resolveRunScopeLabel,
@@ -14,7 +21,12 @@ import {
 import { resolveRunContext, summarizeRunTimeline } from '@/lib/run-summary';
 import { useBridgeStore, useRunEvents } from '@/state/bridge-store';
 import { radius, spacing, typography, useAppTheme } from '@/theme';
-import type { DispatchRun, DispatchRunState, RunEvent } from '@/types/bridge';
+import type {
+  DispatchRun,
+  DispatchRunState,
+  MemoryRecallLogEntry,
+  RunEvent,
+} from '@/types/bridge';
 
 export function isRunActive(state: DispatchRunState): boolean {
   return state === 'queued' || state === 'claimed' || state === 'running';
@@ -126,6 +138,7 @@ export function LiveRunCard({
 }) {
   const { colors } = useAppTheme();
   const {
+    api,
     agents,
     humanMembersById,
     caller,
@@ -139,6 +152,60 @@ export function LiveRunCard({
   } = useBridgeStore();
   const events = useRunEvents(run.id);
   const [cancelling, setCancelling] = useState(false);
+
+  // Lazy-fetched collapsible per-run memory recall trace (only requested when expanded)
+  const [memoriesOpen, setMemoriesOpen] = useState(false);
+  const [memoriesLoading, setMemoriesLoading] = useState(false);
+  const [memoriesLoaded, setMemoriesLoaded] = useState(false);
+  const [memoriesError, setMemoriesError] = useState<string | null>(null);
+  const [runMemories, setRunMemories] = useState<MemoryRecallLogEntry[]>([]);
+  const memoriesReqIdRef = useRef(0);
+
+  useEffect(() => {
+    setMemoriesOpen(false);
+    setMemoriesLoaded(false);
+    setMemoriesLoading(false);
+    setMemoriesError(null);
+    setRunMemories([]);
+    memoriesReqIdRef.current += 1;
+  }, [run.id]);
+
+  const fetchRunMemories = useCallback(async () => {
+    const reqId = memoriesReqIdRef.current + 1;
+    memoriesReqIdRef.current = reqId;
+    setMemoriesLoading(true);
+    setMemoriesError(null);
+    try {
+      const raw = await api.listRunMemories(run.id);
+      if (memoriesReqIdRef.current !== reqId) return;
+      setRunMemories(normalizeRunMemoriesResponse(raw));
+      setMemoriesLoaded(true);
+    } catch (err) {
+      if (memoriesReqIdRef.current !== reqId) return;
+      if (isUnsupportedMemoriesError(err)) {
+        setRunMemories([]);
+        setMemoriesLoaded(true);
+      } else {
+        setMemoriesError(err instanceof Error ? err.message : 'Unable to load memory trace');
+      }
+    } finally {
+      if (memoriesReqIdRef.current === reqId) {
+        setMemoriesLoading(false);
+      }
+    }
+  }, [api, run.id]);
+
+  const handleToggleMemoriesTrace = useCallback(() => {
+    setMemoriesOpen((prev) => {
+      const next = !prev;
+      if (next && (!memoriesLoaded || (isRunActive(run.state) && runMemories.length === 0))) {
+        void fetchRunMemories();
+      }
+      return next;
+    });
+  }, [fetchRunMemories, memoriesLoaded, run.state, runMemories.length]);
+
+  const memoriesSummary = useMemo(() => summarizeRunMemories(runMemories), [runMemories]);
 
   const agent = useMemo(
     () => agents.find((a) => a.agent_id.toLowerCase() === run.agent_id.toLowerCase()),
@@ -458,12 +525,173 @@ export function LiveRunCard({
           ) : null}
         </View>
 
-        <Text style={[typography.caption, typography.tabular, { color: colors.accent, fontWeight: '600' }]}>
-          {run.event_count > 0
-            ? `${run.event_count} ${run.event_count === 1 ? 'event' : 'events'} · Inspect`
-            : 'Inspect timeline'}
-        </Text>
+        <View style={{ flexDirection: 'row', alignItems: 'center', gap: spacing.xs, flexWrap: 'wrap' }}>
+          <Pressable
+            accessibilityRole="button"
+            accessibilityLabel={`Toggle memories used in session by ${displayName}`}
+            accessibilityState={{ expanded: memoriesOpen }}
+            onPress={(e) => {
+              e.stopPropagation?.();
+              handleToggleMemoriesTrace();
+            }}
+            style={({ pressed }) => ({
+              flexDirection: 'row',
+              alignItems: 'center',
+              gap: 4,
+              paddingHorizontal: 7,
+              paddingVertical: 3,
+              borderRadius: radius.full,
+              borderWidth: 1,
+              borderColor: memoriesOpen ? colors.accentBorder : colors.borderSubtle,
+              backgroundColor: memoriesOpen ? colors.accentSoft : colors.surfaceRaised,
+              opacity: pressed ? 0.75 : 1,
+            })}
+          >
+            <Icon
+              name="layers"
+              size={11}
+              color={memoriesOpen ? colors.accent : colors.textSecondary}
+            />
+            <Text
+              style={[
+                typography.caption,
+                typography.tabular,
+                {
+                  fontSize: 11,
+                  color: memoriesOpen ? colors.accent : colors.textSecondary,
+                  fontWeight: '600',
+                },
+              ]}
+            >
+              {memoriesLoaded
+                ? `Memories used (${memoriesSummary.total})`
+                : 'Memories used'}
+            </Text>
+            <Icon
+              name={memoriesOpen ? 'chevron-up' : 'chevron-down'}
+              size={10}
+              color={memoriesOpen ? colors.accent : colors.textMuted}
+            />
+          </Pressable>
+
+          <Text style={[typography.caption, typography.tabular, { color: colors.accent, fontWeight: '600' }]}>
+            {run.event_count > 0
+              ? `${run.event_count} ${run.event_count === 1 ? 'event' : 'events'} · Inspect`
+              : 'Inspect timeline'}
+          </Text>
+        </View>
       </View>
+
+      {/* Collapsible Per-Run Memory Recall Trace */}
+      {memoriesOpen ? (
+        <Pressable
+          onPress={(e) => {
+            e.stopPropagation?.();
+          }}
+          style={{
+            padding: spacing.sm,
+            borderRadius: radius.sm,
+            backgroundColor: colors.canvas,
+            borderWidth: 1,
+            borderColor: colors.borderSubtle,
+            gap: 6,
+          }}
+        >
+          {memoriesLoading ? (
+            <View style={{ flexDirection: 'row', alignItems: 'center', gap: 6 }}>
+              <BridgeLoader size={12} tone="accent" accessibilityLabel="Loading memories used" />
+              <Text style={[typography.caption, { color: colors.textMuted }]}>
+                Loading recalled memories…
+              </Text>
+            </View>
+          ) : memoriesError ? (
+            <Text style={[typography.caption, { color: colors.danger }]}>{memoriesError}</Text>
+          ) : memoriesSummary.total === 0 ? (
+            <Text style={[typography.caption, { color: colors.textMuted }]}>
+              No project memories were recalled for this run.
+            </Text>
+          ) : (
+            <>
+              <View style={{ flexDirection: 'row', flexWrap: 'wrap', gap: 5 }}>
+                {memoriesSummary.pinned.length > 0 ? (
+                  <Badge
+                    label={`${memoriesSummary.pinned.length} pinned`}
+                    tone="accent"
+                    icon="pin"
+                  />
+                ) : null}
+                {memoriesSummary.ambient.length > 0 ? (
+                  <Badge
+                    label={`${memoriesSummary.ambient.length} ambient`}
+                    tone="success"
+                    icon="sparkles"
+                  />
+                ) : null}
+                {memoriesSummary.other.length > 0 ? (
+                  <Badge
+                    label={`${memoriesSummary.other.length} other`}
+                    tone="neutral"
+                    icon="layers"
+                  />
+                ) : null}
+              </View>
+              {[
+                ...memoriesSummary.pinned,
+                ...memoriesSummary.ambient,
+                ...memoriesSummary.other,
+              ].map((entry) => {
+                const modeMeta = formatRecallModeMeta(entry.recall_mode);
+                return (
+                  <View
+                    key={`${entry.id}-${entry.memory_id}-${entry.recall_mode}`}
+                    style={{
+                      paddingTop: 5,
+                      borderTopWidth: 1,
+                      borderTopColor: colors.borderSubtle,
+                      gap: 2,
+                    }}
+                  >
+                    <View
+                      style={{
+                        flexDirection: 'row',
+                        alignItems: 'center',
+                        flexWrap: 'wrap',
+                        gap: 5,
+                      }}
+                    >
+                      <Badge label={modeMeta.shortLabel} tone={modeMeta.tone} icon={modeMeta.icon} />
+                      <Text
+                        numberOfLines={1}
+                        style={[
+                          typography.caption,
+                          { color: colors.text, fontWeight: '600', flexShrink: 1 },
+                        ]}
+                      >
+                        {entry.memory_title}
+                      </Text>
+                      {entry.score != null ? (
+                        <Badge
+                          label={formatSimilarityPercent(entry.score)}
+                          tone="neutral"
+                          mono
+                        />
+                      ) : null}
+                    </View>
+                    {entry.reason ? (
+                      <Text
+                        numberOfLines={2}
+                        style={[typography.caption, { color: colors.textMuted, fontSize: 11 }]}
+                      >
+                        {entry.reason}
+                      </Text>
+                    ) : null}
+                  </View>
+                );
+              })}
+            </>
+          )}
+        </Pressable>
+      ) : null}
     </Pressable>
   );
 }

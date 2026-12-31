@@ -1,0 +1,12 @@
+# proto-file: schema/context_test.proto
+# proto-message: ExternalSubjects
+
+subjects {
+  id: "cache/python"
+  interface: INTERFACE_CACHE
+  supports: INJECTION_SNAPSHOT_SAVE_FAILS
+  supports: INJECTION_SNAPSHOT_CORRUPT
+  command: "python3"
+  command: "-I"
+  command: "subjects/cache.py"
+}

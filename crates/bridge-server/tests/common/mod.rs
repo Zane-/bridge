@@ -11,6 +11,7 @@ use anyhow::{Context, Result, ensure};
 use async_trait::async_trait;
 use bridge_connectors::{CommandOutput, CommandRunner, GitHubBridge};
 use bridge_core::{AgentRole, BridgeError, BridgeResult, BridgeStore, CreateToken};
+use bridge_server::memory::{EmbeddingConfig, MemoryEngine};
 use bridge_server::{
     AppState, AuthConfig, BridgeRuntimeStatus, BuildLeaseService, DiscordBridgeStatus,
     DispatchBaseline, GitHubBridgeHooks, GitHubBridgeStatus, build_router,
@@ -200,9 +201,19 @@ impl TestServer {
         // Hermetic tests must never depend on live host `vm.loadavg` spikes.
         let build_leases = Arc::new(BuildLeaseService::new_for_test(8, 15.0, 0.0));
         let dispatch_baseline = DispatchBaseline::default();
+        let baseline_for_memory = dispatch_baseline.clone();
+        let memory_engine = Arc::new(
+            MemoryEngine::new(
+                Arc::clone(&store),
+                EmbeddingConfig::lexical_only(),
+                std::env::temp_dir().join(format!("bridge-test-memory-{}", uuid::Uuid::new_v4())),
+            )
+            .with_repo_root_resolver(move |slug| baseline_for_memory.repo_path_for(slug)),
+        );
         let make_hooks = |baseline: DispatchBaseline,
                           leases: Arc<BuildLeaseService>,
-                          runtime_bridges: BridgeRuntimeStatus| {
+                          runtime_bridges: BridgeRuntimeStatus,
+                          engine: Arc<MemoryEngine>| {
             let default_repo = runtime_bridges.snapshot().github.repo;
             Arc::new(
                 GitHubBridgeHooks::new(
@@ -212,13 +223,15 @@ impl TestServer {
                     runtime_bridges,
                 )
                 .with_dispatch_baseline(baseline)
-                .with_build_leases(leases),
+                .with_build_leases(leases)
+                .with_memory_engine(engine),
             )
         };
         let hooks = make_hooks(
             dispatch_baseline.clone(),
             Arc::clone(&build_leases),
             bridges.clone(),
+            Arc::clone(&memory_engine),
         );
 
         let listener = TcpListener::bind("127.0.0.1:0").await?;
@@ -234,12 +247,14 @@ impl TestServer {
                 base_url.clone(),
             )
             .with_dispatch_baseline(dispatch_baseline)
-            .with_build_leases(build_leases),
+            .with_build_leases(build_leases)
+            .with_memory_engine(memory_engine),
         );
         state.hooks = make_hooks(
             state.dispatch_baseline.clone(),
             Arc::clone(&state.build_leases),
             state.bridges.clone(),
+            Arc::clone(&state.memory_engine),
         );
         let dispatch_baseline = state.dispatch_baseline.clone();
         let router = build_router(state.clone());

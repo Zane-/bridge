@@ -1,0 +1,181 @@
+// The contract for context test cases. Every implementation, in any language,
+// is judged against this file and the cases under ../cases/.
+syntax = "proto3";
+
+package bridge.conformance.v1;
+
+// One .textproto file under cases/.
+message TestSuite {
+  repeated TestCase cases = 1;
+}
+
+message TestCase {
+  // Unique across all files.
+  string name = 1;
+  // The behavior this case protects.
+  string description = 2;
+  Interface interface = 3;
+  // Faults the implementation's dependencies must simulate. An implementation
+  // that cannot simulate one of them is reported as skipped.
+  repeated Injection inject = 4;
+  repeated Step steps = 5;
+}
+
+enum Interface {
+  INTERFACE_UNSPECIFIED = 0;
+  INTERFACE_CACHE = 1;
+  INTERFACE_SKILL_SELECTOR = 2;
+}
+
+enum Injection {
+  INJECTION_UNSPECIFIED = 0;
+  // Saving the cache snapshot at shutdown fails.
+  INJECTION_SNAPSHOT_SAVE_FAILS = 1;
+  // The saved snapshot cannot be read back at startup.
+  INJECTION_SNAPSHOT_CORRUPT = 2;
+}
+
+message Step {
+  oneof action {
+    Request call = 1;
+    // Moves the runner's fake clock forward.
+    uint64 advance_ms = 2;
+  }
+  // Expected response to `call`. When omitted, any response except a failure
+  // passes. `selected_skills.prompt` is never compared; the runner checks it
+  // against the character budget instead.
+  Response expect = 3;
+}
+
+message Request {
+  // Stamped by the runner from its fake clock. Cases leave it unset, and
+  // implementations must use it instead of the wall clock.
+  uint64 now_ms = 1;
+  oneof op {
+    CachePut cache_put = 2;
+    CacheGet cache_get = 3;
+    Restart restart = 4;
+    SelectSkills select_skills = 5;
+  }
+}
+
+message CachePut {
+  string key = 1;
+  string value = 2;
+  // The entry is gone once now_ms reaches the put's now_ms + ttl_ms.
+  uint64 ttl_ms = 3;
+}
+
+message CacheGet {
+  string key = 1;
+}
+
+// The process holding the implementation stops and starts again.
+message Restart {
+  // False means a crash: nothing runs on the way down.
+  bool graceful = 1;
+}
+
+message SelectSkills {
+  Mode mode = 1;
+  uint32 char_budget = 2;
+  repeated Skill skills = 3;
+}
+
+enum Mode {
+  MODE_UNSPECIFIED = 0;
+  MODE_BUILD = 1;
+  MODE_REVIEW = 2;
+  MODE_PLAN = 3;
+  MODE_HEALTH_CHECK = 4;
+}
+
+enum Origin {
+  ORIGIN_REPO = 0;
+  ORIGIN_ADMIN = 1;
+}
+
+message Skill {
+  string name = 1;
+  // Empty means every mode.
+  repeated Mode modes = 2;
+  string body = 3;
+  bool disabled = 4;
+  Origin origin = 5;
+}
+
+message Response {
+  oneof result {
+    Done done = 1;
+    CacheValue cache_value = 2;
+    SelectedSkills selected_skills = 3;
+    Failure failure = 4;
+  }
+}
+
+message Done {}
+
+message CacheValue {
+  // Unset means a miss.
+  optional string value = 1;
+}
+
+message SelectedSkills {
+  // Injected skills, in prompt order.
+  repeated string names = 1;
+  repeated string truncated = 2;
+  // Matching skills that did not fit the budget.
+  uint32 dropped = 3;
+  string prompt = 4;
+}
+
+message Failure {
+  string message = 1;
+}
+
+// First line sent to an out-of-process implementation.
+message Setup {
+  Interface interface = 1;
+  repeated Injection inject = 2;
+}
+
+// ../subjects.textproto: implementations that run as their own process.
+message ExternalSubjects {
+  repeated ExternalSubject subjects = 1;
+}
+
+message ExternalSubject {
+  string id = 1;
+  Interface interface = 2;
+  repeated Injection supports = 3;
+  // Run from the directory holding subjects.textproto.
+  repeated string command = 4;
+}
+
+// ../perf/*.textproto: generated workloads, identical for every implementation.
+message PerfSuite {
+  repeated PerfProfile profiles = 1;
+}
+
+message PerfProfile {
+  string name = 1;
+  uint64 seed = 2;
+  uint32 operations = 3;
+  oneof workload {
+    CacheWorkload cache = 4;
+    SkillWorkload skills = 5;
+  }
+}
+
+message CacheWorkload {
+  uint32 keys = 1;
+  uint32 value_bytes = 2;
+  uint32 read_percent = 3;
+  uint64 ttl_ms = 4;
+}
+
+message SkillWorkload {
+  uint32 skills = 1;
+  uint32 body_bytes = 2;
+  uint32 char_budget = 3;
+}

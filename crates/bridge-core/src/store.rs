@@ -913,7 +913,7 @@ pub struct CreateApproval {
 /// Deserializes a field so that "absent" (`None`) and explicit `null` (`Some(None)`) differ.
 // `Option<Option<T>>` is the standard serde idiom for JSON merge-patch tri-state fields.
 #[allow(clippy::option_option)]
-fn tri_state<'de, D, T>(de: D) -> Result<Option<Option<T>>, D::Error>
+pub(crate) fn tri_state<'de, D, T>(de: D) -> Result<Option<Option<T>>, D::Error>
 where
     D: serde::Deserializer<'de>,
     T: Deserialize<'de>,
@@ -1964,6 +1964,13 @@ pub trait BridgeStore: Send + Sync {
     async fn get_dispatch_run(&self, run_id: &str) -> BridgeResult<Option<DispatchRun>> {
         let _ = run_id;
         Ok(None)
+    }
+
+    /// Returns `true` when `run_id` was triggered or coalesced with any untrusted external
+    /// message (`Discord` or `GitHub`).
+    async fn dispatch_run_has_untrusted_trigger(&self, run_id: &str) -> BridgeResult<bool> {
+        let _ = run_id;
+        Ok(false)
     }
 
     /// Lists dispatch runs matching `filter`, newest first.
@@ -3132,6 +3139,120 @@ pub trait BridgeStore: Send + Sync {
         Ok(0)
     }
 
+    /// Counts dispatched turns (excluding `queued` and `retired`) for `project_slug` whose
+    /// `scope_key` matches any of `scope_keys` with `started_at` in `[since_iso, until_iso)`.
+    async fn count_goal_turns_between(
+        &self,
+        project_slug: &str,
+        scope_keys: Vec<String>,
+        since_iso: &str,
+        until_iso: &str,
+    ) -> BridgeResult<u64> {
+        let _ = (project_slug, scope_keys, since_iso, until_iso);
+        Ok(0)
+    }
+
+    /// Returns a project's daily report settings, or defaults when none are stored.
+    async fn get_report_settings(
+        &self,
+        project_slug: &str,
+    ) -> BridgeResult<crate::report::ReportSettings> {
+        Ok(crate::report::ReportSettings::defaults(project_slug))
+    }
+
+    /// Applies a partial update to a project's daily report settings and returns the saved row.
+    async fn update_report_settings(
+        &self,
+        project_slug: &str,
+        update: crate::report::UpdateReportSettings,
+    ) -> BridgeResult<crate::report::ReportSettings> {
+        let _ = update;
+        Err(crate::BridgeError::Storage(format!(
+            "update_report_settings is not implemented for project '{project_slug}'"
+        )))
+    }
+
+    /// Fetches a project's indexed daily report for `report_date` from `daily_reports` even if its
+    /// attachment was later deleted.
+    async fn get_daily_report(
+        &self,
+        project_slug: &str,
+        report_date: &str,
+    ) -> BridgeResult<Option<crate::report::DailyReport>> {
+        let _ = (project_slug, report_date);
+        Ok(None)
+    }
+
+    /// Fetches a project's latest indexed daily report strictly before `before_date` from
+    /// `daily_reports`, even if its attachment was later deleted.
+    async fn get_daily_report_before(
+        &self,
+        project_slug: &str,
+        before_date: &str,
+    ) -> BridgeResult<Option<crate::report::DailyReport>> {
+        let _ = (project_slug, before_date);
+        Ok(None)
+    }
+
+    /// Returns the latest `window_end` recorded in `daily_reports` for `project_slug` across all
+    /// dates (even if attachments were deleted), if any.
+    async fn latest_daily_report_end(&self, project_slug: &str) -> BridgeResult<Option<String>> {
+        let _ = project_slug;
+        Ok(None)
+    }
+
+    /// Lists indexed daily reports whose attachments still exist, newest date first.
+    async fn list_daily_reports(
+        &self,
+        project_slug: &str,
+        limit: usize,
+    ) -> BridgeResult<Vec<crate::report::DailyReport>> {
+        let _ = (project_slug, limit);
+        Ok(Vec::new())
+    }
+
+    /// Lists indexed daily reports whose announcement message has not been recorded yet.
+    async fn list_unannounced_daily_reports(
+        &self,
+    ) -> BridgeResult<Vec<crate::report::DailyReport>> {
+        Ok(Vec::new())
+    }
+
+    /// Atomically saves a daily report attachment and updates its `(project_slug, report_date)`
+    /// index row. Returns `(report, true)` when a new revision was written, or `(existing, false)`
+    /// when `regenerate` is `false` and the date already has a report.
+    async fn save_daily_report(
+        &self,
+        input: crate::report::SaveDailyReport,
+    ) -> BridgeResult<(crate::report::DailyReport, bool)> {
+        let _ = input;
+        Err(crate::BridgeError::Storage(
+            "save_daily_report is not implemented for this store".to_string(),
+        ))
+    }
+
+    /// Records the announcement message sequence for the daily report identified by `attachment_id`.
+    async fn set_daily_report_message(
+        &self,
+        attachment_id: &str,
+        message_seq: i64,
+    ) -> BridgeResult<()> {
+        let _ = (attachment_id, message_seq);
+        Ok(())
+    }
+
+    /// Lists items currently in `merged` whose first recorded merge time falls in
+    /// `[since_iso, until_iso)`.
+    async fn list_items_merged_between(
+        &self,
+        project_slug: &str,
+        since_iso: &str,
+        until_iso: &str,
+    ) -> BridgeResult<Vec<WorkItem>> {
+        let _ = (project_slug, since_iso, until_iso);
+        Ok(Vec::new())
+    }
+
     /// The dispatch scope keys whose turns count against `goal_id`: its check-in thread, linked
     /// threads and items, those items' direct children, and `pr:<n>` for any of them with a PR.
     async fn goal_scope_keys(&self, goal_id: &str) -> BridgeResult<Vec<String>> {
@@ -3500,6 +3621,190 @@ pub trait BridgeStore: Send + Sync {
         Ok(0)
     }
 
+    // --- Project memories ---
+
+    /// Creates a new project memory, auto-demoting any same-project memory targeted by a
+    /// [`crate::MemoryLinkRel::Supersedes`] link to `hidden`, and broadcasts
+    /// [`HubEvent::MemoryUpdated`].
+    async fn create_memory(
+        &self,
+        input: crate::CreateProjectMemory,
+    ) -> BridgeResult<crate::ProjectMemory> {
+        let _ = input;
+        Err(memories_unsupported())
+    }
+
+    /// Fetches a single project memory by ID.
+    async fn get_memory(&self, id: &str) -> BridgeResult<Option<crate::ProjectMemory>> {
+        let _ = id;
+        Ok(None)
+    }
+
+    /// Fetches a single project memory by `(project_slug, slug)` (case-insensitive).
+    async fn get_memory_by_slug(
+        &self,
+        project_slug: &str,
+        slug: &str,
+    ) -> BridgeResult<Option<crate::ProjectMemory>> {
+        let _ = (project_slug, slug);
+        Ok(None)
+    }
+
+    /// Lists project memories matching `filter`, ordered by priority descending then `updated_at`
+    /// descending.
+    async fn list_memories(
+        &self,
+        filter: crate::MemoryFilter,
+    ) -> BridgeResult<Vec<crate::ProjectMemory>> {
+        let _ = filter;
+        Ok(Vec::new())
+    }
+
+    /// Applies a partial update to an existing project memory, auto-demoting any same-project
+    /// memory targeted by a [`crate::MemoryLinkRel::Supersedes`] link to `hidden`, and broadcasts
+    /// [`HubEvent::MemoryUpdated`].
+    async fn update_memory(
+        &self,
+        id: &str,
+        patch: crate::UpdateProjectMemory,
+    ) -> BridgeResult<crate::ProjectMemory> {
+        let _ = (id, patch);
+        Err(memories_unsupported())
+    }
+
+    /// Permanently deletes a project memory by ID, returning its owning `project_slug`, and
+    /// broadcasts [`HubEvent::MemoryDeleted`].
+    async fn delete_memory(&self, id: &str) -> BridgeResult<String> {
+        let _ = id;
+        Err(memories_unsupported())
+    }
+
+    /// Lists distinct sorted concept tags across non-hidden memories in `project_slug`.
+    async fn list_memory_concepts(&self, project_slug: &str) -> BridgeResult<Vec<String>> {
+        let _ = project_slug;
+        Ok(Vec::new())
+    }
+
+    /// Executes an `FTS5` `BM25` search over memories in `project_slug`, filtered by `recall_modes`
+    /// (defaulting to non-hidden modes when empty) and [`crate::MemoryScope::matches`], returning
+    /// `(memory, positive_bm25_score)` pairs ranked highest score first.
+    async fn search_memories_fts(
+        &self,
+        project_slug: &str,
+        query: &str,
+        recall_modes: &[crate::MemoryRecallMode],
+        agent_id: Option<&str>,
+        mode: Option<crate::SkillMode>,
+        limit: usize,
+    ) -> BridgeResult<Vec<(crate::ProjectMemory, f64)>> {
+        let _ = (project_slug, query, recall_modes, agent_id, mode, limit);
+        Ok(Vec::new())
+    }
+
+    /// Inserts or replaces the stored dense vector embedding for a memory.
+    async fn upsert_memory_embedding(
+        &self,
+        record: crate::MemoryEmbeddingRecord,
+    ) -> BridgeResult<()> {
+        let _ = record;
+        Err(memories_unsupported())
+    }
+
+    /// Lists all stored embeddings for `project_slug`.
+    async fn list_memory_embeddings(
+        &self,
+        project_slug: &str,
+    ) -> BridgeResult<Vec<crate::MemoryEmbeddingRecord>> {
+        let _ = project_slug;
+        Ok(Vec::new())
+    }
+
+    /// Lists non-hidden memories in `project_slug` whose stored embedding is missing, belongs to a
+    /// different `(provider, model)`, or has a stale `content_hash`.
+    async fn list_stale_memories_for_embedding(
+        &self,
+        project_slug: &str,
+        provider: &str,
+        model: &str,
+        limit: usize,
+    ) -> BridgeResult<Vec<crate::ProjectMemory>> {
+        let _ = (project_slug, provider, model, limit);
+        Ok(Vec::new())
+    }
+
+    /// Deletes the stored embedding for `memory_id`, if present.
+    async fn delete_memory_embedding(&self, memory_id: &str) -> BridgeResult<()> {
+        let _ = memory_id;
+        Err(memories_unsupported())
+    }
+
+    /// Fetches per-project memory settings, returning defaults when none have been persisted yet.
+    async fn get_memory_settings(
+        &self,
+        project_slug: &str,
+    ) -> BridgeResult<crate::ProjectMemorySettings> {
+        Ok(crate::ProjectMemorySettings::default_for_project(
+            project_slug,
+        ))
+    }
+
+    /// Updates per-project memory settings after validating all configured bounds.
+    async fn upsert_memory_settings(
+        &self,
+        project_slug: &str,
+        patch: crate::UpdateProjectMemorySettings,
+    ) -> BridgeResult<crate::ProjectMemorySettings> {
+        let _ = (project_slug, patch);
+        Err(memories_unsupported())
+    }
+
+    /// Atomically appends recall telemetry rows, increments `recall_count` and `last_recalled_at`
+    /// on recalled memories, and prunes old log rows beyond the per-project retention cap.
+    async fn record_memory_recalls(
+        &self,
+        entries: Vec<crate::RecordMemoryRecall>,
+    ) -> BridgeResult<Vec<crate::MemoryRecallLogEntry>> {
+        let _ = entries;
+        Ok(Vec::new())
+    }
+
+    /// Lists recall telemetry entries recorded for `run_id`, in chronological insertion order.
+    async fn list_run_memory_recalls(
+        &self,
+        run_id: &str,
+    ) -> BridgeResult<Vec<crate::MemoryRecallLogEntry>> {
+        let _ = run_id;
+        Ok(Vec::new())
+    }
+
+    /// Creates or updates an admin override (`recall_mode` / `priority`) for a repo memory file.
+    async fn upsert_repo_memory_override(
+        &self,
+        input: crate::UpsertRepoMemoryOverride,
+    ) -> BridgeResult<crate::RepoMemoryOverride> {
+        let _ = input;
+        Err(memories_unsupported())
+    }
+
+    /// Lists all admin repo-memory overrides for `project_slug`.
+    async fn list_repo_memory_overrides(
+        &self,
+        project_slug: &str,
+    ) -> BridgeResult<Vec<crate::RepoMemoryOverride>> {
+        let _ = project_slug;
+        Ok(Vec::new())
+    }
+
+    /// Deletes an admin override for `(project_slug, repo_path)`. Returns `true` if a row existed.
+    async fn delete_repo_memory_override(
+        &self,
+        project_slug: &str,
+        repo_path: &str,
+    ) -> BridgeResult<bool> {
+        let _ = (project_slug, repo_path);
+        Err(memories_unsupported())
+    }
+
     // --- Live event stream ---
 
     /// Subscribes to live [`HubEvent`] notifications for SSE streams and `bridge_wait`.
@@ -3508,4 +3813,8 @@ pub trait BridgeStore: Send + Sync {
 
 fn calls_unsupported() -> crate::BridgeError {
     crate::BridgeError::Storage("voice calls are not implemented for this store".to_string())
+}
+
+fn memories_unsupported() -> crate::BridgeError {
+    crate::BridgeError::Storage("project memories are not implemented for this store".to_string())
 }

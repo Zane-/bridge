@@ -132,9 +132,9 @@ async fn watch_run(client: &HubClient, run_id: &str, worker_id: &str) -> CancelC
     loop {
         tokio::time::sleep(CANCEL_POLL).await;
         match client.get_run(run_id).await {
-            Ok(run) if run.worker_id != worker_id || run.state == DispatchRunState::Retired => {
-                return CancelCause::TakenOver;
-            }
+            Ok(run) if run.worker_id != worker_id => return CancelCause::TakenOver,
+            Ok(run) if run.state == DispatchRunState::Cancelled => return CancelCause::Operator,
+            Ok(run) if run.state.is_terminal() => return CancelCause::TakenOver,
             Ok(run) if run.cancel_requested_at.is_some() => return CancelCause::Operator,
             Ok(_) => {}
             Err(err) => debug!(run_id = %run_id, error = %err, "cancel poll failed"),

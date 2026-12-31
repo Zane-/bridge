@@ -109,6 +109,12 @@ const CLOSED_SWITCHES: &[&str] = &[
     "external_readonly",
     // Takes over a claim or lock that someone else holds.
     "force",
+    // Permanently removes a project memory row (hub owner/admin only).
+    "hard_delete",
+    // Exposes hidden/archived or quarantined project memories (hub owner/admin only).
+    "include_hidden",
+    // Alias for `hard_delete` on project memory deletion.
+    "permanent",
     // Comments with the hub owner's GitHub login.
     "post_to_github",
 ];
@@ -349,7 +355,7 @@ async fn reached_projects(
             } else if let Some(id) = channel.strip_prefix("thread:") {
                 rows.push((Row::Thread, id.to_string()));
             }
-        } else if key == "target_id" {
+        } else if key == "target_id" && from == ProjectFrom::Goal {
             if let Some(id) = reference_id(value)? {
                 rows.push((link_target_row(fields)?, id));
             }

@@ -7,6 +7,9 @@ mod findings;
 mod forum;
 mod git_ops;
 mod goals;
+mod memory;
+mod memory_helpers;
+mod memory_schemas;
 mod merge;
 mod messaging;
 mod orchestrator;
@@ -21,7 +24,7 @@ use std::sync::Arc;
 use bridge_core::{BridgeError, PermissionProfile};
 use serde::de::DeserializeOwned;
 use serde_json::Value;
-use tracing::debug;
+use tracing::{debug, warn};
 
 use crate::access::tool_access;
 use crate::member::{
@@ -40,8 +43,8 @@ pub use work::{
     authorize_project_codepaths, authorize_project_default_branch, authorize_project_repo,
 };
 
-/// All supported MCP tool names in deterministic order (61 tools).
-pub const TOOL_NAMES: [&str; 61] = [
+/// All supported MCP tool names in deterministic order (67 tools).
+pub const TOOL_NAMES: [&str; 67] = [
     "bridge_register",
     "bridge_who",
     "bridge_project_upsert",
@@ -103,6 +106,12 @@ pub const TOOL_NAMES: [&str; 61] = [
     "bridge_subagent_spawn",
     "bridge_subagent_wait",
     "bridge_subagent_cancel",
+    "bridge_memory_remember",
+    "bridge_memory_search",
+    "bridge_memory_get",
+    "bridge_memory_index",
+    "bridge_memory_update",
+    "bridge_memory_forget",
 ];
 
 /// The only tools a voice call session may call. All of them read, and each either names a project
@@ -128,6 +137,9 @@ pub const CALL_SESSION_TOOLS: &[&str] = &[
     "bridge_verification_list",
     "bridge_goal_list",
     "bridge_goal_get",
+    "bridge_memory_search",
+    "bridge_memory_get",
+    "bridge_memory_index",
 ];
 
 /// Returns `true` if a voice call session may call `tool_name`.
@@ -177,6 +189,9 @@ pub fn is_mutating_tool(tool_name: &str) -> bool {
             | "bridge_dispatch_pause"
             | "bridge_subagent_spawn"
             | "bridge_subagent_cancel"
+            | "bridge_memory_remember"
+            | "bridge_memory_update"
+            | "bridge_memory_forget"
     )
 }
 
@@ -233,6 +248,9 @@ pub fn is_dispatched_session_tool_for_profile(tool_name: &str, profile: Permissi
                 | "bridge_dispatch_pause"
                 | "bridge_subagent_spawn"
                 | "bridge_subagent_cancel"
+                | "bridge_memory_remember"
+                | "bridge_memory_update"
+                | "bridge_memory_forget"
         ),
     }
 }
@@ -310,6 +328,19 @@ pub(crate) async fn dispatch_tool(
 
     if let Some(denied) = enforce_tool_access(caller, name) {
         return Ok(denied);
+    }
+
+    if let Some(rejection) = state.throttler().check(name) {
+        warn!(
+            agent_id = %caller.agent_id,
+            tool = name,
+            used_percent = rejection.metrics.used_percent,
+            available_mib = rejection.metrics.available_mib(),
+            pressure = rejection.metrics.pressure_level.as_str(),
+            retry_after_secs = rejection.retry_after_secs,
+            "throttling MCP tool call due to host memory overload"
+        );
+        return Ok(rejection.to_tool_call_result());
     }
 
     if let Some(member) = &caller.member
@@ -444,6 +475,12 @@ async fn invoke_json_tool(
         "bridge_subagent_cancel" => {
             orchestrator::handle_subagent_cancel(state, caller, raw_args).await
         }
+        "bridge_memory_remember" => memory::handle_memory_remember(state, caller, raw_args).await,
+        "bridge_memory_search" => memory::handle_memory_search(state, caller, raw_args).await,
+        "bridge_memory_get" => memory::handle_memory_get(state, caller, raw_args).await,
+        "bridge_memory_index" => memory::handle_memory_index(state, caller, raw_args).await,
+        "bridge_memory_update" => memory::handle_memory_update(state, caller, raw_args).await,
+        "bridge_memory_forget" => memory::handle_memory_forget(state, caller, raw_args).await,
         _ => return Err((ERR_INVALID_PARAMS, format!("unknown tool: '{name}'"))),
     })
 }

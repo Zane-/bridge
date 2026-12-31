@@ -15,19 +15,20 @@ use bridge_core::{
     CompleteDispatchRun, CreateApproval, CreateAttachment, CreateInvite, CreateItem,
     CreateMilestone, CreateSubagentTask, CreateThread, CreateToken, CreatedInvite, CreatedToken,
     DEFAULT_MAX_ATTACHMENT_STORAGE_BYTES, DEFAULT_TYPING_TTL_SECS, DEFAULT_WAITER_GRACE_SECS,
-    DecideApproval, DelegationGrant, DispatchControl, DispatchRouteFilter, DispatchRun,
-    DispatchRunFilter, ForumThread, HandOutTask, HeardLine, HubEvent, ItemFilter,
+    DailyReport, DecideApproval, DelegationGrant, DispatchControl, DispatchRouteFilter,
+    DispatchRun, DispatchRunFilter, ForumThread, HandOutTask, HeardLine, HubEvent, ItemFilter,
     MAX_TYPING_STATUS_LEN, MAX_TYPING_TTL_SECS, MaskCredentials, Member, MemberRole,
     MemberWorkGrant, Message, MessageReadEvent, MessageSource, Milestone, NewProposal,
     NotificationPreferences, Origin, ParticipantKind, PostMessage, Project, ProjectChannel,
     ProjectDispatchSettings, ProjectDispatchSettingsPatch, ProjectInvite, ProjectMembership,
     ProposalChange, PushDevice, ReadMessagesFilter, RedeemInvite, RedeemedInvite, RegisterAgent,
-    RegisterPushDevice, ReleaseItem, ReleaseLock, ReleaseSeen, ReportNotStarted, ResourceLock,
-    ReviewQueueFilter, ReviewRecord, RunEvent, RunEventInput, SessionRoute, SessionState,
-    SetTyping, Speech, SpeechCommand, SpeechReport, SteerMode, StoredAttachment, StoredUserAvatar,
-    SubagentFilter, SubagentTask, SubmitReview, TaskSyncReport, TaskSyncState, ThreadFilter,
-    ThreadFollow, TokenRecord, TypingIndicator, UpdateDispatchRunWorkspace, UpdateFinding,
-    UpdateItem, UpdateMilestone, UpdateNotificationPreferences, UpdateSubagentTask, UpdateThread,
+    RegisterPushDevice, ReleaseItem, ReleaseLock, ReleaseSeen, ReportNotStarted, ReportSettings,
+    ResourceLock, ReviewQueueFilter, ReviewRecord, RunEvent, RunEventInput, SaveDailyReport,
+    SessionRoute, SessionState, SetTyping, Speech, SpeechCommand, SpeechReport, SteerMode,
+    StoredAttachment, StoredUserAvatar, SubagentFilter, SubagentTask, SubmitReview, TaskSyncReport,
+    TaskSyncState, ThreadFilter, ThreadFollow, TokenRecord, TypingIndicator,
+    UpdateDispatchRunWorkspace, UpdateFinding, UpdateItem, UpdateMilestone,
+    UpdateNotificationPreferences, UpdateReportSettings, UpdateSubagentTask, UpdateThread,
     UpsertProject, UpsertUserProfile, UserProfile, VendorStatus, WorkItem, WorkQueueAgentOptIn,
     WorkQueueHandout, WorkQueueShift, is_expired, is_typed_by_person, mask_agent_text, masked,
     now_rfc3339, now_utc, rfc3339_after_secs_from,
@@ -42,9 +43,10 @@ use crate::messages::Mentions;
 use crate::voice_health::VoiceHealth;
 use crate::{
     approvals, attachments, autopilots, calls, claim_guards, delegation, dispatch, files, findings,
-    goal_checkins, goals, invites, items, locks, members, messages, milestones, not_started,
-    notifications, origin, profiles, projects, proposals, releases, reviews, runs, schema, search,
-    skills, subagents, task_sync, threads, tokens, transcript, verifications, work_queue,
+    goal_checkins, goals, invites, items, locks, members, memories, messages, milestones,
+    not_started, notifications, origin, profiles, projects, proposals, releases, reports, reviews,
+    runs, schema, search, skills, subagents, task_sync, threads, tokens, transcript, verifications,
+    work_queue,
 };
 
 /// Broadcast channel capacity for live [`HubEvent`] notifications.
@@ -1577,10 +1579,13 @@ impl BridgeStore for SqliteStore {
 
     async fn reset_session_route(&self, route_id: &str) -> BridgeResult<SessionRoute> {
         let id = route_id.to_string();
-        let route = self
+        let (route, updated_subagents) = self
             .with_conn(move |conn| dispatch::reset_session_route(conn, &id))
             .await?;
         self.emit(HubEvent::SessionUpdated(route.clone()));
+        for subagent in updated_subagents {
+            self.emit(HubEvent::SubagentUpdated(subagent));
+        }
         Ok(route)
     }
 
@@ -1592,12 +1597,15 @@ impl BridgeStore for SqliteStore {
     ) -> BridgeResult<SessionRoute> {
         let id = route_id.to_string();
         let owned_note = note.map(ToString::to_string);
-        let route = self
+        let (route, updated_subagents) = self
             .with_conn(move |conn| {
                 dispatch::set_session_route_state(conn, &id, state, owned_note.as_deref())
             })
             .await?;
         self.emit(HubEvent::SessionUpdated(route.clone()));
+        for subagent in updated_subagents {
+            self.emit(HubEvent::SubagentUpdated(subagent));
+        }
         Ok(route)
     }
 
@@ -1681,6 +1689,12 @@ impl BridgeStore for SqliteStore {
     async fn get_dispatch_run(&self, run_id: &str) -> BridgeResult<Option<DispatchRun>> {
         let id = run_id.to_string();
         self.with_conn(move |conn| dispatch::fetch_run_by_id(conn, &id))
+            .await
+    }
+
+    async fn dispatch_run_has_untrusted_trigger(&self, run_id: &str) -> BridgeResult<bool> {
+        let id = run_id.to_string();
+        self.with_conn(move |conn| dispatch::dispatch_run_has_untrusted_trigger(conn, &id))
             .await
     }
 
@@ -2908,6 +2922,173 @@ impl BridgeStore for SqliteStore {
         .await
     }
 
+    async fn count_goal_turns_between(
+        &self,
+        project_slug: &str,
+        scope_keys: Vec<String>,
+        since_iso: &str,
+        until_iso: &str,
+    ) -> BridgeResult<u64> {
+        let project = project_slug.to_string();
+        let since = since_iso.to_string();
+        let until = until_iso.to_string();
+        self.with_conn(move |conn| {
+            goal_checkins::count_goal_turns_between(conn, &project, &scope_keys, &since, &until)
+        })
+        .await
+    }
+
+    async fn get_report_settings(&self, project_slug: &str) -> BridgeResult<ReportSettings> {
+        let slug = project_slug.to_string();
+        self.with_conn(move |conn| reports::get_report_settings(conn, &slug))
+            .await
+    }
+
+    async fn update_report_settings(
+        &self,
+        project_slug: &str,
+        update: UpdateReportSettings,
+    ) -> BridgeResult<ReportSettings> {
+        let slug = project_slug.to_string();
+        self.with_conn(move |conn| reports::update_report_settings(conn, &slug, &update))
+            .await
+    }
+
+    async fn get_daily_report(
+        &self,
+        project_slug: &str,
+        report_date: &str,
+    ) -> BridgeResult<Option<DailyReport>> {
+        let slug = project_slug.to_string();
+        let date = report_date.to_string();
+        self.with_conn(move |conn| reports::get_daily_report(conn, &slug, &date))
+            .await
+    }
+
+    async fn get_daily_report_before(
+        &self,
+        project_slug: &str,
+        before_date: &str,
+    ) -> BridgeResult<Option<DailyReport>> {
+        let slug = project_slug.to_string();
+        let before = before_date.to_string();
+        self.with_conn(move |conn| reports::get_daily_report_before(conn, &slug, &before))
+            .await
+    }
+
+    async fn latest_daily_report_end(&self, project_slug: &str) -> BridgeResult<Option<String>> {
+        let slug = project_slug.to_string();
+        self.with_conn(move |conn| reports::latest_daily_report_end(conn, &slug))
+            .await
+    }
+
+    async fn list_daily_reports(
+        &self,
+        project_slug: &str,
+        limit: usize,
+    ) -> BridgeResult<Vec<DailyReport>> {
+        let slug = project_slug.to_string();
+        self.with_conn(move |conn| reports::list_daily_reports(conn, &slug, limit))
+            .await
+    }
+
+    async fn list_unannounced_daily_reports(&self) -> BridgeResult<Vec<DailyReport>> {
+        self.with_conn(|conn| reports::list_unannounced_daily_reports(conn))
+            .await
+    }
+
+    async fn save_daily_report(&self, input: SaveDailyReport) -> BridgeResult<(DailyReport, bool)> {
+        if !input.regenerate {
+            let slug = input.project_slug.clone();
+            let date = input.report_date.clone();
+            if let Some(existing) = self
+                .with_conn(move |conn| reports::get_daily_report(conn, &slug, &date))
+                .await?
+            {
+                return Ok((existing, false));
+            }
+        }
+        let att_input = CreateAttachment {
+            project_slug: input.project_slug.clone(),
+            uploader_id: bridge_core::SYSTEM_AUTHOR_ID.to_string(),
+            filename: format!("daily-report-{}.md", input.report_date),
+            content_type: "text/markdown".to_string(),
+            data: input.markdown.clone().into_bytes(),
+        };
+        let att_input = tokio::task::spawn_blocking(move || masked(att_input))
+            .await
+            .map_err(|err| storage_err("join report attachment masking", err))?;
+        let prepared = attachments::prepare_attachment(&att_input)?;
+        let max_total = self.max_attachment_storage_bytes();
+        let adding = prepared.meta.size_bytes;
+
+        self.with_conn(move |conn| attachments::ensure_quota(conn, adding, max_total))
+            .await?;
+
+        if let Some(dir) = self.attachment_dir.clone() {
+            let id = prepared.meta.id.clone();
+            let data = att_input.data;
+            let write_dir = dir.clone();
+            let tmp_path = tokio::task::spawn_blocking(move || {
+                attachments::write_blob_temp(&write_dir, &id, &data)
+            })
+            .await
+            .map_err(|err| storage_err("join report blob writer", err))??;
+
+            let commit_dir = dir.clone();
+            let commit_tmp = tmp_path.clone();
+            let res = self
+                .with_conn(move |conn| {
+                    reports::save_daily_report(
+                        conn,
+                        &input,
+                        prepared,
+                        &[],
+                        Some((&commit_tmp, &commit_dir)),
+                        max_total,
+                    )
+                })
+                .await;
+            // Remove the temp file if the tx returned early (existing row) or errored.
+            if matches!(res, Err(_) | Ok((_, false))) {
+                let _ = tokio::task::spawn_blocking(move || {
+                    let _ = std::fs::remove_file(tmp_path);
+                })
+                .await;
+            }
+            return res;
+        }
+
+        let data = att_input.data;
+        self.with_conn(move |conn| {
+            reports::save_daily_report(conn, &input, prepared, &data, None, max_total)
+        })
+        .await
+    }
+
+    async fn set_daily_report_message(
+        &self,
+        attachment_id: &str,
+        message_seq: i64,
+    ) -> BridgeResult<()> {
+        let id = attachment_id.to_string();
+        self.with_conn(move |conn| reports::set_daily_report_message(conn, &id, message_seq))
+            .await
+    }
+
+    async fn list_items_merged_between(
+        &self,
+        project_slug: &str,
+        since_iso: &str,
+        until_iso: &str,
+    ) -> BridgeResult<Vec<WorkItem>> {
+        let slug = project_slug.to_string();
+        let since = since_iso.to_string();
+        let until = until_iso.to_string();
+        self.with_conn(move |conn| reports::list_items_merged_between(conn, &slug, &since, &until))
+            .await
+    }
+
     async fn goal_scope_keys(&self, goal_id: &str) -> BridgeResult<Vec<String>> {
         let goal_id = goal_id.to_string();
         self.with_conn(move |conn| claim_guards::goal_scope_keys(conn, &goal_id))
@@ -3138,6 +3319,250 @@ impl BridgeStore for SqliteStore {
             )
         })
         .await
+    }
+
+    // --- Project memories ---
+
+    async fn create_memory(
+        &self,
+        input: bridge_core::CreateProjectMemory,
+    ) -> BridgeResult<bridge_core::ProjectMemory> {
+        let (created, demoted_ids) = self
+            .with_conn(move |conn| memories::create_memory(conn, &input))
+            .await?;
+        for demoted_id in demoted_ids {
+            self.emit(HubEvent::MemoryUpdated {
+                project_slug: created.project_slug.clone(),
+                memory_id: demoted_id,
+            });
+        }
+        self.emit(HubEvent::MemoryUpdated {
+            project_slug: created.project_slug.clone(),
+            memory_id: created.id.clone(),
+        });
+        Ok(created)
+    }
+
+    async fn get_memory(&self, id: &str) -> BridgeResult<Option<bridge_core::ProjectMemory>> {
+        let id = id.to_string();
+        self.with_conn(move |conn| memories::get_memory(conn, &id))
+            .await
+    }
+
+    async fn get_memory_by_slug(
+        &self,
+        project_slug: &str,
+        slug: &str,
+    ) -> BridgeResult<Option<bridge_core::ProjectMemory>> {
+        let project_slug = project_slug.to_string();
+        let slug = slug.to_string();
+        self.with_conn(move |conn| memories::get_memory_by_slug(conn, &project_slug, &slug))
+            .await
+    }
+
+    async fn list_memories(
+        &self,
+        filter: bridge_core::MemoryFilter,
+    ) -> BridgeResult<Vec<bridge_core::ProjectMemory>> {
+        self.with_conn(move |conn| memories::list_memories(conn, &filter))
+            .await
+    }
+
+    async fn update_memory(
+        &self,
+        id: &str,
+        patch: bridge_core::UpdateProjectMemory,
+    ) -> BridgeResult<bridge_core::ProjectMemory> {
+        let id = id.to_string();
+        let (updated, demoted_ids) = self
+            .with_conn(move |conn| memories::update_memory(conn, &id, &patch))
+            .await?;
+        for demoted_id in demoted_ids {
+            self.emit(HubEvent::MemoryUpdated {
+                project_slug: updated.project_slug.clone(),
+                memory_id: demoted_id,
+            });
+        }
+        self.emit(HubEvent::MemoryUpdated {
+            project_slug: updated.project_slug.clone(),
+            memory_id: updated.id.clone(),
+        });
+        Ok(updated)
+    }
+
+    async fn delete_memory(&self, id: &str) -> BridgeResult<String> {
+        let id_owned = id.to_string();
+        let id_for_event = id_owned.clone();
+        let project_slug = self
+            .with_conn(move |conn| memories::delete_memory(conn, &id_owned))
+            .await?;
+        self.emit(HubEvent::MemoryDeleted {
+            project_slug: project_slug.clone(),
+            memory_id: id_for_event,
+        });
+        Ok(project_slug)
+    }
+
+    async fn list_memory_concepts(&self, project_slug: &str) -> BridgeResult<Vec<String>> {
+        let project_slug = project_slug.to_string();
+        self.with_conn(move |conn| memories::list_memory_concepts(conn, &project_slug))
+            .await
+    }
+
+    async fn search_memories_fts(
+        &self,
+        project_slug: &str,
+        query: &str,
+        recall_modes: &[bridge_core::MemoryRecallMode],
+        agent_id: Option<&str>,
+        mode: Option<bridge_core::SkillMode>,
+        limit: usize,
+    ) -> BridgeResult<Vec<(bridge_core::ProjectMemory, f64)>> {
+        let project_slug = project_slug.to_string();
+        let query = query.to_string();
+        let recall_modes = recall_modes.to_vec();
+        let agent_id = agent_id.map(ToString::to_string);
+        self.with_conn(move |conn| {
+            memories::search_memories_fts(
+                conn,
+                &project_slug,
+                &query,
+                &recall_modes,
+                agent_id.as_deref(),
+                mode,
+                limit,
+            )
+        })
+        .await
+    }
+
+    async fn upsert_memory_embedding(
+        &self,
+        record: bridge_core::MemoryEmbeddingRecord,
+    ) -> BridgeResult<()> {
+        self.with_conn(move |conn| memories::upsert_memory_embedding(conn, &record))
+            .await
+    }
+
+    async fn list_memory_embeddings(
+        &self,
+        project_slug: &str,
+    ) -> BridgeResult<Vec<bridge_core::MemoryEmbeddingRecord>> {
+        let project_slug = project_slug.to_string();
+        self.with_conn(move |conn| memories::list_memory_embeddings(conn, &project_slug))
+            .await
+    }
+
+    async fn list_stale_memories_for_embedding(
+        &self,
+        project_slug: &str,
+        provider: &str,
+        model: &str,
+        limit: usize,
+    ) -> BridgeResult<Vec<bridge_core::ProjectMemory>> {
+        let project_slug = project_slug.to_string();
+        let provider = provider.to_string();
+        let model = model.to_string();
+        self.with_conn(move |conn| {
+            memories::list_stale_memories_for_embedding(
+                conn,
+                &project_slug,
+                &provider,
+                &model,
+                limit,
+            )
+        })
+        .await
+    }
+
+    async fn delete_memory_embedding(&self, memory_id: &str) -> BridgeResult<()> {
+        let memory_id = memory_id.to_string();
+        self.with_conn(move |conn| memories::delete_memory_embedding(conn, &memory_id))
+            .await
+    }
+
+    async fn get_memory_settings(
+        &self,
+        project_slug: &str,
+    ) -> BridgeResult<bridge_core::ProjectMemorySettings> {
+        let project_slug = project_slug.to_string();
+        self.with_conn(move |conn| memories::get_memory_settings(conn, &project_slug))
+            .await
+    }
+
+    async fn upsert_memory_settings(
+        &self,
+        project_slug: &str,
+        patch: bridge_core::UpdateProjectMemorySettings,
+    ) -> BridgeResult<bridge_core::ProjectMemorySettings> {
+        let project_slug = project_slug.to_string();
+        self.with_conn(move |conn| memories::upsert_memory_settings(conn, &project_slug, &patch))
+            .await
+    }
+
+    async fn record_memory_recalls(
+        &self,
+        entries: Vec<bridge_core::RecordMemoryRecall>,
+    ) -> BridgeResult<Vec<bridge_core::MemoryRecallLogEntry>> {
+        self.with_conn(move |conn| memories::record_memory_recalls(conn, &entries))
+            .await
+    }
+
+    async fn list_run_memory_recalls(
+        &self,
+        run_id: &str,
+    ) -> BridgeResult<Vec<bridge_core::MemoryRecallLogEntry>> {
+        let run_id = run_id.to_string();
+        self.with_conn(move |conn| memories::list_run_memory_recalls(conn, &run_id))
+            .await
+    }
+
+    async fn upsert_repo_memory_override(
+        &self,
+        input: bridge_core::UpsertRepoMemoryOverride,
+    ) -> BridgeResult<bridge_core::RepoMemoryOverride> {
+        let ov = self
+            .with_conn(move |conn| memories::upsert_repo_memory_override(conn, &input))
+            .await?;
+        let memory_id = memories::repo_override_memory_id(&ov.project_slug, &ov.repo_path);
+        self.emit(HubEvent::MemoryUpdated {
+            project_slug: ov.project_slug.clone(),
+            memory_id,
+        });
+        Ok(ov)
+    }
+
+    async fn list_repo_memory_overrides(
+        &self,
+        project_slug: &str,
+    ) -> BridgeResult<Vec<bridge_core::RepoMemoryOverride>> {
+        let project_slug = project_slug.to_string();
+        self.with_conn(move |conn| memories::list_repo_memory_overrides(conn, &project_slug))
+            .await
+    }
+
+    async fn delete_repo_memory_override(
+        &self,
+        project_slug: &str,
+        repo_path: &str,
+    ) -> BridgeResult<bool> {
+        let slug = project_slug.trim().to_ascii_lowercase();
+        let path = repo_path.trim().to_string();
+        let slug_for_conn = slug.clone();
+        let path_for_conn = path.clone();
+        let deleted = self
+            .with_conn(move |conn| {
+                memories::delete_repo_memory_override(conn, &slug_for_conn, &path_for_conn)
+            })
+            .await?;
+        if deleted {
+            let memory_id = memories::repo_override_memory_id(&slug, &path);
+            self.emit(HubEvent::MemoryUpdated {
+                project_slug: slug,
+                memory_id,
+            });
+        }
+        Ok(deleted)
     }
 
     fn subscribe(&self) -> broadcast::Receiver<HubEvent> {

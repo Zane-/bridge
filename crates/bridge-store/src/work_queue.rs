@@ -6,13 +6,13 @@
 use std::collections::BTreeSet;
 
 use bridge_core::{
-    AgentRole, BridgeError, BridgeResult, CloseHandout, HandOutTask, HandoutState, ItemKind,
-    ItemStatus, MAX_AUTO_DRIVE_FINISHED_ATTEMPTS, MAX_WORK_QUEUE_RETURNS,
-    MILESTONE_AUTO_DRIVE_SHIFT_PREFIX, MessageSource, MilestoneStatus, Origin, PostMessage,
-    SYSTEM_AUTHOR_ID, WORK_QUEUE_EXTERNAL_REF_PREFIX, WorkItem, WorkQueueAgentOptIn,
-    WorkQueueHandout, WorkQueueShift, ac_open_on_merge_children_external_ref, format_timestamp,
-    has_unchecked_acceptance_criteria, is_expired, milestone_auto_drive_shift_id, now_rfc3339,
-    now_utc, parse_timestamp, rfc3339_after_secs_from,
+    AC_OPEN_ON_MERGE_EXTERNAL_REF_PREFIX, AgentRole, BridgeError, BridgeResult, CloseHandout,
+    HandOutTask, HandoutState, ItemKind, ItemStatus, MAX_AUTO_DRIVE_FINISHED_ATTEMPTS,
+    MAX_WORK_QUEUE_RETURNS, MILESTONE_AUTO_DRIVE_SHIFT_PREFIX, MessageSource, MilestoneStatus,
+    Origin, PostMessage, SYSTEM_AUTHOR_ID, WORK_QUEUE_EXTERNAL_REF_PREFIX, WorkItem,
+    WorkQueueAgentOptIn, WorkQueueHandout, WorkQueueShift, ac_open_on_merge_children_external_ref,
+    format_timestamp, has_unchecked_acceptance_criteria, is_expired, milestone_auto_drive_shift_id,
+    now_rfc3339, now_utc, parse_timestamp, rfc3339_after_secs_from,
 };
 use jiff::SignedDuration;
 use rusqlite::{Connection, OptionalExtension, Row, TransactionBehavior, params};
@@ -357,23 +357,37 @@ pub(crate) fn list_handouts(
         .collect()
 }
 
-/// Returns `true` when `item` is a non-PR parent task whose children already resolved while
-/// acceptance criteria remain unchecked (`ac-open-on-merge:<id>:children`), so auto-drive must
-/// leave it for human verification rather than reclaiming or re-handing it out.
-fn is_kept_open_for_children_acs(conn: &Connection, item: &WorkItem) -> BridgeResult<bool> {
+/// Returns `true` when `item` is a non-PR task kept open after its children resolved
+/// (`ac-open-on-merge:<id>:children`) or after a referenced PR merged
+/// (`ac-open-on-merge:<id>:pr:<n>` for any `pr_task_refs` entry) while acceptance criteria remain
+/// unchecked, so auto-drive must leave it for human verification rather than reclaiming or
+/// re-handing it out.
+fn is_kept_open_for_acs(conn: &Connection, item: &WorkItem) -> BridgeResult<bool> {
     if item.kind == ItemKind::Pr || !has_unchecked_acceptance_criteria(item) {
         return Ok(false);
     }
-    let marker = ac_open_on_merge_children_external_ref(&item.id);
+    let children_marker = ac_open_on_merge_children_external_ref(&item.id);
     conn.query_row(
         "SELECT EXISTS(
              SELECT 1 FROM messages
              WHERE source = 'system' AND external_ref = ?1
+         ) OR EXISTS(
+             SELECT 1 FROM pr_task_refs r
+             JOIN messages m
+               ON m.source = 'system'
+              AND m.external_ref = ?2 || r.item_id || ':pr:' || r.pr_number
+             WHERE r.item_id = ?3
+               AND LOWER(r.project_slug) = LOWER(?4)
          )",
-        params![marker],
+        params![
+            children_marker,
+            AC_OPEN_ON_MERGE_EXTERNAL_REF_PREFIX,
+            item.id,
+            item.project_slug
+        ],
         |row| row.get(0),
     )
-    .map_err(|err| map_sqlite_err("check ac-open-on-merge children marker", &err))
+    .map_err(|err| map_sqlite_err("check ac-open-on-merge marker", &err))
 }
 
 /// Whether the task is one an agent can be handed right now.
@@ -385,7 +399,7 @@ fn is_free_to_take(conn: &Connection, item: &WorkItem) -> BridgeResult<bool> {
     {
         return Ok(false);
     }
-    if is_kept_open_for_children_acs(conn, item)? {
+    if is_kept_open_for_acs(conn, item)? {
         return Ok(false);
     }
     if item.assignee_id.is_some() {
@@ -492,9 +506,113 @@ fn already_offered(conn: &Connection, shift_id: &str, item: &WorkItem) -> Bridge
         .is_none_or(|closed_at| item.updated_at.as_str() <= closed_at))
 }
 
-/// Moves stale unassigned `in_progress` tasks/bugs (no assignee, no PR, no open handout, no linked
-/// PR refs, no open subtasks, and no active dispatch run) back to `ready` so the queue can pick
-/// them up again.
+/// SQL predicate matching a `work_items` row referenced by at least one `pr_task_refs` entry
+/// whose PR is not known to be finished (`merged`/`closed`, archived, or recorded merged via
+/// `ac-open-on-merge:<id>:pr:<pr_number>`). Excludes the item's own `pr_number` column.
+///
+/// Expects `?2` to be bound to [`AC_OPEN_ON_MERGE_EXTERNAL_REF_PREFIX`].
+const HAS_OPEN_PR_TASK_REF_SQL: &str = "EXISTS (
+    SELECT 1 FROM pr_task_refs r
+    WHERE r.item_id = work_items.id
+      AND LOWER(r.project_slug) = LOWER(work_items.project_slug)
+      AND r.pr_number != COALESCE(work_items.pr_number, -1)
+      AND (
+          (
+              NOT EXISTS (
+                  SELECT 1 FROM work_items pr
+                  WHERE LOWER(pr.project_slug) = LOWER(r.project_slug)
+                    AND pr.pr_number = r.pr_number
+              )
+              AND NOT EXISTS (
+                  SELECT 1 FROM work_items pr2
+                  WHERE LOWER(pr2.project_slug) = LOWER(r.project_slug)
+                    AND EXISTS (
+                        SELECT 1 FROM messages m
+                        WHERE m.source = 'system'
+                          AND m.external_ref = ?2 || pr2.id || ':pr:' || r.pr_number
+                    )
+              )
+          )
+          OR EXISTS (
+              SELECT 1 FROM work_items pr
+              WHERE LOWER(pr.project_slug) = LOWER(r.project_slug)
+                AND pr.pr_number = r.pr_number
+                AND pr.archived_at IS NULL
+                AND pr.status NOT IN ('merged', 'closed')
+                AND NOT EXISTS (
+                    SELECT 1 FROM messages m
+                    WHERE m.source = 'system'
+                      AND m.external_ref = ?2 || pr.id || ':pr:' || pr.pr_number
+                )
+          )
+      )
+)";
+
+/// Lists IDs of open items in `project_slug` referenced by an open or unknown `pr_task_refs` entry.
+pub(crate) fn list_items_with_open_pr_refs(
+    conn: &Connection,
+    project_slug: &str,
+) -> BridgeResult<BTreeSet<String>> {
+    let project_slug = normalize_project_slug(project_slug)?;
+    let sql = format!(
+        "SELECT id
+         FROM work_items
+         WHERE LOWER(project_slug) = LOWER(?1)
+           AND archived_at IS NULL
+           AND status NOT IN ('merged', 'closed')
+           AND {HAS_OPEN_PR_TASK_REF_SQL}"
+    );
+    let mut stmt = conn
+        .prepare(&sql)
+        .map_err(|err| map_sqlite_err("prepare list_items_with_open_pr_refs", &err))?;
+    let ids = stmt
+        .query_map(
+            params![project_slug, AC_OPEN_ON_MERGE_EXTERNAL_REF_PREFIX],
+            |row| row.get(0),
+        )
+        .and_then(Iterator::collect)
+        .map_err(|err| map_sqlite_err("query list_items_with_open_pr_refs", &err))?;
+    Ok(ids)
+}
+
+/// Lists IDs of open non-PR items in `project_slug` that have an `ac-open-on-merge:<id>:pr:<n>`
+/// marker for any PR number in `pr_task_refs`.
+pub(crate) fn list_items_with_ac_open_on_merge_pr_ref(
+    conn: &Connection,
+    project_slug: &str,
+) -> BridgeResult<BTreeSet<String>> {
+    let project_slug = normalize_project_slug(project_slug)?;
+    let mut stmt = conn
+        .prepare(
+            "SELECT id
+             FROM work_items
+             WHERE LOWER(project_slug) = LOWER(?1)
+               AND archived_at IS NULL
+               AND kind != 'pr'
+               AND status NOT IN ('merged', 'closed')
+               AND EXISTS (
+                   SELECT 1 FROM pr_task_refs r
+                   JOIN messages m
+                     ON m.source = 'system'
+                    AND m.external_ref = ?2 || work_items.id || ':pr:' || r.pr_number
+                   WHERE r.item_id = work_items.id
+                     AND LOWER(r.project_slug) = LOWER(work_items.project_slug)
+               )",
+        )
+        .map_err(|err| map_sqlite_err("prepare list_items_with_ac_open_on_merge_pr_ref", &err))?;
+    let ids = stmt
+        .query_map(
+            params![project_slug, AC_OPEN_ON_MERGE_EXTERNAL_REF_PREFIX],
+            |row| row.get(0),
+        )
+        .and_then(Iterator::collect)
+        .map_err(|err| map_sqlite_err("query list_items_with_ac_open_on_merge_pr_ref", &err))?;
+    Ok(ids)
+}
+
+/// Moves stale unassigned `in_progress` tasks/bugs (no assignee, no PR, no open handout, no open
+/// or unknown linked PR refs, no open subtasks, and no active dispatch run) back to `ready` so the
+/// queue can pick them up again.
 pub(crate) fn reclaim_unassigned_in_progress_tasks(
     conn: &mut Connection,
     project_slug: &str,
@@ -508,42 +626,43 @@ pub(crate) fn reclaim_unassigned_in_progress_tasks(
         .map_err(|err| map_sqlite_err("begin reclaim_unassigned_in_progress tx", &err))?;
 
     let candidates: Vec<(String, Option<String>)> = {
+        let sql = format!(
+            "SELECT id, milestone_id
+             FROM work_items
+             WHERE LOWER(project_slug) = LOWER(?1)
+               AND status = 'in_progress'
+               AND (assignee_id IS NULL OR TRIM(assignee_id) = '')
+               AND archived_at IS NULL
+               AND external_readonly = 0
+               AND pr_number IS NULL
+               AND kind IN ('task', 'bug')
+               AND NOT EXISTS (
+                   SELECT 1 FROM work_queue_handouts
+                   WHERE item_id = work_items.id AND state = 'open'
+               )
+               AND NOT {HAS_OPEN_PR_TASK_REF_SQL}
+               AND NOT EXISTS (
+                   SELECT 1 FROM work_items sub
+                   WHERE sub.parent_id = work_items.id
+                     AND sub.status NOT IN ('merged', 'closed')
+               )
+               AND NOT EXISTS (
+                   SELECT 1 FROM dispatch_runs dr
+                   WHERE LOWER(dr.project_slug) = LOWER(work_items.project_slug)
+                     AND dr.scope_key = 'item:' || work_items.id
+                     AND dr.state IN ('queued', 'claimed', 'running')
+               )
+             ORDER BY updated_at ASC, id ASC"
+        );
         let mut stmt = tx
-            .prepare(
-                "SELECT id, milestone_id
-                 FROM work_items
-                 WHERE LOWER(project_slug) = LOWER(?1)
-                   AND status = 'in_progress'
-                   AND (assignee_id IS NULL OR TRIM(assignee_id) = '')
-                   AND archived_at IS NULL
-                   AND external_readonly = 0
-                   AND pr_number IS NULL
-                   AND kind IN ('task', 'bug')
-                   AND NOT EXISTS (
-                       SELECT 1 FROM work_queue_handouts
-                       WHERE item_id = work_items.id AND state = 'open'
-                   )
-                   AND NOT EXISTS (
-                       SELECT 1 FROM pr_task_refs
-                       WHERE item_id = work_items.id
-                   )
-                   AND NOT EXISTS (
-                       SELECT 1 FROM work_items sub
-                       WHERE sub.parent_id = work_items.id
-                         AND sub.status NOT IN ('merged', 'closed')
-                   )
-                   AND NOT EXISTS (
-                       SELECT 1 FROM dispatch_runs dr
-                       WHERE LOWER(dr.project_slug) = LOWER(work_items.project_slug)
-                         AND dr.scope_key = 'item:' || work_items.id
-                         AND dr.state IN ('queued', 'claimed', 'running')
-                   )
-                 ORDER BY updated_at ASC, id ASC",
-            )
+            .prepare(&sql)
             .map_err(|err| map_sqlite_err("prepare reclaim_unassigned_in_progress", &err))?;
-        stmt.query_map(params![project_slug], |row| Ok((row.get(0)?, row.get(1)?)))
-            .and_then(Iterator::collect)
-            .map_err(|err| map_sqlite_err("query reclaim_unassigned_in_progress", &err))?
+        stmt.query_map(
+            params![project_slug, AC_OPEN_ON_MERGE_EXTERNAL_REF_PREFIX],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+        .and_then(Iterator::collect)
+        .map_err(|err| map_sqlite_err("query reclaim_unassigned_in_progress", &err))?
     };
 
     let mut reclaimed = Vec::new();
@@ -559,7 +678,7 @@ pub(crate) fn reclaim_unassigned_in_progress_tasks(
             continue;
         }
         if let Some(existing) = fetch_item_by_id(&tx, &item_id)?
-            && is_kept_open_for_children_acs(&tx, &existing)?
+            && is_kept_open_for_acs(&tx, &existing)?
         {
             continue;
         }
@@ -924,20 +1043,24 @@ pub(crate) fn close_handout(
     let mut released = None;
     if let Some((shift_id, item_id, agent_id)) = held {
         if input.release {
-            // A task with a PR, its own or a subtask's or one that names it, has work to keep.
+            // A task with a PR (its own, a subtask's, or an open/unknown ref that names it) has
+            // work to keep; finished refs must not strand it claimed after a returned/failed turn.
+            let sql = format!(
+                "UPDATE work_items
+                 SET status = CASE WHEN external_readonly = 1 THEN status ELSE 'ready' END,
+                     assignee_id = NULL, claimed_at = NULL, lease_expires_at = NULL,
+                     lease_note = NULL, claim_scope = NULL, claim_session = NULL, updated_at = ?1
+                 WHERE id = ?3 AND assignee_id = ?4 COLLATE NOCASE
+                   AND (status = 'in_progress' OR (external_readonly = 1 AND status = 'ready'))
+                   AND pr_number IS NULL
+                   AND NOT {HAS_OPEN_PR_TASK_REF_SQL}
+                   AND NOT EXISTS (SELECT 1 FROM work_items WHERE parent_id = ?3
+                                   AND status NOT IN ('merged', 'closed'))"
+            );
             let changed = tx
                 .execute(
-                    "UPDATE work_items
-                     SET status = CASE WHEN external_readonly = 1 THEN status ELSE 'ready' END,
-                         assignee_id = NULL, claimed_at = NULL, lease_expires_at = NULL,
-                         lease_note = NULL, claim_scope = NULL, claim_session = NULL, updated_at = ?1
-                     WHERE id = ?2 AND assignee_id = ?3 COLLATE NOCASE
-                       AND (status = 'in_progress' OR (external_readonly = 1 AND status = 'ready'))
-                       AND pr_number IS NULL
-                       AND NOT EXISTS (SELECT 1 FROM pr_task_refs WHERE item_id = ?2)
-                       AND NOT EXISTS (SELECT 1 FROM work_items WHERE parent_id = ?2
-                                       AND status NOT IN ('merged', 'closed'))",
-                    params![now, item_id, agent_id],
+                    &sql,
+                    params![now, AC_OPEN_ON_MERGE_EXTERNAL_REF_PREFIX, item_id, agent_id],
                 )
                 .map_err(|err| map_sqlite_err("release handed out work item", &err))?;
             if changed > 0 {

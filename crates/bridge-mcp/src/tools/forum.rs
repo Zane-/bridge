@@ -341,6 +341,7 @@ pub(crate) async fn handle_thread_update(
                 pinned: args.pinned,
                 locked: args.locked,
                 archived: args.archived,
+                wake_mode: None,
             },
         )
         .await?;

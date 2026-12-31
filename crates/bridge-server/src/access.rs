@@ -31,6 +31,8 @@ pub const ROUTE_ACCESS: &[(Method, &str, MemberAccess)] = &[
     (Method::GET, "/api/projects", MemberProjects(Viewer)),
     (Method::POST, "/api/projects", OwnerOnly),
     (Method::GET, "/api/projects/{slug}", Project(Named, Viewer)),
+    (Method::GET, "/api/projects/{slug}/icon", Project(Named, Viewer)),
+    (Method::PUT, "/api/projects/{slug}/icon", OwnerOnly),
     (Method::POST, "/api/projects/github-repo", OwnerOnly),
     (Method::GET, "/api/projects/github-repo/options", OwnerOnly),
     (Method::GET, "/api/projects/{slug}/files", Project(Named, Viewer)),
@@ -220,7 +222,7 @@ pub const ROUTE_ACCESS: &[(Method, &str, MemberAccess)] = &[
     // A member's runner keeps its own cursor.
     (Method::POST, "/api/dispatch/cursor", OwnData),
     (Method::GET, "/api/dispatch/waiters", MemberProjects(Contributor)),
-    (Method::GET, "/api/dispatch/queue", MemberProjects(Contributor)),
+    (Method::GET, "/api/dispatch/queue", Project(Named, Contributor)),
     (Method::PUT, "/api/dispatch/queue", OwnerOnly),
     (Method::DELETE, "/api/dispatch/queue", OwnerOnly),
     (Method::PUT, "/api/dispatch/queue/agents/{id}", OwnData),

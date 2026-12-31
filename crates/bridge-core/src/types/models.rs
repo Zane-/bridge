@@ -182,6 +182,9 @@ pub struct Project {
     /// Optional per-project Discord webhook URL for persona mirroring (token redacted in `Debug`).
     #[serde(default)]
     pub discord_webhook_url: Option<String>,
+    /// Optional relative project icon endpoint URL (`/api/projects/<slug>/icon?v=<ver>`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub icon_url: Option<String>,
     /// RFC 3339 UTC creation timestamp.
     pub created_at: String,
 }
@@ -200,6 +203,7 @@ impl fmt::Debug for Project {
             .field("conventions", &self.conventions)
             .field("discord_channel_id", &self.discord_channel_id)
             .field("discord_webhook_url", &redacted_webhook)
+            .field("icon_url", &self.icon_url)
             .field("created_at", &self.created_at)
             .finish()
     }
@@ -210,6 +214,48 @@ pub const DEFAULT_THREAD_CATEGORY: &str = "general";
 
 fn default_thread_category() -> String {
     DEFAULT_THREAD_CATEGORY.to_string()
+}
+
+/// Controls which replies in a [`ForumThread`] automatically wake dispatched agents.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ThreadWakeMode {
+    /// Wake agents only when explicitly `@mentioned` (or `@all`). Default.
+    #[default]
+    DirectMentions,
+    /// Wake allowed agents on every non-quiet message posted in this thread.
+    AllMessages,
+}
+
+impl ThreadWakeMode {
+    /// Canonical `snake_case` wire and SQLite representation.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::DirectMentions => "direct_mentions",
+            Self::AllMessages => "all_messages",
+        }
+    }
+}
+
+impl fmt::Display for ThreadWakeMode {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+impl std::str::FromStr for ThreadWakeMode {
+    type Err = crate::BridgeError;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "direct_mentions" | "mentions" | "" => Ok(Self::DirectMentions),
+            "all_messages" | "all" => Ok(Self::AllMessages),
+            other => Err(crate::BridgeError::InvalidInput(format!(
+                "invalid thread wake_mode '{other}' (expected 'direct_mentions' or 'all_messages')"
+            ))),
+        }
+    }
 }
 
 /// Project-organized forum discussion thread.
@@ -244,6 +290,9 @@ pub struct ForumThread {
     /// RFC 3339 UTC timestamp when the thread was soft-archived, or `None` when active.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub archived_at: Option<String>,
+    /// Whether replies in this thread wake agents only on direct `@mentions` or on all messages.
+    #[serde(default)]
+    pub wake_mode: ThreadWakeMode,
     /// Categorization and search tags.
     #[serde(default)]
     pub tags: Vec<String>,
@@ -616,6 +665,9 @@ pub struct Message {
     /// Whether this message is pinned in its channel or thread.
     #[serde(default)]
     pub pinned: bool,
+    /// `true` when posted with `wake: false` so no agent is woken even in `all_messages` threads.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub quiet: bool,
     /// Read receipts from peers/humans who acknowledged this message, ordered by `read_at` ascending.
     #[serde(default)]
     pub reads: Vec<MessageRead>,
@@ -748,6 +800,8 @@ pub enum HubEvent {
     DispatchControlUpdated(DispatchControl),
     /// A human user updated their display name or avatar.
     UserProfileUpdated(UserProfile),
+    /// A project's metadata or custom icon changed.
+    ProjectUpdated(Project),
 }
 
 impl HubEvent {
@@ -779,6 +833,7 @@ impl HubEvent {
             Self::GoalEvidenceRecorded { .. } => "goal_evidence_recorded",
             Self::DispatchControlUpdated(_) => "dispatch_control_updated",
             Self::UserProfileUpdated(_) => "user_profile_updated",
+            Self::ProjectUpdated(_) => "project_updated",
         }
     }
 
@@ -805,6 +860,7 @@ impl HubEvent {
             Self::MilestoneUpdated(milestone) => Some(milestone.project_slug.as_str()),
             Self::VerificationUpdated(run) => Some(run.project_slug.as_str()),
             Self::AutopilotUpdated(rule) => Some(rule.project_slug.as_str()),
+            Self::ProjectUpdated(project) => Some(project.slug.as_str()),
             Self::ReviewSubmitted(_)
             | Self::AgentUpdated(_)
             | Self::DispatchControlUpdated(_)
@@ -861,6 +917,22 @@ pub const MAX_PROFILE_DISPLAY_NAME_LEN: usize = 64;
 
 /// Maximum decoded size (2 MiB) for a customized user avatar image.
 pub const MAX_PROFILE_AVATAR_BYTES: usize = 2 * 1024 * 1024;
+
+/// Maximum decoded size (2 MiB) for a customized project icon image.
+pub const MAX_PROJECT_ICON_BYTES: usize = MAX_PROFILE_AVATAR_BYTES;
+
+/// Raw icon image bytes and validated MIME type for a project.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StoredProjectIcon {
+    /// Owning project slug.
+    pub slug: String,
+    /// Validated raster image MIME type (`image/png`, `image/jpeg`, `image/webp`, or `image/gif`).
+    pub content_type: String,
+    /// Image payload bytes.
+    pub data: Vec<u8>,
+    /// RFC 3339 UTC timestamp of the icon version or project creation.
+    pub updated_at: String,
+}
 
 /// Customizable display profile for a human participant (hub owner or invited member).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

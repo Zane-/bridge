@@ -12,17 +12,20 @@ import { BridgeTextInput } from '@/components/bridge-text-input';
 import { Badge } from '@/components/badge';
 import { BridgeLoader } from '@/components/bridge-loader';
 import { Icon } from '@/components/icon';
+import { ProjectIcon } from '@/components/project-icon';
 import { formatRelativeTime } from '@/lib/format';
 import { summarizeEffectiveSkills } from '@/lib/project-skills';
 import { useBridgeStore } from '@/state/bridge-store';
 import { MIN_TOUCH_TARGET, radius, spacing, typography, useAppTheme } from '@/theme';
 import type {
+  AgentDispatchSettings,
   Project,
   ProjectDispatchSettings,
   ProjectDispatchSettingsPatch,
   UpsertProjectInput,
 } from '@/types/bridge';
 
+import { ProjectIconEditorModal } from './project-icon-editor-modal';
 import { SettingsGroup, SettingsRow, SettingsSectionCard } from './settings-primitives';
 import { TaskSyncCard } from './task-sync-card';
 import { VerifySuitesEditor } from './verify-suites-editor';
@@ -96,6 +99,7 @@ export function ProjectDetailView({
   const {
     api,
     activeProjectSlug,
+    agentDispatchSettings,
     agents,
     autopilots,
     bridges,
@@ -105,6 +109,7 @@ export function ProjectDetailView({
     selectProject,
     syncGitHub,
     upsertProject,
+    updateAgentDispatchSettings,
     updateProjectDispatchSettings,
     copyText,
     showToast,
@@ -178,6 +183,7 @@ export function ProjectDetailView({
   const [savingMeta, setSavingMeta] = useState(false);
   const [savingPerms, setSavingPerms] = useState(false);
   const [confirmAutoMergeOpen, setConfirmAutoMergeOpen] = useState(false);
+  const [iconEditorOpen, setIconEditorOpen] = useState(false);
 
   // Sync form state whenever switching between projects or receiving fresh server updates
   useEffect(() => {
@@ -229,13 +235,30 @@ export function ProjectDetailView({
     [agents],
   );
 
+  const agentSettingsById = useMemo(() => {
+    const map = new Map<string, AgentDispatchSettings>();
+    for (const s of agentDispatchSettings) {
+      map.set(s.agent_id.toLowerCase(), s);
+    }
+    return map;
+  }, [agentDispatchSettings]);
+
+  const agentAllowsThisProject = (agentId: string): boolean => {
+    const row = agentSettingsById.get(agentId.toLowerCase());
+    if (!row || row.allowed_projects == null) return true;
+    return row.allowed_projects.some(
+      (p) => p.toLowerCase() === project.slug.toLowerCase(),
+    );
+  };
+
   const allowedAgentsOverride = settings?.allowed_agents ?? null;
-  const effectiveAllowedAgents = allowedAgentsOverride ?? agentIds;
+  const projectScopedAgents = allowedAgentsOverride ?? agentIds;
+  const effectiveAllowedAgents = projectScopedAgents.filter((a) => agentAllowsThisProject(a));
+  const anyBlockedByAgentAllowlist = agentIds.some((id) => !agentAllowsThisProject(id));
   const leadCandidateAgents = useMemo(() => {
-    if (!allowedAgentsOverride) return agentIds;
-    const set = new Set(allowedAgentsOverride.map((a) => a.toLowerCase()));
-    return agentIds.filter((a) => set.has(a.toLowerCase()));
-  }, [agentIds, allowedAgentsOverride]);
+    const allowedSet = new Set(effectiveAllowedAgents.map((a) => a.toLowerCase()));
+    return agentIds.filter((a) => allowedSet.has(a.toLowerCase()));
+  }, [agentIds, effectiveAllowedAgents]);
 
   const patchPerms = async (patch: ProjectDispatchSettingsPatch): Promise<boolean> => {
     if (!isAdmin || savingPerms) return false;
@@ -258,15 +281,39 @@ export function ProjectDetailView({
   };
 
   const toggleAllowedAgent = (agentId: string) => {
+    if (!isAdmin || savingPerms) return;
     const lower = agentId.toLowerCase();
-    const base = allowedAgentsOverride ?? agentIds;
-    const exists = base.some((a) => a.toLowerCase() === lower);
-    const next = exists
-      ? base.filter((a) => a.toLowerCase() !== lower)
-      : [...base, agentId];
+    const currentlyAllowed = effectiveAllowedAgents.some((a) => a.toLowerCase() === lower);
+    if (!currentlyAllowed && allowedAgentsOverride === null) {
+      const row = agentSettingsById.get(lower);
+      const existingProjects = row?.allowed_projects ?? [];
+      const nextProjects = existingProjects.some(
+        (p) => p.toLowerCase() === project.slug.toLowerCase(),
+      )
+        ? existingProjects
+        : [...existingProjects, project.slug];
+      if (Platform.OS !== 'web') {
+        void Haptics.selectionAsync().catch(() => {});
+      }
+      setSavingPerms(true);
+      void updateAgentDispatchSettings(agentId, { allowed_projects: nextProjects })
+        .catch((err) => {
+          showToast(
+            err instanceof Error ? err.message : 'Failed to update agent permissions',
+            'danger',
+          );
+        })
+        .finally(() => {
+          setSavingPerms(false);
+        });
+      return;
+    }
+    const next = currentlyAllowed
+      ? effectiveAllowedAgents.filter((a) => a.toLowerCase() !== lower)
+      : [...effectiveAllowedAgents, agentId];
     const patch: ProjectDispatchSettingsPatch = { allowed_agents: next };
     if (
-      exists &&
+      currentlyAllowed &&
       settings?.lead_agent &&
       settings.lead_agent.toLowerCase() === lower
     ) {
@@ -427,13 +474,72 @@ export function ProjectDetailView({
             gap: spacing.sm,
           }}
         >
-          <View style={{ flex: 1, minWidth: 160, gap: 2 }}>
-            <Text style={[typography.title, { color: colors.text, fontSize: 19 }]}>
-              {project.name}
-            </Text>
-            <Text selectable style={[typography.mono, { color: colors.textMuted, fontSize: 12 }]}>
-              {project.repo ? `${project.repo} · ${project.slug}` : project.slug}
-            </Text>
+          <View
+            style={{
+              flex: 1,
+              minWidth: 180,
+              flexDirection: 'row',
+              alignItems: 'center',
+              gap: spacing.sm + 4,
+            }}
+          >
+            {isAdmin ? (
+              <Pressable
+                accessibilityRole="button"
+                accessibilityLabel={`Edit project icon for ${project.name}`}
+                accessibilityHint="Tap to change or generate a project icon"
+                onPress={() => {
+                  if (Platform.OS !== 'web') {
+                    void Haptics.selectionAsync().catch(() => {});
+                  }
+                  setIconEditorOpen(true);
+                }}
+                style={({ pressed }) => ({
+                  position: 'relative',
+                  opacity: pressed ? 0.8 : 1,
+                })}
+              >
+                <ProjectIcon
+                  slug={project.slug}
+                  name={project.name}
+                  iconUrl={project.icon_url}
+                  size={48}
+                />
+                <View
+                  style={{
+                    position: 'absolute',
+                    right: -4,
+                    bottom: -4,
+                    width: 20,
+                    height: 20,
+                    borderRadius: 10,
+                    backgroundColor: colors.surfaceRaised,
+                    borderWidth: 1.5,
+                    borderColor: colors.surface,
+                    alignItems: 'center',
+                    justifyContent: 'center',
+                  }}
+                >
+                  <Icon name="edit" size={10} color={colors.textSecondary} />
+                </View>
+              </Pressable>
+            ) : (
+              <ProjectIcon
+                slug={project.slug}
+                name={project.name}
+                iconUrl={project.icon_url}
+                size={48}
+              />
+            )}
+
+            <View style={{ flex: 1, minWidth: 0, gap: 2 }}>
+              <Text style={[typography.title, { color: colors.text, fontSize: 19 }]}>
+                {project.name}
+              </Text>
+              <Text selectable style={[typography.mono, { color: colors.textMuted, fontSize: 12 }]}>
+                {project.repo ? `${project.repo} · ${project.slug}` : project.slug}
+              </Text>
+            </View>
           </View>
 
           <Pressable
@@ -824,7 +930,7 @@ export function ProjectDetailView({
               <Text style={[typography.subhead, { color: colors.text, fontWeight: '600' }]}>
                 Allowed agents
               </Text>
-              {isAdmin && allowedAgentsOverride !== null ? (
+              {isAdmin && (allowedAgentsOverride !== null || anyBlockedByAgentAllowlist) ? (
                 <Pressable
                   accessibilityRole="button"
                   disabled={savingPerms}
@@ -836,6 +942,11 @@ export function ProjectDetailView({
                 </Pressable>
               ) : null}
             </View>
+            {anyBlockedByAgentAllowlist ? (
+              <Text style={[typography.caption, { color: colors.textMuted }]}>
+                Dimmed agents don&apos;t include this project in their allowed projects yet — tap one to allow it here.
+              </Text>
+            ) : null}
             <View style={{ flexDirection: 'row', flexWrap: 'wrap', gap: spacing.xs }}>
               {agentIds.map((agentId) => {
                 const selected = effectiveAllowedAgents.some(
@@ -1162,6 +1273,12 @@ export function ProjectDetailView({
           </Pressable>
         </View>
       </SettingsSectionCard>
+
+      <ProjectIconEditorModal
+        visible={iconEditorOpen}
+        project={project}
+        onClose={() => setIconEditorOpen(false)}
+      />
     </View>
   );
 }

@@ -1,33 +1,41 @@
-//! REST handlers for the work queue.
+//! REST handlers for the project-scoped work queue.
 //!
+//! Shifts, agent opt-ins, eligible rosters, and handouts are strictly scoped per project.
 //! Only the hub owner starts or stops a shift. Both the hub owner and project contributors can
-//! inspect queue status, and each human counterpart can opt only their own agents in or out.
+//! inspect a project's queue status, and each human counterpart can opt only their own agents in
+//! or out for that project.
 
 use std::collections::{BTreeMap, BTreeSet};
 
 use axum::Json;
-use axum::extract::{Extension, Path, State};
+use axum::extract::{Extension, Path, Query, State};
 use axum::http::HeaderMap;
 use bridge_core::{
     AgentPresence, AgentRole, BridgeError, DISPATCHED_SESSION_HEADER, MemberRole,
     PermissionProfile, WorkQueueAgentOptIn, WorkQueueHandout, WorkQueueShift, format_timestamp,
 };
-use bridge_dispatch::{DispatchConfig, effective_agent_config};
+use bridge_dispatch::{DispatchConfig, EffectiveProjectPolicy, effective_agent_config};
 use bridge_mcp::McpCaller;
 use jiff::{Timestamp, ToSpan};
 use serde::{Deserialize, Serialize};
 
 use crate::auth::require_admin;
 use crate::error::{ApiError, ApiResult};
-use crate::routes::extract_caller;
 use crate::routes::me::made_with_sign_in_token;
+use crate::routes::{clean_opt, extract_caller};
 use crate::state::AppState;
-use crate::work_queue::blocked_reason;
+use crate::work_queue::{blocked_reason, lookup_project_config};
 
 /// A shift longer than this is more likely a mistyped date than a plan.
 const MAX_SHIFT_HOURS: i64 = 168;
 
-/// One agent entry in the Work Queue "Select Agents" roster.
+#[derive(Debug, Default, Deserialize)]
+pub struct QueueProjectQuery {
+    #[serde(default, alias = "project_slug")]
+    pub project: Option<String>,
+}
+
+/// One agent entry in a project's Work Queue "Select Agents" roster.
 #[derive(Debug, Serialize)]
 pub struct WorkQueueAgentEntry {
     pub agent_id: String,
@@ -49,28 +57,34 @@ pub struct WorkQueueAgentEntry {
 
 #[derive(Debug, Serialize)]
 pub struct WorkQueueStatus {
-    /// The running shift, or `None` once it has reached its stop time.
+    /// Project this queue status belongs to.
+    pub project_slug: String,
+    /// The running shift for this project, or `None` once it has reached its stop time.
     pub shift: Option<WorkQueueShift>,
-    /// Why nothing can be handed out on this hub.
+    /// Why nothing can be handed out for this project.
     pub blocked: Option<&'static str>,
     /// Whether the signed-in caller can start, extend, or stop a shift (hub owner only).
     pub can_manage_shift: bool,
     /// Whether this hub has any invited members.
     pub has_members: bool,
-    /// Selectable agent roster with per-agent opt-in and counterpart ownership flags.
+    /// Selectable agent roster for this project with per-agent opt-in and counterpart ownership.
     pub agents: Vec<WorkQueueAgentEntry>,
-    /// This shift's handouts and any earlier ones still open.
+    /// This project shift's handouts and any earlier ones in this project still open.
     pub handouts: Vec<WorkQueueHandout>,
 }
 
 #[derive(Debug, Deserialize)]
 pub struct StartShiftRequest {
+    #[serde(default, alias = "project")]
+    pub project_slug: Option<String>,
     /// RFC 3339 timestamp.
     pub stop_at: String,
 }
 
 #[derive(Debug, Deserialize)]
 pub struct SetQueueAgentRequest {
+    #[serde(default, alias = "project")]
+    pub project_slug: Option<String>,
     pub opted_in: bool,
 }
 
@@ -86,6 +100,28 @@ async fn caller_can_toggle_own_agents(
         return made_with_sign_in_token(state, &scope.member_id, headers).await;
     }
     Ok(caller.role == AgentRole::Admin)
+}
+
+async fn resolve_queue_project(
+    state: &AppState,
+    caller: &McpCaller,
+    query_project: Option<String>,
+    body_project: Option<String>,
+    min_role: MemberRole,
+) -> ApiResult<String> {
+    let raw = clean_opt(query_project)
+        .or_else(|| clean_opt(body_project))
+        .ok_or_else(|| ApiError::bad_request("project query parameter is required"))?;
+    let clean_slug = raw.to_ascii_lowercase();
+    let project = state
+        .store
+        .get_project(&clean_slug)
+        .await?
+        .ok_or_else(|| ApiError::not_found(format!("project '{clean_slug}'")))?;
+    if !caller.reach(min_role).includes(&project.slug) {
+        return Err(ApiError(BridgeError::Forbidden));
+    }
+    Ok(project.slug)
 }
 
 fn is_opted_in_for(
@@ -106,13 +142,14 @@ async fn build_queue_agents(
     caller: &McpCaller,
     headers: &HeaderMap,
     config: Option<&DispatchConfig>,
+    project_slug: &str,
     has_members: bool,
 ) -> ApiResult<Vec<WorkQueueAgentEntry>> {
     let human_signed_in = caller_can_toggle_own_agents(state, caller, headers).await?;
     let caller_member_id = caller.member.as_deref().map(|m| m.member_id.as_str());
     let opt_ins: BTreeMap<String, WorkQueueAgentOptIn> = state
         .store
-        .list_work_queue_agent_opt_ins()
+        .list_work_queue_agent_opt_ins(project_slug)
         .await?
         .into_iter()
         .map(|rec| (rec.agent_id.to_ascii_lowercase(), rec))
@@ -125,6 +162,10 @@ async fn build_queue_agents(
         .map(|a| (a.agent_id.to_ascii_lowercase(), a))
         .collect();
     let overrides = state.store.list_agent_dispatch_settings().await?;
+    let project_settings = state.store.list_project_dispatch_settings().await?;
+    let project_policy = config
+        .and_then(|cfg| lookup_project_config(cfg, project_slug))
+        .map(|proj| EffectiveProjectPolicy::resolve(proj, project_slug, &project_settings));
     let tokens = state.store.list_tokens().await?;
     let members = state.store.list_members().await?;
 
@@ -147,8 +188,17 @@ async fn build_queue_agents(
         }
     }
 
+    // Only include remote member agents whose owner is a contributor/admin of THIS project.
+    let project_contributors: BTreeSet<String> = state
+        .store
+        .list_project_memberships(None, Some(project_slug))
+        .await?
+        .into_iter()
+        .filter(|m| m.role != MemberRole::Viewer)
+        .map(|m| m.member_id)
+        .collect();
+
     let hub_owner_name = resolve_hub_owner_name(state, &tokens).await?;
-    let visible_members = visible_member_ids(state, caller).await?;
     let mut entries = Vec::new();
     let mut seen = BTreeSet::new();
 
@@ -161,10 +211,21 @@ async fn build_queue_agents(
                 continue;
             }
             let owner_id = owner_by_agent.get(&key).cloned();
+            if let Some(ref mid) = owner_id
+                && !project_contributors.contains(mid)
+            {
+                continue;
+            }
+            let allowed_here = eff.allows_project(project_slug)
+                && project_policy
+                    .as_ref()
+                    .is_none_or(|policy| policy.allows_agent(&agent_id));
             let (eligible, note) = if !eff.enabled {
                 (false, Some("Disabled in dispatcher".to_string()))
             } else if eff.permission_profile != PermissionProfile::WorktreeEdit {
                 (false, Some("Read-only profile".to_string()))
+            } else if !allowed_here {
+                (false, Some("Not allowed on this project".to_string()))
             } else {
                 (true, None)
             };
@@ -186,7 +247,8 @@ async fn build_queue_agents(
         }
     }
 
-    // Add member-owned agents (minted via `/api/me/agents`, excluding human sign-in tokens).
+    // Add member-owned agents (minted via `/api/me/agents`, excluding human sign-in tokens)
+    // strictly for contributors/admins of THIS project.
     for tok in &tokens {
         if tok.revoked_at.is_some() || sign_in_token_ids.contains(&tok.id) {
             continue;
@@ -194,9 +256,7 @@ async fn build_queue_agents(
         let Some(ref member_id) = tok.member_id else {
             continue;
         };
-        if let Some(ref allowed) = visible_members
-            && !allowed.contains(member_id)
-        {
+        if !project_contributors.contains(member_id) {
             continue;
         }
         let key = tok.agent_id.to_ascii_lowercase();
@@ -256,28 +316,11 @@ async fn resolve_hub_owner_name(
     Ok("Hub owner".to_string())
 }
 
-async fn visible_member_ids(
-    state: &AppState,
-    caller: &McpCaller,
-) -> ApiResult<Option<BTreeSet<String>>> {
-    let Some(scope) = caller.member.as_deref() else {
-        return Ok(None);
-    };
-    let reach = caller.reach(MemberRole::Viewer);
-    let memberships = state.store.list_project_memberships(None, None).await?;
-    let mut visible = BTreeSet::from([scope.member_id.clone()]);
-    for m in memberships {
-        if reach.includes(&m.project_slug) {
-            visible.insert(m.member_id);
-        }
-    }
-    Ok(Some(visible))
-}
-
 async fn status(
     state: &AppState,
     caller: &McpCaller,
     headers: &HeaderMap,
+    project_slug: &str,
 ) -> ApiResult<WorkQueueStatus> {
     let config = state
         .dispatch_baseline
@@ -286,21 +329,26 @@ async fn status(
     let now = format_timestamp(Timestamp::now());
     let shift = state
         .store
-        .get_work_queue_shift()
+        .get_work_queue_shift(project_slug)
         .await?
         .filter(|s| s.is_active(&now));
     let has_members = state.store.hub_has_members().await?;
-    let reach = caller.reach(MemberRole::Viewer);
     let handouts = state
         .store
-        .list_work_queue_handouts(shift.as_ref().map(|s| s.id.as_str()))
-        .await?
-        .into_iter()
-        .filter(|h| reach.includes(&h.project_slug))
-        .collect();
-    let agents = build_queue_agents(state, caller, headers, config.as_ref(), has_members).await?;
+        .list_work_queue_handouts(Some(project_slug), shift.as_ref().map(|s| s.id.as_str()))
+        .await?;
+    let agents = build_queue_agents(
+        state,
+        caller,
+        headers,
+        config.as_ref(),
+        project_slug,
+        has_members,
+    )
+    .await?;
     Ok(WorkQueueStatus {
-        blocked: blocked_reason(state.store.as_ref(), config.as_ref()).await?,
+        project_slug: project_slug.to_string(),
+        blocked: blocked_reason(state.store.as_ref(), config.as_ref(), Some(project_slug)).await?,
         can_manage_shift: caller.member.is_none() && caller.role == AgentRole::Admin,
         has_members,
         agents,
@@ -309,20 +357,31 @@ async fn status(
     })
 }
 
-/// `GET /api/dispatch/queue` (hub owner and project contributors)
+/// `GET /api/dispatch/queue?project=<slug>` (hub owner and project contributors)
 pub async fn get_queue(
     State(state): State<AppState>,
     caller_ext: Option<Extension<McpCaller>>,
     headers: HeaderMap,
+    Query(query): Query<QueueProjectQuery>,
 ) -> ApiResult<Json<WorkQueueStatus>> {
     let caller = extract_caller(caller_ext)?;
     if caller.member.is_none() && caller.role != AgentRole::Admin {
         return Err(ApiError(BridgeError::Forbidden));
     }
-    Ok(Json(status(&state, &caller, &headers).await?))
+    let project_slug = resolve_queue_project(
+        &state,
+        &caller,
+        query.project,
+        None,
+        MemberRole::Contributor,
+    )
+    .await?;
+    Ok(Json(
+        status(&state, &caller, &headers, &project_slug).await?,
+    ))
 }
 
-/// `PUT /api/dispatch/queue` (admin only): starts a shift or moves its stop time.
+/// `PUT /api/dispatch/queue` (admin only): starts a project shift or moves its stop time.
 pub async fn start_shift(
     State(state): State<AppState>,
     caller_ext: Option<Extension<McpCaller>>,
@@ -331,6 +390,8 @@ pub async fn start_shift(
 ) -> ApiResult<Json<WorkQueueStatus>> {
     let caller = extract_caller(caller_ext)?;
     require_admin(&caller)?;
+    let project_slug =
+        resolve_queue_project(&state, &caller, None, body.project_slug, MemberRole::Admin).await?;
     let stop_at: Timestamp = body.stop_at.trim().parse().map_err(|_| {
         BridgeError::InvalidInput("stop_at must be an RFC 3339 timestamp".to_string())
     })?;
@@ -346,33 +407,42 @@ pub async fn start_shift(
         .dispatch_baseline
         .reloader()
         .map(|r| r.current_config());
-    if let Some(reason) = blocked_reason(state.store.as_ref(), config.as_ref()).await? {
+    if let Some(reason) =
+        blocked_reason(state.store.as_ref(), config.as_ref(), Some(&project_slug)).await?
+    {
         return Err(BridgeError::Conflict(reason.to_string()).into());
     }
     state
         .store
-        .start_work_queue_shift(&format_timestamp(stop_at), &caller.agent_id)
+        .start_work_queue_shift(&project_slug, &format_timestamp(stop_at), &caller.agent_id)
         .await?;
     state.work_queue_wake.notify_one();
-    Ok(Json(status(&state, &caller, &headers).await?))
+    Ok(Json(
+        status(&state, &caller, &headers, &project_slug).await?,
+    ))
 }
 
-/// `DELETE /api/dispatch/queue` (admin only): ends the shift. Turns already handed out finish.
+/// `DELETE /api/dispatch/queue?project=<slug>` (admin only): ends a project's shift.
 pub async fn stop_shift(
     State(state): State<AppState>,
     caller_ext: Option<Extension<McpCaller>>,
     headers: HeaderMap,
+    Query(query): Query<QueueProjectQuery>,
 ) -> ApiResult<Json<WorkQueueStatus>> {
     let caller = extract_caller(caller_ext)?;
     require_admin(&caller)?;
-    state.store.stop_work_queue_shift().await?;
-    Ok(Json(status(&state, &caller, &headers).await?))
+    let project_slug =
+        resolve_queue_project(&state, &caller, query.project, None, MemberRole::Admin).await?;
+    state.store.stop_work_queue_shift(&project_slug).await?;
+    Ok(Json(
+        status(&state, &caller, &headers, &project_slug).await?,
+    ))
 }
 
-/// `PUT /api/dispatch/queue/agents/{id}`: opts one agent in or out of the work queue.
+/// `PUT /api/dispatch/queue/agents/{id}`: opts one agent in or out of a project's work queue.
 ///
-/// Strictly enforces that the caller is a signed-in human (not an agent token or dispatched run)
-/// and is this agent's human counterpart.
+/// Strictly enforces that the caller is a signed-in human (not an agent token or dispatched run),
+/// is this agent's human counterpart, and has contributor access to `body.project_slug`.
 pub async fn set_agent_opt_in(
     State(state): State<AppState>,
     caller_ext: Option<Extension<McpCaller>>,
@@ -384,13 +454,29 @@ pub async fn set_agent_opt_in(
     if !caller_can_toggle_own_agents(&state, &caller, &headers).await? {
         return Err(ApiError(BridgeError::Forbidden));
     }
+    let project_slug = resolve_queue_project(
+        &state,
+        &caller,
+        None,
+        body.project_slug,
+        MemberRole::Contributor,
+    )
+    .await?;
     let actor_member_id = caller.member.as_deref().map(|m| m.member_id.as_str());
     state
         .store
-        .set_work_queue_agent_opt_in(&agent_id, body.opted_in, &caller.agent_id, actor_member_id)
+        .set_work_queue_agent_opt_in(
+            &project_slug,
+            &agent_id,
+            body.opted_in,
+            &caller.agent_id,
+            actor_member_id,
+        )
         .await?;
     if body.opted_in {
         state.work_queue_wake.notify_one();
     }
-    Ok(Json(status(&state, &caller, &headers).await?))
+    Ok(Json(
+        status(&state, &caller, &headers, &project_slug).await?,
+    ))
 }

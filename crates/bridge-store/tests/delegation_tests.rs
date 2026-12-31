@@ -1041,7 +1041,7 @@ async fn a_work_queue_handout_is_the_owners_until_a_member_joins() {
     .unwrap();
     let item = store.create_item(item).await.unwrap();
     let shift = store
-        .start_work_queue_shift("2999-01-01T00:00:00Z", "zane")
+        .start_work_queue_shift("bridge", "2999-01-01T00:00:00Z", "zane")
         .await
         .unwrap();
     let handout = store

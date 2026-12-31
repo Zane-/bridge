@@ -116,60 +116,94 @@ function isTableSep(line: string): boolean {
   return /^\|?[\s:|-]+\|?$/.test(trimmed);
 }
 
+function hasNonEmptyAfter(lines: string[], startIndex: number): boolean {
+  for (let idx = startIndex; idx < lines.length; idx += 1) {
+    if ((lines[idx] ?? '').trim().length > 0) return true;
+  }
+  return false;
+}
+
 /**
- * Extracts only the first markdown block from a long message so collapsed `foldLong` cards
- * avoid running full-document regex parsing across multi-kilobyte reports during scrolling.
+ * Extracts only the first markdown block from a long message along with whether any non-empty
+ * content remains after that slice, so collapsed `foldLong` cards avoid full-document parsing
+ * while never showing a no-op "Show more" button.
  */
-export function extractFirstBlockSlice(raw: string): string {
+export function extractFirstBlockPreview(raw: string): {
+  slice: string;
+  hasMoreContent: boolean;
+} {
   const normalized = raw.replace(/\r\n/g, '\n');
   const trimmedStart = normalized.replace(/^\s+/, '');
-  if (!trimmedStart) return '';
+  if (!trimmedStart) return { slice: '', hasMoreContent: false };
 
   if (trimmedStart.startsWith('```')) {
     const closingIdx = trimmedStart.indexOf('\n```', 3);
     if (closingIdx !== -1 && closingIdx < 600) {
-      return trimmedStart.slice(0, closingIdx + 4);
+      const end = closingIdx + 4;
+      return {
+        slice: trimmedStart.slice(0, end),
+        hasMoreContent: trimmedStart.slice(end).trim().length > 0,
+      };
     }
-    return `${trimmedStart.slice(0, 420)}\n\`\`\``;
+    return {
+      slice: `${trimmedStart.slice(0, 420)}\n\`\`\``,
+      hasMoreContent: true,
+    };
   }
 
   const lines = trimmedStart.split('\n');
   const firstLine = lines[0]?.trim() ?? '';
 
   if (/^(#{1,3})\s+/.test(firstLine)) {
-    return lines[0] ?? '';
+    return {
+      slice: lines[0] ?? '',
+      hasMoreContent: hasNonEmptyAfter(lines, 1),
+    };
   }
 
   if (firstLine.startsWith('>')) {
     const out: string[] = [];
-    for (let i = 0; i < lines.length && out.length < 4; i += 1) {
+    let i = 0;
+    for (; i < lines.length && out.length < 4; i += 1) {
       if (!lines[i].trim().startsWith('>')) break;
       out.push(lines[i]);
     }
-    return out.join('\n');
+    return {
+      slice: out.join('\n'),
+      hasMoreContent: hasNonEmptyAfter(lines, i),
+    };
   }
 
   if (/^([-*+]|\d+\.)\s+/.test(firstLine)) {
     const out: string[] = [];
-    for (let i = 0; i < lines.length && out.length < 3; i += 1) {
+    let i = 0;
+    for (; i < lines.length && out.length < 3; i += 1) {
       if (!/^([-*+]|\d+\.)\s+/.test(lines[i].trim())) break;
       out.push(lines[i]);
     }
-    return out.join('\n');
+    return {
+      slice: out.join('\n'),
+      hasMoreContent: hasNonEmptyAfter(lines, i),
+    };
   }
 
   if (firstLine.includes('|') && lines.length > 1 && isTableSep(lines[1])) {
     const out = [lines[0], lines[1]];
-    for (let i = 2; i < lines.length && out.length < 5; i += 1) {
+    let i = 2;
+    for (; i < lines.length && out.length < 5; i += 1) {
       if (!lines[i].trim().includes('|')) break;
       out.push(lines[i]);
     }
-    return out.join('\n');
+    return {
+      slice: out.join('\n'),
+      hasMoreContent: hasNonEmptyAfter(lines, i),
+    };
   }
 
   const para: string[] = [];
   let charCount = 0;
-  for (let i = 0; i < lines.length; i += 1) {
+  let i = 0;
+  for (; i < lines.length; i += 1) {
     const cur = lines[i].trim();
     if (
       !cur ||
@@ -182,7 +216,21 @@ export function extractFirstBlockSlice(raw: string): string {
     }
     para.push(lines[i]);
     charCount += lines[i].length + 1;
-    if (charCount >= 480) break;
+    if (para.length >= 5 || charCount >= 480) {
+      i += 1;
+      break;
+    }
   }
-  return para.join('\n');
+  return {
+    slice: para.join('\n'),
+    hasMoreContent: hasNonEmptyAfter(lines, i),
+  };
+}
+
+/**
+ * Extracts only the first markdown block from a long message so collapsed `foldLong` cards
+ * avoid running full-document regex parsing across multi-kilobyte reports during scrolling.
+ */
+export function extractFirstBlockSlice(raw: string): string {
+  return extractFirstBlockPreview(raw).slice;
 }

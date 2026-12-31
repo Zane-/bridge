@@ -8,17 +8,21 @@
 //!   atomically renamed from a per-request `0600` temp file on Unix.
 //! - Token file contents are never read back into any API response or error payload.
 
+use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use axum::Json;
 use axum::extract::{Extension, State};
-use bridge_core::BridgeError;
-use bridge_dispatch::{ConfigError, DispatchConfig, starter_config_toml, validate_token_files};
+use bridge_core::{AgentDispatchSettings, BridgeError};
+use bridge_dispatch::{
+    AgentDispatchConfig, ConfigError, DispatchConfig, starter_config_toml, validate_token_files,
+};
 use bridge_mcp::McpCaller;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use tokio::sync::Mutex;
+use tracing::info;
 
 use crate::auth::require_admin;
 use crate::cli::default_dispatch_config_path;
@@ -210,11 +214,20 @@ pub async fn save_dispatch_config(
         })?;
     }
 
+    let prev_parsed = DispatchConfig::from_toml_str(&current_disk).ok();
+
     let normalized = normalize_trailing_newline(&body.content);
     write_toml_atomically(&path, &normalized)?;
 
     state.dispatch_baseline.apply_dispatch_config(&parsed);
     seed_dispatch_agent_settings(&state.store, &parsed.agents).await;
+    sync_changed_agent_allowed_projects(
+        &state.store,
+        prev_parsed.as_ref(),
+        &parsed,
+        &caller.agent_id,
+    )
+    .await;
 
     let (reloaded, restart_required, reload_note) = apply_live_reload(&state, &parsed);
     let sha256 = sha256_hex(&normalized);
@@ -229,6 +242,431 @@ pub async fn save_dispatch_config(
         reload_note,
         validation,
     }))
+}
+
+/// Result of automatically enrolling a newly created project in `dispatch.toml`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum DispatchEnrollOutcome {
+    /// Added `[projects.<slug>]` and/or updated agents' `allowed_projects` and reloaded live.
+    Enrolled,
+    /// Project and every configured agent already included `<slug>`.
+    AlreadyConfigured,
+    /// No configured `dispatch.toml` file exists on this hub (nothing to touch).
+    Skipped,
+}
+
+/// Picks a local checkout directory for a newly created project from its `codepaths` (ignoring URLs)
+/// or an already-existing `~/Projects/<slug>` folder on disk.
+pub(crate) fn resolve_local_checkout_dir(slug: &str, codepaths: &[String]) -> Option<PathBuf> {
+    for raw in codepaths {
+        let trimmed = raw.trim();
+        if trimmed.is_empty() || trimmed.starts_with("http://") || trimmed.starts_with("https://") {
+            continue;
+        }
+        let expanded = DispatchConfig::expand_tilde(Path::new(trimmed));
+        if expanded.is_dir() {
+            return Some(expanded);
+        }
+    }
+    let home = std::env::var_os("HOME").filter(|h| !h.is_empty())?;
+    let candidate = PathBuf::from(home).join("Projects").join(slug);
+    candidate.is_dir().then_some(candidate)
+}
+
+/// Enrolls a newly created project into the Hub's configured `dispatch.toml` (when one exists)
+/// and hot-reloads the live dispatcher without interrupting in-flight turns.
+///
+/// Requires an explicit `config_path` on `dispatch_baseline` (set by `bridge serve`) so hermetic
+/// tests without a configured `dispatch.toml` never touch the operator's live config file.
+pub(crate) async fn enroll_new_project_in_dispatch(
+    state: &AppState,
+    slug: &str,
+    cwd: &Path,
+) -> Result<DispatchEnrollOutcome, String> {
+    let Some(path) = state.dispatch_baseline.config_path() else {
+        return Ok(DispatchEnrollOutcome::Skipped);
+    };
+    let _save_guard = DISPATCH_CONFIG_SAVE_LOCK.lock().await;
+    if !path.exists() {
+        return Ok(DispatchEnrollOutcome::Skipped);
+    }
+    let current = std::fs::read_to_string(&path)
+        .map_err(|err| format!("failed to read '{}': {err}", path.display()))?;
+    let Some(updated) = patch_toml_enroll_project(&current, slug, cwd)? else {
+        if let Ok(parsed) = DispatchConfig::from_toml_str(&current) {
+            sync_agent_allowed_projects_for_slug(
+                &state.store,
+                &parsed.agents,
+                slug,
+                "dispatch.toml",
+            )
+            .await;
+        }
+        return Ok(DispatchEnrollOutcome::AlreadyConfigured);
+    };
+    let parsed = DispatchConfig::from_toml_str(&updated)
+        .map_err(|err| format_config_error(&updated, &err))?;
+    if parsed.enabled {
+        validate_token_files(&parsed)
+            .map_err(|err| format!("token configuration check failed: {err}"))?;
+    }
+    write_toml_atomically(&path, &updated).map_err(|err| err.0.to_string())?;
+    state.dispatch_baseline.apply_dispatch_config(&parsed);
+    seed_dispatch_agent_settings(&state.store, &parsed.agents).await;
+    sync_agent_allowed_projects_for_slug(&state.store, &parsed.agents, slug, "dispatch.toml").await;
+    let (_reloaded, _restart_required, reload_note) = apply_live_reload(state, &parsed);
+    info!(
+        slug = %slug,
+        cwd = %cwd.display(),
+        reload_note = %reload_note,
+        "enrolled new project in dispatch config"
+    );
+    Ok(DispatchEnrollOutcome::Enrolled)
+}
+
+fn normalized_project_set(projects: &[String]) -> BTreeSet<String> {
+    projects
+        .iter()
+        .map(|p| p.trim().to_ascii_lowercase())
+        .filter(|p| !p.is_empty())
+        .collect()
+}
+
+/// Ensures existing `dispatch_agent_settings` DB rows include `slug` whenever the agent's
+/// `dispatch.toml` entry allows `slug`, preventing stale DB snapshots from shadowing enrollment.
+async fn sync_agent_allowed_projects_for_slug(
+    store: &std::sync::Arc<dyn bridge_core::BridgeStore>,
+    agents: &[AgentDispatchConfig],
+    slug: &str,
+    actor: &str,
+) {
+    let Ok(existing) = store.list_agent_dispatch_settings().await else {
+        return;
+    };
+    let slug_lower = slug.trim().to_ascii_lowercase();
+    if slug_lower.is_empty() {
+        return;
+    }
+    for agent in agents {
+        if !agent.allows_project(&slug_lower) {
+            continue;
+        }
+        let Some(row) = existing
+            .iter()
+            .find(|r| r.agent_id.eq_ignore_ascii_case(&agent.agent_id))
+        else {
+            continue;
+        };
+        let Some(mut projects) = row.allowed_projects.clone() else {
+            continue;
+        };
+        if projects.iter().any(|p| p.eq_ignore_ascii_case(&slug_lower)) {
+            continue;
+        }
+        projects.push(slug_lower.clone());
+        let _ = store
+            .upsert_agent_dispatch_settings(
+                AgentDispatchSettings {
+                    agent_id: row.agent_id.clone(),
+                    allowed_projects: Some(projects),
+                    ..Default::default()
+                },
+                actor,
+            )
+            .await;
+    }
+}
+
+/// When an admin edits `allowed_projects` for an agent in `dispatch.toml`, propagates that change
+/// to its `dispatch_agent_settings` DB row so stale DB overrides never shadow explicit TOML edits.
+async fn sync_changed_agent_allowed_projects(
+    store: &std::sync::Arc<dyn bridge_core::BridgeStore>,
+    previous: Option<&DispatchConfig>,
+    next: &DispatchConfig,
+    actor: &str,
+) {
+    let Ok(existing) = store.list_agent_dispatch_settings().await else {
+        return;
+    };
+    for agent in &next.agents {
+        let Some(row) = existing
+            .iter()
+            .find(|r| r.agent_id.eq_ignore_ascii_case(&agent.agent_id))
+        else {
+            continue;
+        };
+        let next_set = normalized_project_set(&agent.allowed_projects);
+        let prev_set = previous.and_then(|cfg| {
+            cfg.agents
+                .iter()
+                .find(|a| a.agent_id.eq_ignore_ascii_case(&agent.agent_id))
+                .map(|a| normalized_project_set(&a.allowed_projects))
+        });
+        if prev_set.as_ref() == Some(&next_set) {
+            continue;
+        }
+        let _ = store
+            .upsert_agent_dispatch_settings(
+                AgentDispatchSettings {
+                    agent_id: row.agent_id.clone(),
+                    allowed_projects: Some(agent.allowed_projects.clone()),
+                    ..Default::default()
+                },
+                actor,
+            )
+            .await;
+    }
+}
+
+fn format_toml_project_key(slug: &str) -> String {
+    if !slug.is_empty()
+        && slug
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+    {
+        slug.to_string()
+    } else {
+        toml::Value::String(slug.to_string()).to_string()
+    }
+}
+
+fn bracket_delta_outside_strings(line: &str) -> i32 {
+    let mut delta = 0_i32;
+    let mut in_double = false;
+    let mut in_single = false;
+    let mut escaped = false;
+    for ch in line.chars() {
+        if in_double {
+            if escaped {
+                escaped = false;
+            } else if ch == '\\' {
+                escaped = true;
+            } else if ch == '"' {
+                in_double = false;
+            }
+            continue;
+        }
+        if in_single {
+            if ch == '\'' {
+                in_single = false;
+            }
+            continue;
+        }
+        match ch {
+            '#' => break,
+            '"' => in_double = true,
+            '\'' => in_single = true,
+            '[' => delta += 1,
+            ']' => delta -= 1,
+            _ => {}
+        }
+    }
+    delta
+}
+
+fn trailing_comment_after_array(line: &str) -> Option<&str> {
+    let mut in_double = false;
+    let mut in_single = false;
+    let mut escaped = false;
+    let mut last_close = None;
+    for (idx, ch) in line.char_indices() {
+        if in_double {
+            if escaped {
+                escaped = false;
+            } else if ch == '\\' {
+                escaped = true;
+            } else if ch == '"' {
+                in_double = false;
+            }
+            continue;
+        }
+        if in_single {
+            if ch == '\'' {
+                in_single = false;
+            }
+            continue;
+        }
+        match ch {
+            '#' => {
+                if last_close.is_some() {
+                    return Some(&line[idx..]);
+                }
+                return None;
+            }
+            '"' => in_double = true,
+            '\'' => in_single = true,
+            ']' => last_close = Some(idx),
+            _ => {}
+        }
+    }
+    None
+}
+
+fn is_agents_array_header(trimmed: &str) -> bool {
+    if let Some(rest) = trimmed.strip_prefix("[[agents]]") {
+        let rest = rest.trim();
+        rest.is_empty() || rest.starts_with('#')
+    } else {
+        false
+    }
+}
+
+fn is_allowed_projects_key(trimmed: &str) -> bool {
+    trimmed
+        .strip_prefix("allowed_projects")
+        .is_some_and(|rest| rest.trim_start().starts_with('='))
+}
+
+fn format_allowed_projects_line(indent: &str, items: &[String], comment: Option<&str>) -> String {
+    let rendered: Vec<String> = items
+        .iter()
+        .map(|s| toml::Value::String(s.clone()).to_string())
+        .collect();
+    match comment {
+        Some(c) => format!("{indent}allowed_projects = [{}] {c}", rendered.join(", ")),
+        None => format!("{indent}allowed_projects = [{}]", rendered.join(", ")),
+    }
+}
+
+fn flush_missing_allowed_projects(out: &mut Vec<String>, slug: &str) {
+    let insert_at = out
+        .iter()
+        .rposition(|l| !l.trim().is_empty())
+        .map_or(out.len(), |idx| idx + 1);
+    out.insert(
+        insert_at,
+        format_allowed_projects_line("", &[slug.to_string()], None),
+    );
+}
+
+fn patch_agent_allowed_projects(content: &str, slug: &str) -> Result<String, String> {
+    let lines: Vec<&str> = content.lines().collect();
+    let mut out: Vec<String> = Vec::with_capacity(lines.len() + 8);
+    let mut in_agent = false;
+    let mut saw_allowed = false;
+    let mut i = 0;
+
+    while i < lines.len() {
+        let line = lines[i];
+        let trimmed = line.trim();
+        if trimmed.starts_with('[') && !trimmed.starts_with('#') {
+            if in_agent && !saw_allowed {
+                flush_missing_allowed_projects(&mut out, slug);
+            }
+            in_agent = is_agents_array_header(trimmed);
+            saw_allowed = false;
+            out.push(line.to_string());
+            i += 1;
+            continue;
+        }
+        if in_agent && is_allowed_projects_key(trimmed) {
+            let mut end = i;
+            let mut depth = bracket_delta_outside_strings(line);
+            while depth > 0 && end + 1 < lines.len() {
+                end += 1;
+                depth += bracket_delta_outside_strings(lines[end]);
+            }
+            let snippet = lines[i..=end].join("\n");
+            let parsed_tbl: toml::Table = toml::from_str(&snippet)
+                .map_err(|err| format!("failed to parse allowed_projects: {err}"))?;
+            let Some(arr) = parsed_tbl
+                .get("allowed_projects")
+                .and_then(toml::Value::as_array)
+            else {
+                return Err("allowed_projects is not a TOML array".to_string());
+            };
+            let mut items: Vec<String> = arr
+                .iter()
+                .filter_map(|v| v.as_str().map(ToString::to_string))
+                .collect();
+            if items.iter().any(|p| p.eq_ignore_ascii_case(slug)) {
+                for orig in &lines[i..=end] {
+                    out.push((*orig).to_string());
+                }
+            } else {
+                items.push(slug.to_string());
+                let indent_len = line.len() - line.trim_start().len();
+                let indent = &line[..indent_len];
+                let comment = trailing_comment_after_array(lines[end]);
+                out.push(format_allowed_projects_line(indent, &items, comment));
+            }
+            saw_allowed = true;
+            i = end + 1;
+            continue;
+        }
+        out.push(line.to_string());
+        i += 1;
+    }
+    if in_agent && !saw_allowed {
+        flush_missing_allowed_projects(&mut out, slug);
+    }
+    Ok(normalize_trailing_newline(&out.join("\n")))
+}
+
+/// Inserts `[projects.<slug>]` (if missing) and appends `<slug>` to every `[[agents]]` entry's
+/// `allowed_projects`, preserving existing comments and formatting. Returns `Ok(None)` when no
+/// changes are needed.
+pub(crate) fn patch_toml_enroll_project(
+    content: &str,
+    slug: &str,
+    cwd: &Path,
+) -> Result<Option<String>, String> {
+    let parsed =
+        DispatchConfig::from_toml_str(content).map_err(|err| format_config_error(content, &err))?;
+    let has_project = parsed.projects.keys().any(|k| k.eq_ignore_ascii_case(slug));
+    let all_agents_allow = parsed.agents.iter().all(|a| a.allows_project(slug));
+    if has_project && all_agents_allow {
+        return Ok(None);
+    }
+
+    let mut updated = content.to_string();
+    if !has_project {
+        let key = format_toml_project_key(slug);
+        let cwd_toml = toml::Value::String(cwd.to_string_lossy().into_owned()).to_string();
+        let block = format!(
+            "[projects.{key}]\nenabled = true\ncwd = {cwd_toml}\n\
+             allow_agent_worktree_edit = true\nallow_approval_gated_merge = false\n"
+        );
+        let lines: Vec<&str> = updated.lines().collect();
+        if let Some(agent_idx) = lines.iter().position(|l| is_agents_array_header(l.trim())) {
+            let mut before = lines[..agent_idx].join("\n");
+            if !before.ends_with('\n') && !before.is_empty() {
+                before.push('\n');
+            }
+            if !before.ends_with("\n\n") && !before.is_empty() {
+                before.push('\n');
+            }
+            let after = lines[agent_idx..].join("\n");
+            updated = format!("{before}{block}\n{after}\n");
+        } else {
+            let trimmed = updated.trim_end();
+            updated = if trimmed.is_empty() {
+                block
+            } else {
+                format!("{trimmed}\n\n{block}")
+            };
+        }
+    }
+
+    if all_agents_allow {
+        updated = normalize_trailing_newline(&updated);
+    } else {
+        updated = patch_agent_allowed_projects(&updated, slug)?;
+    }
+
+    let reparsed = DispatchConfig::from_toml_str(&updated)
+        .map_err(|err| format_config_error(&updated, &err))?;
+    if !reparsed
+        .projects
+        .keys()
+        .any(|k| k.eq_ignore_ascii_case(slug))
+        || !reparsed.agents.iter().all(|a| a.allows_project(slug))
+    {
+        return Err(format!(
+            "patched dispatch.toml failed verification for project '{slug}'"
+        ));
+    }
+    Ok(Some(updated))
 }
 
 fn apply_live_reload(state: &AppState, parsed: &DispatchConfig) -> (bool, bool, String) {
@@ -679,5 +1117,71 @@ mod tests {
         assert_eq!(std::fs::read_to_string(&staged).unwrap(), "keep-me");
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn patch_toml_enroll_project_adds_section_and_updates_every_agent_shape() {
+        let initial = r#"# User comment stays intact
+enabled = true
+hub_url = "http://127.0.0.1:7777"
+
+[projects.bridge]
+enabled = true
+cwd = "/tmp/bridge"
+allow_agent_worktree_edit = true
+allow_approval_gated_merge = false
+
+[[agents]]
+agent_id = "opus-mac"
+runtime = "claude"
+enabled = true
+allowed_projects = ["bridge"] # keep note
+permission_profile = "worktree_edit"
+
+[[agents]]
+agent_id = "neon-mac"
+runtime = "agy"
+enabled = true
+allowed_projects = [
+  "bridge",
+]
+permission_profile = "worktree_edit"
+
+[[agents]]
+agent_id = "helper-mac"
+runtime = "claude"
+enabled = true
+permission_profile = "read_review_reply"
+"#;
+
+        let patched =
+            patch_toml_enroll_project(initial, "key", Path::new("/Users/me/My Projects/key"))
+                .expect("patch succeeds")
+                .expect("expected changes");
+        assert!(patched.contains("# User comment stays intact"));
+        assert!(patched.contains("# keep note"));
+        assert!(patched.contains("[projects.key]"));
+
+        let cfg = DispatchConfig::from_toml_str(&patched).expect("valid reparsed config");
+        let proj = cfg.projects.get("key").expect("key project present");
+        assert!(proj.enabled);
+        assert_eq!(proj.cwd, PathBuf::from("/Users/me/My Projects/key"));
+        assert!(proj.allow_agent_worktree_edit);
+        assert!(!proj.allow_approval_gated_merge);
+        assert_eq!(cfg.agents.len(), 3);
+        for agent in &cfg.agents {
+            assert!(
+                agent.allows_project("key"),
+                "agent {} missing key in {:?}",
+                agent.agent_id,
+                agent.allowed_projects
+            );
+        }
+
+        // Running again is a no-op.
+        let second =
+            patch_toml_enroll_project(&patched, "key", Path::new("/Users/me/My Projects/key"))
+                .expect("idempotent check");
+        assert!(second.is_none());
     }
 }

@@ -91,7 +91,14 @@ export interface Project {
   conventions: string;
   discord_channel_id?: string | null;
   discord_webhook_url?: string | null;
+  icon_url?: string | null;
   created_at: string;
+}
+
+export interface SetProjectIconInput {
+  icon_base64?: string;
+  attachment_id?: string;
+  remove_icon?: boolean;
 }
 
 export interface UpsertProjectInput {
@@ -131,6 +138,8 @@ export interface CreateGithubRepoProjectResponse {
   repo: CreatedGithubRepoInfo;
   local_path?: string | null;
   clone_error?: string | null;
+  dispatch_enrolled?: boolean;
+  dispatch_error?: string | null;
 }
 
 export interface GithubLicenseOption {
@@ -143,6 +152,8 @@ export interface GithubRepoOptionsResponse {
   licenses: GithubLicenseOption[];
 }
 
+export type ThreadWakeMode = 'direct_mentions' | 'all_messages';
+
 export interface ForumThread {
   id: string;
   project_slug: string;
@@ -154,6 +165,7 @@ export interface ForumThread {
   pinned: boolean;
   locked: boolean;
   archived_at?: string | null;
+  wake_mode?: ThreadWakeMode;
   tags: string[];
   reply_count: number;
   last_activity_at: string;
@@ -590,9 +602,17 @@ export interface WorkQueueAgentEntry {
 }
 
 export interface WorkQueueStatus {
-  /** The running shift, or null once it has reached its stop time. */
-  shift: { id: string; stop_at: string; started_at: string; started_by: string } | null;
-  /** Why nothing can be handed out on this hub. */
+  /** Project this work queue status belongs to. */
+  project_slug?: string;
+  /** The running shift for this project, or null once it has reached its stop time. */
+  shift: {
+    project_slug?: string;
+    id: string;
+    stop_at: string;
+    started_at: string;
+    started_by: string;
+  } | null;
+  /** Why nothing can be handed out for this project. */
   blocked: string | null;
   /** Whether the signed-in caller can start, extend, or stop a shift (hub owner only). */
   can_manage_shift?: boolean;
@@ -605,6 +625,7 @@ export interface WorkQueueStatus {
     shift_id: string;
     item_id: string;
     agent_id: string;
+    project_slug?: string;
     state: 'open' | 'finished' | 'returned';
   }[];
 }
@@ -1508,6 +1529,10 @@ export type HubEvent =
   | {
       type: 'user_profile_updated';
       data: UserProfile;
+    }
+  | {
+      type: 'project_updated';
+      data: Project;
     };
 
 export type DiffSource = 'local_git' | 'github';

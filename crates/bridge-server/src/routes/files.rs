@@ -36,7 +36,7 @@ async fn list_project_files(
     Path(slug): Path<String>,
     Query(params): Query<FilesParams>,
 ) -> ApiResult<Json<ProjectFilesResponse>> {
-    let caller = extract_caller(caller_ext)?;
+    let _caller = extract_caller(caller_ext)?;
     let clean_slug = slug.trim().to_ascii_lowercase();
     let project = state
         .store
@@ -53,7 +53,8 @@ async fn list_project_files(
             kind: params.kind,
             limit: params.limit,
             offset: params.offset,
-            same_project_only: caller.member.is_some(),
+            // Files are always strictly project-scoped; never bleed attachments from other projects.
+            same_project_only: true,
             archived: params.archived,
         })
         .await?;

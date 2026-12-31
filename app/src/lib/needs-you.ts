@@ -109,7 +109,7 @@ function sameId(a?: string | null, b?: string | null): boolean {
 
 export interface NeedsYouInput {
   caller: CallerInfo | null;
-  /** Active project; approvals are counted across all projects, as Activity lists them. */
+  /** Active project; every Needs You count is strictly scoped to this project. */
   projectSlug?: string | null;
   items: readonly WorkItem[];
   reviewSummaries: Readonly<Record<string, ReviewSummary>>;
@@ -145,10 +145,11 @@ export function countNeedsYou({
   const isOwner = caller.role === 'admin';
   const statusById: StatusById = new Map(items.map((item) => [item.id, item.status]));
 
-  // Same rule as ApprovalCard: decision cards stay with the hub owner.
+  // Same rule as ApprovalCard: decision cards stay with the hub owner, strictly in the active project.
   const approvals = pendingApprovals.filter(
     (a) =>
       a.state === 'pending' &&
+      (!projectSlug || a.project_slug === projectSlug) &&
       (isOwner ||
         (a.kind !== 'decision' && Boolean(caller.approves_in?.includes(a.project_slug)))),
   ).length;
@@ -162,9 +163,8 @@ export function countNeedsYou({
   let blocked = 0;
   let reviews = 0;
   for (const item of items) {
-    if (isOwner && itemNeedsOperator(item, reviewSummaries[item.id], statusById)) blocked += 1;
-
     if (projectSlug && item.project_slug !== projectSlug) continue;
+    if (isOwner && itemNeedsOperator(item, reviewSummaries[item.id], statusById)) blocked += 1;
     const summary = reviewSummaries[item.id] ?? fallbackReviewSummary(item, statusById);
     if (!isItemInReviewView(item, summary, false)) continue;
     switch (summary.review_bucket) {

@@ -115,7 +115,7 @@ fn decode_b64_char(b: u8) -> Option<u8> {
     }
 }
 
-fn decode_base64(raw: &str, max_bytes: usize) -> BridgeResult<Vec<u8>> {
+pub(super) fn decode_base64(raw: &str, max_bytes: usize) -> BridgeResult<Vec<u8>> {
     let trimmed = raw.trim();
     let b64_part = trimmed
         .strip_prefix("data:")
@@ -628,7 +628,7 @@ struct FileListArgs {
 
 pub(super) async fn handle_file_list(
     state: &McpState,
-    caller: &McpCaller,
+    _caller: &McpCaller,
     raw_args: Value,
 ) -> BridgeResult<Value> {
     let args: FileListArgs = parse_args(raw_args)?;
@@ -648,7 +648,7 @@ pub(super) async fn handle_file_list(
             kind: args.kind,
             limit: args.limit,
             offset: args.offset.unwrap_or(0),
-            same_project_only: caller.member.is_some(),
+            same_project_only: true,
             archived: args.archived.unwrap_or(false),
         })
         .await?;

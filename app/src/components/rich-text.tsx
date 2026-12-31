@@ -11,12 +11,10 @@ import { useSelectText } from '@/components/select-text-modal';
 import type { BridgeLinkTarget } from '@/lib/bridge-links';
 import {
   type InlineRun,
-  type MarkdownBlock,
   parseFoldedPreviewBlocks,
   parseInlineRuns,
   parseMarkdownBlocks,
   shortSha,
-  shouldFoldBlocks,
 } from '@/lib/format';
 import {
   isHtmlAttachmentLabel,
@@ -110,61 +108,23 @@ export const RichText = React.memo(function RichText({
   const [zoomImage, setZoomImage] = useState<{ uri: string; alt: string } | null>(null);
   const [previewedCodeIndices, setPreviewedCodeIndices] = useState<Record<number, boolean>>({});
 
-  const useFastFolded = foldLong && !expanded;
   const { blocks, foldable } = useMemo(() => {
-    if (useFastFolded) {
-      return parseFoldedPreviewBlocks(content);
+    if (!foldLong) {
+      return { blocks: parseMarkdownBlocks(content), foldable: false };
     }
-    const parsed = parseMarkdownBlocks(content);
-    const hasEmbed = parsed.some(
-      (b) => b.kind === 'image' || (b.kind === 'code' && isHtmlPreviewFenceLang(b.lang)),
-    );
+    const preview = parseFoldedPreviewBlocks(content);
+    if (!expanded || !preview.foldable) {
+      return preview;
+    }
     return {
-      blocks: parsed,
-      foldable: foldLong && !hasEmbed && shouldFoldBlocks(parsed, content),
+      blocks: parseMarkdownBlocks(content),
+      foldable: true,
     };
-  }, [content, foldLong, useFastFolded]);
+  }, [content, expanded, foldLong]);
 
   const handleLongPress = useCallback(() => {
     openSelectText(content);
   }, [content, openSelectText]);
-
-  const visibleBlocks = useMemo<MarkdownBlock[]>(() => {
-    if (!foldable || expanded) return blocks;
-    const first = blocks[0];
-    if (!first) return [];
-    if (first.kind === 'paragraph') {
-      const plainLen = first.runs.reduce((acc, r) => {
-        if ('text' in r) return acc + r.text.length;
-        if ('label' in r) return acc + r.label.length;
-        if ('handle' in r) return acc + r.handle.length;
-        if ('raw' in r) return acc + r.raw.length;
-        if ('sha' in r) return acc + 8;
-        return acc;
-      }, 0);
-      if (plainLen > 260) {
-        let remaining = 250;
-        const truncated: InlineRun[] = [];
-        for (const run of first.runs) {
-          if (remaining <= 0) break;
-          if (run.kind === 'text') {
-            if (run.text.length <= remaining) {
-              truncated.push(run);
-              remaining -= run.text.length;
-            } else {
-              truncated.push({ kind: 'text', text: `${run.text.slice(0, remaining).trimEnd()}…` });
-              remaining = 0;
-            }
-          } else {
-            truncated.push(run);
-            remaining -= 10;
-          }
-        }
-        return [{ kind: 'paragraph', runs: truncated }];
-      }
-    }
-    return [first];
-  }, [blocks, expanded, foldable]);
 
   const trimmedServerUrl = useMemo(() => serverUrl.trim().replace(/\/+$/, ''), [serverUrl]);
 
@@ -406,7 +366,7 @@ export const RichText = React.memo(function RichText({
 
   const contentBody = (
     <View style={{ gap: spacing.sm, minWidth: 0, maxWidth: '100%' }}>
-      {visibleBlocks.map((block, bIdx) => {
+      {blocks.map((block, bIdx) => {
         const key = `blk-${bIdx}`;
         switch (block.kind) {
           case 'heading': {

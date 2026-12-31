@@ -85,8 +85,10 @@ import type {
   SessionResponse,
   SessionRoute,
   SessionState,
+  SetProjectIconInput,
   SteerMode,
   TestPushReport,
+  ThreadWakeMode,
   UpdateProjectSkillInput,
   TaskSyncStatus,
   ThreadDetailResponse,
@@ -483,6 +485,7 @@ export function createBridgeApi(config: ApiClientConfig) {
         pinned?: boolean;
         locked?: boolean;
         archived?: boolean;
+        wake_mode?: ThreadWakeMode;
       },
     ) => request<ForumThread>('PATCH', `/api/threads/${encodeURIComponent(id)}`, patch),
 
@@ -718,6 +721,9 @@ export function createBridgeApi(config: ApiClientConfig) {
     upsertProject: (payload: UpsertProjectInput) =>
       request<Project>('POST', '/api/projects', payload),
 
+    setProjectIcon: (slug: string, payload: SetProjectIconInput) =>
+      request<Project>('PUT', `/api/projects/${encodeURIComponent(slug)}/icon`, payload),
+
     getGithubRepoOptions: () =>
       request<GithubRepoOptionsResponse>('GET', '/api/projects/github-repo/options'),
 
@@ -745,15 +751,20 @@ export function createBridgeApi(config: ApiClientConfig) {
     setDispatchPaused: (paused: boolean) =>
       request<DispatchControl>('POST', '/api/dispatch/pause', { paused }),
 
-    getWorkQueue: () => request<WorkQueueStatus>('GET', '/api/dispatch/queue'),
-    startWorkQueue: (stopAt: string) =>
-      request<WorkQueueStatus>('PUT', '/api/dispatch/queue', { stop_at: stopAt }),
-    stopWorkQueue: () => request<WorkQueueStatus>('DELETE', '/api/dispatch/queue'),
-    setWorkQueueAgentOptIn: (agentId: string, optedIn: boolean) =>
+    getWorkQueue: (project: string) =>
+      request<WorkQueueStatus>('GET', `/api/dispatch/queue${buildQuery({ project })}`),
+    startWorkQueue: (project: string, stopAt: string) =>
+      request<WorkQueueStatus>('PUT', '/api/dispatch/queue', {
+        project_slug: project,
+        stop_at: stopAt,
+      }),
+    stopWorkQueue: (project: string) =>
+      request<WorkQueueStatus>('DELETE', `/api/dispatch/queue${buildQuery({ project })}`),
+    setWorkQueueAgentOptIn: (project: string, agentId: string, optedIn: boolean) =>
       request<WorkQueueStatus>(
         'PUT',
         `/api/dispatch/queue/agents/${encodeURIComponent(agentId)}`,
-        { opted_in: optedIn },
+        { project_slug: project, opted_in: optedIn },
       ),
 
     resetSessionRoute: (routeId: string) =>
@@ -815,7 +826,8 @@ export function createBridgeApi(config: ApiClientConfig) {
     getConfigSnippets: (project?: string) =>
       request<ConfigSnippetsResponse>('GET', `/api/config-snippets${buildQuery({ project })}`),
 
-    getReleases: () => request<ReleasesResponse>('GET', '/api/releases'),
+    getReleases: (project?: string) =>
+      request<ReleasesResponse>('GET', `/api/releases${buildQuery({ project })}`),
 
     markReleaseSeen: (version: string) =>
       request<MarkReleaseSeenResponse>(

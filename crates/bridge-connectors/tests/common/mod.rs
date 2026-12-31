@@ -90,6 +90,7 @@ impl BridgeStore for InMemoryStore {
             conventions: input.conventions.unwrap_or_default(),
             discord_channel_id: input.discord_channel_id,
             discord_webhook_url: input.discord_webhook_url,
+            icon_url: None,
             created_at: now_rfc3339(),
         };
         g.projects.insert(input.slug, project.clone());
@@ -423,6 +424,7 @@ impl BridgeStore for InMemoryStore {
             source: input.source,
             external_ref: input.external_ref,
             pinned: false,
+            quiet: false,
             reads: Vec::new(),
             not_started: Vec::new(),
             created_at: now_rfc3339(),
@@ -485,6 +487,7 @@ impl BridgeStore for InMemoryStore {
             pinned: req.pinned,
             locked: false,
             archived_at: None,
+            wake_mode: bridge_core::ThreadWakeMode::DirectMentions,
             tags: req.tags,
             reply_count: 0,
             last_activity_at: now.clone(),

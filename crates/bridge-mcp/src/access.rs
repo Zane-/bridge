@@ -95,6 +95,10 @@ pub const TOOL_ACCESS: [(&str, MemberAccess); TOOL_NAMES.len()] = [
     ("bridge_memory_update", Project(Named, Contributor)),
     ("bridge_memory_forget", Project(Named, Contributor)),
     ("bridge_memory_checkpoint", Project(Named, Contributor)),
+    (
+        "bridge_skill_promote_from_playbook",
+        Project(Named, Contributor),
+    ),
 ];
 
 /// The rule for `tool`. A tool without one is closed to members.
@@ -157,5 +161,9 @@ mod tests {
             assert_eq!(tool_access(tool), OwnerOnly, "{tool}");
         }
         assert_eq!(tool_access("bridge_not_a_tool"), OwnerOnly);
+        assert_eq!(
+            tool_access("bridge_skill_promote_from_playbook"),
+            Project(Named, Contributor)
+        );
     }
 }

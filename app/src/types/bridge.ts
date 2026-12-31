@@ -1268,8 +1268,8 @@ export type RunEvent =
 
 export type SkillMode = 'build' | 'review' | 'plan' | 'health_check';
 
-/** Where a skill comes from: default-branch `.bridge/skills/`, project admin settings, or Hub-wide defaults. */
-export type SkillSource = 'repo' | 'admin' | 'hub_global';
+/** Where a skill comes from: default-branch `.bridge/skills/`, project admin settings, Hub-wide defaults, or pinned external registries. */
+export type SkillSource = 'repo' | 'admin' | 'hub_global' | 'external_registry';
 
 /** `SKILL.md` v2 activation: `always` (v1 mode matching), `triggered` (deterministic + semantic gate), `manual`. */
 export type SkillActivationMode = 'always' | 'triggered' | 'manual';
@@ -1410,6 +1410,118 @@ export interface UpdateProjectSkillInput {
   activation?: SkillActivationConfig;
   triggers?: SkillTriggers;
   evals?: SkillEvals;
+}
+
+export interface RunProjectSkillEvalsInput {
+  skill_id?: string;
+  skill_name?: string;
+  include_untested?: boolean;
+}
+
+export interface SkillEvalCaseResult {
+  query: string;
+  touched_paths: string[];
+  mode?: SkillMode | null;
+  expected_fire: boolean;
+  actual_fire: boolean;
+  passed: boolean;
+  score: number;
+  cosine_score?: number | null;
+  reason: string;
+}
+
+export interface SkillEvalResult {
+  skill_id: string;
+  skill_name: string;
+  source: SkillSource;
+  activation_mode: SkillActivationMode;
+  total_cases: number;
+  passed_cases: number;
+  failed_cases: number;
+  precision: number;
+  recall: number;
+  false_fire_rate: number;
+  passed: boolean;
+  cases: SkillEvalCaseResult[];
+}
+
+export interface ProjectSkillEvalReport {
+  project_slug: string;
+  total_skills_evaluated: number;
+  skills_passed: number;
+  skills_failed: number;
+  total_cases: number;
+  passed_cases: number;
+  failed_cases: number;
+  overall_precision: number;
+  overall_recall: number;
+  overall_false_fire_rate: number;
+  all_passed: boolean;
+  duration_ms: number;
+  embedding_mode: string;
+  skills: SkillEvalResult[];
+}
+
+export interface ExternalSkillRegistry {
+  id: string;
+  project_slug?: string | null;
+  is_global: boolean;
+  name: string;
+  repo_url: string;
+  pinned_commit_sha: string;
+  subdir?: string | null;
+  enabled: boolean;
+  last_synced_at?: string | null;
+  last_sync_error?: string | null;
+  cached_skill_count: number;
+  created_by?: string | null;
+  created_at: string;
+  updated_at: string;
+}
+
+export interface ExternalSkillRegistriesResponse {
+  registries: ExternalSkillRegistry[];
+}
+
+export interface CreateExternalSkillRegistryInput {
+  name: string;
+  repo_url: string;
+  pinned_commit_sha: string;
+  subdir?: string;
+  enabled?: boolean;
+}
+
+export interface UpdateExternalSkillRegistryInput {
+  name?: string;
+  repo_url?: string;
+  pinned_commit_sha?: string;
+  subdir?: string | null;
+  enabled?: boolean;
+}
+
+export interface SyncExternalSkillRegistryResponse {
+  registry_id: string;
+  pinned_commit_sha: string;
+  skill_count: number;
+  warnings: string[];
+  cache_hit: boolean;
+  synced_at: string;
+}
+
+export type PromotePlaybookMode = 'preview' | 'create_admin_skill';
+
+export interface PromotePlaybookToSkillInput {
+  mode: PromotePlaybookMode;
+  skill_name?: string;
+}
+
+export interface PromotePlaybookToSkillResponse {
+  mode: PromotePlaybookMode;
+  skill?: ProjectSkill | null;
+  markdown: string;
+  suggested_repo_path: string;
+  eval_count: number;
+  memory?: ProjectMemory | null;
 }
 
 export type MemoryRecallMode = 'pinned' | 'ambient' | 'indexed' | 'hidden';

@@ -33,12 +33,13 @@ use axum::response::{IntoResponse, Response};
 use axum::routing::{get, patch, post};
 use bridge_core::{
     AgentRole, BridgeError, CreateProjectMemory, DEFAULT_MEMORY_KIND, DEFAULT_MEMORY_PRIORITY,
-    MAX_MEMORY_PRIORITY, MAX_MEMORY_SLUG_CHARS, MemberRole, MemoryConfidence,
+    MAX_MEMORY_LINKS, MAX_MEMORY_PRIORITY, MAX_MEMORY_SLUG_CHARS, MemberRole, MemoryConfidence,
     MemoryEmbeddingStatus, MemoryExportFile, MemoryFilter, MemoryLink, MemoryLinkRel,
     MemoryRecallLogEntry, MemoryRecallMode, MemoryRecallResponse, MemoryScope, MemorySource,
-    ProjectMemoriesResponse, ProjectMemory, ProjectMemorySettings, SUBAGENT_CHANNEL_PREFIX,
-    SkillMode, UpdateProjectMemory, UpdateProjectMemorySettings, UpsertRepoMemoryOverride,
-    apply_memory_settings_patch, count_memory_concepts, count_memory_modes,
+    ProjectMemoriesResponse, ProjectMemory, ProjectMemorySettings, ProjectSkill,
+    SUBAGENT_CHANNEL_PREFIX, SkillEvalCase, SkillMode, UpdateProjectMemory,
+    UpdateProjectMemorySettings, UpsertRepoMemoryOverride, apply_memory_settings_patch,
+    build_skill_from_playbook, count_memory_concepts, count_memory_modes,
     estimate_memory_pinned_chars, estimate_tokens, evaluate_pinned_budget, slugify_memory_title,
     validate_memory_spec,
 };
@@ -93,6 +94,10 @@ pub fn routes() -> Router<AppState> {
         .route(
             "/api/projects/{slug}/memories/import",
             post(import_memories),
+        )
+        .route(
+            "/api/projects/{slug}/memories/{memory_id}/promote-to-skill",
+            post(promote_memory_to_skill),
         )
         .route("/api/runs/{id}/memories", get(list_run_memories))
 }
@@ -1631,4 +1636,196 @@ async fn list_run_memories(
         project_slug: run.project_slug,
         memories,
     }))
+}
+
+// ---------------------------------------------------------------------------
+// 12. POST /api/projects/{slug}/memories/{memory_id}/promote-to-skill
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+enum PromotePlaybookMode {
+    #[default]
+    Preview,
+    CreateAdminSkill,
+}
+
+#[derive(Debug, Default, Deserialize)]
+struct PromoteMemoryToSkillRequest {
+    #[serde(default)]
+    mode: PromotePlaybookMode,
+    #[serde(default)]
+    skill_name: Option<String>,
+    #[serde(default)]
+    modes: Option<Vec<SkillMode>>,
+    #[serde(default)]
+    extra_must_not_fire: Vec<SkillEvalCase>,
+}
+
+#[derive(Debug, Serialize)]
+struct PromoteMemoryToSkillResponse {
+    mode: PromotePlaybookMode,
+    skill: Option<ProjectSkill>,
+    markdown: String,
+    suggested_repo_path: String,
+    eval_count: usize,
+    memory: Option<ProjectMemory>,
+}
+
+async fn annotate_promoted_memory(
+    state: &AppState,
+    clean_slug: &str,
+    memory: &ProjectMemory,
+    created_skill: &ProjectSkill,
+    suggested_repo_path: &str,
+) -> ApiResult<ProjectMemory> {
+    let mut next_meta = memory.meta.clone();
+    next_meta.insert(
+        "promoted_skill_id".to_string(),
+        Value::String(created_skill.id.clone()),
+    );
+    next_meta.insert(
+        "promoted_skill_path".to_string(),
+        Value::String(suggested_repo_path.to_string()),
+    );
+    next_meta.insert(
+        "promoted_at".to_string(),
+        Value::String(jiff::Timestamp::now().to_string()),
+    );
+
+    let mut next_links = memory.links.clone();
+    let evidence_target = format!("skill:{}", created_skill.id);
+    let already_linked = next_links.iter().any(|link| {
+        link.rel == MemoryLinkRel::Evidence && link.target.eq_ignore_ascii_case(&evidence_target)
+    });
+    if !already_linked && next_links.len() < MAX_MEMORY_LINKS {
+        next_links.push(MemoryLink {
+            rel: MemoryLinkRel::Evidence,
+            target: evidence_target,
+        });
+    }
+
+    let updated = state
+        .store
+        .update_memory(
+            &memory.id,
+            UpdateProjectMemory {
+                links: Some(next_links),
+                meta: Some(next_meta),
+                ..UpdateProjectMemory::default()
+            },
+        )
+        .await?;
+    state
+        .memory_engine
+        .on_memory_mutated(clean_slug, &updated.id, false)
+        .await;
+    Ok(updated)
+}
+
+/// `POST /api/projects/{slug}/memories/{memory_id}/promote-to-skill` (Hub owner/admin only).
+///
+/// Converts a non-hidden, confirmed/inferred memory (typically a `playbook`) into either a
+/// preview `SKILL.md` v2 draft (`mode = "preview"`) or a live triggered admin skill
+/// (`mode = "create_admin_skill"`), annotating the source memory with `meta.promoted_skill_id`,
+/// `meta.promoted_skill_path`, `meta.promoted_at`, and an `evidence` link.
+async fn promote_memory_to_skill(
+    State(state): State<AppState>,
+    caller_ext: Option<Extension<McpCaller>>,
+    Path((slug, memory_id)): Path<(String, String)>,
+    Json(body): Json<PromoteMemoryToSkillRequest>,
+) -> ApiResult<(StatusCode, Json<PromoteMemoryToSkillResponse>)> {
+    let caller = extract_caller(caller_ext)?;
+    require_hub_owner_admin(&caller)?;
+    let clean_slug = require_project_exists(&state, &slug).await?;
+    let clean_id = memory_id.trim();
+    if clean_id.is_empty() {
+        return Err(ApiError::bad_request("memory_id must not be empty"));
+    }
+
+    let memory = if let Some(mem) = state.store.get_memory(clean_id).await? {
+        mem
+    } else {
+        let filter = MemoryFilter {
+            project_slug: Some(clean_slug.clone()),
+            exclude_hidden: false,
+            ..MemoryFilter::default()
+        };
+        let effective = state
+            .memory_engine
+            .load_effective_memories(&clean_slug, &filter, false)
+            .await?;
+        effective
+            .memories
+            .into_iter()
+            .find(|m| m.id == clean_id)
+            .ok_or_else(|| ApiError::not_found(format!("memory '{clean_id}'")))?
+    };
+    if !memory.project_slug.eq_ignore_ascii_case(&clean_slug) {
+        return Err(ApiError::not_found(format!(
+            "memory '{clean_id}' in project '{clean_slug}'"
+        )));
+    }
+    if memory.recall == MemoryRecallMode::Hidden {
+        return Err(ApiError::bad_request(
+            "cannot promote a hidden memory into a skill",
+        ));
+    }
+    if memory.confidence == MemoryConfidence::NeedsReview {
+        return Err(ApiError::bad_request(
+            "cannot promote a needs_review memory into a skill; review and confirm it first",
+        ));
+    }
+
+    let skill_name_override = clean_opt(body.skill_name);
+    let mut draft = build_skill_from_playbook(
+        &memory,
+        skill_name_override.as_deref(),
+        body.modes,
+        &body.extra_must_not_fire,
+    )?;
+
+    match body.mode {
+        PromotePlaybookMode::Preview => Ok((
+            StatusCode::OK,
+            Json(PromoteMemoryToSkillResponse {
+                mode: PromotePlaybookMode::Preview,
+                skill: None,
+                markdown: draft.markdown,
+                suggested_repo_path: draft.suggested_repo_path,
+                eval_count: draft.eval_count,
+                memory: Some(memory),
+            }),
+        )),
+        PromotePlaybookMode::CreateAdminSkill => {
+            draft.create_input.project_slug.clone_from(&clean_slug);
+            draft.create_input.created_by.clone_from(&caller.agent_id);
+            let created_skill = state.store.create_project_skill(draft.create_input).await?;
+            state.skill_engine.on_skill_mutated(Some(&clean_slug));
+            let updated_memory = if memory.source == MemorySource::Repo {
+                memory
+            } else {
+                annotate_promoted_memory(
+                    &state,
+                    &clean_slug,
+                    &memory,
+                    &created_skill,
+                    &draft.suggested_repo_path,
+                )
+                .await?
+            };
+
+            Ok((
+                StatusCode::CREATED,
+                Json(PromoteMemoryToSkillResponse {
+                    mode: PromotePlaybookMode::CreateAdminSkill,
+                    skill: Some(created_skill),
+                    markdown: draft.markdown,
+                    suggested_repo_path: draft.suggested_repo_path,
+                    eval_count: draft.eval_count,
+                    memory: Some(updated_memory),
+                }),
+            ))
+        }
+    }
 }

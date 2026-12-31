@@ -752,6 +752,27 @@ CREATE TABLE IF NOT EXISTS project_skill_overrides (
 CREATE INDEX IF NOT EXISTS idx_project_skill_overrides_skill
     ON project_skill_overrides (skill_id);
 
+CREATE TABLE IF NOT EXISTS external_skill_registries (
+    id TEXT PRIMARY KEY NOT NULL,
+    project_slug TEXT NOT NULL,
+    is_global INTEGER NOT NULL DEFAULT 0,
+    name TEXT NOT NULL,
+    repo_url TEXT NOT NULL,
+    pinned_commit_sha TEXT NOT NULL,
+    subdir TEXT,
+    enabled INTEGER NOT NULL DEFAULT 1,
+    last_synced_at TEXT,
+    last_sync_error TEXT,
+    cached_skill_count INTEGER NOT NULL DEFAULT 0,
+    created_by TEXT,
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL,
+    UNIQUE (project_slug, name COLLATE NOCASE)
+);
+
+CREATE INDEX IF NOT EXISTS idx_external_skill_registries_scope
+    ON external_skill_registries (is_global, project_slug, LOWER(name));
+
 CREATE TABLE IF NOT EXISTS goals (
     id TEXT PRIMARY KEY NOT NULL,
     project_slug TEXT NOT NULL,

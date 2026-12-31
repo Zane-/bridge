@@ -7,6 +7,7 @@ mod commands;
 mod doctor;
 pub mod lease;
 pub(crate) mod serve;
+pub mod skill;
 
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
@@ -185,6 +186,42 @@ pub enum Commands {
         #[command(subcommand)]
         action: LeaseCmd,
     },
+    /// Inspect and evaluate Bridge skills (`SKILL.md` v2).
+    Skill {
+        /// Skill subcommand.
+        #[command(subcommand)]
+        action: SkillCmd,
+    },
+}
+
+/// Subcommands for `bridge skill`.
+#[derive(Debug, Subcommand)]
+pub enum SkillCmd {
+    /// Run deterministic and semantic skill trigger evaluations (`should_fire` / `must_not_fire`).
+    Eval(SkillEvalArgs),
+}
+
+/// Arguments for `bridge skill eval`.
+#[derive(Debug, Args)]
+pub struct SkillEvalArgs {
+    /// Local `SKILL.md` file or directory containing `SKILL.md` files to evaluate offline.
+    #[arg(long)]
+    pub path: Option<PathBuf>,
+    /// Project slug in the Bridge SQLite database to evaluate (env `BRIDGE_PROJECT`).
+    #[arg(long)]
+    pub project: Option<String>,
+    /// SQLite database path when evaluating a project (env `BRIDGE_DB`, default `~/.local/share/bridge/bridge.db`).
+    #[arg(long)]
+    pub db: Option<PathBuf>,
+    /// Filter to a single skill by ID or case-insensitive name.
+    #[arg(long)]
+    pub skill: Option<String>,
+    /// Include skills with zero eval cases in the report.
+    #[arg(long)]
+    pub include_untested: bool,
+    /// Print the raw JSON [`bridge_core::ProjectSkillEvalReport`].
+    #[arg(long)]
+    pub json: bool,
 }
 
 /// Subcommands for `bridge lease`.
@@ -582,5 +619,6 @@ pub async fn run(cli: Cli) -> Result<ExitCode> {
             Ok(ExitCode::SUCCESS)
         }
         Commands::Lease { action } => lease::run_lease(action).await,
+        Commands::Skill { action } => skill::run_skill(action).await,
     }
 }

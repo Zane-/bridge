@@ -10,20 +10,8 @@ use common::{MockStore, call_tool, make_caller, spawn_mcp_server};
 use reqwest::header::{HeaderMap, HeaderValue};
 use serde_json::json;
 
-#[tokio::test]
-async fn readonly_caller_rejected_on_all_writes_and_allowed_on_reads() {
-    let store = Arc::new(MockStore::new());
-    let state = Arc::new(McpState::new(Arc::clone(&store) as Arc<dyn BridgeStore>));
-    let (addr, _handle) = spawn_mcp_server(
-        state,
-        Some(make_caller("observer-bot", AgentRole::ReadOnly)),
-    )
-    .await
-    .unwrap();
-    let client = reqwest::Client::new();
-    let base = format!("http://{addr}");
-
-    let write_calls = [
+fn readonly_write_calls() -> Vec<(&'static str, serde_json::Value)> {
+    vec![
         ("bridge_register", json!({})),
         ("bridge_project_upsert", json!({ "slug": "x", "name": "X" })),
         (
@@ -86,9 +74,27 @@ async fn readonly_caller_rejected_on_all_writes_and_allowed_on_reads() {
             "bridge_memory_checkpoint",
             json!({ "project": "x", "workstream": "m3", "title": "T", "body": "B" }),
         ),
-    ];
+        (
+            "bridge_skill_promote_from_playbook",
+            json!({ "project": "x", "memory_id": "mem-1" }),
+        ),
+    ]
+}
 
-    for (tool_name, args) in write_calls {
+#[tokio::test]
+async fn readonly_caller_rejected_on_all_writes_and_allowed_on_reads() {
+    let store = Arc::new(MockStore::new());
+    let state = Arc::new(McpState::new(Arc::clone(&store) as Arc<dyn BridgeStore>));
+    let (addr, _handle) = spawn_mcp_server(
+        state,
+        Some(make_caller("observer-bot", AgentRole::ReadOnly)),
+    )
+    .await
+    .unwrap();
+    let client = reqwest::Client::new();
+    let base = format!("http://{addr}");
+
+    for (tool_name, args) in readonly_write_calls() {
         let (is_err, payload) = call_tool(&client, &base, tool_name, args).await.unwrap();
         assert!(is_err, "ReadOnly caller must fail on {tool_name}");
         assert_eq!(
@@ -221,6 +227,10 @@ async fn dispatched_session_posts_are_marked_and_it_cannot_act_for_the_agent() {
         (
             "bridge_memory_checkpoint",
             json!({ "project": "x", "workstream": "m3", "title": "T", "body": "B" }),
+        ),
+        (
+            "bridge_skill_promote_from_playbook",
+            json!({ "project": "x", "memory_id": "mem-1" }),
         ),
     ] {
         let (is_err, body) = call_tool(&dispatched, &base, tool, args).await.unwrap();

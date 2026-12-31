@@ -7,10 +7,12 @@
 //! (`skills.query_embeddings`), its own calibrated similarity threshold, and its own prompt
 //! budget. It shares only the Hub's [`EmbeddingProviderRegistry`] and repo-root resolver.
 
+pub mod eval_runner;
 mod evaluate;
 pub mod hook;
 pub mod index;
 pub mod matcher;
+pub mod registry;
 
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::path::PathBuf;
@@ -18,11 +20,12 @@ use std::sync::{Arc, Mutex, PoisonError, RwLock};
 use std::time::{Duration, Instant};
 
 use bridge_core::{
-    BridgeError, BridgeResult, BridgeStore, CachePersistenceStore, Clock,
-    InMemoryCachePersistenceStore, MAX_CACHE_ENTRY_BYTES, Project, ProjectSkill,
-    SkillActivationMode, SkillEmbeddingRecord, SkillMode, SkillTriggerMatch,
-    SkillTriggerTestResponse, SystemClock, apply_project_skill_overrides, encode_vector_f32,
-    l2_normalize, redact_secrets,
+    BridgeError, BridgeResult, BridgeStore, CachePersistenceStore, Clock, ExternalSkillRegistry,
+    HUB_GLOBAL_SKILL_SCOPE, InMemoryCachePersistenceStore, MAX_CACHE_ENTRY_BYTES, Project,
+    ProjectSkill, SkillActivationMode, SkillEmbeddingRecord, SkillMode, SkillRegistrySource,
+    SkillRegistrySyncOutcome, SkillTriggerMatch, SkillTriggerTestResponse, SystemClock,
+    apply_project_skill_overrides, encode_vector_f32, is_local_file_repo_url, l2_normalize,
+    redact_secrets,
 };
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -32,6 +35,9 @@ use crate::cache::{PersistentTtlCache, TtlCacheConfig};
 use crate::memory::{EmbeddingProvider, EmbeddingProviderRegistry};
 use crate::skills::load_trusted_repo_skills;
 
+pub use eval_runner::{
+    SkillEvalRunner, evaluate_skill_directory, evaluate_skill_directory_with_options,
+};
 pub use hook::{SKILL_TRIGGER_HOOK_ID, SKILL_TRIGGER_SECTION_TAG, SkillTriggerHook};
 pub use index::{SkillVectorCache, SkillVectorEntry, cosine_normalized};
 pub use matcher::{
@@ -39,6 +45,13 @@ pub use matcher::{
     dedupe_by_precedence, deterministic_hits, effective_skill_min_similarity,
     error_pattern_matches, keyword_matches, normalize_trigger_text, path_trigger_matches,
     skill_eligible,
+};
+pub use registry::{
+    EXTERNAL_SKILL_REGISTRY_CACHE_DEFAULT_TTL, EXTERNAL_SKILL_REGISTRY_CACHE_MAX_PER_PROJECT,
+    EXTERNAL_SKILL_REGISTRY_CACHE_MAX_TOTAL, EXTERNAL_SKILL_REGISTRY_CACHE_NAMESPACE,
+    EXTERNAL_SKILL_REGISTRY_CACHE_SCHEMA_VERSION, PinnedGitSkillRegistryLoader,
+    default_external_registry_cache_config, external_registry_cache_key,
+    external_registry_cache_scope, validate_registry_id_for_mirror,
 };
 
 /// Persistent TTL cache namespace for skill-trigger query embeddings (`Vec<f32>` only; keys are
@@ -194,6 +207,8 @@ pub struct SkillEngine {
     registry: Arc<EmbeddingProviderRegistry>,
     vectors: SkillVectorCache,
     query_embedding_cache: Arc<PersistentTtlCache<Vec<f32>>>,
+    registry_source: Option<Arc<dyn SkillRegistrySource>>,
+    pinned_registry_loader: Option<Arc<PinnedGitSkillRegistryLoader>>,
     repo_root_resolver: Option<RepoRootResolver>,
     repo_cache: RwLock<HashMap<String, CachedRepoSkills>>,
     inflight: Mutex<HashSet<String>>,
@@ -223,6 +238,8 @@ impl SkillEngine {
                 Arc::new(SystemClock),
                 Arc::new(InMemoryCachePersistenceStore::new()),
             )),
+            registry_source: None,
+            pinned_registry_loader: None,
             repo_root_resolver: None,
             repo_cache: RwLock::new(HashMap::new()),
             inflight: Mutex::new(HashSet::new()),
@@ -250,6 +267,136 @@ impl SkillEngine {
     pub fn with_query_embedding_cache(mut self, cache: Arc<PersistentTtlCache<Vec<f32>>>) -> Self {
         self.query_embedding_cache = cache;
         self
+    }
+
+    /// Attaches a [`SkillRegistrySource`] implementation (e.g. a mock/fake in tests).
+    #[must_use]
+    pub fn with_registry_source(mut self, source: Arc<dyn SkillRegistrySource>) -> Self {
+        self.registry_source = Some(source);
+        self.pinned_registry_loader = None;
+        self
+    }
+
+    /// Attaches a concrete [`PinnedGitSkillRegistryLoader`] as both the [`SkillRegistrySource`]
+    /// and the lifecycle-managed external registry cache/mirror owner.
+    #[must_use]
+    pub fn with_pinned_registry_loader(
+        mut self,
+        loader: Arc<PinnedGitSkillRegistryLoader>,
+    ) -> Self {
+        self.registry_source = Some(Arc::clone(&loader) as Arc<dyn SkillRegistrySource>);
+        self.pinned_registry_loader = Some(loader);
+        self
+    }
+
+    /// Returns the attached [`SkillRegistrySource`], if configured.
+    #[must_use]
+    pub fn registry_source(&self) -> Option<Arc<dyn SkillRegistrySource>> {
+        self.registry_source.clone()
+    }
+
+    /// Returns the attached [`PinnedGitSkillRegistryLoader`], if configured.
+    #[must_use]
+    pub fn pinned_registry_loader(&self) -> Option<Arc<PinnedGitSkillRegistryLoader>> {
+        self.pinned_registry_loader.clone()
+    }
+
+    /// Returns the external skill registry persistent TTL cache when backed by a
+    /// [`PinnedGitSkillRegistryLoader`].
+    #[must_use]
+    pub fn external_registry_cache(&self) -> Option<Arc<PersistentTtlCache<Vec<ProjectSkill>>>> {
+        self.pinned_registry_loader.as_ref().map(|l| l.cache())
+    }
+
+    /// Returns whether local `file://` external skill registry URLs are permitted.
+    #[must_use]
+    pub fn allow_local_file_registry_urls(&self) -> bool {
+        self.pinned_registry_loader
+            .as_ref()
+            .is_some_and(|l| l.allow_local_file_urls())
+    }
+
+    /// Invalidates cached skills for `registry` in RAM and persisted storage.
+    pub async fn invalidate_registry_cache(&self, registry: &ExternalSkillRegistry) {
+        if let Some(ref loader) = self.pinned_registry_loader {
+            loader.invalidate_registry(registry).await;
+        }
+    }
+
+    /// Removes the local bare mirror directory for `registry_id`, if backed by a pinned loader.
+    pub async fn remove_registry_mirror(&self, registry_id: &str) {
+        if let Some(ref loader) = self.pinned_registry_loader {
+            loader.remove_mirror(registry_id).await;
+        }
+    }
+
+    /// Forces a fresh pinned git fetch for registry `registry_id`, records sync telemetry in the
+    /// store, and triggers background re-embedding for affected projects.
+    ///
+    /// # Errors
+    /// Returns [`BridgeError::NotFound`] if the registry does not exist, [`BridgeError::InvalidInput`]
+    /// if policy validation fails, or any git/store error.
+    pub async fn sync_registry(
+        self: &Arc<Self>,
+        registry_id: &str,
+    ) -> BridgeResult<SkillRegistrySyncOutcome> {
+        let clean_id = registry_id.trim();
+        let registry = self
+            .store
+            .get_skill_registry(clean_id)
+            .await?
+            .ok_or_else(|| BridgeError::NotFound(format!("skill registry '{clean_id}'")))?;
+        if !self.allow_local_file_registry_urls() && is_local_file_repo_url(&registry.repo_url) {
+            return Err(BridgeError::InvalidInput(
+                "local file:// external skill registry URLs are disabled by Hub security policy"
+                    .to_string(),
+            ));
+        }
+        let source = self.registry_source.as_ref().ok_or_else(|| {
+            BridgeError::Storage("external skill registry loader is not configured".to_string())
+        })?;
+
+        let target_slug = registry
+            .project_slug
+            .as_deref()
+            .unwrap_or(HUB_GLOBAL_SKILL_SCOPE);
+        let synced_at = jiff::Timestamp::now().to_string();
+
+        match source
+            .load_registry_skills(&registry, target_slug, true)
+            .await
+        {
+            Ok((skills, warnings, cache_hit)) => {
+                let skill_count = skills.len();
+                self.store
+                    .record_skill_registry_sync(&registry.id, &synced_at, skill_count, None)
+                    .await?;
+                let scope = (!registry.is_global)
+                    .then_some(registry.project_slug.as_deref())
+                    .flatten();
+                self.on_skill_mutated(scope);
+                Ok(SkillRegistrySyncOutcome {
+                    registry_id: registry.id,
+                    pinned_commit_sha: registry.pinned_commit_sha,
+                    skill_count,
+                    warnings,
+                    cache_hit,
+                    synced_at,
+                })
+            }
+            Err(err) => {
+                let _ = self
+                    .store
+                    .record_skill_registry_sync(
+                        &registry.id,
+                        &synced_at,
+                        registry.cached_skill_count,
+                        Some(&err.to_string()),
+                    )
+                    .await;
+                Err(err)
+            }
+        }
     }
 
     /// Attaches the Hub's `project_slug -> repo_root` resolver.
@@ -388,10 +535,38 @@ impl SkillEngine {
         let repo = self.load_repo_skills(&project, refresh_repo).await;
         let global = self.store.list_global_skills().await?;
         let overrides = self.store.list_project_skill_overrides(&slug).await?;
+        let mut warnings = repo.warnings;
+        let mut external = Vec::new();
+        if let Some(ref source) = self.registry_source {
+            let mut registries = self.store.list_skill_registries(Some(&slug), true).await?;
+            registries.sort_by(|a, b| {
+                a.is_global
+                    .cmp(&b.is_global)
+                    .then_with(|| {
+                        a.name
+                            .to_ascii_lowercase()
+                            .cmp(&b.name.to_ascii_lowercase())
+                    })
+                    .then_with(|| a.id.cmp(&b.id))
+            });
+            for reg in registries.into_iter().filter(|r| r.enabled) {
+                // Never block hot PreTurn or reads on a remote git fetch (`force_refresh = false`).
+                match source.load_registry_skills(&reg, &slug, false).await {
+                    Ok((reg_skills, reg_warnings, _cache_hit)) => {
+                        external.extend(reg_skills);
+                        warnings.extend(reg_warnings);
+                    }
+                    Err(err) => {
+                        warnings.push(format!("external registry '{}': {err}", reg.name));
+                    }
+                }
+            }
+        }
 
         let mut skills = admin;
         skills.extend(repo.skills);
         skills.extend(global);
+        skills.extend(external);
         apply_project_skill_overrides(&mut skills, &overrides);
 
         Ok(EffectiveSkills {
@@ -400,7 +575,7 @@ impl SkillEngine {
             repo_ref: repo.repo_ref,
             repo_commit_sha: repo.repo_commit_sha,
             repo_error: repo.error,
-            warnings: repo.warnings,
+            warnings,
             skills,
         })
     }
@@ -610,7 +785,7 @@ impl SkillEngine {
         Ok(summary)
     }
 
-    fn record_embed_outcome(&self, slug: &str, summary: &SkillReindexSummary) {
+    pub(crate) fn record_embed_outcome(&self, slug: &str, summary: &SkillReindexSummary) {
         let mut guard = self
             .embed_failures
             .lock()

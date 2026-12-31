@@ -6,15 +6,19 @@
 //! from `memory_embeddings`.
 
 use bridge_core::{
-    BridgeError, BridgeResult, CreateProjectSkill, HUB_GLOBAL_SKILL_SCOPE, MAX_SKILLS_PER_PROJECT,
-    ProjectSkill, ProjectSkillOverride, SkillActivationConfig, SkillEmbeddingRecord, SkillEvals,
-    SkillMode, SkillSource, SkillTriggers, UpdateProjectSkill, UpsertProjectSkillOverride,
-    compute_skill_intent_hash, decode_vector_f32, now_rfc3339, validate_skill_spec,
+    BridgeError, BridgeResult, CreateExternalSkillRegistry, CreateProjectSkill,
+    ExternalSkillRegistry, HUB_GLOBAL_SKILL_SCOPE, MAX_REGISTRIES_PER_SCOPE,
+    MAX_SKILLS_PER_PROJECT, ProjectSkill, ProjectSkillOverride, SkillActivationConfig,
+    SkillEmbeddingRecord, SkillEvals, SkillMode, SkillSource, SkillTriggers,
+    UpdateExternalSkillRegistry, UpdateProjectSkill, UpsertProjectSkillOverride,
+    compute_skill_intent_hash, decode_vector_f32, now_rfc3339, redact_secrets,
+    validate_registry_commit_sha, validate_registry_name, validate_registry_repo_url,
+    validate_registry_subdir, validate_skill_spec,
 };
 use rusqlite::{Connection, OptionalExtension, Row, params};
 use uuid::Uuid;
 
-use crate::helpers::{decode_json, encode_json, map_sqlite_err, require_non_empty};
+use crate::helpers::{decode_json, encode_json, map_sqlite_err, require_non_empty, usize_to_i64};
 
 const SKILL_COLUMNS: &str = "id, project_slug, name, description, modes_json, body, enabled, \
      created_by, created_at, updated_at, activation_json, triggers_json, evals_json, intent_hash, \
@@ -573,6 +577,331 @@ pub(crate) fn delete_project_skill_override(
             params![project_slug.trim().to_ascii_lowercase(), skill_id.trim()],
         )
         .map_err(|err| map_sqlite_err("delete project_skill_overrides", &err))?;
+    Ok(changed > 0)
+}
+
+// --- External pinned-git skill registries -------------------------------------------------------
+
+const REGISTRY_COLUMNS: &str = "id, project_slug, is_global, name, repo_url, pinned_commit_sha, \
+     subdir, enabled, last_synced_at, last_sync_error, cached_skill_count, created_by, \
+     created_at, updated_at";
+
+fn row_to_registry(row: &Row<'_>) -> BridgeResult<ExternalSkillRegistry> {
+    let get_str = |idx: usize, col: &str| -> BridgeResult<String> {
+        row.get(idx)
+            .map_err(|err| map_sqlite_err(&format!("read external_skill_registries.{col}"), &err))
+    };
+    let get_opt_str = |idx: usize, col: &str| -> BridgeResult<Option<String>> {
+        row.get(idx)
+            .map_err(|err| map_sqlite_err(&format!("read external_skill_registries.{col}"), &err))
+    };
+    let get_int = |idx: usize, col: &str| -> BridgeResult<i64> {
+        row.get(idx)
+            .map_err(|err| map_sqlite_err(&format!("read external_skill_registries.{col}"), &err))
+    };
+
+    let raw_slug = get_str(1, "project_slug")?;
+    let is_global = get_int(2, "is_global")? != 0;
+    let raw_count = get_int(10, "cached_skill_count")?;
+    let cached_skill_count = usize::try_from(raw_count).map_err(|_| {
+        BridgeError::Storage(format!(
+            "corrupt external_skill_registries.cached_skill_count {raw_count}"
+        ))
+    })?;
+
+    Ok(ExternalSkillRegistry {
+        id: get_str(0, "id")?,
+        project_slug: (!is_global).then_some(raw_slug),
+        is_global,
+        name: get_str(3, "name")?,
+        repo_url: get_str(4, "repo_url")?,
+        pinned_commit_sha: get_str(5, "pinned_commit_sha")?,
+        subdir: get_opt_str(6, "subdir")?,
+        enabled: get_int(7, "enabled")? != 0,
+        last_synced_at: get_opt_str(8, "last_synced_at")?,
+        last_sync_error: get_opt_str(9, "last_sync_error")?,
+        cached_skill_count,
+        created_by: get_opt_str(11, "created_by")?,
+        created_at: get_str(12, "created_at")?,
+        updated_at: get_str(13, "updated_at")?,
+    })
+}
+
+fn query_registries(
+    conn: &Connection,
+    context: &str,
+    sql: &str,
+    params: impl rusqlite::Params,
+) -> BridgeResult<Vec<ExternalSkillRegistry>> {
+    let mut stmt = conn
+        .prepare(sql)
+        .map_err(|err| map_sqlite_err(&format!("prepare {context}"), &err))?;
+    let rows = stmt
+        .query_map(params, |row| Ok(row_to_registry(row)))
+        .map_err(|err| map_sqlite_err(&format!("query {context}"), &err))?;
+    let mut out = Vec::new();
+    for row in rows {
+        out.push(row.map_err(|err| map_sqlite_err("read external_skill_registries row", &err))??);
+    }
+    Ok(out)
+}
+
+fn ensure_unique_registry_name(
+    conn: &Connection,
+    stored_project_slug: &str,
+    name: &str,
+    exclude_id: Option<&str>,
+) -> BridgeResult<()> {
+    let conflict: Option<String> = conn
+        .query_row(
+            "SELECT id FROM external_skill_registries
+             WHERE project_slug = ?1 AND LOWER(name) = LOWER(?2) AND id != ?3
+             LIMIT 1",
+            params![stored_project_slug, name, exclude_id.unwrap_or("")],
+            |row| row.get(0),
+        )
+        .optional()
+        .map_err(|err| map_sqlite_err("check external_skill_registries name uniqueness", &err))?;
+
+    if conflict.is_some() {
+        let scope = if stored_project_slug == HUB_GLOBAL_SKILL_SCOPE {
+            "the hub".to_string()
+        } else {
+            format!("project '{stored_project_slug}'")
+        };
+        return Err(BridgeError::Conflict(format!(
+            "{scope} already has an external skill registry named '{name}'"
+        )));
+    }
+    Ok(())
+}
+
+pub(crate) fn get_skill_registry(
+    conn: &Connection,
+    id: &str,
+) -> BridgeResult<Option<ExternalSkillRegistry>> {
+    conn.query_row(
+        &format!("SELECT {REGISTRY_COLUMNS} FROM external_skill_registries WHERE id = ?1"),
+        params![id.trim()],
+        |row| Ok(row_to_registry(row)),
+    )
+    .optional()
+    .map_err(|err| map_sqlite_err("query external_skill_registries", &err))?
+    .transpose()
+}
+
+pub(crate) fn list_skill_registries(
+    conn: &Connection,
+    project_slug: Option<&str>,
+    include_global: bool,
+) -> BridgeResult<Vec<ExternalSkillRegistry>> {
+    match project_slug.map(str::trim).filter(|s| !s.is_empty()) {
+        Some(slug) => {
+            let normalized = slug.to_ascii_lowercase();
+            if include_global {
+                query_registries(
+                    conn,
+                    "list_skill_registries_with_global",
+                    &format!(
+                        "SELECT {REGISTRY_COLUMNS} FROM external_skill_registries
+                         WHERE (project_slug = ?1 AND is_global = 0) OR is_global = 1
+                         ORDER BY is_global ASC, LOWER(name) ASC, id ASC"
+                    ),
+                    params![normalized],
+                )
+            } else {
+                query_registries(
+                    conn,
+                    "list_project_skill_registries",
+                    &format!(
+                        "SELECT {REGISTRY_COLUMNS} FROM external_skill_registries
+                         WHERE project_slug = ?1 AND is_global = 0
+                         ORDER BY LOWER(name) ASC, id ASC"
+                    ),
+                    params![normalized],
+                )
+            }
+        }
+        None if include_global => query_registries(
+            conn,
+            "list_global_skill_registries",
+            &format!(
+                "SELECT {REGISTRY_COLUMNS} FROM external_skill_registries
+                 WHERE is_global = 1
+                 ORDER BY LOWER(name) ASC, id ASC"
+            ),
+            [],
+        ),
+        None => Ok(Vec::new()),
+    }
+}
+
+pub(crate) fn create_skill_registry(
+    conn: &Connection,
+    input: &CreateExternalSkillRegistry,
+) -> BridgeResult<ExternalSkillRegistry> {
+    let (stored_slug, is_global) = match input.project_slug.as_deref() {
+        None => (HUB_GLOBAL_SKILL_SCOPE.to_string(), true),
+        Some(raw) => {
+            let slug = require_non_empty("project_slug", raw)?.to_ascii_lowercase();
+            reject_hub_scope(&slug)?;
+            (slug, false)
+        }
+    };
+
+    let existing_count: i64 = conn
+        .query_row(
+            "SELECT COUNT(*) FROM external_skill_registries WHERE project_slug = ?1",
+            params![stored_slug],
+            |row| row.get(0),
+        )
+        .map_err(|err| map_sqlite_err("count external_skill_registries", &err))?;
+    if usize::try_from(existing_count).unwrap_or(0) >= MAX_REGISTRIES_PER_SCOPE {
+        let scope = if is_global {
+            "the hub".to_string()
+        } else {
+            format!("project '{stored_slug}'")
+        };
+        return Err(BridgeError::InvalidInput(format!(
+            "{scope} may have at most {MAX_REGISTRIES_PER_SCOPE} external skill registries"
+        )));
+    }
+
+    let name = validate_registry_name(&input.name)?;
+    let repo_url = validate_registry_repo_url(&input.repo_url)?;
+    let pinned_commit_sha = validate_registry_commit_sha(&input.pinned_commit_sha)?;
+    let subdir = validate_registry_subdir(input.subdir.as_deref())?;
+    let created_by = input
+        .created_by
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+
+    ensure_unique_registry_name(conn, &stored_slug, &name, None)?;
+
+    let id = Uuid::new_v4().to_string();
+    let now = now_rfc3339();
+    conn.execute(
+        "INSERT INTO external_skill_registries (
+            id, project_slug, is_global, name, repo_url, pinned_commit_sha, subdir, enabled,
+            last_synced_at, last_sync_error, cached_skill_count, created_by, created_at, updated_at
+         ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, NULL, NULL, 0, ?9, ?10, ?11)",
+        params![
+            id,
+            stored_slug,
+            i64::from(is_global),
+            name,
+            repo_url,
+            pinned_commit_sha,
+            subdir,
+            i64::from(input.enabled),
+            created_by,
+            now,
+            now,
+        ],
+    )
+    .map_err(|err| map_sqlite_err("insert external_skill_registries", &err))?;
+
+    get_skill_registry(conn, &id)?.ok_or_else(|| {
+        BridgeError::Storage("external skill registry vanished after insert".to_string())
+    })
+}
+
+pub(crate) fn update_skill_registry(
+    conn: &Connection,
+    id: &str,
+    patch: &UpdateExternalSkillRegistry,
+) -> BridgeResult<ExternalSkillRegistry> {
+    let current = get_skill_registry(conn, id)?
+        .ok_or_else(|| BridgeError::NotFound(format!("external skill registry '{id}'")))?;
+    let stored_slug = current
+        .project_slug
+        .as_deref()
+        .unwrap_or(HUB_GLOBAL_SKILL_SCOPE);
+
+    let next_name = match &patch.name {
+        Some(raw) => validate_registry_name(raw)?,
+        None => current.name.clone(),
+    };
+    let next_repo_url = match &patch.repo_url {
+        Some(raw) => validate_registry_repo_url(raw)?,
+        None => current.repo_url.clone(),
+    };
+    let next_sha = match &patch.pinned_commit_sha {
+        Some(raw) => validate_registry_commit_sha(raw)?,
+        None => current.pinned_commit_sha.clone(),
+    };
+    let next_subdir = match &patch.subdir {
+        Some(opt) => validate_registry_subdir(opt.as_deref())?,
+        None => current.subdir.clone(),
+    };
+    let next_enabled = patch.enabled.unwrap_or(current.enabled);
+
+    ensure_unique_registry_name(conn, stored_slug, &next_name, Some(&current.id))?;
+
+    let now = now_rfc3339();
+    conn.execute(
+        "UPDATE external_skill_registries
+         SET name = ?2, repo_url = ?3, pinned_commit_sha = ?4, subdir = ?5,
+             enabled = ?6, updated_at = ?7
+         WHERE id = ?1",
+        params![
+            current.id,
+            next_name,
+            next_repo_url,
+            next_sha,
+            next_subdir,
+            i64::from(next_enabled),
+            now,
+        ],
+    )
+    .map_err(|err| map_sqlite_err("update external_skill_registries", &err))?;
+
+    get_skill_registry(conn, &current.id)?.ok_or_else(|| {
+        BridgeError::Storage("external skill registry vanished after update".to_string())
+    })
+}
+
+pub(crate) fn record_skill_registry_sync(
+    conn: &Connection,
+    id: &str,
+    synced_at: &str,
+    skill_count: usize,
+    sync_error: Option<&str>,
+) -> BridgeResult<ExternalSkillRegistry> {
+    let current = get_skill_registry(conn, id)?
+        .ok_or_else(|| BridgeError::NotFound(format!("external skill registry '{id}'")))?;
+    let now = now_rfc3339();
+    let synced_at_val = if synced_at.trim().is_empty() {
+        now.as_str()
+    } else {
+        synced_at.trim()
+    };
+    let skill_count_i64 = usize_to_i64("cached_skill_count", skill_count)?;
+    let clean_error = sync_error
+        .map(|raw| redact_secrets(raw.trim()))
+        .filter(|s| !s.is_empty());
+
+    conn.execute(
+        "UPDATE external_skill_registries
+         SET last_synced_at = ?2, cached_skill_count = ?3, last_sync_error = ?4, updated_at = ?5
+         WHERE id = ?1",
+        params![current.id, synced_at_val, skill_count_i64, clean_error, now,],
+    )
+    .map_err(|err| map_sqlite_err("record external_skill_registries sync", &err))?;
+
+    get_skill_registry(conn, &current.id)?.ok_or_else(|| {
+        BridgeError::Storage("external skill registry vanished after sync update".to_string())
+    })
+}
+
+pub(crate) fn delete_skill_registry(conn: &Connection, id: &str) -> BridgeResult<bool> {
+    let changed = conn
+        .execute(
+            "DELETE FROM external_skill_registries WHERE id = ?1",
+            params![id.trim()],
+        )
+        .map_err(|err| map_sqlite_err("delete external_skill_registries", &err))?;
     Ok(changed > 0)
 }
 

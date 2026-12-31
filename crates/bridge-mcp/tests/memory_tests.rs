@@ -17,9 +17,10 @@ use bridge_core::{
     MemoryConfidence, MemoryFilter, MemoryIndexResponse, MemoryLink, MemoryLinkRel,
     MemoryRecallHit, MemoryRecallMode, MemoryScope, MemorySource, MessageSource,
     PINNED_BUDGET_DECISION_ACTION_KIND, PermissionProfile, PostMessage, ProjectMemory,
-    SessionState, SkillMode, UpdateProjectMemory, UpdateProjectMemorySettings, UpsertProject,
-    build_pinned_budget_decision_target, parse_checkpoint_sections, parse_memory_markdown,
-    parse_playbook_sections,
+    SessionState, SkillActivationMode, SkillMode, SkillSource, UpdateProjectMemory,
+    UpdateProjectMemorySettings, UpsertProject, build_pinned_budget_decision_target,
+    parse_checkpoint_sections, parse_memory_markdown, parse_playbook_sections,
+    parse_skill_markdown,
 };
 use bridge_mcp::{BridgeHooks, CallScope, McpCaller, McpState, MemberScope};
 use bridge_store::SqliteStore;
@@ -116,6 +117,7 @@ async fn seed_run(
 #[derive(Default)]
 struct MemoryTestHooks {
     mutated_calls: Mutex<Vec<(String, String, bool)>>,
+    skill_mutated_calls: Mutex<Vec<Option<String>>>,
     search_hits: Mutex<Option<Vec<MemoryRecallHit>>>,
     similar_hits: Mutex<Option<Vec<MemoryRecallHit>>>,
     effective_memories: Mutex<Option<Vec<ProjectMemory>>>,
@@ -164,6 +166,13 @@ impl BridgeHooks for MemoryTestHooks {
             memory_id.to_string(),
             deleted,
         ));
+    }
+
+    async fn on_skill_mutated(&self, project: Option<&str>) {
+        self.skill_mutated_calls
+            .lock()
+            .unwrap()
+            .push(project.map(ToString::to_string));
     }
 
     async fn find_similar_project_memories(
@@ -3656,4 +3665,583 @@ async fn audit_regressions_mcp_forged_approval_repo_override_shrinking_edits_aut
         .unwrap();
     assert_eq!(dec_after.kind, "decision");
     assert_eq!(dec_after.recall, MemoryRecallMode::Hidden);
+}
+
+#[tokio::test]
+async fn skill_promote_from_playbook_scaffold_round_trip_and_evidence_link() {
+    let store = sqlite_store_with_projects(&["alpha"]).await;
+    let hooks = Arc::new(MemoryTestHooks::default());
+    let state = Arc::new(McpState::with_hooks(
+        Arc::clone(&store) as Arc<dyn BridgeStore>,
+        Arc::clone(&hooks) as Arc<dyn BridgeHooks>,
+    ));
+    let (addr, _handle) =
+        spawn_mcp_server(state, Some(make_caller("builder-bot", AgentRole::Agent)))
+            .await
+            .unwrap();
+    let client = reqwest::Client::new();
+    let base = format!("http://{addr}");
+
+    // Seed a structured playbook via bridge_memory_checkpoint.
+    let (is_err, created) = call_tool(
+        &client,
+        &base,
+        "bridge_memory_checkpoint",
+        json!({
+            "project": "alpha",
+            "workstream": "sqlite-wal-lock",
+            "kind": "playbook",
+            "title": "SQLite WAL Busy Lock Recovery",
+            "symptom": "Integration tests fail intermittently with SQLITE_BUSY during parallel migrations.",
+            "root_cause": "Connections lacked busy_timeout pragma before opening a write transaction.",
+            "diagnostic_steps": [
+                "Inspect PRAGMA busy_timeout on failing connection pool",
+                "Check concurrent writer count in crates/store/src/pool.rs"
+            ],
+            "fix_pattern": "Set PRAGMA busy_timeout = 5000 on every connection initialization.",
+            "regression_tests": ["cargo test -p store wal_busy_retry"],
+            "touched_files": ["crates/store/src/pool.rs"],
+            "concepts": ["sqlite", "locking"],
+            "extra_triggers": ["SQLITE_BUSY", "busy_timeout"]
+        }),
+    )
+    .await
+    .unwrap();
+    assert!(!is_err, "playbook seed failed: {created}");
+    let mem_id = created["memory"]["id"].as_str().unwrap().to_string();
+    let mem_slug = created["memory"]["slug"].as_str().unwrap().to_string();
+    hooks.mutated_calls.lock().unwrap().clear();
+
+    // Promote in scaffold mode (default create_admin_skill = false) with extra_must_not_fire.
+    let (is_err, promoted) = call_tool(
+        &client,
+        &base,
+        "bridge_skill_promote_from_playbook",
+        json!({
+            "project": "alpha",
+            "memory_id": mem_id,
+            "modes": ["build", "review"],
+            "extra_must_not_fire": ["Adjust button hover color in sidebar CSS"]
+        }),
+    )
+    .await
+    .unwrap();
+    assert!(!is_err, "scaffold promote failed: {promoted}");
+    assert_eq!(promoted["mode"], "scaffold");
+    assert!(promoted["skill"].is_null());
+
+    let suggested_path = promoted["suggested_repo_path"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    assert_eq!(suggested_path, ".bridge/skills/sqlite-wal-lock/SKILL.md");
+
+    let markdown = promoted["markdown"].as_str().unwrap();
+    assert!(markdown.contains("schema: bridge-skill/v2"));
+    let parsed = parse_skill_markdown(markdown, Some(&suggested_path))
+        .expect("scaffolded markdown must round-trip through parse_skill_markdown");
+    assert_eq!(parsed.name, "sqlite-wal-lock");
+    assert_eq!(parsed.modes, vec![SkillMode::Build, SkillMode::Review]);
+    assert_eq!(parsed.activation.mode, SkillActivationMode::Triggered);
+    assert!(
+        parsed
+            .triggers
+            .error_patterns
+            .iter()
+            .any(|e| e == "SQLITE_BUSY"),
+        "expected SQLITE_BUSY error pattern: {:?}",
+        parsed.triggers.error_patterns
+    );
+    assert!(
+        parsed.evals.should_fire.len() >= 2,
+        "expected >= 2 positive evals"
+    );
+    assert!(
+        parsed
+            .evals
+            .must_not_fire
+            .iter()
+            .any(|c| c.query.contains("button hover color")),
+        "expected extra_must_not_fire case in parsed evals"
+    );
+    let expected_eval_count = parsed.evals.should_fire.len() + parsed.evals.must_not_fire.len();
+    assert_eq!(
+        promoted["eval_count"].as_u64().unwrap(),
+        expected_eval_count as u64
+    );
+
+    // Source memory was annotated with promoted_skill_path and deduplicated rel="evidence" link.
+    assert_eq!(
+        promoted["memory"]["meta"]["promoted_skill_path"],
+        suggested_path
+    );
+    assert!(
+        promoted["memory"]["meta"]
+            .get("promoted_skill_id")
+            .is_none()
+    );
+    let links = promoted["memory"]["links"].as_array().unwrap();
+    assert_eq!(
+        links
+            .iter()
+            .filter(|l| l["rel"] == "evidence" && l["target"] == suggested_path)
+            .count(),
+        1
+    );
+    let mutations = hooks.mutated_calls.lock().unwrap().clone();
+    assert_eq!(
+        mutations,
+        vec![("alpha".to_string(), mem_id.clone(), false)]
+    );
+
+    // Re-promoting by slug does not duplicate the rel="evidence" link and creates no admin skill.
+    let (is_err, promoted_again) = call_tool(
+        &client,
+        &base,
+        "bridge_skill_promote_from_playbook",
+        json!({
+            "project": "alpha",
+            "slug": mem_slug
+        }),
+    )
+    .await
+    .unwrap();
+    assert!(!is_err, "second promote by slug failed: {promoted_again}");
+    let links_after = promoted_again["memory"]["links"].as_array().unwrap();
+    assert_eq!(
+        links_after
+            .iter()
+            .filter(|l| l["rel"] == "evidence" && l["target"] == suggested_path)
+            .count(),
+        1
+    );
+    assert_eq!(
+        store
+            .list_project_skills(Some("alpha"))
+            .await
+            .unwrap()
+            .len(),
+        0
+    );
+}
+
+#[tokio::test]
+async fn skill_promote_admin_create_and_duplicate_conflict_handling() {
+    let store = sqlite_store_with_projects(&["alpha"]).await;
+    let hooks = Arc::new(MemoryTestHooks::default());
+    let state = Arc::new(McpState::with_hooks(
+        Arc::clone(&store) as Arc<dyn BridgeStore>,
+        Arc::clone(&hooks) as Arc<dyn BridgeHooks>,
+    ));
+    let (addr, _handle) = spawn_mcp_server(state, Some(make_caller("hub-owner", AgentRole::Admin)))
+        .await
+        .unwrap();
+    let client = reqwest::Client::new();
+    let base = format!("http://{addr}");
+
+    let (is_err, created) = call_tool(
+        &client,
+        &base,
+        "bridge_memory_checkpoint",
+        json!({
+            "project": "alpha",
+            "workstream": "tls-cert-chain",
+            "kind": "playbook",
+            "title": "TLS Intermediate Certificate Chain Fix",
+            "symptom": "Webhook handshake fails with ERR_CERT_AUTHORITY_INVALID.",
+            "root_cause": "Reverse proxy served leaf cert without intermediate CA bundle.",
+            "fix_pattern": "Mount fullchain.pem instead of cert.pem in proxy config.",
+            "touched_files": ["deploy/proxy.conf"],
+            "extra_triggers": ["ERR_CERT_AUTHORITY_INVALID", "fullchain"]
+        }),
+    )
+    .await
+    .unwrap();
+    assert!(!is_err, "seed playbook failed: {created}");
+    let mem_id = created["memory"]["id"].as_str().unwrap().to_string();
+
+    // Hub Owner Admin promotes with create_admin_skill = true -> live triggered skill created!
+    let (is_err, promoted) = call_tool(
+        &client,
+        &base,
+        "bridge_skill_promote_from_playbook",
+        json!({
+            "project": "alpha",
+            "memory_id": mem_id,
+            "create_admin_skill": true
+        }),
+    )
+    .await
+    .unwrap();
+    assert!(!is_err, "admin promote failed: {promoted}");
+    assert_eq!(promoted["mode"], "create_admin_skill");
+    let skill_id = promoted["skill"]["id"].as_str().unwrap().to_string();
+    assert_eq!(promoted["skill"]["name"], "tls-cert-chain");
+    assert_eq!(promoted["skill"]["source"], "admin");
+    assert_eq!(promoted["skill"]["enabled"], true);
+    assert_eq!(promoted["skill"]["activation"]["mode"], "triggered");
+    assert_eq!(promoted["skill"]["created_by"], "hub-owner");
+    assert_eq!(promoted["memory"]["meta"]["promoted_skill_id"], skill_id);
+    assert_eq!(
+        promoted["memory"]["meta"]["promoted_skill_path"],
+        ".bridge/skills/tls-cert-chain/SKILL.md"
+    );
+
+    let saved_skills = store.list_project_skills(Some("alpha")).await.unwrap();
+    assert_eq!(saved_skills.len(), 1);
+    assert_eq!(saved_skills[0].id, skill_id);
+    assert_eq!(saved_skills[0].source, SkillSource::Admin);
+    assert_eq!(
+        saved_skills[0].activation.mode,
+        SkillActivationMode::Triggered
+    );
+    assert_eq!(
+        *hooks.skill_mutated_calls.lock().unwrap(),
+        vec![Some("alpha".to_string())],
+        "creating an admin skill via MCP promotion must notify on_skill_mutated"
+    );
+
+    // Repeating create_admin_skill with the same derived name returns clean Conflict hinting skill_name.
+    let (is_err, conflict) = call_tool(
+        &client,
+        &base,
+        "bridge_skill_promote_from_playbook",
+        json!({
+            "project": "alpha",
+            "memory_id": mem_id,
+            "create_admin_skill": true
+        }),
+    )
+    .await
+    .unwrap();
+    assert!(is_err, "duplicate skill name must fail with conflict");
+    assert_eq!(conflict["code"], "conflict");
+    assert!(
+        conflict["error"].as_str().unwrap().contains("skill_name"),
+        "expected conflict hint mentioning skill_name: {conflict}"
+    );
+
+    // Supplying an explicit skill_name override succeeds cleanly.
+    let (is_err, renamed) = call_tool(
+        &client,
+        &base,
+        "bridge_skill_promote_from_playbook",
+        json!({
+            "project": "alpha",
+            "memory_id": mem_id,
+            "skill_name": "tls-cert-chain-v2",
+            "create_admin_skill": true
+        }),
+    )
+    .await
+    .unwrap();
+    assert!(!is_err, "renamed admin promote failed: {renamed}");
+    assert_eq!(renamed["skill"]["name"], "tls-cert-chain-v2");
+    assert_eq!(
+        renamed["suggested_repo_path"],
+        ".bridge/skills/tls-cert-chain-v2/SKILL.md"
+    );
+    assert_eq!(
+        store
+            .list_project_skills(Some("alpha"))
+            .await
+            .unwrap()
+            .len(),
+        2
+    );
+}
+
+#[tokio::test]
+async fn skill_promote_rbac_isolation_hidden_needs_review_and_dispatched_guards() {
+    let store = sqlite_store_with_projects(&["alpha", "beta"]).await;
+    let state = Arc::new(McpState::new(Arc::clone(&store) as Arc<dyn BridgeStore>));
+
+    let playbook = store
+        .create_memory(CreateProjectMemory {
+            project_slug: "alpha".to_string(),
+            slug: Some("playbook-cache-invalidation".to_string()),
+            title: "Build Cache Invalidation Playbook".to_string(),
+            body: "## Symptom\nStale cache entries after schema bump.\n\n## Fix Pattern\nInclude schema version in cache key.".to_string(),
+            recall: MemoryRecallMode::Ambient,
+            kind: "playbook".to_string(),
+            concepts: vec!["cache".to_string()],
+            triggers: vec!["crates/cache/**".to_string()],
+            author_id: "hub-owner".to_string(),
+            confidence: MemoryConfidence::Confirmed,
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+
+    let hidden_other = store
+        .create_memory(CreateProjectMemory {
+            project_slug: "alpha".to_string(),
+            slug: Some("playbook-hidden-secret".to_string()),
+            title: "Hidden Runbook".to_string(),
+            body: "Hidden body.".to_string(),
+            recall: MemoryRecallMode::Hidden,
+            kind: "playbook".to_string(),
+            author_id: "hub-owner".to_string(),
+            confidence: MemoryConfidence::Confirmed,
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+
+    let needs_review = store
+        .create_memory(CreateProjectMemory {
+            project_slug: "alpha".to_string(),
+            slug: Some("playbook-unreviewed".to_string()),
+            title: "Unreviewed Staged Runbook".to_string(),
+            body: "Pending review body.".to_string(),
+            recall: MemoryRecallMode::Hidden,
+            kind: "playbook".to_string(),
+            author_id: "agent-dev".to_string(),
+            confidence: MemoryConfidence::NeedsReview,
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+
+    // 1. Non-admin agent: create_admin_skill=true -> Forbidden; Hidden by other -> Forbidden;
+    //    cross-project -> NotFound; missing id+slug -> InvalidInput.
+    let (agent_addr, _h1) = spawn_mcp_server(
+        Arc::clone(&state),
+        Some(make_caller("agent-dev", AgentRole::Agent)),
+    )
+    .await
+    .unwrap();
+    let client = reqwest::Client::new();
+    let agent_base = format!("http://{agent_addr}");
+
+    let (is_err, err_admin) = call_tool(
+        &client,
+        &agent_base,
+        "bridge_skill_promote_from_playbook",
+        json!({
+            "project": "alpha",
+            "memory_id": playbook.id,
+            "create_admin_skill": true
+        }),
+    )
+    .await
+    .unwrap();
+    assert!(is_err);
+    assert_eq!(err_admin["code"], "forbidden");
+
+    let (is_err, err_hidden) = call_tool(
+        &client,
+        &agent_base,
+        "bridge_skill_promote_from_playbook",
+        json!({
+            "project": "alpha",
+            "memory_id": hidden_other.id
+        }),
+    )
+    .await
+    .unwrap();
+    assert!(is_err);
+    assert_eq!(err_hidden["code"], "forbidden");
+
+    let (is_err, err_cross) = call_tool(
+        &client,
+        &agent_base,
+        "bridge_skill_promote_from_playbook",
+        json!({
+            "project": "beta",
+            "memory_id": playbook.id
+        }),
+    )
+    .await
+    .unwrap();
+    assert!(is_err);
+    assert_eq!(err_cross["code"], "not_found");
+
+    let (is_err, err_missing_ref) = call_tool(
+        &client,
+        &agent_base,
+        "bridge_skill_promote_from_playbook",
+        json!({ "project": "alpha" }),
+    )
+    .await
+    .unwrap();
+    assert!(is_err);
+    assert_eq!(err_missing_ref["code"], "invalid_input");
+
+    // 2. Hub Owner Admin still cannot promote NeedsReview memories.
+    let (admin_addr, _h2) = spawn_mcp_server(
+        Arc::clone(&state),
+        Some(make_caller("hub-owner", AgentRole::Admin)),
+    )
+    .await
+    .unwrap();
+    let admin_base = format!("http://{admin_addr}");
+    let (is_err, err_nr) = call_tool(
+        &client,
+        &admin_base,
+        "bridge_skill_promote_from_playbook",
+        json!({
+            "project": "alpha",
+            "memory_id": needs_review.id
+        }),
+    )
+    .await
+    .unwrap();
+    assert!(is_err);
+    assert_eq!(err_nr["code"], "invalid_input");
+
+    // 3. Contributor member: create_admin_skill=true -> Forbidden (both CLOSED_SWITCHES & handler);
+    //    scaffold on another author's memory succeeds without mutating that memory;
+    //    Viewer member -> Forbidden.
+    let contributor = McpCaller::new("member-contrib", AgentRole::Agent).with_member(MemberScope {
+        member_id: "mem-contrib".to_string(),
+        display_name: "Contributor".to_string(),
+        roles: BTreeMap::from([("alpha".to_string(), MemberRole::Contributor)]),
+    });
+    let (contrib_addr, _h3) = spawn_mcp_server(Arc::clone(&state), Some(contributor))
+        .await
+        .unwrap();
+    let contrib_base = format!("http://{contrib_addr}");
+
+    let (is_err, member_admin_err) = call_tool(
+        &client,
+        &contrib_base,
+        "bridge_skill_promote_from_playbook",
+        json!({
+            "project": "alpha",
+            "memory_id": playbook.id,
+            "create_admin_skill": true
+        }),
+    )
+    .await
+    .unwrap();
+    assert!(is_err);
+    assert_eq!(member_admin_err["code"], "forbidden");
+
+    let (is_err, member_scaffold) = call_tool(
+        &client,
+        &contrib_base,
+        "bridge_skill_promote_from_playbook",
+        json!({
+            "project": "alpha",
+            "memory_id": playbook.id
+        }),
+    )
+    .await
+    .unwrap();
+    assert!(
+        !is_err,
+        "contributor scaffold should succeed: {member_scaffold}"
+    );
+    assert_eq!(member_scaffold["mode"], "scaffold");
+    // Member cannot mutate another author's memory, so meta/links remain untouched.
+    assert!(
+        member_scaffold["memory"]["meta"]
+            .get("promoted_skill_path")
+            .is_none()
+    );
+    let unchanged = store.get_memory(&playbook.id).await.unwrap().unwrap();
+    assert_eq!(unchanged.links.len(), 0);
+
+    let viewer = McpCaller::new("member-viewer", AgentRole::Agent).with_member(MemberScope {
+        member_id: "mem-viewer".to_string(),
+        display_name: "Viewer".to_string(),
+        roles: BTreeMap::from([("alpha".to_string(), MemberRole::Viewer)]),
+    });
+    let (viewer_addr, _h4) = spawn_mcp_server(Arc::clone(&state), Some(viewer))
+        .await
+        .unwrap();
+    let (is_err, viewer_err) = call_tool(
+        &client,
+        &format!("http://{viewer_addr}"),
+        "bridge_skill_promote_from_playbook",
+        json!({
+            "project": "alpha",
+            "memory_id": playbook.id
+        }),
+    )
+    .await
+    .unwrap();
+    assert!(is_err);
+    assert_eq!(viewer_err["code"], "forbidden");
+
+    // 4. Dispatched sessions: ReadReviewReply refused; Discord untrusted WorktreeEdit refused;
+    //    trusted WorktreeEdit infers project when omitted and succeeds in scaffold mode,
+    //    while rejecting create_admin_skill=true!
+    let trusted_run_id = seed_run(
+        &store,
+        "alpha",
+        "agent-dev",
+        "channel:general",
+        MessageSource::Web,
+        "hub-owner",
+        Some(AgentRole::Admin),
+    )
+    .await;
+    let discord_run_id = seed_run(
+        &store,
+        "alpha",
+        "agent-dev",
+        "channel:alerts",
+        MessageSource::Discord,
+        "discord-user",
+        None,
+    )
+    .await;
+
+    let read_only_dispatched = dispatched_client("read_review_reply", Some(&trusted_run_id));
+    let (is_err, rrr_err) = call_tool(
+        &read_only_dispatched,
+        &agent_base,
+        "bridge_skill_promote_from_playbook",
+        json!({ "project": "alpha", "memory_id": playbook.id }),
+    )
+    .await
+    .unwrap();
+    assert!(is_err);
+    assert_eq!(rrr_err["code"], "forbidden");
+
+    let discord_dispatched = dispatched_client("worktree_edit", Some(&discord_run_id));
+    let (is_err, disc_err) = call_tool(
+        &discord_dispatched,
+        &agent_base,
+        "bridge_skill_promote_from_playbook",
+        json!({ "project": "alpha", "memory_id": playbook.id }),
+    )
+    .await
+    .unwrap();
+    assert!(is_err);
+    assert_eq!(disc_err["code"], "forbidden");
+
+    let trusted_dispatched = dispatched_client("worktree_edit", Some(&trusted_run_id));
+    let (is_err, disp_admin_err) = call_tool(
+        &trusted_dispatched,
+        &agent_base,
+        "bridge_skill_promote_from_playbook",
+        json!({ "memory_id": playbook.id, "create_admin_skill": true }),
+    )
+    .await
+    .unwrap();
+    assert!(is_err);
+    assert_eq!(disp_admin_err["code"], "forbidden");
+
+    // Project inferred from trusted WorktreeEdit run when omitted!
+    let (is_err, disp_ok) = call_tool(
+        &trusted_dispatched,
+        &agent_base,
+        "bridge_skill_promote_from_playbook",
+        json!({ "memory_id": playbook.id }),
+    )
+    .await
+    .unwrap();
+    assert!(!is_err, "trusted WorktreeEdit promote failed: {disp_ok}");
+    assert_eq!(disp_ok["mode"], "scaffold");
+    assert_eq!(
+        store
+            .list_project_skills(Some("alpha"))
+            .await
+            .unwrap()
+            .len(),
+        0
+    );
 }

@@ -97,7 +97,17 @@ pub const ROUTE_ACCESS: &[(Method, &str, MemberAccess)] = &[
     (Method::POST, "/api/skills/global", OwnerOnly),
     (Method::PATCH, "/api/projects/{slug}/skills/{skill_id}/override", OwnerOnly),
     (Method::POST, "/api/projects/{slug}/skills/test-triggers", Project(Named, Viewer)),
+    (Method::POST, "/api/projects/{slug}/skills/eval", Project(Named, Viewer)),
     (Method::POST, "/api/projects/{slug}/skills/reindex", OwnerOnly),
+    // External pinned-git skill registries: listing is readable by authenticated callers / project
+    // viewers; registering, editing, syncing (runs git fetch), and deleting stay with the hub owner.
+    (Method::GET, "/api/skills/registries/global", MemberProjects(Viewer)),
+    (Method::POST, "/api/skills/registries/global", OwnerOnly),
+    (Method::GET, "/api/projects/{slug}/skills/registries", Project(Named, Viewer)),
+    (Method::POST, "/api/projects/{slug}/skills/registries", OwnerOnly),
+    (Method::PATCH, "/api/skills/registries/{id}", OwnerOnly),
+    (Method::DELETE, "/api/skills/registries/{id}", OwnerOnly),
+    (Method::POST, "/api/skills/registries/{id}/sync", OwnerOnly),
 
     // Project memory. Reading, exporting non-hidden entries, and read-only recall testing are open
     // to project viewers; creating or editing own non-pinned memories is open to contributors;
@@ -114,6 +124,7 @@ pub const ROUTE_ACCESS: &[(Method, &str, MemberAccess)] = &[
     (Method::POST, "/api/projects/{slug}/memories/reindex", OwnerOnly),
     (Method::GET, "/api/projects/{slug}/memories/export", Project(Named, Viewer)),
     (Method::POST, "/api/projects/{slug}/memories/import", OwnerOnly),
+    (Method::POST, "/api/projects/{slug}/memories/{memory_id}/promote-to-skill", OwnerOnly),
 
     // Context lifecycle hooks. Read-only pre-turn simulation and hook setting inspection are open
     // to project viewers (telemetry writes require Contributor+); post-turn and session events are
@@ -528,6 +539,8 @@ mod tests {
             [
                 // Read-only skill trigger tester simulation for project viewers.
                 "/api/projects/{slug}/skills/test-triggers",
+                // Read-only skill eval runner simulation for project viewers.
+                "/api/projects/{slug}/skills/eval",
                 // Read-only recall simulator query for project viewers (telemetry writes require Contributor+).
                 "/api/projects/{slug}/memories/recall",
                 // Read-only pre-turn context hook simulator for project viewers (telemetry writes require Contributor+).

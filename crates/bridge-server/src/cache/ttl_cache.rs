@@ -627,6 +627,31 @@ where
         guard.remove_entry(project_slug, key).is_some()
     }
 
+    /// Removes every entry in `project_slug` whose key starts with `key_prefix` from RAM,
+    /// returning the number of removed entries without disturbing sibling keys in the partition.
+    pub fn remove_by_prefix(&self, project_slug: &str, key_prefix: &str) -> usize {
+        let mut guard = self.state.write().unwrap_or_else(PoisonError::into_inner);
+        let matching_keys: Vec<String> =
+            guard
+                .partitions
+                .get(project_slug)
+                .map_or_default(|partition| {
+                    partition
+                        .entries
+                        .keys()
+                        .filter(|k| k.starts_with(key_prefix))
+                        .cloned()
+                        .collect()
+                });
+        let mut removed = 0_usize;
+        for key in matching_keys {
+            if guard.remove_entry(project_slug, &key).is_some() {
+                removed += 1;
+            }
+        }
+        removed
+    }
+
     /// Clears `project_slug`'s RAM partition and advances its invalidation epoch so in-flight
     /// loads started before this call cannot commit stale values.
     pub fn invalidate_project(&self, project_slug: &str) {

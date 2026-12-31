@@ -105,6 +105,8 @@ const CLOSED_TEXT_KEYS: &[&str] = &[
 const CLOSED_SWITCHES: &[&str] = &[
     // Starts autonomous work queue handouts and stall wakeups for a milestone.
     "auto_drive",
+    // Creates a hub admin-managed triggered project skill directly (hub owner/admin only).
+    "create_admin_skill",
     // Hides the item from later edits, as a mirrored external task does.
     "external_readonly",
     // Takes over a claim or lock that someone else holds.

@@ -6436,6 +6436,10 @@ Concepts: builds, caching, release";
     assert!(edit_prompt.contains("`diagnostic_steps`"));
     assert!(edit_prompt.contains("`fix_pattern`"));
     assert!(edit_prompt.contains("`regression_tests`"));
+    assert!(edit_prompt.contains("bridge_skill_promote_from_playbook"));
+    assert!(edit_prompt.contains(".bridge/skills/<slug>/SKILL.md"));
+    assert!(edit_prompt.contains("YAML triggers"));
+    assert!(edit_prompt.contains("starter eval tests"));
     assert!(edit_prompt.contains("NEVER store secrets"));
 
     // Memory section sits strictly after [PROJECT SKILLS] and before [NEW MESSAGES REQUIRING RESPONSE].
@@ -6492,6 +6496,8 @@ Concepts: builds, caching, release";
     assert!(!ro_prompt.contains("bridge_memory_checkpoint"));
     assert!(!ro_prompt.contains("bridge_memory_update"));
     assert!(!ro_prompt.contains("bridge_memory_forget"));
+    assert!(!ro_prompt.contains("bridge_skill_promote_from_playbook"));
+    assert!(!ro_prompt.contains(".bridge/skills/<slug>/SKILL.md"));
 }
 
 #[test]
@@ -6512,6 +6518,7 @@ fn project_memory_mcp_tool_allowlists_separate_read_from_write() {
         "mcp__bridge__bridge_memory_update",
         "mcp__bridge__bridge_memory_forget",
         "mcp__bridge__bridge_memory_checkpoint",
+        "mcp__bridge__bridge_skill_promote_from_playbook",
     ];
 
     for tool in READ_ONLY_MEMORY_TOOLS {
@@ -6584,6 +6591,16 @@ allowed_tools = ["Read", "mcp__bridge__bridge_memory_checkpoint"]
 "#;
     assert!(DispatchConfig::from_toml_str(bad_ro_checkpoint).is_err());
 
+    let bad_ro_promote = r#"
+enabled = true
+[[agents]]
+agent_id = "worker-ro"
+runtime = "claude"
+permission_profile = "read_review_reply"
+allowed_tools = ["Read", "mcp__bridge__bridge_skill_promote_from_playbook"]
+"#;
+    assert!(DispatchConfig::from_toml_str(bad_ro_promote).is_err());
+
     let ok_ro = r#"
 enabled = true
 [[agents]]
@@ -6609,16 +6626,47 @@ allowed_tools = [
   "mcp__bridge__bridge_memory_update",
   "mcp__bridge__bridge_memory_forget",
   "mcp__bridge__bridge_memory_checkpoint",
+  "mcp__bridge__bridge_skill_promote_from_playbook",
 ]
 "#;
     let parsed_edit = DispatchConfig::from_toml_str(ok_edit).expect("worktree_edit config valid");
     let edit_tools =
         parsed_edit.agents[0].effective_allowed_tools_for_profile(PermissionProfile::WorktreeEdit);
     assert!(edit_tools.contains(&"mcp__bridge__bridge_memory_checkpoint".to_string()));
+    assert!(edit_tools.contains(&"mcp__bridge__bridge_skill_promote_from_playbook".to_string()));
     let downgraded_tools = parsed_edit.agents[0]
         .effective_allowed_tools_for_profile(PermissionProfile::ReadReviewReply);
     assert!(!downgraded_tools.contains(&"mcp__bridge__bridge_memory_checkpoint".to_string()));
     assert!(!downgraded_tools.contains(&"mcp__bridge__bridge_memory_remember".to_string()));
+    assert!(
+        !downgraded_tools.contains(&"mcp__bridge__bridge_skill_promote_from_playbook".to_string())
+    );
+
+    let default_edit = r#"
+enabled = true
+[[agents]]
+agent_id = "worker-default-edit"
+runtime = "claude"
+permission_profile = "worktree_edit"
+"#;
+    let parsed_default =
+        DispatchConfig::from_toml_str(default_edit).expect("default worktree_edit valid");
+    let project_edit_tools = parsed_default.agents[0].effective_allowed_tools_for_project(
+        PermissionProfile::WorktreeEdit,
+        &[],
+        &[],
+    );
+    assert!(
+        project_edit_tools.contains(&"mcp__bridge__bridge_skill_promote_from_playbook".to_string())
+    );
+    let project_ro_tools = parsed_default.agents[0].effective_allowed_tools_for_project(
+        PermissionProfile::ReadReviewReply,
+        &[],
+        &[],
+    );
+    assert!(
+        !project_ro_tools.contains(&"mcp__bridge__bridge_skill_promote_from_playbook".to_string())
+    );
 }
 
 async fn read_http_request(sock: &mut tokio::net::TcpStream) -> String {

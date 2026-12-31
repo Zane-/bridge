@@ -22,6 +22,7 @@ import type {
   ConfigSnippetsResponse,
   CreateAutopilotRuleInput,
   CreateCallProposalInput,
+  CreateExternalSkillRegistryInput,
   CreateGithubRepoProjectInput,
   CreateGithubRepoProjectResponse,
   CreateMilestoneInput,
@@ -98,13 +99,20 @@ import type {
   ProjectMemory,
   ProjectMemorySettings,
   GlobalSkillsResponse,
+  ExternalSkillRegistriesResponse,
+  ExternalSkillRegistry,
   ProjectSkill,
+  ProjectSkillEvalReport,
   ProjectSkillOverride,
   ProjectSkillOverrideInput,
   ProjectSkillsResponse,
+  PromotePlaybookToSkillInput,
+  PromotePlaybookToSkillResponse,
+  RunProjectSkillEvalsInput,
   SkillReindexResponse,
   SkillTriggerTestInput,
   SkillTriggerTestResponse,
+  SyncExternalSkillRegistryResponse,
   RedactedPushDevice,
   ReleasesResponse,
   ResolvePinnedBudgetOverflowInput,
@@ -132,6 +140,7 @@ import type {
   UpdateProjectMemoryInput,
   UpdateProjectMemorySettingsInput,
   UpdateProjectSkillInput,
+  UpdateExternalSkillRegistryInput,
   TaskSyncStatus,
   ThreadDetailResponse,
   ThreadFollow,
@@ -1109,6 +1118,70 @@ export function createBridgeApi(config: ApiClientConfig) {
         'POST',
         `/api/projects/${encodeURIComponent(slug)}/skills/reindex`,
         {},
+        { signal: opts?.signal },
+      ),
+
+    runProjectSkillEvals: (
+      slug: string,
+      payload?: RunProjectSkillEvalsInput,
+      opts?: { signal?: AbortSignal },
+    ) =>
+      request<ProjectSkillEvalReport>(
+        'POST',
+        `/api/projects/${encodeURIComponent(slug)}/skills/eval`,
+        payload ?? {},
+        { signal: opts?.signal, timeoutMs: 30_000 },
+      ),
+
+    listProjectSkillRegistries: (slug: string, opts?: { signal?: AbortSignal }) =>
+      request<ExternalSkillRegistriesResponse>(
+        'GET',
+        `/api/projects/${encodeURIComponent(slug)}/skills/registries`,
+        undefined,
+        { signal: opts?.signal },
+      ),
+
+    createProjectSkillRegistry: (slug: string, payload: CreateExternalSkillRegistryInput) =>
+      request<ExternalSkillRegistry>(
+        'POST',
+        `/api/projects/${encodeURIComponent(slug)}/skills/registries`,
+        payload,
+      ),
+
+    createGlobalSkillRegistry: (payload: CreateExternalSkillRegistryInput) =>
+      request<ExternalSkillRegistry>('POST', '/api/skills/registries/global', payload),
+
+    updateSkillRegistry: (id: string, patch: UpdateExternalSkillRegistryInput) =>
+      request<ExternalSkillRegistry>(
+        'PATCH',
+        `/api/skills/registries/${encodeURIComponent(id)}`,
+        patch,
+      ),
+
+    deleteSkillRegistry: (id: string) =>
+      request<{ deleted: boolean }>(
+        'DELETE',
+        `/api/skills/registries/${encodeURIComponent(id)}`,
+      ),
+
+    syncSkillRegistry: (id: string, opts?: { signal?: AbortSignal }) =>
+      request<SyncExternalSkillRegistryResponse>(
+        'POST',
+        `/api/skills/registries/${encodeURIComponent(id)}/sync`,
+        {},
+        { signal: opts?.signal, timeoutMs: 60_000 },
+      ),
+
+    promotePlaybookToSkill: (
+      slug: string,
+      memoryId: string,
+      payload: PromotePlaybookToSkillInput,
+      opts?: { signal?: AbortSignal },
+    ) =>
+      request<PromotePlaybookToSkillResponse>(
+        'POST',
+        `/api/projects/${encodeURIComponent(slug)}/memories/${encodeURIComponent(memoryId)}/promote-to-skill`,
+        payload,
         { signal: opts?.signal },
       ),
 

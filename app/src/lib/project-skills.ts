@@ -1,7 +1,12 @@
 import type { ProjectSkill, SkillSource } from '@/types/bridge';
 
-/** Same-name precedence inside one project: project admin > repo > Hub global. */
-const PRECEDENCE: Record<SkillSource, number> = { admin: 3, repo: 2, hub_global: 1 };
+/** Same-name precedence inside one project: project admin > repo > Hub global > external registry. */
+const PRECEDENCE: Record<SkillSource, number> = {
+  admin: 4,
+  repo: 3,
+  hub_global: 2,
+  external_registry: 1,
+};
 
 /**
  * Counts effective enabled and total skills after same-name override resolution,

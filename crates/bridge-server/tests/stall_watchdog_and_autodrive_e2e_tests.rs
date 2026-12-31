@@ -4155,3 +4155,289 @@ daily_turn_cap = 20
     );
     Ok(())
 }
+
+#[tokio::test]
+async fn ac_open_on_merge_pr_task_ref_not_reclaimed_not_handed_out_and_surfaces_in_needs_you()
+-> Result<()> {
+    let server = TestServer::spawn(AuthConfig::default(), vec![]).await?;
+    seed_project(&server, "alpha", Some("acme/alpha")).await?;
+    register_agent(&server, "ada", "claude-sonnet-4").await?;
+    let cfg = dispatch_config_for_alpha(true);
+
+    let ms_merged = server
+        .store
+        .create_milestone(CreateMilestone {
+            project_slug: "alpha".to_string(),
+            title: "Merged PR Ref Human Checks".to_string(),
+            description: String::new(),
+            status: Some(MilestoneStatus::Active),
+            target_date: None,
+            sort_order: Some(1),
+            auto_drive: true,
+            created_by: "owner".to_string(),
+        })
+        .await?;
+
+    // Merged PR #320 referenced only via pr_task_refs by an unassigned in_progress task with
+    // pr_number = None and unchecked acceptance criteria.
+    let mut pr320 = new_item("alpha", "Merged PR #320", ItemKind::Pr);
+    pr320.status = Some(ItemStatus::Merged);
+    pr320.pr_number = Some(320);
+    pr320.from_github_sync = true;
+    server.store.create_item(pr320).await?;
+
+    let mut wip_in = new_item("alpha", "Subtask awaiting manual check", ItemKind::Task);
+    wip_in.status = Some(ItemStatus::InProgress);
+    wip_in.milestone_id = Some(ms_merged.id.clone());
+    wip_in.acceptance_criteria = vec![AcceptanceCriterion {
+        id: "ac-qa-wip".to_string(),
+        text: "Verify on device".to_string(),
+        done: false,
+        proof: None,
+    }];
+    let wip_item = server.store.create_item(wip_in).await?;
+    server
+        .store
+        .record_pr_task_refs("alpha", 320, std::slice::from_ref(&wip_item.id))
+        .await?;
+    server
+        .store
+        .post_message(PostMessage {
+            project_slug: "alpha".to_string(),
+            channel: format!("item:{}", wip_item.id),
+            author_id: SYSTEM_AUTHOR_ID.to_string(),
+            author_display: Some("Bridge".to_string()),
+            author_role: Some(AgentRole::Agent),
+            body: "[Open ACs Remaining] PR #320 merged.".to_string(),
+            mentions: vec![],
+            source: MessageSource::System,
+            external_ref: Some(ac_open_on_merge_pr_external_ref(&wip_item.id, 320)),
+        })
+        .await?;
+
+    // Ready task with pr_number = None, unchecked ACs, and a merged :pr: ref must not be handed out.
+    let mut pr321 = new_item("alpha", "Merged PR #321", ItemKind::Pr);
+    pr321.status = Some(ItemStatus::Merged);
+    pr321.pr_number = Some(321);
+    pr321.from_github_sync = true;
+    server.store.create_item(pr321).await?;
+
+    let mut ready_in = new_item("alpha", "Ready task awaiting manual check", ItemKind::Task);
+    ready_in.status = Some(ItemStatus::Ready);
+    ready_in.milestone_id = Some(ms_merged.id.clone());
+    ready_in.acceptance_criteria = vec![AcceptanceCriterion {
+        id: "ac-qa-ready".to_string(),
+        text: "Confirm production behavior".to_string(),
+        done: false,
+        proof: None,
+    }];
+    let ready_item = server.store.create_item(ready_in).await?;
+    server
+        .store
+        .record_pr_task_refs("alpha", 321, std::slice::from_ref(&ready_item.id))
+        .await?;
+    server
+        .store
+        .post_message(PostMessage {
+            project_slug: "alpha".to_string(),
+            channel: format!("item:{}", ready_item.id),
+            author_id: SYSTEM_AUTHOR_ID.to_string(),
+            author_display: Some("Bridge".to_string()),
+            author_role: Some(AgentRole::Agent),
+            body: "[Open ACs Remaining] PR #321 merged.".to_string(),
+            mentions: vec![],
+            source: MessageSource::System,
+            external_ref: Some(ac_open_on_merge_pr_external_ref(&ready_item.id, 321)),
+        })
+        .await?;
+
+    // Negative control: milestone with a merged :pr: ref (#322) PLUS a newer open PR ref (#323)
+    // must stay un-handed-out AND suppress Needs You until #323 merges.
+    let ms_followup = server
+        .store
+        .create_milestone(CreateMilestone {
+            project_slug: "alpha".to_string(),
+            title: "Follow-up PR Ref Active".to_string(),
+            description: String::new(),
+            status: Some(MilestoneStatus::Active),
+            target_date: None,
+            sort_order: Some(2),
+            auto_drive: true,
+            created_by: "owner".to_string(),
+        })
+        .await?;
+    let mut pr322 = new_item("alpha", "Merged PR #322", ItemKind::Pr);
+    pr322.status = Some(ItemStatus::Merged);
+    pr322.pr_number = Some(322);
+    pr322.from_github_sync = true;
+    server.store.create_item(pr322).await?;
+    let mut pr323_in = new_item("alpha", "Open follow-up PR #323", ItemKind::Pr);
+    pr323_in.status = Some(ItemStatus::InReview);
+    pr323_in.pr_number = Some(323);
+    pr323_in.from_github_sync = true;
+    let pr323 = server.store.create_item(pr323_in).await?;
+
+    let mut followup_in = new_item("alpha", "Task with merged and open PR refs", ItemKind::Task);
+    followup_in.status = Some(ItemStatus::InProgress);
+    followup_in.milestone_id = Some(ms_followup.id.clone());
+    followup_in.acceptance_criteria = vec![AcceptanceCriterion {
+        id: "ac-qa-followup".to_string(),
+        text: "Final QA after follow-up".to_string(),
+        done: false,
+        proof: None,
+    }];
+    let followup_item = server.store.create_item(followup_in).await?;
+    server
+        .store
+        .record_pr_task_refs("alpha", 322, std::slice::from_ref(&followup_item.id))
+        .await?;
+    server
+        .store
+        .record_pr_task_refs("alpha", 323, std::slice::from_ref(&followup_item.id))
+        .await?;
+    server
+        .store
+        .post_message(PostMessage {
+            project_slug: "alpha".to_string(),
+            channel: format!("item:{}", followup_item.id),
+            author_id: SYSTEM_AUTHOR_ID.to_string(),
+            author_display: Some("Bridge".to_string()),
+            author_role: Some(AgentRole::Agent),
+            body: "[Open ACs Remaining] PR #322 merged.".to_string(),
+            mentions: vec![],
+            source: MessageSource::System,
+            external_ref: Some(ac_open_on_merge_pr_external_ref(&followup_item.id, 322)),
+        })
+        .await?;
+
+    assert_eq!(
+        run_queue_pass(server.store.as_ref(), Some(&cfg), Timestamp::now()).await?,
+        0,
+        "tasks kept open via ac-open-on-merge :pr: refs must never be handed out"
+    );
+    let wip_after = server.store.get_item(&wip_item.id).await?.unwrap();
+    let ready_after = server.store.get_item(&ready_item.id).await?.unwrap();
+    assert_eq!(wip_after.status, ItemStatus::InProgress);
+    assert!(wip_after.assignee_id.is_none());
+    assert_eq!(ready_after.status, ItemStatus::Ready);
+    assert!(ready_after.assignee_id.is_none());
+
+    let cards = server
+        .store
+        .list_approvals_with_kind(
+            ApprovalFilter {
+                project_slug: Some("alpha".to_string()),
+                state: Some(ApprovalState::Pending),
+                ..ApprovalFilter::default()
+            },
+            Some(ApprovalKind::Decision),
+        )
+        .await?;
+    assert_eq!(
+        cards.len(),
+        1,
+        "only ms_merged should raise Needs You while #323 is open: {cards:?}"
+    );
+    assert_eq!(cards[0].target, format!("milestone:{}", ms_merged.id));
+    assert!(cards[0].details.contains(&wip_item.title));
+    assert!(cards[0].details.contains(&ready_item.title));
+    assert!(
+        cards[0]
+            .details
+            .contains("(PR merged — unchecked acceptance criteria)")
+    );
+
+    // Once follow-up PR #323 merges, ms_followup raises Needs You too.
+    server
+        .store
+        .update_item(
+            &pr323.id,
+            UpdateItem {
+                status: Some(ItemStatus::Merged),
+                from_github_sync: true,
+                ..UpdateItem::default()
+            },
+        )
+        .await?;
+    assert_eq!(
+        run_queue_pass(server.store.as_ref(), Some(&cfg), Timestamp::now()).await?,
+        0
+    );
+    let cards_after = server
+        .store
+        .list_approvals_with_kind(
+            ApprovalFilter {
+                project_slug: Some("alpha".to_string()),
+                state: Some(ApprovalState::Pending),
+                ..ApprovalFilter::default()
+            },
+            Some(ApprovalKind::Decision),
+        )
+        .await?;
+    assert!(
+        cards_after
+            .iter()
+            .any(|c| c.target == format!("milestone:{}", ms_followup.id)),
+        "expected Needs You card for ms_followup after #323 merged: {cards_after:?}"
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn blocked_task_with_open_pr_ref_still_raises_needs_you() -> Result<()> {
+    let server = TestServer::spawn(AuthConfig::default(), vec![]).await?;
+    seed_project(&server, "alpha", Some("acme/alpha")).await?;
+    register_agent(&server, "ada", "claude-sonnet-4").await?;
+    let cfg = dispatch_config_for_alpha(true);
+
+    let ms = server
+        .store
+        .create_milestone(CreateMilestone {
+            project_slug: "alpha".to_string(),
+            title: "Blocked Task With Draft PR Ref".to_string(),
+            description: String::new(),
+            status: Some(MilestoneStatus::Active),
+            target_date: None,
+            sort_order: Some(1),
+            auto_drive: true,
+            created_by: "owner".to_string(),
+        })
+        .await?;
+
+    let mut blocked_in = new_item("alpha", "Blocked device check", ItemKind::Task);
+    blocked_in.external_id = Some("dev-1".to_string());
+    blocked_in.status = Some(ItemStatus::Blocked);
+    blocked_in.milestone_id = Some(ms.id.clone());
+    let blocked = server.store.create_item(blocked_in).await?;
+
+    let mut draft_pr_in = new_item("alpha", "Open draft PR #330", ItemKind::Pr);
+    draft_pr_in.status = Some(ItemStatus::InReview);
+    draft_pr_in.is_draft = true;
+    draft_pr_in.pr_number = Some(330);
+    draft_pr_in.from_github_sync = true;
+    server.store.create_item(draft_pr_in).await?;
+    server
+        .store
+        .record_pr_task_refs("alpha", 330, std::slice::from_ref(&blocked.id))
+        .await?;
+
+    assert_eq!(
+        run_queue_pass(server.store.as_ref(), Some(&cfg), Timestamp::now()).await?,
+        0
+    );
+    let cards = server
+        .store
+        .list_approvals_with_kind(
+            ApprovalFilter {
+                project_slug: Some("alpha".to_string()),
+                state: Some(ApprovalState::Pending),
+                ..ApprovalFilter::default()
+            },
+            Some(ApprovalKind::Decision),
+        )
+        .await?;
+    assert_eq!(cards.len(), 1, "expected Needs You card: {cards:?}");
+    assert_eq!(cards[0].target, format!("milestone:{}", ms.id));
+    assert!(cards[0].details.contains("dev-1"));
+    Ok(())
+}

@@ -92,7 +92,7 @@ struct MergedItemFlags<'a> {
 async fn classify_merged_items<'a>(
     store: &dyn BridgeStore,
     milestone_items: &[&'a WorkItem],
-    all_items: &'a [WorkItem],
+    ctx: &ProjectHumanCheckContext<'a>,
 ) -> BridgeResult<MergedItemFlags<'a>> {
     let mut open_acs_ids = BTreeSet::new();
     let mut finished_pr_item_ids = BTreeSet::new();
@@ -103,7 +103,7 @@ async fn classify_merged_items<'a>(
             continue;
         }
         let awaiting_human_acs = has_unchecked_acceptance_criteria(item)
-            && !has_open_subtask(&item.id, all_items)
+            && !has_open_subtask(&item.id, ctx.all_items)
             && !item_has_assignee(item);
         if let Some(pr_number) = item.pr_number.filter(|&n| n > 0) {
             let marker = ac_open_on_merge_pr_external_ref(&item.id, pr_number);
@@ -117,16 +117,18 @@ async fn classify_merged_items<'a>(
                 }
             }
         } else if awaiting_human_acs {
-            let marker = ac_open_on_merge_children_external_ref(&item.id);
-            if store
-                .message_exists_by_external_ref(MessageSource::System, &marker)
-                .await?
-            {
+            let has_children_marker = store
+                .message_exists_by_external_ref(
+                    MessageSource::System,
+                    &ac_open_on_merge_children_external_ref(&item.id),
+                )
+                .await?;
+            if has_children_marker || ctx.ac_open_pr_ref_item_ids.contains(&item.id) {
                 open_acs_ids.insert(item.id.as_str());
             }
         }
     }
-    for sub in all_items {
+    for sub in ctx.all_items {
         if sub.archived_at.is_some()
             || sub.kind == ItemKind::Pr
             || matches!(sub.status, ItemStatus::Merged | ItemStatus::Closed)
@@ -166,8 +168,10 @@ fn item_is_active_automated_work(
 ) -> bool {
     if ctx.open_handout_item_ids.contains(item.id.as_str())
         || ctx.busy_scopes.contains(&format!("item:{}", item.id))
-        || ctx.open_pr_ref_item_ids.contains(&item.id)
     {
+        return true;
+    }
+    if item.status != ItemStatus::Blocked && ctx.open_pr_ref_item_ids.contains(&item.id) {
         return true;
     }
     if merged.open_acs_ids.contains(item.id.as_str()) {
@@ -394,6 +398,7 @@ struct ProjectHumanCheckContext<'a> {
     open_handout_item_ids: &'a BTreeSet<&'a str>,
     busy_scopes: &'a BTreeSet<String>,
     open_pr_ref_item_ids: &'a BTreeSet<String>,
+    ac_open_pr_ref_item_ids: &'a BTreeSet<String>,
 }
 
 async fn evaluate_milestone_human_check(
@@ -414,7 +419,7 @@ async fn evaluate_milestone_human_check(
     if milestone_open.is_empty() {
         return Ok(false);
     }
-    let merged = classify_merged_items(store, &milestone_open, ctx.all_items).await?;
+    let merged = classify_merged_items(store, &milestone_open, ctx).await?;
     if has_active_automated_work(&milestone_open, ctx, &merged) {
         return Ok(false);
     }
@@ -529,6 +534,9 @@ pub(crate) async fn maybe_raise_milestone_human_check_cards(
         .map(|run| run.scope_key)
         .collect();
     let open_pr_ref_item_ids = store.list_items_with_open_pr_refs(project_slug).await?;
+    let ac_open_pr_ref_item_ids = store
+        .list_items_with_ac_open_on_merge_pr_ref(project_slug)
+        .await?;
     let mut existing_cards = store
         .list_approvals_with_kind(
             ApprovalFilter {
@@ -547,6 +555,7 @@ pub(crate) async fn maybe_raise_milestone_human_check_cards(
         open_handout_item_ids: &open_handout_item_ids,
         busy_scopes: &busy_scopes,
         open_pr_ref_item_ids: &open_pr_ref_item_ids,
+        ac_open_pr_ref_item_ids: &ac_open_pr_ref_item_ids,
     };
     let mut created_count = 0;
     for milestone in active_milestones {

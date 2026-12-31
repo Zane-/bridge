@@ -357,23 +357,37 @@ pub(crate) fn list_handouts(
         .collect()
 }
 
-/// Returns `true` when `item` is a non-PR parent task whose children already resolved while
-/// acceptance criteria remain unchecked (`ac-open-on-merge:<id>:children`), so auto-drive must
-/// leave it for human verification rather than reclaiming or re-handing it out.
-fn is_kept_open_for_children_acs(conn: &Connection, item: &WorkItem) -> BridgeResult<bool> {
+/// Returns `true` when `item` is a non-PR task kept open after its children resolved
+/// (`ac-open-on-merge:<id>:children`) or after a referenced PR merged
+/// (`ac-open-on-merge:<id>:pr:<n>` for any `pr_task_refs` entry) while acceptance criteria remain
+/// unchecked, so auto-drive must leave it for human verification rather than reclaiming or
+/// re-handing it out.
+fn is_kept_open_for_acs(conn: &Connection, item: &WorkItem) -> BridgeResult<bool> {
     if item.kind == ItemKind::Pr || !has_unchecked_acceptance_criteria(item) {
         return Ok(false);
     }
-    let marker = ac_open_on_merge_children_external_ref(&item.id);
+    let children_marker = ac_open_on_merge_children_external_ref(&item.id);
     conn.query_row(
         "SELECT EXISTS(
              SELECT 1 FROM messages
              WHERE source = 'system' AND external_ref = ?1
+         ) OR EXISTS(
+             SELECT 1 FROM pr_task_refs r
+             JOIN messages m
+               ON m.source = 'system'
+              AND m.external_ref = ?2 || r.item_id || ':pr:' || r.pr_number
+             WHERE r.item_id = ?3
+               AND LOWER(r.project_slug) = LOWER(?4)
          )",
-        params![marker],
+        params![
+            children_marker,
+            AC_OPEN_ON_MERGE_EXTERNAL_REF_PREFIX,
+            item.id,
+            item.project_slug
+        ],
         |row| row.get(0),
     )
-    .map_err(|err| map_sqlite_err("check ac-open-on-merge children marker", &err))
+    .map_err(|err| map_sqlite_err("check ac-open-on-merge marker", &err))
 }
 
 /// Whether the task is one an agent can be handed right now.
@@ -385,7 +399,7 @@ fn is_free_to_take(conn: &Connection, item: &WorkItem) -> BridgeResult<bool> {
     {
         return Ok(false);
     }
-    if is_kept_open_for_children_acs(conn, item)? {
+    if is_kept_open_for_acs(conn, item)? {
         return Ok(false);
     }
     if item.assignee_id.is_some() {
@@ -561,6 +575,41 @@ pub(crate) fn list_items_with_open_pr_refs(
     Ok(ids)
 }
 
+/// Lists IDs of open non-PR items in `project_slug` that have an `ac-open-on-merge:<id>:pr:<n>`
+/// marker for any PR number in `pr_task_refs`.
+pub(crate) fn list_items_with_ac_open_on_merge_pr_ref(
+    conn: &Connection,
+    project_slug: &str,
+) -> BridgeResult<BTreeSet<String>> {
+    let project_slug = normalize_project_slug(project_slug)?;
+    let mut stmt = conn
+        .prepare(
+            "SELECT id
+             FROM work_items
+             WHERE LOWER(project_slug) = LOWER(?1)
+               AND archived_at IS NULL
+               AND kind != 'pr'
+               AND status NOT IN ('merged', 'closed')
+               AND EXISTS (
+                   SELECT 1 FROM pr_task_refs r
+                   JOIN messages m
+                     ON m.source = 'system'
+                    AND m.external_ref = ?2 || work_items.id || ':pr:' || r.pr_number
+                   WHERE r.item_id = work_items.id
+                     AND LOWER(r.project_slug) = LOWER(work_items.project_slug)
+               )",
+        )
+        .map_err(|err| map_sqlite_err("prepare list_items_with_ac_open_on_merge_pr_ref", &err))?;
+    let ids = stmt
+        .query_map(
+            params![project_slug, AC_OPEN_ON_MERGE_EXTERNAL_REF_PREFIX],
+            |row| row.get(0),
+        )
+        .and_then(Iterator::collect)
+        .map_err(|err| map_sqlite_err("query list_items_with_ac_open_on_merge_pr_ref", &err))?;
+    Ok(ids)
+}
+
 /// Moves stale unassigned `in_progress` tasks/bugs (no assignee, no PR, no open handout, no open
 /// or unknown linked PR refs, no open subtasks, and no active dispatch run) back to `ready` so the
 /// queue can pick them up again.
@@ -629,7 +678,7 @@ pub(crate) fn reclaim_unassigned_in_progress_tasks(
             continue;
         }
         if let Some(existing) = fetch_item_by_id(&tx, &item_id)?
-            && is_kept_open_for_children_acs(&tx, &existing)?
+            && is_kept_open_for_acs(&tx, &existing)?
         {
             continue;
         }

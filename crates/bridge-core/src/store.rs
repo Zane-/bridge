@@ -1727,6 +1727,16 @@ pub trait BridgeStore: Send + Sync {
         Ok(std::collections::BTreeSet::new())
     }
 
+    /// Returns IDs of open (non-archived, non-merged, non-closed) non-PR items in `project_slug`
+    /// that have an `ac-open-on-merge:<id>:pr:<n>` marker for any PR number in `pr_task_refs`.
+    async fn list_items_with_ac_open_on_merge_pr_ref(
+        &self,
+        project_slug: &str,
+    ) -> BridgeResult<std::collections::BTreeSet<String>> {
+        let _ = project_slug;
+        Ok(std::collections::BTreeSet::new())
+    }
+
     /// Lists per-agent work queue opt-in records for one project.
     async fn list_work_queue_agent_opt_ins(
         &self,

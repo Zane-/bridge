@@ -3,29 +3,71 @@
 
 use std::collections::BTreeMap;
 
-use bridge_core::{Call, CallHealth, ServiceHealth, VendorStatus};
+use bridge_core::{Call, CallHealth, ServiceHealth, SpeechEngine, SpeechStatus, VendorStatus};
 
 #[derive(Debug, Default)]
 pub(crate) struct VoiceHealth {
     /// Open worker events streams.
     workers: usize,
+    /// How many of them run stand-ins, and how many local models.
+    stand_ins: usize,
+    local: usize,
     /// The last report for each call whose vendors are not all working.
     vendors: BTreeMap<String, VendorStatus>,
 }
 
 impl VoiceHealth {
-    pub(crate) fn worker_connected(&self) -> bool {
-        self.workers > 0
+    /// Speech over all running calls, or `None` without a worker.
+    pub(crate) fn speech_status(&self) -> Option<SpeechStatus> {
+        if self.workers == 0 {
+            return None;
+        }
+        // One stand-in among them is enough to say so: a call may be getting nothing real.
+        let engine = if self.stand_ins > 0 {
+            Some(SpeechEngine::StandIns)
+        } else {
+            (self.local == self.workers).then_some(SpeechEngine::Local)
+        };
+        let worst = |service: fn(&VendorStatus) -> ServiceHealth| {
+            if self
+                .vendors
+                .values()
+                .any(|v| service(v) == ServiceHealth::Down)
+            {
+                ServiceHealth::Down
+            } else {
+                ServiceHealth::Ok
+            }
+        };
+        Some(SpeechStatus {
+            engine,
+            stt: worst(|v| v.stt),
+            tts: worst(|v| v.tts),
+        })
+    }
+
+    /// The count of open streams that said they run `engine`.
+    fn running(&mut self, engine: Option<SpeechEngine>) -> Option<&mut usize> {
+        match engine? {
+            SpeechEngine::Local => Some(&mut self.local),
+            SpeechEngine::StandIns => Some(&mut self.stand_ins),
+        }
     }
 
     /// Counts an opened stream. Returns whether calls now show something else.
-    pub(crate) fn worker_opened(&mut self) -> bool {
+    pub(crate) fn worker_opened(&mut self, engine: Option<SpeechEngine>) -> bool {
+        if let Some(count) = self.running(engine) {
+            *count += 1;
+        }
         self.workers += 1;
         self.workers == 1
     }
 
     /// Counts a closed stream. Returns whether calls now show something else.
-    pub(crate) fn worker_closed(&mut self) -> bool {
+    pub(crate) fn worker_closed(&mut self, engine: Option<SpeechEngine>) -> bool {
+        if let Some(count) = self.running(engine) {
+            *count = count.saturating_sub(1);
+        }
         self.workers = self.workers.saturating_sub(1);
         if self.workers > 0 {
             return false;

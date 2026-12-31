@@ -112,7 +112,7 @@ async fn setup_status(
     Ok(Json(setup::status(
         &state.voice_config,
         state.voice.as_deref(),
-        state.store.voice_worker_connected(),
+        state.store.voice_speech_status(),
         |name| std::env::var(name).ok(),
     )))
 }

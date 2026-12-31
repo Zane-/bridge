@@ -29,7 +29,7 @@ const TELEMETRY_RUN_WINDOW: usize = 100;
 pub struct AgentTelemetryResponse {
     /// RFC 3339 server timestamp when states and ages were computed.
     pub computed_at: String,
-    /// Optional project filter requested (telemetry evaluates global activity so cross-project work stays visible).
+    /// Optional project filter requested (when set, all telemetry signals are strictly project-scoped).
     pub project_slug: Option<String>,
     /// Event-backed telemetry records ordered by operational urgency.
     pub agents: Vec<AgentTelemetry>,
@@ -77,8 +77,50 @@ pub(crate) struct LoadedTelemetryContext<'a> {
     pub caller: &'a McpCaller,
 }
 
+/// Filters out member-owned agents whose owning member does not belong to `project_slug` so
+/// collaborator agents from unrelated projects never bleed into another project's telemetry.
+async fn filter_agents_for_project(
+    state: &AppState,
+    agents: &[AgentPresence],
+    project_slug: Option<&str>,
+) -> ApiResult<Vec<AgentPresence>> {
+    let Some(slug) = project_slug else {
+        return Ok(agents.to_vec());
+    };
+    let tokens = state.store.list_tokens().await?;
+    let mut owner_by_agent: BTreeMap<String, String> = BTreeMap::new();
+    for tok in tokens {
+        if let Some(member_id) = tok.member_id {
+            owner_by_agent
+                .entry(tok.agent_id.to_ascii_lowercase())
+                .or_insert(member_id);
+        }
+    }
+    if owner_by_agent.is_empty() {
+        return Ok(agents.to_vec());
+    }
+    let project_members: BTreeSet<String> = state
+        .store
+        .list_project_memberships(None, Some(slug))
+        .await?
+        .into_iter()
+        .map(|m| m.member_id)
+        .collect();
+    Ok(agents
+        .iter()
+        .filter(|agent| {
+            let key = agent.agent_id.to_ascii_lowercase();
+            owner_by_agent
+                .get(&key)
+                .is_none_or(|member_id| project_members.contains(member_id))
+        })
+        .cloned()
+        .collect())
+}
+
 /// Computes [`AgentTelemetry`] reusing data already queried by the caller (e.g. `/api/bootstrap`),
-/// loading only the remaining telemetry-specific global windows (recent messages & dispatch runs).
+/// loading only the remaining telemetry-specific windows (recent messages & dispatch runs),
+/// strictly scoped to `ctx.project_slug` when present.
 pub(crate) async fn compute_agent_telemetry_with_loaded(
     state: &AppState,
     ctx: &LoadedTelemetryContext<'_>,
@@ -88,6 +130,7 @@ pub(crate) async fn compute_agent_telemetry_with_loaded(
         state.store.as_ref(),
         &ctx.caller.reach(MemberRole::Viewer),
         ReadMessagesFilter {
+            project_slug: ctx.project_slug.map(ToString::to_string),
             limit: Some(TELEMETRY_MESSAGE_WINDOW),
             ..Default::default()
         },
@@ -97,15 +140,17 @@ pub(crate) async fn compute_agent_telemetry_with_loaded(
         state.store.as_ref(),
         &ctx.caller.reach(MemberRole::Contributor),
         DispatchRunFilter {
+            project_slug: ctx.project_slug.map(ToString::to_string),
             limit: Some(TELEMETRY_RUN_WINDOW),
             ..Default::default()
         },
     )
     .await?;
+    let scoped_agents = filter_agents_for_project(state, ctx.agents, ctx.project_slug).await?;
 
     Ok(compute_agent_telemetry(&TelemetryInputs {
         now,
-        agents: ctx.agents,
+        agents: &scoped_agents,
         messages: &messages,
         items: ctx.items,
         review_summaries: ctx.review_summaries,

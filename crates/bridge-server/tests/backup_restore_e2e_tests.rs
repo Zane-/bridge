@@ -129,12 +129,14 @@ async fn seed_hub(
             head_sha: None,
             checks_status: None,
             is_draft: false,
+            is_fork: false,
             parent_id: None,
             blocked_by: vec![],
             acceptance_criteria: vec![],
             external_readonly: false,
             milestone_id: None,
             from_github_sync: false,
+            allow_checks_event: false,
         })
         .await?;
 

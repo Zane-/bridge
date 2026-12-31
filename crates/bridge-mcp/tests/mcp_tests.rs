@@ -173,7 +173,7 @@ async fn tools_list_exposes_all_21_valid_strict_schemas() {
     let tools = resp["result"]["tools"]
         .as_array()
         .expect("tools array missing");
-    assert_eq!(tools.len(), 48);
+    assert_eq!(tools.len(), 61);
 
     let expected = [
         "bridge_register",
@@ -213,6 +213,18 @@ async fn tools_list_exposes_all_21_valid_strict_schemas() {
         "bridge_verify",
         "bridge_verification_list",
         "bridge_pr_checks",
+        "bridge_runs_list",
+        "bridge_run_inspect",
+        "bridge_sessions_list",
+        "bridge_leases_status",
+        "bridge_subagent_status",
+        "bridge_run_cancel",
+        "bridge_run_steer",
+        "bridge_lease_cancel",
+        "bridge_dispatch_pause",
+        "bridge_subagent_spawn",
+        "bridge_subagent_wait",
+        "bridge_subagent_cancel",
     ];
     for name in expected {
         assert!(

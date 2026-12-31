@@ -18,6 +18,7 @@ import { TopBar } from '@/components/top-bar';
 import { formatClockTime } from '@/lib/format';
 import { useBridgeStore } from '@/state/bridge-store';
 import { useNeedsYouCounts } from '@/state/use-needs-you-counts';
+import { useVoiceAvailability } from '@/state/voice-store';
 import {
   DESKTOP_BREAKPOINT,
   MIN_TOUCH_TARGET,
@@ -223,6 +224,7 @@ export default function WebTabLayout() {
     lastSyncedAt,
     totalUnread,
   } = useBridgeStore();
+  const { voiceEnabled, activeCall } = useVoiceAvailability();
   const needsYou = useNeedsYouCounts();
   const badgeCounts: Record<PrimaryTabKey, number> = {
     now: needsYou.activity,
@@ -491,8 +493,63 @@ export default function WebTabLayout() {
             </View>
           </View>
 
-          {/* Bottom Rail Controls: Theme + Hub/Settings */}
+          {/* Bottom Rail Controls: Voice Calls (when enabled) + Theme + Hub/Settings */}
           <View style={{ gap: spacing.xs, width: '100%' }}>
+            {voiceEnabled ? (
+              <Pressable
+                accessibilityRole="button"
+                accessibilityLabel={activeCall ? 'Open active voice call' : 'Open voice calls'}
+                onPress={() =>
+                  router.push(
+                    (activeCall
+                      ? `/call/${encodeURIComponent(activeCall.id)}`
+                      : '/call') as never,
+                  )
+                }
+                style={({ pressed }) => ({
+                  flexDirection: 'row',
+                  alignItems: 'center',
+                  justifyContent: 'space-between',
+                  minHeight: 40,
+                  paddingHorizontal: spacing.md,
+                  borderRadius: radius.md,
+                  backgroundColor: activeCall ? colors.accentSoft : 'transparent',
+                  borderWidth: 1,
+                  borderColor: activeCall ? colors.accentBorder : 'transparent',
+                  opacity: pressed ? 0.72 : 1,
+                })}
+              >
+                <View style={{ flexDirection: 'row', alignItems: 'center', gap: spacing.md }}>
+                  <Icon
+                    name="phone"
+                    size={17}
+                    color={activeCall ? colors.accent : colors.textSecondary}
+                  />
+                  <Text
+                    style={[
+                      typography.subhead,
+                      {
+                        color: activeCall ? colors.accent : colors.textSecondary,
+                        fontWeight: activeCall ? '600' : '400',
+                      },
+                    ]}
+                  >
+                    {activeCall ? 'Active Call' : 'Voice Calls'}
+                  </Text>
+                </View>
+                {activeCall ? (
+                  <View
+                    style={{
+                      width: 8,
+                      height: 8,
+                      borderRadius: 4,
+                      backgroundColor: colors.success,
+                    }}
+                  />
+                ) : null}
+              </Pressable>
+            ) : null}
+
             <Pressable
               accessibilityRole="button"
               onPress={toggleMode}

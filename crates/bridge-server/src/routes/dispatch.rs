@@ -87,6 +87,9 @@ fn member_project_settings(
         auto_merge: None,
         verify_suites: None,
         task_sync: None,
+        toolchains: settings.toolchains,
+        allowed_commands: settings.allowed_commands,
+        build_priority: settings.build_priority,
         updated_at: None,
         updated_by: None,
         local: None,
@@ -234,10 +237,42 @@ pub async fn update_project_settings(
             Some(normalized)
         });
     }
+    let allowed_agents_patch = body.allowed_agents.clone();
     let updated = state
         .store
         .patch_project_dispatch_settings(&slug, body, &caller.agent_id)
         .await?;
+    if let Some(patch_opt) = allowed_agents_patch {
+        let existing_agents = state.store.list_agent_dispatch_settings().await?;
+        for row in existing_agents {
+            let should_allow = match &patch_opt {
+                Some(_) => updated
+                    .allowed_agents
+                    .as_ref()
+                    .is_some_and(|list| list.iter().any(|a| a.eq_ignore_ascii_case(&row.agent_id))),
+                None => true,
+            };
+            if !should_allow {
+                continue;
+            }
+            if let Some(mut projects) = row.allowed_projects
+                && !projects.iter().any(|p| p.eq_ignore_ascii_case(&slug))
+            {
+                projects.push(slug.clone());
+                state
+                    .store
+                    .upsert_agent_dispatch_settings(
+                        AgentDispatchSettings {
+                            agent_id: row.agent_id,
+                            allowed_projects: Some(projects),
+                            ..Default::default()
+                        },
+                        &caller.agent_id,
+                    )
+                    .await?;
+            }
+        }
+    }
     Ok(Json(state.dispatch_baseline.annotate_one(updated)))
 }
 

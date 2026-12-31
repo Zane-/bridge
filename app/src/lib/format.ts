@@ -5,7 +5,7 @@ import {
   parseBridgeUrl,
 } from '@/lib/bridge-links';
 import {
-  extractFirstBlockSlice,
+  extractFirstBlockPreview,
   hasRichEmbedHint,
   shouldFoldRawMarkdown,
 } from '@/lib/thread-window';
@@ -721,8 +721,83 @@ export function parseMarkdownBlocks(raw: string): MarkdownBlock[] {
   return blocks;
 }
 
+const FOLD_PARAGRAPH_THRESHOLD = 260;
+const FOLD_PARAGRAPH_TARGET = 250;
+
+function getInlineRunLength(run: InlineRun): number {
+  switch (run.kind) {
+    case 'text':
+    case 'bold':
+    case 'italic':
+    case 'strike':
+    case 'code':
+      return run.text.length;
+    case 'mention':
+      return run.handle.length + 1;
+    case 'pr':
+      return run.raw.length;
+    case 'sha':
+      return Math.min(run.sha.length, 8);
+    case 'attachment':
+    case 'bridge_link':
+    case 'link':
+      return run.label.length;
+  }
+}
+
+function truncateParagraphRuns(runs: InlineRun[]): {
+  runs: InlineRun[];
+  truncated: boolean;
+} {
+  const plainLen = runs.reduce((acc, run) => acc + getInlineRunLength(run), 0);
+  if (plainLen <= FOLD_PARAGRAPH_THRESHOLD) {
+    return { runs, truncated: false };
+  }
+
+  let remaining = FOLD_PARAGRAPH_TARGET;
+  const out: InlineRun[] = [];
+  let truncated = false;
+
+  for (let i = 0; i < runs.length; i += 1) {
+    const run = runs[i]!;
+    if (remaining <= 0) {
+      truncated = true;
+      break;
+    }
+    const len = getInlineRunLength(run);
+    if (run.kind === 'text') {
+      if (len <= remaining) {
+        out.push(run);
+        remaining -= len;
+      } else {
+        out.push({ kind: 'text', text: `${run.text.slice(0, remaining).trimEnd()}…` });
+        truncated = true;
+        remaining = 0;
+        break;
+      }
+    } else if (out.length > 0 && len > remaining + 16) {
+      out.push({ kind: 'text', text: '…' });
+      truncated = true;
+      remaining = 0;
+      break;
+    } else {
+      out.push(run);
+      remaining -= len;
+    }
+  }
+
+  if (!truncated) {
+    return { runs, truncated: false };
+  }
+  const last = out[out.length - 1];
+  if (!last || last.kind !== 'text' || !last.text.endsWith('…')) {
+    out.push({ kind: 'text', text: '…' });
+  }
+  return { runs: out, truncated: true };
+}
+
 export function shouldFoldBlocks(_blocks: MarkdownBlock[], rawText: string): boolean {
-  return shouldFoldRawMarkdown(rawText);
+  return parseFoldedPreviewBlocks(rawText).foldable;
 }
 
 const FOLDED_PREVIEW_CACHE_MAX = 400;
@@ -731,7 +806,8 @@ const foldedPreviewCache = new Map<string, { blocks: MarkdownBlock[]; foldable: 
 /**
  * Fast-path markdown parser for collapsed `foldLong` message cards.
  * When a long message has no embedded image or HTML preview fence, parses ONLY the first block
- * instead of scanning multi-kilobyte agent reports on scroll mount.
+ * instead of scanning multi-kilobyte agent reports on scroll mount, and sets `foldable: true`
+ * strictly when the collapsed preview actually hides content.
  */
 export function parseFoldedPreviewBlocks(raw: string): {
   blocks: MarkdownBlock[];
@@ -746,13 +822,28 @@ export function parseFoldedPreviewBlocks(raw: string): {
     const full = parseMarkdownBlocks(raw);
     result = { blocks: full, foldable: false };
   } else {
-    const slice = extractFirstBlockSlice(raw);
+    const { slice, hasMoreContent } = extractFirstBlockPreview(raw);
     const parsed = parseMarkdownBlocks(slice);
     const first = parsed[0];
-    result = {
-      blocks: first ? [first] : parseMarkdownBlocks(raw).slice(0, 1),
-      foldable: true,
-    };
+    if (!first) {
+      const full = parseMarkdownBlocks(raw);
+      result = { blocks: full, foldable: false };
+    } else if (first.kind === 'paragraph') {
+      const { runs, truncated } = truncateParagraphRuns(first.runs);
+      const actuallyFolded = hasMoreContent || truncated;
+      if (!actuallyFolded) {
+        result = { blocks: parseMarkdownBlocks(raw), foldable: false };
+      } else {
+        result = {
+          blocks: [{ kind: 'paragraph', runs }],
+          foldable: true,
+        };
+      }
+    } else if (!hasMoreContent) {
+      result = { blocks: parseMarkdownBlocks(raw), foldable: false };
+    } else {
+      result = { blocks: [first], foldable: true };
+    }
   }
 
   if (foldedPreviewCache.size >= FOLDED_PREVIEW_CACHE_MAX) {

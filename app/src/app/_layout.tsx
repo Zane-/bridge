@@ -10,12 +10,16 @@ import {
 } from 'expo-router';
 import * as SplashScreen from 'expo-splash-screen';
 import { StatusBar } from 'expo-status-bar';
-import React, { useCallback, useEffect, useRef } from 'react';
+import React, { useCallback, useEffect, useMemo, useRef } from 'react';
 import { Platform, View } from 'react-native';
 import { GestureHandlerRootView } from 'react-native-gesture-handler';
 import { KeyboardProvider } from 'react-native-keyboard-controller';
 import Animated, { FadeIn } from 'react-native-reanimated';
-import { SafeAreaProvider } from 'react-native-safe-area-context';
+import {
+  SafeAreaInsetsContext,
+  SafeAreaProvider,
+  useSafeAreaInsets,
+} from 'react-native-safe-area-context';
 
 import { AuthGate } from '@/components/auth-gate';
 import { BridgeLoader } from '@/components/bridge-loader';
@@ -24,12 +28,14 @@ import { FilesViewModal } from '@/components/files-view-modal';
 import { QuickRefSheet } from '@/components/quick-ref-sheet';
 import { SelectTextProvider } from '@/components/select-text-modal';
 import { ToastHost } from '@/components/toast-host';
+import { PersistentCallBar, useIsCallBarVisible } from '@/components/voice/call-bar';
 import { WhatsNewModal } from '@/components/whats-new-modal';
 import {
   configureForegroundNotificationHandler,
   resolveNotificationDeepLink,
 } from '@/lib/notifications';
 import { BridgeStoreProvider, useBridgeStore } from '@/state/bridge-store';
+import { VoiceStoreProvider } from '@/state/voice-store';
 import { AppThemeProvider, useAppTheme } from '@/theme';
 
 const SPLASH_LOGO = require('@/assets/images/splash-icon.png');
@@ -41,6 +47,12 @@ configureForegroundNotificationHandler();
 
 function AppNavigator() {
   const { colors, mode } = useAppTheme();
+  const insets = useSafeAreaInsets();
+  const showCallBar = useIsCallBarVisible();
+  const stackInsets = useMemo(
+    () => (showCallBar ? { ...insets, top: 0 } : insets),
+    [insets, showCallBar],
+  );
   const router = useRouter();
   const pathname = usePathname();
   const pathnameRef = useRef(pathname);
@@ -188,41 +200,48 @@ function AppNavigator() {
         <AuthGate />
       ) : (
         <View style={{ flex: 1, backgroundColor: colors.canvas }}>
-          <Stack
-            screenOptions={{
-              headerShown: false,
-              contentStyle: { backgroundColor: colors.canvas },
-            }}
-          >
-            <Stack.Screen name="(tabs)" />
-            <Stack.Screen name="thread/[id]" />
-            <Stack.Screen
-              name="new-thread"
-              options={{ presentation: 'modal' }}
-            />
-            <Stack.Screen
-              name="item/[id]"
-              options={{ presentation: 'modal' }}
-            />
-            <Stack.Screen
-              name="run-inspector"
-              options={{ presentation: 'modal' }}
-            />
-            <Stack.Screen
-              name="hub"
-              options={{ presentation: 'modal' }}
-            />
-          </Stack>
+          {showCallBar ? <PersistentCallBar /> : null}
+          <SafeAreaInsetsContext.Provider value={stackInsets}>
+            <Stack
+              screenOptions={{
+                headerShown: false,
+                contentStyle: { backgroundColor: colors.canvas },
+              }}
+            >
+              <Stack.Screen name="(tabs)" />
+              <Stack.Screen name="thread/[id]" />
+              <Stack.Screen
+                name="new-thread"
+                options={{ presentation: 'modal' }}
+              />
+              <Stack.Screen
+                name="item/[id]"
+                options={{ presentation: 'modal' }}
+              />
+              <Stack.Screen
+                name="run-inspector"
+                options={{ presentation: 'modal' }}
+              />
+              <Stack.Screen
+                name="hub"
+                options={{ presentation: 'modal' }}
+              />
+              <Stack.Screen name="call/index" />
+              <Stack.Screen name="call/[id]" />
+            </Stack>
+          </SafeAreaInsetsContext.Provider>
           <QuickRefSheet />
           <WhatsNewModal />
-          <FilesViewModal
-            visible={openedFileAttachment !== null}
-            onClose={closeFileAttachment}
-            projectSlug={openedFileAttachment?.projectSlug || activeProjectSlug || 'bridge'}
-            title={activeProject?.name ? `${activeProject.name} Files` : 'Project Files'}
-            subtitle="Searchable index of mockups, plans, & artifacts"
-            initialAttachment={openedFileAttachment}
-          />
+          {openedFileAttachment || activeProjectSlug ? (
+            <FilesViewModal
+              visible={openedFileAttachment !== null}
+              onClose={closeFileAttachment}
+              projectSlug={openedFileAttachment?.projectSlug || activeProjectSlug}
+              title={activeProject?.name ? `${activeProject.name} Files` : 'Project Files'}
+              subtitle="Searchable index of mockups, plans, & artifacts"
+              initialAttachment={openedFileAttachment}
+            />
+          ) : null}
         </View>
       )}
       <ToastHost />
@@ -237,11 +256,13 @@ export default function RootLayout() {
         <SafeAreaProvider>
           <AppThemeProvider>
             <BridgeStoreProvider>
-              <ComposerBubbleMenuProvider>
-                <SelectTextProvider>
-                  <AppNavigator />
-                </SelectTextProvider>
-              </ComposerBubbleMenuProvider>
+              <VoiceStoreProvider>
+                <ComposerBubbleMenuProvider>
+                  <SelectTextProvider>
+                    <AppNavigator />
+                  </SelectTextProvider>
+                </ComposerBubbleMenuProvider>
+              </VoiceStoreProvider>
             </BridgeStoreProvider>
           </AppThemeProvider>
         </SafeAreaProvider>

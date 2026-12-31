@@ -124,27 +124,29 @@ export function WhatsNewModal() {
     releases,
     latestRelease,
     pendingApprovals,
-    pendingApprovalsTotal,
-    projects,
+    approvals,
     activeProjectSlug,
     whatsNewOpen,
     whatsNewInitialVersion,
     closeWhatsNew,
   } = useBridgeStore();
 
+  const projectPendingCount = useMemo(() => {
+    const scopedFromPending = pendingApprovals.filter(
+      (a) => a.state === 'pending' && (!activeProjectSlug || a.project_slug === activeProjectSlug),
+    );
+    if (scopedFromPending.length > 0 || pendingApprovals.length > 0) {
+      return scopedFromPending.length;
+    }
+    return approvals.filter(
+      (a) => a.state === 'pending' && (!activeProjectSlug || a.project_slug === activeProjectSlug),
+    ).length;
+  }, [activeProjectSlug, approvals, pendingApprovals]);
+
   const approvalBannerLabel = useMemo(() => {
-    const noun = pendingApprovalsTotal === 1 ? 'approval' : 'approvals';
-    const waitingSlugs = Array.from(new Set(pendingApprovals.map((a) => a.project_slug)));
-    const otherSlugs = waitingSlugs.filter((s) => s !== activeProjectSlug);
-    if (otherSlugs.length === 1 && waitingSlugs.length === 1) {
-      const name = projects.find((p) => p.slug === otherSlugs[0])?.name || otherSlugs[0];
-      return `${pendingApprovalsTotal} ${noun} waiting in ${name} — jump to Activity`;
-    }
-    if (otherSlugs.length > 0) {
-      return `${pendingApprovalsTotal} ${noun} waiting across projects — jump to Activity`;
-    }
-    return `${pendingApprovalsTotal} ${noun} waiting — jump to Activity`;
-  }, [activeProjectSlug, pendingApprovals, pendingApprovalsTotal, projects]);
+    const noun = projectPendingCount === 1 ? 'approval' : 'approvals';
+    return `${projectPendingCount} ${noun} waiting — jump to Activity`;
+  }, [projectPendingCount]);
 
   const [selectedVersion, setSelectedVersion] = useState<string>('');
   const [slideIndex, setSlideIndex] = useState(0);
@@ -512,7 +514,7 @@ export function WhatsNewModal() {
             ) : null}
 
             {/* Waiting approval banner if manually replaying while an approval is pending */}
-            {pendingApprovalsTotal > 0 ? (
+            {projectPendingCount > 0 ? (
               <Pressable
                 accessibilityRole="button"
                 onPress={() => {

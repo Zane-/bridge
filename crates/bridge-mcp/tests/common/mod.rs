@@ -4,6 +4,7 @@
 
 mod mock_store;
 mod mock_store_ops;
+mod mock_store_orchestrator;
 
 use std::net::SocketAddr;
 use std::sync::{Arc, Mutex};

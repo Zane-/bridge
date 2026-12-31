@@ -7,10 +7,11 @@ use axum::extract::{Extension, Path, Query, State};
 use axum::http::StatusCode;
 use bridge_core::{
     AcquireLock, AgentRole, BridgeError, CreateThread, ForumThread, MemberRole, Message,
-    MessageReadEvent, MessageSource, PostMessage, ReadMessagesFilter, ReleaseLock, ResourceLock,
-    SENDTO_EXTERNAL_REF_PREFIX, SYSTEM_AUTHOR_ID, SetTyping, THREAD_OP_EXTERNAL_REF_PREFIX,
-    ThreadFilter, TypingIndicator, UpdateThread, extract_mentions, now_rfc3339, thread_channel,
-    thread_op_external_ref,
+    MessageReadEvent, MessageSource, ORCH_STEER_EXTERNAL_REF_PREFIX, PostMessage,
+    ReadMessagesFilter, ReleaseLock, ResourceLock, SENDTO_EXTERNAL_REF_PREFIX,
+    SUBAGENT_CHANNEL_PREFIX, SUBAGENT_READ_EXTERNAL_REF_PREFIX, SUBAGENT_WORK_EXTERNAL_REF_PREFIX,
+    SYSTEM_AUTHOR_ID, SetTyping, THREAD_OP_EXTERNAL_REF_PREFIX, ThreadFilter, TypingIndicator,
+    UpdateThread, extract_mentions, now_rfc3339, thread_channel, thread_op_external_ref,
 };
 use bridge_mcp::{McpCaller, reach};
 use serde::Deserialize;
@@ -152,6 +153,7 @@ pub async fn list_messages(
         before: query.before,
         mention: clean_opt(query.mention),
         limit: query.limit,
+        exclude_subagent_channels: false,
     };
     let reach = caller.reach(MemberRole::Viewer);
     let messages = reach::read_messages(state.store.as_ref(), &reach, filter).await?;
@@ -203,10 +205,11 @@ pub(crate) fn validate_channel(raw: &str) -> ApiResult<String> {
     if let Some(target_id) = channel
         .strip_prefix("item:")
         .or_else(|| channel.strip_prefix("thread:"))
+        .or_else(|| channel.strip_prefix(SUBAGENT_CHANNEL_PREFIX))
     {
         if target_id.is_empty() || target_id.len() > 96 {
             return Err(ApiError::bad_request(
-                "item:/thread: channel must include a non-empty identifier",
+                "item:/thread:/subagent: channel must include a non-empty identifier",
             ));
         }
         let valid_id = target_id
@@ -229,7 +232,7 @@ pub(crate) fn validate_channel(raw: &str) -> ApiResult<String> {
         .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || matches!(b, b'-' | b'_'));
     if !first_ok || !rest_ok || channel.len() > 64 {
         return Err(ApiError::bad_request(format!(
-            "invalid channel '{channel}': expected lowercase slug, 'item:<id>', or 'thread:<id>'"
+            "invalid channel '{channel}': expected lowercase slug, 'item:<id>', 'thread:<id>', or 'subagent:<id>'"
         )));
     }
     Ok(channel.to_string())
@@ -245,6 +248,9 @@ pub async fn post_message(
     require_write(&caller)?;
 
     let channel = validate_channel(&body.channel)?;
+    if caller.member.is_some() && channel.starts_with(SUBAGENT_CHANNEL_PREFIX) {
+        return Err(ApiError(BridgeError::Forbidden));
+    }
     if body.body.trim().is_empty() {
         return Err(ApiError::bad_request("message body must not be empty"));
     }
@@ -263,7 +269,13 @@ pub async fn post_message(
             "source 'system' and author 'bridge' are reserved for messages Bridge generates",
         ));
     }
-    for prefix in [SENDTO_EXTERNAL_REF_PREFIX, THREAD_OP_EXTERNAL_REF_PREFIX] {
+    for prefix in [
+        SENDTO_EXTERNAL_REF_PREFIX,
+        THREAD_OP_EXTERNAL_REF_PREFIX,
+        SUBAGENT_WORK_EXTERNAL_REF_PREFIX,
+        SUBAGENT_READ_EXTERNAL_REF_PREFIX,
+        ORCH_STEER_EXTERNAL_REF_PREFIX,
+    ] {
         if body
             .external_ref
             .as_deref()
@@ -522,6 +534,9 @@ pub async fn list_typing(
     caller
         .reach(MemberRole::Viewer)
         .retain(&mut active, |typing| &typing.project_slug);
+    if caller.member.is_some() {
+        active.retain(|typing| !typing.channel.starts_with(SUBAGENT_CHANNEL_PREFIX));
+    }
     Ok(Json(active))
 }
 
@@ -552,6 +567,9 @@ pub async fn set_typing(
     let project_slug = clean_opt(Some(body.project_slug))
         .ok_or_else(|| ApiError::bad_request("project_slug must not be empty"))?;
     let channel = validate_channel(&body.channel)?;
+    if caller.member.is_some() && channel.starts_with(SUBAGENT_CHANNEL_PREFIX) {
+        return Err(ApiError(BridgeError::Forbidden));
+    }
     let agent_id = resolve_actor(body.agent_id, &caller)?;
     if !agent_id.eq_ignore_ascii_case(&caller.agent_id) && caller.role != AgentRole::Admin {
         return Err(ApiError(BridgeError::Forbidden));
@@ -716,6 +734,9 @@ pub async fn update_thread(
 ) -> ApiResult<Json<ForumThread>> {
     let caller = extract_caller(caller_ext)?;
     require_write(&caller)?;
+    if patch.wake_mode.is_some() && caller.role != AgentRole::Admin {
+        return Err(ApiError(BridgeError::Forbidden));
+    }
     if patch.title.is_some() || patch.body.is_some() {
         let existing = state.store.get_thread(id.trim()).await?;
         if caller.role != AgentRole::Admin

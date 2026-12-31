@@ -14,7 +14,7 @@ use jiff::Timestamp;
 use reqwest::{Client, StatusCode};
 use serde_json::Value;
 
-use super::{Report, SignIn, agent_cli, push};
+use super::{Report, SignIn, agent_cli, push, voice};
 
 const DISPATCHER: &str = "dispatcher";
 /// A live dispatcher takes a message within one poll, so one this old was missed.
@@ -61,6 +61,9 @@ pub(super) async fn check(report: &mut Report, store: Option<&SqliteStore>, targ
         }
     }
     push::check(report, &client, store, target, up).await;
+    if up {
+        voice::check(report, &client, target.url, target.sign_ins).await;
+    }
 }
 
 async fn check_health(report: &mut Report, client: &Client, url: &str) -> bool {

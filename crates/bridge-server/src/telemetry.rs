@@ -108,8 +108,9 @@ pub struct TelemetryInputs<'a> {
     pub routes: &'a [SessionRoute],
     /// Recent dispatch runs.
     pub runs: &'a [DispatchRun],
-    /// Optional project filter for `review_queue_count` so project-scoped views match their
-    /// Reviews tab; liveness signals stay global so cross-project activity remains visible.
+    /// Optional project filter; when set, every telemetry signal (typing, messages, reviews,
+    /// runs, claims, locks, routes, project-scoped waiters, and review queue counts) is scoped
+    /// strictly to that project so activity from other projects never bleeds across.
     pub project_slug: Option<&'a str>,
     /// Live `bridge_wait` waiters.
     pub waiters: &'a [ActiveWaiter],
@@ -302,15 +303,22 @@ fn is_live_waiter(waiter: &ActiveWaiter, agent_id: &str, now: Timestamp) -> bool
 fn derive_single_agent(agent: &AgentPresence, inputs: &TelemetryInputs<'_>) -> AgentTelemetry {
     let aid = agent.agent_id.as_str();
     let now = inputs.now;
+    let matches_project = |slug: &str| {
+        inputs
+            .project_slug
+            .is_none_or(|target| slug.eq_ignore_ascii_case(target))
+    };
 
-    // 1. Collect authoritative timestamped signals for this agent.
+    // 1. Collect authoritative timestamped signals for this agent (strictly scoped to
+    // `inputs.project_slug` when present).
     let mut latest_work_signal: Option<LatestEvent> = None;
     let mut latest_any_event: Option<LatestEvent> = None;
 
-    let active_typing = inputs
-        .typing
-        .iter()
-        .find(|t| t.agent_id.eq_ignore_ascii_case(aid) && is_not_expired(&t.expires_at, now));
+    let active_typing = inputs.typing.iter().find(|t| {
+        matches_project(&t.project_slug)
+            && t.agent_id.eq_ignore_ascii_case(aid)
+            && is_not_expired(&t.expires_at, now)
+    });
     if active_typing.is_some() {
         let now_str = format_timestamp(now);
         observe_ts(&mut latest_work_signal, "typing", now_str.clone(), now);
@@ -318,13 +326,27 @@ fn derive_single_agent(agent: &AgentPresence, inputs: &TelemetryInputs<'_>) -> A
     }
 
     for msg in inputs.messages {
-        if msg.author_id.eq_ignore_ascii_case(aid) {
+        if matches_project(&msg.project_slug) && msg.author_id.eq_ignore_ascii_case(aid) {
             observe_opt(&mut latest_work_signal, "message", &msg.created_at);
             observe_opt(&mut latest_any_event, "message", &msg.created_at);
         }
     }
 
+    let project_item_ids: Option<std::collections::BTreeSet<&str>> =
+        inputs.project_slug.map(|_| {
+            inputs
+                .items
+                .iter()
+                .filter(|item| matches_project(&item.project_slug))
+                .map(|item| item.id.as_str())
+                .collect()
+        });
     for rev in inputs.reviews {
+        if let Some(ref allowed_ids) = project_item_ids
+            && !allowed_ids.contains(rev.item_id.as_str())
+        {
+            continue;
+        }
         if rev.reviewer_id.eq_ignore_ascii_case(aid) {
             observe_opt(&mut latest_work_signal, "review", &rev.created_at);
             observe_opt(&mut latest_any_event, "review", &rev.created_at);
@@ -334,7 +356,11 @@ fn derive_single_agent(agent: &AgentPresence, inputs: &TelemetryInputs<'_>) -> A
     let running_runs: Vec<&DispatchRun> = inputs
         .runs
         .iter()
-        .filter(|r| r.agent_id.eq_ignore_ascii_case(aid) && r.state == DispatchRunState::Running)
+        .filter(|r| {
+            matches_project(&r.project_slug)
+                && r.agent_id.eq_ignore_ascii_case(aid)
+                && r.state == DispatchRunState::Running
+        })
         .collect();
     for run in &running_runs {
         observe_opt(&mut latest_work_signal, "dispatch_run", &run.started_at);
@@ -345,7 +371,8 @@ fn derive_single_agent(agent: &AgentPresence, inputs: &TelemetryInputs<'_>) -> A
         }
     }
     for run in inputs.runs {
-        if run.agent_id.eq_ignore_ascii_case(aid)
+        if matches_project(&run.project_slug)
+            && run.agent_id.eq_ignore_ascii_case(aid)
             && let Some(fin) = run.finished_at.as_deref()
         {
             observe_opt(&mut latest_any_event, "dispatch_run", fin);
@@ -355,7 +382,7 @@ fn derive_single_agent(agent: &AgentPresence, inputs: &TelemetryInputs<'_>) -> A
     let claimed_items: Vec<&WorkItem> = inputs
         .items
         .iter()
-        .filter(|item| is_active_claim(item, aid, now))
+        .filter(|item| matches_project(&item.project_slug) && is_active_claim(item, aid, now))
         .collect();
     for item in &claimed_items {
         if let Some(claimed_at) = item.claimed_at.as_deref() {
@@ -366,13 +393,15 @@ fn derive_single_agent(agent: &AgentPresence, inputs: &TelemetryInputs<'_>) -> A
     let held_locks: Vec<&ResourceLock> = inputs
         .locks
         .iter()
-        .filter(|lock| is_active_lock(lock, aid, now))
+        .filter(|lock| matches_project(&lock.project_slug) && is_active_lock(lock, aid, now))
         .collect();
     for lock in &held_locks {
         observe_opt(&mut latest_any_event, "lock", &lock.acquired_at);
     }
 
-    let fresh_waiter = inputs.waiters.iter().find(|w| is_live_waiter(w, aid, now));
+    let fresh_waiter = inputs.waiters.iter().find(|w| {
+        w.project_slug.as_deref().is_none_or(matches_project) && is_live_waiter(w, aid, now)
+    });
     if let Some(waiter) = fresh_waiter {
         observe_opt(&mut latest_any_event, "waiter", &waiter.started_at);
     }
@@ -380,12 +409,20 @@ fn derive_single_agent(agent: &AgentPresence, inputs: &TelemetryInputs<'_>) -> A
     let working_routes: Vec<&SessionRoute> = inputs
         .routes
         .iter()
-        .filter(|r| r.agent_id.eq_ignore_ascii_case(aid) && r.state == SessionState::Working)
+        .filter(|r| {
+            matches_project(&r.project_slug)
+                && r.agent_id.eq_ignore_ascii_case(aid)
+                && r.state == SessionState::Working
+        })
         .collect();
     let needs_input_routes = inputs
         .routes
         .iter()
-        .filter(|r| r.agent_id.eq_ignore_ascii_case(aid) && r.state == SessionState::NeedsInput)
+        .filter(|r| {
+            matches_project(&r.project_slug)
+                && r.agent_id.eq_ignore_ascii_case(aid)
+                && r.state == SessionState::NeedsInput
+        })
         .count();
 
     // Presence heartbeat is strictly a fallback when no richer timestamped event exists.
@@ -769,6 +806,7 @@ mod tests {
             source: MessageSource::Mcp,
             external_ref: None,
             pinned: false,
+            quiet: false,
             reads: vec![],
             not_started: vec![],
             created_at: format_timestamp(recent_ts),
@@ -852,6 +890,7 @@ mod tests {
             head_sha: None,
             checks_status: None,
             is_draft: false,
+            is_fork: false,
             has_conflicts: None,
             parent_id: None,
             blocked_by: Vec::new(),
@@ -922,6 +961,7 @@ mod tests {
             head_sha: sha.map(ToString::to_string),
             checks_status: None,
             is_draft,
+            is_fork: false,
             has_conflicts: None,
             parent_id: None,
             blocked_by: Vec::new(),

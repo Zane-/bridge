@@ -84,6 +84,7 @@ pub fn sample_thread() -> ForumThread {
         pinned: false,
         locked: false,
         archived_at: None,
+        wake_mode: bridge_core::ThreadWakeMode::DirectMentions,
         tags: Vec::new(),
         reply_count: 0,
         last_activity_at: now.clone(),

@@ -4,10 +4,12 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use axum::Json;
 use axum::extract::{Extension, Path, Query, State};
-use axum::http::{HeaderMap, StatusCode, header};
+use axum::http::{HeaderMap, HeaderValue, StatusCode, header};
+use axum::response::{IntoResponse, Response};
 use bridge_core::{
     AgentPresence, AgentRole, ApprovalFilter, ApprovalState, BridgeError, CreateToken,
-    CreatedToken, DispatchRunFilter, MemberRole, Project, ReadMessagesFilter, RegisterAgent,
+    CreatedToken, DISPATCHED_SESSION_HEADER, DispatchRunFilter, MAX_PROJECT_ICON_BYTES, MemberRole,
+    Project, ReadMessagesFilter, RegisterAgent, SUBAGENT_CHANNEL_PREFIX, SubagentFilter,
     ThreadFilter, TokenRecord, UpsertProject, redact_webhook_url, validate_discord_webhook_url,
     validate_http_url,
 };
@@ -22,7 +24,9 @@ use crate::auth::{require_admin, require_write};
 use crate::error::{ApiError, ApiResult};
 use crate::hooks::BridgesStatusResponse;
 use crate::review_summary::ReviewSummary;
+use crate::routes::attachments::decode_base64_payload;
 use crate::routes::dispatch::hide_admin_settings;
+use crate::routes::dispatch_config::{enroll_new_project_in_dispatch, resolve_local_checkout_dir};
 use crate::routes::telemetry::{
     TelemetrySignals, compute_agent_telemetry_with_loaded, load_signals,
 };
@@ -39,6 +43,53 @@ fn redact_project(mut project: Project) -> Project {
 }
 
 const BOOTSTRAP_MESSAGE_LIMIT: usize = 60;
+const BOOTSTRAP_CORE_CHANNELS: &[(&str, usize)] =
+    &[("general", 40), ("reviews", 25), ("merges", 20)];
+
+/// Loads the newest project-wide messages plus a guaranteed slice of each core chat channel
+/// (`#general`, `#reviews`, `#merges`) so high-volume item/review activity can never crowd
+/// `#general` out of initial bootstrap payloads.
+async fn load_bootstrap_messages(
+    store: &dyn bridge_core::BridgeStore,
+    reach: &ProjectReach,
+    active_project: Option<&str>,
+) -> ApiResult<Vec<bridge_core::Message>> {
+    let mut by_seq: BTreeMap<i64, bridge_core::Message> = BTreeMap::new();
+    let project_wide = reach::read_messages(
+        store,
+        reach,
+        ReadMessagesFilter {
+            project_slug: active_project.map(ToString::to_string),
+            limit: Some(BOOTSTRAP_MESSAGE_LIMIT),
+            ..Default::default()
+        },
+    )
+    .await?;
+    for msg in project_wide {
+        by_seq.insert(msg.seq, msg);
+    }
+
+    if let Some(slug) = active_project {
+        for &(channel, limit) in BOOTSTRAP_CORE_CHANNELS {
+            let channel_msgs = reach::read_messages(
+                store,
+                reach,
+                ReadMessagesFilter {
+                    project_slug: Some(slug.to_string()),
+                    channel: Some(channel.to_string()),
+                    limit: Some(limit),
+                    ..Default::default()
+                },
+            )
+            .await?;
+            for msg in channel_msgs {
+                by_seq.insert(msg.seq, msg);
+            }
+        }
+    }
+
+    Ok(by_seq.into_values().collect())
+}
 
 #[derive(Debug, Default, Deserialize)]
 pub struct ProjectQuery {
@@ -183,14 +234,16 @@ async fn load_bootstrap_approvals(
         store,
         reach,
         ApprovalFilter {
-            project_slug: None,
+            project_slug: active_project.map(ToString::to_string),
             channel: None,
             state: Some(ApprovalState::Pending),
             limit: Some(PENDING_APPROVALS_BOOTSTRAP_LIMIT),
         },
     )
     .await?;
-    let pending_approvals_total = if pending_approvals.len() < PENDING_APPROVALS_BOOTSTRAP_LIMIT {
+    let pending_approvals_total = if active_project.is_some()
+        || pending_approvals.len() < PENDING_APPROVALS_BOOTSTRAP_LIMIT
+    {
         pending_approvals.len()
     } else {
         reach::count_pending_approvals(store, reach).await?
@@ -331,18 +384,11 @@ pub async fn get_bootstrap(
             active_project
                 .as_deref()
                 .is_none_or(|p| t.project_slug == p)
+                && (caller.member.is_none() || !t.channel.starts_with(SUBAGENT_CHANNEL_PREFIX))
         })
         .collect();
-    let messages = reach::read_messages(
-        state.store.as_ref(),
-        &reach,
-        ReadMessagesFilter {
-            project_slug: active_project.clone(),
-            limit: Some(BOOTSTRAP_MESSAGE_LIMIT),
-            ..Default::default()
-        },
-    )
-    .await?;
+    let messages =
+        load_bootstrap_messages(state.store.as_ref(), &reach, active_project.as_deref()).await?;
     let threads = reach::list_threads(
         state.store.as_ref(),
         &reach,
@@ -408,7 +454,7 @@ pub async fn get_bootstrap(
         dev_no_auth: state.auth.dev_no_auth,
     };
 
-    Ok(Json(json!({
+    let mut payload = json!({
         "projects": projects,
         "active_project": active_project,
         "project_members": project_members,
@@ -448,7 +494,39 @@ pub async fn get_bootstrap(
                 None => Vec::new(),
             },
         },
-    })))
+    });
+    if caller.member.is_none()
+        && let Some(obj) = payload.as_object_mut()
+    {
+        attach_owner_bootstrap_fields(&state, active_project.as_deref(), obj).await?;
+    }
+    Ok(Json(payload))
+}
+
+async fn attach_owner_bootstrap_fields(
+    state: &AppState,
+    active_project: Option<&str>,
+    obj: &mut serde_json::Map<String, Value>,
+) -> ApiResult<()> {
+    obj.insert(
+        "build_leases".to_string(),
+        serde_json::to_value(state.build_leases.snapshot())
+            .map_err(|err| ApiError(BridgeError::Storage(err.to_string())))?,
+    );
+    let subagents = state
+        .store
+        .list_subagents(SubagentFilter {
+            project_slug: active_project.map(ToString::to_string),
+            limit: Some(30),
+            ..Default::default()
+        })
+        .await?;
+    obj.insert(
+        "subagents".to_string(),
+        serde_json::to_value(subagents)
+            .map_err(|err| ApiError(BridgeError::Storage(err.to_string())))?,
+    );
+    Ok(())
 }
 
 /// `GET /api/projects`
@@ -474,10 +552,13 @@ pub async fn list_projects(
 pub async fn upsert_project(
     State(state): State<AppState>,
     caller_ext: Option<Extension<McpCaller>>,
+    headers: HeaderMap,
     Json(mut input): Json<UpsertProject>,
 ) -> ApiResult<Json<Project>> {
     let caller = extract_caller(caller_ext)?;
     require_write(&caller)?;
+
+    let is_new_project = state.store.get_project(input.slug.trim()).await?.is_none();
 
     if let Some(raw_webhook) = input.discord_webhook_url.take() {
         let trimmed = raw_webhook.trim();
@@ -527,6 +608,18 @@ pub async fn upsert_project(
     .await?;
 
     let project = redact_project(state.store.upsert_project(input).await?);
+    if is_new_project
+        && caller.role == AgentRole::Admin
+        && !headers.contains_key(DISPATCHED_SESSION_HEADER)
+        && let Some(cwd) = resolve_local_checkout_dir(&project.slug, &project.codepaths)
+        && let Err(err) = enroll_new_project_in_dispatch(&state, &project.slug, &cwd).await
+    {
+        tracing::warn!(
+            slug = %project.slug,
+            error = %err,
+            "auto-enrolling newly created project in dispatch.toml failed"
+        );
+    }
     Ok(Json(project))
 }
 
@@ -544,6 +637,99 @@ pub async fn get_project(
         .map(redact_project)
         .ok_or_else(|| ApiError::not_found(format!("project '{slug}'")))?;
     Ok(Json(project))
+}
+
+#[derive(Debug, Deserialize)]
+pub struct SetProjectIconRequest {
+    #[serde(default)]
+    icon_base64: Option<String>,
+    #[serde(default)]
+    attachment_id: Option<String>,
+    #[serde(default)]
+    remove_icon: Option<bool>,
+}
+
+/// `GET /api/projects/{slug}/icon` streams the stored raster icon for a project.
+pub async fn get_project_icon(
+    State(state): State<AppState>,
+    caller_ext: Option<Extension<McpCaller>>,
+    Path(slug): Path<String>,
+) -> ApiResult<Response> {
+    let _caller = extract_caller(caller_ext)?;
+    let Some(stored) = state.store.get_project_icon(slug.trim()).await? else {
+        return Err(ApiError::not_found(format!("icon for project '{slug}'")));
+    };
+    let mut resp = Response::new(axum::body::Body::from(stored.data));
+    *resp.status_mut() = StatusCode::OK;
+    let headers = resp.headers_mut();
+    let content_type = HeaderValue::from_str(&stored.content_type)
+        .unwrap_or_else(|_| HeaderValue::from_static("application/octet-stream"));
+    headers.insert(header::CONTENT_TYPE, content_type);
+    headers.insert(
+        header::X_CONTENT_TYPE_OPTIONS,
+        HeaderValue::from_static("nosniff"),
+    );
+    headers.insert(
+        header::CONTENT_SECURITY_POLICY,
+        HeaderValue::from_static("sandbox; default-src 'none'"),
+    );
+    headers.insert(
+        header::CACHE_CONTROL,
+        HeaderValue::from_static("private, max-age=31536000, immutable"),
+    );
+    Ok(resp.into_response())
+}
+
+/// `PUT /api/projects/{slug}/icon` sets or clears a project's custom icon (owner/hub agents).
+pub async fn set_project_icon(
+    State(state): State<AppState>,
+    caller_ext: Option<Extension<McpCaller>>,
+    Path(slug): Path<String>,
+    Json(body): Json<SetProjectIconRequest>,
+) -> ApiResult<Json<Project>> {
+    let caller = extract_caller(caller_ext)?;
+    require_write(&caller)?;
+    let slug = slug.trim();
+
+    let icon_bytes = if body.remove_icon == Some(true) {
+        None
+    } else if let Some(raw_b64) = body
+        .icon_base64
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        let (_mime, bytes) = decode_base64_payload(raw_b64, MAX_PROJECT_ICON_BYTES)?;
+        Some(bytes)
+    } else if let Some(att_raw) = body
+        .attachment_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        let att_id = att_raw
+            .split(['?', '#'])
+            .next()
+            .unwrap_or(att_raw)
+            .rsplit_once("/api/attachments/")
+            .map_or(att_raw, |(_, tail)| tail)
+            .trim_matches('/');
+        let stored = state.store.get_attachment(att_id).await?;
+        if !stored.meta.project_slug.eq_ignore_ascii_case(slug) {
+            return Err(ApiError(BridgeError::InvalidInput(format!(
+                "attachment '{att_id}' belongs to project '{}', not '{slug}'",
+                stored.meta.project_slug
+            ))));
+        }
+        Some(stored.data)
+    } else {
+        return Err(ApiError(BridgeError::InvalidInput(
+            "provide icon_base64, attachment_id, or remove_icon=true".to_string(),
+        )));
+    };
+
+    let updated = redact_project(state.store.set_project_icon(slug, icon_bytes).await?);
+    Ok(Json(updated))
 }
 
 /// `GET /api/agents`

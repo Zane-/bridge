@@ -42,6 +42,7 @@ async fn resolve_project(state: &AppState, slug: &str) -> Result<Project, Bridge
         conventions: String::new(),
         discord_channel_id: None,
         discord_webhook_url: None,
+        icon_url: None,
         created_at: now_rfc3339(),
     })
 }

@@ -211,22 +211,24 @@ pub async fn steer_run(
             run.id
         ))));
     }
+    if body.mode == SteerMode::Interrupt && run.state.is_terminal() {
+        return Err(ApiError(BridgeError::Conflict(format!(
+            "dispatch run '{}' already finished ({}); use mode 'queue'",
+            run.id, run.state
+        ))));
+    }
+    // Record the Steer event BEFORE requesting cancel so interrupt-cancelled subagent runs
+    // always observe the Interrupt steer event during completion sync.
+    let (mut run, _events) = state
+        .store
+        .record_run_steer(&run.id, &caller.agent_id, text, body.mode)
+        .await?;
     if body.mode == SteerMode::Interrupt {
-        if run.state.is_terminal() {
-            return Err(ApiError(BridgeError::Conflict(format!(
-                "dispatch run '{}' already finished ({}); use mode 'queue'",
-                run.id, run.state
-            ))));
-        }
-        state
+        run = state
             .store
             .request_run_cancel(&run.id, &caller.agent_id)
             .await?;
     }
-    let (run, _events) = state
-        .store
-        .record_run_steer(&run.id, &caller.agent_id, text, body.mode)
-        .await?;
     let message = state
         .store
         .post_message(PostMessage {

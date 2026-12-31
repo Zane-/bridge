@@ -192,10 +192,90 @@ pub(crate) fn wake_dependent(
     ))
 }
 
+/// Looks up a distinct open `item:<owner_id>` route in `session_routes` for `item.project_slug`
+/// whose `worktree_branch` matches `item.branch` (exact case-sensitive match on non-empty trimmed
+/// branch), preferring the route whose `agent_id` matches `author` or whose item is
+/// `item.parent_id`.
+fn find_branch_owning_item(
+    tx: &Connection,
+    item: &WorkItem,
+    author: &str,
+) -> BridgeResult<Option<String>> {
+    let Some(branch) = item
+        .branch
+        .as_deref()
+        .map(str::trim)
+        .filter(|b| !b.is_empty())
+    else {
+        return Ok(None);
+    };
+    let mut stmt = tx
+        .prepare(
+            "SELECT scope_key, agent_id, worktree_branch, updated_at
+             FROM session_routes
+             WHERE project_slug = ?1
+               AND scope_key LIKE 'item:%'
+               AND worktree_branch IS NOT NULL
+               AND trim(worktree_branch) = ?2
+             ORDER BY updated_at DESC, id ASC",
+        )
+        .map_err(|err| map_sqlite_err("prepare branch-owning scope lookup", &err))?;
+    let rows = stmt
+        .query_map(params![item.project_slug, branch], |row| {
+            Ok((
+                row.get::<_, String>(0)?,
+                row.get::<_, String>(1)?,
+                row.get::<_, String>(2)?,
+                row.get::<_, String>(3)?,
+            ))
+        })
+        .map_err(|err| map_sqlite_err("query branch-owning scope lookup", &err))?;
+
+    let mut best: Option<((bool, bool, bool, String), String)> = None;
+    for row in rows {
+        let (scope_key, route_agent, route_branch, updated_at) =
+            row.map_err(|err| map_sqlite_err("read branch-owning scope row", &err))?;
+        if route_branch.trim() != branch {
+            continue;
+        }
+        let Some(owner_id) = scope_key
+            .strip_prefix("item:")
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        else {
+            continue;
+        };
+        let Some(owner_item) = fetch_item_by_id(tx, owner_id)? else {
+            continue;
+        };
+        if owner_item.project_slug != item.project_slug
+            || resolves_blockers(owner_item.status)
+            || owner_item.archived_at.is_some()
+        {
+            continue;
+        }
+        let rank = (
+            route_agent.trim().eq_ignore_ascii_case(author),
+            item.parent_id.as_deref() == Some(owner_id),
+            owner_id == item.id,
+            updated_at,
+        );
+        if best.as_ref().is_none_or(|(best_rank, _)| rank > *best_rank) {
+            best = Some((rank, owner_item.id));
+        }
+    }
+
+    Ok(best.and_then(|(_, owner_id)| (owner_id != item.id).then_some(owner_id)))
+}
+
 /// Tells the author of `item`'s pull request that it now conflicts with its base branch. The caller
 /// checks that it didn't before, so this pings once however many syncs or pushes the conflict
 /// lasts. The reference also names the head, so a conflict that comes and goes without a push
 /// doesn't ping again.
+///
+/// When an open `item:<owner_id>` session route owns the PR's `worktree_branch`, the wakeup is
+/// posted to that branch-owning `item:<owner_id>` channel so conflicts wake the exact worktree
+/// checked out on `item.branch`.
 pub(crate) fn wake_conflicting_author(
     tx: &Connection,
     item: &WorkItem,
@@ -216,18 +296,33 @@ pub(crate) fn wake_conflicting_author(
     else {
         return Ok(None);
     };
-    let body = format!(
-        "@{author} [Conflicts] PR #{pr_number} {title}\nIt can't merge until its conflicts with the base branch are resolved.\nItem: {id} · Status: {status} · Priority: {priority}\nNext: merge the base branch into the PR's branch, resolve the conflicts and push.",
-        title = defang_mentions(&item.title),
-        id = item.id,
-        status = item.status.as_str(),
-        priority = item.priority.as_str(),
+    let branch_owner_id = find_branch_owning_item(tx, item, author)?;
+    let channel = branch_owner_id.as_deref().map_or_else(
+        || format!("item:{}", item.id),
+        |owner| format!("item:{owner}"),
     );
+    let body = if let Some(ref owner_id) = branch_owner_id {
+        format!(
+            "@{author} [Conflicts] PR #{pr_number} {title}\nIt can't merge until its conflicts with the base branch are resolved.\nPR item: {id} · Branch owner: {owner_id} · Status: {status} · Priority: {priority}\nNext: merge the base branch into the PR's branch, resolve the conflicts and push.",
+            title = defang_mentions(&item.title),
+            id = item.id,
+            status = item.status.as_str(),
+            priority = item.priority.as_str(),
+        )
+    } else {
+        format!(
+            "@{author} [Conflicts] PR #{pr_number} {title}\nIt can't merge until its conflicts with the base branch are resolved.\nItem: {id} · Status: {status} · Priority: {priority}\nNext: merge the base branch into the PR's branch, resolve the conflicts and push.",
+            title = defang_mentions(&item.title),
+            id = item.id,
+            status = item.status.as_str(),
+            priority = item.priority.as_str(),
+        )
+    };
     let outcome = insert_caused_message_in_tx(
         tx,
         PostMessage {
             project_slug: item.project_slug.clone(),
-            channel: format!("item:{}", item.id),
+            channel,
             author_id: SYSTEM_AUTHOR_ID.to_string(),
             author_display: Some("Bridge".to_string()),
             author_role: Some(AgentRole::Agent),

@@ -109,7 +109,8 @@ async fn files_index_scopes_filters_and_pages() -> Result<()> {
         )
         .await?;
 
-    // Whole project: every penny upload plus the linked stray; readers may list it.
+    // Whole project: strictly penny uploads only — stray files uploaded under another project
+    // never bleed into penny's file explorer even when referenced in a message.
     let all = server
         .get_json("/api/projects/penny/files", Some(&viewer))
         .await?;
@@ -119,14 +120,26 @@ async fn files_index_scopes_filters_and_pages() -> Result<()> {
             "board-mockup.html",
             "plan.md",
             "screenshot.png",
-            "stray.json",
             "unshared.csv"
         ]
     );
-    assert_eq!(all["total"], 5);
+    assert_eq!(all["total"], 4);
     assert_eq!(
         all["counts"],
-        json!({ "mockup": 1, "image": 1, "document": 1, "data": 2 })
+        json!({ "mockup": 1, "image": 1, "document": 1, "data": 1 })
+    );
+    // Hub owner also sees strictly penny files (never cross-project attachments).
+    let owner_all = server
+        .get_json("/api/projects/penny/files", Some(&zane))
+        .await?;
+    assert_eq!(
+        names(&owner_all),
+        [
+            "board-mockup.html",
+            "plan.md",
+            "screenshot.png",
+            "unshared.csv"
+        ]
     );
     assert!(all["files"][0].get("data").is_none());
     let listed_mockup = all["files"]
@@ -182,7 +195,7 @@ async fn files_index_scopes_filters_and_pages() -> Result<()> {
         by_snippet["files"][0]["refs"][0]["snippet"],
         format!("Draft: [mockup](/api/attachments/{mockup})")
     );
-    // "zane" uploaded two files and shared two others.
+    // "zane" uploaded screenshot.png and shared mockup/plan.
     let by_person_and_kind = server
         .get_json("/api/projects/penny/files?q=zane&kind=image", Some(&neon))
         .await?;
@@ -190,14 +203,14 @@ async fn files_index_scopes_filters_and_pages() -> Result<()> {
     assert_eq!(by_person_and_kind["total"], 1);
     assert_eq!(
         by_person_and_kind["counts"],
-        json!({ "mockup": 1, "image": 1, "document": 1, "data": 1 })
+        json!({ "mockup": 1, "image": 1, "document": 1 })
     );
 
     // Paging keeps the full total.
     let page = server
-        .get_json("/api/projects/penny/files?limit=2&offset=4", Some(&neon))
+        .get_json("/api/projects/penny/files?limit=2&offset=3", Some(&neon))
         .await?;
-    assert_eq!(page["total"], 5);
+    assert_eq!(page["total"], 4);
     assert_eq!(page["files"].as_array().unwrap().len(), 1);
 
     assert_eq!(

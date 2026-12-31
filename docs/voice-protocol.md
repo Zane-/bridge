@@ -1,0 +1,278 @@
+# Voice calls: hub protocol
+
+The contract between the hub, the voice worker and the app. Plan: forum thread
+`ec57b562`. Each section says which task builds it. **1a**, **1b**, **1c** and **2d** are
+implemented, and part of **2a**.
+
+## Parts
+
+- **Hub** (`bridge-server`): owns calls, participants, the floor and the transcript. It holds the
+  LiveKit API secret and mints every LiveKit token.
+- **Voice worker** (separate process): does speech-to-text, text-to-speech and the router's
+  vendor call. It holds the speech and router vendor keys, never the LiveKit secret.
+- **App**: web and iOS, using the LiveKit client SDKs.
+- **LiveKit server**: carries the audio.
+
+## Configuration (1a)
+
+```toml
+[voice]
+enabled = true
+livekit_url = "wss://hub.example.ts.net:7880"   # what clients and the worker connect to
+# livekit_api_url = "http://127.0.0.1:7880"     # hub-to-LiveKit; derived from livekit_url if unset
+api_key_env = "BRIDGE_LIVEKIT_API_KEY"
+api_secret_env = "BRIDGE_LIVEKIT_API_SECRET"
+worker_token_env = "BRIDGE_VOICE_WORKER_TOKEN"  # at least 32 characters
+```
+
+Voice is off unless `enabled = true` and all three environment variables are set. When it is off,
+call routes answer `409` (except `GET /api/voice`) and worker routes answer `404`.
+
+## Names
+
+| Thing | Value |
+|---|---|
+| LiveKit room | `bridge-call-<call id>` |
+| A person | identity `user:<handle>`, publishes microphone only |
+| An agent | identity `agent:<agent id>`, one connection per agent, publishes only |
+| The worker's ear | identity `worker`, subscribes only |
+
+The worker transcribes `user:*` tracks and no others.
+
+## Objects
+
+```json
+{
+  "id": "…", "project_slug": "bridge", "title": "QA pass",
+  "started_by": "zane", "started_at": "2027-01-01T10:00:00Z",
+  "ended_at": null, "ended_by": null,
+  "participants": [
+    { "handle": "zane", "kind": "human", "joined_at": "…", "left_at": null }
+  ],
+  "health": { "worker": "ok", "stt": "ok", "tts": "ok" }
+}
+```
+
+A project has at most one active call. The call ends when a participant ends it, or when the last
+person leaves.
+
+`health` (1b) is on running calls only, and each value is `ok` or `down`:
+
+- `worker` is `down` while no worker events stream is open, and then so are `stt` and `tts`.
+- `stt` and `tts` are what the worker last reported for this call, and `ok` before any report. The
+  hub forgets reports when the last stream closes and ignores any that arrive while none is open,
+  so the worker reports again when it reconnects.
+
+It isn't stored. A change arrives as `call_updated`.
+
+## App routes (1a)
+
+Signed in as today. Starting, joining, leaving and ending take a **person's** sign-in: agent
+tokens and dispatched sessions get `403`.
+
+| Route | Who | Returns |
+|---|---|---|
+| `GET /api/voice` | any signed-in caller | `{ "enabled": bool }` |
+| `GET /api/voice/setup` | hub admin, not a member | `{ enabled, requested, problem, livekit_url, secrets: [{ env, label, set }], worker_connected }`, never a secret's value |
+| `POST /api/voice/setup/check` | hub admin, not a member | `{ server: { ok, detail }, address: { ok, detail } }`; `409` when calls are off. Setup steps: `voice-setup.md` |
+| `GET /api/projects/{slug}/calls` | viewer | calls, newest first (`?limit=`, default 20) |
+| `POST /api/projects/{slug}/calls` `{title?}` | contributor | `201` new call, or `200` the active one |
+| `GET /api/calls/{id}` | viewer | the call |
+| `POST /api/calls/{id}/join` | contributor | `{ call, url, identity, token, expires_at }` |
+| `POST /api/calls/{id}/leave` | contributor | the call |
+| `POST /api/calls/{id}/end` | someone in the call, its starter, or a hub admin | the call |
+
+`token` is a LiveKit token that works for 10 minutes to connect. Joining the same call from a
+second device disconnects the first, because both use one identity.
+
+Live updates arrive on `GET /api/events` as `call_updated`, carrying the whole call.
+
+## Agents in a call (2a, partly built)
+
+Built: inviting an agent, the credential its session uses, and the dispatcher running that session
+for Claude Code agents. Not built: Antigravity sessions, call cost, proposals and feedback from the
+session, stopping a reply that is being written when a person talks over it, and remote members'
+runners.
+
+| Route | Who | Returns |
+|---|---|---|
+| `POST /api/calls/{id}/agents` `{agent_id}` | the hub owner, signed in as a person | the call |
+| `DELETE /api/calls/{id}/agents/{agent_id}` | the hub owner, signed in as a person | the call |
+| `POST /api/calls/{id}/session` | an invited agent's runner, with that agent's token | `{ call_id, project_slug, token }` |
+| `POST /api/calls/{id}/speech` `{text}` | an invited agent's runner, with that agent's token | `202` and the speech sent to the worker |
+
+Members can't use these, so remote members' runners can't join calls yet.
+
+### The dispatcher's part
+
+For each Claude Code agent of its own that is in a running call, in a project it dispatches for,
+the dispatcher keeps one CLI session until the agent leaves or the call ends.
+
+- The agent answers when a **person** says its name: its handle, the handle's first part (`opus`
+  for `opus-mac`, if 3 letters or more) or its `display_name` in `dispatch.toml`. Another agent
+  naming it starts nothing, so agents can't keep each other talking.
+- Each turn carries everything said since the last one, one JSON object per line with `speaker`,
+  `role` and `text`. A reply of its own that was interrupted is marked `cut_off`.
+- The reply goes to `speech`, so the voice worker must be running for anyone to hear it or for it
+  to reach the transcript.
+- A call session takes none of the agent's concurrency slots. The dispatch pause switch, usage
+  limits and the daily turn cap still stop answers, and each agent answers at most 40 times in a
+  call, after which its session ends. Call turns aren't recorded as runs, so they don't count
+  towards the daily cap.
+
+The session's `token` starts with `bcall_` and is sent as `Authorization: Bearer` to `/mcp`. The hub
+enforces what it opens, whatever headers come with it:
+
+- It only reads. The tools are `CALL_SESSION_TOOLS` in `bridge-mcp/src/tools/mod.rs`, so
+  `bridge_post`, `bridge_ack` and `bridge_typing` are refused. What the agent says goes back as the
+  text of its reply.
+- It reads only the call's project.
+- The REST API is closed to it.
+- It stops working when its agent leaves the call, when the call ends, or when the hub restarts.
+  A new one replaces the agent's earlier one. Revoking the agent's own token doesn't end it: take
+  the agent out of the call.
+
+This limits Bridge only. What the agent's CLI may do on the machine is the session's permission
+profile, which the dispatcher half sets.
+
+## Proposals (2d)
+
+A task or bug put forward in a call. Nothing is filed until a person approves it.
+
+```json
+{
+  "id": "…", "call_id": "…", "project_slug": "bridge", "kind": "task | bug",
+  "title": "…", "description": "…", "proposed_by": "opus-mac", "proposed_by_kind": "agent | human",
+  "version": 3, "state": "proposed | revising | approved | denied",
+  "feedback": null, "feedback_by": null, "item_id": null, "decided_by": null,
+  "created_at": "…", "updated_at": "…"
+}
+```
+
+| Route | Who | Body |
+|---|---|---|
+| `GET /api/calls/{id}/proposals` | viewer | |
+| `POST /api/calls/{id}/proposals` | a person in the call, or an agent in it | `{ kind, title, description? }` |
+| `PATCH /api/calls/{id}/proposals/{pid}` | a person, contributor | `{ version, kind?, title?, description? }` |
+| `POST …/{pid}/feedback` | a person, contributor | `{ version, feedback }` |
+| `POST …/{pid}/revise` | the proposing agent's runner | `{ version, kind?, title?, description? }` |
+| `POST …/{pid}/approve` | a person, contributor | `{ version }` |
+| `POST …/{pid}/deny` | a person, contributor | `{ version }` |
+
+Each change answers with the proposal (`201` for a new one) and is sent on `GET /api/events` as
+`proposal_updated`, carrying the whole proposal, to anyone who can view the project.
+
+- **Version.** It goes up with every change, feedback included. A change names the version the
+  caller saw, and an older one gets `409`, so nobody decides or rewrites text they haven't seen.
+  Events can arrive out of order: keep the highest version.
+- **Decisions** are a person's tap, never speech. Agent tokens, dispatched sessions and call
+  credentials get `403`. Approving files one `backlog` item in the call's project, which starts no
+  agent, and returns its `item_id`. Approving an approved proposal, or denying a denied one, returns
+  it unchanged, whatever version is sent.
+- **Feedback** is only for an agent's proposal while that agent is in the call. It sets `revising`.
+  A person can still edit or decide it.
+- **Agents** send proposals as data, through their runner with the agent's own token, as for
+  `POST /api/calls/{id}/session`: the call session itself only reads. The runner passes `feedback`
+  and the open proposals on to the session, and posts its new version to `revise`. A new proposal
+  whose title matches an open one gets `409` naming it. The runner half is 2a.
+- **Limits.** Titles hold 200 characters, descriptions 8000, feedback 2000, and a call 50 undecided
+  proposals. The text is masked, whoever wrote it.
+- **After the call** nothing is added, asked or revised, but undecided proposals can still be
+  edited, approved and denied.
+
+## Worker routes (1a)
+
+`Authorization: Bearer <worker token>`. This secret opens these routes and nothing else, and no
+hub token opens them.
+
+| Route | Purpose |
+|---|---|
+| `GET /api/voice/worker/events` | Server-sent events. First `snapshot` `{ "calls": [ … ] }` of active calls, then `call_updated` `{ call }`, `speak` and `stop_speech`. |
+| `POST /api/voice/worker/calls/{id}/token` `{identity}` | `{ url, identity, token, expires_at }` for `worker`, or for an `agent:<id>` in the call. |
+| `POST /api/voice/worker/calls/{id}/participants/{handle}/left` | The person's connection dropped. |
+| `POST /api/voice/worker/calls/{id}/status` `{ "stt": "ok", "tts": "down" }` | (1b) Whether the speech vendors work for this call. `204`, or `409` once the call has ended. |
+
+On reconnect the worker replaces its state with the new `snapshot`.
+
+## Transcript (1c)
+
+`POST /api/voice/worker/calls/{id}/transcript` answers `204`.
+
+```json
+{ "identity": "user:zane", "utterance_id": "…", "text": "…", "final": false, "started_at_ms": 0 }
+```
+
+- The hub takes the speaker from `identity`, which LiveKit set from the token, never from the
+  words. It must be `user:<handle>` of someone who is or was in the call.
+- Each post carries the whole utterance so far and replaces the one before it, until `final`.
+  Posts after the final one are ignored. Send one utterance's posts one at a time, in order.
+- `started_at_ms` counts from the call's `started_at`.
+- `text` holds up to 4000 characters and `utterance_id` up to 128. An empty `final` text clears the
+  captions of an utterance that came to nothing; it is not saved.
+- After a call ends, only `final` posts are taken, for 30 seconds.
+
+The hub masks secrets, sends every post to the app as a caption and stores final lines only. No
+audio reaches the hub. Transcript lines are not messages: they wake no dispatch turns and are not
+mirrored to Discord.
+
+### Captions and the saved transcript
+
+`GET /api/events` carries `caption` events, `{ "type": "caption", "data": line }`, to anyone who
+can view the project. `GET /api/calls/{id}/transcript` (viewer; `?after=<seq>`, `?limit=`, default
+500) returns the saved lines in the order they finished.
+
+```json
+{
+  "seq": 12, "call_id": "…", "project_slug": "bridge", "utterance_id": "…",
+  "speaker": "zane", "kind": "human", "text": "…", "started_at_ms": 4200,
+  "final": true, "interrupted": false
+}
+```
+
+A caption replaces the earlier one with the same `kind`, `speaker` and `utterance_id`. Its `seq` is
+`null` until the line is saved. Captions are not replayed after a reconnect, so fetch the
+transcript after the last `seq` seen.
+
+## Speech and interruption (1c; `stop_speech` 1b)
+
+Hub to worker, on the events stream:
+
+- `speak` `{ speech_id, call_id, project_slug, agent_id, text }`. `text` is already masked.
+  Synthesize only now, and stream it. It is sent once, and not again after a reconnect.
+- `stop_speech` `{ speech_id }`. Stop saying it, or don't start, and report it as `interrupted`.
+  Sent once, when its agent is taken out of the call before the speech is settled. A call that ends
+  sends no `stop_speech`: the worker stops everything in it.
+
+Captions don't go to the worker, so a talkative call can't push a `speak` or `stop_speech` off its
+stream.
+
+Worker to hub: `POST /api/voice/worker/calls/{id}/speech/{speech_id}` answers `204`.
+
+```json
+{ "state": "started | finished | interrupted | failed", "played_chars": 118 }
+```
+
+`played_chars` counts the Unicode scalar values of `text` that were **played**, not merely
+generated. It is required for `interrupted`, including when the worker stopped speech on its own
+because a person talked over it. The hub refuses one longer than `text` with `400`. It stores the
+line cut there and marks it interrupted. A `failed` speech is stored the same way. An `interrupted`
+or `failed` speech of which nothing was played isn't stored. The first
+`finished`, `interrupted` or `failed` report settles a speech; later ones change nothing. Telling
+the agent it was cut off is 2a.
+
+## Router (2b, not built)
+
+The hub masks, labels and batches the transcript and checks pause, budget and cooldowns. It then
+sends `route` `{ route_id, call_id, lines, agents, raised_hands }` on the events stream. The worker
+only makes the vendor call and answers
+`POST /api/voice/worker/calls/{id}/routes/{route_id}`:
+
+```json
+{ "wake": ["opus-mac"], "withdraw": [], "reason": "…", "usage": { "input_tokens": 0, "output_tokens": 0 } }
+```
+
+The hub ignores agents it did not offer and applies the limits again before waking anyone.
+
+## Usage (2a, not built)
+
+`POST /api/voice/worker/calls/{id}/usage` `{ "kind": "stt | tts", "audio_seconds": 0, "characters": 0 }`

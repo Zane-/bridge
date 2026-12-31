@@ -16,11 +16,14 @@ import {
   type BridgeFilterSection,
 } from '@/components/bridge-filter-dropdown';
 import { BridgeRefreshScrollView } from '@/components/bridge-refresh-scroll-view';
+import { BuildPoolCard } from '@/components/build-pool-card';
 import { ConflictRadarCard } from '@/components/conflict-radar-card';
+import { DefaultBranchCiBanner } from '@/components/default-branch-ci-banner';
 import { Icon, type IconName } from '@/components/icon';
 import { isRunActive, LiveRunCard } from '@/components/live-run-card';
 import { RelativeTime } from '@/components/relative-time';
 import { ReviewMarksRow } from '@/components/review-marks-row';
+import { SubagentsStrip } from '@/components/subagents-strip';
 import {
   buildItemStatusMap,
   classifyModel,
@@ -31,6 +34,7 @@ import {
   PRIORITY_ORDER,
   shortSha,
 } from '@/lib/format';
+import { findSubagentForScope, resolveAgentDisplayName } from '@/lib/run-lifecycle';
 import { useBridgeStore } from '@/state/bridge-store';
 import { DESKTOP_BREAKPOINT, MIN_TOUCH_TARGET, radius, spacing, typography, useAppTheme } from '@/theme';
 import type {
@@ -71,6 +75,7 @@ function formatScopeLabel(scopeKey: string): string {
   if (scopeKey.startsWith('channel:')) return `#${scopeKey.slice(8)}`;
   if (scopeKey.startsWith('thread:')) return `Thread ${scopeKey.slice(7, 15)}`;
   if (scopeKey.startsWith('item:')) return `Item ${scopeKey.slice(5, 13)}`;
+  if (scopeKey.startsWith('subagent:')) return 'Subagent';
   return scopeKey;
 }
 
@@ -129,10 +134,9 @@ export function NowScreen() {
   const router = useRouter();
   const {
     agents,
+    humanMembersById,
     approvals,
     pendingApprovals: allPendingApprovals,
-    projects,
-    selectProject,
     caller,
     items,
     locks,
@@ -141,15 +145,19 @@ export function NowScreen() {
     dispatchControl,
     sessionRoutes,
     activeRuns,
+    subagents,
     listRuns,
     agentTelemetry,
     refreshAgentTelemetry,
+    refreshBuildLeases,
+    refreshSubagents,
     setDispatchPaused,
     resetSessionRoute,
     loading,
     lastSyncedAt,
     refreshAll,
     activeProject,
+    bridges,
     copyText,
     showToast,
   } = useBridgeStore();
@@ -167,22 +175,28 @@ export function NowScreen() {
       project: activeProject?.slug,
       limit: 40,
     }).catch(() => {});
-  }, [activeProject?.slug, listRuns]);
+    void refreshBuildLeases();
+    void refreshSubagents({ project: activeProject?.slug });
+  }, [activeProject?.slug, listRuns, refreshBuildLeases, refreshSubagents]);
 
-  // Refresh server-derived telemetry every 30s so silent agents decay visibly even with zero new SSE traffic.
+  // Refresh server-derived telemetry, host load, and subagents every 30s even with zero new SSE traffic.
   useEffect(() => {
     const timer = setInterval(() => {
       void refreshAgentTelemetry();
+      void refreshBuildLeases();
+      void refreshSubagents({ project: activeProject?.slug });
     }, 30_000);
     return () => clearInterval(timer);
-  }, [refreshAgentTelemetry]);
+  }, [activeProject?.slug, refreshAgentTelemetry, refreshBuildLeases, refreshSubagents]);
 
   const handleRefresh = useCallback(async () => {
     await Promise.all([
       refreshAll(),
       listRuns({ project: activeProject?.slug, limit: 40 }).catch(() => {}),
+      refreshBuildLeases(),
+      refreshSubagents({ project: activeProject?.slug }),
     ]);
-  }, [activeProject?.slug, listRuns, refreshAll]);
+  }, [activeProject?.slug, listRuns, refreshAll, refreshBuildLeases, refreshSubagents]);
 
   const projectSessions = useMemo(() => {
     return activeRuns.filter(
@@ -215,15 +229,20 @@ export function NowScreen() {
   const itemStatusById = useMemo(() => buildItemStatusMap(items), [items]);
 
   const needsYouItems = useMemo(() => {
+    const slug = activeProject?.slug;
     return items
-      .filter((item) => itemNeedsOperator(item, reviewSummaries[item.id], itemStatusById))
+      .filter(
+        (item) =>
+          (!slug || item.project_slug === slug) &&
+          itemNeedsOperator(item, reviewSummaries[item.id], itemStatusById),
+      )
       .sort((a, b) => {
         const pa = PRIORITY_ORDER[a.priority] ?? 9;
         const pb = PRIORITY_ORDER[b.priority] ?? 9;
         if (pa !== pb) return pa - pb;
         return b.updated_at.localeCompare(a.updated_at);
       });
-  }, [itemStatusById, items, reviewSummaries]);
+  }, [activeProject?.slug, itemStatusById, items, reviewSummaries]);
 
   const liveTelemetry: AgentTelemetry[] = useMemo(() => {
     if (agentTelemetry.length > 0) return agentTelemetry;
@@ -272,13 +291,7 @@ export function NowScreen() {
     );
   }, [activeProject?.slug, allPendingApprovals, approvals]);
 
-  const otherProjectPendingApprovals = useMemo(() => {
-    const slug = activeProject?.slug;
-    if (!slug) return [];
-    return allPendingApprovals.filter((a) => a.state === 'pending' && a.project_slug !== slug);
-  }, [activeProject?.slug, allPendingApprovals]);
-
-  const totalPendingApprovals = pendingApprovals.length + otherProjectPendingApprovals.length;
+  const totalPendingApprovals = pendingApprovals.length;
 
   const needsInputRoutes = useMemo(() => {
     const slug = activeProject?.slug;
@@ -334,9 +347,7 @@ export function NowScreen() {
       : totalPendingApprovals > 0 && needsYouItems.length > 0
         ? `${totalPendingApprovals} pending ${totalPendingApprovals === 1 ? 'decision' : 'decisions'} and ${needsYouItems.length} blocked ${needsYouItems.length === 1 ? 'item' : 'items'}.`
         : totalPendingApprovals > 0
-          ? otherProjectPendingApprovals.length > 0 && pendingApprovals.length === 0
-            ? 'Pending approval cards awaiting your decision in another project.'
-            : 'Pending approval cards awaiting your decision.'
+          ? 'Pending approval cards awaiting your decision.'
           : needsYouItems.length > 0
             ? 'Blocked items need your attention.'
             : 'An agent session needs your input.';
@@ -388,6 +399,18 @@ export function NowScreen() {
       const tid = route.scope_key.slice(7);
       const found = threads.find((t) => t.id === tid);
       if (found) return found.title;
+    }
+    if (route.scope_key.startsWith('subagent:')) {
+      const matched = findSubagentForScope(route.scope_key, subagents);
+      if (matched) {
+        const parentDisplay = resolveAgentDisplayName(
+          matched.parent_agent_id,
+          agents,
+          humanMembersById,
+        );
+        return `Subagent · from ${parentDisplay}`;
+      }
+      return 'Subagent';
     }
     return formatScopeLabel(route.scope_key);
   };
@@ -598,6 +621,8 @@ export function NowScreen() {
           alignSelf: 'center',
         }}
       >
+        <DefaultBranchCiBanner checks={bridges.github.main_checks} onCopySha={copyText} />
+
         {activeTab === 'needs_you' ? (
           <>
             {/* Hero Answer: Does anything need you? */}
@@ -660,51 +685,6 @@ export function NowScreen() {
                   {pendingApprovals.map((apr) => (
                     <ApprovalCard key={apr.id} approval={apr} />
                   ))}
-                </View>
-              ) : null}
-
-              {otherProjectPendingApprovals.length > 0 ? (
-                <View style={{ marginTop: spacing.md, gap: spacing.sm }}>
-                  <Text style={[typography.sectionTitle, { color: colors.warning }]}>
-                    Waiting in other projects
-                  </Text>
-                  {otherProjectPendingApprovals.map((apr) => {
-                    const projName =
-                      projects.find((p) => p.slug === apr.project_slug)?.name || apr.project_slug;
-                    return (
-                      <View key={apr.id} style={{ gap: 6 }}>
-                        <View
-                          style={{
-                            flexDirection: 'row',
-                            alignItems: 'center',
-                            justifyContent: 'space-between',
-                            flexWrap: 'wrap',
-                            gap: spacing.xs,
-                          }}
-                        >
-                          <Badge label={projName} tone="warning" icon="code-branch" />
-                          <Pressable
-                            accessibilityRole="button"
-                            onPress={() => void selectProject(apr.project_slug)}
-                            style={({ pressed }) => ({
-                              paddingHorizontal: spacing.sm,
-                              paddingVertical: 3,
-                              borderRadius: radius.full,
-                              backgroundColor: colors.surfaceRaised,
-                              borderWidth: 1,
-                              borderColor: colors.border,
-                              opacity: pressed ? 0.75 : 1,
-                            })}
-                          >
-                            <Text style={[typography.caption, { color: colors.accent, fontWeight: '600' }]}>
-                              {`Switch to ${projName}`}
-                            </Text>
-                          </Pressable>
-                        </View>
-                        <ApprovalCard approval={apr} />
-                      </View>
-                    );
-                  })}
                 </View>
               ) : null}
 
@@ -1240,8 +1220,14 @@ export function NowScreen() {
               )}
             </View>
 
+            {/* Live Build Pool & Host Load Card */}
+            <BuildPoolCard />
+
             {/* File-Overlap Radar for active sessions */}
             <ConflictRadarCard activeRuns={inProgressSessions} />
+
+            {/* Cross-Model Subagents Strip (zero clutter when none exist) */}
+            <SubagentsStrip />
 
             {/* Agent Sessions List with Unified Status Dropdown */}
             <View style={{ gap: spacing.sm }}>

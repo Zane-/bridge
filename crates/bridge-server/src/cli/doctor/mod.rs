@@ -1,7 +1,7 @@
 //! `bridge doctor`: will agents run if you walk away now?
 //!
 //! Checks the database, `dispatch.toml`, tokens, project folders, the running hub and its
-//! dispatcher, agent CLI sign-ins and push. Every problem is one plain line, and any failure makes
+//! dispatcher, agent CLI sign-ins, push and voice calls. Every problem is one plain line, and any failure makes
 //! the command exit non-zero. It starts no agent turns and never prints a secret.
 
 mod agent_cli;
@@ -11,6 +11,7 @@ mod push;
 mod testing;
 #[cfg(test)]
 mod tests;
+mod voice;
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
@@ -38,7 +39,7 @@ enum Level {
     Ok,
     /// Worth knowing, but agents still run.
     Warn,
-    /// Agents, or a push you rely on, will not work.
+    /// Agents, or a push or calls you rely on, will not work.
     Fail,
 }
 

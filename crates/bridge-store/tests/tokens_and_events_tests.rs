@@ -192,12 +192,14 @@ async fn subscribe_broadcasts_all_write_events_in_order() {
             head_sha: Some("abc".to_string()),
             checks_status: None,
             is_draft: false,
+            is_fork: false,
             parent_id: None,
             blocked_by: Vec::new(),
             acceptance_criteria: Vec::new(),
             external_readonly: false,
             milestone_id: None,
             from_github_sync: false,
+            allow_checks_event: false,
         })
         .await
         .expect("create item");
@@ -294,12 +296,14 @@ async fn multi_connection_wal_claim_race_allows_exactly_one_winner() {
             head_sha: None,
             checks_status: None,
             is_draft: false,
+            is_fork: false,
             parent_id: None,
             blocked_by: Vec::new(),
             acceptance_criteria: Vec::new(),
             external_readonly: false,
             milestone_id: None,
             from_github_sync: false,
+            allow_checks_event: false,
         })
         .await
         .expect("create item");

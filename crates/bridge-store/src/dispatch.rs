@@ -2,12 +2,12 @@
 //! dispatch claims.
 
 use bridge_core::{
-    AgentDispatchSettings, AgentRole, BridgeError, BridgeResult, ClaimDispatch,
+    AgentDispatchSettings, AgentRole, BridgeError, BridgeResult, BuildPriority, ClaimDispatch,
     ClaimDispatchOutcome, CompleteDispatchRun, DispatchControl, DispatchRouteFilter, DispatchRun,
     DispatchRunState, GOAL_BUDGET_CLAIM_REASON, MEMBER_LIMIT_CLAIM_REASON, MessageSource, Origin,
     PermissionProfile, ProjectDispatchSettings, ProjectDispatchSettingsPatch, RunEvent,
-    SessionRoute, SessionState, TALK_ONLY_CLAIM_REASON, UpdateDispatchRunWorkspace, UsageLimit,
-    UsdCost, WORK_BUSY_CLAIM_REASON, now_rfc3339,
+    SessionRoute, SessionState, SubagentTask, TALK_ONLY_CLAIM_REASON, UpdateDispatchRunWorkspace,
+    UsageLimit, UsdCost, WORK_BUSY_CLAIM_REASON, now_rfc3339,
 };
 use rusqlite::types::Value;
 use rusqlite::{Connection, OptionalExtension, Row, TransactionBehavior, params, params_from_iter};
@@ -581,23 +581,33 @@ pub(crate) fn upsert_agent_dispatch_settings(
 const PROJECT_SETTINGS_COLUMNS: &str = "
     project_slug, enabled, allow_agent_worktree_edit, max_permission_profile,
     allowed_agents_json, lead_agent, updated_at, updated_by, auto_merge, verify_suites_json,
-    model_overrides_json, task_sync_json
+    model_overrides_json, task_sync_json, toolchains_json, allowed_commands_json,
+    build_priority
 ";
 
+fn read_json_col<T: serde::de::DeserializeOwned>(
+    row: &Row<'_>,
+    idx: usize,
+    col: &str,
+) -> BridgeResult<Option<T>> {
+    let raw: Option<String> = row
+        .get(idx)
+        .map_err(|err| map_sqlite_err(&format!("read dispatch_project_settings.{col}"), &err))?;
+    raw.as_deref()
+        .map(|json| decode_json::<T>(&format!("dispatch_project_settings.{col}"), json))
+        .transpose()
+}
+
 fn row_to_project_settings(row: &Row<'_>) -> BridgeResult<ProjectDispatchSettings> {
-    let read = |idx: usize, col: &str| -> BridgeResult<Option<i64>> {
+    let read_i64 = |idx: usize, col: &str| -> BridgeResult<Option<i64>> {
         row.get(idx)
             .map_err(|err| map_sqlite_err(&format!("read dispatch_project_settings.{col}"), &err))
     };
-    let enabled = read(1, "enabled")?;
-    let allow_edit = read(2, "allow_agent_worktree_edit")?;
-    let profile_raw: Option<String> = row.get(3).map_err(|err| {
-        map_sqlite_err(
-            "read dispatch_project_settings.max_permission_profile",
-            &err,
-        )
-    })?;
-    let max_permission_profile = profile_raw
+    let read_opt_str = |idx: usize, col: &str| -> BridgeResult<Option<String>> {
+        row.get(idx)
+            .map_err(|err| map_sqlite_err(&format!("read dispatch_project_settings.{col}"), &err))
+    };
+    let max_permission_profile = read_opt_str(3, "max_permission_profile")?
         .as_deref()
         .map(|raw| {
             parse_stored_enum::<PermissionProfile>(
@@ -606,70 +616,30 @@ fn row_to_project_settings(row: &Row<'_>) -> BridgeResult<ProjectDispatchSetting
             )
         })
         .transpose()?;
-    let agents_raw: Option<String> = row.get(4).map_err(|err| {
-        map_sqlite_err("read dispatch_project_settings.allowed_agents_json", &err)
-    })?;
-    let allowed_agents = agents_raw
-        .as_deref()
-        .map(|raw| decode_json::<Vec<String>>("dispatch_project_settings.allowed_agents_json", raw))
-        .transpose()?;
-    let suites_raw: Option<String> = row
-        .get(9)
-        .map_err(|err| map_sqlite_err("read dispatch_project_settings.verify_suites_json", &err))?;
-    let verify_suites = suites_raw
+    let build_priority = read_opt_str(14, "build_priority")?
         .as_deref()
         .map(|raw| {
-            decode_json::<Vec<bridge_core::VerifySuite>>(
-                "dispatch_project_settings.verify_suites_json",
-                raw,
-            )
-        })
-        .transpose()?;
-    let model_overrides_raw: Option<String> = row.get(10).map_err(|err| {
-        map_sqlite_err("read dispatch_project_settings.model_overrides_json", &err)
-    })?;
-    let model_overrides =
-        model_overrides_raw
-            .as_deref()
-            .map(|raw| {
-                decode_json::<
-                    std::collections::BTreeMap<String, bridge_core::AgentPhaseModelOverrides>,
-                >("dispatch_project_settings.model_overrides_json", raw)
-            })
-            .transpose()?;
-    let task_sync_raw: Option<String> = row
-        .get(11)
-        .map_err(|err| map_sqlite_err("read dispatch_project_settings.task_sync_json", &err))?;
-    let task_sync = task_sync_raw
-        .as_deref()
-        .map(|raw| {
-            decode_json::<bridge_core::TaskSyncConfig>(
-                "dispatch_project_settings.task_sync_json",
-                raw,
-            )
+            parse_stored_enum::<BuildPriority>("dispatch_project_settings.build_priority", raw)
         })
         .transpose()?;
     Ok(ProjectDispatchSettings {
         project_slug: row
             .get(0)
             .map_err(|err| map_sqlite_err("read dispatch_project_settings.project_slug", &err))?,
-        enabled: enabled.map(|v| v != 0),
-        allow_agent_worktree_edit: allow_edit.map(|v| v != 0),
+        enabled: read_i64(1, "enabled")?.map(|v| v != 0),
+        allow_agent_worktree_edit: read_i64(2, "allow_agent_worktree_edit")?.map(|v| v != 0),
         max_permission_profile,
-        allowed_agents,
-        lead_agent: row
-            .get(5)
-            .map_err(|err| map_sqlite_err("read dispatch_project_settings.lead_agent", &err))?,
-        updated_at: row
-            .get(6)
-            .map_err(|err| map_sqlite_err("read dispatch_project_settings.updated_at", &err))?,
-        updated_by: row
-            .get(7)
-            .map_err(|err| map_sqlite_err("read dispatch_project_settings.updated_by", &err))?,
-        auto_merge: read(8, "auto_merge")?.map(|v| v != 0),
-        verify_suites,
-        task_sync,
-        model_overrides,
+        allowed_agents: read_json_col(row, 4, "allowed_agents_json")?,
+        lead_agent: read_opt_str(5, "lead_agent")?,
+        updated_at: read_opt_str(6, "updated_at")?,
+        updated_by: read_opt_str(7, "updated_by")?,
+        auto_merge: read_i64(8, "auto_merge")?.map(|v| v != 0),
+        verify_suites: read_json_col(row, 9, "verify_suites_json")?,
+        model_overrides: read_json_col(row, 10, "model_overrides_json")?,
+        task_sync: read_json_col(row, 11, "task_sync_json")?,
+        toolchains: read_json_col(row, 12, "toolchains_json")?,
+        allowed_commands: read_json_col(row, 13, "allowed_commands_json")?,
+        build_priority,
         local: None,
     })
 }
@@ -766,6 +736,17 @@ fn normalize_project_dispatch_settings(
             Some(normalized)
         };
     }
+    if let Some(toolchains) = settings.toolchains.take() {
+        settings.toolchains = Some(bridge_core::normalize_toolchains(toolchains));
+    }
+    if let Some(commands) = settings.allowed_commands.take() {
+        let normalized = bridge_core::normalize_allowed_commands(commands)?;
+        settings.allowed_commands = if normalized.is_empty() {
+            None
+        } else {
+            Some(normalized)
+        };
+    }
     Ok(settings)
 }
 
@@ -821,12 +802,23 @@ pub(crate) fn patch_project_dispatch_settings(
         .as_ref()
         .map(|config| encode_json("dispatch_project_settings.task_sync_json", config))
         .transpose()?;
+    let toolchains_json = row
+        .toolchains
+        .as_ref()
+        .map(|list| encode_json("dispatch_project_settings.toolchains_json", list))
+        .transpose()?;
+    let allowed_commands_json = row
+        .allowed_commands
+        .as_ref()
+        .map(|list| encode_json("dispatch_project_settings.allowed_commands_json", list))
+        .transpose()?;
     tx.execute(
         "INSERT INTO dispatch_project_settings (
             project_slug, enabled, allow_agent_worktree_edit, max_permission_profile,
             allowed_agents_json, lead_agent, updated_at, updated_by, auto_merge,
-            verify_suites_json, model_overrides_json, task_sync_json
-         ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)
+            verify_suites_json, model_overrides_json, task_sync_json,
+            toolchains_json, allowed_commands_json, build_priority
+         ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15)
          ON CONFLICT(project_slug) DO UPDATE SET
             enabled = excluded.enabled,
             allow_agent_worktree_edit = excluded.allow_agent_worktree_edit,
@@ -838,7 +830,10 @@ pub(crate) fn patch_project_dispatch_settings(
             auto_merge = excluded.auto_merge,
             verify_suites_json = excluded.verify_suites_json,
             model_overrides_json = excluded.model_overrides_json,
-            task_sync_json = excluded.task_sync_json",
+            task_sync_json = excluded.task_sync_json,
+            toolchains_json = excluded.toolchains_json,
+            allowed_commands_json = excluded.allowed_commands_json,
+            build_priority = excluded.build_priority",
         params![
             row.project_slug,
             row.enabled.map(i64::from),
@@ -852,6 +847,9 @@ pub(crate) fn patch_project_dispatch_settings(
             suites_json,
             model_overrides_json,
             task_sync_json,
+            toolchains_json,
+            allowed_commands_json,
+            row.build_priority.map(BuildPriority::as_str),
         ],
     )
     .map_err(|err| map_sqlite_err("upsert dispatch_project_settings", &err))?;
@@ -1154,6 +1152,12 @@ fn refusal(
     coalesced_seqs: &[i64],
     origin: Option<&Origin>,
 ) -> BridgeResult<Option<&'static str>> {
+    if let Some(subagent_id) = bridge_core::subagent_id_from_channel(&claim.scope_key)
+        && let Some(sub) = crate::subagents::get_subagent(conn, subagent_id)?
+        && sub.status == bridge_core::SubagentStatus::Cancelled
+    {
+        return Ok(Some("subagent_cancelled"));
+    }
     let edits = claim.permission_profile == PermissionProfile::WorktreeEdit;
     // Refused rather than silently downgraded, so the dispatcher prepares a talk workspace and a
     // dispatcher that doesn't know the reason runs nothing.
@@ -1334,7 +1338,7 @@ fn posted_from(
 pub(crate) fn claim_dispatch(
     conn: &mut Connection,
     input: &ClaimDispatch,
-) -> BridgeResult<ClaimDispatchOutcome> {
+) -> BridgeResult<(ClaimDispatchOutcome, Option<SubagentTask>)> {
     let claim = normalize_claim(input)?;
     let now = now_rfc3339();
     let tx = conn
@@ -1344,12 +1348,15 @@ pub(crate) fn claim_dispatch(
     if get_dispatch_control(&tx)?.paused {
         tx.commit()
             .map_err(|err| map_sqlite_err("commit paused claim_dispatch tx", &err))?;
-        return Ok(ClaimDispatchOutcome {
-            claimed: false,
-            reason: Some("paused".to_string()),
-            route: None,
-            run: None,
-        });
+        return Ok((
+            ClaimDispatchOutcome {
+                claimed: false,
+                reason: Some("paused".to_string()),
+                route: None,
+                run: None,
+            },
+            None,
+        ));
     }
 
     let mut coalesced_seqs = input.coalesced_seqs.clone();
@@ -1372,12 +1379,15 @@ pub(crate) fn claim_dispatch(
                 fetch_route_by_key(&tx, &claim.agent_id, &claim.project_slug, &claim.scope_key)?;
             tx.commit()
                 .map_err(|err| map_sqlite_err("commit duplicate claim_dispatch tx", &err))?;
-            return Ok(ClaimDispatchOutcome {
-                claimed: false,
-                reason: Some("already_claimed".to_string()),
-                route: existing_route,
-                run: None,
-            });
+            return Ok((
+                ClaimDispatchOutcome {
+                    claimed: false,
+                    reason: Some("already_claimed".to_string()),
+                    route: existing_route,
+                    run: None,
+                },
+                None,
+            ));
         }
     }
 
@@ -1391,12 +1401,15 @@ pub(crate) fn claim_dispatch(
     if let Some(reason) = refusal(&tx, &claim, &coalesced_seqs, origin.as_ref())? {
         tx.commit()
             .map_err(|err| map_sqlite_err("commit refused claim_dispatch tx", &err))?;
-        return Ok(ClaimDispatchOutcome {
-            claimed: false,
-            reason: Some(reason.to_string()),
-            route: None,
-            run: None,
-        });
+        return Ok((
+            ClaimDispatchOutcome {
+                claimed: false,
+                reason: Some(reason.to_string()),
+                route: None,
+                run: None,
+            },
+            None,
+        ));
     }
 
     // `null` for a turn with nobody on record.
@@ -1406,12 +1419,15 @@ pub(crate) fn claim_dispatch(
         RouteClaimSlot::Busy(route) => {
             tx.commit()
                 .map_err(|err| map_sqlite_err("commit busy claim_dispatch tx", &err))?;
-            return Ok(ClaimDispatchOutcome {
-                claimed: false,
-                reason: Some("route_working".to_string()),
-                route: Some(*route),
-                run: None,
-            });
+            return Ok((
+                ClaimDispatchOutcome {
+                    claimed: false,
+                    reason: Some("route_working".to_string()),
+                    route: Some(*route),
+                    run: None,
+                },
+                None,
+            ));
         }
     };
 
@@ -1484,16 +1500,20 @@ pub(crate) fn claim_dispatch(
         .ok_or_else(|| BridgeError::Storage("claimed session_route disappeared".to_string()))?;
     let run = fetch_run_by_id(&tx, &run_id)?
         .ok_or_else(|| BridgeError::Storage("claimed dispatch_run disappeared".to_string()))?;
+    let synced_subagent = crate::subagents::sync_on_run_claimed(&tx, &run, &now)?;
 
     tx.commit()
         .map_err(|err| map_sqlite_err("commit claim_dispatch tx", &err))?;
 
-    Ok(ClaimDispatchOutcome {
-        claimed: true,
-        reason: None,
-        route: Some(route),
-        run: Some(run),
-    })
+    Ok((
+        ClaimDispatchOutcome {
+            claimed: true,
+            reason: None,
+            route: Some(route),
+            run: Some(run),
+        },
+        synced_subagent,
+    ))
 }
 
 /// Whether a later run has claimed the route since `run_id` did, as happens when the route is
@@ -1515,7 +1535,7 @@ fn overtaken(conn: &Connection, route_id: &str, run_id: &str) -> BridgeResult<bo
 pub(crate) fn update_dispatch_run_workspace(
     conn: &mut Connection,
     input: &UpdateDispatchRunWorkspace,
-) -> BridgeResult<(DispatchRun, SessionRoute)> {
+) -> BridgeResult<(DispatchRun, SessionRoute, Option<SubagentTask>)> {
     let run_id = require_non_empty("run_id", &input.run_id)?.to_string();
     let cwd = require_non_empty("cwd", &input.cwd)?.to_string();
     let now = now_rfc3339();
@@ -1617,17 +1637,23 @@ pub(crate) fn update_dispatch_run_workspace(
         .ok_or_else(|| BridgeError::Storage("updated session_route missing".to_string()))?;
     let updated_run = fetch_run_by_id(&tx, &run_id)?
         .ok_or_else(|| BridgeError::Storage("updated dispatch_run missing".to_string()))?;
+    let synced_subagent = crate::subagents::sync_on_run_workspace_updated(&tx, &updated_run, &now)?;
 
     tx.commit()
         .map_err(|err| map_sqlite_err("commit update_dispatch_run_workspace tx", &err))?;
-    Ok((updated_run, updated_route))
+    Ok((updated_run, updated_route, synced_subagent))
 }
 
 #[allow(clippy::too_many_lines)]
 pub(crate) fn complete_dispatch_run(
     conn: &mut Connection,
     input: &CompleteDispatchRun,
-) -> BridgeResult<(DispatchRun, SessionRoute, Vec<RunEvent>)> {
+) -> BridgeResult<(
+    DispatchRun,
+    SessionRoute,
+    Vec<RunEvent>,
+    Option<SubagentTask>,
+)> {
     let run_id = require_non_empty("run_id", &input.run_id)?.to_string();
     // Anything else would reopen the run.
     if !input.run_state.is_terminal() {
@@ -1668,7 +1694,7 @@ pub(crate) fn complete_dispatch_run(
         })?;
         tx.commit()
             .map_err(|err| map_sqlite_err("commit repeated complete_dispatch_run tx", &err))?;
-        return Ok((existing_run, route, Vec::new()));
+        return Ok((existing_run, route, Vec::new(), None));
     }
 
     // `retired` says that the message will run again, so one that may not has failed.
@@ -1732,7 +1758,7 @@ pub(crate) fn complete_dispatch_run(
             .ok_or_else(|| BridgeError::Storage("completed dispatch_run missing".to_string()))?;
         tx.commit()
             .map_err(|err| map_sqlite_err("commit overtaken complete_dispatch_run tx", &err))?;
-        return Ok((updated_run, route, events));
+        return Ok((updated_run, route, events, None));
     }
 
     let next_session_id = if input.clear_session_id {
@@ -1788,10 +1814,11 @@ pub(crate) fn complete_dispatch_run(
         .ok_or_else(|| BridgeError::Storage("updated session_route missing".to_string()))?;
     let updated_run = fetch_run_by_id(&tx, &run_id)?
         .ok_or_else(|| BridgeError::Storage("completed dispatch_run missing".to_string()))?;
+    let synced_subagent = crate::subagents::sync_on_run_completed(&tx, &updated_run, &now)?;
 
     tx.commit()
         .map_err(|err| map_sqlite_err("commit complete_dispatch_run tx", &err))?;
-    Ok((updated_run, updated_route, events))
+    Ok((updated_run, updated_route, events, synced_subagent))
 }
 
 /// Refuses a report about a run that another dispatcher has claimed since.
@@ -1868,13 +1895,38 @@ pub(crate) fn count_daily_dispatch_runs(
     Ok(u64::try_from(count.max(0)).unwrap_or(0))
 }
 
+fn select_stale_subagent_runs(
+    tx: &rusqlite::Transaction<'_>,
+    where_clause: &str,
+    filter_values: &[Value],
+) -> BridgeResult<Vec<(String, String)>> {
+    let sql = format!(
+        "SELECT id, scope_key FROM dispatch_runs
+         WHERE {where_clause} AND scope_key LIKE 'subagent:%'"
+    );
+    let mut stmt = tx
+        .prepare(&sql)
+        .map_err(|err| map_sqlite_err("prepare select stale subagent runs", &err))?;
+    let rows = stmt
+        .query_map(params_from_iter(filter_values.iter().cloned()), |row| {
+            Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+        })
+        .map_err(|err| map_sqlite_err("query stale subagent runs", &err))?;
+    let mut out = Vec::new();
+    for r in rows {
+        out.push(r.map_err(|err| map_sqlite_err("decode stale subagent run", &err))?);
+    }
+    Ok(out)
+}
+
 /// Retires orphaned in-flight `claimed`/`running` dispatch runs, whose messages may then be claimed
-/// once more, returning affected `working` routes to `idle` and returning `(retired_count, updated_routes)`.
+/// once more, returning affected `working` routes to `idle`, marking orphaned subagents `failed`,
+/// and returning `(retired_count, updated_routes, updated_subagents)`.
 pub(crate) fn retire_stale_dispatch_runs(
     conn: &mut Connection,
     exclude_worker_id: Option<&str>,
     agent_id: Option<&str>,
-) -> BridgeResult<(usize, Vec<SessionRoute>)> {
+) -> BridgeResult<(usize, Vec<SessionRoute>, Vec<SubagentTask>)> {
     let now = now_rfc3339();
     let exclude = exclude_worker_id
         .map(str::trim)
@@ -1924,6 +1976,8 @@ pub(crate) fn retire_stale_dispatch_runs(
         ids
     };
 
+    let stale_subagent_runs = select_stale_subagent_runs(&tx, &where_clause, &filter_values)?;
+
     let update_sql = format!(
         "UPDATE dispatch_runs
          SET state = 'retired', error = 'retired on worker recovery', finished_at = ?
@@ -1953,7 +2007,61 @@ pub(crate) fn retire_stale_dispatch_runs(
         }
     }
 
+    let updated_subagents =
+        crate::subagents::sync_on_runs_retired(&tx, &stale_subagent_runs, &now)?;
+
     tx.commit()
         .map_err(|err| map_sqlite_err("commit retire_stale_dispatch_runs tx", &err))?;
-    Ok((retired, updated_routes))
+    Ok((retired, updated_routes, updated_subagents))
+}
+
+#[cfg(test)]
+mod tests {
+    #![allow(clippy::expect_used, clippy::unwrap_used)]
+
+    use super::*;
+
+    #[test]
+    fn project_dispatch_settings_persists_and_clears_build_priority() {
+        let mut conn = Connection::open_in_memory().unwrap();
+        crate::schema::init_schema(&conn).unwrap();
+
+        // Set build_priority = High.
+        let set_high: ProjectDispatchSettingsPatch =
+            serde_json::from_str(r#"{"build_priority":"high"}"#).unwrap();
+        let updated = patch_project_dispatch_settings(&mut conn, "alpha", set_high, "admin")
+            .expect("set high build_priority");
+        assert_eq!(updated.build_priority, Some(BuildPriority::High));
+
+        // Patching an unrelated field leaves build_priority intact.
+        let toggle_enabled: ProjectDispatchSettingsPatch =
+            serde_json::from_str(r#"{"enabled":false}"#).unwrap();
+        let kept = patch_project_dispatch_settings(&mut conn, "alpha", toggle_enabled, "admin")
+            .expect("patch enabled");
+        assert_eq!(kept.enabled, Some(false));
+        assert_eq!(kept.build_priority, Some(BuildPriority::High));
+
+        // Reading back from SQLite round-trips build_priority.
+        let listed = list_project_dispatch_settings(&conn).expect("list project settings");
+        assert_eq!(listed.len(), 1);
+        assert_eq!(listed[0].project_slug, "alpha");
+        assert_eq!(listed[0].build_priority, Some(BuildPriority::High));
+
+        // Updating to Low overwrites the stored column.
+        let set_low: ProjectDispatchSettingsPatch =
+            serde_json::from_str(r#"{"build_priority":"low"}"#).unwrap();
+        let low = patch_project_dispatch_settings(&mut conn, "alpha", set_low, "admin")
+            .expect("set low build_priority");
+        assert_eq!(low.build_priority, Some(BuildPriority::Low));
+
+        // Explicit JSON null clears build_priority back to None.
+        let clear: ProjectDispatchSettingsPatch =
+            serde_json::from_str(r#"{"build_priority":null}"#).unwrap();
+        let cleared = patch_project_dispatch_settings(&mut conn, "alpha", clear, "admin")
+            .expect("clear build_priority");
+        assert_eq!(cleared.build_priority, None);
+
+        let listed_after = list_project_dispatch_settings(&conn).expect("list after clear");
+        assert_eq!(listed_after[0].build_priority, None);
+    }
 }

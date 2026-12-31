@@ -5,10 +5,14 @@
 pub mod access;
 pub mod assets;
 pub mod auth;
+mod autopilot_checks;
 mod autopilot_health;
 pub mod autopilots;
+pub mod build_lease;
+pub mod build_lease_sock;
 pub mod cli;
 pub mod daily_report;
+mod default_branch_ci;
 pub mod error;
 pub mod goal_checkins;
 pub mod health_watchdog;
@@ -23,13 +27,23 @@ pub mod review_summary;
 pub mod routes;
 pub mod skills;
 pub mod snippets;
+pub mod stall_watchdog;
 pub mod state;
 pub mod task_sync;
 pub mod telemetry;
 mod verify;
+pub mod voice;
 pub mod work_queue;
 
 pub use auth::{AuthConfig, is_loopback_host, validate_startup_security};
+pub use build_lease::{
+    BuildLeaseGuard, BuildLeaseService, LEASE_TOKEN_PREFIX, TurnLeaseToken, WaitLeaseOutcome,
+};
+#[cfg(unix)]
+pub use build_lease_sock::spawn_lease_socket_server;
+pub use build_lease_sock::{
+    LeaseSockRequest, LeaseSockResponse, LeaseSocketContext, default_lease_socket_path,
+};
 pub use error::ApiError;
 pub use hooks::{
     BridgeRuntimeStatus, BridgesStatusResponse, DiscordBridgeStatus, GitHubBridgeHooks,

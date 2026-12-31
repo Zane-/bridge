@@ -1078,9 +1078,11 @@ fn check_member_decider(
     let Some(member) = crate::origin::member_of(conn, handle)? else {
         return Ok(());
     };
-    if card.kind != ApprovalKind::Approval {
+    if card.kind != ApprovalKind::Approval
+        || card.action_kind == bridge_core::TOOL_COMMAND_APPROVAL_ACTION_KIND
+    {
         return Err(BridgeError::Conflict(
-            "only the hub owner answers decision cards".to_string(),
+            "only the hub owner can decide this card".to_string(),
         ));
     }
     if !crate::members::approval_projects(conn, &member)?.contains(&card.project_slug) {
@@ -1304,6 +1306,165 @@ pub(crate) fn cancel_approval(
     tx.commit()
         .map_err(|err| map_sqlite_err("commit cancel_approval tx", &err))?;
     Ok(updated)
+}
+
+pub(crate) fn auto_cancel_approval(
+    conn: &mut Connection,
+    id: &str,
+    note: &str,
+) -> BridgeResult<Option<ApprovalRequest>> {
+    let id = require_non_empty("approval_id", id)?.to_string();
+    let clean_note = note.trim();
+    let note_opt = (!clean_note.is_empty()).then(|| clean_note.to_string());
+    let now = now_rfc3339();
+    let tx = conn
+        .transaction_with_behavior(TransactionBehavior::Immediate)
+        .map_err(|err| map_sqlite_err("begin auto_cancel_approval tx", &err))?;
+
+    let Some(existing) = fetch_approval_by_id(&tx, &id)? else {
+        tx.commit()
+            .map_err(|err| map_sqlite_err("commit auto_cancel_approval missing tx", &err))?;
+        return Ok(None);
+    };
+    if existing.state != ApprovalState::Pending {
+        tx.commit()
+            .map_err(|err| map_sqlite_err("commit auto_cancel_approval non-pending tx", &err))?;
+        return Ok(None);
+    }
+
+    tx.execute(
+        "UPDATE approvals
+         SET state = 'cancelled',
+             decided_by = 'bridge',
+             decided_at = ?1,
+             decision_note = COALESCE(?2, decision_note),
+             updated_at = ?1
+         WHERE id = ?3 AND state = 'pending'",
+        params![now, note_opt, id],
+    )
+    .map_err(|err| map_sqlite_err("auto-cancel approval", &err))?;
+    let updated = fetch_approval_by_id(&tx, &id)?;
+    tx.commit()
+        .map_err(|err| map_sqlite_err("commit auto_cancel_approval tx", &err))?;
+    Ok(updated)
+}
+
+fn fetch_pending_approval_rows(
+    tx: &Connection,
+    project_slug: Option<&str>,
+) -> BridgeResult<Vec<ApprovalRequest>> {
+    let (sql, arg): (String, Option<String>) = match project_slug {
+        Some(s) => (
+            format!(
+                "SELECT {APPROVAL_COLUMNS} FROM approvals
+                 WHERE state = 'pending' AND kind = 'approval' AND project_slug = ?1"
+            ),
+            Some(s.to_string()),
+        ),
+        None => (
+            format!(
+                "SELECT {APPROVAL_COLUMNS} FROM approvals
+                 WHERE state = 'pending' AND kind = 'approval'"
+            ),
+            None,
+        ),
+    };
+    let mut stmt = tx
+        .prepare(&sql)
+        .map_err(|err| map_sqlite_err("prepare pending merge approvals", &err))?;
+    let mut out = Vec::new();
+    if let Some(ref s) = arg {
+        let rows = stmt
+            .query_map(params![s], |row| Ok(row_to_approval(row)))
+            .map_err(|err| map_sqlite_err("query pending merge approvals", &err))?;
+        for row in rows {
+            out.push(row.map_err(|err| map_sqlite_err("read pending approval", &err))??);
+        }
+    } else {
+        let rows = stmt
+            .query_map([], |row| Ok(row_to_approval(row)))
+            .map_err(|err| map_sqlite_err("query pending merge approvals", &err))?;
+        for row in rows {
+            out.push(row.map_err(|err| map_sqlite_err("read pending approval", &err))??);
+        }
+    }
+    Ok(out)
+}
+
+/// Inspects pending PR-merge approval cards (optionally scoped to `project_slug`) and auto-cancels
+/// any whose target PR is already marked `merged` or `closed` (with no open item remaining for
+/// that PR number).
+pub(crate) fn reconcile_stale_merge_approvals(
+    conn: &mut Connection,
+    project_slug: Option<&str>,
+) -> BridgeResult<Vec<ApprovalRequest>> {
+    let slug = project_slug.map(str::trim).filter(|s| !s.is_empty());
+    let now = now_rfc3339();
+    let tx = conn
+        .transaction_with_behavior(TransactionBehavior::Immediate)
+        .map_err(|err| map_sqlite_err("begin reconcile_stale_merge_approvals tx", &err))?;
+
+    let pending = fetch_pending_approval_rows(&tx, slug)?;
+    let mut cancelled = Vec::new();
+    for card in pending {
+        if !bridge_core::is_merge_approval_action_kind(&card.action_kind) {
+            continue;
+        }
+        let Some(pr_number) =
+            bridge_core::extract_merge_approval_pr_number(&card.target, &card.title)
+        else {
+            continue;
+        };
+        let statuses: Vec<String> = {
+            let mut stmt = tx
+                .prepare(
+                    "SELECT status FROM work_items
+                     WHERE project_slug = ?1 AND pr_number = ?2",
+                )
+                .map_err(|err| map_sqlite_err("prepare merge approval PR status lookup", &err))?;
+            let rows = stmt
+                .query_map(params![card.project_slug, pr_number.cast_signed()], |row| {
+                    row.get::<_, String>(0)
+                })
+                .map_err(|err| map_sqlite_err("query merge approval PR status", &err))?;
+            let mut out = Vec::new();
+            for row in rows {
+                out.push(row.map_err(|err| map_sqlite_err("read PR status", &err))?);
+            }
+            out
+        };
+        if statuses.is_empty()
+            || statuses
+                .iter()
+                .any(|s| !matches!(s.as_str(), "merged" | "closed"))
+        {
+            continue;
+        }
+        let terminal = if statuses.iter().any(|s| s == "merged") {
+            "merged"
+        } else {
+            "closed"
+        };
+        let note = format!("Auto-closed: PR #{pr_number} is already {terminal}.");
+        tx.execute(
+            "UPDATE approvals
+             SET state = 'cancelled',
+                 decided_by = 'bridge',
+                 decided_at = ?1,
+                 decision_note = ?2,
+                 updated_at = ?1
+             WHERE id = ?3 AND state = 'pending'",
+            params![now, note, card.id],
+        )
+        .map_err(|err| map_sqlite_err("auto-cancel stale merge approval", &err))?;
+        if let Some(updated) = fetch_approval_by_id(&tx, &card.id)? {
+            cancelled.push(updated);
+        }
+    }
+
+    tx.commit()
+        .map_err(|err| map_sqlite_err("commit reconcile_stale_merge_approvals tx", &err))?;
+    Ok(cancelled)
 }
 
 pub(crate) fn set_thread_follow(

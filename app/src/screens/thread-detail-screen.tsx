@@ -74,7 +74,7 @@ import {
 } from '@/lib/thread-window';
 import { useBridgeMedia, useBridgeStore } from '@/state/bridge-store';
 import { radius, spacing, typography, useAppTheme } from '@/theme';
-import type { ApprovalRequest, ForumThread, Message } from '@/types/bridge';
+import type { ApprovalRequest, ForumThread, Message, ThreadWakeMode } from '@/types/bridge';
 
 const THREAD_LIST_FOOTER = <View style={{ height: 48 }} />;
 const THREAD_INVERTED_BOTTOM_SPACER = <View style={{ height: spacing.xs }} />;
@@ -403,6 +403,7 @@ export function ThreadDetailScreen({
   const [togglingFollow, setTogglingFollow] = useState(false);
   const [copyingHandoff, setCopyingHandoff] = useState(false);
   const [togglingArchive, setTogglingArchive] = useState(false);
+  const [updatingWakeMode, setUpdatingWakeMode] = useState(false);
   const [deletingThread, setDeletingThread] = useState(false);
   const isFollowing = followedThreadIds.includes(threadId);
 
@@ -719,6 +720,32 @@ export function ThreadDetailScreen({
       showToast(err instanceof Error ? err.message : 'Could not update thread', 'danger');
     }
   }, [showToast, thread, updateThread]);
+
+  const handleSetWakeMode = useCallback(
+    async (mode: ThreadWakeMode) => {
+      if (!thread || updatingWakeMode) return;
+      setUpdatingWakeMode(true);
+      try {
+        const updated = await updateThread(thread.id, { wake_mode: mode });
+        setFetchedThread(updated);
+        if (updated.wake_mode !== mode) {
+          showToast('Hub needs an update to change Agent wake mode', 'warning');
+          return;
+        }
+        showToast(
+          updated.wake_mode === 'all_messages'
+            ? 'Agent wake: All messages'
+            : 'Agent wake: Direct mentions only',
+          'info',
+        );
+      } catch (err) {
+        showToast(err instanceof Error ? err.message : 'Could not update wake mode', 'danger');
+      } finally {
+        setUpdatingWakeMode(false);
+      }
+    },
+    [showToast, thread, updateThread, updatingWakeMode],
+  );
 
   const handleToggleArchive = useCallback(async () => {
     if (!thread || togglingArchive) return;
@@ -1244,6 +1271,13 @@ export function ThreadDetailScreen({
     void handleToggleLock();
   }, [handleToggleLock]);
 
+  const handleSetWakeModePress = useCallback(
+    (mode: ThreadWakeMode) => {
+      void handleSetWakeMode(mode);
+    },
+    [handleSetWakeMode],
+  );
+
   const handleToggleArchivePress = useCallback(() => {
     void handleToggleArchive();
   }, [handleToggleArchive]);
@@ -1298,6 +1332,9 @@ export function ThreadDetailScreen({
             {thread.archived_at ? <Badge label="Archived" tone="warning" icon="archive" /> : null}
             {thread.pinned ? <Badge label="Pinned" tone="accent" icon="pin" /> : null}
             {thread.locked ? <Badge label="Locked" tone="warning" icon="lock" /> : null}
+            {thread.wake_mode === 'all_messages' ? (
+              <Badge label="All messages" tone="accent" icon="broadcast" />
+            ) : null}
             <Badge label={thread.category} tone="neutral" />
             {thread.tags.map((tag) => (
               <Badge key={tag} label={`#${tag}`} tone="muted" />
@@ -1632,7 +1669,9 @@ export function ThreadDetailScreen({
         togglingFollow={togglingFollow}
         copyingHandoff={copyingHandoff}
         canWrite={canWriteThread}
+        canManageWakeMode={caller?.role === 'admin'}
         canDelete={canDeleteThread}
+        updatingWakeMode={updatingWakeMode}
         togglingArchive={togglingArchive}
         deletingThread={deletingThread}
         getSearchCandidates={getSearchCandidates}
@@ -1642,6 +1681,7 @@ export function ThreadDetailScreen({
         onToggleFollow={handleToggleFollowPress}
         onTogglePin={handleTogglePinPress}
         onToggleLock={handleToggleLockPress}
+        onSetWakeMode={handleSetWakeModePress}
         onToggleArchive={handleToggleArchivePress}
         onDeleteThread={handleDeleteThreadPress}
         onScrollToTop={handleScrollToTop}

@@ -7,8 +7,8 @@ use std::time::Duration;
 use bridge_core::{
     ActingSession, AgentRole, BridgeError, BridgeResult, BridgeStore, DEFAULT_MCP_TYPING_TTL_SECS,
     DEFAULT_MESSAGE_LIMIT, DEFAULT_WAITER_GRACE_SECS, HubEvent, MAX_MESSAGE_LIMIT, MemberRole,
-    PostMessage, ReadMessagesFilter, SYSTEM_AUTHOR_ID, SetTyping, extract_mentions,
-    resolve_mentions_against_agents, thread_channel,
+    PostMessage, ReadMessagesFilter, SUBAGENT_CHANNEL_PREFIX, SYSTEM_AUTHOR_ID, SetTyping,
+    extract_mentions, resolve_mentions_against_agents, thread_channel,
 };
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -32,6 +32,8 @@ pub const MAX_WAIT_TIMEOUT_SECS: u64 = 300;
 pub const WAIT_PRESENCE_HEARTBEAT_INTERVAL: Duration = Duration::from_secs(120);
 
 const MAX_DRAIN_EVENTS: usize = 50;
+/// Hard ceiling on UTF-8 characters returned per message body when `max_body_chars` is set.
+const MAX_READ_BODY_CHARS: usize = 200_000;
 
 const fn default_true() -> bool {
     true
@@ -74,6 +76,9 @@ pub(crate) async fn handle_post(
     let args: PostArgs = parse_args(raw)?;
     let project_slug = require_non_empty("project_slug", &args.project_slug)?;
     let channel = require_non_empty("channel", &args.channel)?;
+    if caller.member.is_some() && channel.starts_with(SUBAGENT_CHANNEL_PREFIX) {
+        return Err(BridgeError::Forbidden);
+    }
     let body = require_non_empty("body", &args.body)?;
     let author_id = resolve_actor(args.author_id, caller, "author_id")?;
     if !author_id.eq_ignore_ascii_case(&caller.agent_id) && caller.role != AgentRole::Admin {
@@ -87,6 +92,9 @@ pub(crate) async fn handle_post(
     for prefix in [
         bridge_core::SENDTO_EXTERNAL_REF_PREFIX,
         bridge_core::THREAD_OP_EXTERNAL_REF_PREFIX,
+        bridge_core::SUBAGENT_WORK_EXTERNAL_REF_PREFIX,
+        bridge_core::SUBAGENT_READ_EXTERNAL_REF_PREFIX,
+        bridge_core::ORCH_STEER_EXTERNAL_REF_PREFIX,
         // The dispatcher's note that the bounce cap stopped a conversation (`BOUNCE_CAP_REF`).
         "bounce-cap:",
     ] {
@@ -130,10 +138,212 @@ struct ReadArgs {
     channel: Option<String>,
     #[serde(default, alias = "since")]
     since_seq: Option<i64>,
+    #[serde(default, alias = "before")]
+    before_seq: Option<i64>,
+    #[serde(default)]
+    seq: Option<i64>,
     #[serde(default)]
     mention: Option<String>,
     #[serde(default)]
     limit: Option<usize>,
+    #[serde(default)]
+    max_body_chars: Option<usize>,
+    #[serde(default)]
+    body_offset: Option<usize>,
+}
+
+fn validate_read_args(args: &ReadArgs) -> BridgeResult<()> {
+    if let Some(target_seq) = args.seq {
+        if target_seq < 1 {
+            return Err(BridgeError::InvalidInput("'seq' must be >= 1".to_string()));
+        }
+        if args.since_seq.is_some() || args.before_seq.is_some() {
+            return Err(BridgeError::InvalidInput(
+                "cannot combine 'seq' with 'since_seq' or 'before_seq'".to_string(),
+            ));
+        }
+        return Ok(());
+    }
+    if let Some(since) = args.since_seq
+        && since < 0
+    {
+        return Err(BridgeError::InvalidInput(
+            "'since_seq' must be >= 0".to_string(),
+        ));
+    }
+    if let Some(before) = args.before_seq
+        && before < 1
+    {
+        return Err(BridgeError::InvalidInput(
+            "'before_seq' must be >= 1".to_string(),
+        ));
+    }
+    if let (Some(since), Some(before)) = (args.since_seq, args.before_seq)
+        && before <= since
+    {
+        return Err(BridgeError::InvalidInput(
+            "'before_seq' must be greater than 'since_seq'".to_string(),
+        ));
+    }
+    Ok(())
+}
+
+/// Slices `text` by UTF-8 character offset and optional char limit without breaking multi-byte
+/// characters. Returns `(slice, returned_chars, total_chars)`.
+fn slice_utf8_chars(text: &str, offset: usize, max_chars: Option<usize>) -> (&str, usize, usize) {
+    let mut total_chars = 0usize;
+    let mut start_byte = text.len();
+    let mut end_byte = text.len();
+    let mut returned_chars = 0usize;
+    let mut start_found = false;
+    let mut end_found = false;
+
+    for (byte_idx, _) in text.char_indices() {
+        if total_chars == offset {
+            start_byte = byte_idx;
+            start_found = true;
+        }
+        if start_found && !end_found {
+            if max_chars.is_some_and(|limit| returned_chars >= limit) {
+                end_byte = byte_idx;
+                end_found = true;
+            } else {
+                returned_chars += 1;
+            }
+        }
+        total_chars += 1;
+    }
+
+    let slice = if start_found {
+        text.get(start_byte..end_byte).unwrap_or("")
+    } else {
+        ""
+    };
+    (slice, returned_chars, total_chars)
+}
+
+fn serialize_read_messages(
+    messages: Vec<bridge_core::Message>,
+    body_offset: Option<usize>,
+    max_body_chars: Option<usize>,
+) -> BridgeResult<Vec<Value>> {
+    if body_offset.is_none() && max_body_chars.is_none() {
+        return messages
+            .into_iter()
+            .map(|msg| {
+                serde_json::to_value(msg).map_err(|err| BridgeError::Storage(err.to_string()))
+            })
+            .collect();
+    }
+
+    let offset = body_offset.unwrap_or(0);
+    let max_chars = max_body_chars.map(|n| n.clamp(1, MAX_READ_BODY_CHARS));
+    let mut out = Vec::with_capacity(messages.len());
+
+    for mut msg in messages {
+        let (sliced, returned_chars, total_chars) = slice_utf8_chars(&msg.body, offset, max_chars);
+        let next_offset = offset.saturating_add(returned_chars);
+        let truncated = next_offset < total_chars;
+        let next_body_offset = truncated.then_some(next_offset);
+        msg.body = sliced.to_string();
+
+        let mut value =
+            serde_json::to_value(msg).map_err(|err| BridgeError::Storage(err.to_string()))?;
+        if let Some(obj) = value.as_object_mut() {
+            obj.insert("body_truncated".to_string(), Value::Bool(truncated));
+            obj.insert("body_offset".to_string(), json!(offset));
+            obj.insert("body_returned_chars".to_string(), json!(returned_chars));
+            obj.insert("body_total_chars".to_string(), json!(total_chars));
+            obj.insert("next_body_offset".to_string(), json!(next_body_offset));
+        }
+        out.push(value);
+    }
+
+    Ok(out)
+}
+
+async fn fetch_read_messages(
+    store: &dyn BridgeStore,
+    reach: &ProjectReach,
+    args: &ReadArgs,
+    mention: Option<String>,
+) -> BridgeResult<(Vec<bridge_core::Message>, bool, Option<i64>)> {
+    if let Some(target_seq) = args.seq {
+        let filter = ReadMessagesFilter {
+            project_slug: args.project_slug.clone(),
+            channel: args.channel.clone(),
+            since: target_seq.checked_sub(1),
+            before: target_seq.checked_add(1),
+            mention,
+            limit: Some(1),
+            exclude_subagent_channels: false,
+        };
+        let mut messages = reach::read_messages(store, reach, filter).await?;
+        messages.retain(|msg| msg.seq == target_seq);
+        return Ok((messages, false, None));
+    }
+
+    let effective_limit = args
+        .limit
+        .unwrap_or(DEFAULT_MESSAGE_LIMIT)
+        .clamp(1, MAX_MESSAGE_LIMIT);
+    let probe_plus_one = effective_limit < MAX_MESSAGE_LIMIT;
+    let query_limit = if probe_plus_one {
+        effective_limit + 1
+    } else {
+        MAX_MESSAGE_LIMIT
+    };
+
+    let base_filter = ReadMessagesFilter {
+        project_slug: args.project_slug.clone(),
+        channel: args.channel.clone(),
+        since: args.since_seq,
+        before: args.before_seq,
+        mention,
+        limit: Some(query_limit),
+        exclude_subagent_channels: false,
+    };
+    let mut messages = reach::read_messages(store, reach, base_filter.clone()).await?;
+
+    let has_more = if probe_plus_one {
+        if messages.len() > effective_limit {
+            if args.since_seq.is_some() {
+                messages.truncate(effective_limit);
+            } else {
+                let excess = messages.len() - effective_limit;
+                messages.drain(..excess);
+            }
+            true
+        } else {
+            false
+        }
+    } else if messages.len() == MAX_MESSAGE_LIMIT {
+        let probe_filter = if args.since_seq.is_some() {
+            ReadMessagesFilter {
+                since: messages.last().map(|msg| msg.seq),
+                limit: Some(1),
+                ..base_filter
+            }
+        } else {
+            ReadMessagesFilter {
+                before: messages.first().map(|msg| msg.seq),
+                limit: Some(1),
+                ..base_filter
+            }
+        };
+        !reach::read_messages(store, reach, probe_filter)
+            .await?
+            .is_empty()
+    } else {
+        false
+    };
+
+    let next_before_seq = if has_more && args.since_seq.is_none() {
+        messages.first().map(|msg| msg.seq)
+    } else {
+        None
+    };
+    Ok((messages, has_more, next_before_seq))
 }
 
 pub(crate) async fn handle_read(
@@ -142,25 +352,21 @@ pub(crate) async fn handle_read(
     raw: Value,
 ) -> BridgeResult<Value> {
     let args: ReadArgs = parse_args(raw)?;
-    let limit = args.limit.map(|n| n.clamp(1, MAX_MESSAGE_LIMIT));
-    let mention = normalize_mention(args.mention);
-
-    let filter = ReadMessagesFilter {
-        project_slug: args.project_slug,
-        channel: args.channel,
-        since: args.since_seq,
-        before: None,
-        mention,
-        limit,
-    };
+    validate_read_args(&args)?;
+    let mention = normalize_mention(args.mention.clone());
     let reach = caller.reach(MemberRole::Viewer);
-    let messages = reach::read_messages(state.store.as_ref(), &reach, filter).await?;
+
+    let (messages, has_more, next_before_seq) =
+        fetch_read_messages(state.store.as_ref(), &reach, &args, mention).await?;
+    let serialized = serialize_read_messages(messages, args.body_offset, args.max_body_chars)?;
     let latest_seq = state.store.latest_seq().await?;
 
     Ok(json!({
-        "count": messages.len(),
+        "count": serialized.len(),
         "latest_seq": latest_seq,
-        "messages": messages,
+        "has_more": has_more,
+        "next_before_seq": next_before_seq,
+        "messages": serialized,
     }))
 }
 
@@ -226,6 +432,9 @@ pub(crate) async fn handle_typing(
     let args: TypingArgs = parse_args(raw)?;
     let project_slug = require_non_empty("project_slug", &args.project_slug)?;
     let channel = require_non_empty("channel", &args.channel)?;
+    if caller.member.is_some() && channel.starts_with(SUBAGENT_CHANNEL_PREFIX) {
+        return Err(BridgeError::Forbidden);
+    }
     let agent_id = resolve_actor(args.agent_id, caller, "agent_id")?;
     if !agent_id.eq_ignore_ascii_case(&caller.agent_id) && caller.role != AgentRole::Admin {
         return Err(BridgeError::Forbidden);
@@ -421,7 +630,13 @@ impl WaitMatcher {
             | HubEvent::GoalDeleted { .. }
             | HubEvent::GoalEvidenceRecorded { .. }
             | HubEvent::DispatchControlUpdated(_)
-            | HubEvent::UserProfileUpdated(_) => Ok(false),
+            | HubEvent::UserProfileUpdated(_)
+            | HubEvent::ProjectUpdated(_)
+            | HubEvent::CallUpdated(_)
+            | HubEvent::ProposalUpdated(_)
+            | HubEvent::BuildLeasesUpdated(_)
+            | HubEvent::SubagentUpdated(_)
+            | HubEvent::PrChecksChanged { .. } => Ok(false),
         }
     }
 
@@ -436,9 +651,12 @@ impl WaitMatcher {
         {
             return false;
         }
-        if let Some(ref channel) = self.channel
-            && msg.channel != *channel
-        {
+        if let Some(ref channel) = self.channel {
+            if msg.channel != *channel {
+                return false;
+            }
+        } else if msg.channel.trim().starts_with(SUBAGENT_CHANNEL_PREFIX) {
+            // Unscoped interactive bridge_wait listeners must never hijack internal subagent traffic.
             return false;
         }
         if let Some(ref mention) = self.mention {
@@ -487,6 +705,7 @@ async fn read_missed_messages(
         before: None,
         mention: matcher.mention.clone(),
         limit: Some(DEFAULT_MESSAGE_LIMIT),
+        exclude_subagent_channels: false,
     };
     // Read again here, so a role lost during the wait already applies.
     let mut reach = match matcher.member_id {
@@ -498,7 +717,10 @@ async fn read_missed_messages(
     if let ProjectReach::Only(projects) = matcher.held_reach(store).await? {
         reach = reach.held_to(&projects);
     }
-    let msgs = reach::read_messages(store, &reach, filter).await?;
+    let mut msgs = reach::read_messages(store, &reach, filter).await?;
+    if matcher.channel.is_none() {
+        msgs.retain(|msg| !msg.channel.trim().starts_with(SUBAGENT_CHANNEL_PREFIX));
+    }
     Ok(msgs.into_iter().map(HubEvent::MessagePosted).collect())
 }
 
@@ -726,6 +948,7 @@ mod tests {
                 source: MessageSource::Web,
                 external_ref: None,
                 pinned: false,
+                quiet: false,
                 reads: Vec::new(),
                 not_started: Vec::new(),
                 created_at: "2026-12-26T10:00:00.000Z".to_string(),

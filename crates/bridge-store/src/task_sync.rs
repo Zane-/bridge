@@ -446,12 +446,14 @@ impl Sync<'_> {
                 head_sha: None,
                 checks_status: None,
                 is_draft: false,
+                is_fork: false,
                 parent_id: None,
                 blocked_by: Vec::new(),
                 acceptance_criteria: Vec::new(),
                 external_readonly: true,
                 milestone_id,
                 from_github_sync: false,
+                allow_checks_event: false,
             },
         )?;
         self.created.insert(item.id.clone());

@@ -26,7 +26,7 @@ use crate::protocol::{
 };
 use crate::reach::member_receives;
 use crate::state::{McpCaller, McpState};
-use crate::tools::{dispatch_tool, tool_definitions};
+use crate::tools::{dispatch_tool, is_call_session_tool, tool_definitions};
 
 /// Maximum JSON-RPC request body accepted by `POST /mcp` (70 MiB to hold 50 MiB base64 uploads).
 const MAX_MCP_BODY_BYTES: usize = 70 * 1024 * 1024;
@@ -139,7 +139,11 @@ async fn handle_post(
             json_rpc_response(StatusCode::OK, &resp, incoming_session.as_deref())
         }
         "tools/list" => {
-            let resp = JsonRpcResponse::ok(req.id, json!({ "tools": tool_definitions() }));
+            let mut tools = tool_definitions();
+            if caller.call.is_some() {
+                tools.retain(|tool| is_call_session_tool(&tool.name));
+            }
+            let resp = JsonRpcResponse::ok(req.id, json!({ "tools": tools }));
             json_rpc_response(StatusCode::OK, &resp, incoming_session.as_deref())
         }
         "tools/call" => {
@@ -205,6 +209,10 @@ fn notification(method: &str, params: &impl serde::Serialize) -> Event {
 /// The caller behind a request, with what its headers say about a dispatched session.
 fn session_caller(headers: &HeaderMap, caller_ext: Option<Extension<McpCaller>>) -> McpCaller {
     let mut caller = caller_ext.map_or_else(McpCaller::default, |Extension(c)| c);
+    // A call session's limits come from its credential, so its headers say nothing about them.
+    if caller.call.is_some() {
+        return caller;
+    }
     caller.dispatched = headers.contains_key(DISPATCHED_SESSION_HEADER);
     caller.dispatched_profile = if caller.dispatched {
         let parsed = headers

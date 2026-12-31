@@ -490,7 +490,7 @@ async fn mcp_initialize_tools_project_thread_and_wait_wakeup() {
         .json()
         .await
         .unwrap();
-    assert_eq!(tools_json["result"]["tools"].as_array().unwrap().len(), 48);
+    assert_eq!(tools_json["result"]["tools"].as_array().unwrap().len(), 61);
 
     let proj = srv
         .mcp_tool_call(
@@ -1477,4 +1477,642 @@ async fn send_thread_to_wakes_agents_even_without_initial_mention() {
         .await
         .unwrap();
     assert_eq!(after["thread"]["reply_count"], 0);
+}
+
+const TINY_PNG_B64: &str =
+    "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=";
+
+#[tokio::test]
+async fn project_icon_rest_upload_fetch_and_validation() {
+    let srv = TestServer::spawn(AuthConfig::fail_closed(), vec![])
+        .await
+        .unwrap();
+    let (_, admin_tok) = srv
+        .mint_token("admin-user", AgentRole::Admin)
+        .await
+        .unwrap();
+    let (_, ro_tok) = srv
+        .mint_token("viewer-bot", AgentRole::ReadOnly)
+        .await
+        .unwrap();
+
+    srv.post_expect_json(
+        "/api/projects",
+        Some(&admin_tok),
+        json!({ "slug": "acme", "name": "Acme" }),
+        StatusCode::OK,
+    )
+    .await
+    .unwrap();
+
+    // Missing icon returns 404.
+    let missing = srv
+        .get("/api/projects/acme/icon", Some(&admin_tok))
+        .await
+        .unwrap();
+    assert_eq!(missing.status(), StatusCode::NOT_FOUND);
+
+    // Non-image payload is rejected with 400.
+    let bad = srv
+        .client
+        .put(srv.url("/api/projects/acme/icon"))
+        .bearer_auth(&admin_tok)
+        .json(&json!({ "icon_base64": "aGVsbG8gd29ybGQ=" }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(bad.status(), StatusCode::BAD_REQUEST);
+
+    // Read-only caller cannot set a project icon.
+    let forbidden_ro = srv
+        .client
+        .put(srv.url("/api/projects/acme/icon"))
+        .bearer_auth(&ro_tok)
+        .json(&json!({ "icon_base64": TINY_PNG_B64 }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(forbidden_ro.status(), StatusCode::FORBIDDEN);
+
+    // Admin uploads data-URL PNG via PUT /api/projects/acme/icon.
+    let put_resp = srv
+        .client
+        .put(srv.url("/api/projects/acme/icon"))
+        .bearer_auth(&admin_tok)
+        .json(&json!({ "icon_base64": format!("data:image/png;base64,{TINY_PNG_B64}") }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(put_resp.status(), StatusCode::OK);
+    let updated: Value = put_resp.json().await.unwrap();
+    let icon_url = updated["icon_url"]
+        .as_str()
+        .expect("icon_url should be set");
+    assert!(
+        icon_url.starts_with("/api/projects/acme/icon?v="),
+        "{icon_url}"
+    );
+
+    // GET streams exact PNG bytes with security & caching headers.
+    let icon_resp = srv.get(icon_url, Some(&ro_tok)).await.unwrap();
+    assert_eq!(icon_resp.status(), StatusCode::OK);
+    assert_eq!(header_str(&icon_resp, "content-type"), Some("image/png"));
+    assert_eq!(
+        header_str(&icon_resp, "x-content-type-options"),
+        Some("nosniff")
+    );
+    assert_eq!(
+        header_str(&icon_resp, "cache-control"),
+        Some("private, max-age=31536000, immutable")
+    );
+    assert!(icon_resp.bytes().await.unwrap().starts_with(b"\x89PNG"));
+}
+
+async fn upload_tiny_png(
+    srv: &TestServer,
+    token: &str,
+    slug: &str,
+    filename: &str,
+) -> anyhow::Result<String> {
+    let att = srv
+        .post_expect_json(
+            "/api/attachments",
+            Some(token),
+            json!({
+                "project_slug": slug,
+                "filename": filename,
+                "content_type": "image/png",
+                "data_base64": TINY_PNG_B64,
+            }),
+            StatusCode::CREATED,
+        )
+        .await?;
+    att["id"]
+        .as_str()
+        .map(ToOwned::to_owned)
+        .ok_or_else(|| anyhow::anyhow!("missing attachment id"))
+}
+
+#[tokio::test]
+async fn project_icon_mcp_tool_attachment_and_removal() {
+    let srv = TestServer::spawn(AuthConfig::fail_closed(), vec![])
+        .await
+        .unwrap();
+    let (_, admin_tok) = srv
+        .mint_token("admin-user", AgentRole::Admin)
+        .await
+        .unwrap();
+    let (_, agent_tok) = srv
+        .mint_token("designer-bot", AgentRole::Agent)
+        .await
+        .unwrap();
+
+    for (slug, name) in [("acme", "Acme"), ("other", "Other")] {
+        srv.post_expect_json(
+            "/api/projects",
+            Some(&admin_tok),
+            json!({ "slug": slug, "name": name }),
+            StatusCode::OK,
+        )
+        .await
+        .unwrap();
+    }
+
+    let att_other_id = upload_tiny_png(&srv, &agent_tok, "other", "wrong.png")
+        .await
+        .unwrap();
+    let att_acme_id = upload_tiny_png(&srv, &agent_tok, "acme", "acme-icon.png")
+        .await
+        .unwrap();
+    let session = srv.mcp_initialize(&agent_tok).await.unwrap();
+
+    // Cross-project attachment is rejected.
+    let cross_raw = srv
+        .mcp_raw(
+            Some(&agent_tok),
+            Some(&session),
+            json!({
+                "jsonrpc": "2.0",
+                "id": 10,
+                "method": "tools/call",
+                "params": {
+                    "name": "bridge_project_icon_set",
+                    "arguments": { "project_slug": "acme", "attachment_id": att_other_id }
+                }
+            }),
+        )
+        .await
+        .unwrap();
+    let cross_res: Value = cross_raw.json().await.unwrap();
+    assert_eq!(cross_res["result"]["isError"], true);
+
+    // Base64 and same-project attachment both succeed and rotate cache-busting icon_url version.
+    let first_proj = srv
+        .mcp_tool_call(
+            &agent_tok,
+            &session,
+            11,
+            "bridge_project_icon_set",
+            json!({ "project_slug": "acme", "icon_base64": TINY_PNG_B64 }),
+        )
+        .await
+        .unwrap();
+    let icon_url_v1 = first_proj["icon_url"].as_str().unwrap();
+    assert!(icon_url_v1.starts_with("/api/projects/acme/icon?v="));
+
+    let second_proj = srv
+        .mcp_tool_call(
+            &agent_tok,
+            &session,
+            12,
+            "bridge_project_icon_set",
+            json!({ "project_slug": "acme", "attachment_id": att_acme_id }),
+        )
+        .await
+        .unwrap();
+    let icon_url_v2 = second_proj["icon_url"].as_str().unwrap();
+    assert!(icon_url_v2.starts_with("/api/projects/acme/icon?v="));
+    assert_ne!(icon_url_v2, icon_url_v1);
+
+    // Removing the icon clears icon_url and makes GET return 404.
+    let rm_proj = srv
+        .mcp_tool_call(
+            &agent_tok,
+            &session,
+            13,
+            "bridge_project_icon_set",
+            json!({ "project_slug": "acme", "remove": true }),
+        )
+        .await
+        .unwrap();
+    assert!(rm_proj["icon_url"].is_null());
+    assert_eq!(
+        srv.get("/api/projects/acme/icon", Some(&admin_tok))
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::NOT_FOUND
+    );
+}
+
+#[tokio::test]
+async fn thread_wake_mode_defaults_to_direct_mentions_and_is_admin_controlled() {
+    let srv = TestServer::spawn(AuthConfig::fail_closed(), vec![])
+        .await
+        .unwrap();
+    let (_, admin_tok) = srv
+        .mint_token("admin-user", AgentRole::Admin)
+        .await
+        .unwrap();
+    let (_, agent_tok) = srv
+        .mint_token("worker-bot", AgentRole::Agent)
+        .await
+        .unwrap();
+
+    srv.post_expect_json(
+        "/api/projects",
+        Some(&admin_tok),
+        json!({ "slug": "acme", "name": "Acme" }),
+        StatusCode::OK,
+    )
+    .await
+    .unwrap();
+
+    let created = srv
+        .post_expect_json(
+            "/api/threads",
+            Some(&admin_tok),
+            json!({ "project_slug": "acme", "title": "Group sync", "body": "Let's plan" }),
+            StatusCode::CREATED,
+        )
+        .await
+        .unwrap();
+    let tid = created["id"].as_str().unwrap();
+    assert_eq!(created["wake_mode"], "direct_mentions");
+
+    // Non-admin agent cannot flip wake_mode.
+    assert_eq!(
+        srv.patch_status(
+            &format!("/api/threads/{tid}"),
+            Some(&agent_tok),
+            json!({ "wake_mode": "all_messages" }),
+        )
+        .await
+        .unwrap(),
+        StatusCode::FORBIDDEN
+    );
+
+    // Admin can toggle to all_messages and back to direct_mentions.
+    let all_resp = srv
+        .patch_json(
+            &format!("/api/threads/{tid}"),
+            Some(&admin_tok),
+            json!({ "wake_mode": "all_messages" }),
+        )
+        .await
+        .unwrap();
+    assert_eq!(all_resp.status(), StatusCode::OK);
+    let all_json: Value = all_resp.json().await.unwrap();
+    assert_eq!(all_json["wake_mode"], "all_messages");
+
+    let fetched = srv
+        .get_json(&format!("/api/threads/{tid}"), Some(&admin_tok))
+        .await
+        .unwrap();
+    assert_eq!(fetched["thread"]["wake_mode"], "all_messages");
+
+    let back_resp = srv
+        .patch_json(
+            &format!("/api/threads/{tid}"),
+            Some(&admin_tok),
+            json!({ "wake_mode": "direct_mentions" }),
+        )
+        .await
+        .unwrap();
+    assert_eq!(back_resp.status(), StatusCode::OK);
+    let back_json: Value = back_resp.json().await.unwrap();
+    assert_eq!(back_json["wake_mode"], "direct_mentions");
+}
+
+async fn create_tool_approval_card(
+    srv: &TestServer,
+    token: &str,
+    target: &str,
+) -> anyhow::Result<String> {
+    let options = bridge_dispatch::build_tool_command_approval_options(
+        target,
+        "iOS App",
+        bridge_core::ToolchainPreset::for_command(target),
+    );
+    let card = srv
+        .post_expect_json(
+            "/api/approvals",
+            Some(token),
+            json!({
+                "project_slug": "iosapp",
+                "channel": "general",
+                "kind": "approval",
+                "action_kind": "tool_command",
+                "title": format!("Allow `{target}` in iOS App?"),
+                "target": target,
+                "details": format!("Tried to run `{target}`"),
+                "options": options
+            }),
+            StatusCode::OK,
+        )
+        .await?;
+    card["id"]
+        .as_str()
+        .map(ToOwned::to_owned)
+        .ok_or_else(|| anyhow::anyhow!("missing approval id"))
+}
+
+#[tokio::test]
+async fn tool_command_approval_cards_apply_to_project_settings_and_stay_one_time_on_once() {
+    let srv = TestServer::spawn(AuthConfig::fail_closed(), vec![])
+        .await
+        .unwrap();
+    let (_, admin_tok) = srv
+        .mint_token("owner-admin", AgentRole::Admin)
+        .await
+        .unwrap();
+    let (_, agent_tok) = srv
+        .mint_token("worker-bot", AgentRole::Agent)
+        .await
+        .unwrap();
+
+    srv.post_expect_json(
+        "/api/projects",
+        Some(&admin_tok),
+        json!({ "slug": "iosapp", "name": "iOS App" }),
+        StatusCode::OK,
+    )
+    .await
+    .unwrap();
+
+    // 1. "Allow always (Swift / iOS)" enables the SwiftIos preset in ProjectDispatchSettings.
+    let swift_id = create_tool_approval_card(&srv, &agent_tok, "swiftc")
+        .await
+        .unwrap();
+    let decided_swift = srv
+        .post_expect_json(
+            &format!("/api/approvals/{swift_id}/decide"),
+            Some(&admin_tok),
+            json!({ "decision": "Allow always (Swift / iOS)" }),
+            StatusCode::OK,
+        )
+        .await
+        .unwrap();
+    assert_eq!(decided_swift["applied_project_settings"], true);
+
+    // 2. "Allow always" for a custom safe tool appends to `allowed_commands`.
+    let just_id = create_tool_approval_card(&srv, &agent_tok, "just")
+        .await
+        .unwrap();
+    let decided_just = srv
+        .post_expect_json(
+            &format!("/api/approvals/{just_id}/decide"),
+            Some(&admin_tok),
+            json!({ "decision": "Allow always" }),
+            StatusCode::OK,
+        )
+        .await
+        .unwrap();
+    assert_eq!(decided_just["applied_project_settings"], true);
+
+    // 3. "Allow once" does NOT mutate project settings and leaves the card unconsumed for 1 turn.
+    let cmake_id = create_tool_approval_card(&srv, &agent_tok, "cmake")
+        .await
+        .unwrap();
+    let decided_cmake = srv
+        .post_expect_json(
+            &format!("/api/approvals/{cmake_id}/decide"),
+            Some(&admin_tok),
+            json!({ "decision": "Allow once" }),
+            StatusCode::OK,
+        )
+        .await
+        .unwrap();
+    assert_eq!(decided_cmake["applied_project_settings"], false);
+    assert!(decided_cmake["approval"]["used_at"].is_null());
+
+    // Verify stored ProjectDispatchSettings reflects swift_ios + ["just"] and NOT "cmake".
+    let rows = srv
+        .get_json("/api/dispatch/projects", Some(&admin_tok))
+        .await
+        .unwrap();
+    let ios_row = rows
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|r| r["project_slug"] == "iosapp")
+        .expect("iosapp settings row");
+    let toolchains: Vec<&str> = ios_row["toolchains"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|v| v.as_str())
+        .collect();
+    assert!(toolchains.contains(&"swift_ios"), "{toolchains:?}");
+    assert_eq!(ios_row["allowed_commands"], json!(["just"]));
+}
+
+#[tokio::test]
+async fn creating_milestones_and_goals_auto_creates_categorized_tracking_threads() {
+    let srv = TestServer::spawn(AuthConfig::fail_closed(), vec![])
+        .await
+        .unwrap();
+    let (_, admin_tok) = srv.mint_token("zane", AgentRole::Admin).await.unwrap();
+
+    srv.post_expect_json(
+        "/api/projects",
+        Some(&admin_tok),
+        json!({ "slug": "demo", "name": "Demo" }),
+        StatusCode::OK,
+    )
+    .await
+    .unwrap();
+
+    let ms = srv
+        .post_expect_json(
+            "/api/projects/demo/milestones",
+            Some(&admin_tok),
+            json!({
+                "title": "Release 2.0",
+                "description": "Major roadmap milestone",
+                "status": "active",
+                "target_date": "2027-02-01"
+            }),
+            StatusCode::CREATED,
+        )
+        .await
+        .unwrap();
+    let ms_tid = ms["thread_id"]
+        .as_str()
+        .expect("milestone auto-created thread_id");
+    let ms_thread = srv
+        .get_json(&format!("/api/threads/{ms_tid}"), Some(&admin_tok))
+        .await
+        .unwrap();
+    assert_eq!(ms_thread["thread"]["category"], "milestones");
+    assert_eq!(ms_thread["thread"]["title"], "Release 2.0");
+
+    let goal = srv
+        .post_expect_json(
+            "/api/projects/demo/goals",
+            Some(&admin_tok),
+            json!({
+                "title": "10x Faster Builds",
+                "statement": "Cut full workspace compile time by 10x",
+                "kind": "numeric",
+                "metric_name": "build_secs",
+                "metric_unit": "s",
+                "direction": "lower",
+                "baseline_value": 100.0,
+                "target_value": 10.0
+            }),
+            StatusCode::CREATED,
+        )
+        .await
+        .unwrap();
+    let goal_tid = goal["thread_id"]
+        .as_str()
+        .expect("goal auto-created thread_id");
+    let goal_thread = srv
+        .get_json(&format!("/api/threads/{goal_tid}"), Some(&admin_tok))
+        .await
+        .unwrap();
+    assert_eq!(goal_thread["thread"]["category"], "goals");
+    assert_eq!(goal_thread["thread"]["title"], "10x Faster Builds");
+}
+
+#[tokio::test]
+async fn reconcile_stale_merge_approvals_cancels_merged_prs_and_keeps_open_ones() {
+    let srv = TestServer::spawn(AuthConfig::fail_closed(), vec![])
+        .await
+        .unwrap();
+    let (_, admin_tok) = srv.mint_token("zane", AgentRole::Admin).await.unwrap();
+    let (_, agent_tok) = srv
+        .mint_token("worker-bot", AgentRole::Agent)
+        .await
+        .unwrap();
+
+    srv.post_expect_json(
+        "/api/projects",
+        Some(&admin_tok),
+        json!({ "slug": "demo", "name": "Demo" }),
+        StatusCode::OK,
+    )
+    .await
+    .unwrap();
+
+    let merged_item = srv
+        .store
+        .create_item(bridge_core::CreateItem {
+            project_slug: "demo".into(),
+            external_id: None,
+            title: "PR #42".into(),
+            kind: bridge_core::ItemKind::Pr,
+            status: Some(bridge_core::ItemStatus::Merged),
+            priority: bridge_core::Priority::P2,
+            description: String::new(),
+            author_id: "worker-bot".into(),
+            author_model: None,
+            pr_number: Some(42),
+            pr_url: None,
+            branch: None,
+            head_sha: None,
+            checks_status: None,
+            is_draft: false,
+            is_fork: false,
+            parent_id: None,
+            blocked_by: vec![],
+            acceptance_criteria: vec![],
+            external_readonly: false,
+            milestone_id: None,
+            from_github_sync: true,
+            allow_checks_event: false,
+        })
+        .await
+        .unwrap();
+    assert_eq!(merged_item.status, bridge_core::ItemStatus::Merged);
+
+    let open_pr = json!({"project_slug": "demo", "title": "PR #43", "kind": "pr", "status": "in_review", "pr_number": 43});
+    srv.post_expect_json("/api/items", Some(&agent_tok), open_pr, StatusCode::CREATED)
+        .await
+        .unwrap();
+
+    let stale = srv
+        .post_expect_json(
+            "/api/approvals",
+            Some(&agent_tok),
+            json!({"project_slug": "demo", "channel": "reviews", "kind": "approval", "action_kind": "merge_pr", "title": "Merge PR #42", "target": "org/demo PR #42 @ aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", "details": "Ready"}),
+            StatusCode::OK,
+        )
+        .await
+        .unwrap();
+    let open = srv
+        .post_expect_json(
+            "/api/approvals",
+            Some(&agent_tok),
+            json!({"project_slug": "demo", "channel": "reviews", "kind": "approval", "action_kind": "merge_pr", "title": "Merge PR #43", "target": "org/demo PR #43 @ bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb", "details": "Ready"}),
+            StatusCode::OK,
+        )
+        .await
+        .unwrap();
+    let stale_id = stale["id"].as_str().unwrap();
+    let open_id = open["id"].as_str().unwrap();
+
+    let cancelled = srv
+        .store
+        .reconcile_stale_merge_approvals(Some("demo"))
+        .await
+        .unwrap();
+    assert_eq!(cancelled.len(), 1);
+    assert_eq!(cancelled[0].id, stale_id);
+    assert_eq!(cancelled[0].state, bridge_core::ApprovalState::Cancelled);
+    assert!(
+        cancelled[0]
+            .decision_note
+            .as_deref()
+            .unwrap_or("")
+            .contains("already merged")
+    );
+
+    let open_after = srv.store.get_approval(open_id).await.unwrap().unwrap();
+    assert_eq!(open_after.state, bridge_core::ApprovalState::Pending);
+}
+
+#[tokio::test]
+async fn bootstrap_always_includes_core_chat_channels_under_high_item_traffic() {
+    let srv = TestServer::spawn(AuthConfig::fail_closed(), vec![])
+        .await
+        .unwrap();
+    let (_, admin_tok) = srv.mint_token("zane", AgentRole::Admin).await.unwrap();
+
+    srv.post_expect_json(
+        "/api/projects",
+        Some(&admin_tok),
+        json!({ "slug": "demo", "name": "Demo" }),
+        StatusCode::OK,
+    )
+    .await
+    .unwrap();
+
+    // Post earlier #general messages, then flood #reviews with 70 newer messages (> 60 window).
+    for i in 0..3 {
+        srv.post_expect_json(
+            "/api/messages",
+            Some(&admin_tok),
+            json!({ "project_slug": "demo", "channel": "general", "body": format!("general hello {i}") }),
+            StatusCode::CREATED,
+        )
+        .await
+        .unwrap();
+    }
+    for i in 0..70 {
+        srv.post_expect_json(
+            "/api/messages",
+            Some(&admin_tok),
+            json!({ "project_slug": "demo", "channel": "reviews", "body": format!("review noise {i}") }),
+            StatusCode::CREATED,
+        )
+        .await
+        .unwrap();
+    }
+
+    let boot = srv
+        .get_json("/api/bootstrap?project=demo", Some(&admin_tok))
+        .await
+        .unwrap();
+    let msgs = boot["messages"].as_array().expect("bootstrap messages");
+    let general_msgs: Vec<&str> = msgs
+        .iter()
+        .filter(|m| m["channel"] == "general")
+        .filter_map(|m| m["body"].as_str())
+        .collect();
+    assert_eq!(
+        general_msgs,
+        vec!["general hello 0", "general hello 1", "general hello 2"]
+    );
 }

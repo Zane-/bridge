@@ -4,9 +4,10 @@
 //! admin-defined [`AutopilotRule`] entries while strictly honoring:
 //! - global `dispatch_control.paused` kill switch;
 //! - per-rule cooldowns and `(rule_id, trigger_ref)` deduplication;
-//! - safe action boundaries: only `run_verify` (hub verification suites) and `post_wakeup`
-//!   (`MessageSource::System` authored by `SYSTEM_AUTHOR_ID` = `"bridge"`, routed read-only by
-//!   `bridge-dispatch`). Autopilots never call `bridge_pr_merge`.
+//! - safe action boundaries: `run_verify` (hub verification suites), `post_wakeup`
+//!   (`MessageSource::System` authored by `SYSTEM_AUTHOR_ID` = `"bridge"`), `health_check`, and
+//!   `auto_merge` (delegating to `bridge_mcp::execute_auto_merge_for_pr` so every cross-model,
+//!   verification, goal, delegation, and fail-closed live CI gate is enforced).
 
 use std::time::Duration;
 
@@ -22,6 +23,7 @@ use bridge_mcp::{VerifyRequest, start_verifications};
 use tokio::sync::{broadcast, watch};
 use tracing::{debug, warn};
 
+use crate::autopilot_checks::{execute_auto_merge, on_pr_checks_changed, on_review_approved};
 use crate::autopilot_health::{
     execute_health_check, resolve_item_author_handle, resolve_opposite_reviewer_from_agents,
 };
@@ -32,19 +34,20 @@ const SCHEDULE_TICK_INTERVAL: Duration = Duration::from_secs(30);
 /// Context extracted from a triggering event (or manual test-fire) used to render prompts and
 /// execute an [`AutopilotAction`].
 #[derive(Debug, Clone, Default)]
-struct FireContext {
-    project_slug: String,
-    trigger_ref: String,
-    scope_key: String,
-    item: Option<WorkItem>,
-    sha: Option<String>,
-    suite: Option<String>,
-    failure_detail: Option<String>,
-    review_summary: Option<String>,
-    /// True only for internal hub work triggers (authenticated Bridge `changes_requested` or
-    /// hub-executed `verification_failed`, or admin manual trigger of those rules) so
-    /// `execute_post_wakeup` tags them with `autopilot-work:` instead of read-only `autopilot:`.
-    allow_worktree_wakeup: bool,
+pub(crate) struct FireContext {
+    pub(crate) project_slug: String,
+    pub(crate) trigger_ref: String,
+    pub(crate) scope_key: String,
+    pub(crate) item: Option<WorkItem>,
+    pub(crate) sha: Option<String>,
+    pub(crate) suite: Option<String>,
+    pub(crate) failure_detail: Option<String>,
+    pub(crate) review_summary: Option<String>,
+    /// True only for internal hub work triggers (authenticated Bridge `changes_requested`,
+    /// hub-executed `verification_failed` / `verification_passed`, `checks_failed`,
+    /// `checks_passed`, or admin manual trigger of those rules) so `execute_post_wakeup` tags them
+    /// with `autopilot-work:` instead of read-only `autopilot:`.
+    pub(crate) allow_worktree_wakeup: bool,
 }
 
 /// Runs the background Autopilots worker until `shutdown_rx` signals `true`.
@@ -91,6 +94,25 @@ pub(crate) async fn handle_hub_event(state: &AppState, event: HubEvent) {
         }
         HubEvent::ReviewSubmitted(review) => {
             on_review_submitted(state, review).await;
+        }
+        HubEvent::PrChecksChanged {
+            project_slug,
+            item_id,
+            pr_number,
+            head_sha,
+            previous_status,
+            new_status,
+        } => {
+            on_pr_checks_changed(
+                state,
+                project_slug,
+                item_id,
+                pr_number,
+                head_sha,
+                previous_status,
+                new_status,
+            )
+            .await;
         }
         _ => {}
     }
@@ -208,6 +230,10 @@ async fn on_verification_updated(state: &AppState, run: VerificationRun) {
                 item,
                 sha: Some(run.sha.clone()),
                 suite: Some(run.suite.clone()),
+                // Hub verification runs are trusted internal events; wake the opposite-model
+                // reviewer in `worktree_edit` (with `TurnPhase::Review`) so `bridge_review_submit`
+                // is permitted rather than silently blocked in read-only mode.
+                allow_worktree_wakeup: true,
                 ..FireContext::default()
             };
             for rule in rules {
@@ -219,9 +245,18 @@ async fn on_verification_updated(state: &AppState, run: VerificationRun) {
 }
 
 async fn on_review_submitted(state: &AppState, review: ReviewRecord) {
-    if review.verdict != ReviewVerdict::ChangesRequested {
-        return;
+    match review.verdict {
+        ReviewVerdict::ChangesRequested => {
+            on_review_changes_requested(state, review).await;
+        }
+        ReviewVerdict::Approved if !review.from_github_sync => {
+            on_review_approved(state, review).await;
+        }
+        _ => {}
     }
+}
+
+async fn on_review_changes_requested(state: &AppState, review: ReviewRecord) {
     let Ok(Some(item)) = state.store.get_item(&review.item_id).await else {
         return;
     };
@@ -347,7 +382,10 @@ pub(crate) async fn trigger_rule_manually(
         sha,
         allow_worktree_wakeup: matches!(
             rule.trigger,
-            AutopilotTrigger::ChangesRequested | AutopilotTrigger::VerificationFailed
+            AutopilotTrigger::ChangesRequested
+                | AutopilotTrigger::VerificationFailed
+                | AutopilotTrigger::ChecksFailed
+                | AutopilotTrigger::ChecksPassed
         ),
         ..FireContext::default()
     };
@@ -357,7 +395,7 @@ pub(crate) async fn trigger_rule_manually(
         .ok_or_else(|| BridgeError::Storage("autopilot manual trigger produced no record".into()))
 }
 
-async fn evaluate_and_fire(
+pub(crate) async fn evaluate_and_fire(
     state: &AppState,
     rule: &AutopilotRule,
     ctx: &FireContext,
@@ -420,6 +458,7 @@ async fn evaluate_and_fire(
         AutopilotAction::HealthCheck => {
             execute_health_check(state, rule, &ctx.project_slug, &ctx.trigger_ref, manual).await
         }
+        AutopilotAction::AutoMerge => execute_auto_merge(state, ctx).await,
     };
 
     if !manual && outcome != AutopilotRunOutcome::Fired && outcome != AutopilotRunOutcome::Error {
@@ -485,9 +524,17 @@ async fn execute_post_wakeup(
         .map_or_else(String::new, |a| format!("@{a} "));
 
     let channel = if rule.channel == "item" {
-        ctx.item
-            .as_ref()
-            .map_or_else(|| "reviews".to_string(), |it| format!("item:{}", it.id))
+        match ctx.item.as_ref() {
+            Some(it) => {
+                crate::stall_watchdog::resolve_branch_owning_item_channel(
+                    state.store.as_ref(),
+                    it,
+                    resolved_agent.as_deref(),
+                )
+                .await
+            }
+            None => "reviews".to_string(),
+        }
     } else {
         rule.channel.clone()
     };
@@ -521,6 +568,7 @@ async fn execute_post_wakeup(
                 ("suite", suite),
                 ("agent", agent_var),
                 ("project", &ctx.project_slug),
+                ("details", ctx.failure_detail.as_deref().unwrap_or("")),
             ],
         )
     };
@@ -531,7 +579,11 @@ async fn execute_post_wakeup(
     let ref_prefix = if ctx.allow_worktree_wakeup
         && matches!(
             rule.trigger,
-            AutopilotTrigger::ChangesRequested | AutopilotTrigger::VerificationFailed
+            AutopilotTrigger::ChangesRequested
+                | AutopilotTrigger::VerificationFailed
+                | AutopilotTrigger::VerificationPassed
+                | AutopilotTrigger::ChecksFailed
+                | AutopilotTrigger::ChecksPassed
         ) {
         AUTOPILOT_WORK_EXTERNAL_REF_PREFIX
     } else {
@@ -614,6 +666,22 @@ fn default_wakeup_body(
                 "All required hub verification suites passed on {target} @ {short_sha}. Ready for cross-model review."
             )
         }
+        AutopilotTrigger::ChecksFailed => {
+            let detail = ctx
+                .failure_detail
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .unwrap_or("CI checks failed; call `bridge_pr_checks` for details.");
+            format!(
+                "CI checks failed on {target} @ {short_sha}:\n{detail}\nInspect the failing checks, fix the failure on your branch, and push a new commit."
+            )
+        }
+        AutopilotTrigger::ChecksPassed => {
+            format!(
+                "CI checks passed on {target} @ {short_sha}. If cross-model approval is in place, proceed with `bridge_pr_merge` (or raise a `merge_pr` approval card if project `auto_merge` is off or goal-held)."
+            )
+        }
         AutopilotTrigger::ChangesRequested => {
             let summary = ctx
                 .review_summary
@@ -662,7 +730,7 @@ async fn resolve_opposite_reviewer(state: &AppState, item: Option<&WorkItem>) ->
     resolve_opposite_reviewer_from_agents(&agents, &reviewers, item)
 }
 
-async fn load_enabled_rules(
+pub(crate) async fn load_enabled_rules(
     state: &AppState,
     project_slug: &str,
     trigger: AutopilotTrigger,
@@ -730,7 +798,7 @@ async fn find_latest_open_pr(state: &AppState, project_slug: &str) -> Option<Wor
     })
 }
 
-async fn is_dispatch_paused(state: &AppState) -> bool {
+pub(crate) async fn is_dispatch_paused(state: &AppState) -> bool {
     state
         .store
         .get_dispatch_control()
@@ -846,6 +914,7 @@ mod tests {
                 repo: None,
                 last_sync_at: None,
                 error: None,
+                main_checks: None,
             },
             DiscordBridgeStatus {
                 enabled: false,
@@ -905,12 +974,14 @@ mod tests {
                 head_sha: Some(sha.clone()),
                 checks_status: None,
                 is_draft: false,
+                is_fork: false,
                 parent_id: None,
                 blocked_by: vec![],
                 acceptance_criteria: vec![],
                 external_readonly: false,
                 milestone_id: None,
                 from_github_sync: false,
+                allow_checks_event: false,
             })
             .await
             .unwrap();
@@ -929,6 +1000,7 @@ mod tests {
                 before: None,
                 limit: Some(20),
                 mention: None,
+                exclude_subagent_channels: false,
             })
             .await
             .unwrap();
@@ -984,12 +1056,14 @@ mod tests {
                 head_sha: Some("b".repeat(40)),
                 checks_status: None,
                 is_draft: false,
+                is_fork: false,
                 parent_id: None,
                 blocked_by: vec![],
                 acceptance_criteria: vec![],
                 external_readonly: false,
                 milestone_id: None,
                 from_github_sync: false,
+                allow_checks_event: false,
             })
             .await
             .unwrap();
@@ -1145,12 +1219,14 @@ mod tests {
                 head_sha: Some(sha.clone()),
                 checks_status: None,
                 is_draft: false,
+                is_fork: false,
                 parent_id: None,
                 blocked_by: vec![],
                 acceptance_criteria: vec![],
                 external_readonly: false,
                 milestone_id: None,
                 from_github_sync: false,
+                allow_checks_event: false,
             })
             .await
             .unwrap();
@@ -1203,6 +1279,7 @@ mod tests {
                 before: None,
                 limit: Some(10),
                 mention: None,
+                exclude_subagent_channels: false,
             })
             .await
             .unwrap();
@@ -1234,12 +1311,14 @@ mod tests {
                 head_sha: Some(sha),
                 checks_status: None,
                 is_draft: false,
+                is_fork: false,
                 parent_id: None,
                 blocked_by: vec![],
                 acceptance_criteria: vec![],
                 external_readonly: false,
                 milestone_id: None,
                 from_github_sync: false,
+                allow_checks_event: false,
             })
             .await
             .unwrap()
@@ -1302,6 +1381,7 @@ mod tests {
                 before: None,
                 limit: Some(20),
                 mention: None,
+                exclude_subagent_channels: false,
             })
             .await
             .unwrap();
@@ -1364,6 +1444,7 @@ mod tests {
                 before: None,
                 limit: Some(20),
                 mention: None,
+                exclude_subagent_channels: false,
             })
             .await
             .unwrap();
@@ -1413,6 +1494,7 @@ mod tests {
                 pr_number: None,
                 pr_url: None,
                 is_draft: false,
+                is_fork: false,
                 branch: None,
                 head_sha: None,
                 checks_status: None,
@@ -1421,6 +1503,7 @@ mod tests {
                 acceptance_criteria: vec![],
                 external_readonly: false,
                 from_github_sync: false,
+                allow_checks_event: false,
                 milestone_id: None,
             })
             .await
@@ -1441,6 +1524,7 @@ mod tests {
                 before: None,
                 limit: Some(20),
                 mention: None,
+                exclude_subagent_channels: false,
             })
             .await
             .unwrap();
@@ -1521,6 +1605,7 @@ mod tests {
                 pr_number: Some(56),
                 pr_url: Some("https://github.com/Zane-/bridge/pull/56".to_string()),
                 is_draft: false,
+                is_fork: false,
                 branch: Some("bridge/neon-mac/session-branch-rotation".to_string()),
                 head_sha: Some("c".repeat(40)),
                 checks_status: None,
@@ -1529,6 +1614,7 @@ mod tests {
                 acceptance_criteria: vec![],
                 external_readonly: false,
                 from_github_sync: true,
+                allow_checks_event: false,
                 milestone_id: None,
             })
             .await
@@ -1581,6 +1667,7 @@ mod tests {
             before: None,
             limit: Some(10),
             mention: None,
+            exclude_subagent_channels: false,
         };
         let set_status = |status| UpdateItem {
             status: Some(status),
@@ -1644,6 +1731,7 @@ mod tests {
                 pr_number: Some(99),
                 pr_url: None,
                 is_draft: false,
+                is_fork: false,
                 branch: Some("bridge/neon-mac/wakeup-guard".to_string()),
                 head_sha: Some(sha.clone()),
                 checks_status: None,
@@ -1652,6 +1740,7 @@ mod tests {
                 acceptance_criteria: vec![],
                 external_readonly: false,
                 from_github_sync: false,
+                allow_checks_event: false,
                 milestone_id: None,
             })
             .await
@@ -1748,6 +1837,7 @@ mod tests {
                 before: None,
                 limit: Some(10),
                 mention: None,
+                exclude_subagent_channels: false,
             })
             .await
             .unwrap();
@@ -1767,6 +1857,553 @@ mod tests {
                 .is_some_and(|r| r.starts_with(AUTOPILOT_WORK_EXTERNAL_REF_PREFIX)),
             "hub verification_failed wakeup must tag autopilot-work:, got {:?}",
             msgs[1].external_ref
+        );
+    }
+
+    #[tokio::test]
+    #[allow(clippy::too_many_lines)]
+    async fn checks_failed_without_rule_posts_deduped_builtin_wakeup_and_honors_guards() {
+        let state = test_state().await;
+        let sha1 = "e".repeat(40);
+        let sha2 = "f".repeat(40);
+        let pr = create_test_pr(&state, 101, "Fix CI checks", sha1.clone()).await;
+        let filter = ReadMessagesFilter {
+            project_slug: Some("bridge".to_string()),
+            channel: Some(format!("item:{}", pr.id)),
+            since: None,
+            before: None,
+            limit: Some(20),
+            mention: None,
+            exclude_subagent_channels: false,
+        };
+
+        // Paused dispatch suppresses built-in wakeup.
+        state.store.set_dispatch_paused(true, "zane").await.unwrap();
+        handle_hub_event(
+            &state,
+            HubEvent::PrChecksChanged {
+                project_slug: "bridge".to_string(),
+                item_id: pr.id.clone(),
+                pr_number: 101,
+                head_sha: sha1.clone(),
+                previous_status: Some("pending".to_string()),
+                new_status: "failing".to_string(),
+            },
+        )
+        .await;
+        assert_eq!(
+            state.store.read_messages(filter.clone()).await.unwrap(),
+            Vec::new()
+        );
+
+        // Project explicitly disabled suppresses built-in wakeup.
+        state
+            .store
+            .set_dispatch_paused(false, "zane")
+            .await
+            .unwrap();
+        state
+            .store
+            .patch_project_dispatch_settings(
+                "bridge",
+                ProjectDispatchSettingsPatch {
+                    enabled: Some(Some(false)),
+                    ..ProjectDispatchSettingsPatch::default()
+                },
+                "zane",
+            )
+            .await
+            .unwrap();
+        handle_hub_event(
+            &state,
+            HubEvent::PrChecksChanged {
+                project_slug: "bridge".to_string(),
+                item_id: pr.id.clone(),
+                pr_number: 101,
+                head_sha: sha1.clone(),
+                previous_status: Some("pending".to_string()),
+                new_status: "failing".to_string(),
+            },
+        )
+        .await;
+        assert_eq!(
+            state.store.read_messages(filter.clone()).await.unwrap(),
+            Vec::new()
+        );
+
+        // Re-enable project -> posts ONE built-in `[CI Failed]` wakeup and dedupes repeats.
+        state
+            .store
+            .patch_project_dispatch_settings(
+                "bridge",
+                ProjectDispatchSettingsPatch {
+                    enabled: Some(Some(true)),
+                    ..ProjectDispatchSettingsPatch::default()
+                },
+                "zane",
+            )
+            .await
+            .unwrap();
+        for new_status in ["failing", "error"] {
+            handle_hub_event(
+                &state,
+                HubEvent::PrChecksChanged {
+                    project_slug: "bridge".to_string(),
+                    item_id: pr.id.clone(),
+                    pr_number: 101,
+                    head_sha: sha1.clone(),
+                    previous_status: Some("pending".to_string()),
+                    new_status: new_status.to_string(),
+                },
+            )
+            .await;
+        }
+        // Mismatched head_sha is ignored.
+        handle_hub_event(
+            &state,
+            HubEvent::PrChecksChanged {
+                project_slug: "bridge".to_string(),
+                item_id: pr.id.clone(),
+                pr_number: 101,
+                head_sha: sha2.clone(),
+                previous_status: Some("failing".to_string()),
+                new_status: "failing".to_string(),
+            },
+        )
+        .await;
+
+        let msgs = state.store.read_messages(filter.clone()).await.unwrap();
+        assert_eq!(msgs.len(), 1);
+        assert_eq!(msgs[0].author_id, SYSTEM_AUTHOR_ID);
+        assert_eq!(msgs[0].source, MessageSource::System);
+        assert_eq!(msgs[0].mentions, vec!["neon-mac".to_string()]);
+        assert!(msgs[0].body.contains("[CI Failed] PR #101"));
+        assert_eq!(
+            msgs[0].external_ref.as_deref(),
+            Some(
+                format!(
+                    "{AUTOPILOT_WORK_EXTERNAL_REF_PREFIX}builtin:cfail:{}:{sha1}",
+                    pr.id
+                )
+                .as_str()
+            )
+        );
+
+        // Advancing head_sha to sha2 and failing again posts a second wakeup for sha2.
+        state
+            .store
+            .update_item(
+                &pr.id,
+                UpdateItem {
+                    head_sha: Some(sha2.clone()),
+                    checks_status: Some("failing".to_string()),
+                    ..UpdateItem::default()
+                },
+            )
+            .await
+            .unwrap();
+        handle_hub_event(
+            &state,
+            HubEvent::PrChecksChanged {
+                project_slug: "bridge".to_string(),
+                item_id: pr.id.clone(),
+                pr_number: 101,
+                head_sha: sha2.clone(),
+                previous_status: Some("failing".to_string()),
+                new_status: "failing".to_string(),
+            },
+        )
+        .await;
+        let msgs = state.store.read_messages(filter).await.unwrap();
+        assert_eq!(msgs.len(), 2);
+        assert_eq!(
+            msgs[1].external_ref.as_deref(),
+            Some(
+                format!(
+                    "{AUTOPILOT_WORK_EXTERNAL_REF_PREFIX}builtin:cfail:{}:{sha2}",
+                    pr.id
+                )
+                .as_str()
+            )
+        );
+    }
+
+    #[tokio::test]
+    #[allow(clippy::too_many_lines)]
+    async fn checks_rules_use_worktree_prefix_and_suppress_builtin_wakeups_on_replay() {
+        let state = test_state().await;
+        let sha = "1".repeat(40);
+        let pr = create_test_pr(&state, 102, "Green PR", sha.clone()).await;
+
+        let fail_rule = state
+            .store
+            .create_autopilot_rule(CreateAutopilotRule {
+                project_slug: "bridge".to_string(),
+                name: "CI fail alert".to_string(),
+                description: String::new(),
+                enabled: true,
+                trigger: AutopilotTrigger::ChecksFailed,
+                schedule_interval_mins: None,
+                action: AutopilotAction::PostWakeup,
+                target_agent: Some("author".to_string()),
+                channel: Some("item".to_string()),
+                prompt_template: String::new(),
+                cooldown_secs: Some(30),
+                created_by: "zane".to_string(),
+            })
+            .await
+            .unwrap();
+        let pass_rule = state
+            .store
+            .create_autopilot_rule(CreateAutopilotRule {
+                project_slug: "bridge".to_string(),
+                name: "CI pass alert".to_string(),
+                description: String::new(),
+                enabled: true,
+                trigger: AutopilotTrigger::ChecksPassed,
+                schedule_interval_mins: None,
+                action: AutopilotAction::PostWakeup,
+                target_agent: Some("author".to_string()),
+                channel: Some("item".to_string()),
+                prompt_template: String::new(),
+                cooldown_secs: Some(30),
+                created_by: "zane".to_string(),
+            })
+            .await
+            .unwrap();
+
+        // Approve cross-model before green so built-in Ready-to-Merge would fire if not suppressed.
+        state
+            .store
+            .submit_review(SubmitReview {
+                item_id: pr.id.clone(),
+                reviewer_id: "opus-mac".to_string(),
+                reviewer_model: Some("claude-opus-5-5".to_string()),
+                head_sha: sha.clone(),
+                verdict: ReviewVerdict::Approved,
+                summary: "LGTM".to_string(),
+                findings: vec![],
+                github_comment_url: None,
+                from_github_sync: false,
+            })
+            .await
+            .unwrap();
+
+        handle_hub_event(
+            &state,
+            HubEvent::PrChecksChanged {
+                project_slug: "bridge".to_string(),
+                item_id: pr.id.clone(),
+                pr_number: 102,
+                head_sha: sha.clone(),
+                previous_status: Some("pending".to_string()),
+                new_status: "failing".to_string(),
+            },
+        )
+        .await;
+        // Fire green TWICE: the second replay must NOT fall through to built-in `[Ready to Merge]`.
+        for status in ["passing", "green"] {
+            handle_hub_event(
+                &state,
+                HubEvent::PrChecksChanged {
+                    project_slug: "bridge".to_string(),
+                    item_id: pr.id.clone(),
+                    pr_number: 102,
+                    head_sha: sha.clone(),
+                    previous_status: Some("failing".to_string()),
+                    new_status: status.to_string(),
+                },
+            )
+            .await;
+        }
+
+        let msgs = state
+            .store
+            .read_messages(ReadMessagesFilter {
+                project_slug: Some("bridge".to_string()),
+                channel: Some(format!("item:{}", pr.id)),
+                since: None,
+                before: None,
+                limit: Some(20),
+                mention: None,
+                exclude_subagent_channels: false,
+            })
+            .await
+            .unwrap();
+        assert_eq!(
+            msgs.len(),
+            2,
+            "expected 1 fail rule + 1 pass rule msg: {msgs:?}"
+        );
+        assert_eq!(
+            msgs[0].external_ref.as_deref(),
+            Some(
+                format!(
+                    "{AUTOPILOT_WORK_EXTERNAL_REF_PREFIX}{}:cfail:{}:{sha}",
+                    fail_rule.id, pr.id
+                )
+                .as_str()
+            )
+        );
+        assert_eq!(
+            msgs[1].external_ref.as_deref(),
+            Some(
+                format!(
+                    "{AUTOPILOT_WORK_EXTERNAL_REF_PREFIX}{}:cpass:{}:{sha}",
+                    pass_rule.id, pr.id
+                )
+                .as_str()
+            )
+        );
+
+        // Manual runs of ChecksFailed / ChecksPassed also use autopilot-work:.
+        let (manual_run, _) = trigger_rule_manually(&state, &pass_rule.id, "zane", Some(&pr.id))
+            .await
+            .unwrap();
+        assert_eq!(manual_run.outcome, AutopilotRunOutcome::Fired);
+        let msgs = state
+            .store
+            .read_messages(ReadMessagesFilter {
+                project_slug: Some("bridge".to_string()),
+                channel: Some(format!("item:{}", pr.id)),
+                since: None,
+                before: None,
+                limit: Some(20),
+                mention: None,
+                exclude_subagent_channels: false,
+            })
+            .await
+            .unwrap();
+        assert_eq!(msgs.len(), 3);
+        assert!(
+            msgs[2]
+                .external_ref
+                .as_deref()
+                .is_some_and(|r| r.starts_with(AUTOPILOT_WORK_EXTERNAL_REF_PREFIX))
+        );
+    }
+
+    #[tokio::test]
+    #[allow(clippy::too_many_lines)]
+    async fn ready_to_merge_wakeup_handles_both_orderings_and_blocks_conflicts_or_creq() {
+        let state = test_state().await;
+        let sha_a = "2".repeat(40);
+        let sha_b = "3".repeat(40);
+        let sha_c = "4".repeat(40);
+
+        // Ordering 1: approve first, then checks pass.
+        let pr_a = create_test_pr(&state, 201, "Approve then green", sha_a.clone()).await;
+        let rev_a = state
+            .store
+            .submit_review(SubmitReview {
+                item_id: pr_a.id.clone(),
+                reviewer_id: "opus-mac".to_string(),
+                reviewer_model: Some("claude-opus-5-5".to_string()),
+                head_sha: sha_a.clone(),
+                verdict: ReviewVerdict::Approved,
+                summary: "LGTM".to_string(),
+                findings: vec![],
+                github_comment_url: None,
+                from_github_sync: false,
+            })
+            .await
+            .unwrap();
+        handle_hub_event(&state, HubEvent::ReviewSubmitted(rev_a)).await;
+        let msgs_a_before = state
+            .store
+            .read_messages(ReadMessagesFilter {
+                project_slug: Some("bridge".to_string()),
+                channel: Some(format!("item:{}", pr_a.id)),
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        assert_eq!(msgs_a_before, Vec::new(), "checks not green yet");
+
+        state
+            .store
+            .update_item(
+                &pr_a.id,
+                UpdateItem {
+                    checks_status: Some("passing".to_string()),
+                    ..UpdateItem::default()
+                },
+            )
+            .await
+            .unwrap();
+        handle_hub_event(
+            &state,
+            HubEvent::PrChecksChanged {
+                project_slug: "bridge".to_string(),
+                item_id: pr_a.id.clone(),
+                pr_number: 201,
+                head_sha: sha_a.clone(),
+                previous_status: None,
+                new_status: "passing".to_string(),
+            },
+        )
+        .await;
+        let msgs_a = state
+            .store
+            .read_messages(ReadMessagesFilter {
+                project_slug: Some("bridge".to_string()),
+                channel: Some(format!("item:{}", pr_a.id)),
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        assert_eq!(msgs_a.len(), 1);
+        assert!(msgs_a[0].body.contains("[Ready to Merge] PR #201"));
+        assert_eq!(msgs_a[0].mentions, vec!["neon-mac".to_string()]);
+        assert_eq!(
+            msgs_a[0].external_ref.as_deref(),
+            Some(
+                format!(
+                    "{AUTOPILOT_WORK_EXTERNAL_REF_PREFIX}builtin:ready-merge:{}:{sha_a}",
+                    pr_a.id
+                )
+                .as_str()
+            )
+        );
+
+        // Ordering 2: green first, then approve -> deduped across repeated events.
+        let pr_b = create_test_pr(&state, 202, "Green then approve", sha_b.clone()).await;
+        state
+            .store
+            .update_item(
+                &pr_b.id,
+                UpdateItem {
+                    checks_status: Some("passing".to_string()),
+                    ..UpdateItem::default()
+                },
+            )
+            .await
+            .unwrap();
+        handle_hub_event(
+            &state,
+            HubEvent::PrChecksChanged {
+                project_slug: "bridge".to_string(),
+                item_id: pr_b.id.clone(),
+                pr_number: 202,
+                head_sha: sha_b.clone(),
+                previous_status: None,
+                new_status: "passing".to_string(),
+            },
+        )
+        .await;
+        // GitHub-synced approval must NOT trigger Ready to Merge.
+        let gh_rev = state
+            .store
+            .submit_review(SubmitReview {
+                item_id: pr_b.id.clone(),
+                reviewer_id: "opus-mac".to_string(),
+                reviewer_model: Some("claude-opus-5-5".to_string()),
+                head_sha: sha_b.clone(),
+                verdict: ReviewVerdict::Approved,
+                summary: "Synced".to_string(),
+                findings: vec![],
+                github_comment_url: Some("https://github.com/acme/demo/pull/202#r1".to_string()),
+                from_github_sync: true,
+            })
+            .await
+            .unwrap();
+        handle_hub_event(&state, HubEvent::ReviewSubmitted(gh_rev)).await;
+        assert_eq!(
+            state
+                .store
+                .read_messages(ReadMessagesFilter {
+                    project_slug: Some("bridge".to_string()),
+                    channel: Some(format!("item:{}", pr_b.id)),
+                    ..Default::default()
+                })
+                .await
+                .unwrap(),
+            Vec::new()
+        );
+
+        // Real Bridge cross-model approval triggers Ready to Merge ONCE.
+        let rev_b = state
+            .store
+            .submit_review(SubmitReview {
+                item_id: pr_b.id.clone(),
+                reviewer_id: "opus-mac".to_string(),
+                reviewer_model: Some("claude-opus-5-5".to_string()),
+                head_sha: sha_b.clone(),
+                verdict: ReviewVerdict::Approved,
+                summary: "LGTM".to_string(),
+                findings: vec![],
+                github_comment_url: None,
+                from_github_sync: false,
+            })
+            .await
+            .unwrap();
+        handle_hub_event(&state, HubEvent::ReviewSubmitted(rev_b.clone())).await;
+        handle_hub_event(&state, HubEvent::ReviewSubmitted(rev_b)).await;
+        handle_hub_event(
+            &state,
+            HubEvent::PrChecksChanged {
+                project_slug: "bridge".to_string(),
+                item_id: pr_b.id.clone(),
+                pr_number: 202,
+                head_sha: sha_b.clone(),
+                previous_status: Some("passing".to_string()),
+                new_status: "green".to_string(),
+            },
+        )
+        .await;
+        let msgs_b = state
+            .store
+            .read_messages(ReadMessagesFilter {
+                project_slug: Some("bridge".to_string()),
+                channel: Some(format!("item:{}", pr_b.id)),
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        assert_eq!(msgs_b.len(), 1);
+        assert!(msgs_b[0].body.contains("[Ready to Merge] PR #202"));
+
+        // Conflicting PR or PR with changes_requested at head must NOT post Ready to Merge.
+        let pr_c = create_test_pr(&state, 203, "Conflicting PR", sha_c.clone()).await;
+        state
+            .store
+            .update_item(
+                &pr_c.id,
+                UpdateItem {
+                    checks_status: Some("passing".to_string()),
+                    has_conflicts: Some(true),
+                    ..UpdateItem::default()
+                },
+            )
+            .await
+            .unwrap();
+        let rev_c = state
+            .store
+            .submit_review(SubmitReview {
+                item_id: pr_c.id.clone(),
+                reviewer_id: "opus-mac".to_string(),
+                reviewer_model: Some("claude-opus-5-5".to_string()),
+                head_sha: sha_c.clone(),
+                verdict: ReviewVerdict::Approved,
+                summary: "LGTM".to_string(),
+                findings: vec![],
+                github_comment_url: None,
+                from_github_sync: false,
+            })
+            .await
+            .unwrap();
+        handle_hub_event(&state, HubEvent::ReviewSubmitted(rev_c)).await;
+        assert_eq!(
+            state
+                .store
+                .read_messages(ReadMessagesFilter {
+                    project_slug: Some("bridge".to_string()),
+                    channel: Some(format!("item:{}", pr_c.id)),
+                    ..Default::default()
+                })
+                .await
+                .unwrap(),
+            Vec::new()
         );
     }
 }

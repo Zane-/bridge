@@ -67,7 +67,13 @@ import {
   typography,
   useAppTheme,
 } from '@/theme';
-import type { AgentPresence, ApprovalRequest, ForumThread, Message } from '@/types/bridge';
+import type {
+  AgentPresence,
+  ApprovalRequest,
+  ForumThread,
+  Message,
+  ThreadWakeMode,
+} from '@/types/bridge';
 
 const DEFAULT_CHANNELS = ['general', 'reviews', 'merges'];
 const WEB_PAGE_SIZE = 35;
@@ -75,6 +81,8 @@ const ARCHIVED_FORUM_CATEGORY = '__archived__';
 const DEFAULT_FORUM_CATEGORIES: { key: string; label: string }[] = [
   { key: 'all', label: 'All' },
   { key: 'general', label: 'General' },
+  { key: 'milestones', label: 'Milestones' },
+  { key: 'goals', label: 'Goals' },
   { key: 'architecture', label: 'Architecture' },
   { key: 'rfcs', label: 'RFCs' },
   { key: 'incidents', label: 'Incidents' },
@@ -217,6 +225,8 @@ export function ChatScreen() {
     activeChannel,
     unreadByChannel,
     viewingChatTab,
+    loading,
+    lastSyncedAt,
     loadingOlderChannel,
     hasMoreMessages,
     loadOlderMessages,
@@ -266,6 +276,8 @@ export function ChatScreen() {
   const desktopThreadListRef = useRef<FlatList<Message>>(null);
   const webScrolledKeyRef = useRef<string>('');
   const webShouldPinRef = useRef<boolean>(true);
+  const hydratedChannelsRef = useRef<Set<string>>(new Set());
+  const hydratedProjectRef = useRef<string>('');
   const highlightTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const channelScrollTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const desktopScrollTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
@@ -388,6 +400,33 @@ export function ChatScreen() {
   const serverHasMore = hasMoreMessages(activeChannel);
   const webHasHiddenBuffered = !isNative && channelMessages.length > webVisibleCount;
   const canLoadOlder = webHasHiddenBuffered || serverHasMore;
+
+  // Auto-hydrate the active channel when project-wide bootstrap history was crowded out by
+  // high-volume #reviews or item:* traffic so #general and custom channels always show real history.
+  useEffect(() => {
+    if (!activeProjectSlug) return;
+    if (hydratedProjectRef.current !== activeProjectSlug) {
+      hydratedProjectRef.current = activeProjectSlug;
+      hydratedChannelsRef.current.clear();
+    }
+    if (loading || lastSyncedAt === null) return;
+    if (mode !== 'channels' || !activeChannel || !serverHasMore || isLoadingOlder) return;
+    if (channelMessages.length >= 25) return;
+    if (hydratedChannelsRef.current.has(activeChannelKey)) return;
+    hydratedChannelsRef.current.add(activeChannelKey);
+    void loadOlderMessages(activeChannel);
+  }, [
+    activeChannel,
+    activeChannelKey,
+    activeProjectSlug,
+    channelMessages.length,
+    isLoadingOlder,
+    lastSyncedAt,
+    loadOlderMessages,
+    loading,
+    mode,
+    serverHasMore,
+  ]);
 
   const pinnedChannelMessages = useMemo(
     () => channelMessages.filter((m) => Boolean(m.pinned)),
@@ -656,6 +695,31 @@ export function ChatScreen() {
       setDesktopThreadBusy(false);
     }
   }, [activeDesktopThread, desktopThreadBusy, showToast, updateThread]);
+
+  const handleDesktopSetThreadWakeMode = useCallback(
+    async (mode: ThreadWakeMode) => {
+      if (!activeDesktopThread || desktopThreadBusy) return;
+      setDesktopThreadBusy(true);
+      try {
+        const updated = await updateThread(activeDesktopThread.id, { wake_mode: mode });
+        if (updated.wake_mode !== mode) {
+          showToast('Hub needs an update to change Agent wake mode', 'warning');
+          return;
+        }
+        showToast(
+          updated.wake_mode === 'all_messages'
+            ? 'Agent wake: All messages'
+            : 'Agent wake: Direct mentions only',
+          'info',
+        );
+      } catch (err) {
+        showToast(err instanceof Error ? err.message : 'Could not update wake mode', 'danger');
+      } finally {
+        setDesktopThreadBusy(false);
+      }
+    },
+    [activeDesktopThread, desktopThreadBusy, showToast, updateThread],
+  );
 
   const handleDesktopToggleThreadArchive = useCallback(async () => {
     if (!activeDesktopThread || desktopThreadBusy) return;
@@ -1723,6 +1787,9 @@ export function ChatScreen() {
                                 {activeDesktopThread.locked ? (
                                   <Badge label="Locked" tone="muted" icon="lock" />
                                 ) : null}
+                                {activeDesktopThread.wake_mode === 'all_messages' ? (
+                                  <Badge label="All messages" tone="accent" icon="broadcast" />
+                                ) : null}
                                 <Badge label={activeDesktopThread.category} tone="neutral" />
                                 {activeDesktopThread.tags.map((t) => (
                                   <Badge key={t} label={`#${t}`} tone="muted" />
@@ -2105,6 +2172,100 @@ export function ChatScreen() {
                 </>
               ) : (
                 <>
+                  {caller?.role === 'admin' ? (
+                    <>
+                      <Text
+                        style={[
+                          typography.caption,
+                          {
+                            color: colors.textMuted,
+                            fontWeight: '700',
+                            letterSpacing: 0.6,
+                            fontSize: 11,
+                            paddingHorizontal: spacing.sm + 2,
+                            paddingTop: 4,
+                            paddingBottom: 2,
+                          },
+                        ]}
+                      >
+                        AGENT WAKE
+                      </Text>
+                      {(
+                        [
+                          {
+                            mode: 'direct_mentions' as ThreadWakeMode,
+                            label: 'Direct mentions only',
+                            subtitle: 'Wake agents only on @mentions',
+                            icon: 'message' as const,
+                          },
+                          {
+                            mode: 'all_messages' as ThreadWakeMode,
+                            label: 'All messages',
+                            subtitle: 'Wake agents on every reply here',
+                            icon: 'broadcast' as const,
+                          },
+                        ] as const
+                      ).map((opt) => {
+                        const selected =
+                          (activeDesktopThread.wake_mode ?? 'direct_mentions') === opt.mode;
+                        return (
+                          <Pressable
+                            key={opt.mode}
+                            accessibilityRole="button"
+                            disabled={desktopThreadBusy}
+                            onPress={() => {
+                              setDesktopThreadMenuOpen(false);
+                              if (!selected) {
+                                void handleDesktopSetThreadWakeMode(opt.mode);
+                              }
+                            }}
+                            style={({ pressed }) => ({
+                              flexDirection: 'row',
+                              alignItems: 'center',
+                              gap: spacing.sm,
+                              paddingHorizontal: spacing.sm + 2,
+                              paddingVertical: 10,
+                              borderRadius: radius.sm,
+                              backgroundColor: pressed
+                                ? colors.surfaceRaised
+                                : selected
+                                  ? colors.accentSoft
+                                  : 'transparent',
+                            })}
+                          >
+                            <Icon
+                              name={selected ? 'check' : opt.icon}
+                              size={15}
+                              color={selected ? colors.accent : colors.textSecondary}
+                            />
+                            <View style={{ flex: 1, minWidth: 0 }}>
+                              <Text
+                                style={[
+                                  typography.subhead,
+                                  {
+                                    color: selected ? colors.accent : colors.text,
+                                    fontWeight: '600',
+                                  },
+                                ]}
+                              >
+                                {opt.label}
+                              </Text>
+                              <Text style={[typography.caption, { color: colors.textMuted }]}>
+                                {opt.subtitle}
+                              </Text>
+                            </View>
+                          </Pressable>
+                        );
+                      })}
+                      <View
+                        style={{
+                          height: 1,
+                          backgroundColor: colors.borderSubtle,
+                          marginVertical: 4,
+                        }}
+                      />
+                    </>
+                  ) : null}
                   <Pressable
                     accessibilityRole="button"
                     disabled={desktopThreadBusy}

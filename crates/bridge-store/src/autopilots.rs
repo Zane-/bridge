@@ -569,4 +569,96 @@ mod tests {
         assert_eq!(deleted_project, "bridge");
         assert!(get_autopilot_rule(&conn, &created.id).unwrap().is_none());
     }
+
+    #[test]
+    fn persists_checks_triggers_and_auto_merge_action() {
+        let conn = test_conn();
+        let auto_merge = create_autopilot_rule(
+            &conn,
+            &CreateAutopilotRule {
+                project_slug: "bridge".to_string(),
+                name: "Auto-merge on green checks".to_string(),
+                description: String::new(),
+                enabled: true,
+                trigger: AutopilotTrigger::ChecksPassed,
+                schedule_interval_mins: None,
+                action: AutopilotAction::AutoMerge,
+                target_agent: None,
+                channel: None,
+                prompt_template: String::new(),
+                cooldown_secs: Some(60),
+                created_by: "admin".to_string(),
+            },
+        )
+        .unwrap();
+        assert_eq!(auto_merge.trigger, AutopilotTrigger::ChecksPassed);
+        assert_eq!(auto_merge.action, AutopilotAction::AutoMerge);
+        assert_eq!(
+            get_autopilot_rule(&conn, &auto_merge.id).unwrap(),
+            Some(auto_merge)
+        );
+
+        let wake_failed = create_autopilot_rule(
+            &conn,
+            &CreateAutopilotRule {
+                project_slug: "bridge".to_string(),
+                name: "Wake author on CI failure".to_string(),
+                description: String::new(),
+                enabled: true,
+                trigger: AutopilotTrigger::ChecksFailed,
+                schedule_interval_mins: None,
+                action: AutopilotAction::PostWakeup,
+                target_agent: Some("author".to_string()),
+                channel: Some("reviews".to_string()),
+                prompt_template: "Checks failed on PR #{pr}".to_string(),
+                cooldown_secs: Some(60),
+                created_by: "admin".to_string(),
+            },
+        )
+        .unwrap();
+        assert_eq!(wake_failed.trigger, AutopilotTrigger::ChecksFailed);
+        assert_eq!(wake_failed.action, AutopilotAction::PostWakeup);
+
+        assert!(
+            create_autopilot_rule(
+                &conn,
+                &CreateAutopilotRule {
+                    project_slug: "bridge".to_string(),
+                    name: "Invalid merge on failed checks".to_string(),
+                    description: String::new(),
+                    enabled: true,
+                    trigger: AutopilotTrigger::ChecksFailed,
+                    schedule_interval_mins: None,
+                    action: AutopilotAction::AutoMerge,
+                    target_agent: None,
+                    channel: None,
+                    prompt_template: String::new(),
+                    cooldown_secs: Some(60),
+                    created_by: "admin".to_string(),
+                },
+            )
+            .is_err()
+        );
+
+        assert!(
+            create_autopilot_rule(
+                &conn,
+                &CreateAutopilotRule {
+                    project_slug: "bridge".to_string(),
+                    name: "Invalid merge on schedule".to_string(),
+                    description: String::new(),
+                    enabled: true,
+                    trigger: AutopilotTrigger::Schedule,
+                    schedule_interval_mins: Some(15),
+                    action: AutopilotAction::AutoMerge,
+                    target_agent: None,
+                    channel: None,
+                    prompt_template: String::new(),
+                    cooldown_secs: Some(60),
+                    created_by: "admin".to_string(),
+                },
+            )
+            .is_err()
+        );
+    }
 }

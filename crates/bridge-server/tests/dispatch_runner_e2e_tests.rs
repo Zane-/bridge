@@ -33,6 +33,7 @@ fn make_test_config(hub_url: &str, max_bounces: i64) -> DispatchConfig {
             allow_agent_worktree_edit: false,
             allow_approval_gated_merge: false,
             lead_agent: None,
+            ..ProjectDispatchConfig::default()
         },
     );
     DispatchConfig {
@@ -1399,6 +1400,7 @@ async fn runner_post_claim_rotation_and_setup_failure_sync_workspace_to_hub() ->
             allow_agent_worktree_edit: false,
             allow_approval_gated_merge: false,
             lead_agent: None,
+            ..ProjectDispatchConfig::default()
         },
     );
     cfg.agents[0].permission_profile = PermissionProfile::WorktreeEdit;
@@ -1739,12 +1741,14 @@ async fn an_owner_message_releases_a_turn_held_on_a_spent_goal_budget() -> Resul
             head_sha: None,
             checks_status: None,
             is_draft: false,
+            is_fork: false,
             parent_id: None,
             blocked_by: Vec::new(),
             acceptance_criteria: Vec::new(),
             external_readonly: false,
             milestone_id: None,
             from_github_sync: false,
+            allow_checks_event: false,
         })
         .await?;
     let goal = server
@@ -2122,5 +2126,152 @@ async fn catch_up_skips_acknowledged_messages_and_ignores_listeners_that_missed_
         .map(|call| call.scope_key)
         .collect();
     assert_eq!(scopes, ["pr:2"]);
+    Ok(())
+}
+
+fn init_temp_swift_git_repo() -> Result<(PathBuf, PathBuf)> {
+    let tmp = std::env::temp_dir().join(format!(
+        "bridge-swift-proj-{}-{}",
+        std::process::id(),
+        uuid::Uuid::new_v4()
+    ));
+    let origin = tmp.join("origin.git");
+    let repo = tmp.join("repo");
+    std::fs::create_dir_all(&origin)?;
+    std::fs::create_dir_all(&repo)?;
+    let run_git = |dir: &std::path::Path, args: &[&str]| -> Result<()> {
+        let out = std::process::Command::new("git")
+            .arg("-C")
+            .arg(dir)
+            .args(args)
+            .env("GIT_AUTHOR_NAME", "Test")
+            .env("GIT_AUTHOR_EMAIL", "test@bridge.local")
+            .env("GIT_COMMITTER_NAME", "Test")
+            .env("GIT_COMMITTER_EMAIL", "test@bridge.local")
+            .output()?;
+        anyhow::ensure!(
+            out.status.success(),
+            "git {args:?} failed: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        Ok(())
+    };
+    run_git(&origin, &["init", "--bare", "-b", "main"])?;
+    run_git(&repo, &["init", "-b", "main"])?;
+    std::fs::write(repo.join("Package.swift"), "// swift-tools-version: 6.0\n")?;
+    run_git(&repo, &["add", "."])?;
+    run_git(&repo, &["commit", "-m", "init"])?;
+    run_git(
+        &repo,
+        &["remote", "add", "origin", origin.to_string_lossy().as_ref()],
+    )?;
+    run_git(&repo, &["push", "-u", "origin", "main"])?;
+    Ok((tmp, repo))
+}
+
+#[tokio::test]
+async fn non_held_turn_resolves_detected_swift_toolchain_extra_commands_and_auto_merge_prompt()
+-> Result<()> {
+    let server = TestServer::spawn(AuthConfig::default(), vec![]).await?;
+    let (_, admin_tok) = server.mint_token("zane", AgentRole::Admin).await?;
+    let (_, opus_tok) = server.mint_token("opus-mac", AgentRole::Agent).await?;
+    let (tmp, repo) = init_temp_swift_git_repo()?;
+
+    server
+        .post_expect_json(
+            "/api/projects",
+            Some(&admin_tok),
+            json!({ "slug": "mobile", "name": "Mobile" }),
+            reqwest::StatusCode::OK,
+        )
+        .await?;
+    let patch_resp = server
+        .client
+        .patch(server.url("/api/dispatch/projects/mobile"))
+        .bearer_auth(&admin_tok)
+        .json(&json!({
+            "auto_merge": true,
+            "allowed_commands": ["just"]
+        }))
+        .send()
+        .await?;
+    assert_eq!(patch_resp.status(), reqwest::StatusCode::OK);
+
+    let mut cfg = make_test_config(&server.base_url, 4);
+    cfg.projects.insert(
+        "mobile".to_string(),
+        ProjectDispatchConfig {
+            enabled: true,
+            cwd: repo.clone(),
+            allow_agent_worktree_edit: true,
+            allow_approval_gated_merge: false,
+            lead_agent: None,
+            toolchains: None,
+            allowed_commands: Vec::new(),
+            build_priority: None,
+        },
+    );
+    for agent in &mut cfg.agents {
+        agent.allowed_projects.push("mobile".to_string());
+        agent.permission_profile = PermissionProfile::WorktreeEdit;
+    }
+
+    let mock = Arc::new(MockDriver::new(true));
+    let mut drivers: BTreeMap<String, Arc<dyn AgentDriver>> = BTreeMap::new();
+    drivers.insert(
+        "opus-mac".to_string(),
+        Arc::clone(&mock) as Arc<dyn AgentDriver>,
+    );
+    let mut agent_tokens = BTreeMap::new();
+    agent_tokens.insert("opus-mac".to_string(), opus_tok);
+    let runner =
+        DispatcherRunner::with_tokens_and_drivers(cfg, &admin_tok, &agent_tokens, &drivers, false)?
+            .with_worktree_root(tmp.join("worktrees"));
+
+    server
+        .store
+        .post_message(PostMessage {
+            project_slug: "mobile".to_string(),
+            channel: "general".to_string(),
+            author_id: "zane".to_string(),
+            author_display: None,
+            author_role: Some(AgentRole::Admin),
+            body: "@opus-mac build and merge PR #1".to_string(),
+            mentions: vec!["opus-mac".to_string()],
+            source: MessageSource::Web,
+            external_ref: None,
+        })
+        .await?;
+
+    runner
+        .run(RunOptions {
+            dry_run: false,
+            once: true,
+            since_seq: Some(0),
+        })
+        .await?;
+
+    let calls = mock.recorded_calls();
+    assert_eq!(calls.len(), 1);
+    let call = &calls[0];
+    assert_eq!(
+        call.toolchains,
+        vec![bridge_core::ToolchainPreset::SwiftIos]
+    );
+    assert_eq!(call.extra_allowed_commands, vec!["just".to_string()]);
+    assert!(call.allowed_tools.iter().any(|t| t == "Bash(swift:*)"));
+    assert!(call.allowed_tools.iter().any(|t| t == "Bash(xcodebuild:*)"));
+    assert!(
+        call.allowed_tools
+            .iter()
+            .any(|t| t == "Bash(gh pr ready:*)")
+    );
+    assert!(call.allowed_tools.iter().any(|t| t == "Bash(just:*)"));
+    assert!(
+        call.prompt
+            .contains("Auto-merge is ENABLED for this project")
+    );
+
+    let _ = std::fs::remove_dir_all(&tmp);
     Ok(())
 }

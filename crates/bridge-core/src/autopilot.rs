@@ -1,11 +1,13 @@
 //! Project Autopilots (`0d9b23ef`): admin-defined event-driven and scheduled rules executed by
-//! the Bridge hub (never bypassing cross-model review or calling `bridge_pr_merge`).
+//! the Bridge hub (never bypassing cross-model review, verification suites, or live CI gates).
 //!
 //! Supported triggers:
 //! - `pr_head_updated`: non-draft open PR created or its `head_sha` advances.
 //! - `verification_failed`: a hub verification suite finishes in `failed`, `timed_out`, or `error`.
 //! - `verification_passed`: every required hub verification suite passes at a PR's exact head
 //!   with the currently configured command argv.
+//! - `checks_failed`: a PR's GitHub/CI `checks_status` transitions into a failed state.
+//! - `checks_passed`: a PR's GitHub/CI `checks_status` transitions into a green/passing state.
 //! - `changes_requested`: a review with `changes_requested` is submitted.
 //! - `schedule`: fixed-interval recurring wakeup (`schedule_interval_mins`).
 //!
@@ -16,6 +18,8 @@
 //! - `health_check`: runs a deterministic hub audit over open PRs, review buckets, blocked tasks,
 //!   expired claim leases, and pending approvals, posting a structured report that `@mentions`
 //!   only the responsible authors/reviewers (and staying quiet on scheduled ticks when all clear).
+//! - `auto_merge`: attempts a hub-gated merge for eligible open non-draft PRs when the project
+//!   enables `auto_merge` and all cross-model, verification, and live CI gates pass.
 
 use std::fmt;
 use std::str::FromStr;
@@ -66,6 +70,10 @@ pub enum AutopilotTrigger {
     /// Fires when every required verification suite has passed at a PR's exact head with the
     /// currently configured argv.
     VerificationPassed,
+    /// Fires when a PR's CI/presubmit checks transition to a failed state.
+    ChecksFailed,
+    /// Fires when a PR's CI/presubmit checks transition to a green/passing state.
+    ChecksPassed,
     /// Fires when a review with `verdict == changes_requested` is submitted.
     ChangesRequested,
     /// Fires periodically every `schedule_interval_mins` minutes.
@@ -80,6 +88,8 @@ impl AutopilotTrigger {
             Self::PrHeadUpdated => "pr_head_updated",
             Self::VerificationFailed => "verification_failed",
             Self::VerificationPassed => "verification_passed",
+            Self::ChecksFailed => "checks_failed",
+            Self::ChecksPassed => "checks_passed",
             Self::ChangesRequested => "changes_requested",
             Self::Schedule => "schedule",
         }
@@ -94,6 +104,8 @@ impl FromStr for AutopilotTrigger {
             "pr_head_updated" => Ok(Self::PrHeadUpdated),
             "verification_failed" => Ok(Self::VerificationFailed),
             "verification_passed" => Ok(Self::VerificationPassed),
+            "checks_failed" => Ok(Self::ChecksFailed),
+            "checks_passed" => Ok(Self::ChecksPassed),
             "changes_requested" => Ok(Self::ChangesRequested),
             "schedule" => Ok(Self::Schedule),
             other => Err(BridgeError::InvalidInput(format!(
@@ -111,8 +123,9 @@ impl fmt::Display for AutopilotTrigger {
 
 /// Safe, hub-enforced action executed when an [`AutopilotRule`] triggers.
 ///
-/// Autopilots intentionally never expose a merge action; merges remain exclusively behind the
-/// cross-model auto-merge gate or human approval cards in `bridge_pr_merge`.
+/// [`AutopilotAction::AutoMerge`] always delegates to the hub's gated auto-merge policy (requiring
+/// project `auto_merge` opt-in, cross-model approval at the exact head, required verification
+/// suites, and green live CI checks).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum AutopilotAction {
@@ -122,6 +135,8 @@ pub enum AutopilotAction {
     PostWakeup,
     /// Runs a deterministic hub audit over open PRs, blockers, expired leases, and pending cards.
     HealthCheck,
+    /// Attempts a gated hub auto-merge when all cross-model, verification, and CI checks pass.
+    AutoMerge,
 }
 
 impl AutopilotAction {
@@ -132,6 +147,7 @@ impl AutopilotAction {
             Self::RunVerify => "run_verify",
             Self::PostWakeup => "post_wakeup",
             Self::HealthCheck => "health_check",
+            Self::AutoMerge => "auto_merge",
         }
     }
 }
@@ -144,6 +160,7 @@ impl FromStr for AutopilotAction {
             "run_verify" => Ok(Self::RunVerify),
             "post_wakeup" => Ok(Self::PostWakeup),
             "health_check" => Ok(Self::HealthCheck),
+            "auto_merge" => Ok(Self::AutoMerge),
             other => Err(BridgeError::InvalidInput(format!(
                 "invalid autopilot action '{other}'"
             ))),
@@ -155,6 +172,51 @@ impl fmt::Display for AutopilotAction {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str(self.as_str())
     }
+}
+
+/// Canonical classification of a pull request's `checks_status` summary string.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ChecksStatusClass {
+    /// All reported checks passed (`passing`, `passed`, `green`, `success`, `succeeded`).
+    Green,
+    /// One or more checks are still pending, running, queued, or in progress.
+    Pending,
+    /// One or more checks failed, errored, timed out, or were cancelled.
+    Failed,
+    /// Status is absent, blank, or unrecognized.
+    Unknown,
+}
+
+/// Classifies an optional `checks_status` string into a canonical [`ChecksStatusClass`].
+#[must_use]
+pub fn classify_checks_status(status: Option<&str>) -> ChecksStatusClass {
+    let Some(trimmed) = status.map(str::trim).filter(|s| !s.is_empty()) else {
+        return ChecksStatusClass::Unknown;
+    };
+    let lower = trimmed.to_ascii_lowercase();
+    if matches!(
+        lower.as_str(),
+        "passing" | "passed" | "green" | "success" | "succeeded"
+    ) {
+        return ChecksStatusClass::Green;
+    }
+    if lower.contains("fail")
+        || lower.contains("error")
+        || lower.contains("cancel")
+        || lower.contains("timed_out")
+        || lower.contains("timeout")
+    {
+        return ChecksStatusClass::Failed;
+    }
+    if lower.contains("pending")
+        || lower.contains("running")
+        || lower.contains("queued")
+        || lower.contains("in_progress")
+    {
+        return ChecksStatusClass::Pending;
+    }
+    ChecksStatusClass::Unknown
 }
 
 /// Recorded outcome of one [`AutopilotRun`] evaluation.
@@ -397,6 +459,37 @@ pub struct ValidatedAutopilotSpec {
     pub cooldown_secs: u64,
 }
 
+fn validate_trigger_action_pair(
+    trigger: AutopilotTrigger,
+    action: AutopilotAction,
+) -> BridgeResult<()> {
+    if action == AutopilotAction::RunVerify && trigger != AutopilotTrigger::PrHeadUpdated {
+        return Err(BridgeError::InvalidInput(
+            "run_verify action is only allowed with pr_head_updated trigger (prevents failure retry loops)"
+                .to_string(),
+        ));
+    }
+    if action == AutopilotAction::HealthCheck && trigger != AutopilotTrigger::Schedule {
+        return Err(BridgeError::InvalidInput(
+            "health_check action is only allowed with schedule trigger".to_string(),
+        ));
+    }
+    if action == AutopilotAction::AutoMerge
+        && !matches!(
+            trigger,
+            AutopilotTrigger::ChecksPassed
+                | AutopilotTrigger::VerificationPassed
+                | AutopilotTrigger::PrHeadUpdated
+        )
+    {
+        return Err(BridgeError::InvalidInput(
+            "auto_merge action is only allowed with checks_passed, verification_passed, or pr_head_updated triggers"
+                .to_string(),
+        ));
+    }
+    Ok(())
+}
+
 /// Validates and normalizes an autopilot rule's configuration fields.
 ///
 /// # Errors
@@ -433,17 +526,7 @@ pub fn validate_autopilot_spec(
         )));
     }
 
-    if action == AutopilotAction::RunVerify && trigger != AutopilotTrigger::PrHeadUpdated {
-        return Err(BridgeError::InvalidInput(
-            "run_verify action is only allowed with pr_head_updated trigger (prevents failure retry loops)"
-                .to_string(),
-        ));
-    }
-    if action == AutopilotAction::HealthCheck && trigger != AutopilotTrigger::Schedule {
-        return Err(BridgeError::InvalidInput(
-            "health_check action is only allowed with schedule trigger".to_string(),
-        ));
-    }
+    validate_trigger_action_pair(trigger, action)?;
 
     let interval = match trigger {
         AutopilotTrigger::Schedule => {
@@ -602,17 +685,22 @@ mod tests {
             AutopilotTrigger::PrHeadUpdated,
             AutopilotTrigger::VerificationFailed,
             AutopilotTrigger::VerificationPassed,
+            AutopilotTrigger::ChecksFailed,
+            AutopilotTrigger::ChecksPassed,
             AutopilotTrigger::ChangesRequested,
             AutopilotTrigger::Schedule,
         ] {
             assert_eq!(t.as_str().parse::<AutopilotTrigger>().unwrap(), t);
+            assert_eq!(t.to_string(), t.as_str());
         }
         for a in [
             AutopilotAction::RunVerify,
             AutopilotAction::PostWakeup,
             AutopilotAction::HealthCheck,
+            AutopilotAction::AutoMerge,
         ] {
             assert_eq!(a.as_str().parse::<AutopilotAction>().unwrap(), a);
+            assert_eq!(a.to_string(), a.as_str());
         }
         for o in [
             AutopilotRunOutcome::Fired,
@@ -622,6 +710,170 @@ mod tests {
             AutopilotRunOutcome::Error,
         ] {
             assert_eq!(o.as_str().parse::<AutopilotRunOutcome>().unwrap(), o);
+        }
+    }
+
+    #[test]
+    fn classifies_checks_status_canonically() {
+        for raw in ["passing", "PASSED", "  green ", "Success", "succeeded"] {
+            assert_eq!(
+                classify_checks_status(Some(raw)),
+                ChecksStatusClass::Green,
+                "expected green for {raw:?}"
+            );
+        }
+
+        for raw in [
+            "failed",
+            "FAILING",
+            "failure",
+            "startup_failure",
+            "error",
+            "cancelled",
+            "canceled",
+            "timed_out",
+            "timeout",
+            "1 failed, 2 pending",
+        ] {
+            assert_eq!(
+                classify_checks_status(Some(raw)),
+                ChecksStatusClass::Failed,
+                "expected failed for {raw:?}"
+            );
+        }
+
+        for raw in [
+            "pending",
+            "RUNNING",
+            "queued",
+            "in_progress",
+            "2 checks pending",
+        ] {
+            assert_eq!(
+                classify_checks_status(Some(raw)),
+                ChecksStatusClass::Pending,
+                "expected pending for {raw:?}"
+            );
+        }
+
+        for raw in [
+            None,
+            Some(""),
+            Some("   "),
+            Some("neutral"),
+            Some("skipped"),
+        ] {
+            assert_eq!(
+                classify_checks_status(raw),
+                ChecksStatusClass::Unknown,
+                "expected unknown for {raw:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn validates_auto_merge_trigger_matrix() {
+        // AutoMerge is valid ONLY for PR-scoped triggers (ChecksPassed, VerificationPassed,
+        // PrHeadUpdated) without requiring target_agent or prompt_template.
+        for trigger in [
+            AutopilotTrigger::ChecksPassed,
+            AutopilotTrigger::VerificationPassed,
+            AutopilotTrigger::PrHeadUpdated,
+        ] {
+            let spec = validate_autopilot_spec(
+                "Auto merge ready PRs",
+                "",
+                trigger,
+                None,
+                AutopilotAction::AutoMerge,
+                None,
+                None,
+                "",
+                None,
+            )
+            .unwrap();
+            assert_eq!(spec.action, AutopilotAction::AutoMerge);
+            assert_eq!(spec.trigger, trigger);
+            assert!(spec.target_agent.is_none());
+            assert_eq!(spec.prompt_template, "");
+        }
+
+        // AutoMerge is rejected for Schedule (no PR item in trigger context) and failure /
+        // changes_requested triggers.
+        for (trigger, interval) in [
+            (AutopilotTrigger::Schedule, Some(15)),
+            (AutopilotTrigger::Schedule, None),
+            (AutopilotTrigger::ChangesRequested, None),
+            (AutopilotTrigger::VerificationFailed, None),
+            (AutopilotTrigger::ChecksFailed, None),
+        ] {
+            assert!(
+                validate_autopilot_spec(
+                    "Invalid auto merge",
+                    "",
+                    trigger,
+                    interval,
+                    AutopilotAction::AutoMerge,
+                    None,
+                    None,
+                    "",
+                    None,
+                )
+                .is_err(),
+                "expected AutoMerge to reject {trigger}"
+            );
+        }
+    }
+
+    #[test]
+    fn validates_checks_triggers_with_actions() {
+        // ChecksFailed / ChecksPassed work with PostWakeup, and are rejected by RunVerify / HealthCheck.
+        for trigger in [
+            AutopilotTrigger::ChecksFailed,
+            AutopilotTrigger::ChecksPassed,
+        ] {
+            assert!(
+                validate_autopilot_spec(
+                    "Checks wakeup",
+                    "",
+                    trigger,
+                    None,
+                    AutopilotAction::PostWakeup,
+                    Some("author"),
+                    None,
+                    "CI update on PR #{pr}",
+                    None,
+                )
+                .is_ok()
+            );
+            assert!(
+                validate_autopilot_spec(
+                    "Checks verify",
+                    "",
+                    trigger,
+                    None,
+                    AutopilotAction::RunVerify,
+                    None,
+                    None,
+                    "",
+                    None,
+                )
+                .is_err()
+            );
+            assert!(
+                validate_autopilot_spec(
+                    "Checks health",
+                    "",
+                    trigger,
+                    None,
+                    AutopilotAction::HealthCheck,
+                    None,
+                    None,
+                    "",
+                    None,
+                )
+                .is_err()
+            );
         }
     }
 

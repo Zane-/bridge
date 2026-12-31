@@ -186,15 +186,12 @@ def _open_audio_stream(
     sample_rate_hz: int = 16_000,
     num_channels: int = 1,
 ) -> Any:
-    """Open a mono int16 PCM ``AudioStream`` resampled to 16 kHz for local STT when supported."""
+    """Open a mono int16 PCM ``AudioStream`` resampled to 16 kHz (never silently omit rate)."""
     audio_stream_cls = rtc_module.AudioStream
     from_track = getattr(audio_stream_cls, "from_track", None)
     if callable(from_track):
         return from_track(track=track, sample_rate=sample_rate_hz, num_channels=num_channels)
-    try:
-        return audio_stream_cls(track, sample_rate=sample_rate_hz, num_channels=num_channels)
-    except TypeError:
-        return audio_stream_cls(track)
+    return audio_stream_cls(track, sample_rate=sample_rate_hz, num_channels=num_channels)
 
 
 def _is_duplicate_identity_reason(reason: Any, rtc_module: Any) -> bool:

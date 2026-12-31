@@ -832,6 +832,17 @@ class VoiceWorkerRuntime:
                     text = delta.text
                     if not text.strip():
                         if delta.is_final:
+                            if current_utterance_id is not None:
+                                await self._post_transcript_safe(
+                                    call_id,
+                                    TranscriptPayload(
+                                        identity=identity,
+                                        utterance_id=current_utterance_id,
+                                        text="",
+                                        final=True,
+                                        started_at_ms=current_started_at_ms,
+                                    ),
+                                )
                             current_utterance_id = None
                         continue
 
@@ -842,6 +853,17 @@ class VoiceWorkerRuntime:
                         if decision in ("echo", "hold"):
                             logger.debug("suppressed (%s) delta in call %s", decision, call_id)
                             if delta.is_final:
+                                if current_utterance_id is not None:
+                                    await self._post_transcript_safe(
+                                        call_id,
+                                        TranscriptPayload(
+                                            identity=identity,
+                                            utterance_id=current_utterance_id,
+                                            text="",
+                                            final=True,
+                                            started_at_ms=current_started_at_ms,
+                                        ),
+                                    )
                                 current_utterance_id = None
                             continue
 

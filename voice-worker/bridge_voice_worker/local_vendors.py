@@ -9,11 +9,13 @@ from __future__ import annotations
 
 import array
 import asyncio
+import concurrent.futures
 import logging
 import math
 import os
+import re
 import sys
-from collections.abc import AsyncIterator, Callable
+from collections.abc import AsyncIterator, Callable, Iterable
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -204,6 +206,26 @@ def float32_to_pcm16_bytes(samples: Any, np_module: Any = None) -> bytes:
     return out.tobytes()
 
 
+_SENTENCE_SPLIT_RE = re.compile(r"(?<=[.!?])\s+|\n+")
+
+
+def split_sentences(text: str, *, min_fragment_chars: int = 12) -> list[str]:
+    """Split text into sentence chunks for fast first-audio TTS and clean mid-reply cancel."""
+    cleaned = text.strip()
+    if not cleaned:
+        return []
+    raw_parts = [part.strip() for part in _SENTENCE_SPLIT_RE.split(cleaned) if part.strip()]
+    if len(raw_parts) <= 1:
+        return raw_parts
+    merged: list[str] = []
+    for part in raw_parts:
+        if merged and len(part) < min_fragment_chars:
+            merged[-1] = f"{merged[-1]} {part}"
+        else:
+            merged.append(part)
+    return merged
+
+
 def extract_whisper_text(result: Any, *, no_speech_threshold: float) -> str:
     """Extract transcript text while filtering low-confidence silence hallucinations."""
     if not isinstance(result, dict):
@@ -253,8 +275,9 @@ class MlxWhisperSttProvider:
     """Energy-VAD windowed local ``mlx-whisper`` STT provider.
 
     Expects little-endian int16 mono PCM at ``config.sample_rate_hz`` (16 kHz by default).
-    Serializes MLX inference calls with a provider-level lock so concurrent speaker tracks never
-    overlap Metal command buffers.
+    Runs all Whisper calls on a dedicated single-thread executor so MLX/Metal calls remain
+    strictly serialized even when an awaiting task is cancelled. Keeps reading audio frames in a
+    separate task while inference runs so slow inferences never cause runtime queue drops.
     """
 
     def __init__(
@@ -267,18 +290,33 @@ class MlxWhisperSttProvider:
         self.config = config or LocalSttConfig()
         self._transcribe_fn = transcribe_fn
         self._np = np_module
-        self._lock = asyncio.Lock()
+        self._executor = concurrent.futures.ThreadPoolExecutor(
+            max_workers=1, thread_name_prefix="mlx-whisper"
+        )
         self._seq = 0
+        self._warmed_up = False
 
-    def ensure_ready(self) -> None:
-        """Verify ``numpy`` and ``mlx_whisper`` are importable before joining calls."""
+    def close(self) -> None:
+        """Stop accepting new MLX jobs without blocking the event loop on in-flight work."""
+        self._executor.shutdown(wait=False, cancel_futures=True)
+
+    def ensure_ready(self, *, warmup: bool = True) -> None:
+        """Verify ``numpy``/``mlx_whisper`` import cleanly and preload/warm up real models."""
+        loaded_real = False
         if self._transcribe_fn is None:
             if self._np is None:
                 self._np = _import_numpy()
             self._transcribe_fn = _import_mlx_whisper().transcribe
+            loaded_real = True
+        if loaded_real and warmup and not self._warmed_up:
+            logger.info("warming up mlx-whisper model %s", self.config.model)
+            dummy_pcm = b"\x00\x00" * self.config.sample_rate_hz
+            future = self._executor.submit(self._run_transcribe_sync, dummy_pcm, initial_prompt=None)
+            future.result()
+            self._warmed_up = True
 
     def _run_transcribe_sync(self, pcm: bytes, *, initial_prompt: str | None) -> dict[str, Any]:
-        self.ensure_ready()
+        self.ensure_ready(warmup=False)
         assert self._transcribe_fn is not None
         audio = pcm16_to_float32(pcm, np_module=self._np)
         kwargs: dict[str, Any] = {
@@ -295,12 +333,15 @@ class MlxWhisperSttProvider:
         return self._transcribe_fn(audio, **kwargs)
 
     async def transcribe_pcm16(self, pcm: bytes, *, initial_prompt: str | None = None) -> str:
-        """Transcribe a complete 16 kHz int16 mono PCM buffer under the MLX lock."""
+        """Transcribe a complete 16 kHz int16 mono PCM buffer on the serialized MLX executor."""
         if len(pcm) < 2:
             return ""
         prompt = self.config.initial_prompt if initial_prompt is None else initial_prompt
-        async with self._lock:
-            result = await asyncio.to_thread(self._run_transcribe_sync, pcm, initial_prompt=prompt)
+        loop = asyncio.get_running_loop()
+        result = await loop.run_in_executor(
+            self._executor,
+            lambda: self._run_transcribe_sync(pcm, initial_prompt=prompt),
+        )
         return extract_whisper_text(result, no_speech_threshold=self.config.no_speech_threshold)
 
     def _next_delta(
@@ -329,105 +370,166 @@ class MlxWhisperSttProvider:
         speaker_kind: str,
         audio_frames: AsyncIterator[bytes],
     ) -> AsyncIterator[TranscriptDelta]:
-        self.ensure_ready()
+        self.ensure_ready(warmup=False)
         rate = self.config.sample_rate_hz
-        min_samples = max(1, int(round(self.config.min_utterance_secs * rate)))
+        min_voiced_samples = max(1, int(round(self.config.min_utterance_secs * rate)))
         partial_interval_samples = max(1, int(round(self.config.partial_interval_secs * rate)))
         silence_finalize_samples = max(1, int(round(self.config.silence_finalize_secs * rate)))
-        max_utterance_samples = max(min_samples, int(round(self.config.max_utterance_secs * rate)))
+        max_utterance_samples = max(min_voiced_samples, int(round(self.config.max_utterance_secs * rate)))
         pre_roll_max_bytes = max(0, int(round(self.config.pre_roll_secs * rate)) * 2)
 
-        remainder = b""
-        pre_roll = bytearray()
-        utterance = bytearray()
-        in_speech = False
-        silence_samples = 0
-        last_partial_samples = 0
-        last_emitted_text = ""
+        final_queue: asyncio.Queue[tuple[bytes, int]] = asyncio.Queue()
+        wake = asyncio.Event()
+        pending_partial: tuple[bytes, int] | None = None
+        current_gen_id = 0
+        eof_seen = False
+        reader_error: BaseException | None = None
 
-        def _reset_utterance() -> None:
-            nonlocal in_speech, silence_samples, last_partial_samples, last_emitted_text
-            utterance.clear()
+        async def _reader() -> None:
+            nonlocal pending_partial, current_gen_id, eof_seen, reader_error
+            remainder = b""
+            pre_roll = bytearray()
+            utterance = bytearray()
             in_speech = False
+            voiced_samples = 0
             silence_samples = 0
             last_partial_samples = 0
-            last_emitted_text = ""
 
-        async def _flush_final() -> TranscriptDelta | None:
-            pcm = bytes(utterance)
-            had_partial = bool(last_emitted_text)
-            _reset_utterance()
-            if (len(pcm) // 2) < min_samples:
-                if had_partial:
-                    return self._next_delta(call_id, speaker_id, speaker_kind, "", is_final=True)
-                return None
-            text = await self.transcribe_pcm16(pcm)
-            if text or had_partial:
-                return self._next_delta(call_id, speaker_id, speaker_kind, text, is_final=True)
-            return None
+            def _reset_and_advance() -> None:
+                nonlocal in_speech, voiced_samples, silence_samples, last_partial_samples
+                nonlocal current_gen_id, pending_partial
+                utterance.clear()
+                in_speech = False
+                voiced_samples = 0
+                silence_samples = 0
+                last_partial_samples = 0
+                current_gen_id += 1
+                pending_partial = None
 
-        async for raw_frame in audio_frames:
-            if not raw_frame:
-                continue
-            combined = remainder + raw_frame if remainder else raw_frame
-            usable_len = len(combined) & ~1
-            if usable_len == 0:
-                remainder = combined
-                continue
-            frame = combined[:usable_len]
-            remainder = combined[usable_len:]
-            frame_samples = usable_len // 2
-            rms = pcm16_rms(frame)
-            voiced = rms >= self.config.vad_rms_threshold
+            def _finalize_current() -> None:
+                gen = current_gen_id
+                pcm = bytes(utterance)
+                enough_voice = voiced_samples >= min_voiced_samples
+                _reset_and_advance()
+                if enough_voice:
+                    final_queue.put_nowait((pcm, gen))
+                    wake.set()
 
-            if not in_speech:
-                if voiced:
-                    in_speech = True
-                    utterance.extend(pre_roll)
-                    pre_roll.clear()
-                    silence_samples = 0
-                    last_partial_samples = 0
-                    last_emitted_text = ""
-                else:
-                    if pre_roll_max_bytes > 0:
-                        pre_roll.extend(frame)
-                        if len(pre_roll) > pre_roll_max_bytes:
-                            del pre_roll[: len(pre_roll) - pre_roll_max_bytes]
+            try:
+                async for raw_frame in audio_frames:
+                    if not raw_frame:
+                        continue
+                    combined = remainder + raw_frame if remainder else raw_frame
+                    usable_len = len(combined) & ~1
+                    if usable_len == 0:
+                        remainder = combined
+                        continue
+                    frame = combined[:usable_len]
+                    remainder = combined[usable_len:]
+                    frame_samples = usable_len // 2
+                    rms = pcm16_rms(frame)
+                    voiced = rms >= self.config.vad_rms_threshold
+
+                    if not in_speech:
+                        if voiced:
+                            in_speech = True
+                            utterance.extend(pre_roll)
+                            pre_roll.clear()
+                            voiced_samples = 0
+                            silence_samples = 0
+                            last_partial_samples = 0
+                        else:
+                            if pre_roll_max_bytes > 0:
+                                pre_roll.extend(frame)
+                                if len(pre_roll) > pre_roll_max_bytes:
+                                    del pre_roll[: len(pre_roll) - pre_roll_max_bytes]
+                            continue
+
+                    utterance.extend(frame)
+                    utterance_samples = len(utterance) // 2
+                    if voiced:
+                        voiced_samples += frame_samples
+                        silence_samples = 0
+                    else:
+                        silence_samples += frame_samples
+
+                    if silence_samples >= silence_finalize_samples or utterance_samples >= max_utterance_samples:
+                        _finalize_current()
+                        continue
+
+                    if (
+                        voiced
+                        and voiced_samples >= min_voiced_samples
+                        and (utterance_samples - last_partial_samples) >= partial_interval_samples
+                    ):
+                        last_partial_samples = utterance_samples
+                        pending_partial = (bytes(utterance), current_gen_id)
+                        wake.set()
+
+                if in_speech:
+                    _finalize_current()
+            except asyncio.CancelledError:
+                raise
+            except BaseException as exc:
+                reader_error = exc
+            finally:
+                eof_seen = True
+                wake.set()
+
+        reader_task = asyncio.create_task(_reader(), name=f"stt-vad-{call_id}-{speaker_id}")
+        emitted_partial_gens: set[int] = set()
+        last_emitted_text_by_gen: dict[int, str] = {}
+        try:
+            while True:
+                if not final_queue.empty():
+                    pcm, gen = final_queue.get_nowait()
+                    had_partial = gen in emitted_partial_gens
+                    emitted_partial_gens.discard(gen)
+                    last_emitted_text_by_gen.pop(gen, None)
+                    text = await self.transcribe_pcm16(pcm)
+                    if text or had_partial:
+                        yield self._next_delta(call_id, speaker_id, speaker_kind, text, is_final=True)
                     continue
 
-            utterance.extend(frame)
-            utterance_samples = len(utterance) // 2
-            if voiced:
-                silence_samples = 0
-            else:
-                silence_samples += frame_samples
+                if pending_partial is not None and not eof_seen:
+                    pcm, gen = pending_partial
+                    pending_partial = None
+                    if gen != current_gen_id:
+                        continue
+                    partial_text = await self.transcribe_pcm16(pcm)
+                    # Skip emitting if this utterance finalized or moved on while inference ran.
+                    if gen != current_gen_id:
+                        continue
+                    if partial_text and partial_text != last_emitted_text_by_gen.get(gen):
+                        emitted_partial_gens.add(gen)
+                        last_emitted_text_by_gen[gen] = partial_text
+                        yield self._next_delta(
+                            call_id, speaker_id, speaker_kind, partial_text, is_final=False
+                        )
+                    continue
 
-            if silence_samples >= silence_finalize_samples or utterance_samples >= max_utterance_samples:
-                final_delta = await _flush_final()
-                if final_delta is not None:
-                    yield final_delta
-                continue
+                if eof_seen:
+                    if reader_error is not None:
+                        raise reader_error
+                    return
 
-            if utterance_samples >= min_samples and (utterance_samples - last_partial_samples) >= partial_interval_samples:
-                last_partial_samples = utterance_samples
-                partial_text = await self.transcribe_pcm16(bytes(utterance))
-                if partial_text and partial_text != last_emitted_text:
-                    last_emitted_text = partial_text
-                    yield self._next_delta(call_id, speaker_id, speaker_kind, partial_text, is_final=False)
-
-        if in_speech or last_emitted_text:
-            trailing = await _flush_final()
-            if trailing is not None:
-                yield trailing
+                wake.clear()
+                if final_queue.empty() and pending_partial is None and not eof_seen:
+                    await wake.wait()
+        finally:
+            if not reader_task.done():
+                reader_task.cancel()
+            await asyncio.gather(reader_task, return_exceptions=True)
 
 
 class KokoroOnnxTtsProvider:
     """Streaming local ``kokoro-onnx`` TTS provider (24 kHz mono int16 PCM, untimed).
 
-    Sub-chunks Kokoro output into ``config.chunk_samples`` (~200 ms) frames so barge-in stops
-    playout cleanly mid-sentence. Leaves ``TtsChunk.timings`` empty because ``kokoro-onnx`` does
-    not emit word-aligned timestamps, so ``PlaybackCutoffTracker`` uses its conservative
-    ``estimated`` fallback.
+    Splits text into sentences and synthesizes each via ``create()`` on a dedicated single-thread
+    executor so first audio starts quickly, cancellation stops cleanly between sentences without
+    orphaned background tasks, and overlapping ONNX calls never happen on cancel. Sub-chunks each
+    sentence into ``config.chunk_samples`` (~200 ms) frames for crisp mid-sentence barge-in.
+    Leaves ``TtsChunk.timings`` empty because ``kokoro-onnx`` does not emit word timings.
     """
 
     def __init__(
@@ -440,8 +542,14 @@ class KokoroOnnxTtsProvider:
         self.config = config or LocalTtsConfig()
         self._kokoro = kokoro
         self._np = np_module
-        self._lock = asyncio.Lock()
+        self._executor = concurrent.futures.ThreadPoolExecutor(
+            max_workers=1, thread_name_prefix="kokoro-onnx"
+        )
         self.synthesized_chars = 0
+
+    def close(self) -> None:
+        """Stop accepting new Kokoro jobs without blocking the event loop on in-flight work."""
+        self._executor.shutdown(wait=False, cancel_futures=True)
 
     def ensure_ready(self) -> None:
         """Verify ``numpy``, ``kokoro_onnx``, and model/voices files exist before joining calls."""
@@ -460,6 +568,27 @@ class KokoroOnnxTtsProvider:
                 "or set BRIDGE_KOKORO_MODEL_PATH / BRIDGE_KOKORO_VOICES_PATH."
             )
         self._kokoro = kokoro_cls(model_path=str(model_path), voices_path=str(voices_path))
+
+    def validate_voices(self, voice_names: Iterable[str]) -> None:
+        """Validate default and mapped voice IDs upfront at startup when supported."""
+        self.ensure_ready()
+        get_voices = getattr(self._kokoro, "get_voices", None)
+        if not callable(get_voices):
+            return
+        available = list(get_voices())
+        if not available:
+            return
+        invalid: list[str] = []
+        for raw in voice_names:
+            name = raw.strip()
+            resolved = self.config.default_voice if not name or name == "default" else name
+            if resolved not in available and resolved not in invalid:
+                invalid.append(resolved)
+        if invalid:
+            preview = ", ".join(available[:8])
+            raise ValueError(
+                f"Unknown kokoro-onnx voice(s): {', '.join(invalid)}. Available examples: {preview}"
+            )
 
     def _resolve_voice(self, voice_id: str) -> str:
         resolved = voice_id.strip() if voice_id else ""
@@ -526,67 +655,84 @@ class KokoroOnnxTtsProvider:
         assert self._kokoro is not None
         voice = self._resolve_voice(voice_id)
 
-        async with self._lock:
-            if cancel_event.is_set():
-                return
-            counted = False
-            create_stream = getattr(self._kokoro, "create_stream", None)
-            if callable(create_stream):
-                stream = create_stream(
-                    text=text,
-                    voice=voice,
-                    speed=self.config.speed,
-                    lang=self.config.lang,
-                )
-                try:
-                    async for samples, sample_rate in stream:
-                        if cancel_event.is_set():
-                            return
-                        if not counted:
-                            self.synthesized_chars += len(text)
-                            counted = True
-                        rate = int(sample_rate) if sample_rate else self.config.sample_rate_hz
-                        for chunk in self._iter_sub_chunks(samples, rate):
-                            if cancel_event.is_set():
-                                return
-                            yield chunk
-                            await asyncio.sleep(0)
-                finally:
-                    aclose = getattr(stream, "aclose", None)
-                    if callable(aclose):
-                        try:
-                            await aclose()
-                        except Exception:  # noqa: BLE001
-                            pass
-                return
-
-            samples, sample_rate = await asyncio.to_thread(
-                self._kokoro.create,
-                text,
-                voice=voice,
-                speed=self.config.speed,
-                lang=self.config.lang,
-            )
-            if cancel_event.is_set():
-                return
-            self.synthesized_chars += len(text)
-            rate = int(sample_rate) if sample_rate else self.config.sample_rate_hz
-            for chunk in self._iter_sub_chunks(samples, rate):
+        # Prefer sentence-by-sentence create() on a dedicated single-thread executor so
+        # cancellation stops cleanly between sentences without orphaned background tasks.
+        create_fn = getattr(self._kokoro, "create", None)
+        if callable(create_fn):
+            loop = asyncio.get_running_loop()
+            sentences = split_sentences(text)
+            for sentence in sentences:
                 if cancel_event.is_set():
                     return
-                yield chunk
-                await asyncio.sleep(0)
+                samples, sample_rate = await loop.run_in_executor(
+                    self._executor,
+                    lambda s=sentence: create_fn(
+                        s,
+                        voice=voice,
+                        speed=self.config.speed,
+                        lang=self.config.lang,
+                    ),
+                )
+                if cancel_event.is_set():
+                    return
+                rate = int(sample_rate) if sample_rate else self.config.sample_rate_hz
+                chunks = self._iter_sub_chunks(samples, rate)
+                if chunks:
+                    self.synthesized_chars += len(sentence)
+                for chunk in chunks:
+                    if cancel_event.is_set():
+                        return
+                    yield chunk
+                    await asyncio.sleep(0)
+            return
+
+        counted = False
+        stream = self._kokoro.create_stream(
+            text=text,
+            voice=voice,
+            speed=self.config.speed,
+            lang=self.config.lang,
+        )
+        try:
+            async for samples, sample_rate in stream:
+                if cancel_event.is_set():
+                    return
+                if not counted:
+                    self.synthesized_chars += len(text)
+                    counted = True
+                rate = int(sample_rate) if sample_rate else self.config.sample_rate_hz
+                for chunk in self._iter_sub_chunks(samples, rate):
+                    if cancel_event.is_set():
+                        return
+                    yield chunk
+                    await asyncio.sleep(0)
+        finally:
+            aclose = getattr(stream, "aclose", None)
+            if callable(aclose):
+                try:
+                    await aclose()
+                except Exception:  # noqa: BLE001
+                    pass
 
 
 def load_local_providers(
     stt_config: LocalSttConfig | None = None,
     tts_config: LocalTtsConfig | None = None,
+    *,
+    validate_voices: Iterable[str] = (),
 ) -> tuple[MlxWhisperSttProvider, KokoroOnnxTtsProvider]:
-    """Construct and validate real local ``mlx-whisper`` and ``kokoro-onnx`` providers."""
+    """Construct, preload/warm up, and validate real local speech providers."""
     stt = MlxWhisperSttProvider(stt_config or LocalSttConfig.from_env())
     tts = KokoroOnnxTtsProvider(tts_config or LocalTtsConfig.from_env())
-    stt.ensure_ready()
-    tts.ensure_ready()
+    try:
+        stt.ensure_ready(warmup=True)
+        tts.ensure_ready()
+        if validate_voices:
+            tts.validate_voices(validate_voices)
+    except Exception:
+        stt.close()
+        tts.close()
+        raise
     logger.info(
         "loaded local speech stack (stt=%s, tts=%s, default_voice=%s)",
         stt.config.model,

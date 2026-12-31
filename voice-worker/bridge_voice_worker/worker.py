@@ -228,14 +228,30 @@ async def _run_hub_worker(
     else:
         resolved_stt_cfg = stt_config or LocalSttConfig.from_env()
         resolved_tts_cfg = tts_config or LocalTtsConfig.from_env()
-        try:
-            stt, tts = provider_loader(resolved_stt_cfg, resolved_tts_cfg)
-        except (RuntimeError, ValueError) as exc:
-            print(str(exc), file=sys.stderr)
-            return 2
         effective_voice_map = {**DEFAULT_LOCAL_VOICE_MAP, **voice_map}
         if effective_default_voice == "default":
             effective_default_voice = resolved_tts_cfg.default_voice
+        startup_voices = list(dict.fromkeys([effective_default_voice, *effective_voice_map.values()]))
+        try:
+            if provider_loader is load_local_providers:
+                stt, tts = load_local_providers(
+                    resolved_stt_cfg, resolved_tts_cfg, validate_voices=startup_voices
+                )
+            else:
+                stt, tts = provider_loader(resolved_stt_cfg, resolved_tts_cfg)
+                validate_fn = getattr(tts, "validate_voices", None)
+                if callable(validate_fn):
+                    try:
+                        validate_fn(startup_voices)
+                    except Exception:
+                        for provider in (stt, tts):
+                            close_fn = getattr(provider, "close", None)
+                            if callable(close_fn):
+                                close_fn()
+                        raise
+        except (RuntimeError, ValueError) as exc:
+            print(str(exc), file=sys.stderr)
+            return 2
         router = None
 
     config = VoiceWorkerConfig(
@@ -260,7 +276,13 @@ async def _run_hub_worker(
             loop.add_signal_handler(sig, run_stop.set)
         except NotImplementedError:
             pass
-    await runtime.run(run_stop)
+    try:
+        await runtime.run(run_stop)
+    finally:
+        for provider in (stt, tts):
+            close_fn = getattr(provider, "close", None)
+            if callable(close_fn):
+                close_fn()
     return 0
 
 

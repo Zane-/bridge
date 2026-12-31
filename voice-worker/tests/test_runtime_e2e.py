@@ -432,7 +432,7 @@ class Voice1bUnitTests(unittest.TestCase):
                 pass
 
         class FakeTrackKind:
-            TRACK_KIND_AUDIO = 1
+            KIND_AUDIO = 1
 
         class FakeTrack:
             kind = 1
@@ -650,7 +650,7 @@ class Voice1bUnitTests(unittest.TestCase):
                 pass
 
         class FakeTrackKind:
-            TRACK_KIND_AUDIO = 1
+            KIND_AUDIO = 1
 
         class FakeRtc:
             Room = FakeRoom

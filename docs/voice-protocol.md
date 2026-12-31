@@ -73,7 +73,7 @@ tokens and dispatched sessions get `403`.
 | Route | Who | Returns |
 |---|---|---|
 | `GET /api/voice` | any signed-in caller | `{ "enabled": bool }` |
-| `GET /api/voice/setup` | hub admin, not a member | `{ enabled, requested, problem, livekit_url, secrets: [{ env, label, set }], worker_connected }`, never a secret's value |
+| `GET /api/voice/setup` | hub admin, not a member | `{ enabled, requested, problem, livekit_url, secrets: [{ env, label, set }], worker_connected, speech }`, never a secret's value. `speech` is `null` without a worker, else `{ engine: "local" \| "stand_ins" \| null, stt, tts }`, each service `down` if any running call reports it down |
 | `POST /api/voice/setup/check` | hub admin, not a member | `{ server: { ok, detail }, address: { ok, detail } }`; `409` when calls are off. Setup steps: `voice-setup.md` |
 | `GET /api/projects/{slug}/calls` | viewer | calls, newest first (`?limit=`, default 20) |
 | `POST /api/projects/{slug}/calls` `{title?}` | contributor | `201` new call, or `200` the active one |
@@ -243,7 +243,7 @@ hub token opens them.
 
 | Route | Purpose |
 |---|---|
-| `GET /api/voice/worker/events` | Server-sent events. First `snapshot` `{ "calls": [ … ] }` of active calls, then `call_updated` `{ call }`, `speak` and `stop_speech`. |
+| `GET /api/voice/worker/events?speech=local` | Server-sent events. `speech` (`local` or `stand_ins`, optional) says which engines the worker runs. First `snapshot` `{ "calls": [ … ] }` of active calls, then `call_updated` `{ call }`, `speak` and `stop_speech`. |
 | `POST /api/voice/worker/calls/{id}/token` `{identity}` | `{ url, identity, token, expires_at }` for `worker`, or for an `agent:<id>` in the call. |
 | `POST /api/voice/worker/calls/{id}/participants/{handle}/left` | The person's connection dropped. |
 | `POST /api/voice/worker/calls/{id}/status` `{ "stt": "ok", "tts": "down" }` | (1b) Whether the speech vendors work for this call. `204`, or `409` once the call has ended. |

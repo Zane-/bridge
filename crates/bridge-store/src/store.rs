@@ -25,13 +25,13 @@ use bridge_core::{
     RedeemedInvite, RegisterAgent, RegisterPushDevice, ReleaseItem, ReleaseLock, ReleaseSeen,
     ReportNotStarted, ReportSettings, ResourceLock, ReviewQueueFilter, ReviewRecord, RunEvent,
     RunEventInput, SaveDailyReport, SessionRoute, SessionState, SetTyping, Speech, SpeechCommand,
-    SpeechReport, SteerMode, StoredAttachment, StoredUserAvatar, SubagentFilter, SubagentTask,
-    SubmitReview, TaskSyncReport, TaskSyncState, ThreadFilter, ThreadFollow, TokenRecord,
-    TypingIndicator, UpdateDispatchRunWorkspace, UpdateFinding, UpdateItem, UpdateMilestone,
-    UpdateNotificationPreferences, UpdateReportSettings, UpdateSubagentTask, UpdateThread,
-    UpsertProject, UpsertUserProfile, UserProfile, VendorStatus, WorkItem, WorkQueueAgentOptIn,
-    WorkQueueHandout, WorkQueueShift, is_expired, is_typed_by_person, mask_agent_text, masked,
-    now_rfc3339, now_utc, rfc3339_after_secs_from,
+    SpeechEngine, SpeechReport, SpeechStatus, SteerMode, StoredAttachment, StoredUserAvatar,
+    SubagentFilter, SubagentTask, SubmitReview, TaskSyncReport, TaskSyncState, ThreadFilter,
+    ThreadFollow, TokenRecord, TypingIndicator, UpdateDispatchRunWorkspace, UpdateFinding,
+    UpdateItem, UpdateMilestone, UpdateNotificationPreferences, UpdateReportSettings,
+    UpdateSubagentTask, UpdateThread, UpsertProject, UpsertUserProfile, UserProfile, VendorStatus,
+    WorkItem, WorkQueueAgentOptIn, WorkQueueHandout, WorkQueueShift, is_expired,
+    is_typed_by_person, mask_agent_text, masked, now_rfc3339, now_utc, rfc3339_after_secs_from,
 };
 use rusqlite::Connection;
 use tokio::sync::broadcast;
@@ -108,11 +108,11 @@ pub struct SqliteStore {
 }
 
 /// One open worker events stream, counted until it is dropped.
-struct WorkerStream(SqliteStore);
+struct WorkerStream(SqliteStore, Option<SpeechEngine>);
 
 impl Drop for WorkerStream {
     fn drop(&mut self) {
-        let changed = self.0.voice_health().worker_closed();
+        let changed = self.0.voice_health().worker_closed(self.1);
         if changed {
             self.0.publish_call_health();
         }
@@ -521,15 +521,18 @@ impl BridgeStore for SqliteStore {
         self.speech.subscribe()
     }
 
-    fn connect_voice_worker(&self) -> Box<dyn std::any::Any + Send + Sync> {
-        if self.voice_health().worker_opened() {
+    fn connect_voice_worker(
+        &self,
+        engine: Option<SpeechEngine>,
+    ) -> Box<dyn std::any::Any + Send + Sync> {
+        if self.voice_health().worker_opened(engine) {
             self.publish_call_health();
         }
-        Box::new(WorkerStream(self.clone()))
+        Box::new(WorkerStream(self.clone(), engine))
     }
 
-    fn voice_worker_connected(&self) -> bool {
-        self.voice_health().worker_connected()
+    fn voice_speech_status(&self) -> Option<SpeechStatus> {
+        self.voice_health().speech_status()
     }
 
     async fn report_voice_status(&self, call_id: &str, status: VendorStatus) -> BridgeResult<()> {

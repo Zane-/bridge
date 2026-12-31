@@ -1,15 +1,16 @@
 //! What the hub owner and `bridge doctor` see about voice setup: what is configured, whether
-//! `LiveKit` answers and whether a worker is connected. No secret, or part of one, is returned.
+//! `LiveKit` answers, whether a worker is connected and what it says of speech. No secret, or part
+//! of one, is returned.
 
 use std::time::Duration;
 
-use bridge_core::{VoiceConfig, now_utc};
+use bridge_core::{SpeechStatus, VoiceConfig, now_utc};
 use reqwest::{Client, StatusCode};
 use serde::Serialize;
 use serde_json::json;
 
-use super::VoiceRuntime;
 use super::token::mint;
+use super::{VoiceRuntime, http_url};
 
 const CHECK_TIMEOUT: Duration = Duration::from_secs(5);
 
@@ -28,6 +29,8 @@ pub struct SetupStatus {
     pub secrets: Vec<SecretStatus>,
     /// A voice worker is listening for calls.
     pub worker_connected: bool,
+    /// What that worker says of speech, or `None` without one.
+    pub speech: Option<SpeechStatus>,
 }
 
 /// One secret, by the name of its environment variable.
@@ -63,7 +66,7 @@ pub struct CheckReport {
 pub fn status(
     config: &VoiceConfig,
     voice: Option<&VoiceRuntime>,
-    worker_connected: bool,
+    speech: Option<SpeechStatus>,
     env: impl Fn(&str) -> Option<String>,
 ) -> SetupStatus {
     let secrets = [
@@ -91,7 +94,8 @@ pub fn status(
             .map(|voice| voice.url.clone())
             .or_else(|| config.livekit_url.clone()),
         secrets,
-        worker_connected,
+        worker_connected: speech.is_some(),
+        speech,
     }
 }
 
@@ -152,8 +156,7 @@ async fn check_server(client: &Client, voice: &VoiceRuntime) -> Check {
 
 /// `LiveKit` answers a plain request at its root, so this shows the address reaches it.
 async fn check_address(client: &Client, url: &str) -> Check {
-    // `ws://` becomes `http://` and `wss://` becomes `https://`.
-    let answer = client.get(url.replacen("ws", "http", 1)).send().await;
+    let answer = client.get(http_url(url)).send().await;
     match answer.map(|response| response.status()) {
         Ok(status) if status.is_success() => Check {
             ok: true,
@@ -181,7 +184,7 @@ mod tests {
         let env = |name: &str| {
             (name != config.api_secret_env).then(|| format!("{name}-hidden-value-0123456789abcdef"))
         };
-        let status = status(&config, None, false, env);
+        let status = status(&config, None, None, env);
         assert!(!status.enabled);
         assert!(status.requested);
         assert_eq!(
@@ -196,7 +199,7 @@ mod tests {
 
     #[test]
     fn a_hub_that_was_not_asked_for_calls_has_no_problem() {
-        let status = status(&VoiceConfig::default(), None, false, |_| None);
+        let status = status(&VoiceConfig::default(), None, None, |_| None);
         assert!(!status.requested);
         assert_eq!(status.problem, None);
     }

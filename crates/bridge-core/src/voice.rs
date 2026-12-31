@@ -327,6 +327,27 @@ pub struct VendorStatus {
     pub tts: ServiceHealth,
 }
 
+/// Which speech engines a voice worker says it runs.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SpeechEngine {
+    /// Models on the worker's own machine, which take no vendor key.
+    Local,
+    /// Stand-ins (`--fake-vendors`): nothing is really transcribed or spoken.
+    StandIns,
+}
+
+/// What the connected voice worker says of speech, over all running calls.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SpeechStatus {
+    /// `None` when the worker does not say.
+    pub engine: Option<SpeechEngine>,
+    /// Down when it is down in any running call.
+    pub stt: ServiceHealth,
+    /// Down when it is down in any running call.
+    pub tts: ServiceHealth,
+}
+
 /// What is working in a running call. All of it is down while no worker is connected.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CallHealth {

@@ -99,7 +99,10 @@ class HubClient:
         *,
         timeout_secs: float = 10.0,
         sse_read_timeout_secs: float = 45.0,
+        speech_engine: str | None = None,
     ) -> None:
+        """``speech_engine`` is ``"local"`` or ``"stand_ins"``, told to the hub on connect."""
+        self.speech_engine = speech_engine
         self.hub_url = validate_hub_url(hub_url)
         self._worker_token = validate_worker_token_value(worker_token)
         self.timeout_secs = timeout_secs
@@ -226,9 +229,10 @@ class HubClient:
                         conn.close()
                         return
                     active_conn.append(conn)
+                query = f"?speech={quote(self.speech_engine, safe='')}" if self.speech_engine else ""
                 conn.request(
                     "GET",
-                    f"{base_path}/api/voice/worker/events",
+                    f"{base_path}/api/voice/worker/events{query}",
                     headers={
                         **self._auth_headers(accept="text/event-stream"),
                         "Cache-Control": "no-cache",

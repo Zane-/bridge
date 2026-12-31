@@ -1499,24 +1499,26 @@ pub(crate) fn release_item(
             if !holder.eq_ignore_ascii_case(&agent_id) {
                 return Err(BridgeError::Forbidden);
             }
-            let existing_session = item_claim_session(&tx, &item.id)?;
-            let caller = resolve_caller_claim_identity(
-                &tx,
-                &agent_id,
-                &item.project_slug,
-                None,
-                input.claim_session.as_deref(),
-                input.actor.as_ref(),
-            )?;
-            let ownership = claim_ownership(
-                &item.project_slug,
-                item.claim_scope.as_deref(),
-                existing_session.as_deref(),
-                &caller,
-                input.stale_claim_session.as_deref(),
-            );
-            if ownership == ClaimMatch::Denied {
-                return Err(BridgeError::Forbidden);
+            if input.actor.is_some() || input.claim_session.is_some() {
+                let existing_session = item_claim_session(&tx, &item.id)?;
+                let caller = resolve_caller_claim_identity(
+                    &tx,
+                    &agent_id,
+                    &item.project_slug,
+                    None,
+                    input.claim_session.as_deref(),
+                    input.actor.as_ref(),
+                )?;
+                let ownership = claim_ownership(
+                    &item.project_slug,
+                    item.claim_scope.as_deref(),
+                    existing_session.as_deref(),
+                    &caller,
+                    input.stale_claim_session.as_deref(),
+                );
+                if ownership == ClaimMatch::Denied {
+                    return Err(BridgeError::Forbidden);
+                }
             }
         }
     }

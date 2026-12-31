@@ -1390,3 +1390,42 @@ async fn sibling_session_cannot_release_live_lease_without_force() {
             .is_none()
     );
 }
+
+#[tokio::test]
+async fn release_without_actor_succeeds_on_scoped_work_queue_handout() {
+    let store = setup_store().await;
+    let task = make_item(&store, "bridge", ItemStatus::Ready, Vec::new()).await;
+    let stop_at = rfc3339_after_secs(3600).unwrap();
+    let shift = store
+        .start_work_queue_shift("bridge", &stop_at, "zane")
+        .await
+        .unwrap();
+    store
+        .hand_out_task(HandOutTask {
+            shift_id: shift.id,
+            item_id: task.id.clone(),
+            agent_id: "opus-mac".into(),
+            lease_secs: 3600,
+            allow_milestone_auto_drive: false,
+        })
+        .await
+        .unwrap()
+        .expect("handout");
+
+    // Store-level release with actor: None (like work_queue_e2e_tests) still succeeds.
+    let released = store
+        .release_item(ReleaseItem {
+            item_id: task.id.clone(),
+            agent_id: "opus-mac".into(),
+            next_status: Some(ItemStatus::Ready),
+            force: false,
+            actor: None,
+            claim_session: None,
+            stale_claim_session: None,
+        })
+        .await
+        .unwrap();
+    assert_eq!(released.status, ItemStatus::Ready);
+    assert!(released.assignee_id.is_none());
+    assert!(released.claim_scope.is_none());
+}

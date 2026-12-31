@@ -70,6 +70,8 @@ pub const ERR_INTERNAL: i32 = -32603;
 pub const ERR_TRANSPORT: i32 = -32000;
 /// Server-defined error code for authentication/authorization failures in stdio bridge.
 pub const ERR_AUTH: i32 = -32001;
+/// MCP Streamable HTTP error code returned with HTTP 404 when a session ID is unknown or expired.
+pub const ERR_SESSION_NOT_FOUND: i32 = -32001;
 
 /// Incoming JSON-RPC 2.0 request or notification.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

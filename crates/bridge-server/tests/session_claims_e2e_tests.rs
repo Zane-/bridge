@@ -237,6 +237,7 @@ async fn dispatched_claim_sets_claim_scope_blocks_thread_and_shows_in_who() -> R
 }
 
 #[tokio::test]
+#[allow(clippy::too_many_lines)]
 async fn unknown_mcp_session_id_returns_404_and_sibling_release_is_refused() -> Result<()> {
     let server = TestServer::spawn(AuthConfig::default(), Vec::new()).await?;
     let (_, admin_tok) = server.mint_token("zane", AgentRole::Admin).await?;
@@ -275,7 +276,30 @@ async fn unknown_mcp_session_id_returns_404_and_sibling_release_is_refused() -> 
             .await?;
         assert_eq!(resp.status(), StatusCode::NOT_FOUND, "method={method}");
         assert!(resp.headers().get("mcp-session-id").is_none());
+        let body: Value = resp.json().await?;
+        assert_eq!(body["error"]["code"], -32001, "body={body}");
+        assert_eq!(body["error"]["message"], "Session not found", "body={body}");
     }
+
+    // A dispatched request naming a run ID bypasses the 404 so running turns survive restarts.
+    let run_id = claim_dispatch_run(&server, &neon_tok, "neon-mac", "thread:restart").await?;
+    let disp_resp = server
+        .client
+        .post(server.url("/mcp"))
+        .bearer_auth(&neon_tok)
+        .header("Mcp-Session-Id", "pre-restart-unknown-sid")
+        .header(DISPATCHED_SESSION_HEADER, "1")
+        .header(DISPATCHED_PROFILE_HEADER, "worktree_edit")
+        .header(DISPATCHED_RUN_HEADER, &run_id)
+        .json(&json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "tools/call",
+            "params": { "name": "bridge_who", "arguments": { "project_slug": "bridge" } }
+        }))
+        .send()
+        .await?;
+    assert_eq!(disp_resp.status(), StatusCode::OK);
 
     // Reinitializing with a stale session ID succeeds and issues a fresh session ID.
     let reinit = server
@@ -340,5 +364,119 @@ async fn unknown_mcp_session_id_returns_404_and_sibling_release_is_refused() -> 
     .await?;
     assert!(!is_err, "{released}");
     assert!(released["assignee_id"].is_null());
+    Ok(())
+}
+
+#[tokio::test]
+#[allow(clippy::too_many_lines)]
+async fn stdio_bridge_reinitializes_and_retries_once_on_404() -> Result<()> {
+    use std::io::Cursor;
+    use std::sync::{Arc, Mutex};
+
+    use axum::http::HeaderMap;
+    use axum::response::IntoResponse;
+    use axum::routing::post;
+    use axum::{Json, Router};
+    use tokio::io::BufReader;
+    use tokio::net::TcpListener;
+
+    #[derive(Default)]
+    struct MockState {
+        init_count: usize,
+        saw_restart_404: bool,
+        calls: Vec<(String, Option<String>)>,
+    }
+
+    let state = Arc::new(Mutex::new(MockState::default()));
+    let app_state = Arc::clone(&state);
+    let app = Router::new().route(
+        "/mcp",
+        post(move |headers: HeaderMap, Json(req): Json<Value>| {
+            let state = Arc::clone(&app_state);
+            async move {
+                let method = req["method"].as_str().unwrap_or_default().to_string();
+                let sid = headers
+                    .get("mcp-session-id")
+                    .and_then(|v| v.to_str().ok())
+                    .map(ToString::to_string);
+                let mut guard = state.lock().unwrap();
+                guard.calls.push((method.clone(), sid.clone()));
+
+                if method == "initialize" {
+                    guard.init_count += 1;
+                    let new_sid = format!("sid-{}", guard.init_count);
+                    return (
+                        StatusCode::OK,
+                        [("mcp-session-id", new_sid)],
+                        Json(json!({ "jsonrpc": "2.0", "id": req["id"], "result": {} })),
+                    )
+                        .into_response();
+                }
+                if method.starts_with("notifications/") {
+                    return StatusCode::ACCEPTED.into_response();
+                }
+                if sid.as_deref() == Some("sid-1") && !guard.saw_restart_404 {
+                    guard.saw_restart_404 = true;
+                    return (
+                        StatusCode::NOT_FOUND,
+                        Json(json!({
+                            "jsonrpc": "2.0",
+                            "id": req["id"],
+                            "error": { "code": -32001, "message": "Session not found" }
+                        })),
+                    )
+                        .into_response();
+                }
+                (
+                    StatusCode::OK,
+                    Json(json!({
+                        "jsonrpc": "2.0",
+                        "id": req["id"],
+                        "result": { "sid": sid }
+                    })),
+                )
+                    .into_response()
+            }
+        }),
+    );
+
+    let listener = TcpListener::bind("127.0.0.1:0").await?;
+    let addr = listener.local_addr()?;
+    let server_task = tokio::spawn(async move {
+        let _ = axum::serve(listener, app).await;
+    });
+
+    let input = [
+        json!({ "jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {} }).to_string(),
+        json!({ "jsonrpc": "2.0", "id": 2, "method": "tools/call", "params": { "name": "ping" } })
+            .to_string(),
+    ]
+    .join("\n");
+    let mut output = Vec::new();
+    bridge_mcp::run_stdio_bridge_with_io(
+        format!("http://{addr}"),
+        None,
+        BufReader::new(Cursor::new(input.into_bytes())),
+        &mut output,
+    )
+    .await?;
+    server_task.abort();
+
+    let lines: Vec<Value> = String::from_utf8(output)?
+        .lines()
+        .map(serde_json::from_str)
+        .collect::<std::result::Result<_, _>>()?;
+    assert_eq!(lines.len(), 2, "{lines:?}");
+    assert_eq!(lines[1]["result"]["sid"], "sid-2");
+
+    let recorded = state.lock().unwrap();
+    assert_eq!(recorded.init_count, 2);
+    assert!(recorded.saw_restart_404);
+    assert!(
+        recorded
+            .calls
+            .iter()
+            .any(|(m, s)| m == "notifications/initialized" && s.as_deref() == Some("sid-2"))
+    );
     Ok(())
 }

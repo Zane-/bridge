@@ -21,8 +21,9 @@ use tracing::warn;
 
 use crate::protocol::{
     CallToolParams, ERR_INTERNAL, ERR_INVALID_PARAMS, ERR_INVALID_REQUEST, ERR_METHOD_NOT_FOUND,
-    ERR_PARSE, JSONRPC_VERSION, JsonRpcRequest, JsonRpcResponse, MCP_PROTOCOL_VERSION,
-    MCP_SESSION_HEADER_LOWER, SERVER_INSTRUCTIONS, SERVER_NAME, SERVER_VERSION,
+    ERR_PARSE, ERR_SESSION_NOT_FOUND, JSONRPC_VERSION, JsonRpcRequest, JsonRpcResponse,
+    MCP_PROTOCOL_VERSION, MCP_SESSION_HEADER_LOWER, SERVER_INSTRUCTIONS, SERVER_NAME,
+    SERVER_VERSION,
 };
 use crate::reach::member_receives;
 use crate::state::{McpCaller, McpState};
@@ -122,14 +123,11 @@ async fn handle_post(
     }
 
     if req.method != "initialize"
+        && caller.dispatched_run_id.is_none()
         && let Some(ref sid) = incoming_session
         && !state.has_session(sid)
     {
-        let resp = JsonRpcResponse::err(
-            req.id,
-            ERR_INVALID_REQUEST,
-            "MCP session not found or expired; please reinitialize",
-        );
+        let resp = JsonRpcResponse::err(req.id, ERR_SESSION_NOT_FOUND, "Session not found");
         return json_rpc_response(StatusCode::NOT_FOUND, &resp, None);
     }
 

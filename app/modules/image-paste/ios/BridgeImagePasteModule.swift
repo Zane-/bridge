@@ -111,8 +111,13 @@ private extension UITextView {
 
   @objc func bridge_paste(_ sender: Any?) {
     let pb = UIPasteboard.general
-    let trimmedText = (pb.string ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
-    if pb.hasImages, trimmedText.isEmpty, let image = pb.image {
+    // Real text wins over an image. A file:// URL doesn't count: Messages puts the image's own
+    // path next to the image, and it points into Messages' sandbox, so it is useless as text.
+    let hasText = (pb.strings ?? []).contains { string in
+      let trimmed = string.trimmingCharacters(in: .whitespacesAndNewlines)
+      return !trimmed.isEmpty && !trimmed.hasPrefix("file://")
+    }
+    if pb.hasImages, !hasText, let image = pb.image {
       DispatchQueue.global(qos: .userInitiated).async {
         let prepared = UITextView.bridge_downscaleIfNeeded(image, maxDimension: 2200)
         let timestampMs = Int(Date().timeIntervalSince1970 * 1000)

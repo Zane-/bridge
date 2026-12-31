@@ -7,7 +7,8 @@ import { expect, type Page, test as base } from '@playwright/test';
 
 import { type Hub, startHub } from './hub';
 
-const WEB_DIR = path.join(__dirname, '../node_modules/.cache/bridge-e2e/web');
+const WEB_DIR =
+  process.env.BRIDGE_E2E_WEB_DIR || path.join(__dirname, '../node_modules/.cache/bridge-e2e/web');
 const HUB_ROUTE = /^\/(api|mcp|health)(\/|$)/;
 
 export const test = base.extend<{ crashes: string[] }, { hub: Hub }>({

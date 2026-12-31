@@ -29,6 +29,7 @@ import {
   formatUtteranceOffset,
   getActiveSpeakerLine,
   getCallHealthSummary,
+  getCallSummaryState,
   getSharedScreenshotIds,
   isCallParticipantPresent,
 } from '@/lib/voice';
@@ -95,7 +96,9 @@ export function CallScreen({ callId }: { callId: string }) {
   const call = callsById[callId] ?? null;
   const proposals = proposalsByCallId[callId] ?? [];
   const isActive = Boolean(call && call.ended_at === null);
-  const nowMs = useCallNowTick(isActive);
+  // An ended call still needs the clock while its summary may yet be written.
+  const awaitingSummary = call ? getCallSummaryState(call, Date.now()) === 'pending' : false;
+  const nowMs = useCallNowTick(isActive || awaitingSummary);
 
   const isNarrow = width < 460;
   const isDesktopMeta = width >= 640;
@@ -924,7 +927,7 @@ export function CallScreen({ callId }: { callId: string }) {
         {activeTab === 'call' ? (
           <CallSummaryCard
             call={call}
-            nowMs={Date.now()}
+            nowMs={nowMs}
             openProposalCount={openProposalCount}
             onReviewProposals={() => setActiveTab('proposals')}
           />

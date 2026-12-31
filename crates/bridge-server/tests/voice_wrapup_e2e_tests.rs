@@ -255,6 +255,38 @@ async fn a_screenshot_reaches_the_transcript_and_the_task_it_is_attached_to() ->
 }
 
 #[tokio::test]
+async fn an_agent_in_the_call_opens_a_shared_screenshot() -> Result<()> {
+    let hub = hub().await?;
+    let shot = hub.upload("alpha", "shot.png").await?;
+    let elsewhere = hub.upload("beta", "shot.png").await?;
+    let (status, line) = hub.share(&hub.person, &shot, "").await?;
+    assert_eq!(status, StatusCode::CREATED, "{line}");
+    let (status, session) = hub
+        .post(&hub.path("/session"), &hub.agent, json!({}))
+        .await?;
+    ensure!(status == StatusCode::OK, "{status}: {session}");
+    let token = session["token"].as_str().context("no token")?;
+
+    let read = async |id: &str| -> Result<Value> {
+        let call = json!({ "jsonrpc": "2.0", "id": 1, "method": "tools/call",
+            "params": { "name": "bridge_attachment_read", "arguments": { "attachment_id": id } } });
+        let (status, body) = hub.post("/mcp", token, call).await?;
+        ensure!(status == StatusCode::OK, "{status}: {body}");
+        Ok(body["result"].clone())
+    };
+    let opened = read(&shot).await?;
+    let image = opened["content"]
+        .as_array()
+        .and_then(|content| content.iter().find(|block| block["type"] == "image"))
+        .with_context(|| format!("no image: {opened}"))?;
+    assert_eq!(image["data"], "aGVsbG8=");
+
+    let refused = read(&elsewhere).await?;
+    assert_eq!(refused["isError"], true, "{refused}");
+    Ok(())
+}
+
+#[tokio::test]
 async fn an_agent_that_was_there_writes_the_summary_and_nothing_is_filed() -> Result<()> {
     let hub = hub().await?;
     let shot = hub.upload("alpha", "shot.png").await?;

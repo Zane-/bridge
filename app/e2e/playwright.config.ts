@@ -13,6 +13,8 @@ import { defineConfig, devices } from '@playwright/test';
  *   npm run test:e2e                      # builds the web app, then runs the tests
  *
  * BRIDGE_E2E_HUB_BIN overrides the hub binary (default: target/debug/bridge).
+ * BRIDGE_E2E_WEB_DIR tests a web build made elsewhere, when node_modules must not be written to:
+ * export to that directory, then run `playwright test` with `--output` pointing outside it too.
  */
 const cacheDir = path.join(__dirname, '../node_modules/.cache/bridge-e2e');
 

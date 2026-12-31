@@ -1,7 +1,7 @@
 /// <reference types="node" />
 
 import { execFile, spawn } from 'node:child_process';
-import { existsSync, mkdtempSync, rmSync } from 'node:fs';
+import { existsSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { promisify } from 'node:util';
@@ -26,10 +26,28 @@ export interface Hub {
 }
 
 /**
+ * Turns calls on against a LiveKit address nothing listens on: everything about a call but its
+ * audio works.
+ */
+function voiceSetup(dir: string): { args: string[]; env: Record<string, string> } {
+  const config = path.join(dir, 'bridge.toml');
+  writeFileSync(config, '[voice]\nenabled = true\nlivekit_url = "ws://127.0.0.1:1"\n');
+  const secret = 'e2e-only-not-a-secret-'.padEnd(48, 'x');
+  return {
+    args: ['--config', config],
+    env: {
+      BRIDGE_LIVEKIT_API_KEY: secret,
+      BRIDGE_LIVEKIT_API_SECRET: secret,
+      BRIDGE_VOICE_WORKER_TOKEN: secret,
+    },
+  };
+}
+
+/**
  * Starts a hub on a free loopback port with its database and HOME in a new temporary
  * directory, then seeds one project with a task, a pull request and a thread.
  */
-export async function startHub(): Promise<Hub> {
+export async function startHub(options: { voice?: boolean } = {}): Promise<Hub> {
   if (!existsSync(HUB_BIN)) {
     throw new Error(`No hub binary at ${HUB_BIN}. Run: cargo build -p bridge-server`);
   }
@@ -59,11 +77,13 @@ export async function startHub(): Promise<Hub> {
     throw err;
   }
 
+  const voice = options.voice ? voiceSetup(dir) : { args: [], env: {} };
   const child = spawn(
     HUB_BIN,
     ['serve', '--host', '127.0.0.1', '--port', '0', '--db', db]
-      .concat(['--no-dispatch', '--no-daily-report', '--github-sync-secs', '0']),
-    { env, cwd: dir, stdio: ['ignore', 'pipe', 'pipe'] },
+      .concat(['--no-dispatch', '--no-daily-report', '--github-sync-secs', '0'])
+      .concat(voice.args),
+    { env: { ...env, ...voice.env }, cwd: dir, stdio: ['ignore', 'pipe', 'pipe'] },
   );
   let log = '';
   const exited = new Promise<void>((resolve) => {

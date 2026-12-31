@@ -121,6 +121,18 @@ async fn handle_post(
         return json_rpc_response(StatusCode::OK, &resp, incoming_session.as_deref());
     }
 
+    if req.method != "initialize"
+        && let Some(ref sid) = incoming_session
+        && !state.has_session(sid)
+    {
+        let resp = JsonRpcResponse::err(
+            req.id,
+            ERR_INVALID_REQUEST,
+            "MCP session not found or expired; please reinitialize",
+        );
+        return json_rpc_response(StatusCode::NOT_FOUND, &resp, None);
+    }
+
     if req.method == "notifications/initialized" || req.method.starts_with("notifications/") {
         return accepted_response(incoming_session.as_deref());
     }

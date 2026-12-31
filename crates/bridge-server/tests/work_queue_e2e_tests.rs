@@ -536,6 +536,8 @@ async fn a_finished_turn_frees_the_agent_and_its_task_is_not_offered_again() -> 
             next_status: Some(ItemStatus::Ready),
             force: false,
             actor: None,
+            claim_session: None,
+            stale_claim_session: None,
         })
         .await?;
 

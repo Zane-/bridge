@@ -89,6 +89,8 @@ pub async fn assign_item(
                 next_status: None,
                 force: true,
                 actor: None,
+                claim_session: None,
+                stale_claim_session: None,
             })
             .await?;
         return Ok(Json(AssignItemResponse {

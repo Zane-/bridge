@@ -162,6 +162,7 @@ async fn forward_line<W: AsyncWrite + Unpin>(
         }
     };
 
+    let mut got_new_sid = false;
     if let Some(sid_val) = response
         .headers()
         .get(MCP_SESSION_HEADER_LOWER)
@@ -169,9 +170,13 @@ async fn forward_line<W: AsyncWrite + Unpin>(
         .filter(|s| !s.is_empty())
     {
         *session_id = Some(sid_val.to_string());
+        got_new_sid = true;
     }
 
     let status = response.status();
+    if status == StatusCode::NOT_FOUND && !got_new_sid {
+        *session_id = None;
+    }
     if status == StatusCode::ACCEPTED || status == StatusCode::NO_CONTENT {
         return Ok(());
     }

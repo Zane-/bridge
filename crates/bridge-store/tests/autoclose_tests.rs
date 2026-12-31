@@ -382,6 +382,8 @@ async fn release_item_and_autoclose_prefix_guard() {
             next_status: Some(ItemStatus::Merged),
             force: false,
             actor: None,
+            claim_session: None,
+            stale_claim_session: None,
         })
         .await
         .expect("release child as merged");

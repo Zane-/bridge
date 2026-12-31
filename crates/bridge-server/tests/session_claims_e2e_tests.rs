@@ -235,3 +235,110 @@ async fn dispatched_claim_sets_claim_scope_blocks_thread_and_shows_in_who() -> R
     assert_eq!(who["active_claims"][0]["claim_scope"], item_scope);
     Ok(())
 }
+
+#[tokio::test]
+async fn unknown_mcp_session_id_returns_404_and_sibling_release_is_refused() -> Result<()> {
+    let server = TestServer::spawn(AuthConfig::default(), Vec::new()).await?;
+    let (_, admin_tok) = server.mint_token("zane", AgentRole::Admin).await?;
+    let (_, neon_tok) = server.mint_token("neon-mac", AgentRole::Agent).await?;
+
+    let item = server
+        .post_expect_json(
+            "/api/items",
+            Some(&admin_tok),
+            json!({ "project_slug": "bridge", "title": "Restart guard", "kind": "bug" }),
+            StatusCode::CREATED,
+        )
+        .await?;
+    let item_id = item["id"].as_str().unwrap().to_string();
+
+    // Unregistered Mcp-Session-Id (e.g. from before a hub restart) must return HTTP 404.
+    for (method, params) in [
+        (
+            "tools/call",
+            json!({ "name": "bridge_claim", "arguments": { "item_id": item_id } }),
+        ),
+        ("notifications/initialized", json!({})),
+    ] {
+        let resp = server
+            .client
+            .post(server.url("/mcp"))
+            .bearer_auth(&neon_tok)
+            .header("Mcp-Session-Id", "pre-restart-unknown-sid")
+            .json(&json!({
+                "jsonrpc": "2.0",
+                "id": 1,
+                "method": method,
+                "params": params
+            }))
+            .send()
+            .await?;
+        assert_eq!(resp.status(), StatusCode::NOT_FOUND, "method={method}");
+        assert!(resp.headers().get("mcp-session-id").is_none());
+    }
+
+    // Reinitializing with a stale session ID succeeds and issues a fresh session ID.
+    let reinit = server
+        .client
+        .post(server.url("/mcp"))
+        .bearer_auth(&neon_tok)
+        .header("Mcp-Session-Id", "pre-restart-unknown-sid")
+        .json(&json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "initialize",
+            "params": {
+                "protocolVersion": "2025-03-26",
+                "capabilities": {},
+                "clientInfo": { "name": "test", "version": "1" }
+            }
+        }))
+        .send()
+        .await?;
+    assert_eq!(reinit.status(), StatusCode::OK);
+    let sid_1 = reinit
+        .headers()
+        .get("mcp-session-id")
+        .unwrap()
+        .to_str()?
+        .to_string();
+    assert_ne!(sid_1, "pre-restart-unknown-sid");
+    let sid_2 = server.mcp_initialize(&neon_tok).await?;
+
+    let (is_err, _) = call_mcp_with_headers(
+        &server,
+        &neon_tok,
+        Some(&sid_1),
+        None,
+        "bridge_claim",
+        json!({ "item_id": item_id }),
+    )
+    .await?;
+    assert!(!is_err);
+
+    // Sibling live MCP session cannot release sid_1's lease without force.
+    let (is_err, rel_err) = call_mcp_with_headers(
+        &server,
+        &neon_tok,
+        Some(&sid_2),
+        None,
+        "bridge_release",
+        json!({ "item_id": item_id }),
+    )
+    .await?;
+    assert!(is_err, "{rel_err}");
+    assert_eq!(rel_err["code"], "forbidden");
+
+    let (is_err, released) = call_mcp_with_headers(
+        &server,
+        &neon_tok,
+        Some(&sid_1),
+        None,
+        "bridge_release",
+        json!({ "item_id": item_id, "next_status": "ready" }),
+    )
+    .await?;
+    assert!(!is_err, "{released}");
+    assert!(released["assignee_id"].is_null());
+    Ok(())
+}

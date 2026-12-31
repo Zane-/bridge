@@ -595,6 +595,8 @@ async fn item_release_enforcement_and_status_transition() {
                 next_status: Some(ItemStatus::Ready),
                 force: false,
                 actor: None,
+                claim_session: None,
+                stale_claim_session: None,
             })
             .await,
         Err(BridgeError::Forbidden)
@@ -608,6 +610,8 @@ async fn item_release_enforcement_and_status_transition() {
             next_status: Some(ItemStatus::InReview),
             force: false,
             actor: None,
+            claim_session: None,
+            stale_claim_session: None,
         })
         .await
         .expect("release");
@@ -640,6 +644,8 @@ async fn item_release_enforcement_and_status_transition() {
             next_status: None,
             force: true,
             actor: None,
+            claim_session: None,
+            stale_claim_session: None,
         })
         .await
         .expect("force release");

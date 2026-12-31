@@ -182,9 +182,9 @@ fn assignee_actively_editing(tx: &Connection, item: &WorkItem, owner: &str) -> B
 }
 
 /// Puts `dependent`, which has nothing left to wait for, back in the queue if it was `Blocked`, and
-/// pings its owner that `blocker` resolved (skipping the ping when the assignee is already
-/// mid-turn editing it). `blockers` is how many it was waiting on. Returns the dependent if its
-/// status changed, and the ping if it is a new one.
+/// pings its owner that `blocker` resolved (skipping duplicate pings only when the item was not
+/// `Blocked` and its assignee is already mid-turn editing it). `blockers` is how many it was
+/// waiting on. Returns the dependent if its status changed, and the ping if it is a new one.
 pub(crate) fn wake_dependent(
     tx: &Connection,
     mut dependent: WorkItem,
@@ -209,8 +209,8 @@ pub(crate) fn wake_dependent(
     let Some(owner) = wakeup_owner(&dependent) else {
         return Ok((unblocked.then_some(dependent), None));
     };
-    if assignee_actively_editing(tx, &dependent, &owner)? {
-        return Ok((unblocked.then_some(dependent), None));
+    if !unblocked && assignee_actively_editing(tx, &dependent, &owner)? {
+        return Ok((None, None));
     }
     let outcome = insert_caused_message_in_tx(
         tx,

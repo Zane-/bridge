@@ -163,6 +163,8 @@ async fn release_with_closed_status_wakes_author_of_unclaimed_dependent() {
             next_status: Some(ItemStatus::Closed),
             force: false,
             actor: None,
+            claim_session: None,
+            stale_claim_session: None,
         })
         .await
         .unwrap();

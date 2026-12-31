@@ -552,6 +552,13 @@ pub struct ReleaseItem {
     /// The session making the release, as in [`UpdateItem::actor`].
     #[serde(skip)]
     pub actor: Option<ActingSession>,
+    /// Opaque internal session key (e.g. `mcp:<session_id>`). Server-derived only.
+    #[serde(skip)]
+    pub claim_session: Option<String>,
+    /// Opaque `mcp:<session_id>` value confirmed closed by the MCP transport immediately prior to
+    /// releasing. Matched atomically inside the store transaction to avoid TOCTOU races.
+    #[serde(skip)]
+    pub stale_claim_session: Option<String>,
 }
 
 #[allow(clippy::trivially_copy_pass_by_ref)] // Required by serde `skip_serializing_if`.

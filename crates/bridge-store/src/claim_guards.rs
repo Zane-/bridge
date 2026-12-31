@@ -186,40 +186,45 @@ impl Work {
     }
 }
 
-/// Channel turns work on nothing in particular unless the agent holds an unexpired claim lease
-/// bound to that scope. A thread turn also works on each pull request that a message in its batch
-/// names alone; a message naming several is taken as talk about them.
+/// Channel turns work on nothing in particular when deciding whether a new turn can start;
+/// already-running channel turns keep their claim-scoped items (`include_channel_claims = true`)
+/// so an `item:<id>` turn does not overlap the claiming session. A thread turn also works on each
+/// pull request that a message in its batch names alone; a message naming several is taken as talk
+/// about them.
 fn work_of(
     conn: &Connection,
     agent_id: &str,
     project_slug: &str,
     scope_key: &str,
     seqs: &[i64],
+    include_channel_claims: bool,
 ) -> BridgeResult<Work> {
     let mut work = Work {
         items: BTreeSet::new(),
         prs: BTreeSet::new(),
     };
-    let now = now_utc();
-    let claimed: Vec<(String, Option<String>)> = conn
-        .prepare(
-            "SELECT id, lease_expires_at FROM work_items
-             WHERE project_slug = ?1 AND LOWER(assignee_id) = LOWER(?2) AND claim_scope = ?3",
-        )
-        .and_then(|mut stmt| {
-            stmt.query_map(params![project_slug, agent_id, scope_key], |row| {
-                Ok((row.get(0)?, row.get(1)?))
+    if include_channel_claims || !scope_key.starts_with("channel:") {
+        let now = now_utc();
+        let claimed: Vec<(String, Option<String>)> = conn
+            .prepare(
+                "SELECT id, lease_expires_at FROM work_items
+                 WHERE project_slug = ?1 AND LOWER(assignee_id) = LOWER(?2) AND claim_scope = ?3",
+            )
+            .and_then(|mut stmt| {
+                stmt.query_map(params![project_slug, agent_id, scope_key], |row| {
+                    Ok((row.get(0)?, row.get(1)?))
+                })
+                .and_then(Iterator::collect)
             })
-            .and_then(Iterator::collect)
-        })
-        .map_err(|err| map_sqlite_err("list scope-claimed items", &err))?;
-    for (id, expires_at) in claimed {
-        let live = match expires_at.as_deref() {
-            Some(exp) => !is_expired(exp, now)?,
-            None => true,
-        };
-        if live {
-            work.items.insert(id);
+            .map_err(|err| map_sqlite_err("list scope-claimed items", &err))?;
+        for (id, expires_at) in claimed {
+            let live = match expires_at.as_deref() {
+                Some(exp) => !is_expired(exp, now)?,
+                None => true,
+            };
+            if live {
+                work.items.insert(id);
+            }
         }
     }
 
@@ -276,7 +281,7 @@ pub(crate) fn work_is_taken(
     scope_key: &str,
     seqs: &[i64],
 ) -> BridgeResult<bool> {
-    let wanted = work_of(conn, agent_id, project_slug, scope_key, seqs)?;
+    let wanted = work_of(conn, agent_id, project_slug, scope_key, seqs, false)?;
     if wanted.items.is_empty() && wanted.prs.is_empty() {
         return Ok(false);
     }
@@ -319,6 +324,7 @@ pub(crate) fn work_is_taken(
             project_slug,
             &other_scope,
             &other_seqs,
+            true,
         )?) {
             return Ok(true);
         }

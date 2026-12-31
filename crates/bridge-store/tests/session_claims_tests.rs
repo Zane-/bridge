@@ -7,7 +7,8 @@ use bridge_core::{
     ActingSession, AgentRole, BridgeError, BridgeStore, ClaimDispatch, ClaimItem, CloseHandout,
     CompleteDispatchRun, CreateItem, DispatchRunState, HandOutTask, HandoutState, ItemKind,
     ItemStatus, MessageSource, PermissionProfile, PostMessage, Priority, ReadMessagesFilter,
-    SessionState, UpdateItem, UpsertProject, WORK_BUSY_CLAIM_REASON, WorkItem, rfc3339_after_secs,
+    ReleaseItem, SessionState, UpdateItem, UpsertProject, WORK_BUSY_CLAIM_REASON, WorkItem,
+    rfc3339_after_secs,
 };
 use bridge_store::SqliteStore;
 
@@ -753,7 +754,55 @@ async fn unblocked_wakeup_skips_ping_only_when_assignee_is_actively_editing() {
         })
         .await
         .unwrap();
-    assert!(msgs.is_empty(), "expected wakeup skipped, got {msgs:?}");
+    assert_eq!(
+        msgs.len(),
+        1,
+        "Blocked -> Ready transition must still post [Unblocked] ping"
+    );
+
+    // 1b. Dependent already InProgress (not Blocked) while actively editing in its claiming scope
+    //     -> duplicate [Unblocked] ping IS skipped.
+    let b1b = make_item(&store, "bridge", ItemStatus::InProgress, Vec::new()).await;
+    let d1b = make_item(
+        &store,
+        "bridge",
+        ItemStatus::InProgress,
+        vec![b1b.id.clone()],
+    )
+    .await;
+    store
+        .claim_item(claim_with(
+            &d1b.id,
+            "opus-mac",
+            dispatched_run("opus-mac", &thread_run),
+            None,
+            None,
+            false,
+        ))
+        .await
+        .unwrap();
+    store
+        .update_item(
+            &b1b.id,
+            UpdateItem {
+                status: Some(ItemStatus::Merged),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    let msgs = store
+        .read_messages(ReadMessagesFilter {
+            project_slug: Some("bridge".into()),
+            channel: Some(format!("item:{}", d1b.id)),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    assert!(
+        msgs.is_empty(),
+        "expected duplicate wakeup skipped for InProgress active edit, got {msgs:?}"
+    );
 
     // 2. Dependent claimed by an idle assignee -> ping IS posted.
     let b2 = make_item(&store, "bridge", ItemStatus::InProgress, Vec::new()).await;
@@ -987,4 +1036,357 @@ async fn work_queue_handout_binds_item_scope_and_clears_on_close() {
     let released = store.get_item(&task.id).await.unwrap().unwrap();
     assert!(released.claim_scope.is_none());
     assert!(store.item_claim_session(&task.id).await.unwrap().is_none());
+}
+
+#[tokio::test]
+async fn cross_project_claim_renews_and_omits_claim_scope() {
+    let store = setup_store().await;
+    let task = make_item(&store, "bridge", ItemStatus::Ready, Vec::new()).await;
+    let other_run = start_run(
+        &store,
+        "opus-mac",
+        "other",
+        "thread:x",
+        PermissionProfile::WorktreeEdit,
+    )
+    .await;
+    let bridge_same_scope_run = start_run(
+        &store,
+        "opus-mac",
+        "bridge",
+        "thread:x",
+        PermissionProfile::WorktreeEdit,
+    )
+    .await;
+
+    let claimed = store
+        .claim_item(claim_with(
+            &task.id,
+            "opus-mac",
+            dispatched_run("opus-mac", &other_run),
+            None,
+            None,
+            false,
+        ))
+        .await
+        .unwrap();
+    assert!(
+        claimed.claim_scope.is_none(),
+        "cross-project route scope must not leak into item's project claim_scope"
+    );
+
+    // Same cross-project route renews cleanly.
+    let renewed = store
+        .claim_item(claim_with(
+            &task.id,
+            "opus-mac",
+            dispatched_run("opus-mac", &other_run),
+            None,
+            None,
+            false,
+        ))
+        .await
+        .unwrap();
+    assert!(renewed.claim_scope.is_none());
+
+    // A same-named scope in the item's own project is refused with the owning project prefix.
+    let err = store
+        .claim_item(claim_with(
+            &task.id,
+            "opus-mac",
+            dispatched_run("opus-mac", &bridge_same_scope_run),
+            None,
+            None,
+            false,
+        ))
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(
+            err,
+            BridgeError::AlreadyClaimed {
+                ref holder_scope,
+                ..
+            } if holder_scope.as_deref() == Some("other/thread:x")
+        ),
+        "{err}"
+    );
+}
+
+#[tokio::test]
+async fn confirmed_renewal_succeeds_during_other_agents_item_edit_run() {
+    let store = setup_store().await;
+    let task = make_item(&store, "bridge", ItemStatus::Ready, Vec::new()).await;
+    let item_scope = format!("item:{}", task.id);
+
+    store
+        .claim_item(claim_with(
+            &task.id,
+            "opus-mac",
+            interactive("opus-mac"),
+            Some("mcp:s1"),
+            None,
+            false,
+        ))
+        .await
+        .unwrap();
+
+    let _neon_run = start_run(
+        &store,
+        "neon-mac",
+        "bridge",
+        &item_scope,
+        PermissionProfile::WorktreeEdit,
+    )
+    .await;
+
+    // Live lease holder renews cleanly even while another agent has a worktree_edit turn on item.
+    let renewed = store
+        .claim_item(claim_with(
+            &task.id,
+            "opus-mac",
+            interactive("opus-mac"),
+            Some("mcp:s1"),
+            None,
+            false,
+        ))
+        .await
+        .unwrap();
+    assert_eq!(renewed.assignee_id.as_deref(), Some("opus-mac"));
+
+    // Sibling live session is still refused.
+    assert!(matches!(
+        store
+            .claim_item(claim_with(
+                &task.id,
+                "opus-mac",
+                interactive("opus-mac"),
+                Some("mcp:s2"),
+                None,
+                false,
+            ))
+            .await,
+        Err(BridgeError::AlreadyClaimed { .. })
+    ));
+
+    // A takeover of a closed MCP session is still blocked by neon-mac's active item edit turn.
+    assert!(matches!(
+        store
+            .claim_item(claim_with(
+                &task.id,
+                "opus-mac",
+                interactive("opus-mac"),
+                Some("mcp:s2"),
+                Some("mcp:s1"),
+                false,
+            ))
+            .await,
+        Err(BridgeError::Conflict(_))
+    ));
+}
+
+#[tokio::test]
+async fn channel_claim_does_not_hold_unrelated_channel_turns() {
+    let store = setup_store().await;
+    let task = make_item(&store, "bridge", ItemStatus::Ready, Vec::new()).await;
+    let item_scope = format!("item:{}", task.id);
+
+    let channel_run = start_run(
+        &store,
+        "opus-mac",
+        "bridge",
+        "channel:general",
+        PermissionProfile::WorktreeEdit,
+    )
+    .await;
+    store
+        .claim_item(claim_with(
+            &task.id,
+            "opus-mac",
+            dispatched_run("opus-mac", &channel_run),
+            None,
+            None,
+            false,
+        ))
+        .await
+        .unwrap();
+
+    // While channel:general is actively running, starting item:<id> is still held as work_busy.
+    let item_trigger = post_msg(&store, "bridge", &item_scope).await;
+    let blocked = store
+        .claim_dispatch(ClaimDispatch {
+            agent_id: "neon-mac".into(),
+            project_slug: "bridge".into(),
+            scope_key: item_scope.clone(),
+            reply_channel: item_scope.clone(),
+            runtime: "agy".into(),
+            cwd: "/tmp".into(),
+            worktree_branch: None,
+            permission_profile: PermissionProfile::WorktreeEdit,
+            preassigned_session_id: None,
+            trigger_seq: item_trigger,
+            trigger_source: MessageSource::Web,
+            trigger_author_id: "zane".into(),
+            trigger_author_role: Some(AgentRole::Admin),
+            coalesced_seqs: Vec::new(),
+            worker_id: "worker-1".into(),
+            force_rotate: false,
+            streams_events: false,
+        })
+        .await
+        .unwrap();
+    assert_eq!(blocked.reason.as_deref(), Some(WORK_BUSY_CLAIM_REASON));
+
+    // Once channel:general finishes and neon-mac edits item:<id>, unrelated #general turns run.
+    finish_run(&store, &channel_run).await;
+    let _neon_item_run = start_run(
+        &store,
+        "neon-mac",
+        "bridge",
+        &item_scope,
+        PermissionProfile::WorktreeEdit,
+    )
+    .await;
+    let ch_trigger = post_msg(&store, "bridge", "general").await;
+    let allowed = store
+        .claim_dispatch(ClaimDispatch {
+            agent_id: "opus-mac".into(),
+            project_slug: "bridge".into(),
+            scope_key: "channel:general".into(),
+            reply_channel: "general".into(),
+            runtime: "claude".into(),
+            cwd: "/tmp".into(),
+            worktree_branch: None,
+            permission_profile: PermissionProfile::WorktreeEdit,
+            preassigned_session_id: None,
+            trigger_seq: ch_trigger,
+            trigger_source: MessageSource::Web,
+            trigger_author_id: "zane".into(),
+            trigger_author_role: Some(AgentRole::Admin),
+            coalesced_seqs: Vec::new(),
+            worker_id: "worker-1".into(),
+            force_rotate: false,
+            streams_events: false,
+        })
+        .await
+        .unwrap();
+    assert!(
+        allowed.run.is_some(),
+        "expected unrelated channel turn to start, got {allowed:?}"
+    );
+}
+
+#[tokio::test]
+#[allow(clippy::too_many_lines)]
+async fn sibling_session_cannot_release_live_lease_without_force() {
+    let store = setup_store().await;
+    let task = make_item(&store, "bridge", ItemStatus::Ready, Vec::new()).await;
+    let run_a = start_run(
+        &store,
+        "opus-mac",
+        "bridge",
+        "thread:a",
+        PermissionProfile::WorktreeEdit,
+    )
+    .await;
+    let run_b = start_run(
+        &store,
+        "opus-mac",
+        "bridge",
+        "thread:b",
+        PermissionProfile::WorktreeEdit,
+    )
+    .await;
+
+    store
+        .claim_item(claim_with(
+            &task.id,
+            "opus-mac",
+            dispatched_run("opus-mac", &run_a),
+            None,
+            None,
+            false,
+        ))
+        .await
+        .unwrap();
+
+    // Sibling route cannot release without force.
+    assert!(matches!(
+        store
+            .release_item(ReleaseItem {
+                item_id: task.id.clone(),
+                agent_id: "opus-mac".into(),
+                next_status: None,
+                force: false,
+                actor: Some(dispatched_run("opus-mac", &run_b)),
+                claim_session: None,
+                stale_claim_session: None,
+            })
+            .await,
+        Err(BridgeError::Forbidden)
+    ));
+
+    // Holding route releases cleanly.
+    store
+        .release_item(ReleaseItem {
+            item_id: task.id.clone(),
+            agent_id: "opus-mac".into(),
+            next_status: Some(ItemStatus::Ready),
+            force: false,
+            actor: Some(dispatched_run("opus-mac", &run_a)),
+            claim_session: None,
+            stale_claim_session: None,
+        })
+        .await
+        .unwrap();
+
+    // Interactive mcp:s2 cannot release mcp:s1's live lease without force.
+    store
+        .claim_item(claim_with(
+            &task.id,
+            "opus-mac",
+            interactive("opus-mac"),
+            Some("mcp:s1"),
+            None,
+            false,
+        ))
+        .await
+        .unwrap();
+    assert!(matches!(
+        store
+            .release_item(ReleaseItem {
+                item_id: task.id.clone(),
+                agent_id: "opus-mac".into(),
+                next_status: None,
+                force: false,
+                actor: Some(interactive("opus-mac")),
+                claim_session: Some("mcp:s2".into()),
+                stale_claim_session: None,
+            })
+            .await,
+        Err(BridgeError::Forbidden)
+    ));
+
+    // Force release succeeds even from a sibling session.
+    store
+        .release_item(ReleaseItem {
+            item_id: task.id.clone(),
+            agent_id: "opus-mac".into(),
+            next_status: Some(ItemStatus::Ready),
+            force: true,
+            actor: Some(interactive("opus-mac")),
+            claim_session: Some("mcp:s2".into()),
+            stale_claim_session: None,
+        })
+        .await
+        .unwrap();
+    assert!(
+        store
+            .get_item(&task.id)
+            .await
+            .unwrap()
+            .unwrap()
+            .assignee_id
+            .is_none()
+    );
 }

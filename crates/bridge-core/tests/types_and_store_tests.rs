@@ -446,6 +446,8 @@ fn store_project_agent_and_item_dtos_round_trip() {
         next_status: Some(ItemStatus::InReview),
         force: false,
         actor: None,
+        claim_session: None,
+        stale_claim_session: None,
     };
     assert_eq!(
         serde_json::from_str::<ReleaseItem>(&serde_json::to_string(&release).unwrap()).unwrap(),

@@ -274,6 +274,8 @@ pub async fn release_item(
             next_status: req.next_status,
             force: req.force,
             actor: Some(caller.session()),
+            claim_session: None,
+            stale_claim_session: None,
         })
         .await?;
     Ok(Json(item))

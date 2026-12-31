@@ -1060,9 +1060,11 @@ fn resolve_caller_claim_identity(
     conn: &Connection,
     agent_id: &str,
     item_project: &str,
-    input: &ClaimItem,
+    claim_scope: Option<&str>,
+    claim_session: Option<&str>,
+    actor: Option<&ActingSession>,
 ) -> BridgeResult<CallerClaimIdentity> {
-    if let Some(actor) = input.actor.as_ref() {
+    if let Some(actor) = actor {
         if let Some(run_id) = actor.run_id.as_deref() {
             let found: Option<(String, String, String)> = conn
                 .query_row(
@@ -1085,7 +1087,7 @@ fn resolve_caller_claim_identity(
                 None => CallerClaimIdentity {
                     scope: None,
                     route_project: None,
-                    session: input.claim_session.clone(),
+                    session: claim_session.map(ToString::to_string),
                     ambiguous_dispatched: false,
                     active_edit_scopes: Vec::new(),
                 },
@@ -1117,7 +1119,7 @@ fn resolve_caller_claim_identity(
                     CallerClaimIdentity {
                         scope: Some(scope_key),
                         route_project: Some(project_slug),
-                        session: input.claim_session.clone(),
+                        session: claim_session.map(ToString::to_string),
                         ambiguous_dispatched: false,
                         active_edit_scopes: Vec::new(),
                     }
@@ -1125,14 +1127,14 @@ fn resolve_caller_claim_identity(
                 0 => CallerClaimIdentity {
                     scope: None,
                     route_project: None,
-                    session: input.claim_session.clone(),
+                    session: claim_session.map(ToString::to_string),
                     ambiguous_dispatched: false,
                     active_edit_scopes: Vec::new(),
                 },
                 _ => CallerClaimIdentity {
                     scope: None,
                     route_project: None,
-                    session: input.claim_session.clone(),
+                    session: claim_session.map(ToString::to_string),
                     ambiguous_dispatched: true,
                     active_edit_scopes: runs,
                 },
@@ -1141,21 +1143,40 @@ fn resolve_caller_claim_identity(
     }
 
     Ok(CallerClaimIdentity {
-        scope: input.claim_scope.clone(),
-        route_project: input.claim_scope.as_ref().map(|_| item_project.to_string()),
-        session: input.claim_session.clone(),
+        scope: claim_scope.map(ToString::to_string),
+        route_project: claim_scope.map(|_| item_project.to_string()),
+        session: claim_session.map(ToString::to_string),
         ambiguous_dispatched: false,
         active_edit_scopes: Vec::new(),
     })
 }
 
-fn is_same_claim_owner(
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ClaimMatch {
+    /// Caller belongs to a different session or scope than the live lease holder.
+    Denied,
+    /// Caller is allowed past the lease check without a positively matching session or scope
+    /// (legacy untagged lease or takeover of a closed MCP session).
+    Untagged,
+    /// Caller positively matches the live lease's session key or project-scoped route.
+    Confirmed,
+}
+
+fn claim_ownership(
     item_project: &str,
     existing_scope: Option<&str>,
     existing_session: Option<&str>,
     caller: &CallerClaimIdentity,
     stale_claim_session: Option<&str>,
-) -> bool {
+) -> ClaimMatch {
+    // Same non-null session key (e.g. `mcp:<sid>` or `route:<id>`) always identifies the exact
+    // same lease holder, including cross-project claims where `claim_scope` is omitted.
+    if let (Some(es), Some(cs)) = (existing_session, caller.session.as_deref())
+        && es == cs
+    {
+        return ClaimMatch::Confirmed;
+    }
+
     let existing_session_closed = existing_session
         .is_some_and(|sess| sess.starts_with("mcp:") && stale_claim_session == Some(sess));
     let same_session = match (existing_session, caller.session.as_deref()) {
@@ -1171,28 +1192,42 @@ fn is_same_claim_owner(
     match (existing_scope, caller.scope.as_deref()) {
         (Some(es), Some(cs)) => {
             if !caller_matches_project || es != cs {
-                return false;
+                return ClaimMatch::Denied;
             }
             match (existing_session, caller.session.as_deref()) {
                 (Some(esess), Some(csess))
                     if esess.starts_with("mcp:") && csess.starts_with("mcp:") =>
                 {
-                    esess == csess || existing_session_closed
+                    if esess == csess || existing_session_closed {
+                        ClaimMatch::Confirmed
+                    } else {
+                        ClaimMatch::Denied
+                    }
                 }
-                _ => true,
+                _ => ClaimMatch::Confirmed,
             }
         }
         (Some(es), None) => {
             if !caller.ambiguous_dispatched {
-                return false;
+                return ClaimMatch::Denied;
             }
             let scope_is_active = caller
                 .active_edit_scopes
                 .iter()
                 .any(|(p, s)| p.eq_ignore_ascii_case(item_project) && s == es);
-            scope_is_active && same_session
+            if scope_is_active && same_session {
+                ClaimMatch::Confirmed
+            } else {
+                ClaimMatch::Denied
+            }
         }
-        (None, Some(_) | None) => same_session,
+        (None, Some(_) | None) => {
+            if same_session {
+                ClaimMatch::Untagged
+            } else {
+                ClaimMatch::Denied
+            }
+        }
     }
 }
 
@@ -1226,6 +1261,7 @@ fn active_item_edit_run(
 
 fn holder_scope_label(
     conn: &Connection,
+    item_project: &str,
     claim_scope: Option<&str>,
     claim_session: Option<&str>,
 ) -> BridgeResult<Option<String>> {
@@ -1239,15 +1275,21 @@ fn holder_scope_label(
         return Ok(Some("another MCP session".to_string()));
     }
     if let Some(route_id) = sess.strip_prefix("route:") {
-        let scope: Option<String> = conn
+        let route: Option<(String, String)> = conn
             .query_row(
-                "SELECT scope_key FROM session_routes WHERE id = ?1",
+                "SELECT project_slug, scope_key FROM session_routes WHERE id = ?1",
                 params![route_id],
-                |row| row.get(0),
+                |row| Ok((row.get(0)?, row.get(1)?)),
             )
             .optional()
             .map_err(|err| map_sqlite_err("read route scope for already_claimed", &err))?;
-        return Ok(Some(scope.unwrap_or_else(|| "another session".to_string())));
+        return Ok(Some(match route {
+            Some((proj, scope)) if !proj.eq_ignore_ascii_case(item_project) => {
+                format!("{proj}/{scope}")
+            }
+            Some((_, scope)) => scope,
+            None => "another session".to_string(),
+        }));
     }
     Ok(Some("another session".to_string()))
 }
@@ -1266,6 +1308,7 @@ fn ensure_claim_allowed(
     }
     let mut lease_is_live = false;
     let mut same_holder = false;
+    let mut confirmed_renewal = false;
     if let Some(ref holder) = item.assignee_id {
         lease_is_live = match item.lease_expires_at.as_deref() {
             Some(expires_at) => !is_expired(expires_at, now)?,
@@ -1273,21 +1316,25 @@ fn ensure_claim_allowed(
         };
         if lease_is_live {
             same_holder = holder.eq_ignore_ascii_case(agent_id);
-            let allowed = same_holder
-                && is_same_claim_owner(
+            let ownership = if same_holder {
+                claim_ownership(
                     &item.project_slug,
                     item.claim_scope.as_deref(),
                     existing_session,
                     caller,
                     input.stale_claim_session.as_deref(),
-                );
-            if !allowed {
+                )
+            } else {
+                ClaimMatch::Denied
+            };
+            if ownership == ClaimMatch::Denied {
                 let expires_at = item
                     .lease_expires_at
                     .clone()
                     .unwrap_or_else(|| format_timestamp(now));
                 let holder_scope = holder_scope_label(
                     tx,
+                    &item.project_slug,
                     item.claim_scope.as_deref(),
                     same_holder.then_some(existing_session).flatten(),
                 )?;
@@ -1297,10 +1344,13 @@ fn ensure_claim_allowed(
                     holder_scope,
                 });
             }
+            confirmed_renewal = ownership == ClaimMatch::Confirmed;
         }
     }
 
-    if let Some(active_agent) = active_item_edit_run(tx, &item.project_slug, &item.id)? {
+    if !confirmed_renewal
+        && let Some(active_agent) = active_item_edit_run(tx, &item.project_slug, &item.id)?
+    {
         let item_scope = format!("item:{}", item.id);
         let caller_matches_item = caller
             .route_project
@@ -1335,7 +1385,14 @@ pub(crate) fn claim_item(conn: &mut Connection, input: ClaimItem) -> BridgeResul
     let mut item = fetch_item_by_id(&tx, &item_id)?
         .ok_or_else(|| BridgeError::NotFound(format!("work item '{item_id}'")))?;
     let existing_session = item_claim_session(&tx, &item.id)?;
-    let caller = resolve_caller_claim_identity(&tx, &agent_id, &item.project_slug, &input)?;
+    let caller = resolve_caller_claim_identity(
+        &tx,
+        &agent_id,
+        &item.project_slug,
+        input.claim_scope.as_deref(),
+        input.claim_session.as_deref(),
+        input.actor.as_ref(),
+    )?;
 
     let now = now_utc();
     let now_str = format_timestamp(now);
@@ -1349,16 +1406,25 @@ pub(crate) fn claim_item(conn: &mut Connection, input: ClaimItem) -> BridgeResul
         now,
     )?;
 
+    // Do not store a cross-project route's scope on `claim_scope`, since `claim_guards::work_of`
+    // and wakeup checks match `claim_scope` within `item.project_slug`. The route's opaque
+    // `claim_session` (`route:<id>`) still identifies and guards the lease across renewals.
+    let caller_scope_in_item_project = caller.scope.filter(|_| {
+        caller
+            .route_project
+            .as_deref()
+            .is_none_or(|p| p.eq_ignore_ascii_case(&item.project_slug))
+    });
     let next_claim_scope = if !input.force
         && lease_is_live
         && same_holder
-        && caller.scope.is_none()
+        && caller_scope_in_item_project.is_none()
         && caller.ambiguous_dispatched
         && item.claim_scope.is_some()
     {
         item.claim_scope.clone()
     } else {
-        caller.scope
+        caller_scope_in_item_project
     };
     let next_claim_session = caller.session;
 
@@ -1423,7 +1489,6 @@ pub(crate) fn release_item(
 
     let now = now_utc();
     if let Some(ref holder) = item.assignee_id
-        && !holder.eq_ignore_ascii_case(&agent_id)
         && !input.force
     {
         let lease_live = match item.lease_expires_at.as_deref() {
@@ -1431,7 +1496,28 @@ pub(crate) fn release_item(
             None => true,
         };
         if lease_live {
-            return Err(BridgeError::Forbidden);
+            if !holder.eq_ignore_ascii_case(&agent_id) {
+                return Err(BridgeError::Forbidden);
+            }
+            let existing_session = item_claim_session(&tx, &item.id)?;
+            let caller = resolve_caller_claim_identity(
+                &tx,
+                &agent_id,
+                &item.project_slug,
+                None,
+                input.claim_session.as_deref(),
+                input.actor.as_ref(),
+            )?;
+            let ownership = claim_ownership(
+                &item.project_slug,
+                item.claim_scope.as_deref(),
+                existing_session.as_deref(),
+                &caller,
+                input.stale_claim_session.as_deref(),
+            );
+            if ownership == ClaimMatch::Denied {
+                return Err(BridgeError::Forbidden);
+            }
         }
     }
 

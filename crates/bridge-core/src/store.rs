@@ -46,6 +46,10 @@ pub const WAKEUP_EXTERNAL_REF_PREFIX: &str = "wakeup:";
 /// Prefix for `[Auto-Completed]` audit messages posted when all linked work finishes.
 pub const AUTOCLOSE_EXTERNAL_REF_PREFIX: &str = "autoclose:";
 
+/// Prefix for `[Open ACs Remaining]` system notes posted when a PR merges or children resolve
+/// while a task still has unchecked acceptance criteria.
+pub const AC_OPEN_ON_MERGE_EXTERNAL_REF_PREFIX: &str = "ac-open-on-merge:";
+
 /// Prefix for daily report announcements: `daily-report:<project_slug>:<date>`. Only the hub may
 /// post it, so nobody can take a day's ref and block that report.
 pub const DAILY_REPORT_EXTERNAL_REF_PREFIX: &str = "daily-report:";
@@ -244,6 +248,10 @@ pub struct CreateItem {
     /// Whether an associated PR is currently a draft.
     #[serde(default)]
     pub is_draft: bool,
+    /// Whether an associated GitHub PR originates from a fork / cross-repository branch;
+    /// server-derived from GitHub sync and never deserialized from external API payloads.
+    #[serde(skip)]
+    pub is_fork: bool,
     /// Optional parent work item ID (strictly 1-level hierarchy within the same project).
     #[serde(default)]
     pub parent_id: Option<String>,
@@ -323,6 +331,10 @@ pub struct UpdateItem {
     /// Updated PR draft flag.
     #[serde(default)]
     pub is_draft: Option<bool>,
+    /// Whether an associated GitHub PR originates from a fork / cross-repository branch;
+    /// server-derived from GitHub sync and never deserialized from external API payloads.
+    #[serde(skip)]
+    pub is_fork: Option<bool>,
     /// Whether the PR conflicts with its base branch, as GitHub reports it; never deserialized
     /// from external API payloads.
     #[serde(skip)]
@@ -393,6 +405,9 @@ pub struct CreateMilestone {
     /// Optional display order (defaults to after the last milestone in the project).
     #[serde(default)]
     pub sort_order: Option<i64>,
+    /// Whether autonomous drive is enabled for this milestone.
+    #[serde(default)]
+    pub auto_drive: bool,
     /// Creator handle.
     pub created_by: String,
 }
@@ -418,6 +433,9 @@ pub struct UpdateMilestone {
     /// Updated display order.
     #[serde(default)]
     pub sort_order: Option<i64>,
+    /// Updated autonomous drive opt-in flag.
+    #[serde(default)]
+    pub auto_drive: Option<bool>,
 }
 
 /// Validates a milestone `target_date` as a real `YYYY-MM-DD` calendar date.
@@ -1084,6 +1102,10 @@ pub struct ReadMessagesFilter {
     /// Restrict to messages mentioning this handle (or `"all"`).
     #[serde(default)]
     pub mention: Option<String>,
+    /// When `true`, excludes `subagent:*` channels in SQL before applying `limit` so pagination
+    /// (`limit + 1` / `has_more`) counts only visible rows.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub exclude_subagent_channels: bool,
     /// Maximum number of messages to return (defaults to [`DEFAULT_MESSAGE_LIMIT`]).
     #[serde(default)]
     pub limit: Option<usize>,

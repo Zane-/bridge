@@ -14,7 +14,7 @@ pub use hooks::{
     BranchCreateResult, BranchPushResult, BridgeHooks, CreatePullRequestSpec, CreatedPullRequest,
     NoopBridgeHooks, PullRequestDiff, PullRequestState,
 };
-pub use member::{ITEM_GITHUB_FIELDS, MemberScope, authorize_member};
+pub use member::{ITEM_GITHUB_FIELDS, MILESTONE_ADMIN_FIELDS, MemberScope, authorize_member};
 pub use protocol::{
     ContentBlock, JsonRpcError, JsonRpcRequest, JsonRpcResponse, MCP_PROTOCOL_VERSION,
     MCP_SESSION_HEADER, SERVER_NAME, SERVER_VERSION, ToolCallResult, ToolDefinition,

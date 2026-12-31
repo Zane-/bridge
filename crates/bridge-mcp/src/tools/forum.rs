@@ -282,6 +282,7 @@ pub(crate) async fn handle_thread_get(state: &McpState, raw: Value) -> BridgeRes
             before: None,
             mention: None,
             limit: Some(limit),
+            exclude_subagent_channels: false,
         })
         .await?;
 

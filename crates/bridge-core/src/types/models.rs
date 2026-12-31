@@ -463,6 +463,9 @@ pub struct WorkItem {
     /// Whether an associated GitHub pull request is currently a draft.
     #[serde(default)]
     pub is_draft: bool,
+    /// Whether the associated GitHub pull request originates from a fork / cross-repository branch.
+    #[serde(default)]
+    pub is_fork: bool,
     /// Whether the associated GitHub pull request conflicts with its base branch: GitHub's last
     /// definite answer, or `None` if it hasn't given one.
     #[serde(default)]
@@ -490,6 +493,93 @@ pub struct WorkItem {
     pub created_at: String,
     /// RFC 3339 UTC last-modified timestamp.
     pub updated_at: String,
+}
+
+/// Returns `true` when `item` declares acceptance criteria and at least one is not yet marked done.
+#[must_use]
+pub fn has_unchecked_acceptance_criteria(item: &WorkItem) -> bool {
+    !item.acceptance_criteria.is_empty() && item.acceptance_criteria.iter().any(|ac| !ac.done)
+}
+
+/// Classification of a detected workflow stall on an open [`WorkItem`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum StallKind {
+    /// Claimed work item whose lease timestamp has expired.
+    ExpiredLease,
+    /// Claimed `in_progress` item with no recent discussion, run, or status progress.
+    QuietInProgress,
+    /// Pull request approved on its current head with green checks that has not been merged.
+    ApprovedUnmerged,
+    /// Pull request with unresolved review findings or base-branch merge conflicts.
+    UnaddressedReviewOrConflict,
+    /// Open item whose `blocked_by` list references already-resolved or missing blockers.
+    StaleBlockerRef,
+}
+
+impl StallKind {
+    /// Canonical `snake_case` wire and storage identifier.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::ExpiredLease => "expired_lease",
+            Self::QuietInProgress => "quiet_in_progress",
+            Self::ApprovedUnmerged => "approved_unmerged",
+            Self::UnaddressedReviewOrConflict => "unaddressed_review_or_conflict",
+            Self::StaleBlockerRef => "stale_blocker_ref",
+        }
+    }
+}
+
+impl fmt::Display for StallKind {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+impl std::str::FromStr for StallKind {
+    type Err = crate::BridgeError;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "expired_lease" => Ok(Self::ExpiredLease),
+            "quiet_in_progress" => Ok(Self::QuietInProgress),
+            "approved_unmerged" => Ok(Self::ApprovedUnmerged),
+            "unaddressed_review_or_conflict" => Ok(Self::UnaddressedReviewOrConflict),
+            "stale_blocker_ref" => Ok(Self::StaleBlockerRef),
+            other => Err(crate::BridgeError::InvalidInput(format!(
+                "invalid stall kind '{other}'"
+            ))),
+        }
+    }
+}
+
+/// Summary of one stalled [`WorkItem`] surfaced by the stall watchdog and REST/UI views.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct StalledItem {
+    /// Stalled work item ID.
+    pub item_id: String,
+    /// Owning project slug.
+    pub project_slug: String,
+    /// Scheduled roadmap milestone ID, if any.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub milestone_id: Option<String>,
+    /// Work item title.
+    pub title: String,
+    /// Detected stall category.
+    pub kind: StallKind,
+    /// Concise human-readable explanation of why the item is stalled.
+    pub summary: String,
+    /// Current assignee or responsible owner handle, if known.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub owner_id: Option<String>,
+    /// Associated GitHub pull request number, if any.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pr_number: Option<u64>,
+    /// RFC 3339 UTC timestamp indicating when the stall condition started.
+    pub stale_since: String,
+    /// Concrete next step recommended to unstick the item.
+    pub recommended_action: String,
 }
 
 /// Latest CI check summary for a repository's default branch (e.g. `"main"`).
@@ -599,6 +689,9 @@ pub struct Milestone {
     /// Optional linked forum thread ID (`category = "milestones"`) for tracking this milestone.
     #[serde(default)]
     pub thread_id: Option<String>,
+    /// Whether autonomous drive is enabled to hand out ready tasks and nudge stalled work.
+    #[serde(default)]
+    pub auto_drive: bool,
     /// Handle that created the milestone.
     pub created_by: String,
     /// RFC 3339 UTC creation timestamp.

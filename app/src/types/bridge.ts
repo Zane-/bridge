@@ -243,10 +243,50 @@ export interface Milestone {
   target_date?: string | null;
   sort_order: number;
   thread_id?: string | null;
+  auto_drive?: boolean;
   created_by: string;
   created_at: string;
   updated_at: string;
   counts: MilestoneCounts;
+}
+
+export interface CreateMilestoneInput {
+  title: string;
+  description?: string;
+  status?: MilestoneStatus;
+  target_date?: string;
+  sort_order?: number;
+  auto_drive?: boolean;
+}
+
+export interface UpdateMilestoneInput {
+  title?: string;
+  description?: string;
+  status?: MilestoneStatus;
+  target_date?: string;
+  clear_target_date?: boolean;
+  sort_order?: number;
+  auto_drive?: boolean;
+}
+
+export type StallKind =
+  | 'expired_lease'
+  | 'quiet_in_progress'
+  | 'approved_unmerged'
+  | 'unaddressed_review_or_conflict'
+  | 'stale_blocker_ref';
+
+export interface StalledItem {
+  item_id: string;
+  project_slug: string;
+  milestone_id?: string | null;
+  title: string;
+  kind: StallKind;
+  summary: string;
+  owner_id?: string | null;
+  pr_number?: number | null;
+  stale_since: string;
+  recommended_action: string;
 }
 
 export interface ReviewQueueEntry extends WorkItem, ReviewSummary {}

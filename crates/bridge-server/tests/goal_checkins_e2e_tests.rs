@@ -348,6 +348,7 @@ async fn checkin_measures_default_branch_ignores_side_branch_and_stops_when_met(
             head_sha: None,
             checks_status: None,
             is_draft: false,
+            is_fork: false,
             parent_id: None,
             blocked_by: Vec::new(),
             acceptance_criteria: Vec::new(),
@@ -375,6 +376,7 @@ async fn checkin_measures_default_branch_ignores_side_branch_and_stops_when_met(
             head_sha: None,
             checks_status: None,
             is_draft: false,
+            is_fork: false,
             parent_id: None,
             blocked_by: Vec::new(),
             acceptance_criteria: Vec::new(),
@@ -437,6 +439,7 @@ async fn checkin_measures_default_branch_ignores_side_branch_and_stops_when_met(
             before: None,
             mention: None,
             limit: Some(20),
+            exclude_subagent_channels: false,
         })
         .await?;
     assert_eq!(msgs.len(), 1);
@@ -510,6 +513,7 @@ async fn checkin_measures_default_branch_ignores_side_branch_and_stops_when_met(
             before: None,
             mention: None,
             limit: Some(20),
+            exclude_subagent_channels: false,
         })
         .await?;
     let r3_msg = msgs_after
@@ -679,6 +683,7 @@ async fn budget_exhaustion_stops_goal_counting_only_today_non_retired_goal_turns
             head_sha: None,
             checks_status: None,
             is_draft: false,
+            is_fork: false,
             parent_id: None,
             blocked_by: Vec::new(),
             acceptance_criteria: Vec::new(),
@@ -871,6 +876,7 @@ async fn on_merge_checkin_respects_pause_and_unparseable_metric_does_not_stall()
             head_sha: Some("a".repeat(40)),
             checks_status: None,
             is_draft: false,
+            is_fork: false,
             parent_id: None,
             blocked_by: Vec::new(),
             acceptance_criteria: Vec::new(),
@@ -943,6 +949,7 @@ async fn on_merge_checkin_respects_pause_and_unparseable_metric_does_not_stall()
             head_sha: Some("b".repeat(40)),
             checks_status: None,
             is_draft: false,
+            is_fork: false,
             parent_id: None,
             blocked_by: Vec::new(),
             acceptance_criteria: Vec::new(),
@@ -1034,6 +1041,7 @@ async fn mk_item(srv: &GoalTestServer, goal_id: &str, kind: ItemKind, pr: u64) -
             head_sha: Some(format!("{pr:040}")),
             checks_status: None,
             is_draft: false,
+            is_fork: false,
             parent_id: None,
             blocked_by: Vec::new(),
             acceptance_criteria: Vec::new(),
@@ -1249,6 +1257,7 @@ async fn daily_turn_budget_counts_pr_review_turns_and_child_items() -> Result<()
             head_sha: Some(format!("{:040}", 43)),
             checks_status: None,
             is_draft: false,
+            is_fork: false,
             parent_id: Some(parent_id),
             blocked_by: Vec::new(),
             acceptance_criteria: Vec::new(),

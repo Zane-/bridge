@@ -2004,6 +2004,7 @@ async fn reconcile_stale_merge_approvals_cancels_merged_prs_and_keeps_open_ones(
             head_sha: None,
             checks_status: None,
             is_draft: false,
+            is_fork: false,
             parent_id: None,
             blocked_by: vec![],
             acceptance_criteria: vec![],

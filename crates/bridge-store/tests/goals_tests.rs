@@ -415,6 +415,7 @@ async fn goal_links_enforce_same_project_and_are_idempotent() {
             status: None,
             target_date: None,
             sort_order: None,
+            auto_drive: false,
             created_by: "zane".to_string(),
         })
         .await
@@ -436,6 +437,7 @@ async fn goal_links_enforce_same_project_and_are_idempotent() {
             head_sha: None,
             checks_status: None,
             is_draft: false,
+            is_fork: false,
             parent_id: None,
             blocked_by: Vec::new(),
             acceptance_criteria: Vec::new(),
@@ -476,6 +478,7 @@ async fn goal_links_enforce_same_project_and_are_idempotent() {
             head_sha: None,
             checks_status: None,
             is_draft: false,
+            is_fork: false,
             parent_id: None,
             blocked_by: Vec::new(),
             acceptance_criteria: Vec::new(),
@@ -680,6 +683,7 @@ async fn first_measurement_past_target_does_not_lock_goal_and_delete_milestone_c
             status: None,
             target_date: None,
             sort_order: None,
+            auto_drive: false,
             created_by: "zane".to_string(),
         })
         .await
@@ -918,6 +922,7 @@ async fn goal_pr_hold_is_permanent_and_follows_tasks_and_prs() {
         head_sha: None,
         checks_status: None,
         is_draft: false,
+        is_fork: false,
         parent_id,
         blocked_by: Vec::new(),
         acceptance_criteria: Vec::new(),
@@ -1025,6 +1030,7 @@ async fn goal_autonomy_applies_to_its_scopes_and_one_strict_goal_wins() {
         head_sha: None,
         checks_status: None,
         is_draft: false,
+        is_fork: false,
         parent_id: None,
         blocked_by: Vec::new(),
         acceptance_criteria: Vec::new(),

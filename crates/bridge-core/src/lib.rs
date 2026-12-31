@@ -128,23 +128,24 @@ pub use skill::{
     select_skills_for_mode, validate_skill_spec,
 };
 pub use store::{
-    AUTOCLOSE_EXTERNAL_REF_PREFIX, AcquireLock, ActingSession, ApprovalFilter, AuthorModelPatch,
-    BridgeStore, ChatSearchQuery, ClaimDispatch, ClaimItem, CompleteDispatchRun, CreateApproval,
-    CreateAttachment, CreateItem, CreateMilestone, CreateThread, CreateToken, CreatedToken,
-    DAILY_REPORT_EXTERNAL_REF_PREFIX, DEFAULT_AGENT_ONLINE_TTL_SECS, DEFAULT_APPROVAL_TTL_SECS,
-    DEFAULT_LEASE_SECS, DEFAULT_LOCK_TTL_SECS, DEFAULT_MAX_ATTACHMENT_STORAGE_BYTES,
-    DEFAULT_MCP_TYPING_TTL_SECS, DEFAULT_MESSAGE_LIMIT, DEFAULT_SEARCH_LIMIT,
-    DEFAULT_TYPING_TTL_SECS, DEFAULT_WAITER_GRACE_SECS, DEV_NO_AUTH_AGENT_ID, DecideApproval,
-    DispatchRouteFilter, DispatchRunFilter, GITHUB_AUTHOR_ID, HEALTH_ALERT_EXTERNAL_REF_PREFIX,
-    ItemFilter, MAX_APPROVAL_TTL_SECS, MAX_ATTACHMENT_BYTES, MAX_DECISION_OPTIONS,
-    MAX_DECISION_OTHER_CHARS, MAX_MESSAGE_LIMIT, MAX_SEARCH_LIMIT, MAX_TYPING_STATUS_LEN,
-    MAX_TYPING_TTL_SECS, MIN_APPROVAL_TTL_SECS, PostMessage, ProjectDispatchSettingsPatch,
-    ReadMessagesFilter, RedeemedInvite, RegisterAgent, RegisterPushDevice, ReleaseItem,
-    ReleaseLock, ReviewQueueFilter, SENDTO_EXTERNAL_REF_PREFIX, SYSTEM_AUTHOR_ID, SetTyping,
-    SubmitReview, TALK_ONLY_CLAIM_REASON, THREAD_OP_EXTERNAL_REF_PREFIX, ThreadFilter,
-    UpdateDispatchRunWorkspace, UpdateFinding, UpdateItem, UpdateMilestone,
-    UpdateNotificationPreferences, UpdateThread, UpsertProject, UpsertUserProfile,
-    WAKEUP_EXTERNAL_REF_PREFIX, thread_channel, thread_op_external_ref, validate_target_date,
+    AC_OPEN_ON_MERGE_EXTERNAL_REF_PREFIX, AUTOCLOSE_EXTERNAL_REF_PREFIX, AcquireLock,
+    ActingSession, ApprovalFilter, AuthorModelPatch, BridgeStore, ChatSearchQuery, ClaimDispatch,
+    ClaimItem, CompleteDispatchRun, CreateApproval, CreateAttachment, CreateItem, CreateMilestone,
+    CreateThread, CreateToken, CreatedToken, DAILY_REPORT_EXTERNAL_REF_PREFIX,
+    DEFAULT_AGENT_ONLINE_TTL_SECS, DEFAULT_APPROVAL_TTL_SECS, DEFAULT_LEASE_SECS,
+    DEFAULT_LOCK_TTL_SECS, DEFAULT_MAX_ATTACHMENT_STORAGE_BYTES, DEFAULT_MCP_TYPING_TTL_SECS,
+    DEFAULT_MESSAGE_LIMIT, DEFAULT_SEARCH_LIMIT, DEFAULT_TYPING_TTL_SECS,
+    DEFAULT_WAITER_GRACE_SECS, DEV_NO_AUTH_AGENT_ID, DecideApproval, DispatchRouteFilter,
+    DispatchRunFilter, GITHUB_AUTHOR_ID, HEALTH_ALERT_EXTERNAL_REF_PREFIX, ItemFilter,
+    MAX_APPROVAL_TTL_SECS, MAX_ATTACHMENT_BYTES, MAX_DECISION_OPTIONS, MAX_DECISION_OTHER_CHARS,
+    MAX_MESSAGE_LIMIT, MAX_SEARCH_LIMIT, MAX_TYPING_STATUS_LEN, MAX_TYPING_TTL_SECS,
+    MIN_APPROVAL_TTL_SECS, PostMessage, ProjectDispatchSettingsPatch, ReadMessagesFilter,
+    RedeemedInvite, RegisterAgent, RegisterPushDevice, ReleaseItem, ReleaseLock, ReviewQueueFilter,
+    SENDTO_EXTERNAL_REF_PREFIX, SYSTEM_AUTHOR_ID, SetTyping, SubmitReview, TALK_ONLY_CLAIM_REASON,
+    THREAD_OP_EXTERNAL_REF_PREFIX, ThreadFilter, UpdateDispatchRunWorkspace, UpdateFinding,
+    UpdateItem, UpdateMilestone, UpdateNotificationPreferences, UpdateThread, UpsertProject,
+    UpsertUserProfile, WAKEUP_EXTERNAL_REF_PREFIX, thread_channel, thread_op_external_ref,
+    validate_target_date,
 };
 pub use store::{GOAL_BUDGET_CLAIM_REASON, MEMBER_LIMIT_CLAIM_REASON, WORK_BUSY_CLAIM_REASON};
 pub use subagent::{
@@ -188,9 +189,10 @@ pub use types::{
     NotificationPreferences, PermissionProfile, PrMergeMethod, Priority, Project, ProjectChannel,
     ProjectDispatchSettings, ProjectInvite, ProjectMembership, PushDevice, RedeemInvite,
     ReleaseSeen, ResourceLock, ReviewFinding, ReviewRecord, ReviewVerdict, SearchHitKind,
-    SearchScope, SessionRoute, SessionState, StoredAttachment, StoredProjectIcon, StoredUserAvatar,
-    THREAD_CATEGORY_GOALS, THREAD_CATEGORY_MILESTONES, ThreadFollow, ThreadWakeMode, TokenRecord,
-    TypingIndicator, UserProfile, WorkItem, extract_merge_approval_pr_number,
+    SearchScope, SessionRoute, SessionState, StallKind, StalledItem, StoredAttachment,
+    StoredProjectIcon, StoredUserAvatar, THREAD_CATEGORY_GOALS, THREAD_CATEGORY_MILESTONES,
+    ThreadFollow, ThreadWakeMode, TokenRecord, TypingIndicator, UserProfile, WorkItem,
+    extract_merge_approval_pr_number, has_unchecked_acceptance_criteria,
     is_merge_approval_action_kind,
 };
 pub use usage_limit::UsageLimit;
@@ -207,6 +209,7 @@ pub use voice::{
     SpeechCommand, SpeechReport, SpeechState, VendorStatus,
 };
 pub use work_queue::{
-    CloseHandout, HandOutTask, HandoutState, WORK_QUEUE_EXTERNAL_REF_PREFIX, WorkQueueAgentOptIn,
-    WorkQueueHandout, WorkQueueShift,
+    CloseHandout, HandOutTask, HandoutState, MILESTONE_AUTO_DRIVE_SHIFT_PREFIX,
+    WORK_QUEUE_EXTERNAL_REF_PREFIX, WorkQueueAgentOptIn, WorkQueueHandout, WorkQueueShift,
+    milestone_auto_drive_shift_id,
 };

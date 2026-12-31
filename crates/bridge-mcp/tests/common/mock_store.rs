@@ -6,13 +6,14 @@ use std::sync::{Mutex, MutexGuard};
 use async_trait::async_trait;
 use bridge_core::{
     AcquireLock, ActingSession, AgentPresence, ApprovalRequest, BridgeError, BridgeResult,
-    BridgeStore, ClaimItem, CreateItem, CreateSubagentTask, CreateThread, CreateToken,
-    CreatedToken, DispatchControl, DispatchRouteFilter, DispatchRun, DispatchRunFilter,
-    ForumThread, HubEvent, ItemFilter, Message, MessageSource, PostMessage, Project,
-    ProjectDispatchSettings, ReadMessagesFilter, RegisterAgent, ReleaseItem, ReleaseLock,
-    ResourceLock, ReviewQueueFilter, ReviewRecord, RunEvent, SessionRoute, SteerMode,
+    BridgeStore, ClaimItem, CreateItem, CreateMilestone, CreateSubagentTask, CreateThread,
+    CreateToken, CreatedToken, DispatchControl, DispatchRouteFilter, DispatchRun,
+    DispatchRunFilter, ForumThread, HubEvent, ItemFilter, Message, MessageSource, Milestone,
+    PostMessage, Project, ProjectDispatchSettings, ReadMessagesFilter, RegisterAgent, ReleaseItem,
+    ReleaseLock, ResourceLock, ReviewQueueFilter, ReviewRecord, RunEvent, SessionRoute, SteerMode,
     SubagentFilter, SubagentTask, SubmitReview, ThreadFilter, TokenRecord, UpdateItem,
-    UpdateSubagentTask, UpdateThread, UpsertProject, WorkItem, generate_token, now_rfc3339,
+    UpdateMilestone, UpdateSubagentTask, UpdateThread, UpsertProject, WorkItem, generate_token,
+    now_rfc3339,
 };
 use tokio::sync::broadcast;
 use uuid::Uuid;
@@ -22,6 +23,7 @@ pub(super) struct StoreData {
     pub projects: BTreeMap<String, Project>,
     pub agents: BTreeMap<String, AgentPresence>,
     pub items: BTreeMap<String, WorkItem>,
+    pub milestones: BTreeMap<String, Milestone>,
     pub reviews: Vec<ReviewRecord>,
     pub locks: BTreeMap<(String, String), ResourceLock>,
     pub messages: Vec<Message>,
@@ -231,6 +233,30 @@ impl BridgeStore for MockStore {
 
     async fn list_items(&self, f: ItemFilter) -> BridgeResult<Vec<WorkItem>> {
         self.op_list_items(&f)
+    }
+
+    async fn create_milestone(&self, input: CreateMilestone) -> BridgeResult<Milestone> {
+        self.op_create_milestone(input)
+    }
+
+    async fn update_milestone(&self, id: &str, patch: UpdateMilestone) -> BridgeResult<Milestone> {
+        self.op_update_milestone(id, patch)
+    }
+
+    async fn get_milestone(&self, id: &str) -> BridgeResult<Option<Milestone>> {
+        Ok(self.lock_data()?.milestones.get(id).cloned())
+    }
+
+    async fn list_milestones(&self, project_slug: &str) -> BridgeResult<Vec<Milestone>> {
+        let mut out: Vec<Milestone> = self
+            .lock_data()?
+            .milestones
+            .values()
+            .filter(|m| m.project_slug == project_slug)
+            .cloned()
+            .collect();
+        out.sort_by_key(|m| m.sort_order);
+        Ok(out)
     }
 
     async fn claim_item(&self, input: ClaimItem) -> BridgeResult<WorkItem> {

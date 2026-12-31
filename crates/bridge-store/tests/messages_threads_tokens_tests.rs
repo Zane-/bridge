@@ -846,3 +846,90 @@ async fn a_message_without_a_role_stays_without_one() {
         assert_eq!(read[0].author_role, None);
     }
 }
+
+async fn read_seqs(
+    store: &SqliteStore,
+    filter: ReadMessagesFilter,
+) -> bridge_core::BridgeResult<Vec<i64>> {
+    Ok(store
+        .read_messages(filter)
+        .await?
+        .into_iter()
+        .map(|m| m.seq)
+        .collect())
+}
+
+#[tokio::test]
+async fn read_messages_exclude_subagent_channels_filters_before_sql_limit() {
+    let store = SqliteStore::open_in_memory().expect("open store");
+    let post = |ch: &str, body: &str| msg_input(ch, "alice", body, MessageSource::Web, None);
+
+    let m1 = store
+        .post_message(post("general", "visible-1"))
+        .await
+        .unwrap();
+    store
+        .post_message(post("subagent:sub-a", "hidden-1"))
+        .await
+        .unwrap();
+    store
+        .post_message(post("SUBAGENT:sub-b", "hidden-2"))
+        .await
+        .unwrap();
+    let m2 = store
+        .post_message(post("general", "visible-2"))
+        .await
+        .unwrap();
+    store
+        .post_message(post("subagent:sub-c", "hidden-3"))
+        .await
+        .unwrap();
+    let m3 = store
+        .post_message(post("general", "visible-3"))
+        .await
+        .unwrap();
+
+    let base = || ReadMessagesFilter {
+        project_slug: Some("bridge".to_string()),
+        limit: Some(2),
+        ..Default::default()
+    };
+
+    // Without exclusion, limit=2 sees only m3 + subagent:sub-c (missing m2).
+    assert_eq!(
+        read_seqs(&store, base()).await.unwrap(),
+        vec![m3.seq - 1, m3.seq]
+    );
+
+    // With exclude_subagent_channels=true, SQL LIMIT counts ONLY visible rows.
+    let latest_filter = ReadMessagesFilter {
+        exclude_subagent_channels: true,
+        ..base()
+    };
+    assert_eq!(
+        read_seqs(&store, latest_filter).await.unwrap(),
+        vec![m2.seq, m3.seq]
+    );
+
+    // Backward pagination (`before` + `limit + 1`) detects older visible rows across subagent gaps.
+    let before_filter = ReadMessagesFilter {
+        before: Some(m3.seq),
+        exclude_subagent_channels: true,
+        ..base()
+    };
+    assert_eq!(
+        read_seqs(&store, before_filter).await.unwrap(),
+        vec![m1.seq, m2.seq]
+    );
+
+    // Forward pagination (`since`) also excludes subagent channels before applying LIMIT.
+    let since_filter = ReadMessagesFilter {
+        since: Some(m1.seq),
+        exclude_subagent_channels: true,
+        ..base()
+    };
+    assert_eq!(
+        read_seqs(&store, since_filter).await.unwrap(),
+        vec![m2.seq, m3.seq]
+    );
+}

@@ -9,10 +9,12 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use bridge_core::{
-    BridgeError, BridgeResult, BridgeStore, CreateGitHubRepo, CreateItem, DefaultBranchChecks,
-    FailedCheck, GitHubRepoInfo, ItemFilter, ItemKind, ItemStatus, PrMergeMethod, Priority,
-    PullRequestChecks, ReviewRecord, ReviewVerdict, SubmitReview, UpdateItem, WorkItem,
-    checks::MAX_CHECK_LOGS, failure_log_tail, now_rfc3339, parse_timestamp, redact_secrets,
+    AC_OPEN_ON_MERGE_EXTERNAL_REF_PREFIX, AgentRole, BridgeError, BridgeResult, BridgeStore,
+    CreateGitHubRepo, CreateItem, DefaultBranchChecks, FailedCheck, GitHubRepoInfo, ItemFilter,
+    ItemKind, ItemStatus, MessageSource, PostMessage, PrMergeMethod, Priority, PullRequestChecks,
+    ReviewRecord, ReviewVerdict, SYSTEM_AUTHOR_ID, SubmitReview, UpdateItem, WorkItem,
+    checks::MAX_CHECK_LOGS, failure_log_tail, has_unchecked_acceptance_criteria, now_rfc3339,
+    parse_timestamp, redact_secrets,
 };
 use futures_util::future::join_all;
 use serde::{Deserialize, Serialize};
@@ -1622,9 +1624,62 @@ impl GitHubBridge {
         )
     }
 
+    /// Posts one deduplicated `[Open ACs Remaining]` system note in `item:<id>` listing every
+    /// unchecked acceptance criterion (defanged against `@mention` injection).
+    async fn post_open_acs_remaining_note(
+        &self,
+        item: &WorkItem,
+        trigger_summary: &str,
+        external_ref: String,
+    ) -> BridgeResult<()> {
+        if self
+            .store
+            .message_exists_by_external_ref(MessageSource::System, &external_ref)
+            .await?
+        {
+            return Ok(());
+        }
+        let unchecked: Vec<String> = item
+            .acceptance_criteria
+            .iter()
+            .filter(|ac| !ac.done)
+            .map(|ac| {
+                let defanged = defang_mentions(ac.text.trim()).replace(['\r', '\n'], " ");
+                format!("- [ ] {defanged}")
+            })
+            .collect();
+        if unchecked.is_empty() {
+            return Ok(());
+        }
+        let noun = if unchecked.len() == 1 {
+            "criterion"
+        } else {
+            "criteria"
+        };
+        let body = format!(
+            "[Open ACs Remaining] {trigger_summary}, but this task still has {} unchecked acceptance {noun}, so it was kept open:\n{}\nCheck off the remaining acceptance criteria once verified, or close the task manually.",
+            unchecked.len(),
+            unchecked.join("\n"),
+        );
+        self.store
+            .post_message(PostMessage {
+                project_slug: item.project_slug.clone(),
+                channel: format!("item:{}", item.id),
+                author_id: SYSTEM_AUTHOR_ID.to_string(),
+                author_display: Some("Bridge".to_string()),
+                author_role: Some(AgentRole::Agent),
+                body,
+                mentions: Vec::new(),
+                source: MessageSource::System,
+                external_ref: Some(external_ref),
+            })
+            .await?;
+        Ok(())
+    }
+
     /// Closes any open non-PR tasks explicitly referenced by `Closes`/`Fixes`/`Resolves` in a
     /// merged PR body (e.g. stacked PRs shipping several tasks), provided those tasks do not have
-    /// open child subtasks or an unrelated unmerged PR.
+    /// open child subtasks, an unrelated unmerged PR, or unchecked acceptance criteria.
     async fn close_referenced_tasks_on_merge(
         &self,
         project_slug: &str,
@@ -1670,6 +1725,32 @@ impl GitHubBridge {
             if has_open_children {
                 continue;
             }
+            if has_unchecked_acceptance_criteria(target) {
+                let has_open_blockers = item_has_open_blockers(target, &project_items);
+                let next_status = status_for_open_acs_after_merge(target, has_open_blockers);
+                if let Some(status) = next_status {
+                    let updated = self
+                        .store
+                        .update_item(
+                            &target.id,
+                            UpdateItem {
+                                status: Some(status),
+                                from_github_sync: true,
+                                ..Default::default()
+                            },
+                        )
+                        .await?;
+                    report.updated += 1;
+                    report.item_ids.push(updated.id);
+                }
+                self.post_open_acs_remaining_note(
+                    target,
+                    &format!("PR #{pr_number} merged"),
+                    open_acs_pr_external_ref(&target.id, pr_number),
+                )
+                .await?;
+                continue;
+            }
             let updated = self
                 .store
                 .update_item(
@@ -1688,7 +1769,8 @@ impl GitHubBridge {
     }
 
     /// Idempotent safety sweep: closes any open top-level non-PR task whose children are all
-    /// resolved (`Merged`/`Closed`) with at least one `Merged` child.
+    /// resolved (`Merged`/`Closed`) with at least one `Merged` child and no unchecked acceptance
+    /// criteria.
     async fn reconcile_parent_completions(
         &self,
         project_slug: &str,
@@ -1729,6 +1811,18 @@ impl GitHubBridge {
             if !all_resolved || !any_merged {
                 continue;
             }
+            if has_unchecked_acceptance_criteria(parent) {
+                self.post_open_acs_remaining_note(
+                    parent,
+                    "All linked child items resolved",
+                    format!(
+                        "{AC_OPEN_ON_MERGE_EXTERNAL_REF_PREFIX}{}:children",
+                        parent.id
+                    ),
+                )
+                .await?;
+                continue;
+            }
             let updated = self
                 .store
                 .update_item(
@@ -1744,6 +1838,21 @@ impl GitHubBridge {
             report.item_ids.push(updated.id);
         }
         Ok(())
+    }
+
+    async fn fetch_has_open_blockers(&self, item: &WorkItem) -> BridgeResult<bool> {
+        for bid in &item.blocked_by {
+            let trimmed = bid.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            if let Some(blocker) = self.store.get_item(trimmed).await?
+                && !matches!(blocker.status, ItemStatus::Merged | ItemStatus::Closed)
+            {
+                return Ok(true);
+            }
+        }
+        Ok(false)
     }
 
     async fn upsert_pr(
@@ -1764,7 +1873,17 @@ impl GitHubBridge {
         }
 
         if let Some(existing) = self.store.find_item_by_pr(project_slug, pr.number).await? {
-            let (mut patch, reopened) = build_pr_update_patch(&existing, pr, checks_status);
+            let kept_open_for_acs = pr.is_merged()
+                && existing.kind != ItemKind::Pr
+                && !existing.external_readonly
+                && has_unchecked_acceptance_criteria(&existing);
+            let has_open_blockers = if kept_open_for_acs {
+                self.fetch_has_open_blockers(&existing).await?
+            } else {
+                false
+            };
+            let (mut patch, reopened) =
+                build_pr_update_patch(&existing, pr, checks_status, has_open_blockers);
             if existing.kind == ItemKind::Pr && existing.parent_id.is_none() {
                 patch.parent_id = self
                     .resolve_unique_parent_id(
@@ -1792,6 +1911,14 @@ impl GitHubBridge {
                 report.unchanged += 1;
                 existing
             };
+            if kept_open_for_acs {
+                self.post_open_acs_remaining_note(
+                    &result,
+                    &format!("PR #{} merged", pr.number),
+                    open_acs_pr_external_ref(&result.id, pr.number),
+                )
+                .await?;
+            }
             if pr.is_merged() {
                 self.close_referenced_tasks_on_merge(project_slug, pr.number, &pr.body, report)
                     .await?;
@@ -1817,6 +1944,86 @@ impl GitHubBridge {
         }
     }
 
+    async fn collect_missing_open_prs(
+        &self,
+        existing_items: &[WorkItem],
+        open_pr_numbers: &BTreeSet<u64>,
+    ) -> BridgeResult<Vec<(u64, WorkItem)>> {
+        let mut missing_open = Vec::new();
+        for item in existing_items {
+            if matches!(item.status, ItemStatus::Merged | ItemStatus::Closed) {
+                continue;
+            }
+            // A mirrored task stays open after its PR, so once it has left review there is
+            // nothing more to look up.
+            if item.external_readonly && !is_reviewing(item.status) {
+                continue;
+            }
+            let Some(pr_num) = item.pr_number else {
+                continue;
+            };
+            if open_pr_numbers.contains(&pr_num) {
+                continue;
+            }
+            // A native task kept open on merge because of unchecked ACs has already been
+            // reconciled once it has left review and its `[Open ACs Remaining]` note was posted.
+            if item.kind != ItemKind::Pr
+                && !item.external_readonly
+                && has_unchecked_acceptance_criteria(item)
+                && !is_reviewing(item.status)
+                && self
+                    .store
+                    .message_exists_by_external_ref(
+                        MessageSource::System,
+                        &open_acs_pr_external_ref(&item.id, pr_num),
+                    )
+                    .await?
+            {
+                continue;
+            }
+            missing_open.push((pr_num, item.clone()));
+        }
+        missing_open.sort_by_key(|(pr_num, _)| *pr_num);
+        Ok(missing_open)
+    }
+
+    async fn resolve_closed_pr_lifecycle(
+        &self,
+        project_slug: &str,
+        repo: &str,
+        pr_num: u64,
+        merged_by_num: &BTreeMap<u64, GhPrLifecycle>,
+    ) -> (Option<ItemStatus>, Option<String>) {
+        if let Some(merged) = merged_by_num.get(&pr_num).filter(|m| m.is_merged()) {
+            return (
+                Some(ItemStatus::Merged),
+                non_empty(&merged.head_ref_oid).map(str::to_string),
+            );
+        }
+        match self.fetch_pr_lifecycle(repo, pr_num).await {
+            Ok(info) => {
+                let status = if info.is_merged() {
+                    Some(ItemStatus::Merged)
+                } else if info.is_closed_unmerged() {
+                    Some(ItemStatus::Closed)
+                } else {
+                    None
+                };
+                (status, non_empty(&info.head_ref_oid).map(str::to_string))
+            }
+            Err(err) => {
+                warn!(
+                    project_slug,
+                    repo,
+                    pr_number = pr_num,
+                    error = %err,
+                    "failed to check lifecycle state for PR absent from open list"
+                );
+                (None, None)
+            }
+        }
+    }
+
     async fn reconcile_closed_prs(
         &self,
         project_slug: &str,
@@ -1834,67 +2041,32 @@ impl GitHubBridge {
             })
             .await?;
 
-        let mut missing_open: Vec<(u64, WorkItem)> = existing_items
-            .into_iter()
-            .filter_map(|item| {
-                if matches!(item.status, ItemStatus::Merged | ItemStatus::Closed) {
-                    return None;
-                }
-                // A mirrored task stays open after its PR, so once it has left review there is
-                // nothing more to look up.
-                if item.external_readonly && !is_reviewing(item.status) {
-                    return None;
-                }
-                let pr_num = item.pr_number?;
-                (!open_pr_numbers.contains(&pr_num)).then_some((pr_num, item))
-            })
-            .collect();
-
+        let missing_open = self
+            .collect_missing_open_prs(&existing_items, open_pr_numbers)
+            .await?;
         if missing_open.is_empty() {
             return Ok(());
         }
-        missing_open.sort_by_key(|(pr_num, _)| *pr_num);
 
         let merged_by_num = self.fetch_recently_merged_prs(repo).await?;
 
         for (pr_num, item) in missing_open {
-            let (next_status, new_sha) =
-                if let Some(merged) = merged_by_num.get(&pr_num).filter(|m| m.is_merged()) {
-                    (
-                        Some(ItemStatus::Merged),
-                        non_empty(&merged.head_ref_oid).map(str::to_string),
-                    )
-                } else {
-                    match self.fetch_pr_lifecycle(repo, pr_num).await {
-                        Ok(info) => {
-                            let status = if info.is_merged() {
-                                Some(ItemStatus::Merged)
-                            } else if info.is_closed_unmerged() {
-                                Some(ItemStatus::Closed)
-                            } else {
-                                None
-                            };
-                            (status, non_empty(&info.head_ref_oid).map(str::to_string))
-                        }
-                        Err(err) => {
-                            warn!(
-                                project_slug,
-                                repo,
-                                pr_number = pr_num,
-                                error = %err,
-                                "failed to check lifecycle state for PR absent from open list"
-                            );
-                            (None, None)
-                        }
-                    }
-                };
-
+            let (next_status, new_sha) = self
+                .resolve_closed_pr_lifecycle(project_slug, repo, pr_num, &merged_by_num)
+                .await;
             let Some(status) = next_status else {
                 continue;
             };
 
+            let kept_open_for_acs = status == ItemStatus::Merged
+                && item.kind != ItemKind::Pr
+                && !item.external_readonly
+                && has_unchecked_acceptance_criteria(&item);
+            let has_open_blockers =
+                kept_open_for_acs && item_has_open_blockers(&item, &existing_items);
+
             let mut patch = UpdateItem {
-                status: status_after_pr(&item, status),
+                status: status_after_pr(&item, status, has_open_blockers),
                 from_github_sync: true,
                 ..Default::default()
             };
@@ -1907,10 +2079,29 @@ impl GitHubBridge {
                 patch.has_conflicts = Some(false);
             }
 
-            let updated = self.store.update_item(&item.id, patch).await?;
+            let did_update = has_update(&patch);
+            let updated = if did_update {
+                self.store.update_item(&item.id, patch).await?
+            } else {
+                item
+            };
             match status {
                 ItemStatus::Merged => {
-                    report.merged += 1;
+                    if kept_open_for_acs {
+                        if did_update {
+                            report.updated += 1;
+                            report.item_ids.push(updated.id.clone());
+                        }
+                        self.post_open_acs_remaining_note(
+                            &updated,
+                            &format!("PR #{pr_num} merged"),
+                            open_acs_pr_external_ref(&updated.id, pr_num),
+                        )
+                        .await?;
+                    } else {
+                        report.merged += 1;
+                        report.item_ids.push(updated.id.clone());
+                    }
                     self.close_referenced_tasks_on_merge(
                         project_slug,
                         pr_num,
@@ -1919,10 +2110,12 @@ impl GitHubBridge {
                     )
                     .await?;
                 }
-                ItemStatus::Closed => report.closed += 1,
+                ItemStatus::Closed => {
+                    report.closed += 1;
+                    report.item_ids.push(updated.id);
+                }
                 _ => {}
             }
-            report.item_ids.push(updated.id);
         }
 
         Ok(())
@@ -2334,6 +2527,8 @@ fn build_pr_create_input(
         head_sha: non_empty(&pr.head_ref_oid).map(str::to_string),
         checks_status,
         is_draft: pr.is_draft,
+        // Fail closed: treat any PR without explicit `isCrossRepository == false` as a fork.
+        is_fork: pr.is_cross_repository != Some(false),
         parent_id: None,
         blocked_by: Vec::new(),
         acceptance_criteria: Vec::new(),
@@ -2353,12 +2548,60 @@ const fn is_reviewing(status: ItemStatus) -> bool {
     )
 }
 
+fn open_acs_pr_external_ref(item_id: &str, pr_number: u64) -> String {
+    format!("{AC_OPEN_ON_MERGE_EXTERNAL_REF_PREFIX}{item_id}:pr:{pr_number}")
+}
+
+fn item_has_open_blockers(item: &WorkItem, project_items: &[WorkItem]) -> bool {
+    item.blocked_by.iter().any(|bid| {
+        project_items
+            .iter()
+            .find(|it| it.id == *bid)
+            .is_some_and(|b| !matches!(b.status, ItemStatus::Merged | ItemStatus::Closed))
+    })
+}
+
+/// Computes the open status for a non-PR task that still has unchecked acceptance criteria when
+/// its PR (or a referencing PR) merges. Checks open blockers before claim state so a claimed
+/// `Blocked` task with open blockers stays `Blocked`, and moves unclaimed reviewing statuses back
+/// to `Ready`.
+fn status_for_open_acs_after_merge(item: &WorkItem, has_open_blockers: bool) -> Option<ItemStatus> {
+    let is_claimed = item
+        .assignee_id
+        .as_deref()
+        .is_some_and(|a| !a.trim().is_empty());
+    let desired = if has_open_blockers {
+        if item.status == ItemStatus::Blocked || is_reviewing(item.status) {
+            ItemStatus::Blocked
+        } else {
+            item.status
+        }
+    } else if is_claimed {
+        ItemStatus::InProgress
+    } else if item.status == ItemStatus::Blocked || is_reviewing(item.status) {
+        ItemStatus::Ready
+    } else {
+        item.status
+    };
+    (item.status != desired).then_some(desired)
+}
+
 /// The status change, if any, for the item tracking a PR that ended as `finished` (merged or
 /// closed). A mirrored task is only done once its file says so, so its PR just takes it out of
-/// review. Finishing it here would make this sync and the task sync undo each other forever.
-fn status_after_pr(item: &WorkItem, finished: ItemStatus) -> Option<ItemStatus> {
+/// review. A native non-PR task with unchecked acceptance criteria stays open on merge.
+fn status_after_pr(
+    item: &WorkItem,
+    finished: ItemStatus,
+    has_open_blockers: bool,
+) -> Option<ItemStatus> {
     if item.external_readonly {
         return is_reviewing(item.status).then_some(ItemStatus::InProgress);
+    }
+    if finished == ItemStatus::Merged
+        && item.kind != ItemKind::Pr
+        && has_unchecked_acceptance_criteria(item)
+    {
+        return status_for_open_acs_after_merge(item, has_open_blockers);
     }
     (item.status != finished).then_some(finished)
 }
@@ -2387,6 +2630,7 @@ fn build_pr_update_patch(
     existing: &WorkItem,
     pr: &GhPullRequest,
     checks_status: Option<String>,
+    has_open_blockers: bool,
 ) -> (UpdateItem, bool) {
     let new_sha = non_empty(&pr.head_ref_oid);
     let sha_changed = match (existing.head_sha.as_deref(), new_sha) {
@@ -2430,13 +2674,17 @@ fn build_pr_update_patch(
     if existing.is_draft != pr.is_draft {
         patch.is_draft = Some(pr.is_draft);
     }
+    let is_fork = pr.is_cross_repository != Some(false);
+    if existing.is_fork != is_fork {
+        patch.is_fork = Some(is_fork);
+    }
 
     if pr.is_merged() {
-        patch.status = status_after_pr(existing, ItemStatus::Merged);
+        patch.status = status_after_pr(existing, ItemStatus::Merged, has_open_blockers);
         return (patch, false);
     }
     if pr.is_closed_unmerged() {
-        patch.status = status_after_pr(existing, ItemStatus::Closed);
+        patch.status = status_after_pr(existing, ItemStatus::Closed, has_open_blockers);
         return (patch, false);
     }
 
@@ -2460,6 +2708,10 @@ fn build_pr_update_patch(
     }
 
     (patch, reopened)
+}
+
+fn defang_mentions(text: &str) -> String {
+    text.replace('@', "@\u{200B}")
 }
 
 fn non_empty(value: &str) -> Option<&str> {
@@ -2519,6 +2771,7 @@ fn has_update(patch: &UpdateItem) -> bool {
         || patch.head_sha.is_some()
         || patch.checks_status.is_some()
         || patch.is_draft.is_some()
+        || patch.is_fork.is_some()
         || patch.has_conflicts.is_some()
         || patch.parent_id.is_some()
         || patch.clear_parent

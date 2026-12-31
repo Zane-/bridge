@@ -50,6 +50,7 @@ fn task_input(project: &str, title: &str, status: Option<ItemStatus>) -> CreateI
         head_sha: None,
         checks_status: None,
         is_draft: false,
+        is_fork: false,
         parent_id: None,
         blocked_by: Vec::new(),
         acceptance_criteria: Vec::new(),
@@ -711,4 +712,64 @@ async fn file_backed_sqlite_persists_across_reopen() {
     assert_eq!(project.goal, "Coordinate agents");
     assert_eq!(project.conventions, "Rust 2024");
     assert_eq!(project.discord_channel_id.as_deref(), Some("999888777"));
+}
+
+#[tokio::test]
+async fn work_item_is_fork_persists_on_create_update_and_pr_change() {
+    let store = SqliteStore::open_in_memory().expect("open store");
+    let mut input = task_input("demo", "Fork PR", Some(ItemStatus::InReview));
+    input.kind = ItemKind::Pr;
+    input.pr_number = Some(42);
+    input.is_fork = true;
+    input.from_github_sync = true;
+
+    let created = store.create_item(input).await.expect("create fork item");
+    assert!(created.is_fork);
+
+    let fetched = store
+        .get_item(&created.id)
+        .await
+        .expect("get item")
+        .expect("item exists");
+    assert!(fetched.is_fork);
+
+    let cleared = store
+        .update_item(
+            &created.id,
+            UpdateItem {
+                is_fork: Some(false),
+                from_github_sync: true,
+                ..Default::default()
+            },
+        )
+        .await
+        .expect("update is_fork false");
+    assert!(!cleared.is_fork);
+
+    let marked_fork = store
+        .update_item(
+            &created.id,
+            UpdateItem {
+                is_fork: Some(true),
+                from_github_sync: true,
+                ..Default::default()
+            },
+        )
+        .await
+        .expect("update is_fork true");
+    assert!(marked_fork.is_fork);
+
+    // Changing pr_number without supplying is_fork resets stale fork provenance.
+    let reassigned = store
+        .update_item(
+            &created.id,
+            UpdateItem {
+                pr_number: Some(43),
+                from_github_sync: true,
+                ..Default::default()
+            },
+        )
+        .await
+        .expect("reassign pr_number");
+    assert!(!reassigned.is_fork);
 }

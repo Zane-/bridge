@@ -27,6 +27,7 @@ pub mod review_summary;
 pub mod routes;
 pub mod skills;
 pub mod snippets;
+pub mod stall_watchdog;
 pub mod state;
 pub mod task_sync;
 pub mod telemetry;

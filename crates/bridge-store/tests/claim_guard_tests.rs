@@ -47,6 +47,7 @@ async fn item(store: &SqliteStore, parent: Option<&str>, pr: Option<u64>) -> Wor
             head_sha: None,
             checks_status: None,
             is_draft: false,
+            is_fork: false,
             parent_id: parent.map(ToString::to_string),
             blocked_by: Vec::new(),
             acceptance_criteria: Vec::new(),

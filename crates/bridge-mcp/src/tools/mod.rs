@@ -24,7 +24,9 @@ use serde_json::Value;
 use tracing::debug;
 
 use crate::access::tool_access;
-use crate::member::{ITEM_GITHUB_FIELDS, MemberScope, authorize_held_turn, authorize_member};
+use crate::member::{
+    ITEM_GITHUB_FIELDS, MILESTONE_ADMIN_FIELDS, MemberScope, authorize_held_turn, authorize_member,
+};
 use crate::protocol::{ERR_INVALID_PARAMS, ToolCallResult};
 use crate::state::{McpCaller, McpState};
 
@@ -525,8 +527,13 @@ async fn authorize_member_tool(
     arguments: Option<&Value>,
 ) -> Result<(), BridgeError> {
     let fields = tool_fields(name, arguments)?;
+    let is_milestone_update = name == "bridge_milestone_upsert"
+        && fields.iter().any(|(key, value)| {
+            key == "milestone_id" && value.as_str().is_some_and(|id| !id.trim().is_empty())
+        });
     let locked = match name {
         "bridge_item_create" | "bridge_item_update" => ITEM_GITHUB_FIELDS,
+        "bridge_milestone_upsert" if is_milestone_update => MILESTONE_ADMIN_FIELDS,
         _ => &[],
     };
     authorize_member(

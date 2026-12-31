@@ -76,6 +76,10 @@ pub const ITEM_GITHUB_FIELDS: &[&str] = &[
     "pr_url",
 ];
 
+/// Milestone fields that start autonomous work queue handouts and stall wakeups. Only the hub
+/// owner may set or change them.
+pub const MILESTONE_ADMIN_FIELDS: &[&str] = &["auto_drive"];
+
 /// Keys that name who is acting. A member may only name themselves.
 const ACTOR_KEYS: &[&str] = &[
     "agent_id",
@@ -99,6 +103,8 @@ const CLOSED_TEXT_KEYS: &[&str] = &[
 
 /// Switches a member must leave unset or false.
 const CLOSED_SWITCHES: &[&str] = &[
+    // Starts autonomous work queue handouts and stall wakeups for a milestone.
+    "auto_drive",
     // Hides the item from later edits, as a mirrored external task does.
     "external_readonly",
     // Takes over a claim or lock that someone else holds.
@@ -231,13 +237,13 @@ fn check_values(
         } else if key == "source" {
             // `web` is the app's message source; `hypothesis` is unmeasured goal evidence.
             names(value, &["web", "hypothesis"])
+        } else if locked.contains(&key) {
+            // Null only: a blank or false value would still overwrite what is stored.
+            value.is_null()
         } else if CLOSED_TEXT_KEYS.contains(&key) {
             is_blank(value)
         } else if CLOSED_SWITCHES.contains(&key) {
             is_unset(value)
-        } else if locked.contains(&key) {
-            // Null only: a blank or false value would still overwrite what is stored.
-            value.is_null()
         } else {
             true
         };

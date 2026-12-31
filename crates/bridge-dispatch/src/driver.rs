@@ -737,6 +737,7 @@ pub fn build_agy_worktree_edit_settings_json_with_toolchains(
         "command(git diff)".to_string(),
         "command(git rev-parse)".to_string(),
         "command(git merge-base)".to_string(),
+        "command(git merge-tree)".to_string(),
         "command(git branch)".to_string(),
         "command(git worktree list)".to_string(),
         "command(git grep)".to_string(),

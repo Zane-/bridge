@@ -26,6 +26,7 @@ mod repos;
 mod runs;
 mod search;
 mod skills;
+mod stalled;
 mod subagents;
 mod task_sync;
 mod telemetry;
@@ -67,6 +68,7 @@ pub fn api_router() -> Router<AppState> {
         .merge(runs::routes())
         .merge(subagents::routes())
         .merge(milestones::routes())
+        .merge(stalled::routes())
         .merge(calls::routes())
         .merge(proposals::routes())
         .merge(members::routes())

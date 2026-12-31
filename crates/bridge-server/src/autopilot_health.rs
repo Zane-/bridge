@@ -335,18 +335,24 @@ fn parse_bridge_branch_owner(branch: &str) -> Option<&str> {
     Some(owner)
 }
 
-/// Returns `true` when `handle` is a safe single-agent mention target (non-empty, free of
-/// whitespace/`@`/control characters, and not a broadcast/placeholder handle such as `"all"`,
-/// `"github"`, or `"bridge"`).
+const MAX_MENTION_HANDLE_LEN: usize = 64;
+
+/// Returns `true` when `handle` matches [`bridge_core::extract_mentions`]'s exact handle grammar
+/// (non-empty, max length 64, starts with ASCII alphanumeric, all chars `[A-Za-z0-9_-]`) and is
+/// not a broadcast or placeholder handle (`"all"`, `"github"`, or `"bridge"`).
 pub(crate) fn is_valid_mention_handle(handle: &str) -> bool {
     let trimmed = handle.trim();
-    if trimmed.is_empty() {
+    if trimmed.is_empty() || trimmed.len() > MAX_MENTION_HANDLE_LEN {
         return false;
     }
-    if trimmed
-        .chars()
-        .any(|c| c.is_whitespace() || c == '@' || c.is_control())
-    {
+    let mut chars = trimmed.chars();
+    let Some(first) = chars.next() else {
+        return false;
+    };
+    if !first.is_ascii_alphanumeric() {
+        return false;
+    }
+    if !chars.all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-') {
         return false;
     }
     let lower = trimmed.to_ascii_lowercase();
@@ -492,6 +498,7 @@ mod tests {
             head_sha: None,
             checks_status: None,
             is_draft: false,
+            is_fork: false,
             has_conflicts: None,
             parent_id: None,
             blocked_by: Vec::new(),
@@ -530,6 +537,13 @@ mod tests {
             ("user@host", None),
             ("github", Some("bridge/bad@handle/slug")),
             ("github", Some("bridge/two words/slug")),
+            ("all[bot]", None),
+            ("all.x", None),
+            ("agent.name", None),
+            ("-leading", None),
+            ("github", Some("bridge/all.x/slug")),
+            ("github", Some("bridge/all[bot]/slug")),
+            ("github", Some("bridge/-leading/slug")),
         ] {
             let item = sample_item(author, branch);
             assert_eq!(
@@ -544,5 +558,38 @@ mod tests {
             resolve_item_author_handle(&agents, &valid).as_deref(),
             Some("neon-mac")
         );
+    }
+
+    #[test]
+    fn is_valid_mention_handle_enforces_strict_ascii_handle_grammar() {
+        for accepted in ["neon-mac", "opus_mac", "a", "agent123", &"a".repeat(64)] {
+            assert!(
+                is_valid_mention_handle(accepted),
+                "expected handle {accepted:?} to be accepted"
+            );
+        }
+
+        for rejected in [
+            "",
+            "   ",
+            "all",
+            "ALL",
+            "github",
+            "bridge",
+            "all[bot]",
+            "all.x",
+            "agent.name",
+            "-leading",
+            "_leading",
+            "neon/mac",
+            "agent:1",
+            "café",
+            &"a".repeat(65),
+        ] {
+            assert!(
+                !is_valid_mention_handle(rejected),
+                "expected handle {rejected:?} to be rejected"
+            );
+        }
     }
 }

@@ -1582,4 +1582,33 @@ Fixed commit 49c2530f8a1234567890abcdef1234567890abcd
             None
         );
     }
+
+    #[test]
+    fn closing_item_refs_ignore_bare_ids_and_non_closing_references() {
+        let non_closing = "\
+b29202c7
+Task: 1a78a2a5
+Parent: 09b04de0
+Item: 77d682cd-d9af-47a9-89b0-f0aa5f1f0b78
+Part of item 11111111 and related to 22222222.
+See bridge://item/33333333 for context.
+Ref: 44444444
+";
+        assert_eq!(extract_closing_item_refs(non_closing), Vec::<String>::new());
+
+        let explicit = "\
+Closes a1b2c3d4
+Fixes e5f60718
+Resolves 77d682cd-d9af-47a9-89b0-f0aa5f1f0b78
+Also mentions 99999999 in prose.
+";
+        assert_eq!(
+            extract_closing_item_refs(explicit),
+            vec![
+                "a1b2c3d4".to_string(),
+                "e5f60718".to_string(),
+                "77d682cd-d9af-47a9-89b0-f0aa5f1f0b78".to_string(),
+            ]
+        );
+    }
 }

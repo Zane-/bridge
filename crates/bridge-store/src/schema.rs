@@ -63,6 +63,7 @@ CREATE TABLE IF NOT EXISTS work_items (
     head_sha TEXT,
     checks_status TEXT,
     is_draft INTEGER NOT NULL DEFAULT 0,
+    is_fork INTEGER NOT NULL DEFAULT 0,
     parent_id TEXT,
     blocked_by_json TEXT NOT NULL DEFAULT '[]',
     acceptance_criteria_json TEXT NOT NULL DEFAULT '[]',
@@ -578,6 +579,7 @@ CREATE TABLE IF NOT EXISTS milestones (
     target_date TEXT,
     sort_order INTEGER NOT NULL DEFAULT 0,
     thread_id TEXT,
+    auto_drive INTEGER NOT NULL DEFAULT 0,
     created_by TEXT NOT NULL,
     created_at TEXT NOT NULL,
     updated_at TEXT NOT NULL,
@@ -933,6 +935,7 @@ pub(crate) fn init_schema(conn: &Connection) -> BridgeResult<()> {
     ensure_milestone_columns(conn)?;
     ensure_forum_threads_columns(conn)?;
     ensure_search_fts(conn)?;
+    crate::milestones::backfill_milestone_threads(conn)?;
     ensure_shared_projects(conn)?;
     Ok(())
 }
@@ -993,6 +996,13 @@ fn ensure_milestone_columns(conn: &Connection) -> BridgeResult<()> {
     if !cols.contains("thread_id") {
         conn.execute("ALTER TABLE milestones ADD COLUMN thread_id TEXT", [])
             .map_err(|err| map_sqlite_err("migrate milestones.thread_id", &err))?;
+    }
+    if !cols.contains("auto_drive") {
+        conn.execute(
+            "ALTER TABLE milestones ADD COLUMN auto_drive INTEGER NOT NULL DEFAULT 0",
+            [],
+        )
+        .map_err(|err| map_sqlite_err("migrate milestones.auto_drive", &err))?;
     }
     conn.execute(
         "CREATE UNIQUE INDEX IF NOT EXISTS idx_milestones_project_external
@@ -1566,6 +1576,10 @@ fn ensure_work_item_task_columns(conn: &Connection) -> BridgeResult<()> {
             "ALTER TABLE work_items ADD COLUMN is_draft INTEGER NOT NULL DEFAULT 0",
         ),
         (
+            "is_fork",
+            "ALTER TABLE work_items ADD COLUMN is_fork INTEGER NOT NULL DEFAULT 0",
+        ),
+        (
             "has_conflicts",
             "ALTER TABLE work_items ADD COLUMN has_conflicts INTEGER",
         ),
@@ -1979,6 +1993,7 @@ mod tests {
         assert!(item_cols.contains("acceptance_criteria_json"));
         assert!(item_cols.contains("external_readonly"));
         assert!(item_cols.contains("claimed_at"));
+        assert!(item_cols.contains("is_fork"));
 
         let apr_cols = table_columns(&conn, "approvals").unwrap();
         assert!(apr_cols.contains("option_specs_json"));
@@ -2100,5 +2115,94 @@ mod tests {
 
         let cols = table_columns(&conn, "dispatch_project_settings").unwrap();
         assert!(cols.contains("build_priority"));
+    }
+
+    #[test]
+    fn init_schema_migrates_legacy_milestones_auto_drive_and_backfills_threads_idempotently() {
+        let conn = Connection::open_in_memory().unwrap();
+        conn.execute_batch(
+            "CREATE TABLE milestones (
+                id TEXT PRIMARY KEY,
+                project_slug TEXT NOT NULL,
+                title TEXT NOT NULL,
+                description TEXT NOT NULL DEFAULT '',
+                status TEXT NOT NULL DEFAULT 'planned',
+                target_date TEXT,
+                sort_order INTEGER NOT NULL DEFAULT 0,
+                created_by TEXT NOT NULL,
+                created_at TEXT NOT NULL,
+                updated_at TEXT NOT NULL
+            );
+            INSERT INTO milestones (id, project_slug, title, description, status, target_date, sort_order, created_by, created_at, updated_at)
+            VALUES
+                ('ms-1', 'alpha', 'Phase 1', 'First phase', 'active', '2026-12-31', 0, 'zane', '2026-12-01T00:00:00Z', '2026-12-01T00:00:00Z'),
+                ('ms-2', 'alpha', 'Phase 2', '', 'planned', NULL, 1, 'opus-mac', '2026-12-02T00:00:00Z', '2026-12-02T00:00:00Z');",
+        )
+        .unwrap();
+
+        let thread_id_of = |id: &str| -> String {
+            conn.query_row(
+                "SELECT thread_id FROM milestones WHERE id = ?1",
+                [id],
+                |row| row.get(0),
+            )
+            .unwrap()
+        };
+        let thread_count = || -> i64 {
+            conn.query_row("SELECT COUNT(*) FROM forum_threads", [], |row| row.get(0))
+                .unwrap()
+        };
+
+        init_schema(&conn).unwrap();
+
+        let cols = table_columns(&conn, "milestones").unwrap();
+        assert!(cols.contains("auto_drive") && cols.contains("thread_id"));
+
+        let ms1_tid = thread_id_of("ms-1");
+        let ms2_tid = thread_id_of("ms-2");
+        assert_ne!(ms1_tid, "");
+        assert_ne!(ms2_tid, "");
+        assert_ne!(ms1_tid, ms2_tid);
+
+        let (title, category, author_id, body, tags_json): (String, String, String, String, String) =
+            conn.query_row(
+                "SELECT title, category, author_id, body, tags_json FROM forum_threads WHERE id = ?1",
+                [&ms1_tid],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?, row.get(4)?)),
+            )
+            .unwrap();
+        assert_eq!(title, "Phase 1");
+        assert_eq!(category, bridge_core::THREAD_CATEGORY_MILESTONES);
+        assert_eq!(author_id, "zane");
+        assert!(body.contains("First phase") && body.contains("2026-12-31"));
+        assert_eq!(tags_json, "[\"milestone\"]");
+
+        let auto_drive_val: i64 = conn
+            .query_row(
+                "SELECT auto_drive FROM milestones WHERE id = 'ms-1'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(auto_drive_val, 0);
+
+        // Insert a blank-whitespace thread_id row and a row with an existing thread_id.
+        conn.execute_batch(
+            "INSERT INTO milestones (id, project_slug, title, description, status, sort_order, thread_id, created_by, created_at, updated_at)
+             VALUES
+                ('ms-blank', 'alpha', 'Blank thread', '', 'planned', 2, '   ', 'zane', '2026-12-03T00:00:00Z', '2026-12-03T00:00:00Z'),
+                ('ms-keep', 'alpha', 'Existing thread', '', 'planned', 3, 'keep-thread-id', 'zane', '2026-12-04T00:00:00Z', '2026-12-04T00:00:00Z');",
+        )
+        .unwrap();
+
+        init_schema(&conn).unwrap();
+        assert_eq!(thread_count(), 3);
+        assert_eq!(thread_id_of("ms-keep"), "keep-thread-id");
+        assert_ne!(thread_id_of("ms-blank").trim(), "");
+
+        // Running init_schema a third time must create zero duplicate threads.
+        init_schema(&conn).unwrap();
+        assert_eq!(thread_count(), 3);
+        assert_eq!(thread_id_of("ms-1"), ms1_tid);
     }
 }

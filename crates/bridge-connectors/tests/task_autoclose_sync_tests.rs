@@ -6,7 +6,10 @@
 mod common;
 
 use bridge_connectors::{CommandOutput, GitHubBridge};
-use bridge_core::{BridgeStore, CreateItem, ItemKind, ItemStatus, Priority};
+use bridge_core::{
+    AcceptanceCriterion, BridgeStore, ClaimItem, CreateItem, ItemKind, ItemStatus, MessageSource,
+    Priority, ReadMessagesFilter, SYSTEM_AUTHOR_ID, UpdateItem,
+};
 use common::InMemoryStore;
 use common::fake_runner::FakeCommandRunner;
 
@@ -44,6 +47,7 @@ fn task_item(
         head_sha: None,
         checks_status: None,
         is_draft: false,
+        is_fork: false,
         parent_id,
         blocked_by: Vec::new(),
         acceptance_criteria: Vec::new(),
@@ -260,4 +264,484 @@ async fn importing_github_reviews_leaves_a_mirrored_task_where_its_pr_put_it() {
         .unwrap();
     assert_eq!(report.reviews_imported, 1);
     assert_status(&store, &task.id, ItemStatus::InProgress).await;
+}
+
+fn ac(id: &str, text: &str, done: bool) -> AcceptanceCriterion {
+    AcceptanceCriterion {
+        id: id.to_string(),
+        text: text.to_string(),
+        done,
+        proof: None,
+    }
+}
+
+async fn item_notes(store: &InMemoryStore, item_id: &str) -> Vec<bridge_core::Message> {
+    store
+        .read_messages(ReadMessagesFilter {
+            project_slug: Some("bridge".to_string()),
+            channel: Some(format!("item:{item_id}")),
+            ..Default::default()
+        })
+        .await
+        .unwrap()
+}
+
+fn merged_pr_json(number: u64, body: &str) -> String {
+    serde_json::json!({
+        "number": number,
+        "title": "Partial delivery PR",
+        "url": format!("https://github.com/org/bridge/pull/{number}"),
+        "headRefName": "bridge/neon-mac/partial",
+        "headRefOid": "dddddddddddddddddddddddddddddddddddddddd",
+        "isDraft": false,
+        "body": body,
+        "state": "MERGED",
+        "mergedAt": "2026-12-30T12:00:00Z",
+        "statusCheckRollup": []
+    })
+    .to_string()
+}
+
+async fn make_ac_task(
+    store: &InMemoryStore,
+    title: &str,
+    status: ItemStatus,
+    blocked_by: Vec<String>,
+    acs: Vec<AcceptanceCriterion>,
+) -> bridge_core::WorkItem {
+    let mut input = task_item(title, status, None, None);
+    input.blocked_by = blocked_by;
+    input.acceptance_criteria = acs;
+    store.create_item(input).await.unwrap()
+}
+
+async fn claim_by_neon(store: &InMemoryStore, item_id: &str) {
+    store
+        .claim_item(ClaimItem {
+            item_id: item_id.to_string(),
+            agent_id: "neon-mac".to_string(),
+            lease_secs: Some(600),
+            note: None,
+            force: false,
+        })
+        .await
+        .unwrap();
+}
+
+#[tokio::test]
+async fn close_referenced_tasks_on_merge_keeps_unchecked_acs_open_and_dedupes_defanged_note() {
+    let store = InMemoryStore::new();
+    let open_ac = |text: &str| vec![ac("ac-1", text, false)];
+    let closed_blocker = make_ac_task(&store, "Done", ItemStatus::Merged, vec![], vec![]).await;
+    let open_blocker = make_ac_task(&store, "Open", ItemStatus::InProgress, vec![], vec![]).await;
+
+    let claimed_task = make_ac_task(
+        &store,
+        "Claimed task",
+        ItemStatus::InReview,
+        vec![],
+        vec![
+            ac("ac-1", "Core logic merged", true),
+            ac(
+                "ac-2",
+                "Verify with @opus-mac and @all before closing",
+                false,
+            ),
+        ],
+    )
+    .await;
+    claim_by_neon(&store, &claimed_task.id).await;
+    let blocked_clear = make_ac_task(
+        &store,
+        "Blocked clear",
+        ItemStatus::Blocked,
+        vec![closed_blocker.id],
+        open_ac("Finish follow-up docs"),
+    )
+    .await;
+    let blocked_open = make_ac_task(
+        &store,
+        "Blocked open",
+        ItemStatus::Blocked,
+        vec![open_blocker.id],
+        open_ac("Still blocked AC"),
+    )
+    .await;
+    let all_done = make_ac_task(
+        &store,
+        "All done",
+        ItemStatus::InProgress,
+        vec![],
+        vec![ac("ac-1", "Verified", true)],
+    )
+    .await;
+    let empty_ac = make_ac_task(&store, "No ACs", ItemStatus::InProgress, vec![], vec![]).await;
+
+    let targets = [
+        (&claimed_task.id, ItemStatus::InProgress),
+        (&blocked_clear.id, ItemStatus::Ready),
+        (&blocked_open.id, ItemStatus::Blocked),
+        (&all_done.id, ItemStatus::Merged),
+        (&empty_ac.id, ItemStatus::Merged),
+    ];
+    let refs: Vec<&str> = targets.iter().map(|(id, _)| &id[..8]).collect();
+    let pr_json = merged_pr_json(88, &format!("Closes {}", refs.join(", ")));
+    let gh = GitHubBridge::new(
+        store.clone(),
+        FakeCommandRunner::new(vec![Ok(ok_out(pr_json.clone())), Ok(ok_out(pr_json))]),
+    );
+
+    let report = gh
+        .sync_open_prs("bridge", "org/bridge", Some(&[88]))
+        .await
+        .unwrap();
+    assert_eq!(report.auto_completed_tasks, 2);
+    for (id, expected) in targets {
+        assert_status(&store, id, expected).await;
+    }
+
+    let msgs = item_notes(&store, &claimed_task.id).await;
+    assert_eq!(msgs.len(), 1);
+    assert_eq!(
+        (msgs[0].author_id.as_str(), msgs[0].source),
+        (SYSTEM_AUTHOR_ID, MessageSource::System)
+    );
+    assert_eq!(
+        msgs[0].external_ref.as_deref(),
+        Some(format!("ac-open-on-merge:{}:pr:88", claimed_task.id).as_str())
+    );
+    assert_eq!(msgs[0].mentions, Vec::<String>::new());
+    assert!(
+        msgs[0].body.contains("[Open ACs Remaining]")
+            && !msgs[0].body.contains("Core logic merged")
+    );
+    assert!(msgs[0].body.contains("@\u{200B}opus-mac") && msgs[0].body.contains("@\u{200B}all"));
+
+    gh.sync_open_prs("bridge", "org/bridge", Some(&[88]))
+        .await
+        .unwrap();
+    assert_eq!(item_notes(&store, &claimed_task.id).await.len(), 1);
+}
+
+#[tokio::test]
+async fn close_referenced_tasks_on_merge_keeps_claimed_blocked_and_resets_unclaimed_reviewing() {
+    let store = InMemoryStore::new();
+    let open_ac = |text: &str| vec![ac("ac-1", text, false)];
+    let open_blocker = make_ac_task(&store, "Open", ItemStatus::InProgress, vec![], vec![]).await;
+
+    let claimed_blocked = make_ac_task(
+        &store,
+        "Claimed blocked open",
+        ItemStatus::Blocked,
+        vec![open_blocker.id],
+        open_ac("Still blocked while claimed"),
+    )
+    .await;
+    claim_by_neon(&store, &claimed_blocked.id).await;
+
+    let unclaimed_in_review = make_ac_task(
+        &store,
+        "Unclaimed reviewing",
+        ItemStatus::InReview,
+        vec![],
+        open_ac("Pending QA"),
+    )
+    .await;
+    let unclaimed_approved = make_ac_task(
+        &store,
+        "Unclaimed approved",
+        ItemStatus::Approved,
+        vec![],
+        open_ac("Pending deploy"),
+    )
+    .await;
+    let unclaimed_changes_req = make_ac_task(
+        &store,
+        "Unclaimed changes requested",
+        ItemStatus::ChangesRequested,
+        vec![],
+        open_ac("Follow-up polish"),
+    )
+    .await;
+
+    let targets = [
+        (&claimed_blocked.id, ItemStatus::Blocked),
+        (&unclaimed_in_review.id, ItemStatus::Ready),
+        (&unclaimed_approved.id, ItemStatus::Ready),
+        (&unclaimed_changes_req.id, ItemStatus::Ready),
+    ];
+    let refs: Vec<&str> = targets.iter().map(|(id, _)| &id[..8]).collect();
+    let pr_json = merged_pr_json(89, &format!("Closes {}", refs.join(", ")));
+    let gh = GitHubBridge::new(
+        store.clone(),
+        FakeCommandRunner::new(vec![Ok(ok_out(pr_json))]),
+    );
+
+    let report = gh
+        .sync_open_prs("bridge", "org/bridge", Some(&[89]))
+        .await
+        .unwrap();
+    assert_eq!(report.auto_completed_tasks, 0);
+    for (id, expected) in targets {
+        assert_status(&store, id, expected).await;
+        assert_eq!(item_notes(&store, id).await.len(), 1);
+    }
+}
+
+#[tokio::test]
+async fn reconcile_parent_completions_keeps_parent_with_unchecked_acs_open_and_closes_when_done() {
+    let store = InMemoryStore::new();
+    let mut parent_input = task_item("Parent with open ACs", ItemStatus::InProgress, None, None);
+    parent_input.acceptance_criteria = vec![ac("ac-1", "Confirm rollout with @neon-mac", false)];
+    let parent = store.create_item(parent_input).await.unwrap();
+    let _child = store
+        .create_item(task_item(
+            "Merged child PR #91",
+            ItemStatus::Merged,
+            Some(91),
+            Some(parent.id.clone()),
+        ))
+        .await
+        .unwrap();
+
+    let runner = FakeCommandRunner::new(vec![
+        Ok(ok_out("[]".to_string())),
+        Ok(ok_out("[]".to_string())),
+        Ok(ok_out("[]".to_string())),
+    ]);
+    let gh = GitHubBridge::new(store.clone(), runner);
+
+    // First sync: parent has unchecked AC -> stays open and gets one `[Open ACs Remaining]` note.
+    let report1 = gh
+        .sync_open_prs("bridge", "org/bridge", None)
+        .await
+        .unwrap();
+    assert_eq!(report1.auto_completed_tasks, 0);
+    assert_status(&store, &parent.id, ItemStatus::InProgress).await;
+
+    let msgs1 = item_notes(&store, &parent.id).await;
+    assert_eq!(msgs1.len(), 1);
+    assert_eq!(msgs1[0].author_id, SYSTEM_AUTHOR_ID);
+    assert_eq!(msgs1[0].source, MessageSource::System);
+    assert_eq!(
+        msgs1[0].external_ref.as_deref(),
+        Some(format!("ac-open-on-merge:{}:children", parent.id).as_str())
+    );
+    assert_eq!(msgs1[0].mentions, Vec::<String>::new());
+    assert!(msgs1[0].body.contains("[Open ACs Remaining]"));
+    assert!(msgs1[0].body.contains("@\u{200B}neon-mac"));
+
+    // Second sync: still open and still only ONE note (deduped).
+    let report2 = gh
+        .sync_open_prs("bridge", "org/bridge", None)
+        .await
+        .unwrap();
+    assert_eq!(report2.auto_completed_tasks, 0);
+    assert_status(&store, &parent.id, ItemStatus::InProgress).await;
+    assert_eq!(item_notes(&store, &parent.id).await.len(), 1);
+
+    // Check off the AC -> third sync auto-completes the parent cleanly!
+    store
+        .update_item(
+            &parent.id,
+            UpdateItem {
+                acceptance_criteria: Some(vec![ac("ac-1", "Confirm rollout with @neon-mac", true)]),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    let report3 = gh
+        .sync_open_prs("bridge", "org/bridge", None)
+        .await
+        .unwrap();
+    assert_eq!(report3.auto_completed_tasks, 1);
+    assert_status(&store, &parent.id, ItemStatus::Merged).await;
+}
+
+#[tokio::test]
+async fn direct_pr_task_with_unchecked_acs_stays_open_on_upsert_pr_merge_and_dedupes_note() {
+    let store = InMemoryStore::new();
+    let open_blocker =
+        make_ac_task(&store, "Blocker", ItemStatus::InProgress, vec![], vec![]).await;
+
+    let mut claimed_input = task_item("Direct claimed task", ItemStatus::InReview, Some(101), None);
+    claimed_input.acceptance_criteria = vec![
+        ac("ac-1", "Code merged", true),
+        ac("ac-2", "Verify telemetry with @opus-mac", false),
+    ];
+    let claimed_task = store.create_item(claimed_input).await.unwrap();
+    store
+        .claim_item(ClaimItem {
+            item_id: claimed_task.id.clone(),
+            agent_id: "neon-mac".to_string(),
+            lease_secs: Some(600),
+            note: None,
+            force: false,
+        })
+        .await
+        .unwrap();
+
+    let mut unclaimed_input = task_item(
+        "Direct unclaimed task",
+        ItemStatus::InReview,
+        Some(102),
+        None,
+    );
+    unclaimed_input.acceptance_criteria = vec![ac("ac-1", "Run manual QA", false)];
+    let unclaimed_task = store.create_item(unclaimed_input).await.unwrap();
+
+    let mut blocked_input = task_item("Direct blocked task", ItemStatus::InReview, Some(103), None);
+    blocked_input.blocked_by = vec![open_blocker.id];
+    blocked_input.acceptance_criteria = vec![ac("ac-1", "Wait for blocker", false)];
+    let blocked_task = store.create_item(blocked_input).await.unwrap();
+    store
+        .claim_item(ClaimItem {
+            item_id: blocked_task.id.clone(),
+            agent_id: "neon-mac".to_string(),
+            lease_secs: Some(600),
+            note: None,
+            force: false,
+        })
+        .await
+        .unwrap();
+
+    let pr101 = merged_pr_json(101, "Direct PR for claimed task");
+    let pr102 = merged_pr_json(102, "Direct PR for unclaimed task");
+    let pr103 = merged_pr_json(103, "Direct PR for blocked task");
+    let runner = FakeCommandRunner::new(vec![
+        Ok(ok_out(pr101.clone())),
+        Ok(ok_out(pr102)),
+        Ok(ok_out(pr103)),
+        Ok(ok_out(pr101)),
+    ]);
+    let gh = GitHubBridge::new(store.clone(), runner);
+
+    let report = gh
+        .sync_open_prs("bridge", "org/bridge", Some(&[101, 102, 103]))
+        .await
+        .unwrap();
+    assert_eq!(report.merged, 0);
+    assert_status(&store, &claimed_task.id, ItemStatus::InProgress).await;
+    assert_status(&store, &unclaimed_task.id, ItemStatus::Ready).await;
+    assert_status(&store, &blocked_task.id, ItemStatus::Blocked).await;
+
+    let notes = item_notes(&store, &claimed_task.id).await;
+    assert_eq!(notes.len(), 1);
+    assert_eq!(
+        notes[0].external_ref.as_deref(),
+        Some(format!("ac-open-on-merge:{}:pr:101", claimed_task.id).as_str())
+    );
+    assert!(notes[0].body.contains("[Open ACs Remaining]"));
+    assert!(notes[0].body.contains("@\u{200B}opus-mac"));
+    assert_eq!(item_notes(&store, &unclaimed_task.id).await.len(), 1);
+    assert_eq!(item_notes(&store, &blocked_task.id).await.len(), 1);
+
+    // Re-syncing PR #101 must keep it InProgress and NOT duplicate the note.
+    gh.sync_open_prs("bridge", "org/bridge", Some(&[101]))
+        .await
+        .unwrap();
+    assert_status(&store, &claimed_task.id, ItemStatus::InProgress).await;
+    assert_eq!(item_notes(&store, &claimed_task.id).await.len(), 1);
+}
+
+#[tokio::test]
+async fn reconcile_closed_prs_keeps_direct_pr_task_with_unchecked_acs_open_without_looping() {
+    let store = InMemoryStore::new();
+    let mut claimed_input = task_item(
+        "Direct reconcile task",
+        ItemStatus::InReview,
+        Some(111),
+        None,
+    );
+    claimed_input.acceptance_criteria = vec![ac("ac-1", "Confirm migration", false)];
+    let claimed_task = store.create_item(claimed_input).await.unwrap();
+    store
+        .claim_item(ClaimItem {
+            item_id: claimed_task.id.clone(),
+            agent_id: "neon-mac".to_string(),
+            lease_secs: Some(600),
+            note: None,
+            force: false,
+        })
+        .await
+        .unwrap();
+
+    let mut unclaimed_input = task_item(
+        "Direct reconcile unclaimed",
+        ItemStatus::Approved,
+        Some(112),
+        None,
+    );
+    unclaimed_input.acceptance_criteria = vec![ac("ac-1", "Update changelog", false)];
+    let unclaimed_task = store.create_item(unclaimed_input).await.unwrap();
+
+    let merged_list = serde_json::json!([
+        {
+            "number": 111,
+            "mergedAt": "2026-12-30T12:00:00Z",
+            "headRefOid": "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee"
+        },
+        {
+            "number": 112,
+            "mergedAt": "2026-12-30T12:05:00Z",
+            "headRefOid": "ffffffffffffffffffffffffffffffffffffffff"
+        }
+    ])
+    .to_string();
+
+    // Sync 1: open list `[]` + merged list (reconciles 111 & 112 -> InProgress & Ready + notes).
+    // Sync 2: open list `[]` ONLY — both already reconciled, so NO merged-list gh call!
+    // Sync 3 (after checking off 111's AC): open list `[]` + merged list -> transitions 111 to Merged!
+    let runner = FakeCommandRunner::new(vec![
+        Ok(ok_out("[]".to_string())),
+        Ok(ok_out(merged_list.clone())),
+        Ok(ok_out("[]".to_string())),
+        Ok(ok_out("[]".to_string())),
+        Ok(ok_out(merged_list)),
+    ]);
+    let gh = GitHubBridge::new(store.clone(), runner.clone());
+
+    let report1 = gh
+        .sync_open_prs("bridge", "org/bridge", None)
+        .await
+        .unwrap();
+    assert_eq!(report1.merged, 0);
+    assert_eq!(report1.updated, 2);
+    assert_status(&store, &claimed_task.id, ItemStatus::InProgress).await;
+    assert_status(&store, &unclaimed_task.id, ItemStatus::Ready).await;
+    assert_eq!(item_notes(&store, &claimed_task.id).await.len(), 1);
+    assert_eq!(item_notes(&store, &unclaimed_task.id).await.len(), 1);
+
+    let calls_after_sync1 = runner.calls().len();
+    assert_eq!(calls_after_sync1, 2);
+
+    // Second sync must skip both reconciled tasks without issuing any extra merged-PR gh lookup.
+    let report2 = gh
+        .sync_open_prs("bridge", "org/bridge", None)
+        .await
+        .unwrap();
+    assert_eq!((report2.merged, report2.updated), (0, 0));
+    assert_eq!(runner.calls().len(), calls_after_sync1 + 1);
+    assert_eq!(item_notes(&store, &claimed_task.id).await.len(), 1);
+    assert_eq!(item_notes(&store, &unclaimed_task.id).await.len(), 1);
+
+    // Once ACs on task #111 are checked off, the next sync reconciles it to Merged.
+    store
+        .update_item(
+            &claimed_task.id,
+            UpdateItem {
+                acceptance_criteria: Some(vec![ac("ac-1", "Confirm migration", true)]),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    let report3 = gh
+        .sync_open_prs("bridge", "org/bridge", None)
+        .await
+        .unwrap();
+    assert_eq!(report3.merged, 1);
+    assert_status(&store, &claimed_task.id, ItemStatus::Merged).await;
+    assert_status(&store, &unclaimed_task.id, ItemStatus::Ready).await;
 }

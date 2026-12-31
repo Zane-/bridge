@@ -298,6 +298,14 @@ pub(super) async fn run_serve(args: ServeArgs) -> Result<()> {
     }
 
     {
+        let stall_store = Arc::clone(&store_dyn);
+        let stall_rx = shutdown_rx.clone();
+        bridge_handles.push(tokio::spawn(async move {
+            crate::stall_watchdog::run_stall_watchdog(stall_store, stall_rx).await;
+        }));
+    }
+
+    {
         let queue_rx = shutdown_rx.clone();
         bridge_handles.push(tokio::spawn(async move {
             crate::work_queue::run_work_queue(state_for_work_queue, queue_rx).await;

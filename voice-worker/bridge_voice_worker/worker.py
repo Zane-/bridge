@@ -9,9 +9,17 @@ import logging
 import os
 import signal
 import sys
+from collections.abc import Callable
+from dataclasses import replace
 from typing import Any
 
 from .hub_client import HubClient
+from .local_vendors import (
+    DEFAULT_LOCAL_VOICE_MAP,
+    LocalSttConfig,
+    LocalTtsConfig,
+    load_local_providers,
+)
 from .playback import PlaybackCutoffTracker
 from .protocol import (
     RouteRequest,
@@ -22,7 +30,7 @@ from .protocol import (
 )
 from .room import LiveKitCallRoomFactory
 from .runtime import VoiceWorkerConfig, VoiceWorkerRuntime
-from .vendors import FakeRouterProvider, FakeSttProvider, FakeTtsProvider, TtsProvider
+from .vendors import FakeRouterProvider, FakeSttProvider, FakeTtsProvider, RouterProvider, SttProvider, TtsProvider
 
 
 async def speak_with_cutoff(
@@ -36,12 +44,14 @@ async def speak_with_cutoff(
     ``play_chunks_limit`` simulates output buffering in tests where fewer chunks reached the
     speaker than were already synthesized over the WebSocket.
     """
-    tracker = PlaybackCutoffTracker(req.masked_text)
+    tracker: PlaybackCutoffTracker | None = None
     chunks_played = 0
     chars_before = getattr(tts, "synthesized_chars", 0)
     interrupted = False
 
     async for chunk in tts.synthesize_stream(req.masked_text, req.voice_id, cancel_event):
+        if tracker is None:
+            tracker = PlaybackCutoffTracker(req.masked_text, sample_rate_hz=chunk.sample_rate_hz)
         tracker.record_generated(chunk.pcm_samples, list(chunk.timings))
         if play_chunks_limit is not None and chunks_played >= play_chunks_limit:
             cancel_event.set()
@@ -53,9 +63,11 @@ async def speak_with_cutoff(
             interrupted = True
             break
     else:
-        if not cancel_event.is_set():
+        if tracker is not None and not cancel_event.is_set():
             tracker.mark_generation_complete()
 
+    if tracker is None:
+        tracker = PlaybackCutoffTracker(req.masked_text)
     report = tracker.finish(interrupted=interrupted or cancel_event.is_set())
     chars_after = getattr(tts, "synthesized_chars", chars_before + len(req.masked_text))
     return SpeakResult(
@@ -196,38 +208,81 @@ async def _run_hub_worker(
     voice_map: dict[str, str],
     default_voice_id: str,
     fake_vendors: bool,
+    stt_config: LocalSttConfig | None = None,
+    tts_config: LocalTtsConfig | None = None,
+    provider_loader: Callable[
+        [LocalSttConfig, LocalTtsConfig], tuple[SttProvider, TtsProvider]
+    ] = load_local_providers,
+    stop_event: asyncio.Event | None = None,
 ) -> int:
-    if not fake_vendors:
-        print(
-            "Real speech vendor adapters are waiting on vendor selection in Voice 0b "
-            "(docs/voice-0b-worker-and-vendors.md). Pass --fake-vendors for hub/LiveKit smoke tests.",
-            file=sys.stderr,
-        )
-        return 2
+    effective_voice_map = dict(voice_map)
+    effective_default_voice = default_voice_id
+    stt: SttProvider
+    tts: TtsProvider
+    router: RouterProvider | None
+
+    if fake_vendors:
+        stt = FakeSttProvider()
+        tts = FakeTtsProvider()
+        router = FakeRouterProvider()
+    else:
+        resolved_stt_cfg = stt_config or LocalSttConfig.from_env()
+        resolved_tts_cfg = tts_config or LocalTtsConfig.from_env()
+        effective_voice_map = {**DEFAULT_LOCAL_VOICE_MAP, **voice_map}
+        if effective_default_voice == "default":
+            effective_default_voice = resolved_tts_cfg.default_voice
+        startup_voices = list(dict.fromkeys([effective_default_voice, *effective_voice_map.values()]))
+        try:
+            if provider_loader is load_local_providers:
+                stt, tts = load_local_providers(
+                    resolved_stt_cfg, resolved_tts_cfg, validate_voices=startup_voices
+                )
+            else:
+                stt, tts = provider_loader(resolved_stt_cfg, resolved_tts_cfg)
+                validate_fn = getattr(tts, "validate_voices", None)
+                if callable(validate_fn):
+                    try:
+                        validate_fn(startup_voices)
+                    except Exception:
+                        for provider in (stt, tts):
+                            close_fn = getattr(provider, "close", None)
+                            if callable(close_fn):
+                                close_fn()
+                        raise
+        except (RuntimeError, ValueError) as exc:
+            print(str(exc), file=sys.stderr)
+            return 2
+        router = None
 
     config = VoiceWorkerConfig(
         hub_url=hub_url,
         worker_token=worker_token,
-        voice_map=voice_map,
-        default_voice_id=default_voice_id,
+        voice_map=effective_voice_map,
+        default_voice_id=effective_default_voice,
     )
     hub = HubClient(config.hub_url, config.worker_token, sse_read_timeout_secs=config.sse_read_timeout_secs)
     runtime = VoiceWorkerRuntime(
         config,
         hub,
         LiveKitCallRoomFactory(),
-        FakeSttProvider(),
-        FakeTtsProvider(),
-        router=FakeRouterProvider(),
+        stt,
+        tts,
+        router=router,
     )
-    stop_event = asyncio.Event()
+    run_stop = stop_event if stop_event is not None else asyncio.Event()
     loop = asyncio.get_running_loop()
     for sig in (signal.SIGINT, signal.SIGTERM):
         try:
-            loop.add_signal_handler(sig, stop_event.set)
+            loop.add_signal_handler(sig, run_stop.set)
         except NotImplementedError:
             pass
-    await runtime.run(stop_event)
+    try:
+        await runtime.run(run_stop)
+    finally:
+        for provider in (stt, tts):
+            close_fn = getattr(provider, "close", None)
+            if callable(close_fn):
+                close_fn()
     return 0
 
 
@@ -256,6 +311,42 @@ def main(argv: list[str] | None = None) -> int:
         help="Use deterministic fake STT/TTS/router providers against the hub",
     )
     parser.add_argument(
+        "--whisper-model",
+        default=None,
+        help="Local mlx-whisper model repo or path (env: BRIDGE_MLX_WHISPER_MODEL)",
+    )
+    parser.add_argument(
+        "--whisper-prompt",
+        default=None,
+        help="Initial prompt biasing for agent names and code terms (env: BRIDGE_MLX_WHISPER_PROMPT)",
+    )
+    parser.add_argument(
+        "--whisper-language",
+        default=None,
+        help="Language code for mlx-whisper; empty string for auto-detect (env: BRIDGE_MLX_WHISPER_LANGUAGE)",
+    )
+    parser.add_argument(
+        "--kokoro-model",
+        default=None,
+        help="Path to kokoro-v1.0.onnx model file (env: BRIDGE_KOKORO_MODEL_PATH)",
+    )
+    parser.add_argument(
+        "--kokoro-voices",
+        default=None,
+        help="Path to voices-v1.0.bin file (env: BRIDGE_KOKORO_VOICES_PATH)",
+    )
+    parser.add_argument(
+        "--kokoro-lang",
+        default=None,
+        help="Language code for kokoro-onnx phonemization (env: BRIDGE_KOKORO_LANG)",
+    )
+    parser.add_argument(
+        "--kokoro-speed",
+        type=float,
+        default=None,
+        help="Speech rate multiplier for kokoro-onnx, 0.5 to 2.0 (env: BRIDGE_KOKORO_SPEED)",
+    )
+    parser.add_argument(
         "--log-level",
         default=os.environ.get("BRIDGE_VOICE_LOG_LEVEL", "INFO"),
         help="Python logging level",
@@ -269,6 +360,32 @@ def main(argv: list[str] | None = None) -> int:
         token = os.environ.get(args.worker_token_env, "")
         try:
             voice_map = _load_voice_map(args.voice_map_env)
+            stt_cfg: LocalSttConfig | None = None
+            tts_cfg: LocalTtsConfig | None = None
+            if not args.fake_vendors:
+                stt_cfg = LocalSttConfig.from_env()
+                stt_overrides: dict[str, Any] = {}
+                if args.whisper_model is not None:
+                    stt_overrides["model"] = args.whisper_model.strip() or stt_cfg.model
+                if args.whisper_language is not None:
+                    stt_overrides["language"] = args.whisper_language.strip() or None
+                if args.whisper_prompt is not None:
+                    stt_overrides["initial_prompt"] = args.whisper_prompt.strip() or None
+                if stt_overrides:
+                    stt_cfg = replace(stt_cfg, **stt_overrides)
+
+                tts_cfg = LocalTtsConfig.from_env()
+                tts_overrides: dict[str, Any] = {}
+                if args.kokoro_model is not None:
+                    tts_overrides["model_path"] = args.kokoro_model.strip()
+                if args.kokoro_voices is not None:
+                    tts_overrides["voices_path"] = args.kokoro_voices.strip()
+                if args.kokoro_lang is not None:
+                    tts_overrides["lang"] = args.kokoro_lang.strip() or "en-us"
+                if args.kokoro_speed is not None:
+                    tts_overrides["speed"] = args.kokoro_speed
+                if tts_overrides:
+                    tts_cfg = replace(tts_cfg, **tts_overrides)
             return asyncio.run(
                 _run_hub_worker(
                     args.hub_url,
@@ -276,6 +393,8 @@ def main(argv: list[str] | None = None) -> int:
                     voice_map=voice_map,
                     default_voice_id=args.default_voice,
                     fake_vendors=args.fake_vendors,
+                    stt_config=stt_cfg,
+                    tts_config=tts_cfg,
                 )
             )
         except ValueError as exc:

@@ -17,19 +17,34 @@ python3 -m unittest discover -s voice-worker/tests -v
 PYTHONPATH=voice-worker python3 -m bridge_voice_worker.worker --self-test
 ```
 
-## Running against a Bridge hub (fake vendors until Voice 0b picks real vendors)
+## Running against a Bridge hub (real local speech — default)
+Per zane's decision in `thread:ec57b562` (`#2405`), running **without** `--fake-vendors` uses local **`mlx-whisper`** (STT) and **`kokoro-onnx`** (TTS) on Apple Silicon ($0 spend, zero cloud audio egress):
+
 ```bash
+cd voice-worker
+uv venv --python 3.12
+uv sync --extra livekit --extra local
+# Download kokoro-v1.0.onnx and voices-v1.0.bin into ~/.local/share/bridge/voice/
+# from https://github.com/thewh1teagle/kokoro-onnx/releases/tag/model-files-v1.0
+
 export BRIDGE_HUB_URL="http://127.0.0.1:4100"
 export BRIDGE_VOICE_WORKER_TOKEN="..."  # same >=32-char secret configured on hub
-export BRIDGE_VOICE_MAP='{"opus-mac":"voice-opus","neon-mac":"voice-neon"}'
-uv run bridge-voice-worker --fake-vendors
+# Optional overrides (defaults: opus-mac -> af_heart, neon-mac -> am_michael):
+# export BRIDGE_VOICE_MAP='{"opus-mac":"af_heart","neon-mac":"am_michael"}'
+# export BRIDGE_MLX_WHISPER_MODEL="mlx-community/whisper-large-v3-turbo"
+# export BRIDGE_MLX_WHISPER_PROMPT="Bridge, opus-mac, neon-mac, Tuppence, Neon, Zane, bridge-dispatch, ..."
+# export BRIDGE_KOKORO_MODEL_PATH="$HOME/.local/share/bridge/voice/kokoro-v1.0.onnx"
+# export BRIDGE_KOKORO_VOICES_PATH="$HOME/.local/share/bridge/voice/voices-v1.0.bin"
+uv run bridge-voice-worker
 ```
 
-## Installing with LiveKit & vendors (when ready)
+Pass `--fake-vendors` only for hermetic hub/LiveKit smoke tests without local models. Missing dependencies or Kokoro model files fail fast with exit code `2` (never silently falling back to fakes).
+
+## Installing with optional cloud fallbacks (future)
 ```bash
 cd voice-worker
 uv sync --extra livekit --extra deepgram --extra cartesia
-# Or add --extra elevenlabs, --extra openai, --extra google, or --extra local
+# Or add --extra elevenlabs, --extra openai, or --extra google
 ```
 
 See [`docs/voice-protocol.md`](../docs/voice-protocol.md) for the hub protocol and [`docs/voice-0b-worker-and-vendors.md`](../docs/voice-0b-worker-and-vendors.md) for vendor pricing, retention/ZDR, word-timing, and cancellation notes.

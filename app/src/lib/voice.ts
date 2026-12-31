@@ -717,9 +717,12 @@ export function getDisclosureSummary(
         ? 'not reported yet'
         : `STT ${health.stt}, TTS ${health.tts}`;
 
+  const router = call.router?.trim();
+  const routerLabel = router ? `call router (${router})` : 'call router';
+
   const servicesDetail =
     `Unmasked microphone audio goes to the configured LiveKit server and speech-to-text service for transcription. ` +
-    `Only masked text goes to the transcript, call router${call.router ? ` (${call.router})` : ''}, and text-to-speech service ` +
+    `Only masked text goes to the transcript, ${routerLabel}, and text-to-speech service ` +
     `(worker: ${workerStatus}; ${speechStatus}). ` +
     `Echo cancellation and noise suppression default on when browser audio is available.`;
 

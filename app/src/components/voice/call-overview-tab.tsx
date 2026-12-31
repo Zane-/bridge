@@ -12,6 +12,7 @@ import {
 import { radius, spacing, typography, useAppTheme } from '@/theme';
 import type { Call, CallLine } from '@/types/bridge';
 
+import { CallHandsCard } from './call-hands-card';
 import { TranscriptText } from './call-transcript-tab';
 
 export function CallOverviewTab({
@@ -228,52 +229,7 @@ export function CallOverviewTab({
           </View>
         </View>
 
-        {/* Raised hands card (honest empty state until Voice 2b router ships) */}
-        <View
-          style={{
-            flex: twoColumn ? 1 : undefined,
-            minWidth: 0,
-            padding: spacing.md,
-            borderRadius: radius.lg,
-            backgroundColor: colors.surfaceRaised,
-            borderWidth: 1,
-            borderColor: colors.border,
-            gap: spacing.sm + 2,
-          }}
-        >
-          <View
-            style={{
-              flexDirection: 'row',
-              alignItems: 'center',
-              justifyContent: 'space-between',
-              flexWrap: 'wrap',
-              gap: spacing.xs,
-            }}
-          >
-            <Text style={[typography.sectionTitle, { color: colors.textMuted, fontSize: 11.5 }]}>
-              Raised hands
-            </Text>
-            <Text style={[typography.caption, { color: colors.textMuted }]}>0 waiting</Text>
-          </View>
-
-          <View
-            style={{
-              flex: 1,
-              justifyContent: 'center',
-              padding: spacing.md,
-              borderRadius: radius.md,
-              borderWidth: 1,
-              borderStyle: 'dashed',
-              borderColor: colors.border,
-              alignItems: 'center',
-            }}
-          >
-            <Text style={[typography.caption, { color: colors.textMuted, textAlign: 'center', lineHeight: 18 }]}>
-              No agents have a hand raised. The raised-hand queue arrives with the Voice 2b call
-              router.
-            </Text>
-          </View>
-        </View>
+        <CallHandsCard call={call} twoColumn={twoColumn} />
       </View>
 
       {/* Live captions preview strip */}

@@ -2647,6 +2647,28 @@ export interface Call {
   /** Where the worker's router sends the transcript; absent without a router. */
   router?: string | null;
   summary?: CallSummary | null;
+  /** Agents with something to say, in queue order (Voice 2b). */
+  hands?: CallHand[] | null;
+  /** The agent whose reply is with the voice worker. */
+  speaking?: string | null;
+}
+
+/** `drafting`: preparing. `raised`: waiting to be called on. `called`: next to speak. */
+export type CallHandState = 'drafting' | 'raised' | 'called';
+
+export interface CallHand {
+  agent_id: string;
+  state: CallHandState;
+  reason: 'addressed' | 'called_on' | 'router' | 'feedback';
+  request_id: string;
+  preview: string | null;
+  /** Whether the answer is written. */
+  ready: boolean;
+  /** Whether the conversation has moved past the draft. */
+  stale: boolean;
+  requested_at: string;
+  raised_at: string | null;
+  called_at: string | null;
 }
 
 /** Written by an agent that was in the call, once it has ended. */

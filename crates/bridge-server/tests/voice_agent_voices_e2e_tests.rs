@@ -7,7 +7,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use anyhow::{Context, Result, ensure};
-use bridge_core::{AgentRole, VoiceConfig};
+use bridge_core::{AgentRole, CreateToken, VoiceConfig};
 use bridge_server::AuthConfig;
 use bridge_server::voice::VoiceRuntime;
 use common::TestServer;
@@ -241,6 +241,44 @@ async fn only_the_owner_chooses_and_only_the_worker_offers() -> Result<()> {
         )
         .await?;
     assert_eq!(refused.status(), StatusCode::UNAUTHORIZED);
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_members_agent_has_no_voice() -> Result<()> {
+    let hub = hub().await?;
+    let store = &hub.server.store;
+    let member = store.create_member("Sam").await?;
+    let token = store
+        .create_member_token(
+            &member.id,
+            CreateToken {
+                name: "sam-dev".to_string(),
+                agent_id: "sam-dev".to_string(),
+                role: AgentRole::Agent,
+                model: None,
+            },
+        )
+        .await?
+        .plaintext;
+    let registered = hub
+        .server
+        .post_json(
+            "/api/agents",
+            Some(&token),
+            json!({ "agent_id": "sam-dev" }),
+        )
+        .await?;
+    ensure!(registered.status().is_success(), "{}", registered.status());
+    hub.offer(json!({ "voices": ["af_heart"] })).await?;
+
+    let listed = hub.voices().await?;
+    assert!(agent(&listed, "claude-dev").is_ok(), "{listed}");
+    assert!(agent(&listed, "sam-dev").is_err(), "{listed}");
+    assert_eq!(
+        hub.choose("sam-dev", json!("af_heart")).await?,
+        StatusCode::NOT_FOUND
+    );
     Ok(())
 }
 

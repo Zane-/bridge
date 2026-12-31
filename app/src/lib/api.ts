@@ -206,7 +206,7 @@ export function createBridgeApi(config: ApiClientConfig) {
       binary?: boolean;
     },
   ): Promise<T> {
-    const base =(opts?.serverUrlOverride ?? config.getServerUrl()).trim().replace(/\/+$/, '');
+    const base = (opts?.serverUrlOverride ?? config.getServerUrl()).trim().replace(/\/+$/, '');
     const url = `${base}${path}`;
     const headers: Record<string, string> = {
       Accept: 'application/json',
@@ -885,6 +885,21 @@ export function createBridgeApi(config: ApiClientConfig) {
         'DELETE',
         `/api/calls/${encodeURIComponent(id)}/agents/${encodeURIComponent(agentId)}`,
       ),
+
+    callOnAgent: (id: string, agentId: string) =>
+      request<Call>(
+        'POST',
+        `/api/calls/${encodeURIComponent(id)}/agents/${encodeURIComponent(agentId)}/call-on`,
+        {},
+      ),
+    dismissHand: (id: string, agentId: string) =>
+      request<Call>(
+        'POST',
+        `/api/calls/${encodeURIComponent(id)}/agents/${encodeURIComponent(agentId)}/dismiss`,
+        {},
+      ),
+    interruptCall: (id: string) =>
+      request<Call>('POST', `/api/calls/${encodeURIComponent(id)}/interrupt`, {}),
 
     listCallProposals: (id: string) =>
       request<CallProposal[]>('GET', `/api/calls/${encodeURIComponent(id)}/proposals`),

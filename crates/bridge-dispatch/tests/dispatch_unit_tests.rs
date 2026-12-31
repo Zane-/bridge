@@ -437,7 +437,9 @@ fn claude_and_agy_drivers_enforce_isolation_and_honest_capabilities() {
         toolchains: vec![],
         extra_allowed_commands: vec![],
         extra_args: vec![],
-        shared_cargo_target_dir: None,
+        cargo_target_dir: None,
+        nice_level: None,
+        lease_env: None,
         hooks: TurnHooks::default(),
     };
     let spec = claude
@@ -470,6 +472,8 @@ fn claude_and_agy_drivers_enforce_isolation_and_honest_capabilities() {
     assert!(disallowed.contains("Read(**/*.local.toml)"));
     assert!(disallowed.contains("Grep(**/*.local.toml)"));
     assert!(disallowed.contains("Read(*.token)"));
+    assert!(disallowed.contains("Grep(*.token)"));
+    assert!(disallowed.contains("Grep(**/*.token)"));
     // Prompt MUST NEVER appear in argv.
     assert!(spec.args.iter().all(|a| !a.contains("SECRET_PROMPT_BODY")));
     assert_eq!(spec.stdin_prompt, req.prompt);
@@ -518,7 +522,9 @@ fn agy_driver_enforces_sandbox_and_read_only_settings() {
         toolchains: vec![],
         extra_allowed_commands: vec![],
         extra_args: vec![],
-        shared_cargo_target_dir: None,
+        cargo_target_dir: None,
+        nice_level: None,
+        lease_env: None,
         hooks: TurnHooks::default(),
     };
     let mut resume_req = req.clone();
@@ -589,6 +595,7 @@ async fn execute_command_spec_timeout_kills_grandchild_holding_stdout_open() {
         cwd: std::env::temp_dir(),
         stdin_prompt: "hello".to_string(),
         env_overrides: std::collections::BTreeMap::new(),
+        nice_level: None,
     };
     let start = std::time::Instant::now();
     let res = bridge_dispatch::execute_command_spec(&spec, 1).await;
@@ -616,6 +623,7 @@ async fn run_with_unread_prompt(script: &str) -> Result<String, bridge_dispatch:
         cwd: std::env::temp_dir(),
         stdin_prompt: "x".repeat(1024 * 1024),
         env_overrides: std::collections::BTreeMap::new(),
+        nice_level: None,
     };
     bridge_dispatch::execute_command_spec(&spec, 30).await
 }
@@ -660,6 +668,7 @@ async fn execute_command_spec_streams_lines_and_cancel_stops_the_process_group()
         cwd: std::env::temp_dir(),
         stdin_prompt: String::new(),
         env_overrides: std::collections::BTreeMap::new(),
+        nice_level: None,
     };
     let (line_tx, mut line_rx) = tokio::sync::mpsc::unbounded_channel();
     let (cancel_tx, cancel_rx) = tokio::sync::watch::channel(false);
@@ -707,6 +716,7 @@ async fn execute_command_spec_scrubs_parent_secrets_from_child_env() {
         cwd: std::env::temp_dir(),
         stdin_prompt: String::new(),
         env_overrides: std::collections::BTreeMap::new(),
+        nice_level: None,
     };
     let out = bridge_dispatch::execute_command_spec(&spec, 5)
         .await
@@ -822,7 +832,9 @@ async fn claude_restricted_blocks_writes_despite_permissive_settings() {
         toolchains: vec![],
         extra_allowed_commands: vec![],
         extra_args: vec![],
-        shared_cargo_target_dir: None,
+        cargo_target_dir: None,
+        nice_level: None,
+        lease_env: None,
         hooks: TurnHooks::default(),
     };
     let out = driver
@@ -952,12 +964,14 @@ fn json_output_parser_and_prompt_provenance_headers() {
         worktree_rotated_from: None,
         worktree_dirty_warning: None,
         allow_approval_gated_merge: false,
+        merge_policy: bridge_dispatch::ProjectMergePolicy::ApprovalCardRequired,
         resumed: true,
         prior_context: &prior,
         new_messages: &new_msgs,
         lead_roster: None,
         skills_section: None,
         collaborator: false,
+        subagent: None,
     });
     assert!(prompt.contains("[FORUM THREAD CONTEXT]"));
     assert!(prompt.contains("Title: Migrate web to react native?"));
@@ -985,23 +999,26 @@ fn worktree_edit_prompt_includes_branch_and_boundaries() {
         worktree_rotated_from: None,
         worktree_dirty_warning: None,
         allow_approval_gated_merge: false,
+        merge_policy: bridge_dispatch::ProjectMergePolicy::ApprovalCardRequired,
         resumed: false,
         prior_context: &[],
         new_messages: &[],
         lead_roster: None,
         skills_section: None,
         collaborator: false,
+        subagent: None,
     });
     assert!(wt_prompt.contains("Worktree branch: bridge/neon-mac/thread-t1"));
     assert!(wt_prompt.contains("Working directory: /tmp/wt/bridge/neon-mac/thread-t1"));
     assert!(wt_prompt.contains("worktree_edit"));
     assert!(wt_prompt.contains("bridge-dispatched-edit"));
     assert!(wt_prompt.contains("NEVER merge to main/master"));
+    assert!(wt_prompt.contains("Auto-merge is OFF for this project"));
     assert!(wt_prompt.contains("bridge/neon-mac/*"));
     assert!(!wt_prompt.contains("main session"));
 
-    // Even if allow_approval_gated_merge is set on a project config, CLI prompt keeps raw
-    // `gh pr merge` hard-denied until a Hub-verified MCP merge tool exists.
+    // Even when auto-merge is enabled on the project, CLI prompt keeps raw `gh pr merge`
+    // hard-denied and explicitly tells the agent to use `bridge_pr_merge` directly without a card.
     let merge_prompt = build_turn_prompt(&TurnPromptInput {
         agent_id: "opus-mac",
         project: None,
@@ -1015,15 +1032,19 @@ fn worktree_edit_prompt_includes_branch_and_boundaries() {
         worktree_rotated_from: None,
         worktree_dirty_warning: None,
         allow_approval_gated_merge: true,
+        merge_policy: bridge_dispatch::ProjectMergePolicy::AutoMergeEnabled,
         resumed: true,
         prior_context: &[],
         new_messages: &[],
         lead_roster: None,
         skills_section: None,
         collaborator: false,
+        subagent: None,
     });
     assert!(merge_prompt.contains("NEVER merge to main/master"));
     assert!(merge_prompt.contains("NEVER push directly to main/master"));
+    assert!(merge_prompt.contains("Auto-merge is ENABLED for this project"));
+    assert!(merge_prompt.contains("gh pr ready"));
     assert!(!merge_prompt.contains("[LEAD TRIAGE]"));
 
     let roster = vec!["neon-mac".to_string()];
@@ -1040,12 +1061,14 @@ fn worktree_edit_prompt_includes_branch_and_boundaries() {
         worktree_rotated_from: None,
         worktree_dirty_warning: None,
         allow_approval_gated_merge: false,
+        merge_policy: bridge_dispatch::ProjectMergePolicy::ApprovalCardRequired,
         resumed: true,
         prior_context: &[],
         new_messages: &[],
         lead_roster: Some(&roster),
         skills_section: None,
         collaborator: false,
+        subagent: None,
     });
     assert!(lead_prompt.contains("[LEAD TRIAGE]"));
     assert!(lead_prompt.contains("Other agents on this project: @neon-mac."));
@@ -1228,7 +1251,9 @@ fn worktree_edit_driver_specs_enforce_mcp_profile_and_hard_denies() {
         toolchains: vec![],
         extra_allowed_commands: vec![],
         extra_args: vec![],
-        shared_cargo_target_dir: None,
+        cargo_target_dir: None,
+        nice_level: None,
+        lease_env: None,
         hooks: TurnHooks::default(),
     };
     let cspec = claude
@@ -1577,7 +1602,9 @@ fn approval_gated_merge_and_branch_push_driver_gates() {
         toolchains: vec![],
         extra_allowed_commands: vec![],
         extra_args: vec![],
-        shared_cargo_target_dir: None,
+        cargo_target_dir: None,
+        nice_level: None,
+        lease_env: None,
         hooks: TurnHooks::default(),
     };
     let cspec_merge = claude
@@ -2030,7 +2057,9 @@ fn drivers_emit_effort_flag_and_deduplicate_extra_args() {
             "--effort=medium".to_string(),
             "--verbose".to_string(),
         ],
-        shared_cargo_target_dir: None,
+        cargo_target_dir: None,
+        nice_level: None,
+        lease_env: None,
         hooks: TurnHooks::default(),
     };
 
@@ -2125,7 +2154,9 @@ fn agy_worktree_edit_allows_node_and_symlinked_node_modules_read_only() {
         toolchains: vec![],
         extra_allowed_commands: vec![],
         extra_args: vec![],
-        shared_cargo_target_dir: None,
+        cargo_target_dir: None,
+        nice_level: None,
+        lease_env: None,
         hooks: TurnHooks::default(),
     };
     let spec = agy
@@ -2273,12 +2304,14 @@ fn worktree_rotates_clean_merged_branch_and_refuses_dirty_merged_branch() {
         worktree_rotated_from: wt_dirty.rotated_from.as_deref(),
         worktree_dirty_warning: wt_dirty.dirty_warning.as_deref(),
         allow_approval_gated_merge: false,
+        merge_policy: bridge_dispatch::ProjectMergePolicy::ApprovalCardRequired,
         resumed: true,
         prior_context: &[],
         new_messages: &[],
         lead_roster: None,
         skills_section: None,
         collaborator: false,
+        subagent: None,
     });
     assert!(dirty_prompt.contains("Worktree WARNING:"));
     assert!(dirty_prompt.contains("uncommitted changes"));
@@ -2308,12 +2341,14 @@ fn worktree_rotates_clean_merged_branch_and_refuses_dirty_merged_branch() {
         worktree_rotated_from: rotated_wt.rotated_from.as_deref(),
         worktree_dirty_warning: rotated_wt.dirty_warning.as_deref(),
         allow_approval_gated_merge: false,
+        merge_policy: bridge_dispatch::ProjectMergePolicy::ApprovalCardRequired,
         resumed: true,
         prior_context: &[],
         new_messages: &[],
         lead_roster: None,
         skills_section: None,
         collaborator: false,
+        subagent: None,
     });
     assert!(rotated_prompt.contains(&format!(
         "Worktree branch: {} (rotated from merged '{}')",
@@ -2528,12 +2563,14 @@ fn skills_prompt_injection_respects_mode_and_budget() {
         worktree_rotated_from: None,
         worktree_dirty_warning: None,
         allow_approval_gated_merge: false,
+        merge_policy: bridge_dispatch::ProjectMergePolicy::ApprovalCardRequired,
         resumed: false,
         prior_context: &[],
         new_messages: &[review_msg],
         lead_roster: None,
         skills_section: Some(&selected.prompt_section),
         collaborator: false,
+        subagent: None,
     });
     assert!(prompt.contains("[PROJECT SKILLS (mode: review)]"));
     assert!(prompt.contains("Verify security invariants and test coverage."));
@@ -2654,7 +2691,7 @@ fn hub_system_work_wakeups_escalate_to_worktree_edit_only_when_allowed() {
 fn make_shared_target_request(
     cwd: PathBuf,
     profile: PermissionProfile,
-    shared_dir: PathBuf,
+    target_dir: PathBuf,
 ) -> DriverTurnRequest {
     DriverTurnRequest {
         agent_id: "neon-mac".to_string(),
@@ -2677,19 +2714,21 @@ fn make_shared_target_request(
         toolchains: vec![],
         extra_allowed_commands: vec![],
         extra_args: vec![],
-        shared_cargo_target_dir: Some(shared_dir),
+        cargo_target_dir: Some(target_dir),
+        nice_level: None,
+        lease_env: None,
         hooks: TurnHooks::default(),
     }
 }
 
 #[test]
-fn shared_cargo_target_dir_injected_only_for_worktree_edit() {
+fn worktree_cargo_target_dir_resolution_is_isolated_per_worktree() {
     use bridge_dispatch::{
-        build_agy_worktree_edit_settings_json_with_extra_dirs, ensure_shared_cargo_target_dir,
-        resolve_shared_cargo_target_dir,
+        cargo_target_dir_for_worktree_path, ensure_worktree_cargo_target_dir,
+        resolve_worktree_cargo_target_dir, resolve_worktree_location,
     };
 
-    let tmp = std::env::temp_dir().join(format!("bridge-shared-target-{}", uuid::Uuid::new_v4()));
+    let tmp = std::env::temp_dir().join(format!("bridge-isolated-res-{}", uuid::Uuid::new_v4()));
     let wt_root = tmp.join("worktrees");
     let rust_repo = tmp.join("rust-repo");
     let js_repo = tmp.join("js-repo");
@@ -2697,27 +2736,89 @@ fn shared_cargo_target_dir_injected_only_for_worktree_edit() {
     std::fs::create_dir_all(&js_repo).unwrap();
     std::fs::write(rust_repo.join("Cargo.toml"), "[workspace]\n").unwrap();
 
-    // Non-Rust repos do not get a shared CARGO_TARGET_DIR.
+    let wt_neon_pr = resolve_worktree_location(&wt_root, "Bridge", "neon-mac", "pr:123").path;
+    let wt_neon_item =
+        resolve_worktree_location(&wt_root, "Bridge", "neon-mac", "item:abc12345").path;
+    let wt_opus_pr = resolve_worktree_location(&wt_root, "Bridge", "opus-mac", "pr:123").path;
+
+    // Non-Rust repos and unmanaged paths do not get a CARGO_TARGET_DIR.
     assert_eq!(
-        ensure_shared_cargo_target_dir(&wt_root, &js_repo, "frontend"),
+        ensure_worktree_cargo_target_dir(&wt_root, &js_repo, &wt_neon_pr),
+        None
+    );
+    assert_eq!(
+        cargo_target_dir_for_worktree_path(&wt_root, &rust_repo),
+        None
+    );
+    assert_eq!(
+        cargo_target_dir_for_worktree_path(&wt_root, &wt_root.join("bridge/neon-mac")),
+        None
+    );
+    assert_eq!(
+        cargo_target_dir_for_worktree_path(
+            &wt_root,
+            &wt_root.join("bridge/neon-mac/../opus-mac/pr-1")
+        ),
         None
     );
 
-    // Rust repos share one deterministic sibling directory `<root>/../cargo-target/<project>`.
+    let expected_neon_pr = tmp
+        .join("cargo-target")
+        .join("bridge")
+        .join("worktrees")
+        .join("neon-mac")
+        .join("pr-123");
     assert_eq!(
-        resolve_shared_cargo_target_dir(&wt_root, "Bridge"),
-        tmp.join("cargo-target").join("bridge")
+        resolve_worktree_cargo_target_dir(&wt_root, "Bridge", "neon-mac", "pr:123"),
+        expected_neon_pr
     );
-    let created = ensure_shared_cargo_target_dir(&wt_root, &rust_repo, "Bridge")
-        .expect("rust repo gets shared cargo target dir");
-    assert!(created.is_dir());
-    let shared_str = created.to_string_lossy().to_string();
+    assert_eq!(
+        cargo_target_dir_for_worktree_path(&wt_root, &wt_neon_pr),
+        Some(expected_neon_pr)
+    );
 
-    // WorktreeEdit: both ClaudeDriver and AgyDriver pass --add-dir and CARGO_TARGET_DIR env.
+    let target_neon_pr = ensure_worktree_cargo_target_dir(&wt_root, &rust_repo, &wt_neon_pr)
+        .expect("neon pr gets isolated cargo target dir");
+    let target_neon_item = ensure_worktree_cargo_target_dir(&wt_root, &rust_repo, &wt_neon_item)
+        .expect("neon item gets isolated cargo target dir");
+    let target_opus_pr = ensure_worktree_cargo_target_dir(&wt_root, &rust_repo, &wt_opus_pr)
+        .expect("opus pr gets isolated cargo target dir");
+    assert!(target_neon_pr.is_dir());
+    assert_ne!(target_neon_pr, target_neon_item);
+    assert_ne!(target_neon_pr, target_opus_pr);
+    assert_ne!(target_neon_item, target_opus_pr);
+
+    let _ = std::fs::remove_dir_all(&tmp);
+}
+
+#[test]
+fn worktree_cargo_target_dir_injected_only_for_worktree_edit() {
+    use bridge_dispatch::{
+        build_agy_worktree_edit_settings_json_with_extra_dirs, ensure_worktree_cargo_target_dir,
+        resolve_worktree_location,
+    };
+
+    let tmp = std::env::temp_dir().join(format!("bridge-isolated-target-{}", uuid::Uuid::new_v4()));
+    let wt_root = tmp.join("worktrees");
+    let rust_repo = tmp.join("rust-repo");
+    std::fs::create_dir_all(&rust_repo).unwrap();
+    std::fs::write(rust_repo.join("Cargo.toml"), "[workspace]\n").unwrap();
+
+    let wt_neon_pr = resolve_worktree_location(&wt_root, "Bridge", "neon-mac", "pr:123").path;
+    let wt_opus_pr = resolve_worktree_location(&wt_root, "Bridge", "opus-mac", "pr:123").path;
+    let target_neon_pr = ensure_worktree_cargo_target_dir(&wt_root, &rust_repo, &wt_neon_pr)
+        .expect("neon pr target");
+    let target_opus_pr = ensure_worktree_cargo_target_dir(&wt_root, &rust_repo, &wt_opus_pr)
+        .expect("opus pr target");
+    let target_str = target_neon_pr.to_string_lossy().to_string();
+    let sibling_str = target_opus_pr.to_string_lossy().to_string();
+
+    // WorktreeEdit: both ClaudeDriver and AgyDriver pass --add-dir and CARGO_TARGET_DIR env
+    // strictly for this worktree's own directory.
     let wt_req = make_shared_target_request(
-        wt_root.join("bridge/neon-mac/pr-123"),
+        wt_neon_pr,
         PermissionProfile::WorktreeEdit,
-        created.clone(),
+        target_neon_pr.clone(),
     );
     for spec in [
         ClaudeDriver::new(None)
@@ -2729,13 +2830,14 @@ fn shared_cargo_target_dir_injected_only_for_worktree_edit() {
     ] {
         assert_eq!(
             spec.env_overrides.get("CARGO_TARGET_DIR"),
-            Some(&shared_str)
+            Some(&target_str)
         );
         assert!(
             spec.args
                 .windows(2)
-                .any(|w| w[0] == "--add-dir" && w[1] == shared_str)
+                .any(|w| w[0] == "--add-dir" && w[1] == target_str)
         );
+        assert!(!spec.args.contains(&sibling_str));
     }
 
     let settings: serde_json::Value =
@@ -2743,7 +2845,7 @@ fn shared_cargo_target_dir_injected_only_for_worktree_edit() {
             &wt_req.cwd,
             None,
             false,
-            &[created.as_path()],
+            &[target_neon_pr.as_path()],
         ))
         .expect("valid agy settings json");
     let allow_strs: Vec<&str> = settings["permissions"]["allow"]
@@ -2752,14 +2854,16 @@ fn shared_cargo_target_dir_injected_only_for_worktree_edit() {
         .iter()
         .filter_map(|v| v.as_str())
         .collect();
-    assert!(allow_strs.contains(&format!("read_file({shared_str})").as_str()));
-    assert!(allow_strs.contains(&format!("write_file({shared_str})").as_str()));
+    assert!(allow_strs.contains(&format!("read_file({target_str})").as_str()));
+    assert!(allow_strs.contains(&format!("write_file({target_str})").as_str()));
+    assert!(!allow_strs.contains(&format!("read_file({sibling_str})").as_str()));
+    assert!(!allow_strs.contains(&format!("write_file({sibling_str})").as_str()));
 
     // ReadReviewReply: NEVER injects CARGO_TARGET_DIR or write permissions even if set.
     let ro_req = make_shared_target_request(
         wt_req.cwd.clone(),
         PermissionProfile::ReadReviewReply,
-        created,
+        target_neon_pr,
     );
     for spec in [
         ClaudeDriver::new(None)
@@ -2770,7 +2874,7 @@ fn shared_cargo_target_dir_injected_only_for_worktree_edit() {
             .expect("agy ro spec"),
     ] {
         assert!(spec.env_overrides.is_empty());
-        assert!(!spec.args.contains(&shared_str));
+        assert!(!spec.args.contains(&target_str));
     }
 
     let _ = std::fs::remove_dir_all(&tmp);
@@ -2790,6 +2894,7 @@ async fn execute_command_spec_forwards_env_overrides_after_env_clear() {
         cwd: std::env::temp_dir(),
         stdin_prompt: String::new(),
         env_overrides: overrides,
+        nice_level: None,
     };
     let out = bridge_dispatch::execute_command_spec(&env_spec, 10)
         .await
@@ -2863,6 +2968,27 @@ fn create_merged_pr_worktree(wt_root: &Path, repo: &Path, merger: &Path) -> Path
     wt.path
 }
 
+fn make_worktree_target_dir(wt_root: &Path, wt_path: &Path) -> PathBuf {
+    let target = bridge_dispatch::cargo_target_dir_for_worktree_path(wt_root, wt_path)
+        .expect("worktree target path");
+    std::fs::create_dir_all(&target).unwrap();
+    target
+}
+
+fn set_target_last_used_age(target_dir: &Path, age: std::time::Duration) {
+    let marker = target_dir.join(bridge_dispatch::CARGO_TARGET_LAST_USED_MARKER);
+    let file = std::fs::OpenOptions::new()
+        .create(true)
+        .write(true)
+        .truncate(true)
+        .open(&marker)
+        .expect("open last-used marker");
+    let ts = std::time::SystemTime::now()
+        .checked_sub(age)
+        .expect("valid past timestamp");
+    file.set_modified(ts).expect("set marker mtime");
+}
+
 #[test]
 fn prune_merged_ephemeral_worktrees_removes_only_clean_idle_merged_pr_and_item_scopes() {
     use bridge_dispatch::{ensure_worktree_for_branch, prune_merged_ephemeral_worktrees};
@@ -2872,10 +2998,9 @@ fn prune_merged_ephemeral_worktrees_removes_only_clean_idle_merged_pr_and_item_s
     let tmp = std::env::temp_dir().join(format!("bridge-prune-wt-{}", uuid::Uuid::new_v4()));
     let (repo, merger, wt_root) = setup_prune_fixture_repo(&tmp);
 
-    // 1. Clean merged PR worktree (with a stray local target/ dir) -> MUST BE PRUNED.
     let wt_merged_path = create_merged_pr_worktree(&wt_root, &repo, &merger);
+    let target_merged = make_worktree_target_dir(&wt_root, &wt_merged_path);
 
-    // 2. Dirty merged item worktree -> MUST BE KEPT.
     let wt_dirty = ensure_worktree_for_branch(
         &wt_root,
         &repo,
@@ -2886,8 +3011,8 @@ fn prune_merged_ephemeral_worktrees_removes_only_clean_idle_merged_pr_and_item_s
     )
     .expect("dirty wt");
     std::fs::write(wt_dirty.path.join("wip.txt"), "uncommitted\n").unwrap();
+    let target_dirty = make_worktree_target_dir(&wt_root, &wt_dirty.path);
 
-    // 3. Unmerged item worktree (ahead of origin/main) -> MUST BE KEPT.
     let wt_unmerged = ensure_worktree_for_branch(
         &wt_root,
         &repo,
@@ -2900,11 +3025,12 @@ fn prune_merged_ephemeral_worktrees_removes_only_clean_idle_merged_pr_and_item_s
     std::fs::write(wt_unmerged.path.join("unmerged.txt"), "wip\n").unwrap();
     run_git_fixture(&wt_unmerged.path, &["add", "."]);
     run_git_fixture(&wt_unmerged.path, &["commit", "-m", "unmerged work"]);
+    let target_unmerged = make_worktree_target_dir(&wt_root, &wt_unmerged.path);
 
-    // 4. Active clean PR worktree + 5. Persistent channel worktree -> MUST BE KEPT.
     let wt_active =
         ensure_worktree_for_branch(&wt_root, &repo, "bridge", "opus-mac", "pr:99", "main")
             .expect("active wt");
+    let target_active = make_worktree_target_dir(&wt_root, &wt_active.path);
     let wt_channel = ensure_worktree_for_branch(
         &wt_root,
         &repo,
@@ -2914,11 +3040,9 @@ fn prune_merged_ephemeral_worktrees_removes_only_clean_idle_merged_pr_and_item_s
         "main",
     )
     .expect("channel wt");
+    let target_channel = make_worktree_target_dir(&wt_root, &wt_channel.path);
 
-    let mut active_paths = BTreeSet::new();
-    active_paths.insert(wt_active.path.clone());
-
-    // With a large min_idle_age, even wt_merged is skipped as recent.
+    let active_paths = BTreeSet::from([wt_active.path.clone()]);
     let recent = prune_merged_ephemeral_worktrees(
         &wt_root,
         &repo,
@@ -2930,15 +3054,17 @@ fn prune_merged_ephemeral_worktrees_removes_only_clean_idle_merged_pr_and_item_s
     assert_eq!(
         (
             recent.pruned,
+            recent.pruned_target_dirs,
             recent.kept_recent,
             recent.kept_active,
             recent.kept_persistent
         ),
-        (0, 3, 1, 1)
+        (0, 0, 3, 1, 1)
     );
-    assert!(wt_merged_path.exists());
+    assert!(wt_merged_path.exists() && target_merged.exists());
 
-    // With Duration::ZERO, ONLY wt_merged is pruned; every other worktree stays intact.
+    // With Duration::ZERO, only wt_merged is deleted as a worktree, while idle build folders for
+    // dirty, unmerged, and persistent scopes are also reclaimed (active scope stays untouched).
     let report = prune_merged_ephemeral_worktrees(
         &wt_root,
         &repo,
@@ -2950,20 +3076,341 @@ fn prune_merged_ephemeral_worktrees_removes_only_clean_idle_merged_pr_and_item_s
     assert_eq!(
         (
             report.pruned,
+            report.pruned_target_dirs,
             report.kept_dirty,
             report.kept_unmerged,
             report.kept_active,
             report.kept_persistent,
         ),
-        (1, 1, 1, 1, 1)
+        (1, 4, 1, 1, 1, 1)
     );
-    assert!(!wt_merged_path.exists(), "merged pr-42 should be removed");
-    assert!(wt_dirty.path.exists(), "dirty worktree must survive");
-    assert!(wt_unmerged.path.exists(), "unmerged worktree must survive");
-    assert!(wt_active.path.exists(), "active worktree must survive");
+    assert!(!wt_merged_path.exists() && !target_merged.exists());
+    assert!(wt_dirty.path.exists() && !target_dirty.exists());
+    assert!(wt_unmerged.path.exists() && !target_unmerged.exists());
+    assert!(wt_channel.path.exists() && !target_channel.exists());
+    assert!(wt_active.path.exists() && target_active.exists());
+
+    let _ = std::fs::remove_dir_all(&tmp);
+}
+
+#[test]
+fn prune_reclaims_idle_target_dirs_by_last_used_marker_and_keeps_recent_and_active() {
+    use bridge_dispatch::{
+        CARGO_TARGET_LAST_USED_MARKER, ensure_worktree_cargo_target_dir,
+        ensure_worktree_for_branch, prune_merged_ephemeral_worktrees,
+    };
+    use std::collections::BTreeSet;
+    use std::time::Duration;
+
+    let tmp = std::env::temp_dir().join(format!("bridge-prune-idle-{}", uuid::Uuid::new_v4()));
+    let (repo, _merger, wt_root) = setup_prune_fixture_repo(&tmp);
+    std::fs::write(repo.join("Cargo.toml"), "[workspace]\n").unwrap();
+
+    let wt_dirty = ensure_worktree_for_branch(
+        &wt_root,
+        &repo,
+        "bridge",
+        "neon-mac",
+        "item:dirty222",
+        "main",
+    )
+    .expect("dirty wt");
+    std::fs::write(wt_dirty.path.join("wip.txt"), "uncommitted\n").unwrap();
+    let target_dirty =
+        ensure_worktree_cargo_target_dir(&wt_root, &repo, &wt_dirty.path).expect("dirty target");
+
+    let wt_unmerged = ensure_worktree_for_branch(
+        &wt_root,
+        &repo,
+        "bridge",
+        "opus-mac",
+        "item:unmrg333",
+        "main",
+    )
+    .expect("unmerged wt");
+    std::fs::write(wt_unmerged.path.join("unmerged.txt"), "wip\n").unwrap();
+    run_git_fixture(&wt_unmerged.path, &["add", "."]);
+    run_git_fixture(&wt_unmerged.path, &["commit", "-m", "unmerged work"]);
+    let target_unmerged = ensure_worktree_cargo_target_dir(&wt_root, &repo, &wt_unmerged.path)
+        .expect("unmerged target");
+
+    let wt_thread = ensure_worktree_for_branch(
+        &wt_root,
+        &repo,
+        "bridge",
+        "neon-mac",
+        "thread:11111111",
+        "main",
+    )
+    .expect("thread wt");
+    let target_thread =
+        ensure_worktree_cargo_target_dir(&wt_root, &repo, &wt_thread.path).expect("thread target");
+
+    let wt_recent = ensure_worktree_for_branch(
+        &wt_root,
+        &repo,
+        "bridge",
+        "neon-mac",
+        "thread:22222222",
+        "main",
+    )
+    .expect("recent thread wt");
+    let target_recent =
+        ensure_worktree_cargo_target_dir(&wt_root, &repo, &wt_recent.path).expect("recent target");
+
+    let wt_active = ensure_worktree_for_branch(
+        &wt_root,
+        &repo,
+        "bridge",
+        "opus-mac",
+        "thread:33333333",
+        "main",
+    )
+    .expect("active thread wt");
+    let target_active =
+        ensure_worktree_cargo_target_dir(&wt_root, &repo, &wt_active.path).expect("active target");
+
+    let two_hours = Duration::from_hours(2);
+    for dir in [
+        &target_dirty,
+        &target_unmerged,
+        &target_thread,
+        &target_active,
+    ] {
+        set_target_last_used_age(dir, two_hours);
+    }
+    // Calling ensure_worktree_cargo_target_dir refreshes `.bridge-last-used` to now.
+    set_target_last_used_age(&target_recent, two_hours);
+    let _ = ensure_worktree_cargo_target_dir(&wt_root, &repo, &wt_recent.path)
+        .expect("refresh recent target");
+    assert!(target_recent.join(CARGO_TARGET_LAST_USED_MARKER).is_file());
+
+    let active_paths = BTreeSet::from([wt_active.path.clone()]);
+    let report = prune_merged_ephemeral_worktrees(
+        &wt_root,
+        &repo,
+        "bridge",
+        "main",
+        &active_paths,
+        Duration::from_hours(1),
+    );
+    assert_eq!((report.pruned, report.pruned_target_dirs), (0, 3));
+    assert!(wt_dirty.path.exists() && !target_dirty.exists());
+    assert!(wt_unmerged.path.exists() && !target_unmerged.exists());
+    assert!(wt_thread.path.exists() && !target_thread.exists());
+    assert!(wt_recent.path.exists() && target_recent.exists());
+    assert!(wt_active.path.exists() && target_active.exists());
+
+    let _ = std::fs::remove_dir_all(&tmp);
+}
+
+#[test]
+fn prune_removes_idle_orphaned_cargo_targets_for_all_scopes_and_clears_trash() {
+    use bridge_dispatch::prune_merged_ephemeral_worktrees;
+    use std::collections::BTreeSet;
+    use std::time::Duration;
+
+    let tmp = std::env::temp_dir().join(format!("bridge-prune-orphan-{}", uuid::Uuid::new_v4()));
+    let (repo, _merger, wt_root) = setup_prune_fixture_repo(&tmp);
+    let wt_targets = tmp.join("cargo-target/bridge/worktrees/neon-mac");
+
+    let target_orphan_item = wt_targets.join("item-orphan11");
+    let target_orphan_thread = wt_targets.join("thread-orphan22");
+    let target_orphan_channel = wt_targets.join("ch-orphan33");
+    let leftover_trash = tmp.join("cargo-target/bridge/.trash/leftover-1");
+    let legacy_flat_debug = tmp.join("cargo-target/bridge/debug");
+    for dir in [
+        &target_orphan_item,
+        &target_orphan_thread,
+        &target_orphan_channel,
+        &leftover_trash,
+        &legacy_flat_debug,
+    ] {
+        std::fs::create_dir_all(dir).unwrap();
+    }
+    std::fs::write(leftover_trash.join("stale.bin"), "trash").unwrap();
+    std::fs::write(legacy_flat_debug.join("sentinel.bin"), "legacy").unwrap();
+
+    let active_paths = BTreeSet::new();
+    let recent = prune_merged_ephemeral_worktrees(
+        &wt_root,
+        &repo,
+        "bridge",
+        "main",
+        &active_paths,
+        Duration::from_secs(3600),
+    );
+    assert_eq!(recent.pruned_target_dirs, 0);
+    assert!(target_orphan_item.exists());
+    assert!(target_orphan_thread.exists());
+    assert!(target_orphan_channel.exists());
+    assert!(leftover_trash.exists());
+
+    let report = prune_merged_ephemeral_worktrees(
+        &wt_root,
+        &repo,
+        "bridge",
+        "main",
+        &active_paths,
+        Duration::ZERO,
+    );
+    assert_eq!(report.pruned_target_dirs, 3);
+    assert!(!target_orphan_item.exists());
+    assert!(!target_orphan_thread.exists());
+    assert!(!target_orphan_channel.exists());
+    assert!(legacy_flat_debug.join("sentinel.bin").exists());
+
+    for _ in 0..40 {
+        if !leftover_trash.exists() {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    assert!(!leftover_trash.exists(), "leftover trash should be cleared");
+
+    let _ = std::fs::remove_dir_all(&tmp);
+}
+
+#[test]
+fn cleanup_worktree_if_clean_removes_only_matching_cargo_target_dir() {
+    use bridge_dispatch::{ensure_worktree_cargo_target_dir, ensure_worktree_for_branch};
+
+    let tmp = std::env::temp_dir().join(format!("bridge-cleanup-target-{}", uuid::Uuid::new_v4()));
+    let (repo, _merger, wt_root) = setup_prune_fixture_repo(&tmp);
+    std::fs::write(repo.join("Cargo.toml"), "[workspace]\n").unwrap();
+
+    let wt_a = ensure_worktree_for_branch(
+        &wt_root,
+        &repo,
+        "bridge",
+        "neon-mac",
+        "item:aaaa1111",
+        "main",
+    )
+    .expect("wt_a");
+    let wt_b = ensure_worktree_for_branch(
+        &wt_root,
+        &repo,
+        "bridge",
+        "neon-mac",
+        "item:bbbb2222",
+        "main",
+    )
+    .expect("wt_b");
+    let target_a = ensure_worktree_cargo_target_dir(&wt_root, &repo, &wt_a.path).expect("target_a");
+    let target_b = ensure_worktree_cargo_target_dir(&wt_root, &repo, &wt_b.path).expect("target_b");
+    assert_ne!(target_a, target_b);
+
+    // Dirty wt_a is skipped and keeps its target dir.
+    std::fs::write(wt_a.path.join("wip.txt"), "dirty\n").unwrap();
+    assert!(!cleanup_worktree_if_clean(&wt_root, &wt_a.path).expect("skip dirty"));
+    assert!(target_a.exists());
+
+    // Clean wt_b is removed along with its target dir (atomically moved to trash), leaving wt_a untouched.
+    assert!(cleanup_worktree_if_clean(&wt_root, &wt_b.path).expect("remove clean"));
+    assert!(!wt_b.path.exists());
+    assert!(!target_b.exists());
+    assert!(target_a.exists());
+
+    // Recreating target_b immediately after cleanup works cleanly with a fresh last-used marker.
+    let recreated_b =
+        ensure_worktree_cargo_target_dir(&wt_root, &repo, &wt_b.path).expect("recreated target_b");
+    assert_eq!(recreated_b, target_b);
     assert!(
-        wt_channel.path.exists(),
-        "persistent ch-general must survive"
+        recreated_b
+            .join(bridge_dispatch::CARGO_TARGET_LAST_USED_MARKER)
+            .is_file()
+    );
+
+    let _ = std::fs::remove_dir_all(&tmp);
+}
+
+#[test]
+fn two_worktrees_with_isolated_cargo_target_dirs_do_not_cross_compile() {
+    use bridge_dispatch::{ensure_worktree_cargo_target_dir, resolve_worktree_location};
+
+    let tmp = std::env::temp_dir().join(format!("bridge-no-cross-wt-{}", uuid::Uuid::new_v4()));
+    let wt_root = tmp.join("worktrees");
+    let wt_a = resolve_worktree_location(&wt_root, "bridge", "opus-mac", "thread:aaaaaaaa").path;
+    let wt_b = resolve_worktree_location(&wt_root, "bridge", "neon-mac", "item:bbbbbbbb").path;
+
+    for (wt, label) in [(&wt_b, "from-B"), (&wt_a, "from-A")] {
+        std::fs::create_dir_all(wt.join("liba/src")).unwrap();
+        std::fs::create_dir_all(wt.join("app/src")).unwrap();
+        std::fs::write(
+            wt.join("Cargo.toml"),
+            "[workspace]\nresolver = \"3\"\nmembers = [\"liba\", \"app\"]\n",
+        )
+        .unwrap();
+        std::fs::write(
+            wt.join("liba/Cargo.toml"),
+            "[package]\nname = \"liba\"\nversion = \"0.1.0\"\nedition = \"2024\"\n",
+        )
+        .unwrap();
+        std::fs::write(
+            wt.join("liba/src/lib.rs"),
+            format!("pub fn value() -> &'static str {{ \"{label}\" }}\n"),
+        )
+        .unwrap();
+        std::fs::write(
+            wt.join("app/Cargo.toml"),
+            "[package]\nname = \"app\"\nversion = \"0.1.0\"\nedition = \"2024\"\n\n[dependencies]\nliba = { path = \"../liba\" }\n",
+        )
+        .unwrap();
+        std::fs::write(
+            wt.join("app/src/lib.rs"),
+            format!("#[test]\nfn check_val() {{ assert_eq!(liba::value(), \"{label}\"); }}\n"),
+        )
+        .unwrap();
+    }
+
+    let target_a = ensure_worktree_cargo_target_dir(&wt_root, &wt_a, &wt_a).expect("target_a");
+    let target_b = ensure_worktree_cargo_target_dir(&wt_root, &wt_b, &wt_b).expect("target_b");
+    assert_ne!(target_a, target_b);
+
+    // Ensure wt_a is built after wt_b was written (the exact ordering that poisoned shared target dirs).
+    let out_a = std::process::Command::new("cargo")
+        .args(["test", "--offline"])
+        .current_dir(&wt_a)
+        .env("CARGO_TARGET_DIR", &target_a)
+        .output()
+        .expect("run cargo test in wt_a");
+    assert!(
+        out_a.status.success(),
+        "wt_a failed:\n{}",
+        String::from_utf8_lossy(&out_a.stderr)
+    );
+
+    // Even with wt_b's sources older than wt_a's build artifacts, wt_b must build and pass against liba = "from-B".
+    let out_b = std::process::Command::new("cargo")
+        .args(["test", "--offline"])
+        .current_dir(&wt_b)
+        .env("CARGO_TARGET_DIR", &target_b)
+        .output()
+        .expect("run cargo test in wt_b");
+    assert!(
+        out_b.status.success(),
+        "wt_b failed:\n{}\n{}",
+        String::from_utf8_lossy(&out_b.stdout),
+        String::from_utf8_lossy(&out_b.stderr)
+    );
+
+    // Also confirm touching wt_b/app alone still links against wt_b's own liba.
+    let app_rs = wt_b.join("app/src/lib.rs");
+    let mut app_src = std::fs::read_to_string(&app_rs).unwrap();
+    app_src.push_str("// touch\n");
+    std::fs::write(&app_rs, app_src).unwrap();
+    let out_b2 = std::process::Command::new("cargo")
+        .args(["test", "--offline"])
+        .current_dir(&wt_b)
+        .env("CARGO_TARGET_DIR", &target_b)
+        .output()
+        .expect("re-run cargo test in wt_b");
+    assert!(
+        out_b2.status.success(),
+        "wt_b re-run failed:\n{}\n{}",
+        String::from_utf8_lossy(&out_b2.stdout),
+        String::from_utf8_lossy(&out_b2.stderr)
     );
 
     let _ = std::fs::remove_dir_all(&tmp);
@@ -3190,6 +3637,7 @@ fn project_scoped_toolchains_and_extra_commands_flow_to_claude_and_agy_with_hard
         .iter()
         .filter_map(|v| v.as_str())
         .collect();
+    assert!(allow.contains(&"command(gh pr ready)"));
     assert!(allow.contains(&"command(swiftc)"));
     assert!(allow.contains(&"command(rtk swiftc)"));
     assert!(allow.contains(&"command(xcodebuild)"));
@@ -3200,6 +3648,30 @@ fn project_scoped_toolchains_and_extra_commands_flow_to_claude_and_agy_with_hard
     assert!(deny.contains(&"command(xcrun bash)"));
     assert!(deny.contains(&"command(xcrun devicectl)"));
     assert!(deny.contains(&"command(rtk xcrun bash)"));
+}
+
+#[test]
+fn tool_command_approval_options_include_description_for_recommended_choice() {
+    use bridge_core::{ApprovalOptionInput, ToolchainPreset};
+    use bridge_dispatch::build_tool_command_approval_options;
+
+    for (prefix, preset) in [("swift", Some(ToolchainPreset::SwiftIos)), ("just", None)] {
+        let options = build_tool_command_approval_options(prefix, "DemoApp", preset);
+        assert_eq!(options.len(), 3);
+        let first = match &options[0] {
+            ApprovalOptionInput::Structured(spec) => Some(spec),
+            ApprovalOptionInput::Label(_) => None,
+        }
+        .expect("expected structured option");
+        assert!(first.recommended);
+        assert!(
+            first
+                .description
+                .as_deref()
+                .is_some_and(|d| !d.trim().is_empty()),
+            "recommended option must carry a non-empty description"
+        );
+    }
 }
 
 #[test]
@@ -3357,6 +3829,791 @@ fn worktree_lock_serializes_exclusive_and_shared_access_and_guards_cleanup() {
     let _ = std::fs::remove_dir_all(&tmp);
 }
 
+#[test]
+fn ensure_worktree_does_not_detach_locked_sibling_worktree() {
+    use bridge_dispatch::{ensure_worktree_for_branch, try_acquire_worktree_lock_at};
+
+    let tmp = std::env::temp_dir().join(format!(
+        "bridge-wt-lock-handoff-{}-{}",
+        std::process::id(),
+        uuid::Uuid::new_v4()
+    ));
+    let repo = tmp.join("repo");
+    let wt_root = tmp.join("wt");
+    std::fs::create_dir_all(&repo).expect("create repo");
+    run_git_fixture(&repo, &["init", "-b", "main"]);
+    run_git_fixture(&repo, &["config", "user.email", "test@bridge.local"]);
+    run_git_fixture(&repo, &["config", "user.name", "Test"]);
+    std::fs::write(repo.join("README.md"), "hello\n").expect("write readme");
+    run_git_fixture(&repo, &["add", "."]);
+    run_git_fixture(&repo, &["commit", "-m", "init"]);
+
+    let ch_wt = ensure_worktree_for_branch(
+        &wt_root,
+        &repo,
+        "demo",
+        "neon-mac",
+        "channel:general",
+        "main",
+    )
+    .expect("create ch-general");
+    run_git_fixture(
+        &ch_wt.path,
+        &["checkout", "-b", "bridge/neon-mac/item-55667788"],
+    );
+    std::fs::write(ch_wt.path.join("feat.txt"), "v1\n").expect("write feat");
+    run_git_fixture(&ch_wt.path, &["add", "."]);
+    run_git_fixture(&ch_wt.path, &["commit", "-m", "feat"]);
+
+    // Hold the sibling worktree's lock (simulating a live turn in ch-general).
+    let _holder_lock = try_acquire_worktree_lock_at(&wt_root, &ch_wt.path, true, None)
+        .expect("lock io")
+        .expect("acquire sibling lock");
+
+    let item_wt = ensure_worktree_for_branch(
+        &wt_root,
+        &repo,
+        "demo",
+        "neon-mac",
+        "item:55667788-aaaa-bbbb-cccc-000000000000",
+        "main",
+    )
+    .expect("create item worktree without detaching locked sibling");
+    assert_eq!(item_wt.branch, "bridge/neon-mac/item-55667788-r2");
+    assert!(item_wt.dirty_warning.is_some());
+
+    let head_out = std::process::Command::new("git")
+        .arg("-C")
+        .arg(&ch_wt.path)
+        .args(["rev-parse", "--abbrev-ref", "HEAD"])
+        .output()
+        .expect("git rev-parse");
+    assert_eq!(
+        String::from_utf8_lossy(&head_out.stdout).trim(),
+        "bridge/neon-mac/item-55667788",
+        "locked sibling worktree must not be detached"
+    );
+
+    let _ = std::fs::remove_dir_all(&tmp);
+}
+
+#[test]
+fn ensure_worktree_hands_over_clean_branch_from_sibling_and_branches_cleanly_when_dirty() {
+    use bridge_dispatch::ensure_worktree_for_branch;
+    use std::process::Command;
+
+    let tmp = std::env::temp_dir().join(format!(
+        "bridge-wt-handoff-{}-{}",
+        std::process::id(),
+        uuid::Uuid::new_v4()
+    ));
+    let repo = tmp.join("repo");
+    let wt_root = tmp.join("wt");
+    std::fs::create_dir_all(&repo).unwrap();
+    let git = |dir: &Path, args: &[&str]| {
+        let out = Command::new("git")
+            .arg("-C")
+            .arg(dir)
+            .args(args)
+            .env("GIT_AUTHOR_NAME", "Test")
+            .env("GIT_AUTHOR_EMAIL", "test@bridge.local")
+            .env("GIT_COMMITTER_NAME", "Test")
+            .env("GIT_COMMITTER_EMAIL", "test@bridge.local")
+            .output()
+            .expect("git");
+        assert!(
+            out.status.success(),
+            "git {args:?} failed: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+    };
+    git(&repo, &["init", "-b", "main"]);
+    std::fs::write(repo.join("README.md"), "hello\n").unwrap();
+    git(&repo, &["add", "."]);
+    git(&repo, &["commit", "-m", "init"]);
+
+    // Agent starts in ch-general and creates/checks out an item branch there, then pushes cleanly.
+    let ch_wt = ensure_worktree_for_branch(
+        &wt_root,
+        &repo,
+        "demo",
+        "neon-mac",
+        "channel:general",
+        "main",
+    )
+    .expect("create ch-general");
+    git(
+        &ch_wt.path,
+        &["checkout", "-b", "bridge/neon-mac/item-12345678"],
+    );
+    std::fs::write(ch_wt.path.join("feat.txt"), "v1\n").unwrap();
+    git(&ch_wt.path, &["add", "."]);
+    git(&ch_wt.path, &["commit", "-m", "feat"]);
+
+    // Now Autopilot wakes neon-mac in scope item:12345678... -> must NOT fail closed!
+    let item_wt = ensure_worktree_for_branch(
+        &wt_root,
+        &repo,
+        "demo",
+        "neon-mac",
+        "item:12345678-aaaa-bbbb-cccc-000000000000",
+        "main",
+    )
+    .expect("hand over clean branch from sibling worktree");
+    assert_eq!(item_wt.branch, "bridge/neon-mac/item-12345678");
+    assert!(item_wt.dirty_warning.is_none());
+    assert!(item_wt.path.join("feat.txt").exists());
+
+    // Next ch-general turn cleanly reattaches to its own branch instead of staying detached.
+    let ch_reused = ensure_worktree_for_branch(
+        &wt_root,
+        &repo,
+        "demo",
+        "neon-mac",
+        "channel:general",
+        "main",
+    )
+    .expect("reuse ch-general");
+    assert_eq!(ch_reused.branch, "bridge/neon-mac/ch-general");
+
+    // Dirty sibling case: preserve uncommitted changes and cut a fresh -r2 branch off the tip.
+    git(
+        &ch_reused.path,
+        &["checkout", "-b", "bridge/neon-mac/item-deadbeef"],
+    );
+    std::fs::write(ch_reused.path.join("wip.txt"), "dirty\n").unwrap();
+    let dirty_wt = ensure_worktree_for_branch(
+        &wt_root,
+        &repo,
+        "demo",
+        "neon-mac",
+        "item:deadbeef-aaaa-bbbb-cccc-000000000000",
+        "main",
+    )
+    .expect("fallback branch off dirty sibling tip");
+    assert_eq!(dirty_wt.branch, "bridge/neon-mac/item-deadbeef-r2");
+    assert!(dirty_wt.dirty_warning.is_some());
+    assert!(ch_reused.path.join("wip.txt").exists());
+
+    let _ = std::fs::remove_dir_all(&tmp);
+}
+
+#[test]
+fn verified_pr_autopilot_wakeup_grants_worktree_edit_in_review_phase() {
+    use bridge_core::{AgentRole, MessageSource, PermissionProfile, TurnPhase};
+    use bridge_dispatch::{
+        ResolvedScope, resolve_turn_permission_profile_for_message, resolve_turn_phase,
+    };
+
+    let mut msg = sample_msg(
+        42,
+        "demo",
+        "reviews",
+        "bridge",
+        Some(AgentRole::Agent),
+        MessageSource::System,
+        "@neon-mac [Autopilot: Wake Opposite Reviewer When Verified] All required hub verification suites passed on #5 @ abcdef01. Ready for cross-model review.",
+        vec!["neon-mac"],
+    );
+    msg.external_ref = Some("autopilot-work:rule-1:vpass:demo:abcdef01".to_string());
+
+    let profile = resolve_turn_permission_profile_for_message(
+        PermissionProfile::WorktreeEdit,
+        PermissionProfile::WorktreeEdit,
+        false,
+        &msg,
+        true,
+    );
+    assert_eq!(profile, PermissionProfile::WorktreeEdit);
+
+    let scope = ResolvedScope {
+        scope_key: "pr:5".to_string(),
+        reply_channel: "reviews".to_string(),
+    };
+    let phase = resolve_turn_phase(&msg, &scope, profile, None, false);
+    assert_eq!(phase, TurnPhase::Review);
+}
+
+#[test]
+fn effective_project_policy_resolves_build_priority_live_then_toml_then_normal() {
+    use bridge_core::BuildPriority;
+
+    // Default (neither TOML nor live set) -> Normal.
+    let base_default = ProjectDispatchConfig {
+        enabled: true,
+        cwd: PathBuf::from("/tmp/demo"),
+        ..ProjectDispatchConfig::default()
+    };
+    let policy = EffectiveProjectPolicy::resolve(&base_default, "demo", &[]);
+    assert_eq!(policy.build_priority, BuildPriority::Normal);
+
+    // TOML baseline applies when live override is None.
+    let base_high = ProjectDispatchConfig {
+        enabled: true,
+        cwd: PathBuf::from("/tmp/demo"),
+        build_priority: Some(BuildPriority::High),
+        ..ProjectDispatchConfig::default()
+    };
+    let policy = EffectiveProjectPolicy::resolve(&base_high, "demo", &[]);
+    assert_eq!(policy.build_priority, BuildPriority::High);
+
+    // Live override wins over TOML baseline (case-insensitive project slug match).
+    let live_low = ProjectDispatchSettings {
+        project_slug: "Demo".to_string(),
+        build_priority: Some(BuildPriority::Low),
+        ..Default::default()
+    };
+    let policy =
+        EffectiveProjectPolicy::resolve(&base_high, "demo", std::slice::from_ref(&live_low));
+    assert_eq!(policy.build_priority, BuildPriority::Low);
+
+    // Live override with build_priority = None falls back to TOML baseline.
+    let live_none = ProjectDispatchSettings {
+        project_slug: "demo".to_string(),
+        enabled: Some(true),
+        build_priority: None,
+        ..Default::default()
+    };
+    let policy = EffectiveProjectPolicy::resolve(&base_high, "demo", &[live_none]);
+    assert_eq!(policy.build_priority, BuildPriority::High);
+
+    // Unrelated project row is ignored.
+    let policy = EffectiveProjectPolicy::resolve(&base_default, "other", &[live_low]);
+    assert_eq!(policy.build_priority, BuildPriority::Normal);
+}
+
+fn assert_lease_env_overrides(spec: &bridge_dispatch::CommandSpec) {
+    let path = spec.env_overrides.get("PATH").expect("PATH override");
+    assert!(
+        path == "/tmp/bridge-test-shims" || path.starts_with("/tmp/bridge-test-shims:"),
+        "expected shim_dir prepended to PATH, got: {path}"
+    );
+    for (key, expected) in [
+        ("BRIDGE_LEASE_URL", "http://127.0.0.1:7777"),
+        ("BRIDGE_LEASE_TOKEN", "blt_turn_token_abc"),
+        ("BRIDGE_LEASE_PROJECT", "demo"),
+        ("BRIDGE_LEASE_AGENT", "agent-1"),
+        ("BRIDGE_LEASE_SKIP_NICE", "1"),
+        ("BRIDGE_LEASE_BIN", "/usr/local/bin/bridge"),
+        ("BRIDGE_LEASE_SOCK", "/tmp/bridge-test/lease.sock"),
+    ] {
+        assert_eq!(
+            spec.env_overrides.get(key).map(String::as_str),
+            Some(expected),
+            "mismatch for {key}"
+        );
+    }
+    assert!(!spec.env_overrides.contains_key("BRIDGE_TOKEN"));
+}
+
+#[test]
+fn command_spec_propagates_nice_level_and_lease_env_without_mutating_program_or_args() {
+    use bridge_core::BuildPriority;
+    use bridge_dispatch::TurnLeaseEnv;
+
+    let lease_env = TurnLeaseEnv {
+        shim_dir: PathBuf::from("/tmp/bridge-test-shims"),
+        hub_url: "http://127.0.0.1:7777".to_string(),
+        lease_token: "blt_turn_token_abc".to_string(),
+        project_slug: "demo".to_string(),
+        agent_id: "agent-1".to_string(),
+        bridge_bin: PathBuf::from("/usr/local/bin/bridge"),
+        lease_sock: Some(PathBuf::from("/tmp/bridge-test/lease.sock")),
+    };
+
+    for (priority, expected_nice) in [
+        (BuildPriority::High, 4),
+        (BuildPriority::Normal, 10),
+        (BuildPriority::Low, 15),
+    ] {
+        let mut req = make_shared_target_request(
+            PathBuf::from("/tmp/demo-wt"),
+            PermissionProfile::WorktreeEdit,
+            PathBuf::from("/tmp/unused"),
+        );
+        req.cargo_target_dir = None;
+        req.nice_level = Some(priority.nice_level());
+        req.lease_env = Some(lease_env.clone());
+
+        let claude_spec = ClaudeDriver::new(Some(PathBuf::from("/opt/bin/claude")))
+            .build_command_spec(&req, Path::new("/tmp/mcp.json"))
+            .expect("claude spec");
+        assert_eq!(claude_spec.program, PathBuf::from("/opt/bin/claude"));
+        assert_eq!(claude_spec.nice_level, Some(expected_nice));
+        assert!(!claude_spec.args.iter().any(|a| a.contains("/usr/bin/nice")));
+        assert_lease_env_overrides(&claude_spec);
+
+        let agy_spec = AgyDriver::new(Some(PathBuf::from("/opt/bin/agy")))
+            .build_command_spec(&req, Path::new("/tmp/agy.json"))
+            .expect("agy spec");
+        assert_eq!(agy_spec.program, PathBuf::from("/opt/bin/agy"));
+        assert_eq!(agy_spec.nice_level, Some(expected_nice));
+        assert!(!agy_spec.args.iter().any(|a| a.contains("/usr/bin/nice")));
+        assert_lease_env_overrides(&agy_spec);
+
+        // ReadReviewReply keeps nice_level but NEVER injects lease shims or lease tokens.
+        req.permission_profile = PermissionProfile::ReadReviewReply;
+        for spec in [
+            ClaudeDriver::new(None)
+                .build_command_spec(&req, Path::new("/tmp/mcp.json"))
+                .expect("claude ro spec"),
+            AgyDriver::new(None)
+                .build_command_spec(&req, Path::new("/tmp/agy.json"))
+                .expect("agy ro spec"),
+        ] {
+            assert_eq!(spec.nice_level, Some(expected_nice));
+            assert!(spec.env_overrides.is_empty());
+        }
+    }
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn execute_command_spec_applies_nice_level_and_path_override_live() {
+    let base_spec = bridge_dispatch::CommandSpec {
+        program: PathBuf::from("/bin/sh"),
+        args: vec!["-c".to_string(), "ps -o nice= -p $$".to_string()],
+        cwd: std::env::temp_dir(),
+        stdin_prompt: String::new(),
+        env_overrides: std::collections::BTreeMap::new(),
+        nice_level: None,
+    };
+    let base_nice: i32 = bridge_dispatch::execute_command_spec(&base_spec, 10)
+        .await
+        .expect("baseline nice check")
+        .trim()
+        .parse()
+        .expect("parse baseline nice");
+
+    let mut overrides = std::collections::BTreeMap::new();
+    overrides.insert(
+        "PATH".to_string(),
+        "/tmp/custom-shim-dir:/usr/bin:/bin".to_string(),
+    );
+    overrides.insert(
+        "BRIDGE_LEASE_TOKEN".to_string(),
+        "blt_live_check_123".to_string(),
+    );
+    overrides.insert("BRIDGE_LEASE_SKIP_NICE".to_string(), "1".to_string());
+
+    let niced_spec = bridge_dispatch::CommandSpec {
+        program: PathBuf::from("/bin/sh"),
+        args: vec![
+            "-c".to_string(),
+            "printf 'NICE=%s\\nPATH=%s\\nLEASE=%s\\nSKIP=%s\\nTOKEN=%s\\n' \
+             \"$(ps -o nice= -p $$ | tr -d ' ')\" \
+             \"$PATH\" \"${BRIDGE_LEASE_TOKEN:-}\" \"${BRIDGE_LEASE_SKIP_NICE:-}\" \
+             \"${BRIDGE_TOKEN:-}\""
+                .to_string(),
+        ],
+        cwd: std::env::temp_dir(),
+        stdin_prompt: String::new(),
+        env_overrides: overrides,
+        nice_level: Some(10),
+    };
+    let out = bridge_dispatch::execute_command_spec(&niced_spec, 10)
+        .await
+        .expect("niced command succeeds");
+    let child_nice: i32 = out
+        .lines()
+        .find_map(|l| l.strip_prefix("NICE="))
+        .expect("NICE line")
+        .trim()
+        .parse()
+        .expect("parse child nice");
+
+    if Path::new("/usr/bin/nice").is_file() {
+        assert!(
+            child_nice >= (base_nice + 10).min(19),
+            "expected child nice >= min(base+10, 19), got base={base_nice}, child={child_nice}"
+        );
+    }
+    assert!(
+        out.lines()
+            .any(|l| l == "PATH=/tmp/custom-shim-dir:/usr/bin:/bin"),
+        "expected overridden PATH in child env, got:\n{out}"
+    );
+    assert!(out.lines().any(|l| l == "LEASE=blt_live_check_123"));
+    assert!(out.lines().any(|l| l == "SKIP=1"));
+    assert!(out.lines().any(|l| l == "TOKEN="));
+}
+
+#[tokio::test]
+async fn hub_client_issue_turn_lease_token_posts_contract_and_handles_errors() {
+    use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+    use tokio::net::TcpListener;
+
+    let listener = TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind loopback");
+    let addr = listener.local_addr().expect("local addr");
+
+    let server = tokio::spawn(async move {
+        // Request 1: happy path returning blt_ token.
+        let (mut sock, _) = listener.accept().await.expect("accept 1");
+        let mut buf = vec![0_u8; 4096];
+        let n = sock.read(&mut buf).await.expect("read 1");
+        let raw_req = String::from_utf8_lossy(&buf[..n]).to_string();
+        let body = r#"{"token":"blt_0123456789abcdef","expires_at":"2026-12-30T19:00:00Z"}"#;
+        let resp = format!(
+            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+            body.len(),
+            body
+        );
+        sock.write_all(resp.as_bytes()).await.expect("write 1");
+        let _ = sock.shutdown().await;
+
+        // Request 2: 404 (older hub without endpoint).
+        let (mut sock2, _) = listener.accept().await.expect("accept 2");
+        let _ = sock2.read(&mut buf).await;
+        let resp2 =
+            "HTTP/1.1 404 Not Found\r\nContent-Length: 9\r\nConnection: close\r\n\r\nnot found";
+        sock2.write_all(resp2.as_bytes()).await.expect("write 2");
+        let _ = sock2.shutdown().await;
+
+        raw_req
+    });
+
+    let client =
+        bridge_dispatch::HubClient::new(format!("http://{addr}"), "agent-bearer-tok").unwrap();
+    let token = client
+        .issue_turn_lease_token("demo", "agent-1", 1920)
+        .await
+        .expect("issue turn lease token");
+    assert_eq!(token, "blt_0123456789abcdef");
+
+    let err = client
+        .issue_turn_lease_token("demo", "agent-1", 1920)
+        .await
+        .expect_err("404 must error");
+    assert!(err.to_string().contains("404"));
+
+    let raw_req = server.await.expect("server task");
+    let lower = raw_req.to_ascii_lowercase();
+    assert!(raw_req.starts_with("POST /api/leases/turn-token HTTP/1.1"));
+    assert!(lower.contains("authorization: bearer agent-bearer-tok"));
+    let json_body = raw_req.split("\r\n\r\n").nth(1).expect("http body");
+    let parsed: serde_json::Value = serde_json::from_str(json_body).expect("json body");
+    assert_eq!(parsed["project_slug"], "demo");
+    assert_eq!(parsed["agent_id"], "agent-1");
+    assert_eq!(parsed["ttl_secs"], 1920);
+}
+
+#[test]
+fn orchestrator_mcp_tool_allowlists_separate_observability_from_control() {
+    use bridge_dispatch::{
+        CLAUDE_WORKTREE_EDIT_CORE_TOOLS, DEFAULT_CLAUDE_READ_REVIEW_TOOLS,
+        DEFAULT_CLAUDE_WORKTREE_EDIT_TOOLS, PERMITTED_READ_REVIEW_TOOLS,
+    };
+
+    const READ_ONLY_ORCH_TOOLS: &[&str] = &[
+        "mcp__bridge__bridge_runs_list",
+        "mcp__bridge__bridge_run_inspect",
+        "mcp__bridge__bridge_sessions_list",
+        "mcp__bridge__bridge_leases_status",
+        "mcp__bridge__bridge_subagent_status",
+    ];
+    const CONTROL_ORCH_TOOLS: &[&str] = &[
+        "mcp__bridge__bridge_run_cancel",
+        "mcp__bridge__bridge_run_steer",
+        "mcp__bridge__bridge_lease_cancel",
+        "mcp__bridge__bridge_dispatch_pause",
+        "mcp__bridge__bridge_subagent_spawn",
+        "mcp__bridge__bridge_subagent_wait",
+        "mcp__bridge__bridge_subagent_cancel",
+    ];
+
+    for tool in READ_ONLY_ORCH_TOOLS {
+        assert!(
+            DEFAULT_CLAUDE_READ_REVIEW_TOOLS.contains(tool),
+            "expected {tool} in DEFAULT_CLAUDE_READ_REVIEW_TOOLS"
+        );
+        assert!(
+            CLAUDE_WORKTREE_EDIT_CORE_TOOLS.contains(tool),
+            "expected {tool} in CLAUDE_WORKTREE_EDIT_CORE_TOOLS"
+        );
+        assert!(
+            DEFAULT_CLAUDE_WORKTREE_EDIT_TOOLS.contains(tool),
+            "expected {tool} in DEFAULT_CLAUDE_WORKTREE_EDIT_TOOLS"
+        );
+    }
+    for tool in CONTROL_ORCH_TOOLS {
+        assert!(
+            !DEFAULT_CLAUDE_READ_REVIEW_TOOLS.contains(tool),
+            "{tool} must NEVER appear in DEFAULT_CLAUDE_READ_REVIEW_TOOLS"
+        );
+        assert!(
+            !PERMITTED_READ_REVIEW_TOOLS.contains(tool),
+            "{tool} must NEVER appear in PERMITTED_READ_REVIEW_TOOLS"
+        );
+        assert!(
+            CLAUDE_WORKTREE_EDIT_CORE_TOOLS.contains(tool),
+            "expected {tool} in CLAUDE_WORKTREE_EDIT_CORE_TOOLS"
+        );
+        assert!(
+            DEFAULT_CLAUDE_WORKTREE_EDIT_TOOLS.contains(tool),
+            "expected {tool} in DEFAULT_CLAUDE_WORKTREE_EDIT_TOOLS"
+        );
+    }
+
+    // Config validation rejects control/spawn tools on ReadReviewReply agents, accepts on WorktreeEdit.
+    let bad_ro = r#"
+enabled = true
+[[agents]]
+agent_id = "worker-ro"
+runtime = "claude"
+permission_profile = "read_review_reply"
+allowed_tools = ["Read", "mcp__bridge__bridge_subagent_spawn"]
+"#;
+    assert!(DispatchConfig::from_toml_str(bad_ro).is_err());
+
+    let ok_edit = r#"
+enabled = true
+[[agents]]
+agent_id = "worker-edit"
+runtime = "claude"
+permission_profile = "worktree_edit"
+allowed_tools = ["Read", "mcp__bridge__bridge_runs_list", "mcp__bridge__bridge_subagent_spawn"]
+"#;
+    assert!(DispatchConfig::from_toml_str(ok_edit).is_ok());
+}
+
+#[test]
+fn subagent_scope_provenance_and_permission_routing() {
+    use bridge_core::{
+        SYSTEM_AUTHOR_ID, SubagentWorktreeMode, subagent_channel, subagent_external_ref,
+    };
+    use bridge_dispatch::{
+        is_bridge_system_subagent_read_wakeup, is_bridge_system_work_wakeup,
+        resolve_turn_permission_profile_for_message,
+    };
+
+    let channel = subagent_channel("sub-1234abcd");
+    let scope = resolve_scope(&channel, "@worker-1 check #99 and fix");
+    assert_eq!(scope.scope_key, "subagent:sub-1234abcd");
+    assert_eq!(scope.reply_channel, "subagent:sub-1234abcd");
+
+    let mut agent = sample_agent("worker-1", "Worker One");
+    agent.allowed_projects = vec!["demo".to_string()];
+
+    let make_sub_msg = |mode: SubagentWorktreeMode, body: &str| {
+        let mut msg = sample_msg(
+            301,
+            "demo",
+            &channel,
+            SYSTEM_AUTHOR_ID,
+            Some(AgentRole::Agent),
+            MessageSource::System,
+            body,
+            vec!["worker-1"],
+        );
+        msg.external_ref = Some(subagent_external_ref("sub-1234abcd", mode));
+        msg
+    };
+    let work_msg = make_sub_msg(
+        SubagentWorktreeMode::Isolated,
+        "@worker-1 Please review PR #42 and implement the fix",
+    );
+    let read_msg = make_sub_msg(
+        SubagentWorktreeMode::ReadOnly,
+        "@worker-1 Inspect the router module",
+    );
+
+    for msg in [&work_msg, &read_msg] {
+        assert_eq!(
+            evaluate_trigger(msg, &agent),
+            TriggerDecision::Dispatch {
+                scope: scope.clone(),
+                human_triggered: false,
+            }
+        );
+    }
+
+    assert!(is_bridge_system_work_wakeup(&work_msg));
+    assert!(!is_bridge_system_subagent_read_wakeup(&work_msg));
+    assert!(!is_bridge_system_work_wakeup(&read_msg));
+    assert!(is_bridge_system_subagent_read_wakeup(&read_msg));
+
+    assert_eq!(
+        resolve_turn_permission_profile_for_message(
+            PermissionProfile::WorktreeEdit,
+            PermissionProfile::WorktreeEdit,
+            false,
+            &work_msg,
+            true,
+        ),
+        PermissionProfile::WorktreeEdit
+    );
+    assert_eq!(
+        resolve_turn_permission_profile_for_message(
+            PermissionProfile::WorktreeEdit,
+            PermissionProfile::WorktreeEdit,
+            false,
+            &work_msg,
+            false,
+        ),
+        PermissionProfile::ReadReviewReply
+    );
+    assert_eq!(
+        resolve_turn_permission_profile_for_message(
+            PermissionProfile::WorktreeEdit,
+            PermissionProfile::WorktreeEdit,
+            true,
+            &read_msg,
+            true,
+        ),
+        PermissionProfile::ReadReviewReply
+    );
+}
+
+#[test]
+fn subagent_scope_turn_phase_and_skill_mode_routing() {
+    use bridge_core::{
+        SYSTEM_AUTHOR_ID, SkillMode, SubagentWorktreeMode, TurnPhase, subagent_channel,
+        subagent_external_ref,
+    };
+    use bridge_dispatch::{infer_turn_skill_mode, resolve_turn_phase};
+
+    let channel = subagent_channel("sub-1234abcd");
+    let scope = resolve_scope(&channel, "@worker-1 task");
+
+    let mut work_msg = sample_msg(
+        302,
+        "demo",
+        &channel,
+        SYSTEM_AUTHOR_ID,
+        Some(AgentRole::Agent),
+        MessageSource::System,
+        "@worker-1 Please review PR #42 and implement the fix",
+        vec!["worker-1"],
+    );
+    work_msg.external_ref = Some(subagent_external_ref(
+        "sub-1234abcd",
+        SubagentWorktreeMode::Isolated,
+    ));
+
+    let mut read_msg = sample_msg(
+        303,
+        "demo",
+        &channel,
+        SYSTEM_AUTHOR_ID,
+        Some(AgentRole::Agent),
+        MessageSource::System,
+        "@worker-1 Inspect the router module",
+        vec!["worker-1"],
+    );
+    read_msg.external_ref = Some(subagent_external_ref(
+        "sub-1234abcd",
+        SubagentWorktreeMode::ReadOnly,
+    ));
+
+    assert_eq!(
+        resolve_turn_phase(
+            &work_msg,
+            &scope,
+            PermissionProfile::WorktreeEdit,
+            None,
+            false
+        ),
+        TurnPhase::Implement
+    );
+    assert_eq!(
+        infer_turn_skill_mode(
+            &work_msg,
+            &scope,
+            PermissionProfile::WorktreeEdit,
+            None,
+            false
+        ),
+        SkillMode::Build
+    );
+    assert_eq!(
+        resolve_turn_phase(
+            &read_msg,
+            &scope,
+            PermissionProfile::ReadReviewReply,
+            None,
+            false
+        ),
+        TurnPhase::Review
+    );
+    assert_eq!(
+        infer_turn_skill_mode(
+            &read_msg,
+            &scope,
+            PermissionProfile::ReadReviewReply,
+            None,
+            false
+        ),
+        SkillMode::Review
+    );
+}
+
+#[test]
+fn subagent_worktree_naming_and_ephemeral_pruning() {
+    use bridge_dispatch::prune_merged_ephemeral_worktrees;
+    use std::collections::BTreeSet;
+    use std::time::Duration;
+
+    let tmp = std::env::temp_dir().join(format!("bridge-sub-wt-{}", uuid::Uuid::new_v4()));
+    let repo = tmp.join("repo");
+    let wt_root = tmp.join("worktrees");
+    std::fs::create_dir_all(&repo).unwrap();
+    std::fs::write(repo.join("README.md"), "# Demo\n").unwrap();
+
+    for args in [
+        &["init", "-q", "-b", "main"][..],
+        &["config", "user.name", "Bridge Test"][..],
+        &["config", "user.email", "test@example.invalid"][..],
+        &["add", "README.md"][..],
+        &["commit", "-q", "-m", "init"][..],
+    ] {
+        let st = std::process::Command::new("git")
+            .args(args)
+            .current_dir(&repo)
+            .status()
+            .expect("git init");
+        assert!(st.success(), "git {args:?} failed");
+    }
+
+    let loc = resolve_worktree_location(&wt_root, "demo", "worker-1", "subagent:sub-1234abcd");
+    assert_eq!(
+        loc.path.file_name().and_then(|s| s.to_str()),
+        Some("sub-1234abcd")
+    );
+    assert_eq!(loc.branch, "bridge/worker-1/sub-1234abcd");
+
+    let custom_loc = resolve_worktree_location(&wt_root, "demo", "worker-1", "subagent:verify-1");
+    assert_eq!(
+        custom_loc.path.file_name().and_then(|s| s.to_str()),
+        Some("sub-verify-1")
+    );
+    assert_eq!(custom_loc.branch, "bridge/worker-1/sub-verify-1");
+
+    let sub_wt = ensure_worktree(&wt_root, &repo, "demo", "worker-1", "subagent:sub-1234abcd")
+        .expect("create subagent worktree");
+    let thr_wt = ensure_worktree(&wt_root, &repo, "demo", "worker-1", "thread:keep-me")
+        .expect("create persistent thread worktree");
+    assert!(sub_wt.path.exists());
+    assert!(thr_wt.path.exists());
+
+    // Clean, merged subagent worktree is pruned while persistent thread worktree is kept.
+    let report = prune_merged_ephemeral_worktrees(
+        &wt_root,
+        &repo,
+        "demo",
+        "main",
+        &BTreeSet::new(),
+        Duration::ZERO,
+    );
+    assert_eq!(report.pruned, 1);
+    assert_eq!(report.kept_persistent, 1);
+    assert!(!sub_wt.path.exists());
+    assert!(thr_wt.path.exists());
+
+    let _ = std::fs::remove_dir_all(&tmp);
+}
+
 #[cfg(unix)]
 #[tokio::test]
 async fn dropping_in_flight_command_kills_its_entire_process_group() {
@@ -3374,6 +4631,7 @@ async fn dropping_in_flight_command_kills_its_entire_process_group() {
         cwd: tmp.clone(),
         stdin_prompt: String::new(),
         env_overrides: std::collections::BTreeMap::new(),
+        nice_level: None,
     };
 
     let task = tokio::spawn(async move {
@@ -3436,6 +4694,7 @@ async fn clean_exit_sweeps_background_processes_left_in_process_group() {
         cwd: tmp.clone(),
         stdin_prompt: String::new(),
         env_overrides: std::collections::BTreeMap::new(),
+        nice_level: None,
     };
 
     execute_command_spec_with_hooks(&spec, 30, &TurnHooks::default())
@@ -3497,6 +4756,7 @@ async fn sigkilled_holder_helper() {
         cwd,
         stdin_prompt: String::new(),
         env_overrides: std::collections::BTreeMap::new(),
+        nice_level: None,
     };
     let hooks = TurnHooks {
         worktree_lock: Some(lock.handle()),
@@ -3585,4 +4845,1410 @@ async fn sigkilled_lock_holder_orphaned_cli_is_reaped_before_next_lock_is_grante
     }
 
     let _ = std::fs::remove_dir_all(&tmp);
+}
+
+fn sample_subagent_task(
+    id: &str,
+    mode: bridge_core::SubagentWorktreeMode,
+    status: bridge_core::SubagentStatus,
+) -> bridge_core::SubagentTask {
+    bridge_core::SubagentTask {
+        id: id.to_string(),
+        project_slug: "demo".to_string(),
+        parent_run_id: Some("drun-parent-1".to_string()),
+        parent_agent_id: "lead-1".to_string(),
+        parent_item_id: None,
+        target_agent_id: "worker-1".to_string(),
+        role: Some("verifier".to_string()),
+        prompt: "Verify module invariants".to_string(),
+        worktree_mode: mode,
+        model_override: Some("model-fast".to_string()),
+        effort: Some("high".to_string()),
+        depth: 1,
+        channel: bridge_core::subagent_channel(id),
+        branch: None,
+        child_run_id: None,
+        status,
+        result_summary: None,
+        error: None,
+        created_at: "2026-12-30T12:00:00Z".to_string(),
+        updated_at: "2026-12-30T12:00:00Z".to_string(),
+        finished_at: None,
+    }
+}
+
+fn sample_prompt_input<'a>(
+    agent_id: &'a str,
+    scope: &'a str,
+    profile: PermissionProfile,
+    subagent: Option<bridge_core::SubagentTask>,
+) -> TurnPromptInput<'a> {
+    TurnPromptInput {
+        agent_id,
+        project: None,
+        thread: None,
+        project_slug: "demo",
+        scope_key: scope,
+        reply_channel: scope,
+        permission_profile: profile,
+        cwd: None,
+        worktree_branch: None,
+        worktree_rotated_from: None,
+        worktree_dirty_warning: None,
+        allow_approval_gated_merge: false,
+        merge_policy: bridge_dispatch::ProjectMergePolicy::ApprovalCardRequired,
+        resumed: false,
+        prior_context: &[],
+        new_messages: &[],
+        lead_roster: None,
+        skills_section: None,
+        collaborator: false,
+        subagent,
+    }
+}
+
+#[test]
+fn subagent_prompt_renders_assignment_without_orchestrator_directive() {
+    use bridge_core::{SubagentStatus, SubagentWorktreeMode};
+
+    let isolated_sub = sample_subagent_task(
+        "sub-a1b2c3d4",
+        SubagentWorktreeMode::Isolated,
+        SubagentStatus::Running,
+    );
+    let mut input = sample_prompt_input(
+        "worker-1",
+        "subagent:sub-a1b2c3d4",
+        PermissionProfile::WorktreeEdit,
+        Some(isolated_sub),
+    );
+    input.cwd = Some(Path::new("/tmp/wt/demo/worker-1/sub-a1b2c3d4"));
+    input.worktree_branch = Some("bridge/worker-1/sub-a1b2c3d4");
+    let sub_prompt = build_turn_prompt(&input);
+
+    assert!(sub_prompt.contains("[SUBAGENT ASSIGNMENT]"));
+    assert!(sub_prompt.contains("Subagent ID: sub-a1b2c3d4"));
+    assert!(sub_prompt.contains("Parent agent: lead-1"));
+    assert!(sub_prompt.contains("Role: verifier"));
+    assert!(sub_prompt.contains("Mode: isolated worktree"));
+    assert!(sub_prompt.contains("subagent:sub-a1b2c3d4"));
+    assert!(sub_prompt.contains("Do NOT attempt to spawn nested subagents."));
+    assert!(!sub_prompt.contains("10. Orchestrator"));
+
+    let mut ro_sub = sample_subagent_task(
+        "sub-read9999",
+        SubagentWorktreeMode::ReadOnly,
+        SubagentStatus::Running,
+    );
+    ro_sub.role = None;
+    let ro_sub_prompt = build_turn_prompt(&sample_prompt_input(
+        "worker-1",
+        "subagent:sub-read9999",
+        PermissionProfile::ReadReviewReply,
+        Some(ro_sub),
+    ));
+    assert!(ro_sub_prompt.contains("Mode: read-only"));
+    assert!(!ro_sub_prompt.contains("Role:"));
+    assert!(!ro_sub_prompt.contains("10. Orchestrator"));
+}
+
+#[test]
+fn top_level_prompt_renders_orchestrator_directive_by_profile() {
+    let top_edit = build_turn_prompt(&sample_prompt_input(
+        "lead-1",
+        "thread:t1",
+        PermissionProfile::WorktreeEdit,
+        None,
+    ));
+    assert!(!top_edit.contains("[SUBAGENT ASSIGNMENT]"));
+    assert!(top_edit.contains("10. Orchestrator control & multi-model subagents:"));
+    for tool in [
+        "bridge_runs_list",
+        "bridge_run_inspect",
+        "bridge_sessions_list",
+        "bridge_leases_status",
+        "bridge_run_cancel",
+        "bridge_run_steer",
+        "bridge_lease_cancel",
+        "bridge_dispatch_pause",
+        "bridge_subagent_spawn",
+        "bridge_subagent_wait",
+        "bridge_subagent_status",
+        "bridge_subagent_cancel",
+    ] {
+        assert!(top_edit.contains(tool), "missing {tool} in directive #10");
+    }
+
+    let top_ro = build_turn_prompt(&sample_prompt_input(
+        "lead-1",
+        "thread:t1",
+        PermissionProfile::ReadReviewReply,
+        None,
+    ));
+    assert!(top_ro.contains("10. Orchestrator observability:"));
+    assert!(top_ro.contains("bridge_runs_list"));
+    assert!(top_ro.contains("bridge_subagent_status"));
+    assert!(!top_ro.contains("bridge_subagent_spawn"));
+}
+
+#[test]
+fn apply_subagent_model_overrides_prefers_non_empty_subagent_values() {
+    use bridge_core::{SubagentStatus, SubagentWorktreeMode};
+    use bridge_dispatch::apply_subagent_model_overrides;
+
+    assert_eq!(
+        apply_subagent_model_overrides(
+            Some("base-model".to_string()),
+            Some("medium".to_string()),
+            None,
+        ),
+        (Some("base-model".to_string()), Some("medium".to_string()))
+    );
+
+    let mut sub = sample_subagent_task(
+        "sub-ov1",
+        SubagentWorktreeMode::Isolated,
+        SubagentStatus::Queued,
+    );
+    sub.model_override = Some("  override-model  ".to_string());
+    sub.effort = Some("  max ".to_string());
+    assert_eq!(
+        apply_subagent_model_overrides(
+            Some("base-model".to_string()),
+            Some("low".to_string()),
+            Some(&sub),
+        ),
+        (Some("override-model".to_string()), Some("max".to_string()))
+    );
+
+    sub.model_override = Some("   ".to_string());
+    sub.effort = None;
+    assert_eq!(
+        apply_subagent_model_overrides(
+            Some("base-model".to_string()),
+            Some("low".to_string()),
+            Some(&sub),
+        ),
+        (Some("base-model".to_string()), Some("low".to_string()))
+    );
+}
+
+#[tokio::test]
+async fn hub_client_get_subagent_and_ack_messages_http_contract() {
+    use bridge_core::{SubagentStatus, SubagentWorktreeMode};
+    use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+    use tokio::net::TcpListener;
+
+    let listener = TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind loopback");
+    let addr = listener.local_addr().expect("local addr");
+    let expected_sub = sample_subagent_task(
+        "sub-a1b2c3d4",
+        SubagentWorktreeMode::Isolated,
+        SubagentStatus::Queued,
+    );
+    let sub_json = serde_json::json!({ "subagent": expected_sub }).to_string();
+
+    let server = tokio::spawn(async move {
+        let mut requests = Vec::new();
+        let responses = [
+            (200, "OK", sub_json),
+            (404, "Not Found", r#"{"error":"not found"}"#.to_string()),
+            (
+                200,
+                "OK",
+                r#"{"reader_id":"worker-1","acked":2}"#.to_string(),
+            ),
+        ];
+        for (code, reason, body) in responses {
+            let (mut sock, _) = listener.accept().await.expect("accept");
+            let mut buf = vec![0_u8; 4096];
+            let n = sock.read(&mut buf).await.expect("read");
+            requests.push(String::from_utf8_lossy(&buf[..n]).to_string());
+            let resp = format!(
+                "HTTP/1.1 {code} {reason}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            );
+            sock.write_all(resp.as_bytes()).await.expect("write");
+            let _ = sock.shutdown().await;
+        }
+        requests
+    });
+
+    let client = bridge_dispatch::HubClient::new(format!("http://{addr}"), "tok-sub").unwrap();
+    assert_eq!(client.get_subagent("  ").await.unwrap(), None);
+    assert_eq!(client.get_subagent("../etc").await.unwrap(), None);
+
+    let fetched = client
+        .get_subagent("sub-a1b2c3d4")
+        .await
+        .expect("fetch subagent");
+    assert_eq!(fetched, Some(expected_sub));
+
+    let missing = client
+        .get_subagent("sub-missing")
+        .await
+        .expect("404 returns Ok(None)");
+    assert_eq!(missing, None);
+
+    client
+        .ack_messages("worker-1", &[10, 11])
+        .await
+        .expect("ack messages");
+
+    let reqs = server.await.expect("server");
+    assert!(reqs[0].starts_with("GET /api/subagents/sub-a1b2c3d4 HTTP/1.1"));
+    assert!(reqs[1].starts_with("GET /api/subagents/sub-missing HTTP/1.1"));
+    assert!(reqs[2].starts_with("POST /api/messages/ack HTTP/1.1"));
+    let ack_body = reqs[2].split("\r\n\r\n").nth(1).expect("ack body");
+    let parsed: serde_json::Value = serde_json::from_str(ack_body).expect("parse ack json");
+    assert_eq!(parsed["reader_id"], "worker-1");
+    assert_eq!(parsed["seqs"], serde_json::json!([10, 11]));
+}
+
+struct MockSubagentHubData {
+    sub_path: String,
+    kickoff_json: String,
+    sub_json: String,
+    claim_json: String,
+    run_detail_json: String,
+    complete_json: String,
+}
+
+fn mock_subagent_hub_response(
+    method: &str,
+    path: &str,
+    data: &MockSubagentHubData,
+) -> (&'static str, String) {
+    match (method, path) {
+        ("GET", "/api/me") => ("404 Not Found", "{}".to_string()),
+        ("GET", p) if p.starts_with("/api/dispatch/status") => (
+            "200 OK",
+            r#"{"control":{"paused":false,"cursor_seq":49,"updated_at":"2026-12-30T12:00:00Z"},"waiters":[],"routes":[],"agent_settings":[],"project_settings":[],"teammates":[]}"#.to_string(),
+        ),
+        ("POST", "/api/dispatch/runs/retire-stale") => ("200 OK", r#"{"retired":0}"#.to_string()),
+        ("GET", p) if p.starts_with("/api/runs/drun-sub-1") => {
+            ("200 OK", data.run_detail_json.clone())
+        }
+        ("GET", p) if p.starts_with("/api/runs") => ("200 OK", r#"{"runs":[]}"#.to_string()),
+        ("GET", p) if p.starts_with("/api/messages") => ("200 OK", data.kickoff_json.clone()),
+        ("GET", p) if p.starts_with("/api/dispatch/daily-count") => {
+            ("200 OK", r#"{"count":0}"#.to_string())
+        }
+        ("GET", p) if p == data.sub_path => ("200 OK", data.sub_json.clone()),
+        ("POST", "/api/dispatch/claim") => ("200 OK", data.claim_json.clone()),
+        ("GET", "/api/projects") => ("200 OK", "[]".to_string()),
+        ("GET", p) if p.ends_with("/skills") => ("200 OK", r#"{"skills":[]}"#.to_string()),
+        ("POST", p) if p.ends_with("/events") => ("200 OK", "{}".to_string()),
+        ("POST", p) if p.ends_with("/complete") => ("200 OK", data.complete_json.clone()),
+        ("POST", "/api/typing" | "/api/dispatch/not-started") => ("200 OK", "{}".to_string()),
+        ("POST", "/api/messages/ack") => (
+            "200 OK",
+            r#"{"reader_id":"worker-1","acked":1}"#.to_string(),
+        ),
+        ("POST", "/api/dispatch/cursor") => (
+            "200 OK",
+            r#"{"paused":false,"cursor_seq":50,"updated_at":"2026-12-30T12:00:01Z"}"#.to_string(),
+        ),
+        _ => ("404 Not Found", "{}".to_string()),
+    }
+}
+
+fn mock_claim_and_complete_json(subagent: &bridge_core::SubagentTask) -> (String, String, String) {
+    let cwd = std::env::temp_dir().to_string_lossy().to_string();
+    let route = serde_json::json!({
+        "id": "rt-sub-1",
+        "agent_id": "worker-1",
+        "project_slug": "demo",
+        "scope_key": subagent.channel,
+        "reply_channel": subagent.channel,
+        "runtime": "mock",
+        "session_id": "sid-sub-1",
+        "cwd": cwd,
+        "worktree_branch": null,
+        "state": "working",
+        "permission_profile": "read_review_reply",
+        "turn_count": 1,
+        "consecutive_agent_turns": 1,
+        "last_dispatched_seq": 50,
+        "last_error": null,
+        "created_at": "2026-12-30T12:00:00Z",
+        "updated_at": "2026-12-30T12:00:00Z",
+        "reset_at": null,
+    });
+    let run = serde_json::json!({
+        "id": "drun-sub-1",
+        "route_id": "rt-sub-1",
+        "agent_id": "worker-1",
+        "project_slug": "demo",
+        "scope_key": subagent.channel,
+        "trigger_seq": 50,
+        "trigger_source": "system",
+        "trigger_author_id": bridge_core::SYSTEM_AUTHOR_ID,
+        "trigger_author_role": "agent",
+        "state": "claimed",
+        "worker_id": "w-test",
+        "started_at": "2026-12-30T12:00:00Z",
+        "reply_channel": subagent.channel,
+        "permission_profile": "read_review_reply",
+        "runtime": "mock",
+    });
+    let claim = serde_json::json!({
+        "claimed": true,
+        "reason": null,
+        "route": route,
+        "run": run,
+    })
+    .to_string();
+    let run_detail = serde_json::json!({ "run": run }).to_string();
+    let complete = serde_json::json!({ "run": run, "route": route }).to_string();
+    (claim, run_detail, complete)
+}
+
+async fn spawn_subagent_mock_hub(
+    kickoff: &Message,
+    subagent: &bridge_core::SubagentTask,
+) -> (
+    std::net::SocketAddr,
+    std::sync::Arc<std::sync::Mutex<Vec<String>>>,
+    tokio::task::JoinHandle<()>,
+) {
+    use std::sync::{Arc, Mutex};
+    use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+    use tokio::net::TcpListener;
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+    let addr = listener.local_addr().expect("addr");
+    let seen_paths = Arc::new(Mutex::new(Vec::<String>::new()));
+    let seen_clone = Arc::clone(&seen_paths);
+    let (claim_json, run_detail_json, complete_json) = mock_claim_and_complete_json(subagent);
+    let data = Arc::new(MockSubagentHubData {
+        sub_path: format!("/api/subagents/{}", subagent.id),
+        kickoff_json: serde_json::to_string(&vec![kickoff]).unwrap(),
+        sub_json: serde_json::json!({ "subagent": subagent }).to_string(),
+        claim_json,
+        run_detail_json,
+        complete_json,
+    });
+
+    let handle = tokio::spawn(async move {
+        loop {
+            let Ok((mut sock, _)) = listener.accept().await else {
+                break;
+            };
+            let seen = Arc::clone(&seen_clone);
+            let data = Arc::clone(&data);
+            tokio::spawn(async move {
+                let mut buf = vec![0_u8; 8192];
+                let Ok(n) = sock.read(&mut buf).await else {
+                    return;
+                };
+                let raw = String::from_utf8_lossy(&buf[..n]).to_string();
+                let first_line = raw.lines().next().unwrap_or_default().to_string();
+                let mut parts = first_line.split_whitespace();
+                let method = parts.next().unwrap_or_default();
+                let path = parts.next().unwrap_or_default();
+                seen.lock().unwrap().push(format!("{method} {path}"));
+                let (status, body) = mock_subagent_hub_response(method, path, &data);
+                let resp = format!(
+                    "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = sock.write_all(resp.as_bytes()).await;
+                let _ = sock.shutdown().await;
+            });
+        }
+    });
+    (addr, seen_paths, handle)
+}
+
+fn subagent_runner_config(addr: std::net::SocketAddr) -> DispatchConfig {
+    let mut agent_cfg = sample_agent("worker-1", "Worker One");
+    agent_cfg.runtime = DriverRuntime::Mock;
+    agent_cfg.allowed_projects = vec!["demo".to_string()];
+    DispatchConfig {
+        enabled: true,
+        hub_url: format!("http://{addr}"),
+        worker_id: Some("w-test".to_string()),
+        token_file: None,
+        poll_interval_secs: 5,
+        waiter_grace_secs: 10,
+        projects: std::collections::BTreeMap::from([(
+            "demo".to_string(),
+            ProjectDispatchConfig {
+                enabled: true,
+                cwd: std::env::temp_dir(),
+                allow_agent_worktree_edit: true,
+                ..ProjectDispatchConfig::default()
+            },
+        )]),
+        agents: vec![agent_cfg],
+    }
+}
+
+#[tokio::test]
+async fn runner_skips_cancelled_subagent_before_claim_and_acks_trigger() {
+    use std::collections::BTreeMap;
+    use std::sync::Arc;
+
+    use bridge_core::{
+        SYSTEM_AUTHOR_ID, SubagentStatus, SubagentWorktreeMode, subagent_channel,
+        subagent_external_ref,
+    };
+    use bridge_dispatch::{DispatcherRunner, MockDriver, RunOptions};
+
+    let sub_id = "sub-deadbeef";
+    let mut kickoff = sample_msg(
+        50,
+        "demo",
+        &subagent_channel(sub_id),
+        SYSTEM_AUTHOR_ID,
+        Some(AgentRole::Agent),
+        MessageSource::System,
+        "@worker-1 Cancelled task",
+        vec!["worker-1"],
+    );
+    kickoff.external_ref = Some(subagent_external_ref(
+        sub_id,
+        SubagentWorktreeMode::ReadOnly,
+    ));
+    let cancelled_sub = sample_subagent_task(
+        sub_id,
+        SubagentWorktreeMode::ReadOnly,
+        SubagentStatus::Cancelled,
+    );
+
+    let (addr, seen_paths, server) = spawn_subagent_mock_hub(&kickoff, &cancelled_sub).await;
+    let mock_driver = Arc::new(MockDriver::new(true));
+    let mut drivers: BTreeMap<String, Arc<dyn AgentDriver>> = BTreeMap::new();
+    drivers.insert("worker-1".to_string(), mock_driver.clone());
+
+    let runner = DispatcherRunner::with_tokens_and_drivers(
+        subagent_runner_config(addr),
+        "tok-hub",
+        &BTreeMap::new(),
+        &drivers,
+        false,
+    )
+    .expect("build runner");
+    runner
+        .run(RunOptions {
+            dry_run: false,
+            once: true,
+            since_seq: Some(49),
+        })
+        .await
+        .expect("run once");
+
+    server.abort();
+    assert!(mock_driver.recorded_calls().is_empty());
+    let paths = seen_paths.lock().unwrap().clone();
+    assert!(paths.iter().any(|p| p == "GET /api/subagents/sub-deadbeef"));
+    assert!(paths.iter().any(|p| p == "POST /api/messages/ack"));
+    assert!(!paths.iter().any(|p| p == "POST /api/dispatch/claim"));
+}
+
+#[tokio::test]
+async fn runner_forwards_subagent_model_effort_and_assignment_prompt() {
+    use std::collections::BTreeMap;
+    use std::sync::Arc;
+
+    use bridge_core::{
+        SYSTEM_AUTHOR_ID, SubagentStatus, SubagentWorktreeMode, subagent_channel,
+        subagent_external_ref,
+    };
+    use bridge_dispatch::{DispatcherRunner, MockDriver, RunOptions};
+
+    let sub_id = "sub-live1234";
+    let mut kickoff = sample_msg(
+        50,
+        "demo",
+        &subagent_channel(sub_id),
+        SYSTEM_AUTHOR_ID,
+        Some(AgentRole::Agent),
+        MessageSource::System,
+        "@worker-1 Inspect invariants",
+        vec!["worker-1"],
+    );
+    kickoff.external_ref = Some(subagent_external_ref(
+        sub_id,
+        SubagentWorktreeMode::ReadOnly,
+    ));
+    let mut live_sub = sample_subagent_task(
+        sub_id,
+        SubagentWorktreeMode::ReadOnly,
+        SubagentStatus::Queued,
+    );
+    live_sub.model_override = Some("model-override-x".to_string());
+    live_sub.effort = Some("xhigh".to_string());
+
+    let (addr, _seen_paths, server) = spawn_subagent_mock_hub(&kickoff, &live_sub).await;
+    let mock_driver = Arc::new(MockDriver::new(true));
+    let mut drivers: BTreeMap<String, Arc<dyn AgentDriver>> = BTreeMap::new();
+    drivers.insert("worker-1".to_string(), mock_driver.clone());
+
+    let runner = DispatcherRunner::with_tokens_and_drivers(
+        subagent_runner_config(addr),
+        "tok-hub",
+        &BTreeMap::new(),
+        &drivers,
+        false,
+    )
+    .expect("build runner");
+    runner
+        .run(RunOptions {
+            dry_run: false,
+            once: true,
+            since_seq: Some(49),
+        })
+        .await
+        .expect("run once");
+
+    server.abort();
+    let calls = mock_driver.recorded_calls();
+    assert_eq!(calls.len(), 1);
+    assert_eq!(calls[0].model.as_deref(), Some("model-override-x"));
+    assert_eq!(calls[0].effort.as_deref(), Some("xhigh"));
+    assert!(calls[0].prompt.contains("[SUBAGENT ASSIGNMENT]"));
+    assert!(calls[0].prompt.contains("Subagent ID: sub-live1234"));
+    assert!(calls[0].prompt.contains("Parent agent: lead-1"));
+    assert!(calls[0].prompt.contains("Mode: read-only"));
+}
+
+#[test]
+fn waiter_standdown_ignores_subagent_channels_for_active_and_grace_waiters() {
+    use bridge_dispatch::{WaiterStandDown, evaluate_waiter_standdown};
+
+    let now: Timestamp = "2026-12-30T19:00:00.000Z".parse().expect("ts");
+    let waiters = vec![
+        ActiveWaiter {
+            waiter_id: "w-active".to_string(),
+            agent_id: "worker-1".to_string(),
+            project_slug: Some("demo".to_string()),
+            channel: None,
+            active: true,
+            started_at: "2026-12-30T18:55:00.000Z".to_string(),
+            grace_until: "2026-12-30T19:02:00.000Z".to_string(),
+        },
+        ActiveWaiter {
+            waiter_id: "w-grace".to_string(),
+            agent_id: "worker-2".to_string(),
+            project_slug: None,
+            channel: None,
+            active: false,
+            started_at: "2026-12-30T18:55:00.000Z".to_string(),
+            grace_until: "2026-12-30T19:05:00.000Z".to_string(),
+        },
+    ];
+
+    // Regular channels still stand down to active/grace interactive waiters.
+    assert_eq!(
+        evaluate_waiter_standdown(&waiters, "worker-1", "demo", "general", now),
+        WaiterStandDown::Active
+    );
+    assert!(has_active_waiter(
+        &waiters,
+        "worker-2",
+        "demo",
+        "thread:t1",
+        now
+    ));
+
+    // Subagent channels NEVER stand down to interactive waiters.
+    for agent_id in ["worker-1", "worker-2"] {
+        assert_eq!(
+            evaluate_waiter_standdown(&waiters, agent_id, "demo", "subagent:sub-1234abcd", now),
+            WaiterStandDown::None
+        );
+        assert!(!has_active_waiter(
+            &waiters,
+            agent_id,
+            "demo",
+            "subagent:sub-1234abcd",
+            now
+        ));
+    }
+}
+
+#[test]
+fn orch_steer_preserves_worktree_edit_and_bypasses_bounce_cap_even_when_agent_edits_disabled() {
+    use bridge_core::{ORCH_STEER_EXTERNAL_REF_PREFIX, SYSTEM_AUTHOR_ID};
+    use bridge_dispatch::{
+        is_bridge_system_orch_steer, is_bridge_system_work_wakeup,
+        resolve_turn_permission_profile_for_message,
+    };
+
+    let mut agent = sample_agent("worker-1", "Worker One");
+    agent.allowed_projects = vec!["demo".to_string()];
+    agent.max_agent_bounces = 2;
+
+    let mut steer = sample_msg(
+        401,
+        "demo",
+        "thread:t1",
+        SYSTEM_AUTHOR_ID,
+        Some(AgentRole::Agent),
+        MessageSource::System,
+        "@worker-1 [steer by lead-1] focus on the failing test",
+        vec!["worker-1"],
+    );
+    steer.external_ref = Some(format!("{ORCH_STEER_EXTERNAL_REF_PREFIX}drun-1:u1"));
+
+    assert!(is_bridge_system_orch_steer(&steer));
+    assert!(is_bridge_system_work_wakeup(&steer));
+
+    // Forged non-System or non-bridge author cannot claim orch-steer privileges.
+    let mut forged = steer.clone();
+    forged.source = MessageSource::Mcp;
+    forged.author_id = "lead-1".to_string();
+    assert!(!is_bridge_system_orch_steer(&forged));
+    assert!(!is_bridge_system_work_wakeup(&forged));
+
+    // evaluate_trigger marks authorized orch-steer as human_triggered=true so bounce cap resets.
+    let decision = evaluate_trigger(&steer, &agent);
+    assert_eq!(
+        decision,
+        TriggerDecision::Dispatch {
+            scope: bridge_dispatch::ResolvedScope {
+                scope_key: "thread:t1".to_string(),
+                reply_channel: "thread:t1".to_string(),
+            },
+            human_triggered: true,
+        }
+    );
+
+    // Preserves WorktreeEdit even when allow_agent_worktree_edit == false, while respecting caps.
+    assert_eq!(
+        resolve_turn_permission_profile_for_message(
+            PermissionProfile::WorktreeEdit,
+            PermissionProfile::WorktreeEdit,
+            true,
+            &steer,
+            false,
+        ),
+        PermissionProfile::WorktreeEdit
+    );
+    assert_eq!(
+        resolve_turn_permission_profile_for_message(
+            PermissionProfile::ReadReviewReply,
+            PermissionProfile::WorktreeEdit,
+            true,
+            &steer,
+            true,
+        ),
+        PermissionProfile::ReadReviewReply
+    );
+
+    // Route already at bounce cap proceeds when triggered by orch-steer.
+    let now: Timestamp = "2026-12-30T19:00:00.000Z".parse().expect("ts");
+    let capped_route = SessionRoute {
+        id: "rt-cap".to_string(),
+        agent_id: "worker-1".to_string(),
+        project_slug: "demo".to_string(),
+        scope_key: "thread:t1".to_string(),
+        reply_channel: "thread:t1".to_string(),
+        runtime: "mock".to_string(),
+        session_id: "sid-1".to_string(),
+        cwd: "/tmp/repo".to_string(),
+        worktree_branch: None,
+        state: SessionState::Idle,
+        permission_profile: PermissionProfile::WorktreeEdit,
+        turn_count: 5,
+        consecutive_agent_turns: 4,
+        last_dispatched_seq: 400,
+        last_error: None,
+        created_at: "2026-12-30T18:00:00.000Z".to_string(),
+        updated_at: "2026-12-30T18:55:00.000Z".to_string(),
+        reset_at: None,
+    };
+    assert_eq!(
+        evaluate_route_policy(Some(&capped_route), false, &agent, now),
+        RoutePolicyDecision::BounceCapReached
+    );
+    assert_eq!(
+        evaluate_route_policy(Some(&capped_route), true, &agent, now),
+        RoutePolicyDecision::Proceed {
+            force_rotate: false
+        }
+    );
+}
+
+#[tokio::test]
+async fn runner_skips_and_acks_on_subagent_cancelled_claim_refusal() {
+    use std::collections::BTreeMap;
+    use std::sync::{Arc, Mutex};
+
+    use bridge_core::{
+        SYSTEM_AUTHOR_ID, SubagentStatus, SubagentWorktreeMode, subagent_channel,
+        subagent_external_ref,
+    };
+    use bridge_dispatch::{DispatcherRunner, MockDriver, RunOptions};
+    use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+    use tokio::net::TcpListener;
+
+    let sub_id = "sub-race1234";
+    let mut kickoff = sample_msg(
+        50,
+        "demo",
+        &subagent_channel(sub_id),
+        SYSTEM_AUTHOR_ID,
+        Some(AgentRole::Agent),
+        MessageSource::System,
+        "@worker-1 Raced cancel task",
+        vec!["worker-1"],
+    );
+    kickoff.external_ref = Some(subagent_external_ref(
+        sub_id,
+        SubagentWorktreeMode::ReadOnly,
+    ));
+    let queued_sub = sample_subagent_task(
+        sub_id,
+        SubagentWorktreeMode::ReadOnly,
+        SubagentStatus::Queued,
+    );
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+    let addr = listener.local_addr().expect("addr");
+    let seen_paths = Arc::new(Mutex::new(Vec::<String>::new()));
+    let seen_clone = Arc::clone(&seen_paths);
+    let data = Arc::new(MockSubagentHubData {
+        sub_path: format!("/api/subagents/{sub_id}"),
+        kickoff_json: serde_json::to_string(&vec![kickoff]).unwrap(),
+        sub_json: serde_json::json!({ "subagent": queued_sub }).to_string(),
+        claim_json: r#"{"claimed":false,"reason":"subagent_cancelled","route":null,"run":null}"#
+            .to_string(),
+        run_detail_json: "{}".to_string(),
+        complete_json: "{}".to_string(),
+    });
+    let server = tokio::spawn(async move {
+        loop {
+            let Ok((mut sock, _)) = listener.accept().await else {
+                break;
+            };
+            let seen = Arc::clone(&seen_clone);
+            let data = Arc::clone(&data);
+            tokio::spawn(async move {
+                let mut buf = vec![0_u8; 8192];
+                let Ok(n) = sock.read(&mut buf).await else {
+                    return;
+                };
+                let raw = String::from_utf8_lossy(&buf[..n]).to_string();
+                let first = raw.lines().next().unwrap_or_default().to_string();
+                let mut parts = first.split_whitespace();
+                let method = parts.next().unwrap_or_default();
+                let path = parts.next().unwrap_or_default();
+                seen.lock().unwrap().push(format!("{method} {path}"));
+                let (status, body) = mock_subagent_hub_response(method, path, &data);
+                let resp = format!(
+                    "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = sock.write_all(resp.as_bytes()).await;
+                let _ = sock.shutdown().await;
+            });
+        }
+    });
+
+    let mock_driver = Arc::new(MockDriver::new(true));
+    let mut drivers: BTreeMap<String, Arc<dyn AgentDriver>> = BTreeMap::new();
+    drivers.insert("worker-1".to_string(), mock_driver.clone());
+    let runner = DispatcherRunner::with_tokens_and_drivers(
+        subagent_runner_config(addr),
+        "tok-hub",
+        &BTreeMap::new(),
+        &drivers,
+        false,
+    )
+    .expect("build runner");
+    runner
+        .run(RunOptions {
+            dry_run: false,
+            once: true,
+            since_seq: Some(49),
+        })
+        .await
+        .expect("run once");
+
+    server.abort();
+    assert!(mock_driver.recorded_calls().is_empty());
+    let paths = seen_paths.lock().unwrap().clone();
+    assert!(paths.iter().any(|p| p == "POST /api/dispatch/claim"));
+    assert!(paths.iter().any(|p| p == "POST /api/messages/ack"));
+}
+
+fn assert_autopilot_work_implement_wakeup(
+    agent: &AgentDispatchConfig,
+    label: &str,
+    channel: &str,
+    ext_ref: &str,
+    body: &str,
+    expected_scope: &str,
+) {
+    use bridge_core::{SYSTEM_AUTHOR_ID, SkillMode, TurnPhase};
+    use bridge_dispatch::{
+        infer_turn_skill_mode, is_bridge_system_work_wakeup,
+        resolve_turn_permission_profile_for_message, resolve_turn_phase,
+    };
+
+    let mut msg = sample_msg(
+        501,
+        "demo",
+        channel,
+        SYSTEM_AUTHOR_ID,
+        Some(AgentRole::Agent),
+        MessageSource::System,
+        body,
+        vec!["author-1"],
+    );
+    msg.external_ref = Some(ext_ref.to_string());
+    assert!(is_bridge_system_work_wakeup(&msg), "{label}");
+
+    let scope = resolve_scope(&msg.channel, &msg.body);
+    assert_eq!(scope.scope_key, expected_scope, "{label}");
+    assert_eq!(
+        evaluate_trigger(&msg, agent),
+        TriggerDecision::Dispatch {
+            scope: scope.clone(),
+            human_triggered: false,
+        },
+        "{label}"
+    );
+
+    let allowed = resolve_turn_permission_profile_for_message(
+        PermissionProfile::WorktreeEdit,
+        PermissionProfile::WorktreeEdit,
+        false,
+        &msg,
+        true,
+    );
+    assert_eq!(allowed, PermissionProfile::WorktreeEdit, "{label}");
+    assert_eq!(
+        resolve_turn_phase(&msg, &scope, allowed, None, false),
+        TurnPhase::Implement,
+        "{label}"
+    );
+    assert_eq!(
+        infer_turn_skill_mode(&msg, &scope, allowed, None, false),
+        SkillMode::Build,
+        "{label}"
+    );
+
+    let disallowed = resolve_turn_permission_profile_for_message(
+        PermissionProfile::WorktreeEdit,
+        PermissionProfile::WorktreeEdit,
+        false,
+        &msg,
+        false,
+    );
+    assert_eq!(disallowed, PermissionProfile::ReadReviewReply, "{label}");
+}
+
+#[test]
+fn checks_and_ready_merge_autopilot_work_wakeups_route_to_implement_and_worktree_edit() {
+    let mut agent = sample_agent("author-1", "Author One");
+    agent.allowed_projects = vec!["demo".to_string()];
+
+    for (label, channel, ext_ref, body, expected_scope) in [
+        (
+            "rule cfail in item channel with review-like body",
+            "item:item-1",
+            "autopilot-work:rule-1:cfail:item-1:abcdef01",
+            "@author-1 [Autopilot: Wake Author on CI Failure] CI checks failed on PR #42 — please review the failure log and push a fix.",
+            "item:item-1",
+        ),
+        (
+            "builtin cfail in reviews channel with pr scope",
+            "reviews",
+            "autopilot-work:builtin:cfail:item-1:abcdef01",
+            "@author-1 [Autopilot: CI Failed] GitHub checks failed on PR #42 (cross-review fix).",
+            "pr:42",
+        ),
+        (
+            "cfail whose item segment contains :vpass: still routes to Implement",
+            "reviews",
+            "autopilot-work:builtin:cfail:item:vpass:abcdef01",
+            "@author-1 [Autopilot: CI Failed] Checks failed on PR #42 — ready for review once fixed.",
+            "pr:42",
+        ),
+        (
+            "rule cpass in reviews channel with pr scope",
+            "reviews",
+            "autopilot-work:rule-2:cpass:item-1:abcdef01",
+            "@author-1 [Autopilot: CI Passed] Checks passed on PR #42 (cross-model review approved); invoke bridge_pr_merge.",
+            "pr:42",
+        ),
+        (
+            "builtin ready-merge in item channel",
+            "item:item-1",
+            "autopilot-work:builtin:ready-merge:item-1:abcdef01",
+            "@author-1 [Autopilot: Ready To Merge] PR #42 passed checks and review — merge via bridge_pr_merge.",
+            "item:item-1",
+        ),
+        (
+            "builtin ready-merge in reviews channel with pr scope",
+            "reviews",
+            "autopilot-work:builtin:ready-merge:item-1:abcdef01",
+            "@author-1 [Autopilot: Ready To Merge] PR #42 checks passed and cross-model review approved.",
+            "pr:42",
+        ),
+    ] {
+        assert_autopilot_work_implement_wakeup(
+            &agent,
+            label,
+            channel,
+            ext_ref,
+            body,
+            expected_scope,
+        );
+    }
+}
+
+#[test]
+fn conflict_wakeup_escalates_to_worktree_edit_in_implement_phase() {
+    use bridge_core::{SYSTEM_AUTHOR_ID, SkillMode, TurnPhase};
+    use bridge_dispatch::{
+        infer_turn_skill_mode, is_bridge_system_work_wakeup,
+        resolve_turn_permission_profile_for_message, resolve_turn_phase,
+    };
+
+    let mut conflicts = sample_msg(
+        502,
+        "demo",
+        "item:item-1",
+        SYSTEM_AUTHOR_ID,
+        Some(AgentRole::Agent),
+        MessageSource::System,
+        "@author-1 [Conflicts] PR #42 review follow-up conflicts with main",
+        vec!["author-1"],
+    );
+    conflicts.external_ref = Some("wakeup:conflicts:item-1:42:abcdef01".to_string());
+    assert!(is_bridge_system_work_wakeup(&conflicts));
+    assert_eq!(
+        resolve_turn_permission_profile_for_message(
+            PermissionProfile::WorktreeEdit,
+            PermissionProfile::WorktreeEdit,
+            false,
+            &conflicts,
+            true,
+        ),
+        PermissionProfile::WorktreeEdit
+    );
+    assert_eq!(
+        resolve_turn_permission_profile_for_message(
+            PermissionProfile::WorktreeEdit,
+            PermissionProfile::WorktreeEdit,
+            false,
+            &conflicts,
+            false,
+        ),
+        PermissionProfile::ReadReviewReply
+    );
+    let scope = resolve_scope(&conflicts.channel, &conflicts.body);
+    assert_eq!(
+        resolve_turn_phase(
+            &conflicts,
+            &scope,
+            PermissionProfile::WorktreeEdit,
+            None,
+            false
+        ),
+        TurnPhase::Implement
+    );
+    assert_eq!(
+        infer_turn_skill_mode(
+            &conflicts,
+            &scope,
+            PermissionProfile::WorktreeEdit,
+            None,
+            false
+        ),
+        SkillMode::Build
+    );
+}
+
+#[test]
+fn spoofed_non_system_autopilot_work_wakeups_stay_read_only() {
+    use bridge_core::SYSTEM_AUTHOR_ID;
+    use bridge_dispatch::{
+        is_bridge_system_work_wakeup, resolve_turn_permission_profile_for_message,
+    };
+
+    let spoofed_senders = [
+        (
+            "github",
+            MessageSource::GitHub,
+            SYSTEM_AUTHOR_ID,
+            Some(AgentRole::Agent),
+        ),
+        (
+            "discord",
+            MessageSource::Discord,
+            SYSTEM_AUTHOR_ID,
+            Some(AgentRole::Agent),
+        ),
+        (
+            "wrong system author",
+            MessageSource::System,
+            "impostor-bot",
+            Some(AgentRole::Agent),
+        ),
+        (
+            "system admin role",
+            MessageSource::System,
+            SYSTEM_AUTHOR_ID,
+            Some(AgentRole::Admin),
+        ),
+        (
+            "web readonly",
+            MessageSource::Web,
+            "viewer",
+            Some(AgentRole::ReadOnly),
+        ),
+    ];
+    let refs = [
+        "autopilot-work:builtin:cfail:item-1:abcdef01",
+        "autopilot-work:rule-2:cpass:item-1:abcdef01",
+        "autopilot-work:builtin:ready-merge:item-1:abcdef01",
+    ];
+    for (label, source, author, role) in spoofed_senders {
+        for ext_ref in refs {
+            let mut msg = sample_msg(
+                503,
+                "demo",
+                "reviews",
+                author,
+                role,
+                source,
+                "@author-1 PR #42 ready to merge",
+                vec!["author-1"],
+            );
+            msg.external_ref = Some(ext_ref.to_string());
+            assert!(!is_bridge_system_work_wakeup(&msg), "{label} ({ext_ref})");
+            assert_eq!(
+                resolve_turn_permission_profile_for_message(
+                    PermissionProfile::WorktreeEdit,
+                    PermissionProfile::WorktreeEdit,
+                    false,
+                    &msg,
+                    true,
+                ),
+                PermissionProfile::ReadReviewReply,
+                "{label} ({ext_ref})"
+            );
+        }
+    }
+}
+
+#[test]
+fn spoofed_mcp_agent_autopilot_work_ref_cannot_hijack_review_phase() {
+    use bridge_core::TurnPhase;
+    use bridge_dispatch::{
+        is_bridge_system_work_wakeup, resolve_turn_permission_profile_for_message,
+        resolve_turn_phase,
+    };
+
+    let mut mcp_spoofed = sample_msg(
+        504,
+        "demo",
+        "reviews",
+        "peer-agent",
+        Some(AgentRole::Agent),
+        MessageSource::Mcp,
+        "@author-1 PR #42 checks passed",
+        vec!["author-1"],
+    );
+    mcp_spoofed.external_ref =
+        Some("autopilot-work:builtin:ready-merge:item-1:abcdef01".to_string());
+    assert!(!is_bridge_system_work_wakeup(&mcp_spoofed));
+    assert_eq!(
+        resolve_turn_permission_profile_for_message(
+            PermissionProfile::WorktreeEdit,
+            PermissionProfile::WorktreeEdit,
+            false,
+            &mcp_spoofed,
+            false,
+        ),
+        PermissionProfile::ReadReviewReply
+    );
+    let scope = resolve_scope(&mcp_spoofed.channel, &mcp_spoofed.body);
+    assert_eq!(scope.scope_key, "pr:42");
+    assert_eq!(
+        resolve_turn_phase(
+            &mcp_spoofed,
+            &scope,
+            PermissionProfile::WorktreeEdit,
+            None,
+            false,
+        ),
+        TurnPhase::Review
+    );
+}
+
+#[test]
+fn claude_config_allows_git_merge_tree_only_in_worktree_edit() {
+    use bridge_dispatch::{
+        CLAUDE_WORKTREE_EDIT_CORE_TOOLS, DEFAULT_CLAUDE_READ_REVIEW_TOOLS,
+        DEFAULT_CLAUDE_WORKTREE_EDIT_TOOLS, PERMITTED_READ_REVIEW_TOOLS,
+        PERMITTED_WORKTREE_EDIT_TOOLS,
+    };
+
+    const CLAUDE_RULE: &str = "Bash(git merge-tree:*)";
+
+    // Modern git defaults `git merge-tree` to `--write-tree`, which writes loose objects to
+    // `.git/objects/`; keep it strictly out of ReadReviewReply and allowed only in WorktreeEdit.
+    assert!(!DEFAULT_CLAUDE_READ_REVIEW_TOOLS.contains(&CLAUDE_RULE));
+    assert!(!PERMITTED_READ_REVIEW_TOOLS.contains(&CLAUDE_RULE));
+    assert!(CLAUDE_WORKTREE_EDIT_CORE_TOOLS.contains(&CLAUDE_RULE));
+    assert!(DEFAULT_CLAUDE_WORKTREE_EDIT_TOOLS.contains(&CLAUDE_RULE));
+    assert!(PERMITTED_WORKTREE_EDIT_TOOLS.contains(&CLAUDE_RULE));
+
+    let agent = sample_agent("agent-1", "Agent One");
+    for tools in [
+        agent.effective_allowed_tools_for_profile(PermissionProfile::ReadReviewReply),
+        agent.effective_allowed_tools_for_project(PermissionProfile::ReadReviewReply, &[], &[]),
+    ] {
+        assert!(
+            !tools.iter().any(|t| t.contains("merge-tree")),
+            "merge-tree must not be allowed in ReadReviewReply"
+        );
+    }
+
+    let mut worktree_agent = sample_agent("agent-wt", "Agent Worktree");
+    worktree_agent.permission_profile = PermissionProfile::WorktreeEdit;
+    worktree_agent.allowed_tools = vec!["Bash(git status:*)".to_string(), CLAUDE_RULE.to_string()];
+    let downgraded =
+        worktree_agent.effective_allowed_tools_for_profile(PermissionProfile::ReadReviewReply);
+    assert!(
+        !downgraded.iter().any(|t| t.contains("merge-tree")),
+        "downgraded ReadReviewReply turn must strip merge-tree"
+    );
+
+    for tools in [
+        agent.effective_allowed_tools_for_profile(PermissionProfile::WorktreeEdit),
+        agent.effective_allowed_tools_for_project(PermissionProfile::WorktreeEdit, &[], &[]),
+    ] {
+        assert!(tools.iter().any(|t| t == CLAUDE_RULE));
+    }
+
+    let read_only_toml = format!(
+        "enabled = true\n[[agents]]\nagent_id = \"agent-1\"\nruntime = \"claude\"\n\
+         permission_profile = \"read_review_reply\"\nallowed_tools = [\"{CLAUDE_RULE}\"]\n"
+    );
+    assert!(
+        DispatchConfig::from_toml_str(&read_only_toml).is_err(),
+        "expected config validation to reject {CLAUDE_RULE} in read_review_reply"
+    );
+
+    let worktree_toml = format!(
+        "enabled = true\n[[agents]]\nagent_id = \"agent-1\"\nruntime = \"claude\"\n\
+         permission_profile = \"worktree_edit\"\nallowed_tools = [\"{CLAUDE_RULE}\"]\n"
+    );
+    assert!(
+        DispatchConfig::from_toml_str(&worktree_toml).is_ok(),
+        "expected config validation to allow {CLAUDE_RULE} in worktree_edit"
+    );
+}
+
+#[test]
+fn claude_command_spec_allows_git_merge_tree_only_in_worktree_edit() {
+    const CLAUDE_RULE: &str = "Bash(git merge-tree:*)";
+    const CLAUDE_RTK_RULE: &str = "Bash(rtk git merge-tree:*)";
+
+    let agent = sample_agent("agent-1", "Agent One");
+    let claude = ClaudeDriver::new(Some(PathBuf::from("/usr/local/bin/claude")));
+    for (profile, expect_allowed) in [
+        (PermissionProfile::ReadReviewReply, false),
+        (PermissionProfile::WorktreeEdit, true),
+    ] {
+        let req = DriverTurnRequest {
+            agent_id: "agent-1".to_string(),
+            run_id: "drun-merge-tree".to_string(),
+            project_slug: "demo".to_string(),
+            scope_key: "pr:42".to_string(),
+            reply_channel: "reviews".to_string(),
+            cwd: PathBuf::from("/tmp/wt/demo"),
+            permission_profile: profile,
+            allow_approval_gated_merge: false,
+            hub_url: "http://127.0.0.1:7777".to_string(),
+            bridge_token: "brg_test_token".to_string(),
+            session_id: "sid-merge-tree".to_string(),
+            resume_existing: false,
+            prompt: "check mergeability".to_string(),
+            timeout_secs: 600,
+            model: None,
+            effort: None,
+            allowed_tools: agent.effective_allowed_tools_for_profile(profile),
+            toolchains: vec![],
+            extra_allowed_commands: vec![],
+            extra_args: vec![],
+            cargo_target_dir: None,
+            nice_level: None,
+            lease_env: None,
+            hooks: TurnHooks::default(),
+        };
+        let spec = claude
+            .build_command_spec(&req, Path::new("/tmp/mcp.json"))
+            .expect("build claude command spec");
+        let allowed_idx = spec
+            .args
+            .iter()
+            .position(|a| a == "--allowedTools")
+            .expect("--allowedTools present");
+        let allowed: Vec<&str> = spec.args[allowed_idx + 1].split(',').collect();
+        assert_eq!(
+            allowed.contains(&CLAUDE_RULE),
+            expect_allowed,
+            "unexpected {CLAUDE_RULE} presence in {profile}"
+        );
+        assert_eq!(
+            allowed.contains(&CLAUDE_RTK_RULE),
+            expect_allowed,
+            "unexpected {CLAUDE_RTK_RULE} presence in {profile}"
+        );
+
+        let disallowed_idx = spec
+            .args
+            .iter()
+            .position(|a| a == "--disallowedTools")
+            .expect("--disallowedTools present");
+        if expect_allowed {
+            assert!(
+                !spec.args[disallowed_idx + 1].contains("merge-tree"),
+                "merge-tree must not be disallowed in {profile}"
+            );
+        } else {
+            assert!(
+                !allowed.iter().any(|rule| rule.contains("merge-tree")),
+                "no merge-tree rule may be allowed in {profile}"
+            );
+        }
+    }
+}
+
+#[test]
+fn agy_allows_git_merge_tree_only_in_worktree_edit() {
+    use bridge_dispatch::build_agy_read_only_settings_json;
+
+    const AGY_RULE: &str = "command(git merge-tree)";
+    const AGY_RTK_RULE: &str = "command(rtk git merge-tree)";
+
+    let cwd = Path::new("/tmp/wt/demo");
+    let git_dir = Path::new("/tmp/repo/.git");
+    for (label, raw, expect_allowed) in [
+        (
+            "read_review_reply",
+            build_agy_read_only_settings_json(cwd),
+            false,
+        ),
+        (
+            "read_review_reply_with_git_dir",
+            build_agy_read_only_settings_json_with_git_dir(cwd, Some(git_dir)),
+            false,
+        ),
+        (
+            "worktree_edit",
+            build_agy_worktree_edit_settings_json(cwd),
+            true,
+        ),
+    ] {
+        let parsed: serde_json::Value = serde_json::from_str(&raw).expect("valid agy json");
+        let allow = parsed["permissions"]["allow"]
+            .as_array()
+            .expect("allow array");
+        let deny = parsed["permissions"]["deny"]
+            .as_array()
+            .expect("deny array");
+        assert_eq!(
+            allow.iter().any(|v| v == AGY_RULE),
+            expect_allowed,
+            "unexpected {AGY_RULE} presence in Agy {label} allowlist"
+        );
+        assert_eq!(
+            allow.iter().any(|v| v == AGY_RTK_RULE),
+            expect_allowed,
+            "unexpected {AGY_RTK_RULE} presence in Agy {label} allowlist"
+        );
+        if expect_allowed {
+            assert!(
+                !deny
+                    .iter()
+                    .any(|v| v.as_str().is_some_and(|s| s.contains("merge-tree"))),
+                "merge-tree must not be denied in Agy {label}"
+            );
+        } else {
+            assert!(
+                !allow
+                    .iter()
+                    .any(|v| v.as_str().is_some_and(|s| s.contains("merge-tree"))),
+                "no merge-tree rule may appear in Agy {label} allowlist"
+            );
+        }
+    }
+}
+
+#[test]
+fn rendered_prompts_include_branch_ownership_and_single_command_directives() {
+    use bridge_core::{SubagentStatus, SubagentWorktreeMode};
+
+    let cases = [
+        (
+            "read_review_reply top-level",
+            sample_prompt_input("agent-1", "pr:42", PermissionProfile::ReadReviewReply, None),
+            true,
+        ),
+        (
+            "worktree_edit top-level",
+            sample_prompt_input("agent-1", "pr:42", PermissionProfile::WorktreeEdit, None),
+            true,
+        ),
+        (
+            "worktree_edit collaborator",
+            {
+                let mut input =
+                    sample_prompt_input("agent-1", "pr:42", PermissionProfile::WorktreeEdit, None);
+                input.collaborator = true;
+                input
+            },
+            false,
+        ),
+        (
+            "worktree_edit subagent",
+            sample_prompt_input(
+                "worker-1",
+                "subagent:sub-1234",
+                PermissionProfile::WorktreeEdit,
+                Some(sample_subagent_task(
+                    "sub-1234",
+                    SubagentWorktreeMode::Isolated,
+                    SubagentStatus::Running,
+                )),
+            ),
+            false,
+        ),
+    ];
+
+    for (label, input, expect_orchestrator) in cases {
+        let prompt = build_turn_prompt(&input);
+        assert!(
+            prompt.contains(
+                "8. Branch ownership: Never check out a duplicate fix branch from a secondary PR review \
+                 session unless explicitly handed off; route CI/conflict fixes through the branch-owning \
+                 session/worktree."
+            ),
+            "missing branch-ownership directive in {label}"
+        );
+        assert!(
+            prompt.contains(
+                "9. Single-command tool discipline: Prefer single shell commands over chained `&&`/`|` \
+                 pipelines that can trigger sandbox permission denials."
+            ),
+            "missing single-command tool discipline directive in {label}"
+        );
+        assert_eq!(
+            prompt.contains("10. Orchestrator "),
+            expect_orchestrator,
+            "unexpected orchestrator directive presence in {label}"
+        );
+    }
 }

@@ -5,11 +5,11 @@ use std::time::Duration;
 
 use anyhow::{Context, Result};
 use bridge_core::{
-    ActiveWaiter, AgentDispatchSettings, ApprovalKind, ApprovalOptionInput, ApprovalRequest,
-    ClaimDispatch, ClaimDispatchOutcome, CompleteDispatchRun, DispatchControl, DispatchRun,
-    DispatchRunState, ForumThread, HubEvent, Message, MessageSource, NotStartedReason, Project,
-    ProjectDispatchSettings, ProjectSkill, ProjectSkillsResponse, RunEventInput, SessionRoute,
-    SessionState, TypingIndicator, UpdateDispatchRunWorkspace,
+    ActiveWaiter, AgentDispatchSettings, ApprovalKind, ApprovalOptionInput, ApprovalRequest, Call,
+    CallLine, ClaimDispatch, ClaimDispatchOutcome, CompleteDispatchRun, DispatchControl,
+    DispatchRun, DispatchRunState, ForumThread, HubEvent, Message, MessageSource, NotStartedReason,
+    Project, ProjectDispatchSettings, ProjectSkill, ProjectSkillsResponse, RunEventInput,
+    SessionRoute, SessionState, SubagentTask, TypingIndicator, UpdateDispatchRunWorkspace,
 };
 use jiff::Timestamp;
 use reqwest::header::HeaderValue;
@@ -30,6 +30,11 @@ pub struct HubClient {
 #[derive(Debug, Deserialize)]
 struct ThreadDetailResponse {
     thread: ForumThread,
+}
+
+#[derive(Debug, Deserialize)]
+struct SubagentDetailResponse {
+    subagent: SubagentTask,
 }
 
 #[derive(Debug, Deserialize)]
@@ -174,6 +179,65 @@ impl HubClient {
             .json()
             .await
             .context("decode /api/projects")
+    }
+
+    /// Fetches one cross-model [`SubagentTask`] by ID (`GET /api/subagents/{id}`).
+    ///
+    /// Returns `Ok(None)` when `subagent_id` is empty/malformed or the Hub responds `404 Not Found`.
+    ///
+    /// # Errors
+    /// Returns an error on HTTP failure or non-2xx status other than `404`.
+    pub async fn get_subagent(&self, subagent_id: &str) -> Result<Option<SubagentTask>> {
+        let trimmed = subagent_id.trim();
+        if trimmed.is_empty()
+            || trimmed
+                .chars()
+                .any(|c| c.is_whitespace() || matches!(c, '/' | '?' | '#'))
+        {
+            return Ok(None);
+        }
+        let resp = self
+            .http
+            .get(format!("{}/api/subagents/{trimmed}", self.base_url))
+            .bearer_auth(&self.token)
+            .timeout(Duration::from_secs(15))
+            .send()
+            .await
+            .context("GET /api/subagents/{id}")?;
+        if resp.status() == StatusCode::NOT_FOUND {
+            return Ok(None);
+        }
+        let parsed: SubagentDetailResponse = ensure_ok(resp, "GET /api/subagents/{id}")
+            .await?
+            .json()
+            .await
+            .context("decode GET /api/subagents/{id}")?;
+        Ok(Some(parsed.subagent))
+    }
+
+    /// Acknowledges one or more message sequence numbers on behalf of `reader_id`
+    /// (`POST /api/messages/ack`).
+    ///
+    /// # Errors
+    /// Returns an error on HTTP failure or non-2xx status.
+    pub async fn ack_messages(&self, reader_id: &str, seqs: &[i64]) -> Result<()> {
+        if seqs.is_empty() {
+            return Ok(());
+        }
+        let resp = self
+            .http
+            .post(format!("{}/api/messages/ack", self.base_url))
+            .bearer_auth(&self.token)
+            .json(&json!({
+                "reader_id": reader_id,
+                "seqs": seqs,
+            }))
+            .timeout(Duration::from_secs(10))
+            .send()
+            .await
+            .context("POST /api/messages/ack")?;
+        ensure_ok(resp, "POST /api/messages/ack").await?;
+        Ok(())
     }
 
     /// Fetches a forum thread's metadata and opening post body (`GET /api/threads/{id}`).
@@ -845,6 +909,162 @@ impl HubClient {
             .json::<ApprovalRequest>()
             .await
             .context("decode POST /api/approvals/{id}/consume")
+    }
+
+    /// Requests an ephemeral build-lease token (`blt_...`, strictly scoped to `/api/leases/*`)
+    /// for a dispatched turn via `POST /api/leases/turn-token`.
+    ///
+    /// # Errors
+    /// Returns an error on HTTP failure, non-2xx status, or an empty token response.
+    pub async fn issue_turn_lease_token(
+        &self,
+        project_slug: &str,
+        agent_id: &str,
+        ttl_secs: u64,
+    ) -> Result<String> {
+        #[derive(Deserialize)]
+        struct TurnLeaseTokenResponse {
+            token: String,
+        }
+        let resp = self
+            .http
+            .post(format!("{}/api/leases/turn-token", self.base_url))
+            .bearer_auth(&self.token)
+            .json(&json!({
+                "project_slug": project_slug,
+                "agent_id": agent_id,
+                "ttl_secs": ttl_secs,
+            }))
+            .timeout(Duration::from_secs(5))
+            .send()
+            .await
+            .context("POST /api/leases/turn-token")?;
+        let parsed: TurnLeaseTokenResponse = ensure_ok(resp, "POST /api/leases/turn-token")
+            .await?
+            .json()
+            .await
+            .context("decode POST /api/leases/turn-token")?;
+        let token = parsed.token.trim().to_string();
+        if token.is_empty() {
+            anyhow::bail!("POST /api/leases/turn-token returned an empty token");
+        }
+        Ok(token)
+    }
+
+    /// Whether the hub has voice calls turned on.
+    ///
+    /// # Errors
+    /// Returns an error on HTTP failure or non-2xx status.
+    pub async fn voice_enabled(&self) -> Result<bool> {
+        #[derive(Deserialize)]
+        struct Voice {
+            enabled: bool,
+        }
+        let resp = self
+            .http
+            .get(format!("{}/api/voice", self.base_url))
+            .bearer_auth(&self.token)
+            .timeout(Duration::from_secs(15))
+            .send()
+            .await
+            .context("GET /api/voice")?;
+        let voice: Voice = ensure_ok(resp, "GET /api/voice")
+            .await?
+            .json()
+            .await
+            .context("decode /api/voice")?;
+        Ok(voice.enabled)
+    }
+
+    /// The call running in a project, if there is one.
+    ///
+    /// # Errors
+    /// Returns an error on HTTP failure or non-2xx status.
+    pub async fn active_call(&self, project_slug: &str) -> Result<Option<Call>> {
+        let resp = self
+            .http
+            .get(format!(
+                "{}/api/projects/{project_slug}/calls",
+                self.base_url
+            ))
+            .bearer_auth(&self.token)
+            // A project runs one call at a time, so only the newest can be running.
+            .query(&[("limit", "1")])
+            .timeout(Duration::from_secs(15))
+            .send()
+            .await
+            .context("GET /api/projects/{slug}/calls")?;
+        let calls: Vec<Call> = ensure_ok(resp, "GET /api/projects/{slug}/calls")
+            .await?
+            .json()
+            .await
+            .context("decode a project's calls")?;
+        Ok(calls.into_iter().find(Call::is_active))
+    }
+
+    /// A call's saved transcript, starting after the line `after`.
+    ///
+    /// # Errors
+    /// Returns an error on HTTP failure or non-2xx status.
+    pub async fn call_transcript(&self, call_id: &str, after: i64) -> Result<Vec<CallLine>> {
+        let resp = self
+            .http
+            .get(format!("{}/api/calls/{call_id}/transcript", self.base_url))
+            .bearer_auth(&self.token)
+            .query(&[("after", after)])
+            .timeout(Duration::from_secs(15))
+            .send()
+            .await
+            .context("GET /api/calls/{id}/transcript")?;
+        ensure_ok(resp, "GET /api/calls/{id}/transcript")
+            .await?
+            .json()
+            .await
+            .context("decode a call transcript")
+    }
+
+    /// The credential an agent's session in a call uses, taken with the agent's own token.
+    ///
+    /// # Errors
+    /// Returns an error on HTTP failure or non-2xx status.
+    pub async fn call_credential(&self, call_id: &str) -> Result<String> {
+        #[derive(Deserialize)]
+        struct Credential {
+            token: String,
+        }
+        let resp = self
+            .http
+            .post(format!("{}/api/calls/{call_id}/session", self.base_url))
+            .bearer_auth(&self.token)
+            .json(&json!({}))
+            .timeout(Duration::from_secs(15))
+            .send()
+            .await
+            .context("POST /api/calls/{id}/session")?;
+        let credential: Credential = ensure_ok(resp, "POST /api/calls/{id}/session")
+            .await?
+            .json()
+            .await
+            .context("decode a call credential")?;
+        Ok(credential.token)
+    }
+
+    /// Has the voice worker say `text` in a call, in the voice of the agent this token belongs to.
+    ///
+    /// # Errors
+    /// Returns an error on HTTP failure or non-2xx status.
+    pub async fn say_in_call(&self, call_id: &str, text: &str) -> Result<()> {
+        let resp = self
+            .http
+            .post(format!("{}/api/calls/{call_id}/speech", self.base_url))
+            .bearer_auth(&self.token)
+            .json(&json!({ "text": text }))
+            .timeout(Duration::from_secs(15))
+            .send()
+            .await
+            .context("POST /api/calls/{id}/speech")?;
+        ensure_ok(resp, "POST /api/calls/{id}/speech").await?;
+        Ok(())
     }
 
     /// Streams live [`HubEvent`] notifications from `GET /api/events` into `tx` until the stream

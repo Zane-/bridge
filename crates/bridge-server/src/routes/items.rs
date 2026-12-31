@@ -138,12 +138,14 @@ pub async fn create_item(
             head_sha: body.head_sha,
             checks_status: body.checks_status,
             is_draft: false,
+            is_fork: false,
             parent_id: body.parent_id,
             blocked_by: body.blocked_by,
             acceptance_criteria: body.acceptance_criteria,
             external_readonly: body.external_readonly,
             milestone_id: body.milestone_id,
             from_github_sync: false,
+            allow_checks_event: false,
         })
         .await?;
     Ok((StatusCode::CREATED, Json(item)))

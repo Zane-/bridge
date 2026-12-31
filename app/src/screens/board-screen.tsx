@@ -1,5 +1,5 @@
-import { useRouter } from 'expo-router';
-import React, { useEffect, useMemo, useState } from 'react';
+import { useFocusEffect, useRouter } from 'expo-router';
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   Pressable,
   ScrollView,
@@ -31,9 +31,10 @@ import {
 } from '@/lib/format';
 import { isRunActiveState } from '@/lib/run-lifecycle';
 import { matchRunsForItem } from '@/lib/run-summary';
+import { normalizeStalledItemsResponse } from '@/lib/stalled-items';
 import { useBridgeStore } from '@/state/bridge-store';
 import { DESKTOP_BREAKPOINT, radius, spacing, typography, useAppTheme } from '@/theme';
-import type { Milestone, SessionRoute, WorkItem } from '@/types/bridge';
+import type { Milestone, SessionRoute, StalledItem, WorkItem } from '@/types/bridge';
 
 function statusBadgeTone(status: WorkItem['status']): BadgeTone {
   switch (status) {
@@ -65,6 +66,7 @@ export function BoardScreen() {
   const isDesktop = width >= DESKTOP_BREAKPOINT;
   const router = useRouter();
   const {
+    api,
     items,
     milestones,
     agents,
@@ -85,10 +87,43 @@ export function BoardScreen() {
   const [createMilestoneId, setCreateMilestoneId] = useState<string | null>(null);
   const [milestoneModalOpen, setMilestoneModalOpen] = useState(false);
   const [editingMilestone, setEditingMilestone] = useState<Milestone | null>(null);
+  const [stalledItems, setStalledItems] = useState<StalledItem[]>([]);
+  const stalledReqRef = useRef(0);
+
+  const loadStalledItems = useCallback(
+    async (slugOverride?: string | null) => {
+      const reqId = ++stalledReqRef.current;
+      const slug = (slugOverride ?? activeProjectSlug)?.trim() || undefined;
+      try {
+        const res = await api.listStalledItems(slug);
+        if (stalledReqRef.current !== reqId) return;
+        setStalledItems(normalizeStalledItemsResponse(res));
+      } catch {
+        if (stalledReqRef.current !== reqId) return;
+        setStalledItems([]);
+      }
+    },
+    [activeProjectSlug, api],
+  );
 
   useEffect(() => {
     setManualSegment(null);
+    stalledReqRef.current += 1;
+    setStalledItems([]);
   }, [activeProjectSlug]);
+
+  useEffect(() => {
+    return () => {
+      stalledReqRef.current += 1;
+    };
+  }, []);
+
+  useFocusEffect(
+    useCallback(() => {
+      if (viewMode !== 'milestones') return;
+      void loadStalledItems(activeProjectSlug);
+    }, [activeProjectSlug, loadStalledItems, viewMode]),
+  );
 
   const milestoneById = useMemo(() => {
     const map = new Map<string, Milestone>();
@@ -539,6 +574,8 @@ export function BoardScreen() {
         ) : viewMode === 'milestones' ? (
           <RoadmapView
             projectItems={projectItems}
+            stalledItems={stalledItems}
+            onRefreshStalled={() => loadStalledItems(activeProjectSlug)}
             onNewMilestone={openNewMilestone}
             onEditMilestone={openEditMilestone}
             onAddTaskToMilestone={(milestoneId) => openNewTask(milestoneId)}
@@ -662,6 +699,8 @@ export function BoardScreen() {
       ) : viewMode === 'milestones' ? (
         <RoadmapView
           projectItems={projectItems}
+          stalledItems={stalledItems}
+          onRefreshStalled={() => loadStalledItems(activeProjectSlug)}
           onNewMilestone={openNewMilestone}
           onEditMilestone={openEditMilestone}
           onAddTaskToMilestone={(milestoneId) => openNewTask(milestoneId)}

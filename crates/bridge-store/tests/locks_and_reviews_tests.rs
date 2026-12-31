@@ -30,12 +30,14 @@ fn pr_item(
         head_sha: Some(head_sha.to_string()),
         checks_status: Some("green".to_string()),
         is_draft: false,
+        is_fork: false,
         parent_id: None,
         blocked_by: Vec::new(),
         acceptance_criteria: Vec::new(),
         external_readonly: false,
         milestone_id: None,
         from_github_sync: false,
+        allow_checks_event: false,
     }
 }
 

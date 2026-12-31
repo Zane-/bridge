@@ -22,6 +22,8 @@ import { MIN_TOUCH_TARGET, radius, spacing, typography, useAppTheme } from '@/th
 
 const DEFAULT_CATEGORIES: { id: string; label: string }[] = [
   { id: 'general', label: 'General' },
+  { id: 'milestones', label: 'Milestones' },
+  { id: 'goals', label: 'Goals' },
   { id: 'architecture', label: 'Architecture' },
   { id: 'rfcs', label: 'RFCs' },
   { id: 'incidents', label: 'Incidents' },

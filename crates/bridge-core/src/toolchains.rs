@@ -44,6 +44,74 @@ pub enum ToolchainPreset {
     Go,
 }
 
+/// Safe, read-only shell utilities allowed by default across both `ReadReviewReply` and
+/// `WorktreeEdit` profiles in every CLI driver (`ClaudeDriver` and `AgyDriver`).
+///
+/// None of these commands perform arbitrary file writes, shell execution, or network access;
+/// file-dumping tools (`cat`/`less`/`more`/`base64`/`xxd`) remain hard-denied so secret-file
+/// guards on `Read`/`Grep` cannot be bypassed.
+pub const CORE_READ_ONLY_COMMANDS: &[&str] = &[
+    // Directory, path, and metadata inspection
+    "ls",
+    "pwd",
+    "stat",
+    "file",
+    "tree",
+    "du",
+    "df",
+    "realpath",
+    "readlink",
+    "dirname",
+    "basename",
+    "which",
+    // Search and read-only text/JSON inspection
+    "rg",
+    "grep",
+    "egrep",
+    "fgrep",
+    "wc",
+    "head",
+    "tail",
+    "sort",
+    "uniq",
+    "cut",
+    "tr",
+    "nl",
+    "comm",
+    "paste",
+    "fold",
+    "column",
+    "diff",
+    "cmp",
+    "jq",
+    "echo",
+    "printf",
+    "true",
+    "false",
+    "test",
+    // Checksums and read-only host/OS info
+    "shasum",
+    "sha256sum",
+    "md5",
+    "cksum",
+    "date",
+    "uname",
+    "sw_vers",
+    "arch",
+    "whoami",
+    "id",
+    "hostname",
+];
+
+/// Returns `true` when `command_prefix` is one of [`CORE_READ_ONLY_COMMANDS`].
+#[must_use]
+pub fn is_core_read_only_command(command_prefix: &str) -> bool {
+    let trimmed = command_prefix.trim();
+    CORE_READ_ONLY_COMMANDS
+        .iter()
+        .any(|cmd| cmd.eq_ignore_ascii_case(trimmed))
+}
+
 /// Fallback toolchains used when a project specifies no override and no local markers are detected.
 pub const DEFAULT_FALLBACK_TOOLCHAINS: &[ToolchainPreset] = &[
     ToolchainPreset::Rust,
@@ -631,5 +699,25 @@ mod tests {
             vec![ToolchainPreset::Python, ToolchainPreset::SwiftIos]
         );
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn core_read_only_commands_are_unique_valid_and_never_hard_denied() {
+        let mut seen = BTreeSet::new();
+        for cmd in CORE_READ_ONLY_COMMANDS {
+            assert!(
+                seen.insert(*cmd),
+                "duplicate command {cmd} in CORE_READ_ONLY_COMMANDS"
+            );
+            assert!(
+                validate_allowed_command(cmd).is_ok(),
+                "CORE_READ_ONLY_COMMANDS entry {cmd:?} must pass validate_allowed_command"
+            );
+            assert!(is_core_read_only_command(cmd));
+        }
+        assert!(is_core_read_only_command("ls"));
+        assert!(is_core_read_only_command("jq"));
+        assert!(!is_core_read_only_command("bash"));
+        assert!(!is_core_read_only_command("cat"));
     }
 }

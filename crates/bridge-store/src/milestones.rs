@@ -1,15 +1,19 @@
 //! Roadmap milestones: CRUD plus server-computed work item rollups.
 
 use std::collections::{BTreeMap, HashMap};
+use std::fmt::Write as _;
 
 use bridge_core::{
-    BridgeError, BridgeResult, CreateMilestone, ItemStatus, Milestone, MilestoneCounts,
-    MilestoneStatus, UpdateMilestone, now_rfc3339, validate_target_date,
+    BridgeError, BridgeResult, CreateMilestone, ForumThread, ItemStatus, Milestone,
+    MilestoneCounts, MilestoneStatus, SYSTEM_AUTHOR_ID, THREAD_CATEGORY_MILESTONES, ThreadWakeMode,
+    UpdateMilestone, now_rfc3339, validate_target_date,
 };
 use rusqlite::{Connection, OptionalExtension, Row, TransactionBehavior, params};
 use uuid::Uuid;
 
-use crate::helpers::{decode_json, map_sqlite_err, parse_stored_enum, require_non_empty};
+use crate::helpers::{
+    decode_json, encode_json, map_sqlite_err, parse_stored_enum, require_non_empty,
+};
 
 /// Maximum milestone title length (characters).
 pub(crate) const MAX_MILESTONE_TITLE_CHARS: usize = 200;
@@ -19,7 +23,7 @@ pub(crate) const MAX_MILESTONE_DESCRIPTION_CHARS: usize = 20_000;
 pub(crate) const MAX_MILESTONES_PER_PROJECT: i64 = 500;
 
 const MILESTONE_COLUMNS: &str = "id, project_slug, title, description, status, target_date, \
-     sort_order, created_by, created_at, updated_at";
+     sort_order, created_by, created_at, updated_at, thread_id, auto_drive";
 
 fn row_to_milestone(row: &Row<'_>) -> BridgeResult<Milestone> {
     let get_str = |idx: usize, name: &str| -> BridgeResult<String> {
@@ -27,6 +31,9 @@ fn row_to_milestone(row: &Row<'_>) -> BridgeResult<Milestone> {
             .map_err(|err| map_sqlite_err(&format!("read milestones.{name}"), &err))
     };
     let status_raw = get_str(4, "status")?;
+    let auto_drive_raw: i64 = row
+        .get(11)
+        .map_err(|err| map_sqlite_err("read milestones.auto_drive", &err))?;
     Ok(Milestone {
         id: get_str(0, "id")?,
         project_slug: get_str(1, "project_slug")?,
@@ -39,6 +46,10 @@ fn row_to_milestone(row: &Row<'_>) -> BridgeResult<Milestone> {
         sort_order: row
             .get(6)
             .map_err(|err| map_sqlite_err("read milestones.sort_order", &err))?,
+        thread_id: row
+            .get(10)
+            .map_err(|err| map_sqlite_err("read milestones.thread_id", &err))?,
+        auto_drive: auto_drive_raw != 0,
         created_by: get_str(7, "created_by")?,
         created_at: get_str(8, "created_at")?,
         updated_at: get_str(9, "updated_at")?,
@@ -193,11 +204,173 @@ pub(crate) fn get_milestone(conn: &Connection, id: &str) -> BridgeResult<Option<
     Ok(with_counts(conn, vec![m])?.pop())
 }
 
-/// Creates a milestone (appended after the project's last milestone unless `sort_order` is set).
+fn build_milestone_thread_body(
+    title: &str,
+    description: &str,
+    target_date: Option<&str>,
+) -> String {
+    let trimmed = description.trim();
+    let mut body = if trimmed.is_empty() {
+        format!("Dedicated tracking thread for milestone **{title}**.")
+    } else {
+        trimmed.to_string()
+    };
+    if let Some(date) = target_date {
+        let _ = write!(body, "\n\n**Target date:** `{date}`");
+    }
+    body
+}
+
+fn insert_milestone_tracking_thread(
+    tx: &Connection,
+    project_slug: &str,
+    title: &str,
+    description: &str,
+    target_date: Option<&str>,
+    created_by: &str,
+    now: &str,
+) -> BridgeResult<ForumThread> {
+    let thread_id = Uuid::new_v4().to_string();
+    let thread_body = build_milestone_thread_body(title, description, target_date);
+    let tags = vec!["milestone".to_string()];
+    let tags_json = encode_json("forum_threads.tags", &tags)?;
+    tx.execute(
+        "INSERT INTO forum_threads (
+            id, project_slug, title, category, body, author_id, author_model,
+            pinned, locked, tags_json, reply_count, last_activity_at, created_at
+        ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, NULL, 0, 0, ?7, 0, ?8, ?8)",
+        params![
+            thread_id,
+            project_slug,
+            title,
+            THREAD_CATEGORY_MILESTONES,
+            thread_body,
+            created_by,
+            tags_json,
+            now,
+        ],
+    )
+    .map_err(|err| map_sqlite_err("insert milestone tracking thread", &err))?;
+    Ok(ForumThread {
+        id: thread_id,
+        project_slug: project_slug.to_string(),
+        title: title.to_string(),
+        category: THREAD_CATEGORY_MILESTONES.to_string(),
+        body: thread_body,
+        author_id: created_by.to_string(),
+        author_model: None,
+        pinned: false,
+        locked: false,
+        archived_at: None,
+        wake_mode: ThreadWakeMode::DirectMentions,
+        tags,
+        reply_count: 0,
+        last_activity_at: now.to_string(),
+        created_at: now.to_string(),
+    })
+}
+
+/// Idempotently creates a dedicated `milestones`-category tracking thread for every existing
+/// milestone whose `thread_id` is `NULL` or blank, and updates `milestones.thread_id`.
+pub(crate) fn backfill_milestone_threads(conn: &Connection) -> BridgeResult<usize> {
+    let mut stmt = conn
+        .prepare(
+            "SELECT id, project_slug, title, description, target_date, created_by
+             FROM milestones
+             WHERE thread_id IS NULL OR trim(thread_id) = ''
+             ORDER BY created_at ASC, id ASC",
+        )
+        .map_err(|err| map_sqlite_err("prepare backfill milestone threads", &err))?;
+    let rows = stmt
+        .query_map([], |row| {
+            Ok((
+                row.get::<_, String>(0)?,
+                row.get::<_, String>(1)?,
+                row.get::<_, String>(2)?,
+                row.get::<_, String>(3)?,
+                row.get::<_, Option<String>>(4)?,
+                row.get::<_, String>(5)?,
+            ))
+        })
+        .map_err(|err| map_sqlite_err("query milestones needing thread backfill", &err))?;
+
+    let mut missing = Vec::new();
+    for row in rows {
+        missing
+            .push(row.map_err(|err| map_sqlite_err("read milestone for thread backfill", &err))?);
+    }
+    drop(stmt);
+
+    if missing.is_empty() {
+        return Ok(0);
+    }
+
+    conn.execute_batch("SAVEPOINT backfill_milestone_threads")
+        .map_err(|err| map_sqlite_err("begin backfill_milestone_threads savepoint", &err))?;
+
+    let result = (|| -> BridgeResult<usize> {
+        let now = now_rfc3339();
+        let mut backfilled = 0usize;
+        for (id, project_slug, title, description, target_date, created_by) in missing {
+            let author_id = if created_by.trim().is_empty() {
+                SYSTEM_AUTHOR_ID
+            } else {
+                created_by.trim()
+            };
+            let thread = insert_milestone_tracking_thread(
+                conn,
+                &project_slug,
+                &title,
+                &description,
+                target_date.as_deref(),
+                author_id,
+                &now,
+            )?;
+            let updated = conn
+                .execute(
+                    "UPDATE milestones
+                     SET thread_id = ?1
+                     WHERE id = ?2 AND (thread_id IS NULL OR trim(thread_id) = '')",
+                    params![thread.id, id],
+                )
+                .map_err(|err| map_sqlite_err("update backfilled milestone thread_id", &err))?;
+            if updated > 0 {
+                backfilled += 1;
+            } else {
+                conn.execute(
+                    "DELETE FROM forum_threads WHERE id = ?1",
+                    params![thread.id],
+                )
+                .map_err(|err| map_sqlite_err("delete orphan backfilled milestone thread", &err))?;
+            }
+        }
+        Ok(backfilled)
+    })();
+
+    match result {
+        Ok(count) => {
+            conn.execute_batch("RELEASE SAVEPOINT backfill_milestone_threads")
+                .map_err(|err| {
+                    map_sqlite_err("release backfill_milestone_threads savepoint", &err)
+                })?;
+            Ok(count)
+        }
+        Err(err) => {
+            let _ = conn.execute_batch(
+                "ROLLBACK TO SAVEPOINT backfill_milestone_threads;
+                 RELEASE SAVEPOINT backfill_milestone_threads;",
+            );
+            Err(err)
+        }
+    }
+}
+
+/// Creates a milestone (appended after the project's last milestone unless `sort_order` is set)
+/// and atomically creates its dedicated `milestones` tracking forum thread.
 pub(crate) fn create_milestone(
     conn: &mut Connection,
     input: &CreateMilestone,
-) -> BridgeResult<Milestone> {
+) -> BridgeResult<(Milestone, ForumThread)> {
     let project_slug = require_non_empty("project_slug", &input.project_slug)?.to_string();
     let created_by = require_non_empty("created_by", &input.created_by)?.to_string();
     let title = validate_title(&input.title)?;
@@ -242,11 +415,21 @@ pub(crate) fn create_milestone(
 
     let id = Uuid::new_v4().to_string();
     let now = now_rfc3339();
+    let thread = insert_milestone_tracking_thread(
+        &tx,
+        &project_slug,
+        &title,
+        &description,
+        target_date.as_deref(),
+        &created_by,
+        &now,
+    )?;
+
     tx.execute(
         "INSERT INTO milestones (
             id, project_slug, title, description, status, target_date,
-            sort_order, created_by, created_at, updated_at
-        ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?9)",
+            sort_order, thread_id, auto_drive, created_by, created_at, updated_at
+        ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?11)",
         params![
             id,
             project_slug,
@@ -255,6 +438,8 @@ pub(crate) fn create_milestone(
             status.as_str(),
             target_date,
             sort_order,
+            thread.id,
+            i64::from(input.auto_drive),
             created_by,
             now,
         ],
@@ -263,7 +448,7 @@ pub(crate) fn create_milestone(
     tx.commit()
         .map_err(|err| map_sqlite_err("commit create_milestone tx", &err))?;
 
-    Ok(Milestone {
+    let milestone = Milestone {
         id,
         project_slug,
         title,
@@ -271,11 +456,14 @@ pub(crate) fn create_milestone(
         status,
         target_date,
         sort_order,
+        thread_id: Some(thread.id.clone()),
+        auto_drive: input.auto_drive,
         created_by,
         created_at: now.clone(),
         updated_at: now,
         counts: MilestoneCounts::default(),
-    })
+    };
+    Ok((milestone, thread))
 }
 
 /// Applies a partial update to a milestone.
@@ -312,19 +500,23 @@ pub(crate) fn update_milestone(
     if let Some(order) = patch.sort_order {
         m.sort_order = order;
     }
+    if let Some(auto_drive) = patch.auto_drive {
+        m.auto_drive = auto_drive;
+    }
     m.updated_at = now_rfc3339();
 
     tx.execute(
         "UPDATE milestones
          SET title = ?1, description = ?2, status = ?3, target_date = ?4, sort_order = ?5,
-             updated_at = ?6
-         WHERE id = ?7",
+             auto_drive = ?6, updated_at = ?7
+         WHERE id = ?8",
         params![
             m.title,
             m.description,
             m.status.as_str(),
             m.target_date,
             m.sort_order,
+            i64::from(m.auto_drive),
             m.updated_at,
             m.id,
         ],
@@ -368,4 +560,62 @@ pub(crate) fn delete_milestone(conn: &mut Connection, id: &str) -> BridgeResult<
     tx.commit()
         .map_err(|err| map_sqlite_err("commit delete_milestone tx", &err))?;
     Ok((project_slug, unscheduled))
+}
+
+#[cfg(test)]
+mod tests {
+    #![allow(clippy::expect_used, clippy::unwrap_used)]
+
+    use rusqlite::Connection;
+
+    use super::backfill_milestone_threads;
+    use crate::schema::init_schema;
+
+    #[test]
+    fn backfill_milestone_threads_deletes_orphan_thread_when_concurrent_writer_wins() {
+        let conn = Connection::open_in_memory().unwrap();
+        init_schema(&conn).unwrap();
+
+        conn.execute(
+            "INSERT INTO milestones (id, project_slug, title, description, status, sort_order,
+                                     thread_id, auto_drive, created_by, created_at, updated_at)
+             VALUES ('ms-race', 'alpha', 'Race milestone', '', 'active', 0, NULL, 0, 'owner',
+                     '2026-12-30T00:00:00Z', '2026-12-30T00:00:00Z')",
+            [],
+        )
+        .unwrap();
+
+        // Simulate a concurrent process populating `milestones.thread_id` right after
+        // `backfill_milestone_threads` inserts its candidate thread, before its UPDATE runs.
+        conn.execute_batch(
+            "CREATE TEMP TRIGGER simulate_concurrent_backfill_winner
+             AFTER INSERT ON forum_threads
+             WHEN new.category = 'milestones' BEGIN
+                 UPDATE milestones
+                 SET thread_id = 'winner-thread-id'
+                 WHERE id = 'ms-race' AND (thread_id IS NULL OR trim(thread_id) = '');
+             END;",
+        )
+        .unwrap();
+
+        let backfilled = backfill_milestone_threads(&conn).unwrap();
+        assert_eq!(backfilled, 0);
+
+        let stored_tid: String = conn
+            .query_row(
+                "SELECT thread_id FROM milestones WHERE id = 'ms-race'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(stored_tid, "winner-thread-id");
+
+        let thread_count: i64 = conn
+            .query_row("SELECT COUNT(*) FROM forum_threads", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(
+            thread_count, 0,
+            "orphan candidate thread must be deleted when UPDATE affects 0 rows"
+        );
+    }
 }

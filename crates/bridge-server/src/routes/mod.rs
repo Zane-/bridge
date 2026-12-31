@@ -15,15 +15,19 @@ mod goals;
 mod handoff;
 mod item_diff;
 mod items;
+mod leases;
 mod me;
 mod members;
 mod milestones;
 mod notifications;
+mod proposals;
 mod releases;
 mod repos;
 mod runs;
 mod search;
 mod skills;
+mod stalled;
+mod subagents;
 mod task_sync;
 mod telemetry;
 mod verifications;
@@ -62,11 +66,15 @@ pub fn api_router() -> Router<AppState> {
         )
         .merge(repos::routes())
         .merge(runs::routes())
+        .merge(subagents::routes())
         .merge(milestones::routes())
+        .merge(stalled::routes())
         .merge(calls::routes())
+        .merge(proposals::routes())
         .merge(members::routes())
         .merge(me::routes())
         .merge(verifications::routes())
+        .merge(leases::routes())
         .merge(autopilots::routes())
         .merge(skills::routes())
         .merge(files::routes())

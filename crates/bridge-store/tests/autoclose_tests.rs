@@ -5,10 +5,10 @@
 #![allow(clippy::expect_used, clippy::unwrap_used, clippy::assert_is_empty)]
 
 use bridge_core::{
-    AUTOCLOSE_EXTERNAL_REF_PREFIX, AgentRole, BridgeError, BridgeStore, ClaimItem, CreateItem,
-    CreateMilestone, HubEvent, ItemKind, ItemStatus, MessageSource, MilestoneStatus, PostMessage,
-    Priority, ReadMessagesFilter, ReleaseItem, SYSTEM_AUTHOR_ID, UpdateItem, UpsertProject,
-    WorkItem,
+    AC_OPEN_ON_MERGE_EXTERNAL_REF_PREFIX, AUTOCLOSE_EXTERNAL_REF_PREFIX, AcceptanceCriterion,
+    AgentRole, BridgeError, BridgeStore, ClaimItem, CreateItem, CreateMilestone, HubEvent,
+    ItemKind, ItemStatus, MessageSource, MilestoneStatus, PostMessage, Priority,
+    ReadMessagesFilter, ReleaseItem, SYSTEM_AUTHOR_ID, UpdateItem, UpsertProject, WorkItem,
 };
 use bridge_store::SqliteStore;
 
@@ -34,12 +34,14 @@ fn make_item(
         head_sha: None,
         checks_status: None,
         is_draft: false,
+        is_fork: false,
         parent_id,
         blocked_by: Vec::new(),
         acceptance_criteria: Vec::new(),
         external_readonly: false,
         milestone_id: None,
         from_github_sync: pr.is_some(),
+        allow_checks_event: false,
     }
 }
 
@@ -87,6 +89,7 @@ async fn single_child_pr_merge_auto_completes_parent_releases_claim_updates_mile
             status: Some(MilestoneStatus::Active),
             target_date: None,
             sort_order: None,
+            auto_drive: false,
             created_by: "zane".to_string(),
         })
         .await
@@ -396,4 +399,125 @@ async fn release_item_and_autoclose_prefix_guard() {
         .await
         .expect_err("reserved autoclose prefix must be rejected");
     assert!(matches!(err, BridgeError::InvalidInput(_)));
+}
+
+#[tokio::test]
+async fn parent_with_unchecked_acceptance_criteria_stays_open_when_child_pr_merges() {
+    let store = SqliteStore::open_in_memory().expect("open store");
+    let mut parent_input = make_item("Multi-step feature", ItemKind::Task, None, None);
+    parent_input.acceptance_criteria = vec![
+        AcceptanceCriterion {
+            id: "ac-1".to_string(),
+            text: "Backend landed".to_string(),
+            done: true,
+            proof: Some("PR #101".to_string()),
+        },
+        AcceptanceCriterion {
+            id: "ac-2".to_string(),
+            text: "Frontend landed".to_string(),
+            done: false,
+            proof: None,
+        },
+    ];
+    let parent = store
+        .create_item(parent_input)
+        .await
+        .expect("create parent with ACs");
+
+    let child_pr_1 = store
+        .create_item(make_item(
+            "Backend PR #101",
+            ItemKind::Pr,
+            Some(parent.id.clone()),
+            Some(101),
+        ))
+        .await
+        .expect("create child PR 1");
+
+    // Child PR merges, but parent still has unchecked AC -> parent must NOT auto-complete.
+    mark_pr_status(&store, &child_pr_1, ItemStatus::Merged).await;
+    assert_eq!(
+        store.get_item(&parent.id).await.unwrap().unwrap().status,
+        ItemStatus::InProgress
+    );
+
+    // Once all ACs are checked off and the final child PR merges, parent auto-completes cleanly.
+    store
+        .update_item(
+            &parent.id,
+            UpdateItem {
+                acceptance_criteria: Some(vec![
+                    AcceptanceCriterion {
+                        id: "ac-1".to_string(),
+                        text: "Backend landed".to_string(),
+                        done: true,
+                        proof: Some("PR #101".to_string()),
+                    },
+                    AcceptanceCriterion {
+                        id: "ac-2".to_string(),
+                        text: "Frontend landed".to_string(),
+                        done: true,
+                        proof: Some("PR #102".to_string()),
+                    },
+                ]),
+                ..Default::default()
+            },
+        )
+        .await
+        .expect("check off remaining AC");
+
+    let child_pr_2 = store
+        .create_item(make_item(
+            "Frontend PR #102",
+            ItemKind::Pr,
+            Some(parent.id.clone()),
+            Some(102),
+        ))
+        .await
+        .expect("create child PR 2");
+    mark_pr_status(&store, &child_pr_2, ItemStatus::Merged).await;
+    assert_eq!(
+        store.get_item(&parent.id).await.unwrap().unwrap().status,
+        ItemStatus::Merged
+    );
+}
+
+#[tokio::test]
+async fn ac_open_on_merge_external_ref_is_reserved_for_hub_system_messages() {
+    let store = SqliteStore::open_in_memory().expect("open store");
+    let item = store
+        .create_item(make_item("Task with ACs", ItemKind::Task, None, None))
+        .await
+        .unwrap();
+    let ext_ref = format!("{AC_OPEN_ON_MERGE_EXTERNAL_REF_PREFIX}{}:pr:101", item.id);
+
+    let squat = store
+        .post_message(PostMessage {
+            project_slug: "bridge".to_string(),
+            channel: format!("item:{}", item.id),
+            author_id: "neon-mac".to_string(),
+            author_display: None,
+            author_role: Some(AgentRole::Agent),
+            body: "spoof".to_string(),
+            mentions: Vec::new(),
+            source: MessageSource::Mcp,
+            external_ref: Some(ext_ref.clone()),
+        })
+        .await;
+    assert!(matches!(squat, Err(BridgeError::InvalidInput(_))));
+
+    store
+        .post_message(PostMessage {
+            project_slug: "bridge".to_string(),
+            channel: format!("item:{}", item.id),
+            author_id: SYSTEM_AUTHOR_ID.to_string(),
+            author_display: Some("Bridge".to_string()),
+            author_role: Some(AgentRole::Agent),
+            body: "[Open ACs Remaining] kept open".to_string(),
+            mentions: Vec::new(),
+            source: MessageSource::System,
+            external_ref: Some(ext_ref),
+        })
+        .await
+        .expect("hub system ac-open-on-merge note allowed");
 }

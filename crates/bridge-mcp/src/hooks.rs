@@ -6,8 +6,9 @@ use std::path::{Path, PathBuf};
 
 use async_trait::async_trait;
 use bridge_core::{
-    BridgeError, BridgeResult, CreateGitHubRepo, GitHubRepoInfo, PrMergeMethod, PullRequestChecks,
-    ReviewRecord, VerificationRun, VerifySuite, WorkItem,
+    BridgeError, BridgeResult, BuildLeaseSnapshot, CreateGitHubRepo, DefaultBranchChecks,
+    GitHubRepoInfo, PrMergeMethod, PullRequestChecks, ReviewRecord, VerificationRun, VerifySuite,
+    WorkItem,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -33,6 +34,13 @@ pub struct PullRequestState {
     /// Name of the PR's live head branch; empty if GitHub did not report one.
     #[serde(default)]
     pub head_branch: String,
+    /// Summarized live GitHub `statusCheckRollup` verdict (`"green"`, `"pending"`, `"failed"`),
+    /// or `None` when no checks are attached to the pull request.
+    #[serde(default)]
+    pub checks_status: Option<String>,
+    /// Number of entries in GitHub's `statusCheckRollup` for this pull request.
+    #[serde(default)]
+    pub checks_count: usize,
 }
 
 /// One PR head's diff as computed by GitHub, returned by [`BridgeHooks::github_pr_diff`].
@@ -162,6 +170,18 @@ pub trait BridgeHooks: Send + Sync {
         Err(github_not_configured())
     }
 
+    /// Reads the latest CI check status for `project`'s default branch (e.g. `"main"`).
+    ///
+    /// Returns `Ok(None)` when the GitHub bridge is disabled or the repository has no checks on
+    /// its default branch.
+    async fn default_branch_checks_status(
+        &self,
+        project: &str,
+    ) -> BridgeResult<Option<DefaultBranchChecks>> {
+        let _ = project;
+        Ok(None)
+    }
+
     /// Merges `pr_number` in `project`'s repository only if its head is exactly `head_sha`.
     ///
     /// Implementations must pin the merge to `head_sha` and must never bypass branch protection.
@@ -253,6 +273,35 @@ pub trait BridgeHooks: Send + Sync {
         Err(BridgeError::Connector(
             "local repository access is not configured on this server".to_string(),
         ))
+    }
+
+    /// Returns a live snapshot of active and queued host build leases.
+    async fn build_leases_snapshot(&self) -> BridgeResult<BuildLeaseSnapshot> {
+        Err(BridgeError::InvalidInput(
+            "build lease pool is not attached to this server".to_string(),
+        ))
+    }
+
+    /// Releases or cancels a host build lease by ID, returning `(released, updated_snapshot)`.
+    async fn release_build_lease(
+        &self,
+        lease_id: &str,
+    ) -> BridgeResult<(bool, BuildLeaseSnapshot)> {
+        let _ = lease_id;
+        Err(BridgeError::InvalidInput(
+            "build lease pool is not attached to this server".to_string(),
+        ))
+    }
+
+    /// Validates that `target_agent_id` is configured and permitted to run subagent work for
+    /// `project_slug` (e.g. checked against live dispatcher config and `allowed_agents`).
+    async fn validate_subagent_target(
+        &self,
+        project_slug: &str,
+        target_agent_id: &str,
+    ) -> BridgeResult<()> {
+        let _ = (project_slug, target_agent_id);
+        Ok(())
     }
 }
 

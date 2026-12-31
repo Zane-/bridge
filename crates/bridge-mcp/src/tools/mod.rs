@@ -9,11 +9,13 @@ mod git_ops;
 mod goals;
 mod merge;
 mod messaging;
+mod orchestrator;
 mod review_lock;
 mod schemas;
 mod verify;
 mod work;
 
+use std::collections::BTreeSet;
 use std::sync::Arc;
 
 use bridge_core::{BridgeError, PermissionProfile};
@@ -22,12 +24,15 @@ use serde_json::Value;
 use tracing::debug;
 
 use crate::access::tool_access;
-use crate::member::{ITEM_GITHUB_FIELDS, MemberScope, authorize_held_turn, authorize_member};
+use crate::member::{
+    ITEM_GITHUB_FIELDS, MILESTONE_ADMIN_FIELDS, MemberScope, authorize_held_turn, authorize_member,
+};
 use crate::protocol::{ERR_INVALID_PARAMS, ToolCallResult};
 use crate::state::{McpCaller, McpState};
 
 pub use checks::read_item_checks;
 pub use goals::{authorize_goal_create, authorize_goal_evidence, authorize_goal_update};
+pub use merge::execute_auto_merge_for_pr;
 pub use messaging::WAIT_PRESENCE_HEARTBEAT_INTERVAL;
 pub use schemas::tool_definitions;
 pub use verify::{VerifyRequest, start_verifications};
@@ -35,8 +40,8 @@ pub use work::{
     authorize_project_codepaths, authorize_project_default_branch, authorize_project_repo,
 };
 
-/// All supported MCP tool names in deterministic order (49 tools).
-pub const TOOL_NAMES: [&str; 49] = [
+/// All supported MCP tool names in deterministic order (61 tools).
+pub const TOOL_NAMES: [&str; 61] = [
     "bridge_register",
     "bridge_who",
     "bridge_project_upsert",
@@ -86,7 +91,50 @@ pub const TOOL_NAMES: [&str; 49] = [
     "bridge_goal_link",
     "bridge_goal_evidence_record",
     "bridge_pr_checks",
+    "bridge_runs_list",
+    "bridge_run_inspect",
+    "bridge_sessions_list",
+    "bridge_leases_status",
+    "bridge_subagent_status",
+    "bridge_run_cancel",
+    "bridge_run_steer",
+    "bridge_lease_cancel",
+    "bridge_dispatch_pause",
+    "bridge_subagent_spawn",
+    "bridge_subagent_wait",
+    "bridge_subagent_cancel",
 ];
+
+/// The only tools a voice call session may call. All of them read, and each either names a project
+/// or filters what it returns to the caller's. A tool added later stays closed to calls until it is
+/// listed here.
+///
+/// Left out on purpose: `bridge_who` (the roster spans every project), `bridge_wait` (the hub feeds
+/// a call session its turns) and `bridge_pr_checks` (CI logs, fetched with the hub's GitHub login).
+pub const CALL_SESSION_TOOLS: &[&str] = &[
+    "bridge_project_get",
+    "bridge_item_list",
+    "bridge_item_get",
+    "bridge_review_queue",
+    "bridge_read",
+    "bridge_handoff",
+    "bridge_attachment_read",
+    "bridge_file_list",
+    "bridge_thread_list",
+    "bridge_thread_get",
+    "bridge_approval_get",
+    "bridge_approval_list",
+    "bridge_milestone_list",
+    "bridge_verification_list",
+    "bridge_goal_list",
+    "bridge_goal_get",
+];
+
+/// Returns `true` if a voice call session may call `tool_name`.
+#[must_use]
+pub fn is_call_session_tool(tool_name: &str) -> bool {
+    CALL_SESSION_TOOLS.contains(&tool_name)
+}
 
 /// Returns `true` if `tool_name` mutates state and requires `caller.role.can_write()`.
 #[must_use]
@@ -123,18 +171,28 @@ pub fn is_mutating_tool(tool_name: &str) -> bool {
             | "bridge_goal_upsert"
             | "bridge_goal_link"
             | "bridge_goal_evidence_record"
+            | "bridge_run_cancel"
+            | "bridge_run_steer"
+            | "bridge_lease_cancel"
+            | "bridge_dispatch_pause"
+            | "bridge_subagent_spawn"
+            | "bridge_subagent_cancel"
     )
 }
 
 /// Returns `true` if a dispatched session running under `profile` may call `tool_name`.
 ///
 /// - [`PermissionProfile::ReadReviewReply`]: reads and replies only (`bridge_post`, `bridge_ack`,
-///   `bridge_typing`, plus all read-only tools).
+///   `bridge_typing`, plus read-only tools excluding `bridge_subagent_wait`).
 /// - [`PermissionProfile::WorktreeEdit`]: adds coordination, work item, review, lock, attachment,
-///   and approval-request tools while keeping project admin (`bridge_project_upsert`) and identity
-///   mutation (`bridge_register`) restricted to interactive sessions.
+///   approval-request, and orchestrator control/subagent tools while keeping project admin
+///   (`bridge_project_upsert`) and identity mutation (`bridge_register`) restricted to interactive
+///   sessions.
 #[must_use]
 pub fn is_dispatched_session_tool_for_profile(tool_name: &str, profile: PermissionProfile) -> bool {
+    if tool_name == "bridge_subagent_wait" {
+        return matches!(profile, PermissionProfile::WorktreeEdit);
+    }
     if !is_mutating_tool(tool_name)
         || matches!(tool_name, "bridge_post" | "bridge_ack" | "bridge_typing")
     {
@@ -169,6 +227,12 @@ pub fn is_dispatched_session_tool_for_profile(tool_name: &str, profile: Permissi
                 | "bridge_goal_upsert"
                 | "bridge_goal_link"
                 | "bridge_goal_evidence_record"
+                | "bridge_run_cancel"
+                | "bridge_run_steer"
+                | "bridge_lease_cancel"
+                | "bridge_dispatch_pause"
+                | "bridge_subagent_spawn"
+                | "bridge_subagent_cancel"
         ),
     }
 }
@@ -186,6 +250,17 @@ pub fn is_known_tool(tool_name: &str) -> bool {
 }
 
 fn enforce_tool_access(caller: &McpCaller, name: &str) -> Option<ToolCallResult> {
+    if caller.call.is_some() && !is_call_session_tool(name) {
+        return Some(ToolCallResult::error_json(
+            "forbidden",
+            format!(
+                "'{name}' is closed to a call session: it only reads the call's project, and \
+                 what it says goes back as the text of its reply"
+            ),
+            None,
+        ));
+    }
+
     if is_mutating_tool(name) && !caller.role.can_write() {
         return Some(ToolCallResult::error_json(
             "forbidden",
@@ -251,10 +326,12 @@ pub(crate) async fn dispatch_tool(
             &held
         }
         Ok(None) => caller,
-        Err(err) => return Ok(held_refusal(&err)),
+        Err(err) => return Ok(held_refusal(caller, &err)),
     };
 
+    // A call session changes nothing on the hub, its own presence included.
     if name != "bridge_register"
+        && caller.call.is_none()
         && let Err(err) = state.store.touch_agent(&caller.agent_id).await
     {
         debug!(
@@ -347,17 +424,41 @@ async fn invoke_json_tool(
         "bridge_goal_evidence_record" => {
             goals::handle_goal_evidence_record(state, caller, raw_args).await
         }
+        "bridge_runs_list" => orchestrator::handle_runs_list(state, caller, raw_args).await,
+        "bridge_run_inspect" => orchestrator::handle_run_inspect(state, caller, raw_args).await,
+        "bridge_sessions_list" => orchestrator::handle_sessions_list(state, caller, raw_args).await,
+        "bridge_leases_status" => orchestrator::handle_leases_status(state, caller, raw_args).await,
+        "bridge_subagent_status" => {
+            orchestrator::handle_subagent_status(state, caller, raw_args).await
+        }
+        "bridge_run_cancel" => orchestrator::handle_run_cancel(state, caller, raw_args).await,
+        "bridge_run_steer" => orchestrator::handle_run_steer(state, caller, raw_args).await,
+        "bridge_lease_cancel" => orchestrator::handle_lease_cancel(state, caller, raw_args).await,
+        "bridge_dispatch_pause" => {
+            orchestrator::handle_dispatch_pause(state, caller, raw_args).await
+        }
+        "bridge_subagent_spawn" => {
+            orchestrator::handle_subagent_spawn(state, caller, raw_args).await
+        }
+        "bridge_subagent_wait" => orchestrator::handle_subagent_wait(state, caller, raw_args).await,
+        "bridge_subagent_cancel" => {
+            orchestrator::handle_subagent_cancel(state, caller, raw_args).await
+        }
         _ => return Err((ERR_INVALID_PARAMS, format!("unknown tool: '{name}'"))),
     })
 }
 
 /// Says why a held turn was refused, so the agent can tell whoever asked.
-fn held_refusal(err: &BridgeError) -> ToolCallResult {
+fn held_refusal(caller: &McpCaller, err: &BridgeError) -> ToolCallResult {
     match err {
         BridgeError::Forbidden => ToolCallResult::error_json(
             "forbidden",
-            "the hub owner did not start this turn, so it reaches only its own project, or none \
-             when the hub can't tell which run it is",
+            if caller.call.is_some() {
+                "a call session reads only its call's project"
+            } else {
+                "the hub owner did not start this turn, so it reaches only its own project, or \
+                 none when the hub can't tell which run it is"
+            },
             None,
         ),
         other => ToolCallResult::from_bridge_error(other),
@@ -403,8 +504,12 @@ async fn hold_turn(
     if !caller.dispatched {
         return Ok(None);
     }
-    let Some(projects) = state.store.session_projects(caller.session()).await? else {
-        return Ok(None);
+    let projects = match &caller.call {
+        Some(call) => BTreeSet::from([call.project_slug.clone()]),
+        None => match state.store.session_projects(caller.session()).await? {
+            Some(projects) => projects,
+            None => return Ok(None),
+        },
     };
     let fields = tool_fields(name, arguments)?;
     authorize_held_turn(state.store.as_ref(), &projects, tool_access(name), &fields).await?;
@@ -422,8 +527,13 @@ async fn authorize_member_tool(
     arguments: Option<&Value>,
 ) -> Result<(), BridgeError> {
     let fields = tool_fields(name, arguments)?;
+    let is_milestone_update = name == "bridge_milestone_upsert"
+        && fields.iter().any(|(key, value)| {
+            key == "milestone_id" && value.as_str().is_some_and(|id| !id.trim().is_empty())
+        });
     let locked = match name {
         "bridge_item_create" | "bridge_item_update" => ITEM_GITHUB_FIELDS,
+        "bridge_milestone_upsert" if is_milestone_update => MILESTONE_ADMIN_FIELDS,
         _ => &[],
     };
     authorize_member(

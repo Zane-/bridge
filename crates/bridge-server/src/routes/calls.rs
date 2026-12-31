@@ -5,26 +5,35 @@ use std::sync::Arc;
 use axum::Json;
 use axum::Router;
 use axum::extract::{Extension, Path, Query, State};
-use axum::http::StatusCode;
-use axum::routing::{get, post};
-use bridge_core::{BridgeError, Call, ParticipantKind, request_by_person};
+use axum::http::{HeaderMap, StatusCode};
+use axum::routing::{delete, get, post};
+use bridge_core::{
+    BridgeError, Call, CallLine, DISPATCHED_SESSION_HEADER, ParticipantKind, Speech,
+    request_by_person,
+};
 use bridge_mcp::McpCaller;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
-use crate::auth::require_write;
+use crate::auth::{require_admin, require_write};
 use crate::error::{ApiError, ApiResult};
 use crate::routes::extract_caller;
 use crate::state::AppState;
+use crate::voice::sessions::CallGrant;
+use crate::voice::setup::{self, CheckReport, SetupStatus};
 use crate::voice::token::VideoGrant;
 use crate::voice::{Ticket, VoiceRuntime};
 
 const DEFAULT_CALL_LIMIT: u32 = 20;
 const MAX_CALL_LIMIT: u32 = 100;
+const DEFAULT_LINE_LIMIT: u32 = 500;
+const MAX_LINE_LIMIT: u32 = 1_000;
 
 pub fn routes() -> Router<AppState> {
     Router::new()
         .route("/api/voice", get(status))
+        .route("/api/voice/setup", get(setup_status))
+        .route("/api/voice/setup/check", post(setup_check))
         .route(
             "/api/projects/{slug}/calls",
             get(list_calls).post(start_call),
@@ -33,9 +42,14 @@ pub fn routes() -> Router<AppState> {
         .route("/api/calls/{id}/join", post(join_call))
         .route("/api/calls/{id}/leave", post(leave_call))
         .route("/api/calls/{id}/end", post(end_call))
+        .route("/api/calls/{id}/transcript", get(transcript))
+        .route("/api/calls/{id}/agents", post(invite_agent))
+        .route("/api/calls/{id}/agents/{agent_id}", delete(remove_agent))
+        .route("/api/calls/{id}/session", post(start_session))
+        .route("/api/calls/{id}/speech", post(say))
 }
 
-fn voice(state: &AppState) -> ApiResult<&Arc<VoiceRuntime>> {
+pub(super) fn voice(state: &AppState) -> ApiResult<&Arc<VoiceRuntime>> {
     state.voice.as_ref().ok_or_else(|| {
         ApiError(BridgeError::Conflict(
             "voice calls are not configured".to_string(),
@@ -45,7 +59,7 @@ fn voice(state: &AppState) -> ApiResult<&Arc<VoiceRuntime>> {
 
 /// Who is changing a call. It must be a person: agents and dispatched sessions do not start,
 /// join or end calls.
-fn person(caller_ext: Option<Extension<McpCaller>>) -> ApiResult<McpCaller> {
+pub(super) fn person(caller_ext: Option<Extension<McpCaller>>) -> ApiResult<McpCaller> {
     let caller = extract_caller(caller_ext)?;
     require_write(&caller)?;
     if request_by_person() {
@@ -55,7 +69,22 @@ fn person(caller_ext: Option<Extension<McpCaller>>) -> ApiResult<McpCaller> {
     }
 }
 
-async fn find(state: &AppState, id: &str) -> ApiResult<Call> {
+/// An agent's runner, using that agent's own token. A call session only reads, so what its agent
+/// says or proposes reaches the hub this way, as data. Dispatched sessions and members are refused,
+/// as for `POST /api/calls/{id}/session`.
+pub(super) fn runner(
+    caller_ext: Option<Extension<McpCaller>>,
+    headers: &HeaderMap,
+) -> ApiResult<McpCaller> {
+    let caller = extract_caller(caller_ext)?;
+    require_write(&caller)?;
+    if headers.contains_key(DISPATCHED_SESSION_HEADER) || caller.member.is_some() {
+        return Err(ApiError(BridgeError::Forbidden));
+    }
+    Ok(caller)
+}
+
+pub(super) async fn find(state: &AppState, id: &str) -> ApiResult<Call> {
     state
         .store
         .get_call(id)
@@ -70,6 +99,29 @@ async fn status(
 ) -> ApiResult<Json<Value>> {
     let _caller = extract_caller(caller_ext)?;
     Ok(Json(json!({ "enabled": state.voice.is_some() })))
+}
+
+/// `GET /api/voice/setup`: what the hub owner has configured. Never a secret.
+async fn setup_status(
+    State(state): State<AppState>,
+    caller_ext: Option<Extension<McpCaller>>,
+) -> ApiResult<Json<SetupStatus>> {
+    require_admin(&extract_caller(caller_ext)?)?;
+    Ok(Json(setup::status(
+        &state.voice_config,
+        state.voice.as_deref(),
+        state.store.voice_worker_connected(),
+        |name| std::env::var(name).ok(),
+    )))
+}
+
+/// `POST /api/voice/setup/check`: asks LiveKit whether it works.
+async fn setup_check(
+    State(state): State<AppState>,
+    caller_ext: Option<Extension<McpCaller>>,
+) -> ApiResult<Json<CheckReport>> {
+    require_admin(&extract_caller(caller_ext)?)?;
+    Ok(Json(setup::check(voice(&state)?).await))
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -137,6 +189,33 @@ async fn get_call(
     Ok(Json(find(&state, &id).await?))
 }
 
+#[derive(Debug, Default, Deserialize)]
+struct TranscriptQuery {
+    after: Option<i64>,
+    limit: Option<u32>,
+}
+
+/// `GET /api/calls/{id}/transcript`
+async fn transcript(
+    State(state): State<AppState>,
+    caller_ext: Option<Extension<McpCaller>>,
+    Path(id): Path<String>,
+    Query(query): Query<TranscriptQuery>,
+) -> ApiResult<Json<Vec<CallLine>>> {
+    let _caller = extract_caller(caller_ext)?;
+    voice(&state)?;
+    let limit = query
+        .limit
+        .unwrap_or(DEFAULT_LINE_LIMIT)
+        .clamp(1, MAX_LINE_LIMIT);
+    Ok(Json(
+        state
+            .store
+            .list_call_lines(&id, query.after.unwrap_or(0), limit)
+            .await?,
+    ))
+}
+
 #[derive(Debug, Serialize)]
 struct Joined {
     call: Call,
@@ -201,4 +280,130 @@ async fn end_call(
         voice.close_room(&call.id);
     }
     Ok(Json(call))
+}
+
+#[derive(Debug, Deserialize)]
+struct InviteRequest {
+    agent_id: String,
+}
+
+/// `POST /api/calls/{id}/agents`: a person brings one of the hub's agents into the call. Members
+/// are refused this route (`crate::access`), so a teammate cannot direct an agent through a call.
+async fn invite_agent(
+    State(state): State<AppState>,
+    caller_ext: Option<Extension<McpCaller>>,
+    Path(id): Path<String>,
+    Json(body): Json<InviteRequest>,
+) -> ApiResult<Json<Call>> {
+    voice(&state)?;
+    person(caller_ext)?;
+    let wanted = body.agent_id.trim();
+    let agent = state
+        .store
+        .list_owner_agents()
+        .await?
+        .into_iter()
+        .find(|agent| agent.agent_id.eq_ignore_ascii_case(wanted))
+        .ok_or_else(|| ApiError::not_found(format!("agent '{wanted}'")))?;
+    Ok(Json(
+        state
+            .store
+            .join_call(&id, &agent.agent_id, ParticipantKind::Agent)
+            .await?,
+    ))
+}
+
+/// `DELETE /api/calls/{id}/agents/{agent_id}`: takes an agent out and ends its session.
+async fn remove_agent(
+    State(state): State<AppState>,
+    caller_ext: Option<Extension<McpCaller>>,
+    Path((id, agent_id)): Path<(String, String)>,
+) -> ApiResult<Json<Call>> {
+    let voice = voice(&state)?;
+    person(caller_ext)?;
+    let call = find(&state, &id).await?;
+    // The stored spelling, which is what the store matches.
+    let Some(agent) = call.participants.iter().find(|p| {
+        p.kind == ParticipantKind::Agent && p.handle.eq_ignore_ascii_case(agent_id.trim())
+    }) else {
+        return Ok(Json(call));
+    };
+    let call = state
+        .store
+        .leave_call(&id, &agent.handle, ParticipantKind::Agent)
+        .await?;
+    voice.sessions.revoke(&call.id, &agent.handle);
+    Ok(Json(call))
+}
+
+#[derive(Debug, Serialize)]
+struct SessionCredential {
+    call_id: String,
+    project_slug: String,
+    token: String,
+}
+
+/// `POST /api/calls/{id}/session`: an invited agent's runner takes the credential its call session
+/// uses, with the agent's own token. It opens less than that token does.
+async fn start_session(
+    State(state): State<AppState>,
+    caller_ext: Option<Extension<McpCaller>>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+) -> ApiResult<Json<SessionCredential>> {
+    let voice = voice(&state)?;
+    let caller = extract_caller(caller_ext)?;
+    require_write(&caller)?;
+    // A dispatched session may be held to one project, which a call elsewhere would widen.
+    if headers.contains_key(DISPATCHED_SESSION_HEADER) {
+        return Err(ApiError(BridgeError::Forbidden));
+    }
+    let call = find(&state, &id).await?;
+    if !call.is_active() {
+        return Err(ApiError(BridgeError::Conflict(
+            "this call has ended".to_string(),
+        )));
+    }
+    if !call.has_present(&caller.agent_id, ParticipantKind::Agent) {
+        return Err(ApiError(BridgeError::Forbidden));
+    }
+    let token = voice.sessions.mint(CallGrant {
+        call_id: call.id.clone(),
+        project_slug: call.project_slug.clone(),
+        agent_id: caller.agent_id,
+    });
+    Ok(Json(SessionCredential {
+        call_id: call.id,
+        project_slug: call.project_slug,
+        token,
+    }))
+}
+
+#[derive(Debug, Deserialize)]
+struct SayRequest {
+    text: String,
+}
+
+/// `POST /api/calls/{id}/speech`: an invited agent's runner hands in the agent's reply, which the
+/// voice worker speaks. Who is speaking comes from the token, never from the request.
+async fn say(
+    State(state): State<AppState>,
+    caller_ext: Option<Extension<McpCaller>>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+    Json(body): Json<SayRequest>,
+) -> ApiResult<(StatusCode, Json<Speech>)> {
+    voice(&state)?;
+    let caller = runner(caller_ext, &headers)?;
+    if !find(&state, &id)
+        .await?
+        .has_present(&caller.agent_id, ParticipantKind::Agent)
+    {
+        return Err(ApiError(BridgeError::Forbidden));
+    }
+    let speech = state
+        .store
+        .request_speech(&id, &caller.agent_id, &body.text)
+        .await?;
+    Ok((StatusCode::ACCEPTED, Json(speech)))
 }

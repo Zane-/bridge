@@ -63,6 +63,7 @@ CREATE TABLE IF NOT EXISTS work_items (
     head_sha TEXT,
     checks_status TEXT,
     is_draft INTEGER NOT NULL DEFAULT 0,
+    is_fork INTEGER NOT NULL DEFAULT 0,
     parent_id TEXT,
     blocked_by_json TEXT NOT NULL DEFAULT '[]',
     acceptance_criteria_json TEXT NOT NULL DEFAULT '[]',
@@ -413,7 +414,8 @@ CREATE TABLE IF NOT EXISTS dispatch_project_settings (
     model_overrides_json TEXT,
     task_sync_json TEXT,
     toolchains_json TEXT,
-    allowed_commands_json TEXT
+    allowed_commands_json TEXT,
+    build_priority TEXT
 );
 
 CREATE TABLE IF NOT EXISTS work_queue_shift (
@@ -576,6 +578,8 @@ CREATE TABLE IF NOT EXISTS milestones (
     status TEXT NOT NULL DEFAULT 'planned',
     target_date TEXT,
     sort_order INTEGER NOT NULL DEFAULT 0,
+    thread_id TEXT,
+    auto_drive INTEGER NOT NULL DEFAULT 0,
     created_by TEXT NOT NULL,
     created_at TEXT NOT NULL,
     updated_at TEXT NOT NULL,
@@ -820,6 +824,88 @@ CREATE TABLE IF NOT EXISTS call_participants (
     left_at TEXT,
     PRIMARY KEY (call_id, kind, agent_id)
 );
+
+-- The transcript: final lines only, and no audio. `seq` is the order they finished in.
+CREATE TABLE IF NOT EXISTS call_lines (
+    seq INTEGER PRIMARY KEY AUTOINCREMENT,
+    call_id TEXT NOT NULL REFERENCES calls(id) ON DELETE CASCADE,
+    agent_id TEXT NOT NULL COLLATE NOCASE,
+    kind TEXT NOT NULL,
+    utterance_id TEXT NOT NULL,
+    text TEXT NOT NULL,
+    started_at_ms INTEGER NOT NULL,
+    interrupted INTEGER NOT NULL DEFAULT 0,
+    created_at TEXT NOT NULL,
+    UNIQUE (call_id, kind, agent_id, utterance_id)
+);
+
+CREATE INDEX IF NOT EXISTS idx_call_lines_call ON call_lines (call_id, seq);
+
+-- Agent replies handed to the voice worker. They join the transcript once it says what was played.
+CREATE TABLE IF NOT EXISTS call_speeches (
+    id TEXT PRIMARY KEY NOT NULL,
+    call_id TEXT NOT NULL REFERENCES calls(id) ON DELETE CASCADE,
+    agent_id TEXT NOT NULL COLLATE NOCASE,
+    text TEXT NOT NULL,
+    state TEXT NOT NULL,
+    started_at_ms INTEGER,
+    created_at TEXT NOT NULL
+);
+
+-- Tasks and bugs proposed in a call. Approving one files a work item.
+CREATE TABLE IF NOT EXISTS call_proposals (
+    seq INTEGER PRIMARY KEY AUTOINCREMENT,
+    id TEXT NOT NULL UNIQUE,
+    call_id TEXT NOT NULL REFERENCES calls(id) ON DELETE CASCADE,
+    kind TEXT NOT NULL,
+    title TEXT NOT NULL,
+    description TEXT NOT NULL DEFAULT '',
+    proposed_by TEXT NOT NULL COLLATE NOCASE,
+    proposed_by_kind TEXT NOT NULL,
+    version INTEGER NOT NULL DEFAULT 1,
+    state TEXT NOT NULL,
+    feedback TEXT,
+    feedback_by TEXT,
+    item_id TEXT,
+    decided_by TEXT,
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_call_proposals_call ON call_proposals (call_id, seq);
+
+CREATE TABLE IF NOT EXISTS subagents (
+    id TEXT PRIMARY KEY NOT NULL,
+    project_slug TEXT NOT NULL,
+    parent_run_id TEXT,
+    parent_agent_id TEXT NOT NULL,
+    parent_item_id TEXT,
+    target_agent_id TEXT NOT NULL,
+    role TEXT,
+    prompt TEXT NOT NULL,
+    worktree_mode TEXT NOT NULL DEFAULT 'isolated',
+    model_override TEXT,
+    effort TEXT,
+    depth INTEGER NOT NULL DEFAULT 0,
+    channel TEXT NOT NULL UNIQUE,
+    branch TEXT,
+    child_run_id TEXT,
+    status TEXT NOT NULL DEFAULT 'queued',
+    result_summary TEXT,
+    error TEXT,
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL,
+    finished_at TEXT
+);
+
+CREATE INDEX IF NOT EXISTS idx_subagents_project_status_created
+    ON subagents (project_slug, status, created_at DESC);
+
+CREATE INDEX IF NOT EXISTS idx_subagents_parent_run_status
+    ON subagents (parent_run_id, status);
+
+CREATE INDEX IF NOT EXISTS idx_subagents_parent_agent_status
+    ON subagents (LOWER(parent_agent_id), status);
 ";
 
 /// Configures `SQLite` pragmas and applies idempotent DDL + additive migrations.
@@ -849,6 +935,7 @@ pub(crate) fn init_schema(conn: &Connection) -> BridgeResult<()> {
     ensure_milestone_columns(conn)?;
     ensure_forum_threads_columns(conn)?;
     ensure_search_fts(conn)?;
+    crate::milestones::backfill_milestone_threads(conn)?;
     ensure_shared_projects(conn)?;
     Ok(())
 }
@@ -901,9 +988,21 @@ fn ensure_member_columns(conn: &Connection) -> BridgeResult<()> {
 /// Ensures `milestones` tables written before task sync can record which milestone in the project's
 /// task files each one mirrors. The index is created here because older tables lack the column.
 fn ensure_milestone_columns(conn: &Connection) -> BridgeResult<()> {
-    if !table_columns(conn, "milestones")?.contains("external_id") {
+    let cols = table_columns(conn, "milestones")?;
+    if !cols.contains("external_id") {
         conn.execute("ALTER TABLE milestones ADD COLUMN external_id TEXT", [])
             .map_err(|err| map_sqlite_err("migrate milestones.external_id", &err))?;
+    }
+    if !cols.contains("thread_id") {
+        conn.execute("ALTER TABLE milestones ADD COLUMN thread_id TEXT", [])
+            .map_err(|err| map_sqlite_err("migrate milestones.thread_id", &err))?;
+    }
+    if !cols.contains("auto_drive") {
+        conn.execute(
+            "ALTER TABLE milestones ADD COLUMN auto_drive INTEGER NOT NULL DEFAULT 0",
+            [],
+        )
+        .map_err(|err| map_sqlite_err("migrate milestones.auto_drive", &err))?;
     }
     conn.execute(
         "CREATE UNIQUE INDEX IF NOT EXISTS idx_milestones_project_external
@@ -944,6 +1043,9 @@ WHERE place IN (SELECT place FROM shared_places)
 
 UPDATE messages SET origin_json = NULL
 WHERE source = 'system' AND origin_json IS NOT NULL
+  AND COALESCE(external_ref, '') NOT GLOB 'subagent-work:*'
+  AND COALESCE(external_ref, '') NOT GLOB 'subagent-read:*'
+  AND COALESCE(external_ref, '') NOT GLOB 'orch-steer:*'
   AND LOWER(project_slug) IN (SELECT project_slug FROM shared_projects);
 ";
 
@@ -1157,6 +1259,13 @@ fn ensure_project_settings_columns(conn: &Connection) -> BridgeResult<()> {
                 &err,
             )
         })?;
+    }
+    if !columns.contains("build_priority") {
+        conn.execute(
+            "ALTER TABLE dispatch_project_settings ADD COLUMN build_priority TEXT",
+            [],
+        )
+        .map_err(|err| map_sqlite_err("migrate dispatch_project_settings.build_priority", &err))?;
     }
     Ok(())
 }
@@ -1465,6 +1574,10 @@ fn ensure_work_item_task_columns(conn: &Connection) -> BridgeResult<()> {
         (
             "is_draft",
             "ALTER TABLE work_items ADD COLUMN is_draft INTEGER NOT NULL DEFAULT 0",
+        ),
+        (
+            "is_fork",
+            "ALTER TABLE work_items ADD COLUMN is_fork INTEGER NOT NULL DEFAULT 0",
         ),
         (
             "has_conflicts",
@@ -1880,6 +1993,7 @@ mod tests {
         assert!(item_cols.contains("acceptance_criteria_json"));
         assert!(item_cols.contains("external_readonly"));
         assert!(item_cols.contains("claimed_at"));
+        assert!(item_cols.contains("is_fork"));
 
         let apr_cols = table_columns(&conn, "approvals").unwrap();
         assert!(apr_cols.contains("option_specs_json"));
@@ -1977,5 +2091,118 @@ mod tests {
         assert!(goal_cols.contains("checkin_reset_round"));
         let checkin_cols = table_columns(&conn, "goal_checkins").unwrap();
         assert!(checkin_cols.contains("decision_applied_at"));
+    }
+
+    #[test]
+    fn init_schema_migrates_legacy_dispatch_project_settings_build_priority() {
+        let conn = Connection::open_in_memory().unwrap();
+        conn.execute_batch(
+            "CREATE TABLE dispatch_project_settings (
+                project_slug TEXT PRIMARY KEY NOT NULL,
+                enabled INTEGER,
+                allow_agent_worktree_edit INTEGER,
+                max_permission_profile TEXT,
+                allowed_agents_json TEXT,
+                lead_agent TEXT,
+                updated_at TEXT NOT NULL,
+                updated_by TEXT
+            );",
+        )
+        .unwrap();
+
+        init_schema(&conn).unwrap();
+        init_schema(&conn).unwrap();
+
+        let cols = table_columns(&conn, "dispatch_project_settings").unwrap();
+        assert!(cols.contains("build_priority"));
+    }
+
+    #[test]
+    fn init_schema_migrates_legacy_milestones_auto_drive_and_backfills_threads_idempotently() {
+        let conn = Connection::open_in_memory().unwrap();
+        conn.execute_batch(
+            "CREATE TABLE milestones (
+                id TEXT PRIMARY KEY,
+                project_slug TEXT NOT NULL,
+                title TEXT NOT NULL,
+                description TEXT NOT NULL DEFAULT '',
+                status TEXT NOT NULL DEFAULT 'planned',
+                target_date TEXT,
+                sort_order INTEGER NOT NULL DEFAULT 0,
+                created_by TEXT NOT NULL,
+                created_at TEXT NOT NULL,
+                updated_at TEXT NOT NULL
+            );
+            INSERT INTO milestones (id, project_slug, title, description, status, target_date, sort_order, created_by, created_at, updated_at)
+            VALUES
+                ('ms-1', 'alpha', 'Phase 1', 'First phase', 'active', '2026-12-31', 0, 'zane', '2026-12-01T00:00:00Z', '2026-12-01T00:00:00Z'),
+                ('ms-2', 'alpha', 'Phase 2', '', 'planned', NULL, 1, 'opus-mac', '2026-12-02T00:00:00Z', '2026-12-02T00:00:00Z');",
+        )
+        .unwrap();
+
+        let thread_id_of = |id: &str| -> String {
+            conn.query_row(
+                "SELECT thread_id FROM milestones WHERE id = ?1",
+                [id],
+                |row| row.get(0),
+            )
+            .unwrap()
+        };
+        let thread_count = || -> i64 {
+            conn.query_row("SELECT COUNT(*) FROM forum_threads", [], |row| row.get(0))
+                .unwrap()
+        };
+
+        init_schema(&conn).unwrap();
+
+        let cols = table_columns(&conn, "milestones").unwrap();
+        assert!(cols.contains("auto_drive") && cols.contains("thread_id"));
+
+        let ms1_tid = thread_id_of("ms-1");
+        let ms2_tid = thread_id_of("ms-2");
+        assert_ne!(ms1_tid, "");
+        assert_ne!(ms2_tid, "");
+        assert_ne!(ms1_tid, ms2_tid);
+
+        let (title, category, author_id, body, tags_json): (String, String, String, String, String) =
+            conn.query_row(
+                "SELECT title, category, author_id, body, tags_json FROM forum_threads WHERE id = ?1",
+                [&ms1_tid],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?, row.get(4)?)),
+            )
+            .unwrap();
+        assert_eq!(title, "Phase 1");
+        assert_eq!(category, bridge_core::THREAD_CATEGORY_MILESTONES);
+        assert_eq!(author_id, "zane");
+        assert!(body.contains("First phase") && body.contains("2026-12-31"));
+        assert_eq!(tags_json, "[\"milestone\"]");
+
+        let auto_drive_val: i64 = conn
+            .query_row(
+                "SELECT auto_drive FROM milestones WHERE id = 'ms-1'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(auto_drive_val, 0);
+
+        // Insert a blank-whitespace thread_id row and a row with an existing thread_id.
+        conn.execute_batch(
+            "INSERT INTO milestones (id, project_slug, title, description, status, sort_order, thread_id, created_by, created_at, updated_at)
+             VALUES
+                ('ms-blank', 'alpha', 'Blank thread', '', 'planned', 2, '   ', 'zane', '2026-12-03T00:00:00Z', '2026-12-03T00:00:00Z'),
+                ('ms-keep', 'alpha', 'Existing thread', '', 'planned', 3, 'keep-thread-id', 'zane', '2026-12-04T00:00:00Z', '2026-12-04T00:00:00Z');",
+        )
+        .unwrap();
+
+        init_schema(&conn).unwrap();
+        assert_eq!(thread_count(), 3);
+        assert_eq!(thread_id_of("ms-keep"), "keep-thread-id");
+        assert_ne!(thread_id_of("ms-blank").trim(), "");
+
+        // Running init_schema a third time must create zero duplicate threads.
+        init_schema(&conn).unwrap();
+        assert_eq!(thread_count(), 3);
+        assert_eq!(thread_id_of("ms-1"), ms1_tid);
     }
 }

@@ -145,12 +145,29 @@ pub const ROUTE_ACCESS: &[(Method, &str, MemberAccess)] = &[
     // Voice calls. Starting, joining, leaving and ending also take a person's sign-in. The voice
     // worker's routes take its own secret and no token (`voice/worker.rs`).
     (Method::GET, "/api/voice", MemberProjects(Viewer)),
+    // Names the hub's environment variables and LiveKit address, and makes it call LiveKit.
+    (Method::GET, "/api/voice/setup", OwnerOnly),
+    (Method::POST, "/api/voice/setup/check", OwnerOnly),
     (Method::GET, "/api/projects/{slug}/calls", Project(Named, Viewer)),
     (Method::POST, "/api/projects/{slug}/calls", Project(Named, Contributor)),
     (Method::GET, "/api/calls/{id}", Project(Call, Viewer)),
     (Method::POST, "/api/calls/{id}/join", Project(Call, Contributor)),
     (Method::POST, "/api/calls/{id}/leave", Project(Call, Contributor)),
     (Method::POST, "/api/calls/{id}/end", Project(Call, Contributor)),
+    (Method::GET, "/api/calls/{id}/transcript", Project(Call, Viewer)),
+    // Proposals. Editing and deciding also take a person's sign-in.
+    (Method::GET, "/api/calls/{id}/proposals", Project(Call, Viewer)),
+    (Method::POST, "/api/calls/{id}/proposals", Project(Call, Contributor)),
+    (Method::PATCH, "/api/calls/{id}/proposals/{proposal_id}", Project(Call, Contributor)),
+    (Method::POST, "/api/calls/{id}/proposals/{proposal_id}/feedback", Project(Call, Contributor)),
+    (Method::POST, "/api/calls/{id}/proposals/{proposal_id}/approve", Project(Call, Contributor)),
+    (Method::POST, "/api/calls/{id}/proposals/{proposal_id}/deny", Project(Call, Contributor)),
+    // The agents are the owner's, and remote members' runners cannot join calls yet.
+    (Method::POST, "/api/calls/{id}/proposals/{proposal_id}/revise", OwnerOnly),
+    (Method::POST, "/api/calls/{id}/agents", OwnerOnly),
+    (Method::DELETE, "/api/calls/{id}/agents/{agent_id}", OwnerOnly),
+    (Method::POST, "/api/calls/{id}/session", OwnerOnly),
+    (Method::POST, "/api/calls/{id}/speech", OwnerOnly),
 
     // Approval cards. Deciding one can authorize a merge or deploy by the owner's agents, so it
     // takes the project's Admin role, and the handler takes the member's sign-in alone. The store
@@ -169,6 +186,7 @@ pub const ROUTE_ACCESS: &[(Method, &str, MemberAccess)] = &[
     (Method::GET, "/api/milestones/{id}", Project(Milestone, Viewer)),
     (Method::PATCH, "/api/milestones/{id}", Project(Milestone, Contributor)),
     (Method::DELETE, "/api/milestones/{id}", OwnerOnly),
+    (Method::GET, "/api/stalled", MemberProjects(Viewer)),
 
     // Goals. Deleting one already requires the hub admin.
     (Method::GET, "/api/projects/{slug}/goals", Project(Named, Viewer)),
@@ -190,6 +208,15 @@ pub const ROUTE_ACCESS: &[(Method, &str, MemberAccess)] = &[
     (Method::POST, "/api/projects/{slug}/task-sync", OwnerOnly),
     (Method::POST, "/api/projects/{slug}/task-sync/reset", OwnerOnly),
 
+    // Hub build-lease pool. Only the hub owner and their local agents use host build capacity;
+    // invited remote members cannot view or hijack the build queue.
+    (Method::GET, "/api/leases", OwnerOnly),
+    (Method::POST, "/api/leases/acquire", OwnerOnly),
+    (Method::GET, "/api/leases/{id}/wait", OwnerOnly),
+    (Method::POST, "/api/leases/{id}/heartbeat", OwnerOnly),
+    (Method::DELETE, "/api/leases/{id}", OwnerOnly),
+    (Method::POST, "/api/leases/turn-token", OwnerOnly),
+
     // Verification and autopilots. Verifying runs the commit's own code on the hub machine,
     // unsandboxed. Autopilots start agents, which is delegation.
     (Method::GET, "/api/verifications", MemberProjects(Viewer)),
@@ -207,6 +234,12 @@ pub const ROUTE_ACCESS: &[(Method, &str, MemberAccess)] = &[
     (Method::GET, "/api/runs/{id}", Project(Run, Contributor)),
     (Method::POST, "/api/runs/{id}/cancel", OwnerOnly),
     (Method::POST, "/api/runs/{id}/steer", OwnerOnly),
+
+    // Cross-model subagents. Spawning and cancelling subagents steers the owner's orchestrator
+    // and local dispatchers, so subagent state stays strictly with the hub owner.
+    (Method::GET, "/api/subagents", OwnerOnly),
+    (Method::GET, "/api/subagents/{id}", OwnerOnly),
+    (Method::POST, "/api/subagents/{id}/cancel", OwnerOnly),
 
     // Dispatcher. A member runs `bridge dispatch` for their own agents, so what it needs is open
     // to contributors and each handler holds them to those agents. Settings, pause, the queue and

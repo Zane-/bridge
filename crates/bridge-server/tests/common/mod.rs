@@ -12,8 +12,8 @@ use async_trait::async_trait;
 use bridge_connectors::{CommandOutput, CommandRunner, GitHubBridge};
 use bridge_core::{AgentRole, BridgeError, BridgeResult, BridgeStore, CreateToken};
 use bridge_server::{
-    AppState, AuthConfig, BridgeRuntimeStatus, DiscordBridgeStatus, DispatchBaseline,
-    GitHubBridgeHooks, GitHubBridgeStatus, build_router,
+    AppState, AuthConfig, BridgeRuntimeStatus, BuildLeaseService, DiscordBridgeStatus,
+    DispatchBaseline, GitHubBridgeHooks, GitHubBridgeStatus, build_router,
 };
 use bridge_store::SqliteStore;
 use reqwest::{Client, Response, StatusCode};
@@ -30,10 +30,25 @@ pub struct RecordedCommand {
 }
 
 /// Deterministic [`CommandRunner`] double for testing `GitHubBridgeHooks` without spawning `gh`.
+///
+/// Default-branch commit-status API calls (`gh api repos/.../commits/...`) are routed through a
+/// dedicated queue (`push_commit_api` / `push_default_branch_checks`) so background or post-sync
+/// default-branch checks never race with or consume stubbed `gh pr ...` responses in unrelated
+/// tests.
 #[derive(Debug, Default)]
 pub struct FakeCommandRunner {
     responses: Mutex<VecDeque<CommandOutput>>,
     calls: Mutex<Vec<RecordedCommand>>,
+    commit_api_responses: Mutex<Option<VecDeque<CommandOutput>>>,
+    commit_api_calls: Mutex<Vec<RecordedCommand>>,
+}
+
+fn is_default_branch_commit_api_call(program: &str, args: &[String]) -> bool {
+    program == "gh"
+        && args.first().map(String::as_str) == Some("api")
+        && args
+            .get(1)
+            .is_some_and(|path| path.starts_with("repos/") && path.contains("/commits/"))
 }
 
 impl FakeCommandRunner {
@@ -42,6 +57,8 @@ impl FakeCommandRunner {
         Self {
             responses: Mutex::new(responses.into()),
             calls: Mutex::new(Vec::new()),
+            commit_api_responses: Mutex::new(None),
+            commit_api_calls: Mutex::new(Vec::new()),
         }
     }
 
@@ -53,9 +70,48 @@ impl FakeCommandRunner {
         }
     }
 
+    /// Queues one response for `gh api repos/<owner>/<repo>/commits/...` default-branch checks.
+    #[allow(dead_code)]
+    pub fn push_commit_api(&self, response: CommandOutput) {
+        if let Ok(mut guard) = self.commit_api_responses.lock() {
+            guard.get_or_insert_with(VecDeque::new).push_back(response);
+        }
+    }
+
+    /// Queues the three REST responses (`commits/<branch>`, `check-runs`, `status`) needed by
+    /// one [`GitHubBridge::default_branch_checks`] call.
+    #[allow(dead_code)]
+    pub fn push_default_branch_checks(
+        &self,
+        sha: &str,
+        commit_message: &str,
+        check_runs: &Value,
+        statuses: &Value,
+    ) {
+        let ok = |stdout: String| CommandOutput {
+            status_code: 0,
+            stdout,
+            stderr: String::new(),
+        };
+        self.push_commit_api(ok(json!({
+            "sha": sha,
+            "commit": { "message": commit_message },
+        })
+        .to_string()));
+        self.push_commit_api(ok(json!({ "check_runs": check_runs }).to_string()));
+        self.push_commit_api(ok(json!({ "statuses": statuses }).to_string()));
+    }
+
     #[must_use]
     pub fn calls(&self) -> Vec<RecordedCommand> {
         self.calls
+            .lock()
+            .map_or_else(|_| Vec::new(), |guard| guard.clone())
+    }
+
+    #[must_use]
+    pub fn commit_api_calls(&self) -> Vec<RecordedCommand> {
+        self.commit_api_calls
             .lock()
             .map_or_else(|_| Vec::new(), |guard| guard.clone())
     }
@@ -69,12 +125,27 @@ impl CommandRunner for FakeCommandRunner {
         args: &[String],
         stdin: Option<&str>,
     ) -> BridgeResult<CommandOutput> {
-        if let Ok(mut guard) = self.calls.lock() {
-            guard.push(RecordedCommand {
-                program: program.to_string(),
-                args: args.to_vec(),
-                stdin: stdin.map(ToString::to_string),
+        let recorded = RecordedCommand {
+            program: program.to_string(),
+            args: args.to_vec(),
+            stdin: stdin.map(ToString::to_string),
+        };
+        if is_default_branch_commit_api_call(program, args) {
+            if let Ok(mut guard) = self.commit_api_calls.lock() {
+                guard.push(recorded);
+            }
+            let next = self
+                .commit_api_responses
+                .lock()
+                .map_err(|_| BridgeError::Connector("fake runner mutex poisoned".to_string()))?
+                .as_mut()
+                .and_then(VecDeque::pop_front);
+            return next.ok_or_else(|| {
+                BridgeError::Connector("no stubbed default-branch commit API response".to_string())
             });
+        }
+        if let Ok(mut guard) = self.calls.lock() {
+            guard.push(recorded);
         }
         let next = self
             .responses
@@ -122,27 +193,54 @@ impl TestServer {
                 repo: Some("acme/penny".to_string()),
                 last_sync_at: None,
                 error: None,
+                main_checks: None,
             },
             DiscordBridgeStatus::default(),
         );
-        let hooks = Arc::new(GitHubBridgeHooks::new(
-            Arc::clone(&store),
-            gh_bridge,
-            Some("acme/penny".to_string()),
+        // Hermetic tests must never depend on live host `vm.loadavg` spikes.
+        let build_leases = Arc::new(BuildLeaseService::new_for_test(8, 15.0, 0.0));
+        let dispatch_baseline = DispatchBaseline::default();
+        let make_hooks = |baseline: DispatchBaseline,
+                          leases: Arc<BuildLeaseService>,
+                          runtime_bridges: BridgeRuntimeStatus| {
+            let default_repo = runtime_bridges.snapshot().github.repo;
+            Arc::new(
+                GitHubBridgeHooks::new(
+                    Arc::clone(&store),
+                    Arc::clone(&gh_bridge),
+                    default_repo,
+                    runtime_bridges,
+                )
+                .with_dispatch_baseline(baseline)
+                .with_build_leases(leases),
+            )
+        };
+        let hooks = make_hooks(
+            dispatch_baseline.clone(),
+            Arc::clone(&build_leases),
             bridges.clone(),
-        ));
+        );
 
         let listener = TcpListener::bind("127.0.0.1:0").await?;
         let addr = listener.local_addr()?;
         let base_url = format!("http://{addr}");
 
-        let state = configure(AppState::new(
-            Arc::clone(&store),
-            hooks,
-            auth,
-            bridges,
-            base_url.clone(),
-        ));
+        let mut state = configure(
+            AppState::new(
+                Arc::clone(&store),
+                hooks,
+                auth,
+                bridges.clone(),
+                base_url.clone(),
+            )
+            .with_dispatch_baseline(dispatch_baseline)
+            .with_build_leases(build_leases),
+        );
+        state.hooks = make_hooks(
+            state.dispatch_baseline.clone(),
+            Arc::clone(&state.build_leases),
+            state.bridges.clone(),
+        );
         let dispatch_baseline = state.dispatch_baseline.clone();
         let router = build_router(state.clone());
         let handle = tokio::spawn(async move {

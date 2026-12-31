@@ -9,11 +9,12 @@ use axum::extract::{Extension, Query, State};
 use axum::http::{HeaderName, HeaderValue, header};
 use axum::response::sse::{Event, KeepAlive, Sse};
 use axum::response::{IntoResponse, Response};
-use bridge_core::{HubEvent, MAX_MESSAGE_LIMIT, MemberRole, ReadMessagesFilter};
+use bridge_core::{CallLine, HubEvent, MAX_MESSAGE_LIMIT, MemberRole, ReadMessagesFilter};
 use bridge_mcp::McpCaller;
-use bridge_mcp::reach::{self, member_receives};
+use bridge_mcp::reach::{self, member_receives, member_views};
 use futures_util::stream::{self, StreamExt};
 use serde::Deserialize;
+use serde_json::json;
 use tokio::sync::watch;
 use tokio_stream::wrappers::BroadcastStream;
 use tokio_stream::wrappers::errors::BroadcastStreamRecvError;
@@ -24,6 +25,12 @@ use crate::routes::{clean_opt, extract_caller};
 use crate::state::AppState;
 
 const KEEP_ALIVE_SECS: u64 = 15;
+
+/// One thing to put on the live stream.
+enum Live {
+    Hub(Box<HubEvent>),
+    Caption(CallLine),
+}
 
 #[derive(Debug, Default, Deserialize)]
 pub struct EventsQuery {
@@ -37,7 +44,9 @@ pub struct EventsQuery {
 ///
 /// Subscribes to [`bridge_core::BridgeStore::subscribe`] before reading any missed
 /// messages (`seq > since`), replays missed messages without duplication, and streams
-/// live [`HubEvent`] JSON frames with periodic `: keep-alive` comments.
+/// live [`HubEvent`] JSON frames with periodic `: keep-alive` comments. The captions of running
+/// calls arrive as `caption` frames. They are not replayed: `GET /api/calls/{id}/transcript` has
+/// the saved lines.
 pub async fn stream_events(
     State(state): State<AppState>,
     caller_ext: Option<Extension<McpCaller>>,
@@ -50,6 +59,8 @@ pub async fn stream_events(
 
     // Subscribe BEFORE reading backlog so zero live events are lost in the gap.
     let rx = state.store.subscribe();
+    let lease_rx = state.build_leases.subscribe();
+    let caption_rx = state.store.subscribe_captions();
 
     let replayed = if let Some(since_seq) = query.since {
         reach::read_messages(
@@ -76,15 +87,33 @@ pub async fn stream_events(
     let replay_stream = stream::iter(replay_frames);
 
     // `None` ends the stream and `Some(None)` skips one event.
-    let live_stream = BroadcastStream::new(rx)
+    let hub_events =
+        BroadcastStream::new(rx).map(|item| item.map(|event| Live::Hub(Box::new(event))));
+    let lease_events =
+        BroadcastStream::new(lease_rx).map(|item| item.map(|event| Live::Hub(Box::new(event))));
+    let captions = BroadcastStream::new(caption_rx).map(|item| item.map(Live::Caption));
+    let live_stream = stream::select(stream::select(hub_events, lease_events), captions)
         .then(move |item| {
             let project_filter = project_filter.clone();
             let member = member.clone();
             let store = Arc::clone(&store);
             async move {
                 match item {
-                    Ok(event) => {
-                        if let HubEvent::MessagePosted(ref msg) = event
+                    Ok(Live::Caption(line)) => {
+                        if let Some(ref target_project) = project_filter
+                            && !line.project_slug.eq_ignore_ascii_case(target_project)
+                        {
+                            return Some(None);
+                        }
+                        if let Some(ref id) = member
+                            && !member_views(store.as_ref(), id, &line.project_slug).await?
+                        {
+                            return Some(None);
+                        }
+                        Some(Some(caption_to_sse(&line)))
+                    }
+                    Ok(Live::Hub(event)) => {
+                        if let HubEvent::MessagePosted(ref msg) = *event
                             && msg.seq <= max_replayed_seq
                         {
                             return Some(None);
@@ -142,6 +171,13 @@ pub(crate) async fn wait_for_shutdown(mut rx: watch::Receiver<bool>) {
             std::future::pending::<()>().await;
         }
     }
+}
+
+/// A caption, in the same `{ type, data }` envelope as a [`HubEvent`].
+fn caption_to_sse(line: &CallLine) -> Event {
+    Event::default()
+        .event("caption")
+        .data(json!({ "type": "caption", "data": line }).to_string())
 }
 
 fn hub_event_to_sse(event: &HubEvent) -> Event {

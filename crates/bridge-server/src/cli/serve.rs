@@ -9,7 +9,8 @@ use std::time::Duration;
 use anyhow::{Context, Result};
 use bridge_connectors::{DiscordBridge, GitHubBridge};
 use bridge_core::{
-    AgentDispatchSettings, BridgeConfig, BridgeStore, CachePersistenceStore, Clock, SystemClock,
+    AgentDispatchSettings, BridgeConfig, BridgeStore, CachePersistenceStore, Clock,
+    SessionLifecycleEvent, SessionLifecycleKind, SystemClock,
 };
 use bridge_dispatch::{DispatchConfig, DispatcherRunner, RunOptions};
 use bridge_mcp::MemoryThrottler;
@@ -33,6 +34,7 @@ use crate::cli::{
     ENV_BRIDGE_MEMORY_THROTTLE_MIN_AVAILABLE_MIB, ServeArgs, default_data_db_path,
     default_dispatch_config_path, non_empty_env, resolve_discord_bot_token, resolve_project_slug,
 };
+use crate::context::{ContextHookRegistry, MemoryRecallHook};
 use crate::hooks::{
     BridgeRuntimeStatus, DiscordBridgeStatus, GitHubBridgeHooks, GitHubBridgeStatus,
     check_gh_available,
@@ -284,6 +286,18 @@ pub(super) async fn run_serve(args: ServeArgs) -> Result<()> {
     let cache_registry = Arc::new(CacheLifecycleRegistry::new());
     let _ = cache_registry.register(memory_engine.query_embedding_cache());
     let _ = cache_registry.warm_all().await;
+    let context_hooks = Arc::new(ContextHookRegistry::new(
+        Arc::clone(&store_dyn),
+        Arc::clone(&system_clock),
+    ));
+    if let Err(err) =
+        context_hooks.register(Arc::new(MemoryRecallHook::new(Arc::clone(&memory_engine))))
+    {
+        warn!(
+            error = %err,
+            "failed to register built-in memory.recall context hook"
+        );
+    }
     let github_bridge = Arc::new(GitHubBridge::with_system_gh(Arc::clone(&store_dyn)));
     let hooks = Arc::new(
         GitHubBridgeHooks::new(
@@ -336,7 +350,8 @@ pub(super) async fn run_serve(args: ServeArgs) -> Result<()> {
     .with_build_leases(Arc::clone(&build_leases))
     .with_memory_throttler(memory_throttler)
     .with_memory_engine(Arc::clone(&memory_engine))
-    .with_cache_registry(Arc::clone(&cache_registry));
+    .with_cache_registry(Arc::clone(&cache_registry))
+    .with_context_hooks(Arc::clone(&context_hooks));
     let state_for_autopilots = state.clone();
     let state_for_goal_checkins = state.clone();
     let state_for_work_queue = state.clone();
@@ -514,6 +529,20 @@ pub(super) async fn run_serve(args: ServeArgs) -> Result<()> {
         shutdown_signal(),
     )
     .await;
+    let shutdown_event = SessionLifecycleEvent {
+        kind: SessionLifecycleKind::Shutdown,
+        project_slug: String::new(),
+        session_id: None,
+        agent_id: None,
+        run_id: None,
+        reason: Some("hub graceful shutdown".to_string()),
+    };
+    if let Err(err) = context_hooks.dispatch_session_event(&shutdown_event).await {
+        warn!(
+            error = %err,
+            "failed to dispatch shutdown session lifecycle event to context hooks"
+        );
+    }
     let _ = cache_registry.flush_all().await;
     serve_result?;
     info!("Bridge hub shut down cleanly");

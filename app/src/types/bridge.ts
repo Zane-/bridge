@@ -1477,6 +1477,72 @@ export interface MemoryRecallLogEntry {
   created_at: string;
 }
 
+export type HookPhase = 'pre_turn' | 'post_turn' | 'session_event';
+
+export type HookRunStatus = 'ok' | 'skipped' | 'timed_out' | 'error' | 'disabled';
+
+export interface HookTraceItem {
+  item_id: string;
+  title: string;
+  kind: string;
+  score?: number | null;
+  reason?: string | null;
+}
+
+export interface HookExecutionTrace {
+  id: string;
+  project_slug: string;
+  run_id: string;
+  hook_id: string;
+  phase: HookPhase;
+  status: HookRunStatus;
+  duration_ms: number;
+  cache_hit: boolean;
+  chars_injected: number;
+  items: HookTraceItem[];
+  note?: string | null;
+  created_at: string;
+}
+
+export interface RunContextTraceResponse {
+  run_id: string;
+  project_slug: string;
+  traces: HookExecutionTrace[];
+}
+
+export interface ProjectHookSetting {
+  project_slug: string;
+  hook_id: string;
+  enabled: boolean;
+  priority_override?: number | null;
+  timeout_ms_override?: number | null;
+  char_budget_override?: number | null;
+  updated_at: string;
+}
+
+export interface ProjectHookDescriptor {
+  hook_id: string;
+  display_name: string;
+  description: string;
+  phases: HookPhase[];
+  default_priority: number;
+  default_timeout_ms: number;
+  default_char_budget: number;
+  setting: ProjectHookSetting;
+}
+
+export interface ProjectHooksSettingsResponse {
+  project_slug: string;
+  hooks: ProjectHookDescriptor[];
+}
+
+export interface UpdateProjectHookSettingInput {
+  enabled?: boolean;
+  priority_override?: number | null;
+  timeout_ms_override?: number | null;
+  char_budget_override?: number | null;
+}
+
 export interface MemoryExportFile {
   path: string;
   content: string;

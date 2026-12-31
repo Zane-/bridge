@@ -42,11 +42,11 @@ use crate::helpers::{map_sqlite_err, storage_err};
 use crate::messages::Mentions;
 use crate::voice_health::VoiceHealth;
 use crate::{
-    approvals, attachments, autopilots, calls, claim_guards, delegation, dispatch, files, findings,
-    goal_checkins, goals, invites, items, locks, members, memories, messages, milestones,
-    not_started, notifications, origin, profiles, projects, proposals, releases, reports, reviews,
-    runs, schema, search, skills, subagents, task_sync, threads, tokens, transcript, verifications,
-    work_queue,
+    approvals, attachments, autopilots, calls, claim_guards, context_hooks, delegation, dispatch,
+    files, findings, goal_checkins, goals, invites, items, locks, members, memories, messages,
+    milestones, not_started, notifications, origin, profiles, projects, proposals, releases,
+    reports, reviews, runs, schema, search, skills, subagents, task_sync, threads, tokens,
+    transcript, verifications, work_queue,
 };
 
 /// Broadcast channel capacity for live [`HubEvent`] notifications.
@@ -3622,6 +3622,62 @@ impl BridgeStore for SqliteStore {
             });
         }
         Ok(deleted)
+    }
+
+    // --- Context lifecycle hooks ---
+
+    async fn record_hook_traces(
+        &self,
+        entries: &[bridge_core::RecordHookTrace],
+    ) -> BridgeResult<Vec<bridge_core::HookExecutionTrace>> {
+        let owned = entries.to_vec();
+        self.with_conn(move |conn| context_hooks::record_hook_traces(conn, &owned))
+            .await
+    }
+
+    async fn list_run_hook_traces(
+        &self,
+        run_id: &str,
+    ) -> BridgeResult<Vec<bridge_core::HookExecutionTrace>> {
+        let run_id = run_id.to_string();
+        self.with_conn(move |conn| context_hooks::list_run_hook_traces(conn, &run_id))
+            .await
+    }
+
+    async fn list_project_hook_settings(
+        &self,
+        project_slug: &str,
+    ) -> BridgeResult<Vec<bridge_core::ProjectHookSetting>> {
+        let project_slug = project_slug.to_string();
+        self.with_conn(move |conn| context_hooks::list_project_hook_settings(conn, &project_slug))
+            .await
+    }
+
+    async fn upsert_project_hook_setting(
+        &self,
+        project_slug: &str,
+        hook_id: &str,
+        patch: bridge_core::UpdateProjectHookSetting,
+    ) -> BridgeResult<bridge_core::ProjectHookSetting> {
+        let project_slug = project_slug.to_string();
+        let hook_id = hook_id.to_string();
+        self.with_conn(move |conn| {
+            context_hooks::upsert_project_hook_setting(conn, &project_slug, &hook_id, &patch)
+        })
+        .await
+    }
+
+    async fn delete_project_hook_setting(
+        &self,
+        project_slug: &str,
+        hook_id: &str,
+    ) -> BridgeResult<bool> {
+        let project_slug = project_slug.to_string();
+        let hook_id = hook_id.to_string();
+        self.with_conn(move |conn| {
+            context_hooks::delete_project_hook_setting(conn, &project_slug, &hook_id)
+        })
+        .await
     }
 
     fn subscribe(&self) -> broadcast::Receiver<HubEvent> {

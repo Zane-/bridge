@@ -6,7 +6,7 @@ use std::sync::{Arc, RwLock};
 
 use bridge_core::{
     BridgeStore, BuildPriority, DEFAULT_FALLBACK_TOOLCHAINS, DispatchModelCatalogResponse,
-    LocalProjectDispatch, ProjectDispatchSettings, ToolchainPreset, VoiceConfig,
+    LocalProjectDispatch, ProjectDispatchSettings, SystemClock, ToolchainPreset, VoiceConfig,
     detect_toolchains_in_dir, normalize_toolchains,
 };
 use bridge_dispatch::{DispatchConfig, DispatchReloader};
@@ -16,6 +16,7 @@ use tokio::sync::{Notify, watch};
 use crate::auth::AuthConfig;
 use crate::build_lease::BuildLeaseService;
 use crate::cache::CacheLifecycleRegistry;
+use crate::context::{ContextHookRegistry, MemoryRecallHook};
 use crate::hooks::BridgeRuntimeStatus;
 use crate::item_diff::GithubDiffCache;
 use crate::memory::{EmbeddingConfig, MemoryEngine};
@@ -64,6 +65,8 @@ pub struct AppState {
     pub memory_engine: Arc<MemoryEngine>,
     /// Lifecycle registry coordinating persistent TTL caches across Hub startup, sweeps, and shutdown.
     pub cache_registry: Arc<CacheLifecycleRegistry>,
+    /// Generic context lifecycle hook registry (`memory.recall`, future checkpoints & skills).
+    pub context_hooks: Arc<ContextHookRegistry>,
 }
 
 #[derive(Debug, Default)]
@@ -302,6 +305,9 @@ impl AppState {
             )
             .with_repo_root_resolver(move |slug| baseline_for_memory.repo_path_for(slug)),
         );
+        let context_hooks = ContextHookRegistry::new(Arc::clone(&store), Arc::new(SystemClock));
+        let _ = context_hooks.register(Arc::new(MemoryRecallHook::new(Arc::clone(&memory_engine))));
+        let context_hooks = Arc::new(context_hooks);
         Self {
             store,
             hooks,
@@ -322,6 +328,7 @@ impl AppState {
             memory_throttler: Arc::new(MemoryThrottler::disabled()),
             memory_engine,
             cache_registry: Arc::new(CacheLifecycleRegistry::new()),
+            context_hooks,
         }
     }
 
@@ -354,10 +361,23 @@ impl AppState {
     }
 
     /// Attaches a configured [`MemoryEngine`] (e.g. production `EmbeddingConfig::from_env()` or a
-    /// test double provider).
+    /// test double provider) and rebinds the built-in `memory.recall` context hook to it.
     #[must_use]
     pub fn with_memory_engine(mut self, memory_engine: Arc<MemoryEngine>) -> Self {
-        self.memory_engine = memory_engine;
+        self.memory_engine = Arc::clone(&memory_engine);
+        if let Ok(rebound) = self
+            .context_hooks
+            .clone_with_replaced(Arc::new(MemoryRecallHook::new(memory_engine)))
+        {
+            self.context_hooks = Arc::new(rebound);
+        }
+        self
+    }
+
+    /// Attaches a shared or test-configured [`ContextHookRegistry`].
+    #[must_use]
+    pub fn with_context_hooks(mut self, context_hooks: Arc<ContextHookRegistry>) -> Self {
+        self.context_hooks = context_hooks;
         self
     }
 

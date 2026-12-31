@@ -91,6 +91,8 @@ import type {
   ProjectFilesResponse,
   ProjectDispatchSettings,
   ProjectDispatchSettingsPatch,
+  ProjectHookDescriptor,
+  ProjectHooksSettingsResponse,
   ProjectMemoriesResponse,
   ProjectMemory,
   ProjectMemorySettings,
@@ -102,6 +104,7 @@ import type {
   ReviewQueueEntry,
   ReviewRecord,
   ReviewVerdict,
+  RunContextTraceResponse,
   RunDetailResponse,
   SaveDispatchConfigResponse,
   SearchScope,
@@ -115,6 +118,7 @@ import type {
   SubagentTask,
   TestPushReport,
   ThreadWakeMode,
+  UpdateProjectHookSettingInput,
   UpdateProjectMemoryInput,
   UpdateProjectMemorySettingsInput,
   UpdateProjectSkillInput,
@@ -1115,10 +1119,39 @@ export function createBridgeApi(config: ApiClientConfig) {
         { timeoutMs: 60_000 },
       ),
 
-    listRunMemories: (runId: string) =>
+    listRunMemories: (runId: string, opts?: { signal?: AbortSignal }) =>
       request<MemoryRecallLogEntry[] | { memories: MemoryRecallLogEntry[] }>(
         'GET',
         `/api/runs/${encodeURIComponent(runId)}/memories`,
+        undefined,
+        { signal: opts?.signal },
+      ),
+
+    listRunContextTrace: (runId: string, opts?: { signal?: AbortSignal }) =>
+      request<RunContextTraceResponse>(
+        'GET',
+        `/api/runs/${encodeURIComponent(runId)}/context-trace`,
+        undefined,
+        { signal: opts?.signal },
+      ),
+
+    listProjectHookSettings: (projectSlug: string, opts?: { signal?: AbortSignal }) =>
+      request<ProjectHooksSettingsResponse>(
+        'GET',
+        `/api/projects/${encodeURIComponent(projectSlug)}/hooks/settings`,
+        undefined,
+        { signal: opts?.signal },
+      ),
+
+    updateProjectHookSetting: (
+      projectSlug: string,
+      hookId: string,
+      patch: UpdateProjectHookSettingInput,
+    ) =>
+      request<ProjectHookDescriptor>(
+        'PATCH',
+        `/api/projects/${encodeURIComponent(projectSlug)}/hooks/settings/${encodeURIComponent(hookId)}`,
+        patch,
       ),
 
     listVerifications: (params?: {

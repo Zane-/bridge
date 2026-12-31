@@ -104,6 +104,16 @@ pub const ROUTE_ACCESS: &[(Method, &str, MemberAccess)] = &[
     (Method::GET, "/api/projects/{slug}/memories/export", Project(Named, Viewer)),
     (Method::POST, "/api/projects/{slug}/memories/import", OwnerOnly),
 
+    // Context lifecycle hooks. Read-only pre-turn simulation and hook setting inspection are open
+    // to project viewers (telemetry writes require Contributor+); post-turn and session events are
+    // open to contributors (server derives `trusted_origin` fail-closed); editing per-project hook
+    // settings stays with the hub owner.
+    (Method::POST, "/api/projects/{slug}/context/pre-turn", Project(Named, Viewer)),
+    (Method::POST, "/api/projects/{slug}/context/post-turn", Project(Named, Contributor)),
+    (Method::POST, "/api/projects/{slug}/context/session-event", Project(Named, Contributor)),
+    (Method::GET, "/api/projects/{slug}/hooks/settings", Project(Named, Viewer)),
+    (Method::PATCH, "/api/projects/{slug}/hooks/settings/{hook_id}", OwnerOnly),
+
     // Work items and reviews. Assigning starts an agent on work, which is delegation.
     // Setting a PR item's `head_sha` picks the commit that diffs read and that a `run_verify`
     // autopilot executes on the hub machine, so members may not write an item's GitHub fields.
@@ -267,6 +277,7 @@ pub const ROUTE_ACCESS: &[(Method, &str, MemberAccess)] = &[
     (Method::GET, "/api/runs", MemberProjects(Contributor)),
     (Method::GET, "/api/runs/{id}", Project(Run, Contributor)),
     (Method::GET, "/api/runs/{id}/memories", Project(Run, Viewer)),
+    (Method::GET, "/api/runs/{id}/context-trace", Project(Run, Viewer)),
     (Method::POST, "/api/runs/{id}/cancel", OwnerOnly),
     (Method::POST, "/api/runs/{id}/steer", OwnerOnly),
 
@@ -506,6 +517,8 @@ mod tests {
             [
                 // Read-only recall simulator query for project viewers (telemetry writes require Contributor+).
                 "/api/projects/{slug}/memories/recall",
+                // Read-only pre-turn context hook simulator for project viewers (telemetry writes require Contributor+).
+                "/api/projects/{slug}/context/pre-turn",
                 "/api/messages/ack",
                 "/api/messages/{seq}/ack",
                 "/api/threads/{id}/follow",

@@ -213,6 +213,14 @@ pub struct ReindexSummary {
 struct RankedCandidates {
     hits: Vec<MemoryRecallHit>,
     used_vector: bool,
+    query_cache_hit: bool,
+}
+
+#[derive(Default)]
+struct VectorRanksOutcome {
+    ranks: HashMap<String, (usize, f64)>,
+    used_vector: bool,
+    query_cache_hit: bool,
 }
 
 struct DedupLookupIndex {
@@ -1199,6 +1207,22 @@ impl MemoryEngine {
     /// error reading memories or project settings. Embedding backend outages degrade gracefully to
     /// lexical-only retrieval and never fail recall.
     pub async fn recall(&self, request: &RecallRequest) -> BridgeResult<MemoryRecallResponse> {
+        let (response, _) = self.recall_with_cache_hit(request).await?;
+        Ok(response)
+    }
+
+    /// Executes the full turn recall pipeline (identical to [`Self::recall`]) and also returns a
+    /// per-call boolean that is `true` **only** when this invocation served its query embedding
+    /// directly from `query_embedding_cache`.
+    ///
+    /// # Errors
+    /// Returns [`BridgeError::InvalidInput`] if `request.project_slug` is blank, or any storage
+    /// error reading memories or project settings. Embedding backend outages degrade gracefully to
+    /// lexical-only retrieval and never fail recall.
+    pub async fn recall_with_cache_hit(
+        &self,
+        request: &RecallRequest,
+    ) -> BridgeResult<(MemoryRecallResponse, bool)> {
         let slug = require_project_slug(&request.project_slug)?;
         let settings = self.store.get_memory_settings(&slug).await?;
         let provider = self.resolve_provider(&settings);
@@ -1284,7 +1308,7 @@ impl MemoryEngine {
             self.record_recall_telemetry(&slug, run_id, agent_id, &response)
                 .await;
         }
-        Ok(response)
+        Ok((response, ranked.query_cache_hit))
     }
 
     async fn record_recall_telemetry(
@@ -1488,7 +1512,7 @@ impl MemoryEngine {
         if probe_text.trim().is_empty() {
             return cosine_scores;
         }
-        let Some(query_vec) = self
+        let Some((query_vec, _cache_hit)) = self
             .embed_query_bounded(project_slug, provider, &probe_text)
             .await
         else {
@@ -1768,7 +1792,7 @@ impl MemoryEngine {
         project_slug: &str,
         provider: &dyn EmbeddingProvider,
         query: &str,
-    ) -> Option<Vec<f32>> {
+    ) -> Option<(Vec<f32>, bool)> {
         if provider.is_lexical_only() {
             return None;
         }
@@ -1786,7 +1810,7 @@ impl MemoryEngine {
         if !slug.is_empty()
             && let Some(cached) = self.query_embedding_cache.get(&slug, &cache_key)
         {
-            return Some(cached);
+            return Some((cached, true));
         }
         let epoch_token = (!slug.is_empty()).then(|| self.query_embedding_cache.begin_load(&slug));
         let inputs = vec![bounded];
@@ -1827,7 +1851,7 @@ impl MemoryEngine {
                 None,
             );
         }
-        Some(normalized)
+        Some((normalized, false))
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1847,7 +1871,7 @@ impl MemoryEngine {
         }
         let pool_size = top_k.saturating_mul(4).max(MIN_CANDIDATE_POOL);
 
-        let (vec_ranks, used_vector) = self
+        let vector_outcome = self
             .collect_vector_ranks(project_slug, query, snapshot, filter, provider, pool_size)
             .await;
         let query_tokens = extract_substantive_tokens(query);
@@ -1872,15 +1896,19 @@ impl MemoryEngine {
                     .filter(|m| filter.accepts(m))
             },
             query,
-            &vec_ranks,
+            &vector_outcome.ranks,
             &bm25_ranks,
             &trig_ranks,
             &query_tokens,
-            used_vector,
+            vector_outcome.used_vector,
             min_similarity,
             top_k,
         );
-        RankedCandidates { hits, used_vector }
+        RankedCandidates {
+            hits,
+            used_vector: vector_outcome.used_vector,
+            query_cache_hit: vector_outcome.query_cache_hit,
+        }
     }
 
     async fn collect_vector_ranks(
@@ -1891,13 +1919,13 @@ impl MemoryEngine {
         filter: &CandidateFilter<'_>,
         provider: &dyn EmbeddingProvider,
         pool_size: usize,
-    ) -> (HashMap<String, (usize, f64)>, bool) {
+    ) -> VectorRanksOutcome {
         let mut vec_ranks = HashMap::new();
-        let Some(query_vec) = self
+        let Some((query_vec, query_cache_hit)) = self
             .embed_query_bounded(project_slug, provider, query)
             .await
         else {
-            return (vec_ranks, false);
+            return VectorRanksOutcome::default();
         };
         if let Err(err) = self
             .vector_cache
@@ -1909,7 +1937,11 @@ impl MemoryEngine {
                 error = %err,
                 "failed to hydrate memory vector cache; using lexical fallback"
             );
-            return (vec_ranks, false);
+            return VectorRanksOutcome {
+                ranks: vec_ranks,
+                used_vector: false,
+                query_cache_hit,
+            };
         }
 
         let cosine_hits = self.vector_cache.search_cosine_matching(
@@ -1929,7 +1961,11 @@ impl MemoryEngine {
         for (idx, (id, cosine)) in cosine_hits.into_iter().enumerate() {
             vec_ranks.insert(id, (idx + 1, cosine));
         }
-        (vec_ranks, true)
+        VectorRanksOutcome {
+            ranks: vec_ranks,
+            used_vector: true,
+            query_cache_hit,
+        }
     }
 
     async fn collect_lexical_ranks(

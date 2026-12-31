@@ -1090,6 +1090,41 @@ CREATE INDEX IF NOT EXISTS idx_context_cache_expiry
 
 CREATE INDEX IF NOT EXISTS idx_context_cache_ns_ver_exp
     ON context_cache_entries (namespace, schema_version, expires_at_ms DESC, last_accessed_at_ms DESC);
+
+CREATE TABLE IF NOT EXISTS project_hook_settings (
+    project_slug TEXT NOT NULL,
+    hook_id TEXT NOT NULL,
+    enabled INTEGER NOT NULL DEFAULT 1,
+    priority_override INTEGER,
+    timeout_ms_override INTEGER,
+    char_budget_override INTEGER,
+    updated_at TEXT NOT NULL,
+    PRIMARY KEY (project_slug, hook_id)
+);
+
+CREATE TABLE IF NOT EXISTS run_hook_traces (
+    id TEXT PRIMARY KEY NOT NULL,
+    project_slug TEXT NOT NULL,
+    run_id TEXT NOT NULL,
+    hook_id TEXT NOT NULL,
+    phase TEXT NOT NULL,
+    status TEXT NOT NULL,
+    duration_ms INTEGER NOT NULL,
+    cache_hit INTEGER NOT NULL DEFAULT 0,
+    chars_injected INTEGER NOT NULL DEFAULT 0,
+    items_json TEXT NOT NULL DEFAULT '[]',
+    note TEXT,
+    created_at TEXT NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_run_hook_traces_run
+    ON run_hook_traces (run_id, created_at, id);
+
+CREATE INDEX IF NOT EXISTS idx_run_hook_traces_project_created
+    ON run_hook_traces (project_slug, created_at DESC, id DESC);
+
+CREATE UNIQUE INDEX IF NOT EXISTS idx_run_hook_traces_dedup
+    ON run_hook_traces (project_slug, run_id, hook_id, phase);
 ";
 
 /// Configures `SQLite` pragmas and applies idempotent DDL + additive migrations.

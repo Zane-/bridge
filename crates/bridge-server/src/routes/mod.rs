@@ -7,6 +7,7 @@ mod autopilots;
 mod board;
 mod cache;
 mod calls;
+mod context;
 mod dispatch;
 pub(crate) mod dispatch_config;
 pub(crate) mod events;
@@ -83,6 +84,7 @@ pub fn api_router() -> Router<AppState> {
         .merge(autopilots::routes())
         .merge(skills::routes())
         .merge(memories::routes())
+        .merge(context::routes())
         .merge(files::routes())
         .merge(reports::routes())
         .merge(goals::routes())

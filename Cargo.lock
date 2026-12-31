@@ -275,6 +275,7 @@ dependencies = [
  "bridge-core",
  "bridge-store",
  "futures-util",
+ "libc",
  "reqwest",
  "serde",
  "serde_json",

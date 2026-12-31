@@ -396,6 +396,9 @@ pub struct WorkItem {
     /// Short note attached to the active lease.
     #[serde(default)]
     pub lease_note: Option<String>,
+    /// Routing scope holding the active lease (e.g. `item:<id>`, `thread:<id>`), if recorded.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub claim_scope: Option<String>,
     /// Associated GitHub pull request number, if any.
     #[serde(default)]
     pub pr_number: Option<u64>,

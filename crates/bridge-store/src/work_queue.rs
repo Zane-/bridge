@@ -490,18 +490,20 @@ fn claim_and_record_handout(
     item.claimed_at = Some(now_str.clone());
     item.lease_expires_at = Some(lease_expires_at);
     item.lease_note = Some("Handed out by the work queue".to_string());
+    item.claim_scope = Some(format!("item:{}", item.id));
     item.updated_at.clone_from(&now_str);
     tx.execute(
         "UPDATE work_items
          SET status = ?1, assignee_id = ?2, claimed_at = ?3, lease_expires_at = ?4,
-             lease_note = ?5, updated_at = ?3
-         WHERE id = ?6",
+             lease_note = ?5, claim_scope = ?6, claim_session = NULL, updated_at = ?3
+         WHERE id = ?7",
         params![
             item.status.as_str(),
             item.assignee_id,
             item.claimed_at,
             item.lease_expires_at,
             item.lease_note,
+            item.claim_scope,
             item.id,
         ],
     )
@@ -646,7 +648,7 @@ pub(crate) fn close_handout(
                 "UPDATE work_items
                  SET status = CASE WHEN external_readonly = 1 THEN status ELSE 'ready' END,
                      assignee_id = NULL, claimed_at = NULL, lease_expires_at = NULL,
-                     lease_note = NULL, updated_at = ?1
+                     lease_note = NULL, claim_scope = NULL, claim_session = NULL, updated_at = ?1
                  WHERE id = ?2 AND assignee_id = ?3 COLLATE NOCASE
                    AND (status = 'in_progress' OR (external_readonly = 1 AND status = 'ready'))
                    AND pr_number IS NULL

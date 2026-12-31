@@ -90,11 +90,19 @@ async fn handle_post(
     caller_ext: Option<Extension<McpCaller>>,
     body: Bytes,
 ) -> Response {
-    let caller = session_caller(&headers, caller_ext);
     let incoming_session = headers
         .get(MCP_SESSION_HEADER_LOWER)
         .and_then(|val| val.to_str().ok())
+        .map(str::trim)
+        .filter(|sid| !sid.is_empty())
         .map(str::to_string);
+    let mut caller = session_caller(&headers, caller_ext);
+    if caller.call.is_none()
+        && let Some(ref sid) = incoming_session
+        && state.has_session(sid)
+    {
+        caller.mcp_session_id = Some(sid.clone());
+    }
 
     let req: JsonRpcRequest = match serde_json::from_slice(&body) {
         Ok(parsed) => parsed,

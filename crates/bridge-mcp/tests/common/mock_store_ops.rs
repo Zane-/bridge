@@ -197,6 +197,7 @@ impl MockStore {
             claimed_at: None,
             lease_expires_at: None,
             lease_note: None,
+            claim_scope: None,
             pr_number: input.pr_number,
             pr_url: input.pr_url,
             branch: input.branch,
@@ -309,6 +310,7 @@ impl MockStore {
             return Err(BridgeError::AlreadyClaimed {
                 holder: holder.clone(),
                 expires_at: exp.clone(),
+                holder_scope: item.claim_scope.clone(),
             });
         }
         item.assignee_id = Some(input.agent_id);

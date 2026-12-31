@@ -476,6 +476,10 @@ async fn item_claim_renewal_expiry_and_force() {
             lease_secs: Some(600),
             note: Some("starting".to_string()),
             force: false,
+            claim_scope: None,
+            claim_session: None,
+            actor: None,
+            stale_claim_session: None,
         })
         .await
         .expect("agent-a claims");
@@ -491,6 +495,10 @@ async fn item_claim_renewal_expiry_and_force() {
             lease_secs: Some(600),
             note: None,
             force: false,
+            claim_scope: None,
+            claim_session: None,
+            actor: None,
+            stale_claim_session: None,
         })
         .await;
     assert!(matches!(
@@ -506,6 +514,10 @@ async fn item_claim_renewal_expiry_and_force() {
             lease_secs: Some(0),
             note: Some("expiring now".to_string()),
             force: false,
+            claim_scope: None,
+            claim_session: None,
+            actor: None,
+            stale_claim_session: None,
         })
         .await
         .expect("agent-a renews");
@@ -518,6 +530,10 @@ async fn item_claim_renewal_expiry_and_force() {
             lease_secs: Some(600),
             note: Some("took over expired lease".to_string()),
             force: false,
+            claim_scope: None,
+            claim_session: None,
+            actor: None,
+            stale_claim_session: None,
         })
         .await
         .expect("agent-b claims expired item");
@@ -531,6 +547,10 @@ async fn item_claim_renewal_expiry_and_force() {
             lease_secs: Some(300),
             note: Some("override".to_string()),
             force: true,
+            claim_scope: None,
+            claim_session: None,
+            actor: None,
+            stale_claim_session: None,
         })
         .await
         .expect("force claim");
@@ -556,6 +576,10 @@ async fn item_release_enforcement_and_status_transition() {
             lease_secs: Some(600),
             note: Some("working".to_string()),
             force: false,
+            claim_scope: None,
+            claim_session: None,
+            actor: None,
+            stale_claim_session: None,
         })
         .await
         .expect("claim");
@@ -598,6 +622,10 @@ async fn item_release_enforcement_and_status_transition() {
             lease_secs: Some(300),
             note: None,
             force: false,
+            claim_scope: None,
+            claim_session: None,
+            actor: None,
+            stale_claim_session: None,
         })
         .await
         .expect("claim in review");
@@ -647,6 +675,10 @@ async fn ten_way_concurrent_claim_race_allows_exactly_one_winner() {
                     lease_secs: Some(600),
                     note: Some("racing".to_string()),
                     force: false,
+                    claim_scope: None,
+                    claim_session: None,
+                    actor: None,
+                    stale_claim_session: None,
                 })
                 .await;
             (agent_id, res)

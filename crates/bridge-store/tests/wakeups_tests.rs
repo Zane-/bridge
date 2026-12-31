@@ -82,6 +82,10 @@ async fn last_blocker_closing_wakes_claim_holder_exactly_once() {
             lease_secs: None,
             note: None,
             force: false,
+            claim_scope: None,
+            claim_session: None,
+            actor: None,
+            stale_claim_session: None,
         })
         .await
         .unwrap();
@@ -141,6 +145,10 @@ async fn release_with_closed_status_wakes_author_of_unclaimed_dependent() {
             lease_secs: None,
             note: None,
             force: false,
+            claim_scope: None,
+            claim_session: None,
+            actor: None,
+            stale_claim_session: None,
         })
         .await
         .unwrap();

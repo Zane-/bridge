@@ -5,8 +5,9 @@ use std::collections::{BTreeSet, VecDeque};
 use bridge_core::{
     AUTOCLOSE_EXTERNAL_REF_PREFIX, AcceptanceCriterion, ActingSession, AgentRole, BridgeError,
     BridgeResult, ClaimItem, CreateItem, DEFAULT_LEASE_SECS, ItemFilter, ItemKind, ItemStatus,
-    MessageSource, Origin, PostMessage, Priority, ReleaseItem, SYSTEM_AUTHOR_ID, UpdateItem,
-    WorkItem, format_timestamp, is_expired, now_rfc3339, now_utc, rfc3339_after_secs_from,
+    MessageSource, Origin, PermissionProfile, PostMessage, Priority, ReleaseItem, SYSTEM_AUTHOR_ID,
+    UpdateItem, WorkItem, format_timestamp, is_expired, now_rfc3339, now_utc,
+    rfc3339_after_secs_from,
 };
 use rusqlite::types::Value;
 use rusqlite::{Connection, OptionalExtension, Row, TransactionBehavior, params, params_from_iter};
@@ -40,110 +41,57 @@ pub(crate) const ITEM_COLUMNS: &str = "
     pr_number, pr_url, branch, head_sha, checks_status,
     parent_id, blocked_by_json, acceptance_criteria_json, external_readonly,
     created_at, updated_at, claimed_at, is_draft, milestone_id, archived_at,
-    has_conflicts
+    has_conflicts, claim_scope
 ";
 
 pub(crate) fn row_to_item(row: &Row<'_>) -> BridgeResult<WorkItem> {
-    let kind_raw: String = row
-        .get(4)
-        .map_err(|err| map_sqlite_err("read work_items.kind", &err))?;
-    let status_raw: String = row
-        .get(5)
-        .map_err(|err| map_sqlite_err("read work_items.status", &err))?;
-    let priority_raw: String = row
-        .get(6)
-        .map_err(|err| map_sqlite_err("read work_items.priority", &err))?;
-    let pr_number_raw: Option<i64> = row
-        .get(13)
-        .map_err(|err| map_sqlite_err("read work_items.pr_number", &err))?;
+    let col =
+        |name: &str, err: &rusqlite::Error| map_sqlite_err(&format!("read work_items.{name}"), err);
+    let kind_raw: String = row.get(4).map_err(|e| col("kind", &e))?;
+    let status_raw: String = row.get(5).map_err(|e| col("status", &e))?;
+    let priority_raw: String = row.get(6).map_err(|e| col("priority", &e))?;
+    let pr_number_raw: Option<i64> = row.get(13).map_err(|e| col("pr_number", &e))?;
     let pr_number = pr_number_raw
         .map(|val| i64_to_u64("work_items.pr_number", val))
         .transpose()?;
-    let blocked_by_raw: String = row
-        .get(19)
-        .map_err(|err| map_sqlite_err("read work_items.blocked_by_json", &err))?;
+    let blocked_by_raw: String = row.get(19).map_err(|e| col("blocked_by_json", &e))?;
     let ac_raw: String = row
         .get(20)
-        .map_err(|err| map_sqlite_err("read work_items.acceptance_criteria_json", &err))?;
-    let external_readonly_raw: i64 = row
-        .get(21)
-        .map_err(|err| map_sqlite_err("read work_items.external_readonly", &err))?;
-    let is_draft_raw: i64 = row
-        .get(25)
-        .map_err(|err| map_sqlite_err("read work_items.is_draft", &err))?;
+        .map_err(|e| col("acceptance_criteria_json", &e))?;
+    let external_readonly_raw: i64 = row.get(21).map_err(|e| col("external_readonly", &e))?;
+    let is_draft_raw: i64 = row.get(25).map_err(|e| col("is_draft", &e))?;
 
     Ok(WorkItem {
-        id: row
-            .get(0)
-            .map_err(|err| map_sqlite_err("read work_items.id", &err))?,
-        project_slug: row
-            .get(1)
-            .map_err(|err| map_sqlite_err("read work_items.project_slug", &err))?,
-        external_id: row
-            .get(2)
-            .map_err(|err| map_sqlite_err("read work_items.external_id", &err))?,
-        title: row
-            .get(3)
-            .map_err(|err| map_sqlite_err("read work_items.title", &err))?,
+        id: row.get(0).map_err(|e| col("id", &e))?,
+        project_slug: row.get(1).map_err(|e| col("project_slug", &e))?,
+        external_id: row.get(2).map_err(|e| col("external_id", &e))?,
+        title: row.get(3).map_err(|e| col("title", &e))?,
         kind: parse_stored_enum::<ItemKind>("work_items.kind", &kind_raw)?,
         status: parse_stored_enum::<ItemStatus>("work_items.status", &status_raw)?,
         priority: parse_stored_enum::<Priority>("work_items.priority", &priority_raw)?,
-        description: row
-            .get(7)
-            .map_err(|err| map_sqlite_err("read work_items.description", &err))?,
-        author_id: row
-            .get(8)
-            .map_err(|err| map_sqlite_err("read work_items.author_id", &err))?,
-        author_model: row
-            .get(9)
-            .map_err(|err| map_sqlite_err("read work_items.author_model", &err))?,
-        assignee_id: row
-            .get(10)
-            .map_err(|err| map_sqlite_err("read work_items.assignee_id", &err))?,
-        claimed_at: row
-            .get(24)
-            .map_err(|err| map_sqlite_err("read work_items.claimed_at", &err))?,
-        lease_expires_at: row
-            .get(11)
-            .map_err(|err| map_sqlite_err("read work_items.lease_expires_at", &err))?,
-        lease_note: row
-            .get(12)
-            .map_err(|err| map_sqlite_err("read work_items.lease_note", &err))?,
+        description: row.get(7).map_err(|e| col("description", &e))?,
+        author_id: row.get(8).map_err(|e| col("author_id", &e))?,
+        author_model: row.get(9).map_err(|e| col("author_model", &e))?,
+        assignee_id: row.get(10).map_err(|e| col("assignee_id", &e))?,
+        claimed_at: row.get(24).map_err(|e| col("claimed_at", &e))?,
+        lease_expires_at: row.get(11).map_err(|e| col("lease_expires_at", &e))?,
+        lease_note: row.get(12).map_err(|e| col("lease_note", &e))?,
+        claim_scope: row.get(29).map_err(|e| col("claim_scope", &e))?,
         pr_number,
-        pr_url: row
-            .get(14)
-            .map_err(|err| map_sqlite_err("read work_items.pr_url", &err))?,
-        branch: row
-            .get(15)
-            .map_err(|err| map_sqlite_err("read work_items.branch", &err))?,
-        head_sha: row
-            .get(16)
-            .map_err(|err| map_sqlite_err("read work_items.head_sha", &err))?,
-        checks_status: row
-            .get(17)
-            .map_err(|err| map_sqlite_err("read work_items.checks_status", &err))?,
+        pr_url: row.get(14).map_err(|e| col("pr_url", &e))?,
+        branch: row.get(15).map_err(|e| col("branch", &e))?,
+        head_sha: row.get(16).map_err(|e| col("head_sha", &e))?,
+        checks_status: row.get(17).map_err(|e| col("checks_status", &e))?,
         is_draft: is_draft_raw != 0,
-        has_conflicts: row
-            .get(28)
-            .map_err(|err| map_sqlite_err("read work_items.has_conflicts", &err))?,
-        parent_id: row
-            .get(18)
-            .map_err(|err| map_sqlite_err("read work_items.parent_id", &err))?,
+        has_conflicts: row.get(28).map_err(|e| col("has_conflicts", &e))?,
+        parent_id: row.get(18).map_err(|e| col("parent_id", &e))?,
         blocked_by: decode_json("work_items.blocked_by_json", &blocked_by_raw)?,
         acceptance_criteria: decode_json("work_items.acceptance_criteria_json", &ac_raw)?,
         external_readonly: external_readonly_raw != 0,
-        milestone_id: row
-            .get(26)
-            .map_err(|err| map_sqlite_err("read work_items.milestone_id", &err))?,
-        archived_at: row
-            .get(27)
-            .map_err(|err| map_sqlite_err("read work_items.archived_at", &err))?,
-        created_at: row
-            .get(22)
-            .map_err(|err| map_sqlite_err("read work_items.created_at", &err))?,
-        updated_at: row
-            .get(23)
-            .map_err(|err| map_sqlite_err("read work_items.updated_at", &err))?,
+        milestone_id: row.get(26).map_err(|e| col("milestone_id", &e))?,
+        archived_at: row.get(27).map_err(|e| col("archived_at", &e))?,
+        created_at: row.get(22).map_err(|e| col("created_at", &e))?,
+        updated_at: row.get(23).map_err(|e| col("updated_at", &e))?,
     })
 }
 
@@ -463,6 +411,7 @@ pub(crate) fn insert_item(tx: &Connection, input: CreateItem) -> BridgeResult<Wo
         claimed_at: None,
         lease_expires_at: None,
         lease_note: None,
+        claim_scope: None,
         pr_number: input.pr_number,
         pr_url: input.pr_url,
         branch: input.branch,
@@ -675,11 +624,13 @@ pub(crate) fn maybe_auto_complete_parent(
     parent.claimed_at = None;
     parent.lease_expires_at = None;
     parent.lease_note = None;
+    parent.claim_scope = None;
     parent.updated_at = now_rfc3339();
 
     tx.execute(
         "UPDATE work_items
-         SET status = ?1, assignee_id = NULL, claimed_at = NULL, lease_expires_at = NULL, lease_note = NULL, updated_at = ?2
+         SET status = ?1, assignee_id = NULL, claimed_at = NULL, lease_expires_at = NULL,
+             lease_note = NULL, claim_scope = NULL, claim_session = NULL, updated_at = ?2
          WHERE id = ?3",
         params![parent.status.as_str(), parent.updated_at, parent.id],
     )
@@ -992,6 +943,292 @@ pub(crate) fn list_items(conn: &Connection, filter: &ItemFilter) -> BridgeResult
     Ok(items)
 }
 
+/// Returns the opaque internal claiming session key recorded on a work item's lease, if any.
+pub(crate) fn item_claim_session(conn: &Connection, item_id: &str) -> BridgeResult<Option<String>> {
+    conn.query_row(
+        "SELECT claim_session FROM work_items WHERE id = ?1",
+        params![item_id.trim()],
+        |row| row.get::<_, Option<String>>(0),
+    )
+    .optional()
+    .map_err(|err| map_sqlite_err("read work_items.claim_session", &err))
+    .map(Option::flatten)
+}
+
+struct CallerClaimIdentity {
+    scope: Option<String>,
+    route_project: Option<String>,
+    session: Option<String>,
+    ambiguous_dispatched: bool,
+    active_edit_scopes: Vec<(String, String)>,
+}
+
+fn resolve_caller_claim_identity(
+    conn: &Connection,
+    agent_id: &str,
+    item_project: &str,
+    input: &ClaimItem,
+) -> BridgeResult<CallerClaimIdentity> {
+    if let Some(actor) = input.actor.as_ref() {
+        if let Some(run_id) = actor.run_id.as_deref() {
+            let found: Option<(String, String, String)> = conn
+                .query_row(
+                    "SELECT route_id, project_slug, scope_key
+                     FROM dispatch_runs
+                     WHERE id = ?1 AND LOWER(agent_id) = LOWER(?2)",
+                    params![run_id, agent_id],
+                    |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+                )
+                .optional()
+                .map_err(|err| map_sqlite_err("lookup dispatch run for claim_item", &err))?;
+            return Ok(match found {
+                Some((route_id, project_slug, scope_key)) => CallerClaimIdentity {
+                    scope: Some(scope_key),
+                    route_project: Some(project_slug),
+                    session: Some(format!("route:{route_id}")),
+                    ambiguous_dispatched: false,
+                    active_edit_scopes: Vec::new(),
+                },
+                None => CallerClaimIdentity {
+                    scope: None,
+                    route_project: None,
+                    session: input.claim_session.clone(),
+                    ambiguous_dispatched: false,
+                    active_edit_scopes: Vec::new(),
+                },
+            });
+        }
+        if actor.dispatched {
+            let runs: Vec<(String, String)> = conn
+                .prepare(
+                    "SELECT d.project_slug, d.scope_key
+                     FROM dispatch_runs d
+                     JOIN session_routes r ON r.id = d.route_id AND r.state = 'working'
+                     WHERE LOWER(d.agent_id) = LOWER(?1)
+                       AND d.state IN ('claimed', 'running')
+                       AND d.permission_profile = ?2
+                       AND d.rowid = (SELECT MAX(latest.rowid) FROM dispatch_runs latest
+                                      WHERE latest.route_id = d.route_id)",
+                )
+                .and_then(|mut stmt| {
+                    stmt.query_map(
+                        params![agent_id, PermissionProfile::WorktreeEdit.as_str()],
+                        |row| Ok((row.get(0)?, row.get(1)?)),
+                    )
+                    .and_then(Iterator::collect)
+                })
+                .map_err(|err| map_sqlite_err("list active editing runs for claim_item", &err))?;
+            return Ok(match runs.len() {
+                1 => {
+                    let (project_slug, scope_key) = runs.into_iter().next().unwrap_or_default();
+                    CallerClaimIdentity {
+                        scope: Some(scope_key),
+                        route_project: Some(project_slug),
+                        session: input.claim_session.clone(),
+                        ambiguous_dispatched: false,
+                        active_edit_scopes: Vec::new(),
+                    }
+                }
+                0 => CallerClaimIdentity {
+                    scope: None,
+                    route_project: None,
+                    session: input.claim_session.clone(),
+                    ambiguous_dispatched: false,
+                    active_edit_scopes: Vec::new(),
+                },
+                _ => CallerClaimIdentity {
+                    scope: None,
+                    route_project: None,
+                    session: input.claim_session.clone(),
+                    ambiguous_dispatched: true,
+                    active_edit_scopes: runs,
+                },
+            });
+        }
+    }
+
+    Ok(CallerClaimIdentity {
+        scope: input.claim_scope.clone(),
+        route_project: input.claim_scope.as_ref().map(|_| item_project.to_string()),
+        session: input.claim_session.clone(),
+        ambiguous_dispatched: false,
+        active_edit_scopes: Vec::new(),
+    })
+}
+
+fn is_same_claim_owner(
+    item_project: &str,
+    existing_scope: Option<&str>,
+    existing_session: Option<&str>,
+    caller: &CallerClaimIdentity,
+    stale_claim_session: Option<&str>,
+) -> bool {
+    let existing_session_closed = existing_session
+        .is_some_and(|sess| sess.starts_with("mcp:") && stale_claim_session == Some(sess));
+    let same_session = match (existing_session, caller.session.as_deref()) {
+        (Some(es), Some(cs)) => es == cs || existing_session_closed,
+        (Some(_), None) => existing_session_closed,
+        (None, _) => true,
+    };
+    let caller_matches_project = caller
+        .route_project
+        .as_deref()
+        .is_none_or(|p| p.eq_ignore_ascii_case(item_project));
+
+    match (existing_scope, caller.scope.as_deref()) {
+        (Some(es), Some(cs)) => {
+            if !caller_matches_project || es != cs {
+                return false;
+            }
+            match (existing_session, caller.session.as_deref()) {
+                (Some(esess), Some(csess))
+                    if esess.starts_with("mcp:") && csess.starts_with("mcp:") =>
+                {
+                    esess == csess || existing_session_closed
+                }
+                _ => true,
+            }
+        }
+        (Some(es), None) => {
+            if !caller.ambiguous_dispatched {
+                return false;
+            }
+            let scope_is_active = caller
+                .active_edit_scopes
+                .iter()
+                .any(|(p, s)| p.eq_ignore_ascii_case(item_project) && s == es);
+            scope_is_active && same_session
+        }
+        (None, Some(_) | None) => same_session,
+    }
+}
+
+fn active_item_edit_run(
+    conn: &Connection,
+    project_slug: &str,
+    item_id: &str,
+) -> BridgeResult<Option<String>> {
+    let scope = format!("item:{item_id}");
+    conn.query_row(
+        "SELECT d.agent_id
+         FROM dispatch_runs d
+         JOIN session_routes r ON r.id = d.route_id AND r.state = 'working'
+         WHERE d.project_slug = ?1
+           AND d.scope_key = ?2
+           AND d.state IN ('claimed', 'running')
+           AND d.permission_profile = ?3
+           AND d.rowid = (SELECT MAX(latest.rowid) FROM dispatch_runs latest
+                          WHERE latest.route_id = d.route_id)
+         LIMIT 1",
+        params![
+            project_slug,
+            scope,
+            PermissionProfile::WorktreeEdit.as_str()
+        ],
+        |row| row.get(0),
+    )
+    .optional()
+    .map_err(|err| map_sqlite_err("query active item editing run", &err))
+}
+
+fn holder_scope_label(
+    conn: &Connection,
+    claim_scope: Option<&str>,
+    claim_session: Option<&str>,
+) -> BridgeResult<Option<String>> {
+    if let Some(scope) = claim_scope.map(str::trim).filter(|s| !s.is_empty()) {
+        return Ok(Some(scope.to_string()));
+    }
+    let Some(sess) = claim_session.map(str::trim).filter(|s| !s.is_empty()) else {
+        return Ok(None);
+    };
+    if sess.starts_with("mcp:") {
+        return Ok(Some("another MCP session".to_string()));
+    }
+    if let Some(route_id) = sess.strip_prefix("route:") {
+        let scope: Option<String> = conn
+            .query_row(
+                "SELECT scope_key FROM session_routes WHERE id = ?1",
+                params![route_id],
+                |row| row.get(0),
+            )
+            .optional()
+            .map_err(|err| map_sqlite_err("read route scope for already_claimed", &err))?;
+        return Ok(Some(scope.unwrap_or_else(|| "another session".to_string())));
+    }
+    Ok(Some("another session".to_string()))
+}
+
+fn ensure_claim_allowed(
+    tx: &Connection,
+    item: &WorkItem,
+    existing_session: Option<&str>,
+    agent_id: &str,
+    caller: &CallerClaimIdentity,
+    input: &ClaimItem,
+    now: jiff::Timestamp,
+) -> BridgeResult<(bool, bool)> {
+    if input.force {
+        return Ok((false, false));
+    }
+    let mut lease_is_live = false;
+    let mut same_holder = false;
+    if let Some(ref holder) = item.assignee_id {
+        lease_is_live = match item.lease_expires_at.as_deref() {
+            Some(expires_at) => !is_expired(expires_at, now)?,
+            None => true,
+        };
+        if lease_is_live {
+            same_holder = holder.eq_ignore_ascii_case(agent_id);
+            let allowed = same_holder
+                && is_same_claim_owner(
+                    &item.project_slug,
+                    item.claim_scope.as_deref(),
+                    existing_session,
+                    caller,
+                    input.stale_claim_session.as_deref(),
+                );
+            if !allowed {
+                let expires_at = item
+                    .lease_expires_at
+                    .clone()
+                    .unwrap_or_else(|| format_timestamp(now));
+                let holder_scope = holder_scope_label(
+                    tx,
+                    item.claim_scope.as_deref(),
+                    same_holder.then_some(existing_session).flatten(),
+                )?;
+                return Err(BridgeError::AlreadyClaimed {
+                    holder: holder.clone(),
+                    expires_at,
+                    holder_scope,
+                });
+            }
+        }
+    }
+
+    if let Some(active_agent) = active_item_edit_run(tx, &item.project_slug, &item.id)? {
+        let item_scope = format!("item:{}", item.id);
+        let caller_matches_item = caller
+            .route_project
+            .as_deref()
+            .is_some_and(|p| p.eq_ignore_ascii_case(&item.project_slug))
+            && caller.scope.as_deref() == Some(item_scope.as_str());
+        let same_agent_ambiguous =
+            caller.ambiguous_dispatched && active_agent.eq_ignore_ascii_case(agent_id);
+        if !active_agent.eq_ignore_ascii_case(agent_id)
+            || (!caller_matches_item && !same_agent_ambiguous)
+        {
+            return Err(BridgeError::Conflict(format!(
+                "work item '{}' already has an active worktree_edit turn for {active_agent} in session {item_scope}",
+                item.id
+            )));
+        }
+    }
+
+    Ok((lease_is_live, same_holder))
+}
+
 /// Atomically claims or renews a TTL lease on a work item inside a `BEGIN IMMEDIATE` transaction.
 pub(crate) fn claim_item(conn: &mut Connection, input: ClaimItem) -> BridgeResult<WorkItem> {
     let item_id = require_non_empty("item_id", &input.item_id)?.to_string();
@@ -1004,29 +1241,33 @@ pub(crate) fn claim_item(conn: &mut Connection, input: ClaimItem) -> BridgeResul
 
     let mut item = fetch_item_by_id(&tx, &item_id)?
         .ok_or_else(|| BridgeError::NotFound(format!("work item '{item_id}'")))?;
+    let existing_session = item_claim_session(&tx, &item.id)?;
+    let caller = resolve_caller_claim_identity(&tx, &agent_id, &item.project_slug, &input)?;
 
     let now = now_utc();
     let now_str = format_timestamp(now);
+    let (lease_is_live, same_holder) = ensure_claim_allowed(
+        &tx,
+        &item,
+        existing_session.as_deref(),
+        &agent_id,
+        &caller,
+        &input,
+        now,
+    )?;
 
-    if let Some(ref holder) = item.assignee_id
-        && holder != &agent_id
-        && !input.force
+    let next_claim_scope = if !input.force
+        && lease_is_live
+        && same_holder
+        && caller.scope.is_none()
+        && caller.ambiguous_dispatched
+        && item.claim_scope.is_some()
     {
-        let lease_live = match item.lease_expires_at.as_deref() {
-            Some(expires_at) => !is_expired(expires_at, now)?,
-            None => true,
-        };
-        if lease_live {
-            let expires_at = item
-                .lease_expires_at
-                .clone()
-                .unwrap_or_else(|| now_str.clone());
-            return Err(BridgeError::AlreadyClaimed {
-                holder: holder.clone(),
-                expires_at,
-            });
-        }
-    }
+        item.claim_scope.clone()
+    } else {
+        caller.scope
+    };
+    let next_claim_session = caller.session;
 
     let lease_expires_at = rfc3339_after_secs_from(now, lease_secs)?;
     if matches!(item.status, ItemStatus::Backlog | ItemStatus::Ready) && !item.external_readonly {
@@ -1036,18 +1277,22 @@ pub(crate) fn claim_item(conn: &mut Connection, input: ClaimItem) -> BridgeResul
     item.claimed_at = Some(now_str.clone());
     item.lease_expires_at = Some(lease_expires_at);
     item.lease_note = input.note;
+    item.claim_scope = next_claim_scope;
     item.updated_at = now_str;
 
     tx.execute(
         "UPDATE work_items
-         SET status = ?1, assignee_id = ?2, claimed_at = ?3, lease_expires_at = ?4, lease_note = ?5, updated_at = ?6
-         WHERE id = ?7",
+         SET status = ?1, assignee_id = ?2, claimed_at = ?3, lease_expires_at = ?4,
+             lease_note = ?5, claim_scope = ?6, claim_session = ?7, updated_at = ?8
+         WHERE id = ?9",
         params![
             item.status.as_str(),
             item.assignee_id,
             item.claimed_at,
             item.lease_expires_at,
             item.lease_note,
+            item.claim_scope,
+            next_claim_session,
             item.updated_at,
             item.id,
         ],
@@ -1085,7 +1330,7 @@ pub(crate) fn release_item(
 
     let now = now_utc();
     if let Some(ref holder) = item.assignee_id
-        && holder != &agent_id
+        && !holder.eq_ignore_ascii_case(&agent_id)
         && !input.force
     {
         let lease_live = match item.lease_expires_at.as_deref() {
@@ -1102,6 +1347,7 @@ pub(crate) fn release_item(
     item.claimed_at = None;
     item.lease_expires_at = None;
     item.lease_note = None;
+    item.claim_scope = None;
     if let Some(next_status) = input.next_status {
         item.status = next_status;
     }
@@ -1109,7 +1355,8 @@ pub(crate) fn release_item(
 
     tx.execute(
         "UPDATE work_items
-         SET status = ?1, assignee_id = NULL, claimed_at = NULL, lease_expires_at = NULL, lease_note = NULL, updated_at = ?2
+         SET status = ?1, assignee_id = NULL, claimed_at = NULL, lease_expires_at = NULL,
+             lease_note = NULL, claim_scope = NULL, claim_session = NULL, updated_at = ?2
          WHERE id = ?3",
         params![item.status.as_str(), item.updated_at, item.id],
     )

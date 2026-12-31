@@ -233,6 +233,10 @@ pub async fn claim_item(
             lease_secs: req.lease_secs,
             note: req.note,
             force: req.force,
+            claim_scope: None,
+            claim_session: None,
+            actor: Some(caller.session()),
+            stale_claim_session: None,
         })
         .await?;
     Ok(Json(item))

@@ -321,6 +321,10 @@ async fn multi_connection_wal_claim_race_allows_exactly_one_winner() {
                     lease_secs: Some(600),
                     note: None,
                     force: false,
+                    claim_scope: None,
+                    claim_session: None,
+                    actor: None,
+                    stale_claim_session: None,
                 })
                 .await
         }));

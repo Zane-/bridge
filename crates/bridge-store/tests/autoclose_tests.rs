@@ -107,6 +107,10 @@ async fn single_child_pr_merge_auto_completes_parent_releases_claim_updates_mile
             lease_secs: Some(600),
             note: Some("working".to_string()),
             force: false,
+            claim_scope: None,
+            claim_session: None,
+            actor: None,
+            stale_claim_session: None,
         })
         .await
         .expect("claim parent");
@@ -360,6 +364,10 @@ async fn release_item_and_autoclose_prefix_guard() {
             lease_secs: Some(600),
             note: None,
             force: false,
+            claim_scope: None,
+            claim_session: None,
+            actor: None,
+            stale_claim_session: None,
         })
         .await
         .unwrap();

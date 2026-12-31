@@ -259,11 +259,17 @@ impl ToolCallResult {
         match err {
             BridgeError::NotFound(_) => Self::error_json("not_found", err.to_string(), None),
             BridgeError::Conflict(_) => Self::error_json("conflict", err.to_string(), None),
-            BridgeError::AlreadyClaimed { holder, expires_at } => Self::error_json(
-                "already_claimed",
-                err.to_string(),
-                Some(json!({ "holder": holder, "expires_at": expires_at })),
-            ),
+            BridgeError::AlreadyClaimed {
+                holder,
+                expires_at,
+                holder_scope,
+            } => {
+                let mut details = json!({ "holder": holder, "expires_at": expires_at });
+                if let (Some(scope), Some(obj)) = (holder_scope, details.as_object_mut()) {
+                    obj.insert("holder_scope".to_string(), json!(scope));
+                }
+                Self::error_json("already_claimed", err.to_string(), Some(details))
+            }
             BridgeError::LockHeld {
                 holder,
                 expires_at,

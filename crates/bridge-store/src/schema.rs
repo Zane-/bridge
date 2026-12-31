@@ -57,6 +57,8 @@ CREATE TABLE IF NOT EXISTS work_items (
     claimed_at TEXT,
     lease_expires_at TEXT,
     lease_note TEXT,
+    claim_scope TEXT,
+    claim_session TEXT,
     pr_number INTEGER,
     pr_url TEXT,
     branch TEXT,
@@ -1505,6 +1507,14 @@ fn ensure_work_item_task_columns(conn: &Connection) -> BridgeResult<()> {
             "archived_at",
             "ALTER TABLE work_items ADD COLUMN archived_at TEXT",
         ),
+        (
+            "claim_scope",
+            "ALTER TABLE work_items ADD COLUMN claim_scope TEXT",
+        ),
+        (
+            "claim_session",
+            "ALTER TABLE work_items ADD COLUMN claim_session TEXT",
+        ),
     ];
     for (column, ddl) in migrations {
         if !columns.contains(column) {
@@ -1907,6 +1917,8 @@ mod tests {
         assert!(item_cols.contains("acceptance_criteria_json"));
         assert!(item_cols.contains("external_readonly"));
         assert!(item_cols.contains("claimed_at"));
+        assert!(item_cols.contains("claim_scope"));
+        assert!(item_cols.contains("claim_session"));
 
         let apr_cols = table_columns(&conn, "approvals").unwrap();
         assert!(apr_cols.contains("option_specs_json"));

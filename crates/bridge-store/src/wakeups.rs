@@ -10,8 +10,8 @@
 //! way, by [`wake_conflicting_author`].
 
 use bridge_core::{
-    AgentRole, BridgeResult, ItemStatus, MessageSource, Origin, PostMessage, SYSTEM_AUTHOR_ID,
-    WAKEUP_EXTERNAL_REF_PREFIX, WorkItem, now_rfc3339,
+    AgentRole, BridgeResult, ItemStatus, MessageSource, Origin, PermissionProfile, PostMessage,
+    SYSTEM_AUTHOR_ID, WAKEUP_EXTERNAL_REF_PREFIX, WorkItem, is_expired, now_rfc3339, now_utc,
 };
 use rusqlite::{Connection, params};
 
@@ -141,9 +141,50 @@ pub(crate) fn wake_unblocked_dependents(
     Ok((unblocked_items, posted))
 }
 
+/// Returns `true` when `owner` holds an unexpired claim on `item` and is currently executing a
+/// live `worktree_edit` turn on `item:<id>` or on `item.claim_scope`.
+fn assignee_actively_editing(tx: &Connection, item: &WorkItem, owner: &str) -> BridgeResult<bool> {
+    let Some(assignee) = item.assignee_id.as_deref() else {
+        return Ok(false);
+    };
+    if !assignee.eq_ignore_ascii_case(owner) {
+        return Ok(false);
+    }
+    if let Some(expires_at) = item.lease_expires_at.as_deref()
+        && is_expired(expires_at, now_utc())?
+    {
+        return Ok(false);
+    }
+    let item_scope = format!("item:{}", item.id);
+    let claim_scope = item.claim_scope.as_deref().unwrap_or(&item_scope);
+    tx.query_row(
+        "SELECT EXISTS(
+             SELECT 1 FROM dispatch_runs d
+             JOIN session_routes r ON r.id = d.route_id AND r.state = 'working'
+             WHERE d.project_slug = ?1
+               AND LOWER(d.agent_id) = LOWER(?2)
+               AND d.state IN ('claimed', 'running')
+               AND d.permission_profile = ?3
+               AND d.scope_key IN (?4, ?5)
+               AND d.rowid = (SELECT MAX(latest.rowid) FROM dispatch_runs latest
+                              WHERE latest.route_id = d.route_id)
+         )",
+        params![
+            item.project_slug,
+            owner,
+            PermissionProfile::WorktreeEdit.as_str(),
+            item_scope,
+            claim_scope,
+        ],
+        |row| row.get(0),
+    )
+    .map_err(|err| map_sqlite_err("check active editing turn for wakeup", &err))
+}
+
 /// Puts `dependent`, which has nothing left to wait for, back in the queue if it was `Blocked`, and
-/// pings its owner that `blocker` resolved. `blockers` is how many it was waiting on. Returns the
-/// dependent if its status changed, and the ping if it is a new one.
+/// pings its owner that `blocker` resolved (skipping the ping when the assignee is already
+/// mid-turn editing it). `blockers` is how many it was waiting on. Returns the dependent if its
+/// status changed, and the ping if it is a new one.
 pub(crate) fn wake_dependent(
     tx: &Connection,
     mut dependent: WorkItem,
@@ -168,6 +209,9 @@ pub(crate) fn wake_dependent(
     let Some(owner) = wakeup_owner(&dependent) else {
         return Ok((unblocked.then_some(dependent), None));
     };
+    if assignee_actively_editing(tx, &dependent, &owner)? {
+        return Ok((unblocked.then_some(dependent), None));
+    }
     let outcome = insert_caused_message_in_tx(
         tx,
         PostMessage {

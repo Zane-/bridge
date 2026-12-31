@@ -123,6 +123,10 @@ pub async fn assign_item(
             lease_secs: Some(ASSIGN_LEASE_SECS),
             note: Some(lease_note),
             force: true,
+            claim_scope: body.run.then(|| format!("item:{}", item.id)),
+            claim_session: None,
+            actor: None,
+            stale_claim_session: None,
         })
         .await?;
 

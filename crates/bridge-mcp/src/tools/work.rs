@@ -120,6 +120,7 @@ pub(crate) async fn handle_who(
                 "assignee_id": item.assignee_id,
                 "lease_expires_at": item.lease_expires_at,
                 "lease_note": item.lease_note,
+                "claim_scope": item.claim_scope,
             })
         })
         .collect();
@@ -813,6 +814,20 @@ pub(crate) async fn handle_claim(
     let args: ClaimArgs = parse_args(raw)?;
     let item_id = require_non_empty("item_id", &args.item_id)?;
     let agent_id = resolve_actor(args.agent_id, caller, "agent_id")?;
+    let claim_session = caller
+        .mcp_session_id
+        .as_deref()
+        .map(|sid| format!("mcp:{sid}"));
+    // Record an existing `mcp:<sid>` only if the transport has already closed it; matching it
+    // inside the claim transaction avoids a TOCTOU race if another session claims in between.
+    let stale_claim_session = state
+        .store
+        .item_claim_session(&item_id)
+        .await?
+        .filter(|sess| {
+            sess.strip_prefix("mcp:")
+                .is_some_and(|sid| !state.has_session(sid))
+        });
 
     let item = state
         .store
@@ -822,6 +837,10 @@ pub(crate) async fn handle_claim(
             lease_secs: args.lease_secs,
             note: args.note,
             force: args.force,
+            claim_scope: None,
+            claim_session,
+            actor: Some(caller.session()),
+            stale_claim_session,
         })
         .await?;
 

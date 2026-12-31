@@ -1502,7 +1502,8 @@ fn dropped_turn_notice(
     conn: &Connection,
     earlier: &EarlierClaim,
 ) -> BridgeResult<Option<PostMessage>> {
-    if !earlier.cut_off || overtaken(conn, &earlier.route_id, &earlier.run_id)? {
+    // A turn held by a usage limit is stored as retired too, and no restart cut it off.
+    if !earlier.cut_off || earlier.limited || overtaken(conn, &earlier.route_id, &earlier.run_id)? {
         return Ok(None);
     }
     crate::restart_drop::notice(conn, &earlier.run_id)

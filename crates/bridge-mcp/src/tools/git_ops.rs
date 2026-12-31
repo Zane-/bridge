@@ -543,6 +543,7 @@ mod tests {
             dispatched: true,
             dispatched_profile: Some(bridge_core::PermissionProfile::WorktreeEdit),
             dispatched_run_id: None,
+            mcp_session_id: None,
         }
     }
 

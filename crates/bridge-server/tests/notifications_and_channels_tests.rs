@@ -159,6 +159,7 @@ fn push_classification_respects_all_preferences_and_deduplicates() {
         claimed_at: None,
         lease_expires_at: None,
         lease_note: None,
+        claim_scope: None,
         pr_number: Some(3),
         pr_url: None,
         is_draft: false,

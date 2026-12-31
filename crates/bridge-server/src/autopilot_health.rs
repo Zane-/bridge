@@ -492,6 +492,7 @@ mod tests {
             claimed_at: None,
             lease_expires_at: None,
             lease_note: None,
+            claim_scope: None,
             pr_number: Some(1),
             pr_url: None,
             branch: branch.map(str::to_string),

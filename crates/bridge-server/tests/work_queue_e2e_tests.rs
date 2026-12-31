@@ -362,6 +362,10 @@ async fn ready_tasks_go_out_by_priority_one_per_free_agent() -> Result<()> {
             lease_secs: None,
             note: None,
             force: false,
+            claim_scope: None,
+            claim_session: None,
+            actor: None,
+            stale_claim_session: None,
         })
         .await?;
     let config = config(true, 0);
@@ -532,6 +536,8 @@ async fn a_finished_turn_frees_the_agent_and_its_task_is_not_offered_again() -> 
             next_status: Some(ItemStatus::Ready),
             force: false,
             actor: None,
+            claim_session: None,
+            stale_claim_session: None,
         })
         .await?;
 

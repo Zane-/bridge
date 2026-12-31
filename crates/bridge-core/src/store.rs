@@ -516,9 +516,24 @@ pub struct ClaimItem {
     /// Optional note describing the claim plan.
     #[serde(default)]
     pub note: Option<String>,
-    /// When `true`, override an active lease held by another agent.
+    /// When `true`, override an active lease held by another agent or session.
     #[serde(default)]
     pub force: bool,
+    /// Routing scope bound to the claim (e.g. `item:<id>` for work-queue/assign runs).
+    /// Server-derived only; never deserialized from client JSON.
+    #[serde(skip)]
+    pub claim_scope: Option<String>,
+    /// Opaque internal session key (e.g. `mcp:<session_id>` or `route:<route_id>`).
+    /// Server-derived only; never deserialized from client JSON.
+    #[serde(skip)]
+    pub claim_session: Option<String>,
+    /// The session making the claim, as in [`UpdateItem::actor`].
+    #[serde(skip)]
+    pub actor: Option<ActingSession>,
+    /// Opaque `mcp:<session_id>` value confirmed closed by the MCP transport immediately prior to
+    /// claiming. Matched atomically inside the store transaction to avoid TOCTOU races.
+    #[serde(skip)]
+    pub stale_claim_session: Option<String>,
 }
 
 /// Input for [`BridgeStore::release_item`].
@@ -537,6 +552,13 @@ pub struct ReleaseItem {
     /// The session making the release, as in [`UpdateItem::actor`].
     #[serde(skip)]
     pub actor: Option<ActingSession>,
+    /// Opaque internal session key (e.g. `mcp:<session_id>`). Server-derived only.
+    #[serde(skip)]
+    pub claim_session: Option<String>,
+    /// Opaque `mcp:<session_id>` value confirmed closed by the MCP transport immediately prior to
+    /// releasing. Matched atomically inside the store transaction to avoid TOCTOU races.
+    #[serde(skip)]
+    pub stale_claim_session: Option<String>,
 }
 
 #[allow(clippy::trivially_copy_pass_by_ref)] // Required by serde `skip_serializing_if`.
@@ -1386,8 +1408,14 @@ pub trait BridgeStore: Send + Sync {
     async fn list_items(&self, filter: ItemFilter) -> BridgeResult<Vec<WorkItem>>;
 
     /// Claims or renews a TTL lease on a work item, failing with
-    /// [`crate::BridgeError::AlreadyClaimed`] if held by another agent and `!input.force`.
+    /// [`crate::BridgeError::AlreadyClaimed`] if held by another agent or another live session of
+    /// the same agent and `!input.force`.
     async fn claim_item(&self, input: ClaimItem) -> BridgeResult<WorkItem>;
+
+    /// Returns the opaque internal claiming session key recorded on a work item's lease, if any.
+    async fn item_claim_session(&self, _item_id: &str) -> BridgeResult<Option<String>> {
+        Ok(None)
+    }
 
     /// Releases a claim lease on a work item and optionally updates its status.
     async fn release_item(&self, input: ReleaseItem) -> BridgeResult<WorkItem>;

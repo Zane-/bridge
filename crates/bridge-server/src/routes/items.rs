@@ -235,6 +235,10 @@ pub async fn claim_item(
             lease_secs: req.lease_secs,
             note: req.note,
             force: req.force,
+            claim_scope: None,
+            claim_session: None,
+            actor: Some(caller.session()),
+            stale_claim_session: None,
         })
         .await?;
     Ok(Json(item))
@@ -270,6 +274,8 @@ pub async fn release_item(
             next_status: req.next_status,
             force: req.force,
             actor: Some(caller.session()),
+            claim_session: None,
+            stale_claim_session: None,
         })
         .await?;
     Ok(Json(item))

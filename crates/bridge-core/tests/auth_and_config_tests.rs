@@ -241,8 +241,15 @@ fn error_display_messages_are_clear() {
     let claimed = BridgeError::AlreadyClaimed {
         holder: "agent-a".to_string(),
         expires_at: "2026-12-26T05:00:00.000Z".to_string(),
+        holder_scope: None,
     };
     assert!(claimed.to_string().contains("agent-a"));
+    let claimed_scoped = BridgeError::AlreadyClaimed {
+        holder: "agent-a".to_string(),
+        expires_at: "2026-12-26T05:00:00.000Z".to_string(),
+        holder_scope: Some("item:abc".to_string()),
+    };
+    assert!(claimed_scoped.to_string().contains("session item:abc"));
 
     let locked = BridgeError::LockHeld {
         holder: "agent-b".to_string(),

@@ -192,6 +192,7 @@ impl BridgeStore for InMemoryStore {
             claimed_at: None,
             lease_expires_at: None,
             lease_note: None,
+            claim_scope: None,
             pr_number: input.pr_number,
             pr_url: input.pr_url,
             branch: input.branch,

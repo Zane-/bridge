@@ -112,6 +112,10 @@ async fn claim(store: &SqliteStore, item: &WorkItem, agent: &str) {
             lease_secs: None,
             note: Some("working on it".to_string()),
             force: false,
+            claim_scope: None,
+            claim_session: None,
+            actor: None,
+            stale_claim_session: None,
         })
         .await
         .unwrap();

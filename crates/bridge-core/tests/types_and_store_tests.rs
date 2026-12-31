@@ -140,6 +140,7 @@ fn sample_item() -> WorkItem {
         claimed_at: Some("2026-12-26T04:50:44.000Z".to_string()),
         lease_expires_at: Some("2026-12-26T05:20:44.000Z".to_string()),
         lease_note: Some("scaffolding".to_string()),
+        claim_scope: None,
         pr_number: Some(42),
         pr_url: Some("https://github.com/org/bridge/pull/42".to_string()),
         branch: Some("feat/scaffold".to_string()),
@@ -459,6 +460,10 @@ fn store_project_agent_and_item_dtos_round_trip() {
         lease_secs: Some(600),
         note: Some("working".to_string()),
         force: false,
+        claim_scope: None,
+        claim_session: None,
+        actor: None,
+        stale_claim_session: None,
     };
     assert_eq!(
         serde_json::from_str::<ClaimItem>(&serde_json::to_string(&claim).unwrap()).unwrap(),
@@ -471,6 +476,8 @@ fn store_project_agent_and_item_dtos_round_trip() {
         next_status: Some(ItemStatus::InReview),
         force: false,
         actor: None,
+        claim_session: None,
+        stale_claim_session: None,
     };
     assert_eq!(
         serde_json::from_str::<ReleaseItem>(&serde_json::to_string(&release).unwrap()).unwrap(),

@@ -139,7 +139,7 @@ mask_fields! {
                parent_id, clear_parent, blocked_by, milestone_id, clear_milestone, archived,
                author_id, author_model, from_github_sync, allow_checks_event, actor]
     }
-    ClaimItem by agent_id { mask: [note], keep: [item_id, agent_id, lease_secs, force] }
+    ClaimItem by agent_id { mask: [note], keep: [item_id, agent_id, lease_secs, force, claim_scope, claim_session, actor, stale_claim_session] }
     ReviewFinding { mask: [file_line, summary, trace, fix], keep: [severity] }
     SubmitReview by reviewer_id {
         mask: [summary, findings],

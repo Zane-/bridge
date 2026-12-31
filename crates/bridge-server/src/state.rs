@@ -6,8 +6,8 @@ use std::sync::{Arc, RwLock};
 
 use bridge_core::{
     BridgeStore, BuildPriority, DEFAULT_FALLBACK_TOOLCHAINS, DispatchModelCatalogResponse,
-    LocalProjectDispatch, ProjectDispatchSettings, SystemClock, ToolchainPreset, VoiceConfig,
-    detect_toolchains_in_dir, normalize_toolchains,
+    InMemoryCachePersistenceStore, LocalProjectDispatch, ProjectDispatchSettings, SystemClock,
+    ToolchainPreset, VoiceConfig, detect_toolchains_in_dir, normalize_toolchains,
 };
 use bridge_dispatch::{DispatchConfig, DispatchReloader};
 use bridge_mcp::{BridgeHooks, McpState, MemoryThrottler};
@@ -24,7 +24,7 @@ use crate::hooks::BridgeRuntimeStatus;
 use crate::item_diff::GithubDiffCache;
 use crate::memory::{EmbeddingConfig, MemoryEngine};
 use crate::push::PushService;
-use crate::skill_engine::{SkillEngine, SkillTriggerHook};
+use crate::skill_engine::{PinnedGitSkillRegistryLoader, SkillEngine, SkillTriggerHook};
 use crate::task_sync::TaskSyncRunner;
 use crate::voice::VoiceRuntime;
 
@@ -313,9 +313,12 @@ impl AppState {
             )
             .with_repo_root_resolver(move |slug| baseline_for_memory.repo_path_for(slug)),
         );
-        let skill_engine = Arc::new(build_skill_engine(&store, &memory_engine));
+        let skill_engine = Arc::new(build_skill_engine(&store, &memory_engine, None));
         let cache_registry = Arc::new(CacheLifecycleRegistry::new());
         let _ = cache_registry.register(skill_engine.query_embedding_cache());
+        if let Some(ext_cache) = skill_engine.external_registry_cache() {
+            let _ = cache_registry.register(ext_cache);
+        }
         let context_hooks = ContextHookRegistry::new(Arc::clone(&store), Arc::new(SystemClock));
         register_builtin_context_hooks(
             &context_hooks,
@@ -382,8 +385,15 @@ impl AppState {
     #[must_use]
     pub fn with_memory_engine(mut self, memory_engine: Arc<MemoryEngine>) -> Self {
         self.memory_engine = Arc::clone(&memory_engine);
-        let skill_engine = Arc::new(build_skill_engine(&self.store, &memory_engine));
-        self = self.with_skill_engine(skill_engine);
+        let existing_loader = self.skill_engine.pinned_registry_loader();
+        let existing_source = self.skill_engine.registry_source();
+        let mut skill_engine = build_skill_engine(&self.store, &memory_engine, existing_loader);
+        if skill_engine.registry_source().is_none()
+            && let Some(source) = existing_source
+        {
+            skill_engine = skill_engine.with_registry_source(source);
+        }
+        self = self.with_skill_engine(Arc::new(skill_engine));
         let rebound = self
             .context_hooks
             .clone_with_replaced(Arc::new(MemoryRecallHook::new(Arc::clone(&memory_engine))))
@@ -404,6 +414,9 @@ impl AppState {
         let _ = self
             .cache_registry
             .register_or_replace(skill_engine.query_embedding_cache());
+        if let Some(ext_cache) = skill_engine.external_registry_cache() {
+            let _ = self.cache_registry.register_or_replace(ext_cache);
+        }
         if let Ok(reg) = self
             .context_hooks
             .clone_with_replaced(Arc::new(SkillTriggerHook::new(Arc::clone(&skill_engine))))
@@ -485,9 +498,18 @@ impl AppState {
 fn build_skill_engine(
     store: &Arc<dyn BridgeStore>,
     memory_engine: &Arc<MemoryEngine>,
+    existing_loader: Option<Arc<PinnedGitSkillRegistryLoader>>,
 ) -> SkillEngine {
     let resolver_engine = Arc::clone(memory_engine);
+    let loader = existing_loader.unwrap_or_else(|| {
+        Arc::new(PinnedGitSkillRegistryLoader::new(
+            std::env::temp_dir().join("bridge-skill-registries-default"),
+            Arc::new(SystemClock),
+            Arc::new(InMemoryCachePersistenceStore::new()),
+        ))
+    });
     SkillEngine::new(Arc::clone(store), memory_engine.embedding_registry())
+        .with_pinned_registry_loader(loader)
         .with_repo_root_resolver(move |slug| resolver_engine.repo_root_for(slug))
 }
 

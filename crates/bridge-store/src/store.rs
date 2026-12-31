@@ -2721,6 +2721,73 @@ impl BridgeStore for SqliteStore {
             .await
     }
 
+    async fn list_skill_registries(
+        &self,
+        project_slug: Option<&str>,
+        include_global: bool,
+    ) -> BridgeResult<Vec<bridge_core::ExternalSkillRegistry>> {
+        let slug = project_slug.map(ToString::to_string);
+        self.with_conn(move |conn| {
+            skills::list_skill_registries(conn, slug.as_deref(), include_global)
+        })
+        .await
+    }
+
+    async fn get_skill_registry(
+        &self,
+        id: &str,
+    ) -> BridgeResult<Option<bridge_core::ExternalSkillRegistry>> {
+        let id = id.to_string();
+        self.with_conn(move |conn| skills::get_skill_registry(conn, &id))
+            .await
+    }
+
+    async fn create_skill_registry(
+        &self,
+        input: bridge_core::CreateExternalSkillRegistry,
+    ) -> BridgeResult<bridge_core::ExternalSkillRegistry> {
+        self.with_conn(move |conn| skills::create_skill_registry(conn, &input))
+            .await
+    }
+
+    async fn update_skill_registry(
+        &self,
+        id: &str,
+        patch: bridge_core::UpdateExternalSkillRegistry,
+    ) -> BridgeResult<bridge_core::ExternalSkillRegistry> {
+        let id = id.to_string();
+        self.with_conn(move |conn| skills::update_skill_registry(conn, &id, &patch))
+            .await
+    }
+
+    async fn record_skill_registry_sync(
+        &self,
+        id: &str,
+        synced_at: &str,
+        skill_count: usize,
+        sync_error: Option<&str>,
+    ) -> BridgeResult<bridge_core::ExternalSkillRegistry> {
+        let id = id.to_string();
+        let synced_at = synced_at.to_string();
+        let sync_error = sync_error.map(ToString::to_string);
+        self.with_conn(move |conn| {
+            skills::record_skill_registry_sync(
+                conn,
+                &id,
+                &synced_at,
+                skill_count,
+                sync_error.as_deref(),
+            )
+        })
+        .await
+    }
+
+    async fn delete_skill_registry(&self, id: &str) -> BridgeResult<bool> {
+        let id = id.to_string();
+        self.with_conn(move |conn| skills::delete_skill_registry(conn, &id))
+            .await
+    }
+
     async fn list_goals(
         &self,
         filter: bridge_core::GoalFilter,

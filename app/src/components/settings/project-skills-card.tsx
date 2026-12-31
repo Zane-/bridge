@@ -4,6 +4,7 @@ import { Pressable, Text, View } from 'react-native';
 import { Badge } from '@/components/badge';
 import { BridgeSwitch } from '@/components/bridge-switch';
 import { Icon } from '@/components/icon';
+import { countSkillEvalCases } from '@/lib/skill-evals';
 import {
   canDeleteSkill,
   canEditSkillContent,
@@ -33,6 +34,7 @@ export interface ProjectSkillCardProps {
   deleting: boolean;
   onToggleExpanded: () => void;
   onCopy: () => void;
+  onEval?: () => void;
   onEdit: () => void;
   onToggleEnabled: () => void;
   onToggleOverride: () => void;
@@ -52,6 +54,7 @@ export function ProjectSkillCard({
   deleting,
   onToggleExpanded,
   onCopy,
+  onEval,
   onEdit,
   onToggleEnabled,
   onToggleOverride,
@@ -60,6 +63,7 @@ export function ProjectSkillCard({
 }: ProjectSkillCardProps) {
   const { colors } = useAppTheme();
   const activation = normalizeSkillActivation(skill.activation);
+  const evalCount = countSkillEvalCases(skill);
   const canEdit = canEditSkillContent(skill, caller);
   const canDelete = canDeleteSkill(skill, caller);
   const canOverride = canToggleProjectSkillOverride(skill, caller);
@@ -138,6 +142,13 @@ export function ProjectSkillCard({
             skill.modes.map((m) => <Badge key={m} label={formatSkillTurnModeLabel(m)} tone="neutral" />)
           )}
           <Badge label={`${Array.from(skill.body).length.toLocaleString()} chars`} tone="muted" />
+          {evalCount > 0 ? (
+            <Badge
+              label={`${evalCount} ${evalCount === 1 ? 'eval' : 'evals'}`}
+              tone="success"
+              icon="check-circle"
+            />
+          ) : null}
         </View>
 
         <SkillTriggerChips skill={skill} />
@@ -173,6 +184,29 @@ export function ProjectSkillCard({
           </Pressable>
 
           <View style={{ flexDirection: 'row', alignItems: 'center', flexWrap: 'wrap', gap: spacing.xs }}>
+            {evalCount > 0 && onEval ? (
+              <Pressable
+                accessibilityRole="button"
+                accessibilityLabel={`Run evals for ${skill.name}`}
+                onPress={onEval}
+                style={({ pressed }) => ({
+                  flexDirection: 'row',
+                  alignItems: 'center',
+                  gap: 4,
+                  minHeight: 32,
+                  paddingHorizontal: spacing.sm,
+                  borderRadius: radius.sm,
+                  borderWidth: 1,
+                  borderColor: colors.successBorder,
+                  backgroundColor: colors.successSoft,
+                  opacity: pressed ? 0.75 : 1,
+                })}
+              >
+                <Icon name="check-circle" size={12} color={colors.success} />
+                <Text style={[typography.caption, { color: colors.success, fontWeight: '600' }]}>Eval</Text>
+              </Pressable>
+            ) : null}
+
             <Pressable
               accessibilityRole="button"
               accessibilityLabel={`Copy ${skill.name} playbook`}

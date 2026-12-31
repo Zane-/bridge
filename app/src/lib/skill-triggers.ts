@@ -28,6 +28,7 @@ export type SkillIconName =
   | 'broadcast'
   | 'shield'
   | 'code-branch'
+  | 'layers'
   | 'check-circle'
   | 'now'
   | 'pause'
@@ -42,7 +43,7 @@ export type SkillIconName =
 
 export const SKILL_SCHEMA_V2 = 'bridge-skill/v2';
 
-export const SKILL_SOURCES: readonly SkillSource[] = ['hub_global', 'admin', 'repo'];
+export const SKILL_SOURCES: readonly SkillSource[] = ['hub_global', 'admin', 'repo', 'external_registry'];
 
 export const SKILL_ACTIVATION_MODES: readonly SkillActivationMode[] = [
   'always',
@@ -113,7 +114,7 @@ function clampInt(value: number, min: number, max: number): number {
 }
 
 export function isSkillSource(value: unknown): value is SkillSource {
-  return value === 'repo' || value === 'admin' || value === 'hub_global';
+  return value === 'repo' || value === 'admin' || value === 'hub_global' || value === 'external_registry';
 }
 
 export function isSkillActivationMode(value: unknown): value is SkillActivationMode {
@@ -294,6 +295,14 @@ export function formatSkillSourceMeta(source: SkillSource): SkillBadgeMeta {
         icon: 'code-branch',
         glyph: '⎇',
         description: 'Loaded read-only from .bridge/skills/ on the default branch.',
+      };
+    case 'external_registry':
+      return {
+        label: 'Registry',
+        tone: 'neutral',
+        icon: 'layers',
+        glyph: '⧉',
+        description: 'Synced read-only from a pinned external skill registry commit.',
       };
   }
 }
@@ -891,7 +900,12 @@ export function filterSkills(
 }
 
 export function countSkillsBySource(skills: ReadonlyArray<ProjectSkill>): Record<SkillSource, number> {
-  const counts: Record<SkillSource, number> = { hub_global: 0, admin: 0, repo: 0 };
+  const counts: Record<SkillSource, number> = {
+    hub_global: 0,
+    admin: 0,
+    repo: 0,
+    external_registry: 0,
+  };
   for (const s of skills) if (isSkillSource(s.source)) counts[s.source] += 1;
   return counts;
 }
@@ -904,8 +918,13 @@ export function countSkillsByActivation(
   return counts;
 }
 
-/** Same-name precedence inside one project: project admin > repo > Hub global. */
-export const SKILL_SOURCE_PRECEDENCE: Record<SkillSource, number> = { admin: 3, repo: 2, hub_global: 1 };
+/** Same-name precedence inside one project: project admin > repo > Hub global > external registry. */
+export const SKILL_SOURCE_PRECEDENCE: Record<SkillSource, number> = {
+  admin: 4,
+  repo: 3,
+  hub_global: 2,
+  external_registry: 1,
+};
 
 /** Returns the higher-precedence skill that shadows `skill` by name, if any. */
 export function findShadowingSkill(
@@ -1050,21 +1069,24 @@ export function canManageSkills(caller: CallerLike): boolean {
   return caller?.role === 'admin';
 }
 
-/** Repo skills are read-only (they live on the default branch); admin and Hub skills are editable by admins. */
+/** Repo and external registry skills are read-only; admin and Hub skills are editable by admins. */
 export function canEditSkillContent(skill: Pick<ProjectSkill, 'source'>, caller: CallerLike): boolean {
-  return canManageSkills(caller) && skill.source !== 'repo';
+  return canManageSkills(caller) && skill.source !== 'repo' && skill.source !== 'external_registry';
 }
 
 export function canDeleteSkill(skill: Pick<ProjectSkill, 'source'>, caller: CallerLike): boolean {
   return canEditSkillContent(skill, caller);
 }
 
-/** Per-project opt-out / re-enable applies to inherited skills: Hub-global and repo. */
+/** Per-project opt-out / re-enable applies to inherited skills: Hub-global, repo, and external registry. */
 export function canToggleProjectSkillOverride(
   skill: Pick<ProjectSkill, 'source'>,
   caller: CallerLike,
 ): boolean {
-  return canManageSkills(caller) && (skill.source === 'hub_global' || skill.source === 'repo');
+  return (
+    canManageSkills(caller) &&
+    (skill.source === 'hub_global' || skill.source === 'repo' || skill.source === 'external_registry')
+  );
 }
 
 export function canCreateGlobalSkill(caller: CallerLike): boolean {

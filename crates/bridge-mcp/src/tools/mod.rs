@@ -10,6 +10,7 @@ mod goals;
 mod memory;
 mod memory_checkpoint;
 mod memory_helpers;
+mod memory_promote;
 mod memory_schemas;
 mod merge;
 mod messaging;
@@ -46,8 +47,8 @@ pub use work::{
     authorize_project_codepaths, authorize_project_default_branch, authorize_project_repo,
 };
 
-/// All supported MCP tool names in deterministic order (70 tools).
-pub const TOOL_NAMES: [&str; 70] = [
+/// All supported MCP tool names in deterministic order (71 tools).
+pub const TOOL_NAMES: [&str; 71] = [
     "bridge_register",
     "bridge_agent_avatar_set",
     "bridge_who",
@@ -118,6 +119,7 @@ pub const TOOL_NAMES: [&str; 70] = [
     "bridge_memory_update",
     "bridge_memory_forget",
     "bridge_memory_checkpoint",
+    "bridge_skill_promote_from_playbook",
 ];
 
 pub use bridge_core::CALL_SESSION_TOOLS;
@@ -175,6 +177,7 @@ pub fn is_mutating_tool(tool_name: &str) -> bool {
             | "bridge_memory_update"
             | "bridge_memory_forget"
             | "bridge_memory_checkpoint"
+            | "bridge_skill_promote_from_playbook"
     )
 }
 
@@ -238,6 +241,7 @@ pub fn is_dispatched_session_tool_for_profile(tool_name: &str, profile: Permissi
                 | "bridge_memory_update"
                 | "bridge_memory_forget"
                 | "bridge_memory_checkpoint"
+                | "bridge_skill_promote_from_playbook"
         ),
     }
 }
@@ -472,6 +476,9 @@ async fn invoke_json_tool(
         "bridge_memory_forget" => memory::handle_memory_forget(state, caller, raw_args).await,
         "bridge_memory_checkpoint" => {
             memory_checkpoint::handle_memory_checkpoint(state, caller, raw_args).await
+        }
+        "bridge_skill_promote_from_playbook" => {
+            memory_promote::handle_skill_promote_from_playbook(state, caller, raw_args).await
         }
         _ => return Err((ERR_INVALID_PARAMS, format!("unknown tool: '{name}'"))),
     })

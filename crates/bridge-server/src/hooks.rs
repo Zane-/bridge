@@ -30,6 +30,7 @@ use crate::default_branch_ci::{
 };
 use crate::item_diff::MAX_RAW_DIFF_BYTES;
 use crate::memory::{EmbeddingConfig, MemoryEngine};
+use crate::skill_engine::SkillEngine;
 use crate::state::{DispatchBaseline, resolve_effective_build_priority};
 
 /// Runtime health snapshot for the GitHub PR/review bridge.
@@ -307,6 +308,8 @@ pub struct GitHubBridgeHooks {
     build_leases: Arc<BuildLeaseService>,
     /// Shared project memory engine powering MCP semantic search, effective listing, dedup, and cache invalidation.
     memory_engine: Arc<MemoryEngine>,
+    /// Optional shared skill trigger engine notified when MCP tools mutate project/global skills.
+    skill_engine: Option<Arc<SkillEngine>>,
 }
 
 impl std::fmt::Debug for GitHubBridgeHooks {
@@ -348,6 +351,7 @@ impl GitHubBridgeHooks {
             dispatch_baseline,
             build_leases: Arc::new(BuildLeaseService::new()),
             memory_engine,
+            skill_engine: None,
         }
     }
 
@@ -371,6 +375,14 @@ impl GitHubBridgeHooks {
     #[must_use]
     pub fn with_memory_engine(mut self, memory_engine: Arc<MemoryEngine>) -> Self {
         self.memory_engine = memory_engine;
+        self
+    }
+
+    /// Shares the Hub's [`SkillEngine`] so MCP skill mutations invalidate skill vector caches and
+    /// schedule background re-embedding.
+    #[must_use]
+    pub fn with_skill_engine(mut self, skill_engine: Arc<SkillEngine>) -> Self {
+        self.skill_engine = Some(skill_engine);
         self
     }
 
@@ -877,6 +889,12 @@ impl BridgeHooks for GitHubBridgeHooks {
         self.memory_engine
             .on_memory_mutated(project, memory_id, deleted)
             .await;
+    }
+
+    async fn on_skill_mutated(&self, project: Option<&str>) {
+        if let Some(ref skill_engine) = self.skill_engine {
+            skill_engine.on_skill_mutated(project);
+        }
     }
 
     async fn find_similar_project_memories(

@@ -1,7 +1,7 @@
 //! Turn evaluation for [`SkillEngine`]: deterministic triggers, the skill-only cosine gate,
 //! ranking, and prompt rendering for the hook and the Live Skill Trigger Tester.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
 use bridge_core::{
@@ -27,6 +27,15 @@ use crate::memory::EmbeddingProvider;
 struct SemanticQuery {
     vector: Option<Vec<f32>>,
     cache_hit: bool,
+}
+
+/// Outcome of evaluating a single target skill against one eval case without applying the
+/// live-turn `MAX_TRIGGERED_SKILLS_PER_TURN` truncation cap.
+pub(crate) struct SingleSkillEvalOutcome {
+    pub(crate) matched: Option<SkillTriggerMatch>,
+    pub(crate) cosine_score: Option<f64>,
+    pub(crate) used_cosine: bool,
+    pub(crate) shadowed: bool,
 }
 
 fn always_match(skill: &ProjectSkill) -> SkillTriggerMatch {
@@ -126,6 +135,50 @@ impl SkillEngine {
         }
     }
 
+    /// Scores one triggered skill against `turn` and an optional `query_vector`, returning
+    /// `(match, cosine_score)`.
+    fn score_single_triggered_skill(
+        &self,
+        slug: &str,
+        skill: &ProjectSkill,
+        turn: &PreparedTurn,
+        provider: &dyn EmbeddingProvider,
+        query_vector: Option<&[f32]>,
+    ) -> (Option<SkillTriggerMatch>, Option<f64>) {
+        let model = provider.model();
+        let hits = deterministic_hits(skill, turn);
+        let cosine = query_vector.and_then(|q| {
+            self.vectors.cosine(
+                slug,
+                &skill.id,
+                provider.name(),
+                model,
+                &skill.effective_intent_hash(),
+                q,
+            )
+        });
+        let min_sim = effective_skill_min_similarity(skill.activation.min_similarity_bps, model);
+        let matched =
+            score_triggered_skill(&hits, cosine, min_sim, skill.activation.priority).map(|score| {
+                SkillTriggerMatch {
+                    skill_id: skill.id.clone(),
+                    name: skill.name.clone(),
+                    description: skill.description.clone(),
+                    source: skill.source,
+                    activation_mode: SkillActivationMode::Triggered,
+                    priority: skill.activation.priority,
+                    score,
+                    cosine_score: cosine,
+                    reason: format_trigger_reason(&hits, cosine, min_sim),
+                    matched_paths: hits.paths,
+                    matched_keywords: hits.keywords,
+                    matched_errors: hits.errors,
+                    estimated_chars: estimated_inject_chars(skill),
+                }
+            });
+        (matched, cosine)
+    }
+
     /// Scores every triggered skill in `pool`, returning the fired ones ranked and capped.
     fn score_pool(
         &self,
@@ -136,45 +189,173 @@ impl SkillEngine {
         query_vector: Option<&[f32]>,
         cap: usize,
     ) -> Vec<SkillTriggerMatch> {
-        let model = provider.model();
         let mut triggered = Vec::new();
         for skill in pool {
-            let hits = deterministic_hits(skill, turn);
-            let cosine = query_vector.and_then(|q| {
-                self.vectors.cosine(
-                    slug,
-                    &skill.id,
-                    provider.name(),
-                    model,
-                    &skill.effective_intent_hash(),
-                    q,
-                )
-            });
-            let min_sim =
-                effective_skill_min_similarity(skill.activation.min_similarity_bps, model);
-            let Some(score) =
-                score_triggered_skill(&hits, cosine, min_sim, skill.activation.priority)
-            else {
-                continue;
-            };
-            triggered.push(SkillTriggerMatch {
-                skill_id: skill.id.clone(),
-                name: skill.name.clone(),
-                description: skill.description.clone(),
-                source: skill.source,
-                activation_mode: SkillActivationMode::Triggered,
-                priority: skill.activation.priority,
-                score,
-                cosine_score: cosine,
-                reason: format_trigger_reason(&hits, cosine, min_sim),
-                matched_paths: hits.paths,
-                matched_keywords: hits.keywords,
-                matched_errors: hits.errors,
-                estimated_chars: estimated_inject_chars(skill),
-            });
+            if let (Some(hit), _) =
+                self.score_single_triggered_skill(slug, skill, turn, provider, query_vector)
+            {
+                triggered.push(hit);
+            }
         }
         rank_and_cap(&mut triggered, cap);
         triggered
+    }
+
+    /// Evaluates one target skill for `SkillEvalRunner` against a prepared turn without
+    /// truncating against unrelated competing skills (`MAX_TRIGGERED_SKILLS_PER_TURN`).
+    pub(crate) async fn evaluate_target_skill_for_eval(
+        &self,
+        slug: &str,
+        active_deduped_ids: &HashSet<&str>,
+        skill: &ProjectSkill,
+        raw_query: &str,
+        turn: &PreparedTurn,
+        provider: &dyn EmbeddingProvider,
+    ) -> SingleSkillEvalOutcome {
+        if !active_deduped_ids.contains(skill.id.as_str()) {
+            return SingleSkillEvalOutcome {
+                matched: None,
+                cosine_score: None,
+                used_cosine: false,
+                shadowed: true,
+            };
+        }
+        if !skill_eligible(skill, turn.mode) {
+            return SingleSkillEvalOutcome {
+                matched: None,
+                cosine_score: None,
+                used_cosine: false,
+                shadowed: false,
+            };
+        }
+        match skill.activation.mode {
+            SkillActivationMode::Manual => SingleSkillEvalOutcome {
+                matched: None,
+                cosine_score: None,
+                used_cosine: false,
+                shadowed: false,
+            },
+            SkillActivationMode::Always => SingleSkillEvalOutcome {
+                matched: Some(always_match(skill)),
+                cosine_score: None,
+                used_cosine: false,
+                shadowed: false,
+            },
+            SkillActivationMode::Triggered => {
+                let query_vector = if !provider.is_lexical_only()
+                    && !raw_query.trim().is_empty()
+                    && self.vectors.has_current(
+                        slug,
+                        &skill.id,
+                        provider.name(),
+                        provider.model(),
+                        &skill.effective_intent_hash(),
+                    ) {
+                    self.embed_query(slug, provider, raw_query)
+                        .await
+                        .map(|(v, _)| v)
+                } else {
+                    None
+                };
+                let used_cosine = query_vector.is_some();
+                let (matched, cosine_score) = self.score_single_triggered_skill(
+                    slug,
+                    skill,
+                    turn,
+                    provider,
+                    query_vector.as_deref(),
+                );
+                SingleSkillEvalOutcome {
+                    matched,
+                    cosine_score,
+                    used_cosine,
+                    shadowed: false,
+                }
+            }
+        }
+    }
+
+    pub(crate) async fn evaluate_effective_with_vector(
+        self: &Arc<Self>,
+        slug: &str,
+        effective_skills: &[ProjectSkill],
+        provider: &dyn EmbeddingProvider,
+        input: &SkillTurnInput,
+        sync_index: bool,
+    ) -> (SkillTriggerEvaluation, Option<Vec<f32>>) {
+        let turn = PreparedTurn::new(&input.query, &input.touched_paths, input.mode);
+        let eligible: Vec<&ProjectSkill> = dedupe_by_precedence(effective_skills)
+            .into_iter()
+            .filter(|s| skill_eligible(s, input.mode))
+            .collect();
+        let with_mode = |mode: SkillActivationMode| -> Vec<&ProjectSkill> {
+            eligible
+                .iter()
+                .copied()
+                .filter(|s| s.activation.mode == mode)
+                .collect()
+        };
+        let triggered_pool = with_mode(SkillActivationMode::Triggered);
+        let always_pool = if input.include_always {
+            with_mode(SkillActivationMode::Always)
+        } else {
+            Vec::new()
+        };
+
+        let semantic = self
+            .semantic_query(
+                slug,
+                effective_skills,
+                &triggered_pool,
+                provider,
+                &input.query,
+                sync_index,
+            )
+            .await;
+        let cap = input
+            .max_triggered
+            .unwrap_or(MAX_TRIGGERED_SKILLS_PER_TURN)
+            .clamp(1, MAX_TRIGGERED_SKILLS_CAP);
+        let triggered = self.score_pool(
+            slug,
+            &triggered_pool,
+            &turn,
+            provider,
+            semantic.vector.as_deref(),
+            cap,
+        );
+
+        let triggered_prompt_section = render_triggered_section(&triggered_pool, &triggered);
+        let prompt_section = compose_prompt(
+            effective_skills,
+            input.include_always,
+            input.mode,
+            &triggered_prompt_section,
+        );
+        let mut active_skills: Vec<SkillTriggerMatch> =
+            always_pool.iter().map(|s| always_match(s)).collect();
+        let always_count = active_skills.len();
+        active_skills.extend(triggered.iter().cloned());
+        let embedding_mode = if semantic.vector.is_some() {
+            EMBEDDING_MODE_COSINE
+        } else {
+            EMBEDDING_MODE_DETERMINISTIC_ONLY
+        };
+        let eval = SkillTriggerEvaluation {
+            response: SkillTriggerTestResponse {
+                project_slug: slug.to_string(),
+                evaluated_count: triggered_pool.len() + always_pool.len(),
+                triggered_count: triggered.len(),
+                always_count,
+                active_skills,
+                embedding_mode: embedding_mode.to_string(),
+                prompt_section,
+            },
+            triggered,
+            triggered_prompt_section,
+            cache_hit: semantic.cache_hit,
+        };
+        (eval, semantic.vector)
     }
 
     /// Evaluates one turn against the project's effective skills.
@@ -194,79 +375,17 @@ impl SkillEngine {
     ) -> BridgeResult<SkillTriggerEvaluation> {
         let slug = normalize_slug(project_slug);
         let effective = self.load_effective_skills(&slug, false).await?;
-        let turn = PreparedTurn::new(&input.query, &input.touched_paths, input.mode);
-        let eligible: Vec<&ProjectSkill> = dedupe_by_precedence(&effective.skills)
-            .into_iter()
-            .filter(|s| skill_eligible(s, input.mode))
-            .collect();
-        let with_mode = |mode: SkillActivationMode| -> Vec<&ProjectSkill> {
-            eligible
-                .iter()
-                .copied()
-                .filter(|s| s.activation.mode == mode)
-                .collect()
-        };
-        let triggered_pool = with_mode(SkillActivationMode::Triggered);
-        let always_pool = if input.include_always {
-            with_mode(SkillActivationMode::Always)
-        } else {
-            Vec::new()
-        };
-
         let provider = self.resolve_provider(&slug).await;
-        let semantic = self
-            .semantic_query(
+        let (eval, _vec) = self
+            .evaluate_effective_with_vector(
                 &slug,
                 &effective.skills,
-                &triggered_pool,
                 provider.as_ref(),
-                &input.query,
+                input,
                 sync_index,
             )
             .await;
-        let cap = input
-            .max_triggered
-            .unwrap_or(MAX_TRIGGERED_SKILLS_PER_TURN)
-            .clamp(1, MAX_TRIGGERED_SKILLS_CAP);
-        let triggered = self.score_pool(
-            &slug,
-            &triggered_pool,
-            &turn,
-            provider.as_ref(),
-            semantic.vector.as_deref(),
-            cap,
-        );
-
-        let triggered_prompt_section = render_triggered_section(&triggered_pool, &triggered);
-        let prompt_section = compose_prompt(
-            &effective.skills,
-            input.include_always,
-            input.mode,
-            &triggered_prompt_section,
-        );
-        let mut active_skills: Vec<SkillTriggerMatch> =
-            always_pool.iter().map(|s| always_match(s)).collect();
-        let always_count = active_skills.len();
-        active_skills.extend(triggered.iter().cloned());
-        let embedding_mode = if semantic.vector.is_some() {
-            EMBEDDING_MODE_COSINE
-        } else {
-            EMBEDDING_MODE_DETERMINISTIC_ONLY
-        };
-        Ok(SkillTriggerEvaluation {
-            response: SkillTriggerTestResponse {
-                project_slug: slug,
-                evaluated_count: triggered_pool.len() + always_pool.len(),
-                triggered_count: triggered.len(),
-                always_count,
-                active_skills,
-                embedding_mode: embedding_mode.to_string(),
-                prompt_section,
-            },
-            triggered,
-            triggered_prompt_section,
-            cache_hit: semantic.cache_hit,
-        })
+        Ok(eval)
     }
 
     /// Runs the Live Skill Trigger Tester (`POST /api/projects/{slug}/skills/test-triggers`).

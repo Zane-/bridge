@@ -12,6 +12,7 @@ use async_trait::async_trait;
 use bridge_connectors::{CommandOutput, CommandRunner, GitHubBridge};
 use bridge_core::{AgentRole, BridgeError, BridgeResult, BridgeStore, CreateToken};
 use bridge_server::memory::{EmbeddingConfig, MemoryEngine};
+use bridge_server::skill_engine::SkillEngine;
 use bridge_server::{
     AppState, AuthConfig, BridgeRuntimeStatus, BuildLeaseService, DiscordBridgeStatus,
     DispatchBaseline, GitHubBridgeHooks, GitHubBridgeStatus, build_router,
@@ -213,25 +214,29 @@ impl TestServer {
         let make_hooks = |baseline: DispatchBaseline,
                           leases: Arc<BuildLeaseService>,
                           runtime_bridges: BridgeRuntimeStatus,
-                          engine: Arc<MemoryEngine>| {
+                          engine: Arc<MemoryEngine>,
+                          skill_engine: Option<Arc<SkillEngine>>| {
             let default_repo = runtime_bridges.snapshot().github.repo;
-            Arc::new(
-                GitHubBridgeHooks::new(
-                    Arc::clone(&store),
-                    Arc::clone(&gh_bridge),
-                    default_repo,
-                    runtime_bridges,
-                )
-                .with_dispatch_baseline(baseline)
-                .with_build_leases(leases)
-                .with_memory_engine(engine),
+            let mut hooks = GitHubBridgeHooks::new(
+                Arc::clone(&store),
+                Arc::clone(&gh_bridge),
+                default_repo,
+                runtime_bridges,
             )
+            .with_dispatch_baseline(baseline)
+            .with_build_leases(leases)
+            .with_memory_engine(engine);
+            if let Some(se) = skill_engine {
+                hooks = hooks.with_skill_engine(se);
+            }
+            Arc::new(hooks)
         };
         let hooks = make_hooks(
             dispatch_baseline.clone(),
             Arc::clone(&build_leases),
             bridges.clone(),
             Arc::clone(&memory_engine),
+            None,
         );
 
         let listener = TcpListener::bind("127.0.0.1:0").await?;
@@ -255,6 +260,7 @@ impl TestServer {
             Arc::clone(&state.build_leases),
             state.bridges.clone(),
             Arc::clone(&state.memory_engine),
+            Some(Arc::clone(&state.skill_engine)),
         );
         let dispatch_baseline = state.dispatch_baseline.clone();
         let router = build_router(state.clone());

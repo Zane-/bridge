@@ -161,6 +161,8 @@ fn source_label(skill: &ProjectSkill) -> String {
         (SkillSource::Repo, None) => "repo".to_string(),
         (SkillSource::Admin, _) => "admin".to_string(),
         (SkillSource::HubGlobal, _) => "hub".to_string(),
+        (SkillSource::ExternalRegistry, Some(p)) => format!("registry: {p}"),
+        (SkillSource::ExternalRegistry, None) => "registry".to_string(),
     }
 }
 

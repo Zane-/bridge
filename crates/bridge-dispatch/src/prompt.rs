@@ -387,6 +387,12 @@ fn write_project_memory_directive(out: &mut String, input: &TurnPromptInput<'_>)
                  `root_cause`, `diagnostic_steps`, `fix_pattern`, `regression_tests`) so the team \
                  never re-investigates the same bug twice."
             );
+            let _ = writeln!(
+                out,
+                "- When a debugging `playbook` memory proves recurring and deterministic, call \
+                 `bridge_skill_promote_from_playbook` to scaffold `.bridge/skills/<slug>/SKILL.md` \
+                 with YAML triggers and starter eval tests for a draft PR."
+            );
         }
         PermissionProfile::ReadReviewReply => {
             let _ = writeln!(

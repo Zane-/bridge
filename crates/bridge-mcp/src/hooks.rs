@@ -375,6 +375,13 @@ pub trait BridgeHooks: Send + Sync {
         let _ = (project, memory_id, deleted);
     }
 
+    /// Notifies the hub skill engine that skills for `project` (`None` = Hub-global) were created,
+    /// updated, or deleted so it can invalidate skill vector caches and schedule background
+    /// re-embedding.
+    async fn on_skill_mutated(&self, project: Option<&str>) {
+        let _ = project;
+    }
+
     /// Finds near-duplicate memories in `project` using the hub memory engine's semantic +
     /// lexical matcher, returning `Ok(None)` when no memory engine is attached.
     async fn find_similar_project_memories(

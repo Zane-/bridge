@@ -18,6 +18,9 @@
 //! injected unconditionally and flow strictly through the skill trigger engine.
 
 mod engine;
+mod eval;
+mod promote;
+mod registry;
 mod v2;
 mod yaml;
 
@@ -31,6 +34,18 @@ pub use engine::{
     ProjectSkillOverride, SkillEmbeddingRecord, SkillTriggerMatch, SkillTriggerTestRequest,
     SkillTriggerTestResponse, UpsertProjectSkillOverride, apply_project_skill_overrides,
     format_triggered_skills_prompt_section,
+};
+pub use eval::{
+    ProjectSkillEvalReport, ProjectSkillEvalRequest, SkillEvalCaseResult, SkillEvalResult,
+    compute_skill_eval_metrics,
+};
+pub use promote::{PromotedSkillDraft, build_skill_from_playbook};
+pub use registry::{
+    CreateExternalSkillRegistry, ExternalSkillRegistry, MAX_REGISTRIES_PER_SCOPE,
+    MAX_REGISTRY_NAME_CHARS, MAX_REGISTRY_SUBDIR_CHARS, MAX_REGISTRY_URL_CHARS,
+    MAX_SKILLS_PER_REGISTRY, SkillRegistrySource, SkillRegistrySyncOutcome,
+    UpdateExternalSkillRegistry, is_local_file_repo_url, validate_registry_commit_sha,
+    validate_registry_name, validate_registry_repo_url, validate_registry_subdir,
 };
 pub use v2::{
     DEFAULT_SKILL_MIN_SIMILARITY_BPS, DEFAULT_SKILL_PRIORITY, HUB_GLOBAL_SKILL_SCOPE,
@@ -119,6 +134,8 @@ pub enum SkillSource {
     /// Hub-global default skill managed by a Bridge admin, shared by every project unless a
     /// project opts out with a [`ProjectSkillOverride`].
     HubGlobal,
+    /// Loaded read-only from an admin-configured pinned external git skill registry.
+    ExternalRegistry,
 }
 
 impl SkillSource {
@@ -129,16 +146,18 @@ impl SkillSource {
             Self::Repo => "repo",
             Self::Admin => "admin",
             Self::HubGlobal => "hub_global",
+            Self::ExternalRegistry => "external_registry",
         }
     }
 
-    /// Deduplication precedence (lower wins): project admin > repo > Hub-global.
+    /// Deduplication precedence (lower wins): project admin > repo > Hub-global > external registry.
     #[must_use]
     pub const fn precedence(self) -> u8 {
         match self {
             Self::Admin => 0,
             Self::Repo => 1,
             Self::HubGlobal => 2,
+            Self::ExternalRegistry => 3,
         }
     }
 }
@@ -639,6 +658,8 @@ fn render_skill_block(skill: &ProjectSkill) -> String {
         (SkillSource::Repo, None) => "repo".to_string(),
         (SkillSource::Admin, _) => "admin".to_string(),
         (SkillSource::HubGlobal, _) => "hub".to_string(),
+        (SkillSource::ExternalRegistry, Some(p)) => format!("registry: {p}"),
+        (SkillSource::ExternalRegistry, None) => "registry".to_string(),
     };
     let _ = writeln!(out, "### {} [{}]", skill.name.trim(), source_label);
     if !skill.description.trim().is_empty() {

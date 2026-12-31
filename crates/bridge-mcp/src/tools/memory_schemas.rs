@@ -1,9 +1,9 @@
-//! Strict JSON Schema definitions for the 7 Project Memory MCP tools.
+//! Strict JSON Schema definitions for the 8 Project Memory & Playbook Promotion MCP tools.
 
 use bridge_core::{
     BUILTIN_MEMORY_KINDS, DEFAULT_MEMORY_KIND, MAX_MEMORY_BODY_CHARS, MAX_MEMORY_CONCEPTS,
     MAX_MEMORY_LINKS, MAX_MEMORY_PRIORITY, MAX_MEMORY_SLUG_CHARS, MAX_MEMORY_TITLE_CHARS,
-    MAX_MEMORY_TRIGGERS,
+    MAX_MEMORY_TRIGGERS, MAX_SKILL_EVAL_CASES, MAX_SKILL_EVAL_QUERY_CHARS, MAX_SKILL_NAME_CHARS,
 };
 use serde_json::{Value, json};
 
@@ -308,14 +308,49 @@ fn checkpoint_tool_definition() -> ToolDefinition {
     }
 }
 
-/// Returns the JSON Schema tool definitions for all 7 Project Memory MCP tools.
+fn promote_skill_from_playbook_tool_definition() -> ToolDefinition {
+    ToolDefinition {
+        name: "bridge_skill_promote_from_playbook".to_string(),
+        description: "Promote a same-project memory (typically a 'playbook' runbook) into a round-trip-safe `bridge-skill/v2` SKILL.md scaffold with extracted path/error/keyword/semantic triggers and deterministic starter should_fire + must_not_fire eval cases. When create_admin_skill=true (hub owner/admin only), also creates an enabled triggered project admin skill immediately. Annotates mutable hub memories with meta.promoted_skill_path (and meta.promoted_skill_id when created) plus a deduplicated rel='evidence' link.".to_string(),
+        input_schema: json!({
+            "type": "object",
+            "properties": {
+                "project": { "type": "string", "description": "Owning project slug (optional if inferable from the current dispatched run or call session; alias: project_slug)." },
+                "memory_id": { "type": "string", "description": "Source project memory ID (provide memory_id or slug)." },
+                "slug": { "type": "string", "description": "Source project memory slug (provide memory_id or slug)." },
+                "skill_name": { "type": "string", "maxLength": MAX_SKILL_NAME_CHARS, "description": "Optional skill name override (derived from memory slug/title when omitted)." },
+                "modes": {
+                    "type": "array",
+                    "items": skill_mode_schema(),
+                    "minItems": 1,
+                    "description": "Optional SkillMode overrides (build, review, plan, health_check); defaults to the memory's scope_modes or ['build']."
+                },
+                "extra_must_not_fire": {
+                    "type": "array",
+                    "items": { "type": "string", "maxLength": MAX_SKILL_EVAL_QUERY_CHARS },
+                    "maxItems": MAX_SKILL_EVAL_CASES,
+                    "description": "Optional extra negative eval queries that must not trigger the promoted skill."
+                },
+                "create_admin_skill": {
+                    "type": "boolean",
+                    "description": "When true, immediately creates an enabled triggered project admin skill in Bridge (hub owner/admin only; default false returns a SKILL.md scaffold only)."
+                }
+            },
+            "required": [],
+            "additionalProperties": false
+        }),
+    }
+}
+
+/// Returns the JSON Schema tool definitions for all 8 Project Memory & Playbook Promotion MCP tools.
 #[must_use]
 pub(crate) fn memory_tool_definitions() -> Vec<ToolDefinition> {
-    let mut defs = Vec::with_capacity(7);
+    let mut defs = Vec::with_capacity(8);
     defs.push(remember_tool_definition());
     defs.extend(read_tool_definitions());
     defs.push(update_tool_definition());
     defs.push(forget_tool_definition());
     defs.push(checkpoint_tool_definition());
+    defs.push(promote_skill_from_playbook_tool_definition());
     defs
 }

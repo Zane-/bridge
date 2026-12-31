@@ -205,10 +205,10 @@ test('isSkillEffectivelyEnabled and describeSkillDisabledState separate hub-wide
 // Source / activation metadata
 // ---------------------------------------------------------------------------
 
-test('source metadata labels: Hub Global / Project / Repo', () => {
+test('source metadata labels: Hub Global / Project / Repo / Registry', () => {
   assert.deepEqual(
     SKILL_SOURCES.map((s) => formatSkillSourceMeta(s).label),
-    ['Hub Global', 'Project', 'Repo'],
+    ['Hub Global', 'Project', 'Repo', 'Registry'],
   );
   const hub = formatSkillSourceMeta('hub_global');
   assert.equal(hub.tone, 'success');
@@ -216,6 +216,7 @@ test('source metadata labels: Hub Global / Project / Repo', () => {
   assert.ok(hub.glyph.length > 0);
   assert.equal(formatSkillSourceMeta('repo').icon, 'code-branch');
   assert.equal(formatSkillSourceMeta('admin').icon, 'shield');
+  assert.equal(formatSkillSourceMeta('external_registry').icon, 'layers');
 });
 
 test('activation metadata labels: Always / Triggered / Manual', () => {
@@ -568,7 +569,7 @@ test('filterSkills / counts by source and activation', () => {
     normalizeProjectSkill(v2Skill({ id: '3' })),
     normalizeProjectSkill(v2Skill({ id: '4', source: 'repo', activation: { mode: 'manual' } })),
   ];
-  assert.deepEqual(countSkillsBySource(skills), { hub_global: 1, admin: 1, repo: 2 });
+  assert.deepEqual(countSkillsBySource(skills), { hub_global: 1, admin: 1, repo: 2, external_registry: 0 });
   assert.deepEqual(countSkillsByActivation(skills), { always: 2, triggered: 1, manual: 1 });
   assert.deepEqual(filterSkills(skills, { source: 'repo', activation: 'all' }).map((s) => s.id), ['2', '4']);
   assert.deepEqual(filterSkills(skills, { source: 'all', activation: 'triggered' }).map((s) => s.id), ['3']);

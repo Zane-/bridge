@@ -42,6 +42,11 @@ import {
   rankPinnedEvictionCandidates,
   slugifyMemoryText,
 } from '@/lib/project-memory';
+import {
+  canPromoteMemoryToSkill,
+  getPromotedSkillMeta,
+  suggestSkillNameFromPlaybook,
+} from '@/lib/skill-evals';
 import { useBridgeStore } from '@/state/bridge-store';
 import { MIN_TOUCH_TARGET, radius, spacing, typography, useAppTheme } from '@/theme';
 import type {
@@ -52,6 +57,7 @@ import type {
   PinnedBudgetResolutionAction,
   ProjectMemory,
   ProjectMemorySettings,
+  PromotePlaybookToSkillResponse,
   SkillMode,
 } from '@/types/bridge';
 
@@ -2407,6 +2413,403 @@ export function MemoryPinnedOverflowModal({
                   </View>
                 </View>
               </>
+            ) : null}
+          </ScrollView>
+        </View>
+      </KeyboardAvoidingView>
+    </Modal>
+  );
+}
+
+function isModalAbortError(err: unknown): boolean {
+  return err instanceof Error && (err.name === 'AbortError' || /aborted/i.test(err.message));
+}
+
+export function PromotePlaybookModal({
+  visible,
+  projectSlug,
+  memory,
+  onClose,
+  onPromoted,
+}: {
+  visible: boolean;
+  projectSlug: string;
+  memory: ProjectMemory | null;
+  onClose: () => void;
+  onPromoted?: () => void;
+}) {
+  const { colors } = useAppTheme();
+  const { api, caller, bumpMemoryRevision, copyText, showToast } = useBridgeStore();
+  const shell = modalShellStyles(colors);
+  const canPromote = canPromoteMemoryToSkill(memory, caller);
+  const promotedMeta = getPromotedSkillMeta(memory);
+
+  const [skillName, setSkillName] = useState('');
+  const [loadingPreview, setLoadingPreview] = useState(false);
+  const [creating, setCreating] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+  const [preview, setPreview] = useState<PromotePlaybookToSkillResponse | null>(null);
+
+  const reqSeqRef = useRef(0);
+  const abortRef = useRef<AbortController | null>(null);
+  const activeProjectSlugRef = useRef(projectSlug);
+  activeProjectSlugRef.current = projectSlug;
+  const activeMemoryIdRef = useRef(memory?.id ?? null);
+  activeMemoryIdRef.current = memory?.id ?? null;
+
+  const cancelInFlight = useCallback(() => {
+    reqSeqRef.current += 1;
+    abortRef.current?.abort();
+    abortRef.current = null;
+    setLoadingPreview(false);
+    setCreating(false);
+  }, []);
+
+  const fetchPreview = useCallback(
+    async (nameOverride?: string) => {
+      const target = memory;
+      const requestSlug = projectSlug;
+      if (!target || !requestSlug.trim()) return;
+      abortRef.current?.abort();
+      const controller = new AbortController();
+      abortRef.current = controller;
+      const seq = reqSeqRef.current + 1;
+      reqSeqRef.current = seq;
+      const targetId = target.id;
+      const isCurrent = () =>
+        reqSeqRef.current === seq &&
+        activeProjectSlugRef.current === requestSlug &&
+        activeMemoryIdRef.current === targetId &&
+        !controller.signal.aborted;
+
+      const trimmedName = (nameOverride ?? skillName).trim();
+      setLoadingPreview(true);
+      setError(null);
+      try {
+        const res = await api.promotePlaybookToSkill(
+          requestSlug,
+          targetId,
+          {
+            mode: 'preview',
+            ...(trimmedName ? { skill_name: trimmedName } : {}),
+          },
+          { signal: controller.signal },
+        );
+        if (!isCurrent()) return;
+        setPreview(res);
+      } catch (err) {
+        if (!isCurrent() || isModalAbortError(err)) return;
+        setError(err instanceof Error ? err.message : 'Failed to generate skill preview');
+      } finally {
+        if (reqSeqRef.current === seq) {
+          if (abortRef.current === controller) abortRef.current = null;
+          if (activeProjectSlugRef.current === requestSlug && activeMemoryIdRef.current === targetId) {
+            setLoadingPreview(false);
+          }
+        }
+      }
+    },
+    [api, memory, projectSlug, skillName],
+  );
+
+  useEffect(() => {
+    cancelInFlight();
+    setPreview(null);
+    setError(null);
+    const suggested = suggestSkillNameFromPlaybook(memory);
+    setSkillName(suggested);
+  }, [projectSlug, memory?.id, cancelInFlight]);
+
+  useEffect(() => {
+    if (!visible || !memory) {
+      cancelInFlight();
+      return;
+    }
+    const suggested = suggestSkillNameFromPlaybook(memory);
+    void fetchPreview(suggested);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [visible, memory?.id, projectSlug]);
+
+  useEffect(() => () => abortRef.current?.abort(), []);
+
+  const handleCreateSkill = async () => {
+    if (!memory || !canPromote || creating) return;
+    const requestSlug = projectSlug;
+    const targetId = memory.id;
+    if (Platform.OS !== 'web') void Haptics.selectionAsync().catch(() => {});
+    abortRef.current?.abort();
+    const controller = new AbortController();
+    abortRef.current = controller;
+    const seq = reqSeqRef.current + 1;
+    reqSeqRef.current = seq;
+    const isCurrent = () =>
+      reqSeqRef.current === seq &&
+      activeProjectSlugRef.current === requestSlug &&
+      activeMemoryIdRef.current === targetId &&
+      !controller.signal.aborted;
+
+    const trimmedName = skillName.trim();
+    setCreating(true);
+    setError(null);
+    try {
+      const res = await api.promotePlaybookToSkill(
+        requestSlug,
+        targetId,
+        {
+          mode: 'create_admin_skill',
+          ...(trimmedName ? { skill_name: trimmedName } : {}),
+        },
+        { signal: controller.signal },
+      );
+      if (!isCurrent()) return;
+      setPreview(res);
+      bumpMemoryRevision();
+      showToast(
+        `Activated triggered skill "${res.skill?.name || trimmedName || memory.title}" (${res.eval_count} starter evals)`,
+        'success',
+      );
+      onPromoted?.();
+      onClose();
+    } catch (err) {
+      if (!isCurrent() || isModalAbortError(err)) return;
+      setError(err instanceof Error ? err.message : 'Failed to create triggered skill');
+    } finally {
+      if (reqSeqRef.current === seq) {
+        if (abortRef.current === controller) abortRef.current = null;
+        if (activeProjectSlugRef.current === requestSlug && activeMemoryIdRef.current === targetId) {
+          setCreating(false);
+        }
+      }
+    }
+  };
+
+  return (
+    <Modal
+      visible={visible}
+      animationType="slide"
+      presentationStyle={Platform.OS === 'ios' ? 'pageSheet' : 'overFullScreen'}
+      transparent={Platform.OS !== 'ios'}
+      allowSwipeDismissal={Platform.OS === 'ios'}
+      onRequestClose={onClose}
+    >
+      <KeyboardAvoidingView behavior={Platform.OS === 'ios' ? 'padding' : undefined} style={shell.container}>
+        <View style={shell.card}>
+          <ModalHeader
+            title="Promote Playbook to Skill"
+            centerClearance={84}
+            right={
+              <Pressable
+                accessibilityRole="button"
+                accessibilityLabel="Close Promote Playbook modal"
+                onPress={onClose}
+                style={{ minHeight: MIN_TOUCH_TARGET, justifyContent: 'center', paddingLeft: spacing.sm }}
+              >
+                <Text style={[typography.subhead, { color: colors.accent, fontWeight: '600' }]}>Done</Text>
+              </Pressable>
+            }
+          />
+
+          <ScrollView contentContainerStyle={{ padding: spacing.lg, gap: spacing.md }} keyboardShouldPersistTaps="handled">
+            <Text style={[typography.caption, { color: colors.textMuted, lineHeight: 17 }]}>
+              Converts this playbook memory into a <Text style={typography.mono}>bridge-skill/v2</Text> triggered skill
+              with extracted YAML triggers and starter evals. Copy the Markdown to open a PR, or activate it right now as
+              a project skill.
+            </Text>
+
+            {memory ? (
+              <View
+                style={{
+                  padding: spacing.sm + 2,
+                  borderRadius: radius.md,
+                  borderWidth: 1,
+                  borderColor: colors.border,
+                  backgroundColor: colors.canvas,
+                  gap: 6,
+                }}
+              >
+                <View style={{ flexDirection: 'row', alignItems: 'center', flexWrap: 'wrap', gap: 6 }}>
+                  <Text style={[typography.subhead, { color: colors.text, fontWeight: '700' }]}>
+                    {memory.title}
+                  </Text>
+                  <Badge label="Playbook" tone="accent" icon="file" />
+                  {promotedMeta.promoted ? (
+                    <Badge label="Already Promoted" tone="success" icon="sparkles" />
+                  ) : null}
+                </View>
+                {promotedMeta.skillPath ? (
+                  <Text selectable style={[typography.mono, { color: colors.textMuted, fontSize: 11.5 }]}>
+                    {promotedMeta.skillPath}
+                  </Text>
+                ) : null}
+              </View>
+            ) : null}
+
+            <View style={{ gap: 6 }}>
+              <Text style={[typography.caption, { color: colors.textMuted, fontWeight: '700' }]}>
+                SKILL NAME (OPTIONAL)
+              </Text>
+              <View style={{ flexDirection: 'row', alignItems: 'center', gap: spacing.xs }}>
+                <BridgeTextInput
+                  value={skillName}
+                  onChangeText={setSkillName}
+                  placeholder="e.g. sqlite-busy-recovery"
+                  placeholderTextColor={colors.textMuted}
+                  autoCapitalize="none"
+                  autoCorrect={false}
+                  style={[
+                    typography.mono,
+                    {
+                      flex: 1,
+                      minWidth: 0,
+                      paddingHorizontal: spacing.md,
+                      paddingVertical: spacing.sm,
+                      borderRadius: radius.sm,
+                      borderWidth: 1,
+                      borderColor: colors.border,
+                      backgroundColor: colors.canvas,
+                      color: colors.text,
+                      fontSize: 13,
+                    },
+                  ]}
+                />
+                <Pressable
+                  accessibilityRole="button"
+                  accessibilityLabel="Refresh skill preview"
+                  disabled={loadingPreview || creating}
+                  onPress={() => void fetchPreview()}
+                  style={({ pressed }) => ({
+                    minHeight: 38,
+                    paddingHorizontal: spacing.sm + 4,
+                    borderRadius: radius.sm,
+                    flexDirection: 'row',
+                    alignItems: 'center',
+                    gap: 5,
+                    borderWidth: 1,
+                    borderColor: colors.border,
+                    backgroundColor: colors.canvas,
+                    opacity: loadingPreview || creating ? 0.5 : pressed ? 0.8 : 1,
+                  })}
+                >
+                  {loadingPreview ? (
+                    <BridgeLoader size="xs" color={colors.accent} accessibilityLabel="Refreshing preview" />
+                  ) : (
+                    <Icon name="refresh" size={13} color={colors.textSecondary} />
+                  )}
+                  <Text style={[typography.caption, { color: colors.textSecondary, fontWeight: '600' }]}>
+                    Preview
+                  </Text>
+                </Pressable>
+              </View>
+            </View>
+
+            {error ? (
+              <View
+                style={{
+                  flexDirection: 'row',
+                  alignItems: 'flex-start',
+                  gap: spacing.xs,
+                  padding: spacing.md,
+                  borderRadius: radius.md,
+                  backgroundColor: colors.dangerSoft,
+                  borderWidth: 1,
+                  borderColor: colors.dangerBorder,
+                }}
+              >
+                <Icon name="alert" size={15} color={colors.danger} />
+                <Text style={[typography.caption, { color: colors.danger, flex: 1, lineHeight: 17 }]}>
+                  {error}
+                </Text>
+              </View>
+            ) : null}
+
+            {loadingPreview && !preview ? (
+              <View style={{ paddingVertical: spacing.xl, alignItems: 'center' }}>
+                <BridgeLoader size="md" framed label="Generating SKILL.md v2 preview…" />
+              </View>
+            ) : null}
+
+            {preview ? (
+              <View style={{ gap: spacing.sm }}>
+                <View style={{ flexDirection: 'row', flexWrap: 'wrap', gap: 6 }}>
+                  <Badge label={preview.suggested_repo_path} tone="neutral" icon="file" mono />
+                  <Badge
+                    label={`${preview.eval_count} starter ${preview.eval_count === 1 ? 'eval' : 'evals'}`}
+                    tone={preview.eval_count > 0 ? 'success' : 'muted'}
+                    icon="check-circle"
+                  />
+                </View>
+
+                <View
+                  style={{
+                    padding: spacing.sm + 2,
+                    borderRadius: radius.sm,
+                    backgroundColor: colors.codeBg,
+                    borderWidth: 1,
+                    borderColor: colors.borderSubtle,
+                  }}
+                >
+                  <Text selectable style={[typography.mono, { color: colors.text, fontSize: 11.5, lineHeight: 17 }]}>
+                    {preview.markdown}
+                  </Text>
+                </View>
+
+                <View style={{ flexDirection: 'row', flexWrap: 'wrap', gap: spacing.xs }}>
+                  <Pressable
+                    accessibilityRole="button"
+                    accessibilityLabel="Copy generated SKILL.md Markdown"
+                    onPress={() => void copyText(preview.markdown, 'Copied SKILL.md')}
+                    style={({ pressed }) => ({
+                      flex: 1,
+                      minWidth: 140,
+                      minHeight: 40,
+                      paddingHorizontal: spacing.md,
+                      borderRadius: radius.sm,
+                      flexDirection: 'row',
+                      alignItems: 'center',
+                      justifyContent: 'center',
+                      gap: 6,
+                      borderWidth: 1,
+                      borderColor: colors.border,
+                      backgroundColor: colors.canvas,
+                      opacity: pressed ? 0.8 : 1,
+                    })}
+                  >
+                    <Icon name="copy" size={13} color={colors.textSecondary} />
+                    <Text style={[typography.caption, { color: colors.text, fontWeight: '600' }]}>
+                      Copy SKILL.md
+                    </Text>
+                  </Pressable>
+
+                  <Pressable
+                    accessibilityRole="button"
+                    accessibilityLabel="Create triggered skill from playbook"
+                    disabled={!canPromote || creating || loadingPreview}
+                    onPress={() => void handleCreateSkill()}
+                    style={({ pressed }) => ({
+                      flex: 1,
+                      minWidth: 175,
+                      minHeight: 40,
+                      paddingHorizontal: spacing.md,
+                      borderRadius: radius.sm,
+                      flexDirection: 'row',
+                      alignItems: 'center',
+                      justifyContent: 'center',
+                      gap: 6,
+                      backgroundColor: colors.accent,
+                      opacity: !canPromote || creating || loadingPreview ? 0.5 : pressed ? 0.82 : 1,
+                    })}
+                  >
+                    {creating ? (
+                      <BridgeLoader size="xs" color={colors.onAccent} accessibilityLabel="Creating triggered skill" />
+                    ) : (
+                      <Icon name="sparkles" size={14} color={colors.onAccent} />
+                    )}
+                    <Text style={[typography.caption, { color: colors.onAccent, fontWeight: '700' }]}>
+                      {creating ? 'Creating…' : 'Create Triggered Skill'}
+                    </Text>
+                  </Pressable>
+                </View>
+              </View>
             ) : null}
           </ScrollView>
         </View>

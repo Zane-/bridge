@@ -1,4 +1,4 @@
-//! Strict JSON Schema definitions for all 70 Bridge MCP tools.
+//! Strict JSON Schema definitions for all 71 Bridge MCP tools.
 
 use bridge_core::{
     DEFAULT_SUBAGENT_WAIT_TIMEOUT_SECS, MAX_FINDING_NOTE_CHARS, MAX_MODEL_ID_CHARS,
@@ -1148,10 +1148,10 @@ fn orchestrator_subagent_tool_definitions() -> Vec<ToolDefinition> {
     ]
 }
 
-/// Returns the complete deterministic list of all 70 Bridge MCP tool definitions.
+/// Returns the complete deterministic list of all 71 Bridge MCP tool definitions.
 #[must_use]
 pub fn tool_definitions() -> Vec<ToolDefinition> {
-    let mut defs = Vec::with_capacity(70);
+    let mut defs = Vec::with_capacity(71);
     defs.extend(agent_and_project_tool_definitions());
     defs.extend(item_tool_definitions());
     let mut review_locks = review_and_lock_tool_definitions();

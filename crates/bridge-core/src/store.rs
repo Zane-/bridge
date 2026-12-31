@@ -2947,6 +2947,77 @@ pub trait BridgeStore: Send + Sync {
         Ok(false)
     }
 
+    // --- External pinned-git skill registries ---
+
+    /// Lists external skill registries.
+    ///
+    /// - `Some(slug), false`: project-scoped registries for `slug` only.
+    /// - `Some(slug), true`: project-scoped registries for `slug` plus Hub-global registries.
+    /// - `None, true`: Hub-global registries only.
+    /// - `None, false`: empty list.
+    async fn list_skill_registries(
+        &self,
+        project_slug: Option<&str>,
+        include_global: bool,
+    ) -> BridgeResult<Vec<crate::ExternalSkillRegistry>> {
+        let _ = (project_slug, include_global);
+        Ok(Vec::new())
+    }
+
+    /// Fetches a single external skill registry by ID.
+    async fn get_skill_registry(
+        &self,
+        id: &str,
+    ) -> BridgeResult<Option<crate::ExternalSkillRegistry>> {
+        let _ = id;
+        Ok(None)
+    }
+
+    /// Creates a new Hub-global (`project_slug = None`) or project-scoped (`Some(slug)`)
+    /// pinned external skill registry.
+    async fn create_skill_registry(
+        &self,
+        input: crate::CreateExternalSkillRegistry,
+    ) -> BridgeResult<crate::ExternalSkillRegistry> {
+        let _ = input;
+        Err(crate::BridgeError::Storage(
+            "create_skill_registry is not implemented for this store".to_string(),
+        ))
+    }
+
+    /// Updates an existing external skill registry (supports tri-state `subdir` clearing).
+    async fn update_skill_registry(
+        &self,
+        id: &str,
+        patch: crate::UpdateExternalSkillRegistry,
+    ) -> BridgeResult<crate::ExternalSkillRegistry> {
+        let _ = (id, patch);
+        Err(crate::BridgeError::Storage(
+            "update_skill_registry is not implemented for this store".to_string(),
+        ))
+    }
+
+    /// Records the outcome of a registry sync attempt (`synced_at`, `skill_count`, and optional
+    /// redacted `sync_error`).
+    async fn record_skill_registry_sync(
+        &self,
+        id: &str,
+        synced_at: &str,
+        skill_count: usize,
+        sync_error: Option<&str>,
+    ) -> BridgeResult<crate::ExternalSkillRegistry> {
+        let _ = (id, synced_at, skill_count, sync_error);
+        Err(crate::BridgeError::Storage(
+            "record_skill_registry_sync is not implemented for this store".to_string(),
+        ))
+    }
+
+    /// Deletes an external skill registry by ID; returns `true` when a row was removed.
+    async fn delete_skill_registry(&self, id: &str) -> BridgeResult<bool> {
+        let _ = id;
+        Ok(false)
+    }
+
     // --- Goals, many-to-many links, and append-only evidence ---
 
     /// Lists goals for a project (optionally filtered by status), including links and progress.

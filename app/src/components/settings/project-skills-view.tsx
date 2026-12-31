@@ -33,7 +33,9 @@ import type { Project, ProjectSkill, ProjectSkillsResponse, SkillMode, SkillSour
 
 import { ProjectSkillCard } from './project-skills-card';
 import { ProjectSkillEditor } from './project-skills-editor';
+import { SkillEvalModal } from './project-skills-eval-modal';
 import { SkillActionButton, SkillChoicePill } from './project-skills-primitives';
+import { SkillRegistriesModal } from './project-skills-registries-modal';
 import { SkillTriggerTestModal } from './project-skills-trigger-tester';
 import { SettingsSectionCard } from './settings-primitives';
 
@@ -43,7 +45,7 @@ export function formatSkillModeLabel(mode: SkillMode): string {
 
 const DEFAULT_FILTER: SkillFilterState = { source: 'all', activation: 'all' };
 
-const SECTION_ORDER: SkillSource[] = ['admin', 'repo', 'hub_global'];
+const SECTION_ORDER: SkillSource[] = ['admin', 'repo', 'hub_global', 'external_registry'];
 
 function sectionTitle(source: SkillSource, count: number): string {
   switch (source) {
@@ -51,6 +53,8 @@ function sectionTitle(source: SkillSource, count: number): string {
       return `Project Skills (${count})`;
     case 'repo':
       return `Default-Branch Repo Skills (${count})`;
+    case 'external_registry':
+      return `External Registry Skills (${count})`;
     case 'hub_global':
       return `Hub-Global Defaults (${count})`;
   }
@@ -81,6 +85,9 @@ export function ProjectSkillsView({ project, onBack }: { project: Project; onBac
   const [deletingId, setDeletingId] = useState<string | null>(null);
   const [expandedIds, setExpandedIds] = useState<Record<string, boolean>>({});
   const [testerOpen, setTesterOpen] = useState(false);
+  const [evalModalOpen, setEvalModalOpen] = useState(false);
+  const [evalTargetSkill, setEvalTargetSkill] = useState<ProjectSkill | null>(null);
+  const [registriesOpen, setRegistriesOpen] = useState(false);
   const [reindexing, setReindexing] = useState(false);
 
   const loadSeqRef = useRef(0);
@@ -124,6 +131,9 @@ export function ProjectSkillsView({ project, onBack }: { project: Project; onBac
     setWarningsOpen(false);
     setFilter(DEFAULT_FILTER);
     setTesterOpen(false);
+    setEvalModalOpen(false);
+    setEvalTargetSkill(null);
+    setRegistriesOpen(false);
     setReindexing(false);
     void loadSkills();
   }, [loadSkills]);
@@ -314,6 +324,11 @@ export function ProjectSkillsView({ project, onBack }: { project: Project; onBac
       deleting={deletingId === skill.id}
       onToggleExpanded={() => setExpandedIds((prev) => ({ ...prev, [skill.id]: !prev[skill.id] }))}
       onCopy={() => void copyText(skill.body, `Copied ${skill.name}`)}
+      onEval={() => {
+        triggerHaptic();
+        setEvalTargetSkill(skill);
+        setEvalModalOpen(true);
+      }}
       onEdit={() => openEditForm(skill)}
       onToggleEnabled={() => void handleToggleEnabled(skill)}
       onToggleOverride={() => void handleToggleOverride(skill)}
@@ -372,6 +387,25 @@ export function ProjectSkillsView({ project, onBack }: { project: Project; onBac
               setTesterOpen(true);
             }}
           />
+          <SkillActionButton
+            label="Run Evals"
+            icon="check-circle"
+            accessibilityLabel="Run deterministic skill evals"
+            onPress={() => {
+              triggerHaptic();
+              setEvalTargetSkill(null);
+              setEvalModalOpen(true);
+            }}
+          />
+          <SkillActionButton
+            label="Registries"
+            icon="layers"
+            accessibilityLabel="Manage external skill registries"
+            onPress={() => {
+              triggerHaptic();
+              setRegistriesOpen(true);
+            }}
+          />
           {isAdmin ? (
             <SkillActionButton
               label={reindexing ? 'Re-indexing…' : 'Re-index'}
@@ -406,8 +440,8 @@ export function ProjectSkillsView({ project, onBack }: { project: Project; onBac
         </View>
         <Text style={[typography.caption, { color: colors.textMuted, lineHeight: 17 }]}>
           {isAdmin
-            ? 'Trusted SKILL.md playbooks merged from Hub-global defaults, default-branch repo skills, and project skills. Always skills inject on matching modes; Triggered skills fire only on a path, keyword, error, or high-precision semantic match. Project skills override repo and Hub skills of the same name, and any Hub or repo skill can be disabled for this project.'
-            : 'Read-only view — sign in as an admin to add, edit, or override skills. Trusted playbooks load from Hub defaults, the default branch, and admin settings.'}
+            ? 'Trusted SKILL.md playbooks merged from pinned external registries, Hub-global defaults, default-branch repo skills, and project skills. Always skills inject on matching modes; Triggered skills fire only on a path, keyword, error, or high-precision semantic match. Precedence: project > repo > Hub global > external registry, and any inherited skill can be disabled for this project.'
+            : 'Read-only view — sign in as an admin to add, edit, or override skills. Trusted playbooks load from pinned external registries, Hub defaults, the default branch, and admin settings (precedence: project > repo > Hub global > external registry).'}
         </Text>
         {data ? (
           <View style={{ flexDirection: 'row', flexWrap: 'wrap', gap: spacing.xs }}>
@@ -417,6 +451,11 @@ export function ProjectSkillsView({ project, onBack }: { project: Project; onBac
               label={`${sourceCounts.hub_global} hub global`}
               tone={sourceCounts.hub_global > 0 ? 'success' : 'muted'}
               icon="broadcast"
+            />
+            <Badge
+              label={`${sourceCounts.external_registry} registry`}
+              tone={sourceCounts.external_registry > 0 ? 'neutral' : 'muted'}
+              icon="layers"
             />
             <Badge
               label={`${activationCounts.triggered} triggered`}
@@ -607,6 +646,22 @@ export function ProjectSkillsView({ project, onBack }: { project: Project; onBac
       )}
 
       <SkillTriggerTestModal visible={testerOpen} projectSlug={project.slug} onClose={() => setTesterOpen(false)} />
+      <SkillEvalModal
+        visible={evalModalOpen}
+        projectSlug={project.slug}
+        targetSkill={evalTargetSkill}
+        onClose={() => {
+          setEvalModalOpen(false);
+          setEvalTargetSkill(null);
+        }}
+      />
+      <SkillRegistriesModal
+        visible={registriesOpen}
+        projectSlug={project.slug}
+        projectName={project.name}
+        onClose={() => setRegistriesOpen(false)}
+        onChanged={() => void loadSkills()}
+      />
     </View>
   );
 }

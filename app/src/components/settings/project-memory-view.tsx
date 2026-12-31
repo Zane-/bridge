@@ -39,6 +39,7 @@ import {
   normalizeProjectMemoriesResponse,
   type MemoryFilterMode,
 } from '@/lib/project-memory';
+import { canPromoteMemoryToSkill, getPromotedSkillMeta } from '@/lib/skill-evals';
 import { useBridgeStore } from '@/state/bridge-store';
 import { MIN_TOUCH_TARGET, radius, spacing, typography, useAppTheme } from '@/theme';
 import type {
@@ -55,6 +56,7 @@ import {
   MemoryRecallTestModal,
   MemorySettingsModal,
   MemoryTransferModal,
+  PromotePlaybookModal,
 } from './project-memory-modals';
 import { SettingsSectionCard } from './settings-primitives';
 
@@ -90,6 +92,7 @@ export function ProjectMemoryView({
   const [settingsOpen, setSettingsOpen] = useState(false);
   const [transferOpen, setTransferOpen] = useState(false);
   const [overflowTarget, setOverflowTarget] = useState<ProjectMemory | null>(null);
+  const [promoteTarget, setPromoteTarget] = useState<ProjectMemory | null>(null);
 
   const [reindexing, setReindexing] = useState(false);
   const [mutatingId, setMutatingId] = useState<string | null>(null);
@@ -145,6 +148,7 @@ export function ProjectMemoryView({
     setSettingsOpen(false);
     setTransferOpen(false);
     setOverflowTarget(null);
+    setPromoteTarget(null);
   }, [project.slug]);
 
   useEffect(() => {
@@ -1366,6 +1370,8 @@ export function ProjectMemoryView({
                   formatRelativeTime,
                 );
                 const itemTokens = estimateMemoryItemTokens(mem);
+                const promotedMeta = getPromotedSkillMeta(mem);
+                const canPromote = canPromoteMemoryToSkill(mem, caller);
 
                 return (
                   <Pressable
@@ -1427,6 +1433,9 @@ export function ProjectMemoryView({
                             tone={reviewMeta.tone}
                             icon={reviewMeta.icon}
                           />
+                        ) : null}
+                        {promotedMeta.promoted ? (
+                          <Badge label="Promoted" tone="success" icon="sparkles" />
                         ) : null}
                       </View>
                       <Icon name="chevron-right" size={15} color={colors.textMuted} />
@@ -1519,7 +1528,54 @@ export function ProjectMemoryView({
                         ) : null}
                       </View>
 
-                      {canSwitchMemoryRecall(caller, mem) ? (
+                      <View style={{ flexDirection: 'row', alignItems: 'center', flexWrap: 'wrap', gap: 6 }}>
+                        {canPromote ? (
+                          <Pressable
+                            accessibilityRole="button"
+                            accessibilityLabel={
+                              promotedMeta.promoted
+                                ? `Re-preview promoted skill for ${mem.title}`
+                                : `Promote ${mem.title} to skill`
+                            }
+                            onPress={(e) => {
+                              e.stopPropagation?.();
+                              triggerHaptic();
+                              setPromoteTarget(mem);
+                            }}
+                            style={({ pressed }) => ({
+                              flexDirection: 'row',
+                              alignItems: 'center',
+                              gap: 4,
+                              paddingHorizontal: 8,
+                              paddingVertical: 4,
+                              borderRadius: radius.sm,
+                              borderWidth: 1,
+                              borderColor: promotedMeta.promoted ? colors.successBorder : colors.accentBorder,
+                              backgroundColor: promotedMeta.promoted ? colors.successSoft : colors.accentSoft,
+                              opacity: pressed ? 0.78 : 1,
+                            })}
+                          >
+                            <Icon
+                              name="sparkles"
+                              size={11}
+                              color={promotedMeta.promoted ? colors.success : colors.accent}
+                            />
+                            <Text
+                              style={[
+                                typography.caption,
+                                {
+                                  fontSize: 11,
+                                  color: promotedMeta.promoted ? colors.success : colors.accent,
+                                  fontWeight: '700',
+                                },
+                              ]}
+                            >
+                              {promotedMeta.promoted ? 'Promoted · Preview' : 'Promote to Skill'}
+                            </Text>
+                          </Pressable>
+                        ) : null}
+
+                        {canSwitchMemoryRecall(caller, mem) ? (
                         <View style={{ flexDirection: 'row', alignItems: 'center', flexWrap: 'wrap', gap: 4 }}>
                           {MEMORY_RECALL_MODES.map((targetMode) => {
                             const active = mem.recall === targetMode;
@@ -1569,6 +1625,7 @@ export function ProjectMemoryView({
                       ) : (
                         <Badge label={modeMeta.label} tone={modeMeta.tone} icon={modeMeta.icon} />
                       )}
+                      </View>
                     </View>
                   </Pressable>
                 );
@@ -1625,6 +1682,15 @@ export function ProjectMemoryView({
         pinnedTokenBudget={budgetMetrics.tokenBudget}
         onClose={() => setOverflowTarget(null)}
         onResolved={() => void loadMemories(true)}
+      />
+
+      {/* Playbook -> Skill + Eval Promotion Modal */}
+      <PromotePlaybookModal
+        visible={promoteTarget !== null}
+        projectSlug={project.slug}
+        memory={promoteTarget}
+        onClose={() => setPromoteTarget(null)}
+        onPromoted={() => void loadMemories(true)}
       />
     </View>
   );

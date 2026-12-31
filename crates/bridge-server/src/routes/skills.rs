@@ -22,9 +22,12 @@ use axum::extract::{Extension, Path, State};
 use axum::http::StatusCode;
 use axum::routing::{get, patch, post};
 use bridge_core::{
-    CreateProjectSkill, HUB_GLOBAL_SKILL_SCOPE, ProjectSkill, ProjectSkillOverride,
-    ProjectSkillsResponse, SkillSource, SkillTriggerTestRequest, SkillTriggerTestResponse,
-    UpdateProjectSkill, UpsertProjectSkillOverride,
+    AgentRole, BridgeError, CreateExternalSkillRegistry, CreateProjectSkill, ExternalSkillRegistry,
+    HUB_GLOBAL_SKILL_SCOPE, MemberRole, ProjectSkill, ProjectSkillEvalReport,
+    ProjectSkillEvalRequest, ProjectSkillOverride, ProjectSkillsResponse, SkillRegistrySyncOutcome,
+    SkillSource, SkillTriggerTestRequest, SkillTriggerTestResponse, UpdateExternalSkillRegistry,
+    UpdateProjectSkill, UpsertProjectSkillOverride, is_local_file_repo_url,
+    validate_registry_repo_url,
 };
 use bridge_mcp::McpCaller;
 use serde::{Deserialize, Serialize};
@@ -33,7 +36,7 @@ use serde_json::{Value, json};
 use crate::auth::require_admin;
 use crate::error::{ApiError, ApiResult};
 use crate::routes::extract_caller;
-use crate::skill_engine::SkillReindexSummary;
+use crate::skill_engine::{SkillEvalRunner, SkillReindexSummary};
 use crate::state::AppState;
 
 pub fn routes() -> Router<AppState> {
@@ -59,8 +62,28 @@ pub fn routes() -> Router<AppState> {
             post(test_skill_triggers),
         )
         .route(
+            "/api/projects/{slug}/skills/eval",
+            post(eval_project_skills),
+        )
+        .route(
             "/api/projects/{slug}/skills/reindex",
             post(reindex_project_skills),
+        )
+        .route(
+            "/api/skills/registries/global",
+            get(list_global_skill_registries).post(create_global_skill_registry),
+        )
+        .route(
+            "/api/projects/{slug}/skills/registries",
+            get(list_project_skill_registries).post(create_project_skill_registry),
+        )
+        .route(
+            "/api/skills/registries/{id}",
+            patch(update_skill_registry).delete(delete_skill_registry),
+        )
+        .route(
+            "/api/skills/registries/{id}/sync",
+            post(sync_skill_registry),
         )
 }
 
@@ -69,6 +92,57 @@ pub fn routes() -> Router<AppState> {
 pub struct GlobalSkillsResponse {
     /// Hub-global default skills.
     pub skills: Vec<ProjectSkill>,
+}
+
+/// Response for `GET /api/skills/registries/global` and
+/// `GET /api/projects/{slug}/skills/registries`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ExternalSkillRegistriesResponse {
+    /// Pinned external skill registries in scope.
+    pub registries: Vec<ExternalSkillRegistry>,
+}
+
+const fn default_true() -> bool {
+    true
+}
+
+/// Request body for creating a Hub-global or project-scoped external skill registry.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CreateSkillRegistryBody {
+    /// Human-readable registry name.
+    pub name: String,
+    /// Validated git repository URL.
+    pub repo_url: String,
+    /// Strict 40-character hexadecimal commit SHA.
+    pub pinned_commit_sha: String,
+    /// Optional safe relative subdirectory.
+    #[serde(default)]
+    pub subdir: Option<String>,
+    /// Whether the registry starts enabled (defaults to `true`).
+    #[serde(default = "default_true")]
+    pub enabled: bool,
+}
+
+const fn is_hub_owner_admin(caller: &McpCaller) -> bool {
+    matches!(caller.role, AgentRole::Admin) && caller.member.is_none() && caller.held_to.is_none()
+}
+
+fn require_hub_owner_admin(caller: &McpCaller) -> ApiResult<()> {
+    if is_hub_owner_admin(caller) {
+        Ok(())
+    } else {
+        Err(ApiError(BridgeError::Forbidden))
+    }
+}
+
+fn enforce_registry_url_policy(state: &AppState, raw_url: &str) -> ApiResult<()> {
+    let validated = validate_registry_repo_url(raw_url)?;
+    if !state.skill_engine.allow_local_file_registry_urls() && is_local_file_repo_url(&validated) {
+        return Err(ApiError::bad_request(
+            "local file:// external skill registry URLs are disabled by Hub security policy",
+        ));
+    }
+    Ok(())
 }
 
 /// Body for `PATCH /api/projects/{slug}/skills/{skill_id}/override`.
@@ -214,11 +288,15 @@ async fn override_project_skill(
         .load_effective_skills(&clean_slug, false)
         .await?;
     let overridable = effective.skills.iter().any(|s| {
-        s.id == clean_id && matches!(s.source, SkillSource::HubGlobal | SkillSource::Repo)
+        s.id == clean_id
+            && matches!(
+                s.source,
+                SkillSource::HubGlobal | SkillSource::Repo | SkillSource::ExternalRegistry
+            )
     });
     if !overridable {
         return Err(ApiError::not_found(format!(
-            "Hub-global or repo skill '{clean_id}' for project '{clean_slug}'"
+            "Hub-global, repo, or external registry skill '{clean_id}' for project '{clean_slug}'"
         )));
     }
     let saved = state
@@ -259,4 +337,170 @@ async fn reindex_project_skills(
         .reindex_project_skills(&clean_slug)
         .await?;
     Ok(Json(summary))
+}
+
+async fn eval_project_skills(
+    State(state): State<AppState>,
+    caller_ext: Option<Extension<McpCaller>>,
+    Path(slug): Path<String>,
+    Json(body): Json<ProjectSkillEvalRequest>,
+) -> ApiResult<Json<ProjectSkillEvalReport>> {
+    let caller = extract_caller(caller_ext)?;
+    let clean_slug = require_project(&state, &slug).await?;
+    if !caller.reach(MemberRole::Viewer).includes(&clean_slug) {
+        return Err(ApiError(BridgeError::Forbidden));
+    }
+    let runner = SkillEvalRunner::new(std::sync::Arc::clone(&state.skill_engine));
+    let report = runner.evaluate_project_skills(&clean_slug, &body).await?;
+    Ok(Json(report))
+}
+
+async fn list_global_skill_registries(
+    State(state): State<AppState>,
+    caller_ext: Option<Extension<McpCaller>>,
+) -> ApiResult<Json<ExternalSkillRegistriesResponse>> {
+    let _caller = extract_caller(caller_ext)?;
+    let registries = state.store.list_skill_registries(None, true).await?;
+    Ok(Json(ExternalSkillRegistriesResponse { registries }))
+}
+
+async fn create_global_skill_registry(
+    State(state): State<AppState>,
+    caller_ext: Option<Extension<McpCaller>>,
+    Json(body): Json<CreateSkillRegistryBody>,
+) -> ApiResult<(StatusCode, Json<ExternalSkillRegistry>)> {
+    let caller = extract_caller(caller_ext)?;
+    require_hub_owner_admin(&caller)?;
+    enforce_registry_url_policy(&state, &body.repo_url)?;
+    let created = state
+        .store
+        .create_skill_registry(CreateExternalSkillRegistry {
+            project_slug: None,
+            name: body.name,
+            repo_url: body.repo_url,
+            pinned_commit_sha: body.pinned_commit_sha,
+            subdir: body.subdir,
+            enabled: body.enabled,
+            created_by: Some(caller.agent_id),
+        })
+        .await?;
+    Ok((StatusCode::CREATED, Json(created)))
+}
+
+async fn list_project_skill_registries(
+    State(state): State<AppState>,
+    caller_ext: Option<Extension<McpCaller>>,
+    Path(slug): Path<String>,
+) -> ApiResult<Json<ExternalSkillRegistriesResponse>> {
+    let caller = extract_caller(caller_ext)?;
+    let clean_slug = require_project(&state, &slug).await?;
+    if !caller.reach(MemberRole::Viewer).includes(&clean_slug) {
+        return Err(ApiError(BridgeError::Forbidden));
+    }
+    let registries = state
+        .store
+        .list_skill_registries(Some(&clean_slug), true)
+        .await?;
+    Ok(Json(ExternalSkillRegistriesResponse { registries }))
+}
+
+async fn create_project_skill_registry(
+    State(state): State<AppState>,
+    caller_ext: Option<Extension<McpCaller>>,
+    Path(slug): Path<String>,
+    Json(body): Json<CreateSkillRegistryBody>,
+) -> ApiResult<(StatusCode, Json<ExternalSkillRegistry>)> {
+    let caller = extract_caller(caller_ext)?;
+    require_hub_owner_admin(&caller)?;
+    let clean_slug = require_project(&state, &slug).await?;
+    enforce_registry_url_policy(&state, &body.repo_url)?;
+    let created = state
+        .store
+        .create_skill_registry(CreateExternalSkillRegistry {
+            project_slug: Some(clean_slug),
+            name: body.name,
+            repo_url: body.repo_url,
+            pinned_commit_sha: body.pinned_commit_sha,
+            subdir: body.subdir,
+            enabled: body.enabled,
+            created_by: Some(caller.agent_id),
+        })
+        .await?;
+    Ok((StatusCode::CREATED, Json(created)))
+}
+
+async fn update_skill_registry(
+    State(state): State<AppState>,
+    caller_ext: Option<Extension<McpCaller>>,
+    Path(id): Path<String>,
+    Json(body): Json<UpdateExternalSkillRegistry>,
+) -> ApiResult<Json<ExternalSkillRegistry>> {
+    let caller = extract_caller(caller_ext)?;
+    require_hub_owner_admin(&caller)?;
+    let clean_id = id.trim();
+    let before = state
+        .store
+        .get_skill_registry(clean_id)
+        .await?
+        .ok_or_else(|| ApiError::not_found(format!("skill registry '{clean_id}'")))?;
+    if let Some(ref repo_url) = body.repo_url {
+        enforce_registry_url_policy(&state, repo_url)?;
+    }
+    let updated = state.store.update_skill_registry(clean_id, body).await?;
+    let changed = before.repo_url != updated.repo_url
+        || before.pinned_commit_sha != updated.pinned_commit_sha
+        || before.subdir != updated.subdir
+        || before.enabled != updated.enabled;
+    if changed {
+        state.skill_engine.invalidate_registry_cache(&before).await;
+        state.skill_engine.invalidate_registry_cache(&updated).await;
+        let scope = (!updated.is_global)
+            .then_some(updated.project_slug.as_deref())
+            .flatten();
+        state.skill_engine.on_skill_mutated(scope);
+    }
+    Ok(Json(updated))
+}
+
+async fn delete_skill_registry(
+    State(state): State<AppState>,
+    caller_ext: Option<Extension<McpCaller>>,
+    Path(id): Path<String>,
+) -> ApiResult<Json<Value>> {
+    let caller = extract_caller(caller_ext)?;
+    require_hub_owner_admin(&caller)?;
+    let clean_id = id.trim();
+    let existing = state
+        .store
+        .get_skill_registry(clean_id)
+        .await?
+        .ok_or_else(|| ApiError::not_found(format!("skill registry '{clean_id}'")))?;
+    let deleted = state.store.delete_skill_registry(clean_id).await?;
+    if !deleted {
+        return Err(ApiError::not_found(format!("skill registry '{clean_id}'")));
+    }
+    state
+        .skill_engine
+        .invalidate_registry_cache(&existing)
+        .await;
+    state
+        .skill_engine
+        .remove_registry_mirror(&existing.id)
+        .await;
+    let scope = (!existing.is_global)
+        .then_some(existing.project_slug.as_deref())
+        .flatten();
+    state.skill_engine.on_skill_mutated(scope);
+    Ok(Json(json!({ "deleted": true })))
+}
+
+async fn sync_skill_registry(
+    State(state): State<AppState>,
+    caller_ext: Option<Extension<McpCaller>>,
+    Path(id): Path<String>,
+) -> ApiResult<Json<SkillRegistrySyncOutcome>> {
+    let caller = extract_caller(caller_ext)?;
+    require_hub_owner_admin(&caller)?;
+    let outcome = state.skill_engine.sync_registry(id.trim()).await?;
+    Ok(Json(outcome))
 }

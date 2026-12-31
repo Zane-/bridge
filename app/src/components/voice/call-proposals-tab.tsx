@@ -19,6 +19,8 @@ import { useVoiceStore } from '@/state/voice-store';
 import { radius, spacing, typography, useAppTheme } from '@/theme';
 import type { Call, CallProposal, ProposalKind } from '@/types/bridge';
 
+import { CallScreenshots, ScreenshotPicker } from './call-screenshots';
+
 type ProposalFilter = 'all' | 'open' | 'decided';
 
 const PROPOSAL_FILTERS: { key: ProposalFilter; label: string }[] = [
@@ -31,6 +33,7 @@ export interface ProposalDraftSeed {
   kind?: ProposalKind;
   title?: string;
   description?: string;
+  screenshots?: string[];
   nonce: number;
 }
 
@@ -97,9 +100,12 @@ export function CallProposalsTab({
   proposals,
   draftSeed,
   onClearDraftSeed,
+  sharedScreenshots,
 }: {
   call: Call;
   proposals: CallProposal[];
+  /** Attachment IDs a proposal in this call may carry. */
+  sharedScreenshots: string[];
   draftSeed?: ProposalDraftSeed | null;
   onClearDraftSeed?: () => void;
 }) {
@@ -119,12 +125,14 @@ export function CallProposalsTab({
   const [newKind, setNewKind] = useState<ProposalKind>('task');
   const [newTitle, setNewTitle] = useState('');
   const [newDescription, setNewDescription] = useState('');
+  const [newScreenshots, setNewScreenshots] = useState<string[]>([]);
 
   const [editingId, setEditingId] = useState<string | null>(null);
   const [editBaseVersion, setEditBaseVersion] = useState<number | null>(null);
   const [editKind, setEditKind] = useState<ProposalKind>('task');
   const [editTitle, setEditTitle] = useState('');
   const [editDescription, setEditDescription] = useState('');
+  const [editScreenshots, setEditScreenshots] = useState<string[]>([]);
 
   const [feedbackId, setFeedbackId] = useState<string | null>(null);
   const [feedbackBaseVersion, setFeedbackBaseVersion] = useState<number | null>(null);
@@ -144,6 +152,7 @@ export function CallProposalsTab({
     if (draftSeed.kind) setNewKind(draftSeed.kind);
     if (draftSeed.title !== undefined) setNewTitle(draftSeed.title);
     if (draftSeed.description !== undefined) setNewDescription(draftSeed.description);
+    setNewScreenshots(draftSeed.screenshots ?? []);
     setFormOpen(true);
     onClearDraftSeed?.();
   }, [draftSeed, onClearDraftSeed]);
@@ -182,9 +191,11 @@ export function CallProposalsTab({
         kind: newKind,
         title,
         description: newDescription.trim(),
+        screenshots: newScreenshots,
       });
       setNewTitle('');
       setNewDescription('');
+      setNewScreenshots([]);
       setNewKind('task');
       setFormOpen(false);
       showToast('Added proposal (v1)', 'success');
@@ -203,6 +214,7 @@ export function CallProposalsTab({
     setEditKind(proposal.kind);
     setEditTitle(proposal.title);
     setEditDescription(proposal.description);
+    setEditScreenshots(proposal.screenshots ?? []);
   };
 
   const closeEdit = () => {
@@ -224,6 +236,7 @@ export function CallProposalsTab({
         kind: editKind,
         title,
         description: editDescription.trim(),
+        screenshots: editScreenshots,
       });
       closeEdit();
       showToast(`Saved v${updated.version}`, 'success');
@@ -421,6 +434,12 @@ export function CallProposalsTab({
               style={[inputStyle, { minHeight: 72 }]}
             />
           </View>
+
+          <ScreenshotPicker
+            available={sharedScreenshots}
+            selected={newScreenshots}
+            onChange={setNewScreenshots}
+          />
 
           <View style={{ flexDirection: 'row', justifyContent: 'flex-end', gap: spacing.sm }}>
             <Pressable
@@ -687,6 +706,11 @@ export function CallProposalsTab({
                         style={[inputStyle, { minHeight: 72 }]}
                       />
                     </View>
+                    <ScreenshotPicker
+                      available={sharedScreenshots}
+                      selected={editScreenshots}
+                      onChange={setEditScreenshots}
+                    />
                     <View style={{ flexDirection: 'row', justifyContent: 'flex-end', gap: spacing.xs }}>
                       <Pressable
                         accessibilityRole="button"
@@ -732,6 +756,7 @@ export function CallProposalsTab({
                         {p.description}
                       </Text>
                     ) : null}
+                    <CallScreenshots ids={p.screenshots ?? []} />
                     {p.feedback ? (
                       <View
                         style={{

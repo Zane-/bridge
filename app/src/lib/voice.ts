@@ -240,6 +240,41 @@ export function sortProposals(proposals: readonly CallProposal[]): CallProposal[
   });
 }
 
+/** An image ready to upload. `data_base64` may be a data URI. */
+export interface CallImage {
+  filename: string;
+  content_type: string;
+  data_base64: string;
+}
+
+export const MAX_PROPOSAL_SCREENSHOTS = 8;
+
+/** Attachment IDs of the screenshots shared in a call, in the order shared, each once. */
+export function getSharedScreenshotIds(
+  lines: readonly Pick<CallLine, 'attachment_id'>[],
+): string[] {
+  const ids = new Set<string>();
+  for (const line of lines) {
+    if (line.attachment_id) ids.add(line.attachment_id);
+  }
+  return [...ids];
+}
+
+/** How long after a call ends the hub still lets its summary be written. */
+const SUMMARY_WINDOW_MS = 15 * 60 * 1000;
+
+export type CallSummaryState = 'running' | 'written' | 'pending' | 'none';
+
+/** Only an agent that was in a call to the end writes its summary. */
+export function getCallSummaryState(call: Call, nowMs: number): CallSummaryState {
+  if (call.ended_at === null) return 'running';
+  if (call.summary) return 'written';
+  const agentAtEnd = call.participants.some(
+    (p) => p.kind === 'agent' && p.left_at === call.ended_at,
+  );
+  return agentAtEnd && nowMs - Date.parse(call.ended_at) < SUMMARY_WINDOW_MS ? 'pending' : 'none';
+}
+
 export function countOpenProposals(proposals: readonly CallProposal[]): number {
   let count = 0;
   for (const p of proposals) {

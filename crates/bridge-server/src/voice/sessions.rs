@@ -2,10 +2,12 @@
 //!
 //! A call credential opens `/mcp` as one agent, read-only and held to the call's project
 //! (`McpCaller::call_session`). It is not a hub token: it lives in memory, so a hub restart drops
-//! it, and it stops working as soon as its agent is no longer in the call.
+//! it, and it stops working as soon as its agent is no longer in the call. The one exception is the
+//! credential for summarizing an ended call, which works for a few minutes instead.
 
 use std::collections::HashMap;
 use std::sync::{Mutex, MutexGuard, PoisonError};
+use std::time::Instant;
 
 use sha2::{Digest, Sha256};
 use uuid::Uuid;
@@ -22,6 +24,8 @@ pub struct CallGrant {
     pub project_slug: String,
     /// The agent, as named in the call.
     pub agent_id: String,
+    /// Set for the session that summarizes an ended call: it works until then.
+    pub wrap_up_until: Option<Instant>,
 }
 
 /// Live call credentials, keyed by digest.
@@ -91,6 +95,7 @@ mod tests {
             call_id: "c1".to_string(),
             project_slug: "alpha".to_string(),
             agent_id: agent.to_string(),
+            wrap_up_until: None,
         }
     }
 

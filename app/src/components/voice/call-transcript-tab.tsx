@@ -6,6 +6,8 @@ import { formatUtteranceOffset, splitRedactedSegments } from '@/lib/voice';
 import { radius, spacing, typography, useAppTheme } from '@/theme';
 import type { CallLine } from '@/types/bridge';
 
+import { CallScreenshots } from './call-screenshots';
+
 type TranscriptFilter = 'all' | 'human' | 'agent' | 'interrupted';
 
 const FILTERS: { key: TranscriptFilter; label: string }[] = [
@@ -231,6 +233,7 @@ export function CallTranscriptTab({
                 ) : (
                   <TranscriptText text={line.text} isPartial={isPartial} />
                 )}
+                {line.attachment_id ? <CallScreenshots ids={[line.attachment_id]} /> : null}
               </View>
             );
           })}

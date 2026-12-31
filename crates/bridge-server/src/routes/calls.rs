@@ -373,6 +373,7 @@ async fn start_session(
         call_id: call.id.clone(),
         project_slug: call.project_slug.clone(),
         agent_id: caller.agent_id,
+        wrap_up_until: None,
     });
     Ok(Json(SessionCredential {
         call_id: call.id,

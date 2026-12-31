@@ -1526,6 +1526,82 @@ impl HubClient {
         Ok(calls.into_iter().find(Call::is_active))
     }
 
+    /// A project's newest calls, running or ended.
+    ///
+    /// # Errors
+    /// Returns an error on HTTP failure or non-2xx status.
+    pub async fn recent_calls(&self, project_slug: &str, limit: u32) -> Result<Vec<Call>> {
+        let resp = self
+            .http
+            .get(format!(
+                "{}/api/projects/{project_slug}/calls",
+                self.base_url
+            ))
+            .bearer_auth(&self.token)
+            .query(&[("limit", limit)])
+            .timeout(Duration::from_secs(15))
+            .send()
+            .await
+            .context("GET /api/projects/{slug}/calls")?;
+        ensure_ok(resp, "GET /api/projects/{slug}/calls")
+            .await?
+            .json()
+            .await
+            .context("decode a project's calls")
+    }
+
+    /// Takes the job of summarizing an ended call, returning the credential of the session that
+    /// does it.
+    ///
+    /// # Errors
+    /// Returns an error on HTTP failure or non-2xx status, such as another agent holding the job.
+    pub async fn claim_call_summary(&self, call_id: &str) -> Result<String> {
+        #[derive(Deserialize)]
+        struct Job {
+            token: String,
+        }
+        let resp = self
+            .http
+            .post(format!(
+                "{}/api/calls/{call_id}/summary/claim",
+                self.base_url
+            ))
+            .bearer_auth(&self.token)
+            .json(&json!({}))
+            .timeout(Duration::from_secs(15))
+            .send()
+            .await
+            .context("POST /api/calls/{id}/summary/claim")?;
+        let job: Job = ensure_ok(resp, "POST /api/calls/{id}/summary/claim")
+            .await?
+            .json()
+            .await
+            .context("decode a summary job")?;
+        Ok(job.token)
+    }
+
+    /// Hands in the summary of a call, with the tasks nobody proposed during it.
+    ///
+    /// # Errors
+    /// Returns an error on HTTP failure or non-2xx status.
+    pub async fn save_call_summary(
+        &self,
+        call_id: &str,
+        summary: &serde_json::Value,
+    ) -> Result<()> {
+        let resp = self
+            .http
+            .post(format!("{}/api/calls/{call_id}/summary", self.base_url))
+            .bearer_auth(&self.token)
+            .json(summary)
+            .timeout(Duration::from_secs(30))
+            .send()
+            .await
+            .context("POST /api/calls/{id}/summary")?;
+        ensure_ok(resp, "POST /api/calls/{id}/summary").await?;
+        Ok(())
+    }
+
     /// A call's saved transcript, starting after the line `after`.
     ///
     /// # Errors
@@ -1674,6 +1750,7 @@ impl HubClient {
         kind: ProposalKind,
         title: &str,
         description: &str,
+        screenshots: &[String],
     ) -> Result<CallProposal> {
         let resp = self
             .http
@@ -1683,6 +1760,7 @@ impl HubClient {
                 "kind": kind,
                 "title": title,
                 "description": description,
+                "screenshots": screenshots,
             }))
             .timeout(Duration::from_secs(15))
             .send()

@@ -16,7 +16,7 @@ use crate::calls::{require_active_call, require_call};
 use crate::helpers::{map_sqlite_err, require_non_empty};
 
 const LINE_COLUMNS: &str =
-    "seq, call_id, agent_id, kind, utterance_id, text, started_at_ms, interrupted";
+    "seq, call_id, agent_id, kind, utterance_id, text, started_at_ms, interrupted, attachment_id";
 
 /// A speech the worker has not started.
 const QUEUED: &str = "queued";
@@ -42,6 +42,7 @@ fn row_to_line(row: &Row<'_>, project_slug: &str) -> rusqlite::Result<CallLine> 
         started_at_ms: row.get(6)?,
         is_final: true,
         interrupted: row.get(7)?,
+        attachment_id: row.get(8)?,
     })
 }
 
@@ -60,7 +61,7 @@ fn since(rfc3339: &str) -> BridgeResult<jiff::SignedDuration> {
     Ok(now_utc().duration_since(then))
 }
 
-fn millis_into(call: &Call) -> BridgeResult<i64> {
+pub(crate) fn millis_into(call: &Call) -> BridgeResult<i64> {
     Ok(i64::try_from(since(&call.started_at)?.as_millis())
         .unwrap_or(i64::MAX)
         .max(0))
@@ -76,11 +77,12 @@ fn check_length(what: &str, value: &str, most: usize) -> BridgeResult<()> {
 }
 
 /// Saves a finished line and returns its place in the transcript.
-fn insert_line(conn: &Connection, line: &CallLine) -> BridgeResult<i64> {
+pub(crate) fn insert_line(conn: &Connection, line: &CallLine) -> BridgeResult<i64> {
     conn.execute(
         "INSERT INTO call_lines \
-         (call_id, agent_id, kind, utterance_id, text, started_at_ms, interrupted, created_at) \
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+         (call_id, agent_id, kind, utterance_id, text, started_at_ms, interrupted, created_at, \
+          attachment_id) \
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
         params![
             line.call_id,
             line.speaker,
@@ -90,6 +92,7 @@ fn insert_line(conn: &Connection, line: &CallLine) -> BridgeResult<i64> {
             line.started_at_ms,
             line.interrupted,
             now_rfc3339(),
+            line.attachment_id,
         ],
     )
     .map_err(|err| map_sqlite_err("insert transcript line", &err))?;
@@ -153,6 +156,7 @@ pub(crate) fn heard_line(
         started_at_ms: heard.started_at_ms,
         is_final: heard.is_final,
         interrupted: false,
+        attachment_id: None,
     };
     // An utterance that came to nothing still sends its last caption, which clears the others.
     if line.is_final && !line.text.is_empty() {
@@ -306,6 +310,7 @@ pub(crate) fn report_speech(
         started_at_ms,
         is_final,
         interrupted: played.is_some(),
+        attachment_id: None,
     };
     tx.execute(
         "UPDATE call_speeches SET state = ?2, started_at_ms = ?3 WHERE id = ?1",

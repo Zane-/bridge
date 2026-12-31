@@ -154,7 +154,8 @@ enforces what it opens, whatever headers come with it:
 - The REST API is closed to it.
 - It stops working when its agent leaves the call, when the call ends, or when the hub restarts.
   A new one replaces the agent's earlier one. Revoking the agent's own token doesn't end it: take
-  the agent out of the call.
+  the agent out of the call. The one credential that works after a call ends is the summary's
+  (3b): it lasts 5 minutes at most, and stops as soon as the summary is saved.
 
 This limits Bridge only. What the agent's CLI may do on the machine is the session's permission
 profile, which the dispatcher half sets.
@@ -169,15 +170,15 @@ A task or bug put forward in a call. Nothing is filed until a person approves it
   "title": "…", "description": "…", "proposed_by": "claude-dev", "proposed_by_kind": "agent | human",
   "version": 3, "state": "proposed | revising | approved | denied",
   "feedback": null, "feedback_by": null, "item_id": null, "decided_by": null,
-  "created_at": "…", "updated_at": "…"
+  "screenshots": ["<attachment id>"], "created_at": "…", "updated_at": "…"
 }
 ```
 
 | Route | Who | Body |
 |---|---|---|
 | `GET /api/calls/{id}/proposals` | viewer | |
-| `POST /api/calls/{id}/proposals` | a person in the call, or an agent in it | `{ kind, title, description? }` |
-| `PATCH /api/calls/{id}/proposals/{pid}` | a person, contributor | `{ version, kind?, title?, description? }` |
+| `POST /api/calls/{id}/proposals` | a person in the call, or an agent in it | `{ kind, title, description?, screenshots? }` |
+| `PATCH /api/calls/{id}/proposals/{pid}` | a person, contributor | `{ version, kind?, title?, description?, screenshots? }` |
 | `POST …/{pid}/feedback` | a person, contributor | `{ version, feedback }` |
 | `POST …/{pid}/revise` | the proposing agent's runner | `{ version, kind?, title?, description? }` |
 | `POST …/{pid}/approve` | a person, contributor | `{ version }` |
@@ -201,8 +202,39 @@ Each change answers with the proposal (`201` for a new one) and is sent on `GET 
   whose title matches an open one gets `409` naming it. The runner half is 2a.
 - **Limits.** Titles hold 200 characters, descriptions 8000, feedback 2000, and a call 50 undecided
   proposals. The text is masked, whoever wrote it.
-- **After the call** nothing is added, asked or revised, but undecided proposals can still be
-  edited, approved and denied.
+- **After the call** nothing is added, asked or revised, except what the summary found missing
+  (3b). Undecided proposals can still be edited, approved and denied.
+
+## Screenshots and the after-call summary (3b)
+
+Built: the hub routes, and the dispatcher's summary turn. Sharing a screenshot wakes no agent by
+itself; an agent sees it the next time it answers.
+
+| Route | Who | Body and answer |
+|---|---|---|
+| `POST /api/calls/{id}/screenshots` | a person in the call, contributor | `{ attachment_id, caption? }` → `201` the transcript line |
+| `POST /api/calls/{id}/summary/claim` | the runner of an agent that was in the call to the end | `{}` → `{ call, token }` |
+| `POST /api/calls/{id}/summary` | the runner that claimed it | `{ text, proposals?, session_id, session_cost_usd? }` → the call |
+
+**Screenshots.** Upload the image with `POST /api/attachments` first. It must be a PNG, JPEG, GIF
+or WebP of the call's own project. The line carries `attachment_id`, and its `text` is the caption
+or `Shared a screenshot`. Sharing the same file again returns the first line, and a call holds 30.
+Agents get the ID with the line and open it with `bridge_attachment_read`.
+
+A proposal holds up to 8 `screenshots`, each one shared in that call. Approving it links them at the
+end of the item's description.
+
+**Summary.** A call object has `summary: { text, author, created_at }` once one is written, and
+`call_updated` carries it. For 15 minutes after a call ends, one agent that was still in it claims
+the job, which holds others off for 5 minutes. Its dispatcher runs a new read-only session over the
+saved transcript and posts the result once: the text (masked, cut at 8000 characters) and up to 10
+`proposals` `{ kind, title, description?, screenshots? }` for what nobody proposed during the call.
+One whose title matches any proposal of the call, decided or not, is skipped. They are ordinary
+proposals by that agent: nothing is filed until a person approves them. The turn counts towards the
+call's usage.
+
+A call that ends with no agent in it gets no written summary. Its transcript and undecided proposals
+are still there.
 
 ## Worker routes (1a)
 
@@ -249,7 +281,7 @@ can view the project. `GET /api/calls/{id}/transcript` (viewer; `?after=<seq>`, 
 {
   "seq": 12, "call_id": "…", "project_slug": "bridge", "utterance_id": "…",
   "speaker": "alex", "kind": "human", "text": "…", "started_at_ms": 4200,
-  "final": true, "interrupted": false
+  "final": true, "interrupted": false, "attachment_id": null
 }
 ```
 

@@ -1986,36 +1986,44 @@ async fn tool_command_approval_cards_apply_to_project_settings_and_stay_one_time
     assert_eq!(ios_row["allowed_commands"], json!(["just"]));
 }
 
-#[tokio::test]
-async fn granular_tool_command_approval_adds_script_without_enabling_python_toolchain() {
-    let srv = TestServer::spawn(AuthConfig::fail_closed(), vec![])
-        .await
-        .unwrap();
-    let (_, admin_tok) = srv
-        .mint_token("owner-admin", AgentRole::Admin)
-        .await
-        .unwrap();
-    let (_, agent_tok) = srv
-        .mint_token("worker-bot", AgentRole::Agent)
-        .await
-        .unwrap();
-
+async fn decide_tool_card(
+    srv: &TestServer,
+    token: &str,
+    card_id: &str,
+    body: Value,
+    status: StatusCode,
+) -> anyhow::Result<Value> {
     srv.post_expect_json(
-        "/api/projects",
-        Some(&admin_tok),
-        json!({ "slug": "demoapp", "name": "Demo App" }),
-        StatusCode::OK,
+        &format!("/api/approvals/{card_id}/decide"),
+        Some(token),
+        body,
+        status,
     )
     .await
-    .unwrap();
+}
+
+#[tokio::test]
+async fn granular_tool_command_approval_adds_script_without_enabling_python_toolchain()
+-> anyhow::Result<()> {
+    let srv = TestServer::spawn(AuthConfig::fail_closed(), vec![]).await?;
+    let (_, admin_tok) = srv.mint_token("owner-admin", AgentRole::Admin).await?;
+    let (_, agent_tok) = srv.mint_token("worker-bot", AgentRole::Agent).await?;
+
+    let _ = srv
+        .post_expect_json(
+            "/api/projects",
+            Some(&admin_tok),
+            json!({ "slug": "demoapp", "name": "Demo App" }),
+            StatusCode::OK,
+        )
+        .await?;
     let _ = srv
         .patch_json(
             "/api/dispatch/projects/demoapp",
             Some(&admin_tok),
             json!({ "toolchains": ["swift_ios"] }),
         )
-        .await
-        .unwrap();
+        .await?;
 
     // 1. Direct granular option adds ONLY the script without enabling Python toolchain.
     let script_id = create_tool_approval_card_in(
@@ -2025,39 +2033,37 @@ async fn granular_tool_command_approval_adds_script_without_enabling_python_tool
         "Demo App",
         "python3 scripts/check-filenames.py",
     )
-    .await
-    .unwrap();
-    let decided = srv
-        .post_expect_json(
-            &format!("/api/approvals/{script_id}/decide"),
-            Some(&admin_tok),
-            json!({ "decision": "Allow always: python3 scripts/check-filenames.py" }),
-            StatusCode::OK,
-        )
-        .await
-        .unwrap();
+    .await?;
+    let decided = decide_tool_card(
+        &srv,
+        &admin_tok,
+        &script_id,
+        json!({ "decision": "Allow always: python3 scripts/check-filenames.py" }),
+        StatusCode::OK,
+    )
+    .await?;
     assert_eq!(decided["applied_project_settings"], true);
 
     // 2. Custom `allowed_command` override on a broad `python3` card rejects dangerous binaries
     //    and records only the narrowed script when valid.
-    let broad_id = create_tool_approval_card_in(&srv, &agent_tok, "demoapp", "Demo App", "python3")
-        .await
-        .unwrap();
-    let _ = srv
-        .post_expect_json(
-            &format!("/api/approvals/{broad_id}/decide"),
-            Some(&admin_tok),
-            json!({ "decision": "Allow always (Python)", "allowed_command": "bash" }),
-            StatusCode::BAD_REQUEST,
-        )
-        .await
-        .unwrap();
-    let decided_override = srv.post_expect_json(
-        &format!("/api/approvals/{broad_id}/decide"),
-        Some(&admin_tok),
+    let broad_id =
+        create_tool_approval_card_in(&srv, &agent_tok, "demoapp", "Demo App", "python3").await?;
+    let _ = decide_tool_card(
+        &srv,
+        &admin_tok,
+        &broad_id,
+        json!({ "decision": "Allow always (Python)", "allowed_command": "bash" }),
+        StatusCode::BAD_REQUEST,
+    )
+    .await?;
+    let decided_override = decide_tool_card(
+        &srv,
+        &admin_tok,
+        &broad_id,
         json!({ "decision": "Allow always (Python)", "allowed_command": "python3 scripts/lint.py" }),
         StatusCode::OK,
-    ).await.unwrap();
+    )
+    .await?;
     assert_eq!(decided_override["applied_project_settings"], true);
     assert_eq!(
         decided_override["approval"]["decision"],
@@ -2065,18 +2071,16 @@ async fn granular_tool_command_approval_adds_script_without_enabling_python_tool
     );
 
     // 3. Custom `allowed_command` with "Allow once" leaves settings untouched and card unconsumed.
-    let once_id = create_tool_approval_card_in(&srv, &agent_tok, "demoapp", "Demo App", "python3")
-        .await
-        .unwrap();
-    let decided_once = srv
-        .post_expect_json(
-            &format!("/api/approvals/{once_id}/decide"),
-            Some(&admin_tok),
-            json!({ "decision": "Allow once", "allowed_command": "python3 scripts/one-shot.py" }),
-            StatusCode::OK,
-        )
-        .await
-        .unwrap();
+    let once_id =
+        create_tool_approval_card_in(&srv, &agent_tok, "demoapp", "Demo App", "python3").await?;
+    let decided_once = decide_tool_card(
+        &srv,
+        &admin_tok,
+        &once_id,
+        json!({ "decision": "Allow once", "allowed_command": "python3 scripts/one-shot.py" }),
+        StatusCode::OK,
+    )
+    .await?;
     assert_eq!(decided_once["applied_project_settings"], false);
     assert!(decided_once["approval"]["used_at"].is_null());
     assert_eq!(
@@ -2086,13 +2090,10 @@ async fn granular_tool_command_approval_adds_script_without_enabling_python_tool
 
     let rows = srv
         .get_json("/api/dispatch/projects", Some(&admin_tok))
-        .await
-        .unwrap();
+        .await?;
     let demo_row = rows
         .as_array()
-        .unwrap()
-        .iter()
-        .find(|r| r["project_slug"] == "demoapp")
+        .and_then(|arr| arr.iter().find(|r| r["project_slug"] == "demoapp"))
         .expect("demoapp settings row");
     assert_eq!(demo_row["toolchains"], json!(["swift_ios"]));
     assert_eq!(
@@ -2102,6 +2103,7 @@ async fn granular_tool_command_approval_adds_script_without_enabling_python_tool
             "python3 scripts/lint.py"
         ])
     );
+    Ok(())
 }
 
 #[tokio::test]

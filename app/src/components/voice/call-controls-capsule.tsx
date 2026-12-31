@@ -30,6 +30,7 @@ export interface CallControlsCapsuleProps {
   onToggleDisclosure?: () => void;
   onOpenCall?: () => void;
   onLeave?: () => void;
+  onInterrupt?: () => void;
 }
 
 /**
@@ -56,7 +57,10 @@ export function CallControlsCapsule({
   onToggleDisclosure,
   onOpenCall,
   onLeave,
+  onInterrupt,
 }: CallControlsCapsuleProps) {
+  // Only someone in the call may cut an agent off.
+  const canCutOff = hasActiveSpeaker && inCall && onInterrupt !== undefined;
   const { colors, mode } = useAppTheme();
   const modeButtonRef = useRef<React.ComponentRef<typeof View>>(null);
   const modePointerDownRef = useRef(false);
@@ -262,15 +266,12 @@ export function CallControlsCapsule({
       {showModeAndInfo ? (
         <Pressable
           accessibilityRole="button"
-          accessibilityLabel={
-            hasActiveSpeaker
-              ? 'Cut off speaking agent (awaits voice worker playback control)'
-              : 'No agent speaking'
-          }
-          accessibilityState={{ disabled: true }}
-          disabled
+          accessibilityLabel={hasActiveSpeaker ? 'Cut off speaking agent' : 'No agent speaking'}
+          accessibilityState={{ disabled: !canCutOff }}
+          disabled={!canCutOff}
+          onPress={onInterrupt}
           hitSlop={6}
-          {...webTitleProp('Cut off speaker (arrives with Voice 2b)')}
+          {...webTitleProp(canCutOff ? 'Cut off speaker' : 'No agent you can cut off')}
           style={{
             width: btnSize,
             height: btnSize,
@@ -280,7 +281,7 @@ export function CallControlsCapsule({
             backgroundColor: hasActiveSpeaker ? colors.warningSoft : 'transparent',
             borderWidth: 1,
             borderColor: hasActiveSpeaker ? colors.warningBorder : 'transparent',
-            opacity: 0.38,
+            opacity: canCutOff ? 1 : 0.38,
           }}
         >
           <Icon

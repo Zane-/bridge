@@ -120,6 +120,11 @@ export interface VoiceStoreValue {
   endCall: (callId: string) => Promise<Call>;
   inviteAgent: (callId: string, agentId: string) => Promise<Call>;
   removeAgent: (callId: string, agentId: string) => Promise<Call>;
+  /** Gives an agent the floor, or asks it for an answer. */
+  callOnAgent: (callId: string, agentId: string) => Promise<Call>;
+  dismissHand: (callId: string, agentId: string) => Promise<Call>;
+  /** Cuts off the agent that is speaking. */
+  interruptCall: (callId: string) => Promise<Call>;
   createProposal: (callId: string, input: CreateCallProposalInput) => Promise<CallProposal>;
   editProposal: (
     callId: string,
@@ -1200,6 +1205,33 @@ export function VoiceStoreProvider({ children }: { children: React.ReactNode }) 
     [api, storeCall],
   );
 
+  const callOnAgent = useCallback(
+    async (callId: string, agentId: string): Promise<Call> => {
+      const call = await api.callOnAgent(callId, agentId);
+      storeCall(call);
+      return call;
+    },
+    [api, storeCall],
+  );
+
+  const dismissHand = useCallback(
+    async (callId: string, agentId: string): Promise<Call> => {
+      const call = await api.dismissHand(callId, agentId);
+      storeCall(call);
+      return call;
+    },
+    [api, storeCall],
+  );
+
+  const interruptCall = useCallback(
+    async (callId: string): Promise<Call> => {
+      const call = await api.interruptCall(callId);
+      storeCall(call);
+      return call;
+    },
+    [api, storeCall],
+  );
+
   const applyProposalResult = useCallback((callId: string, proposal: CallProposal) => {
     setProposalsByCallId((prev) => ({
       ...prev,
@@ -1384,6 +1416,9 @@ export function VoiceStoreProvider({ children }: { children: React.ReactNode }) 
       endCall,
       inviteAgent,
       removeAgent,
+      callOnAgent,
+      dismissHand,
+      interruptCall,
       createProposal,
       editProposal,
       sendProposalFeedback,
@@ -1426,6 +1461,9 @@ export function VoiceStoreProvider({ children }: { children: React.ReactNode }) 
       endCall,
       inviteAgent,
       removeAgent,
+      callOnAgent,
+      dismissHand,
+      interruptCall,
       createProposal,
       editProposal,
       sendProposalFeedback,

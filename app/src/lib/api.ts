@@ -882,6 +882,21 @@ export function createBridgeApi(config: ApiClientConfig) {
         `/api/calls/${encodeURIComponent(id)}/agents/${encodeURIComponent(agentId)}`,
       ),
 
+    callOnAgent: (id: string, agentId: string) =>
+      request<Call>(
+        'POST',
+        `/api/calls/${encodeURIComponent(id)}/agents/${encodeURIComponent(agentId)}/call-on`,
+        {},
+      ),
+    dismissHand: (id: string, agentId: string) =>
+      request<Call>(
+        'POST',
+        `/api/calls/${encodeURIComponent(id)}/agents/${encodeURIComponent(agentId)}/dismiss`,
+        {},
+      ),
+    interruptCall: (id: string) =>
+      request<Call>('POST', `/api/calls/${encodeURIComponent(id)}/interrupt`, {}),
+
     listCallProposals: (id: string) =>
       request<CallProposal[]>('GET', `/api/calls/${encodeURIComponent(id)}/proposals`),
 

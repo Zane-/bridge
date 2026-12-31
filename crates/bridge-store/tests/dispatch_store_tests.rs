@@ -505,7 +505,12 @@ async fn update_dispatch_run_workspace_syncs_rotation_and_setup_fallback_before_
 #[tokio::test]
 async fn a_turn_cut_off_by_a_restart_can_be_claimed_once_more() {
     let store = SqliteStore::open_in_memory().expect("open store");
-    let claim = |worker: &str| sample_claim("opus-mac", "pr:7", 10, worker);
+    let claim = |worker: &str| {
+        let mut claim = sample_claim("opus-mac", "pr:7", 10, worker);
+        // The note needs a channel that exists, and `thread:abc` has no thread behind it.
+        claim.reply_channel = "reviews".to_string();
+        claim
+    };
     let first = store.claim_dispatch(claim("w1")).await.expect("claim");
     let first = first.run.expect("run");
     let refused = store.claim_dispatch(claim("w2")).await.expect("claim");
@@ -528,9 +533,40 @@ async fn a_turn_cut_off_by_a_restart_can_be_claimed_once_more() {
         .retire_stale_dispatch_runs(None, None)
         .await
         .expect("retire");
+    assert!(
+        cut_off_notes(&store).await.is_empty(),
+        "nothing was dropped"
+    );
     let third = store.claim_dispatch(claim("w3")).await.expect("claim");
     assert!(!third.claimed);
     assert_eq!(third.reason.as_deref(), Some("already_claimed"));
+    // Redelivering the message again says nothing new.
+    store.claim_dispatch(claim("w4")).await.expect("claim");
+
+    let notes = cut_off_notes(&store).await;
+    assert_eq!(notes.len(), 1, "{notes:?}");
+    let note = &notes[0];
+    assert_eq!(note.channel, claim("w1").reply_channel);
+    assert_eq!(
+        note.external_ref,
+        Some(format!("restart-drop:{}", first.id))
+    );
+    assert_eq!(note.source, MessageSource::System);
+    assert!(note.mentions.is_empty(), "it must start nobody");
+    assert!(note.body.contains("opus-mac"), "{}", note.body);
+    assert!(note.body.contains("a second time"), "{}", note.body);
+}
+
+async fn cut_off_notes(store: &SqliteStore) -> Vec<bridge_core::Message> {
+    let mut messages = store
+        .read_messages(bridge_core::ReadMessagesFilter {
+            project_slug: Some("bridge".to_string()),
+            ..bridge_core::ReadMessagesFilter::default()
+        })
+        .await
+        .expect("read messages");
+    messages.retain(|m| m.body.starts_with("[Turn cut off]"));
+    messages
 }
 
 #[tokio::test]
@@ -576,6 +612,9 @@ async fn a_cut_off_turn_that_failed_was_cancelled_or_was_overtaken_is_not_claime
             .expect("claim");
         assert_eq!(again.reason.as_deref(), Some("already_claimed"), "{seq}");
     }
+    // Cancelled, failed by itself, or since picked up: nobody has to step in.
+    let notes = cut_off_notes(&store).await;
+    assert!(notes.is_empty(), "{notes:?}");
 }
 
 #[tokio::test]
@@ -621,6 +660,14 @@ async fn a_cut_off_turn_that_posted_is_not_claimed_again() {
 
     let posted = store.claim_dispatch(elsewhere).await.expect("claim");
     assert_eq!(posted.reason.as_deref(), Some("already_claimed"));
+    let notes = cut_off_notes(&store).await;
+    assert_eq!(notes.len(), 1, "{notes:?}");
+    assert_eq!(notes[0].channel, "reviews");
+    assert!(
+        notes[0].body.contains("already posted"),
+        "{}",
+        notes[0].body
+    );
     let quiet = store
         .claim_dispatch(sample_claim("opus-mac", "pr:1", 1, "w2"))
         .await

@@ -5,9 +5,9 @@ use bridge_core::{
     AgentDispatchSettings, AgentRole, BridgeError, BridgeResult, BuildPriority, ClaimDispatch,
     ClaimDispatchOutcome, CompleteDispatchRun, DispatchControl, DispatchRouteFilter, DispatchRun,
     DispatchRunState, GOAL_BUDGET_CLAIM_REASON, MEMBER_LIMIT_CLAIM_REASON, MessageSource, Origin,
-    PermissionProfile, ProjectDispatchSettings, ProjectDispatchSettingsPatch, RunEvent,
-    SessionRoute, SessionState, SubagentTask, TALK_ONLY_CLAIM_REASON, UpdateDispatchRunWorkspace,
-    UsageLimit, UsdCost, WORK_BUSY_CLAIM_REASON, now_rfc3339,
+    PermissionProfile, PostMessage, ProjectDispatchSettings, ProjectDispatchSettingsPatch,
+    RunEvent, SessionRoute, SessionState, SubagentTask, TALK_ONLY_CLAIM_REASON,
+    UpdateDispatchRunWorkspace, UsageLimit, UsdCost, WORK_BUSY_CLAIM_REASON, now_rfc3339,
 };
 use rusqlite::types::Value;
 use rusqlite::{Connection, OptionalExtension, Row, TransactionBehavior, params, params_from_iter};
@@ -1254,6 +1254,29 @@ fn refusal(
     Ok(None)
 }
 
+/// What a claim did, and what the caller has to announce.
+pub(crate) struct ClaimResult {
+    pub(crate) outcome: ClaimDispatchOutcome,
+    pub(crate) synced_subagent: Option<SubagentTask>,
+    /// A note to post about a cut-off turn that may not run again.
+    pub(crate) notice: Option<PostMessage>,
+}
+
+impl ClaimResult {
+    fn refused(reason: &str, route: Option<SessionRoute>) -> Self {
+        Self {
+            outcome: ClaimDispatchOutcome {
+                claimed: false,
+                reason: Some(reason.to_string()),
+                route,
+                run: None,
+            },
+            synced_subagent: None,
+            notice: None,
+        }
+    }
+}
+
 /// The run that already claimed a message.
 struct EarlierClaim {
     run_id: String,
@@ -1262,6 +1285,8 @@ struct EarlierClaim {
     coalesced_seqs: Vec<i64>,
     /// Cut off by a restart or a usage limit, not cancelled, and not requeued before.
     interrupted: bool,
+    /// Cut off and not cancelled, whether or not it was requeued before.
+    cut_off: bool,
     /// `true` when ended by a usage limit rather than a dispatcher restart.
     limited: bool,
     /// When the interrupted run ended (`dispatch_runs.finished_at`), if recorded.
@@ -1276,7 +1301,8 @@ fn earlier_claim(conn: &Connection, claim: &NormalizedClaim) -> BridgeResult<Opt
         .query_row(
             "SELECT id, route_id, started_at, coalesced_seqs_json,
                     state = 'retired' AND requeue_count = 0 AND cancel_requested_at IS NULL,
-                    error, finished_at
+                    error, finished_at,
+                    state = 'retired' AND cancel_requested_at IS NULL
              FROM dispatch_runs WHERE agent_id = ?1 AND trigger_seq = ?2",
             params![claim.agent_id, claim.trigger_seq],
             |row| {
@@ -1290,6 +1316,7 @@ fn earlier_claim(conn: &Connection, claim: &NormalizedClaim) -> BridgeResult<Opt
                         started_at: row.get(2)?,
                         coalesced_seqs: Vec::new(),
                         interrupted: row.get(4)?,
+                        cut_off: row.get(7)?,
                         limited,
                         finished_at: row.get(6)?,
                     },
@@ -1469,6 +1496,18 @@ fn posted_from(
     .map_err(|err| map_sqlite_err("check whether an interrupted turn posted", &err))
 }
 
+/// The note to post when a restart cut off a turn that may not run again. None when a later turn on
+/// the route has already picked the conversation up.
+fn dropped_turn_notice(
+    conn: &Connection,
+    earlier: &EarlierClaim,
+) -> BridgeResult<Option<PostMessage>> {
+    if !earlier.cut_off || overtaken(conn, &earlier.route_id, &earlier.run_id)? {
+        return Ok(None);
+    }
+    crate::restart_drop::notice(conn, &earlier.run_id)
+}
+
 /// Record-first atomic dispatch claim:
 /// 1. Rejects if global dispatcher is paused.
 /// 2. Upserts or loads the route for `(agent_id, project_slug, scope_key)` and refuses if already `working`.
@@ -1476,7 +1515,7 @@ fn posted_from(
 /// 4. Transitions the route to `working` (storing pre-assigned `session_id` if cold-starting or rotating).
 ///
 /// A message whose turn a restart or a usage limit cut off may be claimed once more, which reopens
-/// its run.
+/// its run. A refusal to run a cut-off turn again comes with a note for the caller to post.
 ///
 /// Before touching the route it also refuses a turn that may not edit, whose goal has spent its
 /// daily turns, or whose PR or item another editing turn is on.
@@ -1484,7 +1523,7 @@ fn posted_from(
 pub(crate) fn claim_dispatch(
     conn: &mut Connection,
     input: &ClaimDispatch,
-) -> BridgeResult<(ClaimDispatchOutcome, Option<SubagentTask>)> {
+) -> BridgeResult<ClaimResult> {
     let claim = normalize_claim(input)?;
     let now = now_rfc3339();
     let tx = conn
@@ -1494,15 +1533,7 @@ pub(crate) fn claim_dispatch(
     if get_dispatch_control(&tx)?.paused {
         tx.commit()
             .map_err(|err| map_sqlite_err("commit paused claim_dispatch tx", &err))?;
-        return Ok((
-            ClaimDispatchOutcome {
-                claimed: false,
-                reason: Some("paused".to_string()),
-                route: None,
-                run: None,
-            },
-            None,
-        ));
+        return Ok(ClaimResult::refused("paused", None));
     }
 
     let mut coalesced_seqs = input.coalesced_seqs.clone();
@@ -1524,17 +1555,12 @@ pub(crate) fn claim_dispatch(
         } else {
             let existing_route =
                 fetch_route_by_key(&tx, &claim.agent_id, &claim.project_slug, &claim.scope_key)?;
+            let notice = dropped_turn_notice(&tx, &earlier)?;
             tx.commit()
                 .map_err(|err| map_sqlite_err("commit duplicate claim_dispatch tx", &err))?;
-            return Ok((
-                ClaimDispatchOutcome {
-                    claimed: false,
-                    reason: Some("already_claimed".to_string()),
-                    route: existing_route,
-                    run: None,
-                },
-                None,
-            ));
+            let mut refused = ClaimResult::refused("already_claimed", existing_route);
+            refused.notice = notice;
+            return Ok(refused);
         }
     }
 
@@ -1548,15 +1574,7 @@ pub(crate) fn claim_dispatch(
     if let Some(reason) = refusal(&tx, &claim, &coalesced_seqs, origin.as_ref())? {
         tx.commit()
             .map_err(|err| map_sqlite_err("commit refused claim_dispatch tx", &err))?;
-        return Ok((
-            ClaimDispatchOutcome {
-                claimed: false,
-                reason: Some(reason.to_string()),
-                route: None,
-                run: None,
-            },
-            None,
-        ));
+        return Ok(ClaimResult::refused(reason, None));
     }
 
     // `null` for a turn with nobody on record.
@@ -1566,15 +1584,7 @@ pub(crate) fn claim_dispatch(
         RouteClaimSlot::Busy(route) => {
             tx.commit()
                 .map_err(|err| map_sqlite_err("commit busy claim_dispatch tx", &err))?;
-            return Ok((
-                ClaimDispatchOutcome {
-                    claimed: false,
-                    reason: Some("route_working".to_string()),
-                    route: Some(*route),
-                    run: None,
-                },
-                None,
-            ));
+            return Ok(ClaimResult::refused("route_working", Some(*route)));
         }
     };
 
@@ -1652,15 +1662,16 @@ pub(crate) fn claim_dispatch(
     tx.commit()
         .map_err(|err| map_sqlite_err("commit claim_dispatch tx", &err))?;
 
-    Ok((
-        ClaimDispatchOutcome {
+    Ok(ClaimResult {
+        outcome: ClaimDispatchOutcome {
             claimed: true,
             reason: None,
             route: Some(route),
             run: Some(run),
         },
         synced_subagent,
-    ))
+        notice: None,
+    })
 }
 
 /// Whether a later run has claimed the route since `run_id` did, as happens when the route is

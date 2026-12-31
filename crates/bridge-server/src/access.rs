@@ -88,6 +88,21 @@ pub const ROUTE_ACCESS: &[(Method, &str, MemberAccess)] = &[
     (Method::PATCH, "/api/skills/{id}", OwnerOnly),
     (Method::DELETE, "/api/skills/{id}", OwnerOnly),
 
+    // Project memory. Reading, exporting non-hidden entries, and read-only recall testing are open
+    // to project viewers; creating or editing own non-pinned memories is open to contributors;
+    // pinning, pin approvals, repo overrides, hard-delete, settings, reindex, and bulk import stay
+    // with the hub owner.
+    (Method::GET, "/api/projects/{slug}/memories", Project(Named, Viewer)),
+    (Method::POST, "/api/projects/{slug}/memories", Project(Named, Contributor)),
+    (Method::PATCH, "/api/memories/{id}", MemberProjects(Contributor)),
+    (Method::DELETE, "/api/memories/{id}", OwnerOnly),
+    (Method::GET, "/api/projects/{slug}/memories/settings", Project(Named, Viewer)),
+    (Method::PATCH, "/api/projects/{slug}/memories/settings", OwnerOnly),
+    (Method::POST, "/api/projects/{slug}/memories/recall", Project(Named, Viewer)),
+    (Method::POST, "/api/projects/{slug}/memories/reindex", OwnerOnly),
+    (Method::GET, "/api/projects/{slug}/memories/export", Project(Named, Viewer)),
+    (Method::POST, "/api/projects/{slug}/memories/import", OwnerOnly),
+
     // Work items and reviews. Assigning starts an agent on work, which is delegation.
     // Setting a PR item's `head_sha` picks the commit that diffs read and that a `run_verify`
     // autopilot executes on the hub machine, so members may not write an item's GitHub fields.
@@ -239,8 +254,11 @@ pub const ROUTE_ACCESS: &[(Method, &str, MemberAccess)] = &[
     (Method::GET, "/api/autopilots/{id}/runs", Project(Autopilot, Viewer)),
 
     // Agent runs. Transcripts can quote files from the owner's machine; steering is delegation.
+    // Run memory recall traces for non-subagent runs are readable by project viewers (subagent
+    // runs are filtered out by `ProjectFrom::Run` and the handler).
     (Method::GET, "/api/runs", MemberProjects(Contributor)),
     (Method::GET, "/api/runs/{id}", Project(Run, Contributor)),
+    (Method::GET, "/api/runs/{id}/memories", Project(Run, Viewer)),
     (Method::POST, "/api/runs/{id}/cancel", OwnerOnly),
     (Method::POST, "/api/runs/{id}/steer", OwnerOnly),
 
@@ -478,6 +496,8 @@ mod tests {
         assert_eq!(
             writes,
             [
+                // Read-only recall simulator query for project viewers (telemetry writes require Contributor+).
+                "/api/projects/{slug}/memories/recall",
                 "/api/messages/ack",
                 "/api/messages/{seq}/ack",
                 "/api/threads/{id}/follow",

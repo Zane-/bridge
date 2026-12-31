@@ -2,7 +2,7 @@
 
 use std::collections::BTreeMap;
 use std::net::SocketAddr;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -35,6 +35,12 @@ use crate::hooks::{
     check_gh_available,
 };
 use crate::http::build_router;
+use crate::memory::{
+    ENV_MEMORY_EMBEDDING_API_KEY_ENV, ENV_MEMORY_EMBEDDING_BATCH_SIZE,
+    ENV_MEMORY_EMBEDDING_DIMENSIONS, ENV_MEMORY_EMBEDDING_MODEL, ENV_MEMORY_EMBEDDING_PROVIDER,
+    ENV_MEMORY_EMBEDDING_TIMEOUT_MS, ENV_MEMORY_EMBEDDING_URL, EmbeddingConfig, MemoryEngine,
+    run_memory_embedder,
+};
 use crate::push::{PushService, run_push_worker};
 use crate::state::{AppState, DispatchBaseline};
 
@@ -110,6 +116,82 @@ pub fn resolve_serve_config(args: &ServeArgs) -> Result<BridgeConfig> {
     Ok(cfg)
 }
 
+#[derive(Debug, Default, serde::Deserialize)]
+struct HubMemoryFileConfig {
+    #[serde(default)]
+    memory: Option<HubMemorySection>,
+}
+
+#[derive(Debug, Default, serde::Deserialize)]
+struct HubMemorySection {
+    #[serde(default)]
+    embeddings: Option<EmbeddingConfig>,
+}
+
+/// Resolves the Hub's default [`EmbeddingConfig`] from optional `[memory.embeddings]` in
+/// `config_path`, overlaid with `BRIDGE_MEMORY_EMBEDDING_*` environment variables.
+pub(crate) fn resolve_embedding_config(config_path: Option<&Path>) -> EmbeddingConfig {
+    resolve_embedding_config_with(config_path, non_empty_env)
+}
+
+fn resolve_embedding_config_with<F>(config_path: Option<&Path>, mut lookup: F) -> EmbeddingConfig
+where
+    F: FnMut(&str) -> Option<String>,
+{
+    let mut cfg = config_path
+        .and_then(|path| {
+            let raw = match std::fs::read_to_string(path) {
+                Ok(raw) => raw,
+                Err(err) => {
+                    warn!(
+                        path = %path.display(),
+                        error = %err,
+                        "failed to read config for [memory.embeddings]; using defaults"
+                    );
+                    return None;
+                }
+            };
+            match toml::from_str::<HubMemoryFileConfig>(&raw) {
+                Ok(parsed) => parsed.memory.and_then(|section| section.embeddings),
+                Err(err) => {
+                    warn!(
+                        path = %path.display(),
+                        error = %err,
+                        "failed to parse [memory.embeddings] section; using defaults"
+                    );
+                    None
+                }
+            }
+        })
+        .unwrap_or_default();
+
+    if let Some(provider) = lookup(ENV_MEMORY_EMBEDDING_PROVIDER) {
+        cfg.provider = provider.to_ascii_lowercase();
+    }
+    if let Some(base_url) = lookup(ENV_MEMORY_EMBEDDING_URL) {
+        cfg.base_url = base_url;
+    }
+    if let Some(model) = lookup(ENV_MEMORY_EMBEDDING_MODEL) {
+        cfg.model = model;
+    }
+    if let Some(key_env) = lookup(ENV_MEMORY_EMBEDDING_API_KEY_ENV) {
+        cfg.api_key_env = Some(key_env);
+    }
+    if let Some(dims) =
+        lookup(ENV_MEMORY_EMBEDDING_DIMENSIONS).and_then(|v| v.parse::<usize>().ok())
+    {
+        cfg.dimensions = dims;
+    }
+    if let Some(ms) = lookup(ENV_MEMORY_EMBEDDING_TIMEOUT_MS).and_then(|v| v.parse::<u64>().ok()) {
+        cfg.timeout_ms = ms;
+    }
+    if let Some(bs) = lookup(ENV_MEMORY_EMBEDDING_BATCH_SIZE).and_then(|v| v.parse::<usize>().ok())
+    {
+        cfg.batch_size = bs;
+    }
+    cfg
+}
+
 pub(super) async fn run_serve(args: ServeArgs) -> Result<()> {
     let cfg = resolve_serve_config(&args)?;
     let store = Arc::new(
@@ -182,6 +264,16 @@ pub(super) async fn run_serve(args: ServeArgs) -> Result<()> {
     let bridges = BridgeRuntimeStatus::new(github_status, discord_status);
     let dispatch_baseline = DispatchBaseline::default();
     let build_leases = Arc::new(BuildLeaseService::new());
+    let data_dir = cfg
+        .db_path
+        .parent()
+        .map_or_else(|| PathBuf::from("."), PathBuf::from);
+    let embedding_cfg = resolve_embedding_config(args.config.as_deref());
+    let baseline_for_memory = dispatch_baseline.clone();
+    let memory_engine = Arc::new(
+        MemoryEngine::new(Arc::clone(&store_dyn), embedding_cfg, data_dir.clone())
+            .with_repo_root_resolver(move |slug| baseline_for_memory.repo_path_for(slug)),
+    );
     let github_bridge = Arc::new(GitHubBridge::with_system_gh(Arc::clone(&store_dyn)));
     let hooks = Arc::new(
         GitHubBridgeHooks::new(
@@ -191,7 +283,8 @@ pub(super) async fn run_serve(args: ServeArgs) -> Result<()> {
             bridges.clone(),
         )
         .with_dispatch_baseline(dispatch_baseline.clone())
-        .with_build_leases(Arc::clone(&build_leases)),
+        .with_build_leases(Arc::clone(&build_leases))
+        .with_memory_engine(Arc::clone(&memory_engine)),
     );
 
     let bind_addr = cfg.bind_addr();
@@ -202,10 +295,6 @@ pub(super) async fn run_serve(args: ServeArgs) -> Result<()> {
         AuthConfig::fail_closed()
     };
     let (shutdown_tx, shutdown_rx) = watch::channel(false);
-    let data_dir = cfg
-        .db_path
-        .parent()
-        .map_or_else(|| PathBuf::from("."), PathBuf::from);
     let push_service = Arc::new(PushService::from_env(&data_dir));
     let memory_throttler = Arc::new(MemoryThrottler::new(cfg.memory_throttle.clone()));
     if cfg.memory_throttle.enabled {
@@ -235,7 +324,8 @@ pub(super) async fn run_serve(args: ServeArgs) -> Result<()> {
     .with_daily_report_hour(args.daily_report_hour)
     .with_daily_report_enabled(!args.no_daily_report)
     .with_build_leases(Arc::clone(&build_leases))
-    .with_memory_throttler(memory_throttler);
+    .with_memory_throttler(memory_throttler)
+    .with_memory_engine(Arc::clone(&memory_engine));
     let state_for_autopilots = state.clone();
     let state_for_goal_checkins = state.clone();
     let state_for_work_queue = state.clone();
@@ -358,6 +448,14 @@ pub(super) async fn run_serve(args: ServeArgs) -> Result<()> {
         let gc_rx = shutdown_rx.clone();
         bridge_handles.push(tokio::spawn(async move {
             crate::goal_checkins::run_goal_checkin_worker(state_for_goal_checkins, gc_rx).await;
+        }));
+    }
+
+    {
+        let embedder_engine = Arc::clone(&memory_engine);
+        let embedder_rx = shutdown_rx.clone();
+        bridge_handles.push(tokio::spawn(async move {
+            run_memory_embedder(embedder_engine, embedder_rx).await;
         }));
     }
 
@@ -1377,5 +1475,51 @@ mod tests {
             .unwrap()
             .unwrap()
             .unwrap();
+    }
+
+    #[test]
+    fn resolve_embedding_config_loads_toml_section_and_applies_env_overrides() {
+        let dir =
+            std::env::temp_dir().join(format!("bridge-embed-cfg-test-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let cfg_path = dir.join("hub.toml");
+        std::fs::write(
+            &cfg_path,
+            r#"
+host = "127.0.0.1"
+port = 7777
+
+[memory.embeddings]
+provider = "openai_compat"
+base_url = "http://127.0.0.1:8080"
+model = "bge-large"
+dimensions = 1024
+timeout_ms = 5000
+api_key_env = "LOCAL_EMBED_KEY"
+batch_size = 8
+"#,
+        )
+        .unwrap();
+
+        let from_file = super::resolve_embedding_config_with(Some(&cfg_path), |_| None);
+        assert_eq!(from_file.provider, "openai_compat");
+        assert_eq!(from_file.base_url, "http://127.0.0.1:8080");
+        assert_eq!(from_file.model, "bge-large");
+        assert_eq!(from_file.dimensions, 1024);
+        assert_eq!(from_file.timeout_ms, 5000);
+        assert_eq!(from_file.api_key_env.as_deref(), Some("LOCAL_EMBED_KEY"));
+        assert_eq!(from_file.batch_size, 8);
+
+        let overlaid = super::resolve_embedding_config_with(Some(&cfg_path), |key| match key {
+            "BRIDGE_MEMORY_EMBEDDING_PROVIDER" => Some("ollama".to_string()),
+            "BRIDGE_MEMORY_EMBEDDING_MODEL" => Some("nomic-embed-text".to_string()),
+            "BRIDGE_MEMORY_EMBEDDING_BATCH_SIZE" => Some("24".to_string()),
+            _ => None,
+        });
+        assert_eq!(overlaid.provider, "ollama");
+        assert_eq!(overlaid.base_url, "http://127.0.0.1:8080");
+        assert_eq!(overlaid.model, "nomic-embed-text");
+        assert_eq!(overlaid.batch_size, 24);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

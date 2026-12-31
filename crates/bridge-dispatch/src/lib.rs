@@ -42,7 +42,9 @@ pub use driver::{
     build_bridge_only_mcp_json_for_profile, driver_for_agent, execute_command_spec,
     execute_command_spec_with_hooks, parse_cli_json_output, usage_from_result,
 };
-pub use hub_client::{DispatchSnapshot, HubClient, WORKER_ID_HEADER, parse_sse_frame};
+pub use hub_client::{
+    DispatchSnapshot, HubClient, RecallProjectMemoriesRequest, WORKER_ID_HEADER, parse_sse_frame,
+};
 pub use lease_shims::{
     LEASE_SHIM_TOOLS, LEASE_SHIM_UNITS, TurnLeaseEnv, ensure_lease_shims,
     lease_shim_dir_for_worktree_root, lease_socket_path_for_worktree_root, prepend_path_dir,
@@ -63,10 +65,12 @@ pub use router::{
 };
 pub use run_stream::{claude_stream_events, final_usage};
 pub use runner::{
-    AgentMessageProgress, DispatchReloader, DispatchStats, DispatcherRunner, ReloadOutcome,
-    RunOptions, apply_subagent_model_overrides, build_tool_command_approval_options,
-    classify_agent_message_progress, effective_agent_config, has_fresh_custom_typing,
-    post_ack_typing_status, validate_token_files,
+    AgentMessageProgress, DispatchReloader, DispatchStats, DispatcherRunner,
+    MAX_MEMORY_RECALL_QUERY_CHARS, MAX_RECENTLY_INJECTED_MEMORY_IDS, ReloadOutcome, RunOptions,
+    SessionMemoryState, apply_subagent_model_overrides, build_memory_recall_query,
+    build_tool_command_approval_options, classify_agent_message_progress, effective_agent_config,
+    extract_touched_paths_from_turn, has_fresh_custom_typing, post_ack_typing_status,
+    validate_token_files,
 };
 pub use worktree::{
     CARGO_TARGET_LAST_USED_MARKER, PruneReport, WorktreeError, WorktreeInfo, WorktreeLocation,

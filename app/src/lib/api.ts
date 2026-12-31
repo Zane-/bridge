@@ -22,6 +22,7 @@ import type {
   CreateGithubRepoProjectInput,
   CreateGithubRepoProjectResponse,
   CreateMilestoneInput,
+  CreateProjectMemoryInput,
   CreateProjectSkillInput,
   CreatedAgentToken,
   CreatedInvite,
@@ -66,6 +67,13 @@ import type {
   ItemKind,
   ItemStatus,
   MarkReleaseSeenResponse,
+  MemoryExportResponse,
+  MemoryImportInput,
+  MemoryImportResponse,
+  MemoryRecallLogEntry,
+  MemoryRecallRequest,
+  MemoryRecallResponse,
+  MemoryReindexResponse,
   Message,
   MessageReadEvent,
   Milestone,
@@ -77,6 +85,9 @@ import type {
   ProjectFilesResponse,
   ProjectDispatchSettings,
   ProjectDispatchSettingsPatch,
+  ProjectMemoriesResponse,
+  ProjectMemory,
+  ProjectMemorySettings,
   ProjectSkill,
   ProjectSkillsResponse,
   RedactedPushDevice,
@@ -98,6 +109,8 @@ import type {
   SubagentTask,
   TestPushReport,
   ThreadWakeMode,
+  UpdateProjectMemoryInput,
+  UpdateProjectMemorySettingsInput,
   UpdateProjectSkillInput,
   TaskSyncStatus,
   ThreadDetailResponse,
@@ -1008,6 +1021,77 @@ export function createBridgeApi(config: ApiClientConfig) {
       request<{ deleted: boolean; skill_id: string; project_slug: string }>(
         'DELETE',
         `/api/skills/${encodeURIComponent(id)}`,
+      ),
+
+    listProjectMemories: (projectSlug: string) =>
+      request<ProjectMemoriesResponse>(
+        'GET',
+        `/api/projects/${encodeURIComponent(projectSlug)}/memories`,
+      ),
+
+    createProjectMemory: (projectSlug: string, input: CreateProjectMemoryInput) =>
+      request<ProjectMemory>(
+        'POST',
+        `/api/projects/${encodeURIComponent(projectSlug)}/memories`,
+        input,
+      ),
+
+    updateProjectMemory: (id: string, patch: UpdateProjectMemoryInput) =>
+      request<ProjectMemory>(
+        'PATCH',
+        `/api/memories/${encodeURIComponent(id)}`,
+        patch,
+      ),
+
+    deleteProjectMemory: (id: string) =>
+      request<{ deleted: boolean; memory_id?: string; project_slug?: string }>(
+        'DELETE',
+        `/api/memories/${encodeURIComponent(id)}`,
+      ),
+
+    updateProjectMemorySettings: (
+      projectSlug: string,
+      patch: UpdateProjectMemorySettingsInput,
+    ) =>
+      request<ProjectMemorySettings>(
+        'PATCH',
+        `/api/projects/${encodeURIComponent(projectSlug)}/memories/settings`,
+        patch,
+      ),
+
+    testProjectMemoryRecall: (projectSlug: string, payload: MemoryRecallRequest) =>
+      request<MemoryRecallResponse>(
+        'POST',
+        `/api/projects/${encodeURIComponent(projectSlug)}/memories/recall`,
+        payload,
+      ),
+
+    reindexProjectMemories: (projectSlug: string) =>
+      request<MemoryReindexResponse>(
+        'POST',
+        `/api/projects/${encodeURIComponent(projectSlug)}/memories/reindex`,
+        {},
+        { timeoutMs: 60_000 },
+      ),
+
+    exportProjectMemories: (projectSlug: string) =>
+      request<MemoryExportResponse | string>(
+        'GET',
+        `/api/projects/${encodeURIComponent(projectSlug)}/memories/export`,
+      ),
+
+    importProjectMemories: (projectSlug: string, payload: MemoryImportInput) =>
+      request<MemoryImportResponse>(
+        'POST',
+        `/api/projects/${encodeURIComponent(projectSlug)}/memories/import`,
+        payload,
+        { timeoutMs: 60_000 },
+      ),
+
+    listRunMemories: (runId: string) =>
+      request<MemoryRecallLogEntry[] | { memories: MemoryRecallLogEntry[] }>(
+        'GET',
+        `/api/runs/${encodeURIComponent(runId)}/memories`,
       ),
 
     listVerifications: (params?: {

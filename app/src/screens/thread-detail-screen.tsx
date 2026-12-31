@@ -50,6 +50,7 @@ import { ReadReceiptsStack } from '@/components/read-receipts';
 import { RelativeTime } from '@/components/relative-time';
 import { RichText } from '@/components/rich-text';
 import { SelectTextIconButton } from '@/components/select-text-modal';
+import { MemoryEditorModal } from '@/components/settings/memory-editor-modal';
 import { ThreadHeaderBar } from '@/components/thread-header-bar';
 import { TypingIndicatorBar } from '@/components/typing-indicator-bar';
 import { formatThreadDeepLink } from '@/lib/bridge-links';
@@ -65,6 +66,12 @@ import {
   resolveInlineApproval,
 } from '@/lib/inline-approvals';
 import { sameNotStarted } from '@/lib/not-started';
+import {
+  buildMemoryDraftFromMessage,
+  canWriteMemories,
+  resolveMemoryProjectSlug,
+  type MemoryDraft,
+} from '@/lib/project-memory';
 import {
   computeInitialVisibleStart,
   expandEarlierWindow,
@@ -387,6 +394,7 @@ export function ThreadDetailScreen({
     connectionState,
     refreshAll,
     threads,
+    activeProjectSlug,
     followedThreadIds,
     setThreadFollow,
     loadChannelApprovals,
@@ -649,6 +657,33 @@ export function ThreadDetailScreen({
     }, 350);
     return () => clearTimeout(timer);
   }, [ackMessages, caller?.agent_id, opMessage, replies]);
+
+  const [memoryDraftToSave, setMemoryDraftToSave] = useState<{
+    draft: Partial<MemoryDraft>;
+    projectSlug: string;
+  } | null>(null);
+  const canSaveMemory = canWriteMemories(caller?.role);
+
+  const handleSaveReplyAsMemory = useCallback(
+    (msg: Message) => {
+      const resolvedSlug = resolveMemoryProjectSlug(
+        msg.project_slug,
+        thread?.project_slug,
+        activeProjectSlug,
+      );
+      if (!resolvedSlug) return;
+      setMemoryDraftToSave({
+        projectSlug: resolvedSlug,
+        draft: buildMemoryDraftFromMessage({
+          body: msg.body,
+          authorId: msg.author_id,
+          channel: msg.channel,
+          seq: msg.seq,
+        }),
+      });
+    },
+    [activeProjectSlug, thread?.project_slug],
+  );
 
   const handleTogglePinReply = useCallback(
     async (msg: Message) => {
@@ -1208,6 +1243,11 @@ export function ThreadDetailScreen({
         resolved && resolved.mode !== 'missing' ? resolved.approval : null;
       const inlineApprovalMode =
         resolved && resolved.mode !== 'missing' ? resolved.mode : null;
+      const replyMemorySlug = resolveMemoryProjectSlug(
+        reply.project_slug,
+        thread?.project_slug,
+        activeProjectSlug,
+      );
       return (
         <View style={{ paddingBottom: spacing.sm }}>
           <MessageRow
@@ -1225,20 +1265,27 @@ export function ThreadDetailScreen({
             onQuote={handleQuoteReply}
             onReply={handleReplyToMessage}
             onTogglePin={handleTogglePinReply}
+            onSaveAsMemory={
+              canSaveMemory && replyMemorySlug ? handleSaveReplyAsMemory : undefined
+            }
           />
         </View>
       );
     },
     [
+      activeProjectSlug,
       agentProfilesById,
+      canSaveMemory,
       findAgent,
       handleJumpToApprovalSeq,
       handleQuoteReply,
       handleReplyToMessage,
+      handleSaveReplyAsMemory,
       handleTogglePinReply,
       highlightedSeq,
       lastReplySeq,
       pinningSeq,
+      thread?.project_slug,
       threadApprovalIndex,
     ],
   );
@@ -1471,6 +1518,26 @@ export function ThreadDetailScreen({
                 void copyText(formatThreadDeepLink(thread), 'Copied thread link');
               }}
               onTogglePin={() => void handleTogglePin()}
+              onSaveAsMemory={
+                (() => {
+                  const opMemorySlug = resolveMemoryProjectSlug(
+                    thread.project_slug,
+                    activeProjectSlug,
+                  );
+                  if (!canSaveMemory || !opMemorySlug) return undefined;
+                  return () =>
+                    setMemoryDraftToSave({
+                      projectSlug: opMemorySlug,
+                      draft: buildMemoryDraftFromMessage({
+                        body: thread.body || thread.title,
+                        threadTitle: thread.title,
+                        authorId: thread.author_id,
+                        channel: `thread:${thread.id}`,
+                        seq: opMessage?.seq ?? null,
+                      }),
+                    });
+                })()
+              }
               onSendTo={
                 caller?.role !== 'read_only' && !thread.locked
                   ? async (targets) => {
@@ -1624,9 +1691,11 @@ export function ThreadDetailScreen({
       </View>
     );
   }, [
+    activeProjectSlug,
     agentProfilesById,
     caller?.agent_id,
     caller?.role,
+    canSaveMemory,
     canWriteThread,
     colors.accent,
     colors.accentBorder,
@@ -1831,6 +1900,16 @@ export function ThreadDetailScreen({
           ) : null}
         </>
       ) : null}
+      <MemoryEditorModal
+        visible={memoryDraftToSave !== null}
+        projectSlug={
+          memoryDraftToSave?.projectSlug ??
+          resolveMemoryProjectSlug(thread?.project_slug, activeProjectSlug)
+        }
+        initialDraft={memoryDraftToSave?.draft ?? null}
+        modalTitle="Save as Memory"
+        onClose={() => setMemoryDraftToSave(null)}
+      />
     </View>
   );
 }

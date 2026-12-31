@@ -8,9 +8,10 @@ use async_trait::async_trait;
 use bridge_connectors::{GitHubBridge, PrMergeState, extract_task_refs};
 use bridge_core::{
     AgentDispatchSettings, BridgeError, BridgeResult, BridgeStore, BuildLeaseSnapshot,
-    CreateGitHubRepo, DefaultBranchChecks, GitHubRepoInfo, PrMergeMethod, ProjectDispatchSettings,
-    PullRequestChecks, ReviewRecord, VerificationRun, VerifySuite, WorkItem,
-    classify_checks_status, now_rfc3339,
+    CreateGitHubRepo, DefaultBranchChecks, GitHubRepoInfo, MemoryFilter, MemoryRecallHit,
+    MemoryRecallMode, PrMergeMethod, ProjectDispatchSettings, ProjectMemory, PullRequestChecks,
+    ReviewRecord, SkillMode, VerificationRun, VerifySuite, WorkItem, classify_checks_status,
+    now_rfc3339,
 };
 use bridge_dispatch::{DispatchReloader, effective_agent_config};
 use bridge_mcp::{
@@ -28,6 +29,7 @@ use crate::default_branch_ci::{
     record_and_notify_default_branch_checks,
 };
 use crate::item_diff::MAX_RAW_DIFF_BYTES;
+use crate::memory::{EmbeddingConfig, MemoryEngine};
 use crate::state::{DispatchBaseline, resolve_effective_build_priority};
 
 /// Runtime health snapshot for the GitHub PR/review bridge.
@@ -303,6 +305,8 @@ pub struct GitHubBridgeHooks {
     dispatch_baseline: DispatchBaseline,
     /// Hub build-lease service coordinating verification runs with host builds.
     build_leases: Arc<BuildLeaseService>,
+    /// Shared project memory engine powering MCP semantic search, effective listing, dedup, and cache invalidation.
+    memory_engine: Arc<MemoryEngine>,
 }
 
 impl std::fmt::Debug for GitHubBridgeHooks {
@@ -326,13 +330,24 @@ impl GitHubBridgeHooks {
         let cleaned_repo = default_repo
             .map(|r| r.trim().to_string())
             .filter(|r| !r.is_empty());
+        let dispatch_baseline = DispatchBaseline::default();
+        let baseline_for_memory = dispatch_baseline.clone();
+        let memory_engine = Arc::new(
+            MemoryEngine::new(
+                Arc::clone(&store),
+                EmbeddingConfig::lexical_only(),
+                std::env::temp_dir().join("bridge-memory-default"),
+            )
+            .with_repo_root_resolver(move |slug| baseline_for_memory.repo_path_for(slug)),
+        );
         Self {
             store,
             bridge,
             default_repo: cleaned_repo,
             status,
-            dispatch_baseline: DispatchBaseline::default(),
+            dispatch_baseline,
             build_leases: Arc::new(BuildLeaseService::new()),
+            memory_engine,
         }
     }
 
@@ -348,6 +363,14 @@ impl GitHubBridgeHooks {
     #[must_use]
     pub fn with_build_leases(mut self, build_leases: Arc<BuildLeaseService>) -> Self {
         self.build_leases = build_leases;
+        self
+    }
+
+    /// Shares the Hub's [`MemoryEngine`] so MCP tools and REST routes share vector caches, repo
+    /// loaders, disk mirrors, and background embedder wakeups.
+    #[must_use]
+    pub fn with_memory_engine(mut self, memory_engine: Arc<MemoryEngine>) -> Self {
+        self.memory_engine = memory_engine;
         self
     }
 
@@ -791,6 +814,69 @@ impl BridgeHooks for GitHubBridgeHooks {
         }
         self.validate_target_without_reloader(project_row, &agent_settings, slug, target)
             .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn search_project_memories(
+        &self,
+        project: &str,
+        query: &str,
+        concepts: &[String],
+        kinds: &[String],
+        recall_modes: &[MemoryRecallMode],
+        agent_id: Option<&str>,
+        mode: Option<SkillMode>,
+        top_k: usize,
+        min_similarity_override: Option<f64>,
+    ) -> BridgeResult<Option<Vec<MemoryRecallHit>>> {
+        let hits = self
+            .memory_engine
+            .search_memories(
+                project,
+                query,
+                concepts,
+                kinds,
+                recall_modes,
+                agent_id,
+                mode,
+                top_k,
+                min_similarity_override,
+            )
+            .await?;
+        Ok(Some(hits))
+    }
+
+    async fn list_effective_project_memories(
+        &self,
+        project: &str,
+        filter: &MemoryFilter,
+    ) -> BridgeResult<Option<Vec<ProjectMemory>>> {
+        let effective = self
+            .memory_engine
+            .load_effective_memories(project, filter, false)
+            .await?;
+        Ok(Some(effective.memories))
+    }
+
+    async fn on_memory_mutated(&self, project: &str, memory_id: &str, deleted: bool) {
+        self.memory_engine
+            .on_memory_mutated(project, memory_id, deleted)
+            .await;
+    }
+
+    async fn find_similar_project_memories(
+        &self,
+        project: &str,
+        title: &str,
+        body: &str,
+        concepts: &[String],
+        exclude_id: Option<&str>,
+    ) -> BridgeResult<Option<Vec<MemoryRecallHit>>> {
+        let hits = self
+            .memory_engine
+            .find_similar_memories(project, title, body, concepts, exclude_id)
+            .await?;
+        Ok(Some(hits))
     }
 }
 

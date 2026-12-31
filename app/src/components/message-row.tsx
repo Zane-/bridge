@@ -36,6 +36,7 @@ export interface MessageRowProps {
   onQuote: (msg: Message) => void;
   onReply?: (msg: Message) => void;
   onTogglePin: (msg: Message) => void;
+  onSaveAsMemory?: (msg: Message) => void;
 }
 
 const styles = StyleSheet.create({
@@ -283,6 +284,7 @@ function MessageRowInner({
   onQuote,
   onReply,
   onTogglePin,
+  onSaveAsMemory,
 }: MessageRowProps) {
   const { colors } = useAppTheme();
   const { caller, copyText, humanMembersById, sendMessageTo, showToast } = useBridgeMedia();
@@ -319,6 +321,7 @@ function MessageRowInner({
   const handleQuote = useCallback(() => onQuote(item), [onQuote, item]);
   const handleReply = useCallback(() => onReply?.(item), [onReply, item]);
   const handleTogglePin = useCallback(() => onTogglePin(item), [onTogglePin, item]);
+  const handleSaveAsMemory = useCallback(() => onSaveAsMemory?.(item), [onSaveAsMemory, item]);
   const handleCopyLink = useCallback(() => {
     void copyText(formatMessageDeepLink(item), `Copied link to #${item.seq}`);
   }, [copyText, item]);
@@ -453,6 +456,7 @@ function MessageRowInner({
             onReply={!isOwnMessage && onReply ? handleReply : undefined}
             onCopyLink={handleCopyLink}
             onTogglePin={handleTogglePin}
+            onSaveAsMemory={canWrite && onSaveAsMemory ? handleSaveAsMemory : undefined}
             onSendTo={canWrite && item.seq > 0 ? handleSendTo : undefined}
             sendToAgents={sendToAgents}
             existingMentions={item.mentions}
@@ -534,6 +538,7 @@ function MessageRowInner({
             onReply={!isOwnMessage && onReply ? handleReply : undefined}
             onCopyLink={handleCopyLink}
             onTogglePin={handleTogglePin}
+            onSaveAsMemory={canWrite && onSaveAsMemory ? handleSaveAsMemory : undefined}
             onSendTo={canWrite && item.seq > 0 ? handleSendTo : undefined}
             sendToAgents={sendToAgents}
             existingMentions={item.mentions}
@@ -569,6 +574,7 @@ export const MessageRow = React.memo(MessageRowInner, (prev, next) => {
     prev.onJumpToApprovalSeq === next.onJumpToApprovalSeq &&
     prev.onQuote === next.onQuote &&
     prev.onReply === next.onReply &&
-    prev.onTogglePin === next.onTogglePin
+    prev.onTogglePin === next.onTogglePin &&
+    prev.onSaveAsMemory === next.onSaveAsMemory
   );
 });

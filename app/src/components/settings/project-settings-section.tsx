@@ -11,6 +11,7 @@ import type { Project, ProjectDispatchSettings } from '@/types/bridge';
 import { ProjectCreateForm } from './project-create-form';
 import { ProjectDetailView } from './project-detail-view';
 import { ProjectMembersView } from './project-members-view';
+import { ProjectMemoryView } from './project-memory-view';
 import { ProjectModelRoutingView } from './project-model-routing-view';
 import { ProjectSkillsView } from './project-skills-view';
 import { SettingsGroup, SettingsRow, SettingsSectionCard } from './settings-primitives';
@@ -22,6 +23,7 @@ type ProjectsSubView =
   | { kind: 'autopilots'; slug: string }
   | { kind: 'model_routing'; slug: string }
   | { kind: 'skills'; slug: string }
+  | { kind: 'memory'; slug: string }
   | { kind: 'members'; slug: string };
 
 function buildProjectSubtitle(
@@ -169,6 +171,20 @@ export function ProjectSettingsSection({
     }
   }
 
+  if (subView.kind === 'memory') {
+    const selectedProject = projects.find(
+      (p) => p.slug.toLowerCase() === subView.slug.toLowerCase(),
+    );
+    if (selectedProject) {
+      return (
+        <ProjectMemoryView
+          project={selectedProject}
+          onBack={() => setSubView({ kind: 'detail', slug: selectedProject.slug })}
+        />
+      );
+    }
+  }
+
   if (subView.kind === 'members') {
     const selectedProject = projects.find(
       (p) => p.slug.toLowerCase() === subView.slug.toLowerCase(),
@@ -201,6 +217,9 @@ export function ProjectSettingsSection({
           }
           onOpenSkills={() =>
             setSubView({ kind: 'skills', slug: selectedProject.slug })
+          }
+          onOpenMemory={() =>
+            setSubView({ kind: 'memory', slug: selectedProject.slug })
           }
           onOpenDispatchConfig={onOpenDispatchConfig}
           onOpenMembers={() => setSubView({ kind: 'members', slug: selectedProject.slug })}

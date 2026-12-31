@@ -1966,6 +1966,13 @@ pub trait BridgeStore: Send + Sync {
         Ok(None)
     }
 
+    /// Returns `true` when `run_id` was triggered or coalesced with any untrusted external
+    /// message (`Discord` or `GitHub`).
+    async fn dispatch_run_has_untrusted_trigger(&self, run_id: &str) -> BridgeResult<bool> {
+        let _ = run_id;
+        Ok(false)
+    }
+
     /// Lists dispatch runs matching `filter`, newest first.
     async fn query_dispatch_runs(
         &self,
@@ -3614,6 +3621,190 @@ pub trait BridgeStore: Send + Sync {
         Ok(0)
     }
 
+    // --- Project memories ---
+
+    /// Creates a new project memory, auto-demoting any same-project memory targeted by a
+    /// [`crate::MemoryLinkRel::Supersedes`] link to `hidden`, and broadcasts
+    /// [`HubEvent::MemoryUpdated`].
+    async fn create_memory(
+        &self,
+        input: crate::CreateProjectMemory,
+    ) -> BridgeResult<crate::ProjectMemory> {
+        let _ = input;
+        Err(memories_unsupported())
+    }
+
+    /// Fetches a single project memory by ID.
+    async fn get_memory(&self, id: &str) -> BridgeResult<Option<crate::ProjectMemory>> {
+        let _ = id;
+        Ok(None)
+    }
+
+    /// Fetches a single project memory by `(project_slug, slug)` (case-insensitive).
+    async fn get_memory_by_slug(
+        &self,
+        project_slug: &str,
+        slug: &str,
+    ) -> BridgeResult<Option<crate::ProjectMemory>> {
+        let _ = (project_slug, slug);
+        Ok(None)
+    }
+
+    /// Lists project memories matching `filter`, ordered by priority descending then `updated_at`
+    /// descending.
+    async fn list_memories(
+        &self,
+        filter: crate::MemoryFilter,
+    ) -> BridgeResult<Vec<crate::ProjectMemory>> {
+        let _ = filter;
+        Ok(Vec::new())
+    }
+
+    /// Applies a partial update to an existing project memory, auto-demoting any same-project
+    /// memory targeted by a [`crate::MemoryLinkRel::Supersedes`] link to `hidden`, and broadcasts
+    /// [`HubEvent::MemoryUpdated`].
+    async fn update_memory(
+        &self,
+        id: &str,
+        patch: crate::UpdateProjectMemory,
+    ) -> BridgeResult<crate::ProjectMemory> {
+        let _ = (id, patch);
+        Err(memories_unsupported())
+    }
+
+    /// Permanently deletes a project memory by ID, returning its owning `project_slug`, and
+    /// broadcasts [`HubEvent::MemoryDeleted`].
+    async fn delete_memory(&self, id: &str) -> BridgeResult<String> {
+        let _ = id;
+        Err(memories_unsupported())
+    }
+
+    /// Lists distinct sorted concept tags across non-hidden memories in `project_slug`.
+    async fn list_memory_concepts(&self, project_slug: &str) -> BridgeResult<Vec<String>> {
+        let _ = project_slug;
+        Ok(Vec::new())
+    }
+
+    /// Executes an `FTS5` `BM25` search over memories in `project_slug`, filtered by `recall_modes`
+    /// (defaulting to non-hidden modes when empty) and [`crate::MemoryScope::matches`], returning
+    /// `(memory, positive_bm25_score)` pairs ranked highest score first.
+    async fn search_memories_fts(
+        &self,
+        project_slug: &str,
+        query: &str,
+        recall_modes: &[crate::MemoryRecallMode],
+        agent_id: Option<&str>,
+        mode: Option<crate::SkillMode>,
+        limit: usize,
+    ) -> BridgeResult<Vec<(crate::ProjectMemory, f64)>> {
+        let _ = (project_slug, query, recall_modes, agent_id, mode, limit);
+        Ok(Vec::new())
+    }
+
+    /// Inserts or replaces the stored dense vector embedding for a memory.
+    async fn upsert_memory_embedding(
+        &self,
+        record: crate::MemoryEmbeddingRecord,
+    ) -> BridgeResult<()> {
+        let _ = record;
+        Err(memories_unsupported())
+    }
+
+    /// Lists all stored embeddings for `project_slug`.
+    async fn list_memory_embeddings(
+        &self,
+        project_slug: &str,
+    ) -> BridgeResult<Vec<crate::MemoryEmbeddingRecord>> {
+        let _ = project_slug;
+        Ok(Vec::new())
+    }
+
+    /// Lists non-hidden memories in `project_slug` whose stored embedding is missing, belongs to a
+    /// different `(provider, model)`, or has a stale `content_hash`.
+    async fn list_stale_memories_for_embedding(
+        &self,
+        project_slug: &str,
+        provider: &str,
+        model: &str,
+        limit: usize,
+    ) -> BridgeResult<Vec<crate::ProjectMemory>> {
+        let _ = (project_slug, provider, model, limit);
+        Ok(Vec::new())
+    }
+
+    /// Deletes the stored embedding for `memory_id`, if present.
+    async fn delete_memory_embedding(&self, memory_id: &str) -> BridgeResult<()> {
+        let _ = memory_id;
+        Err(memories_unsupported())
+    }
+
+    /// Fetches per-project memory settings, returning defaults when none have been persisted yet.
+    async fn get_memory_settings(
+        &self,
+        project_slug: &str,
+    ) -> BridgeResult<crate::ProjectMemorySettings> {
+        Ok(crate::ProjectMemorySettings::default_for_project(
+            project_slug,
+        ))
+    }
+
+    /// Updates per-project memory settings after validating all configured bounds.
+    async fn upsert_memory_settings(
+        &self,
+        project_slug: &str,
+        patch: crate::UpdateProjectMemorySettings,
+    ) -> BridgeResult<crate::ProjectMemorySettings> {
+        let _ = (project_slug, patch);
+        Err(memories_unsupported())
+    }
+
+    /// Atomically appends recall telemetry rows, increments `recall_count` and `last_recalled_at`
+    /// on recalled memories, and prunes old log rows beyond the per-project retention cap.
+    async fn record_memory_recalls(
+        &self,
+        entries: Vec<crate::RecordMemoryRecall>,
+    ) -> BridgeResult<Vec<crate::MemoryRecallLogEntry>> {
+        let _ = entries;
+        Ok(Vec::new())
+    }
+
+    /// Lists recall telemetry entries recorded for `run_id`, in chronological insertion order.
+    async fn list_run_memory_recalls(
+        &self,
+        run_id: &str,
+    ) -> BridgeResult<Vec<crate::MemoryRecallLogEntry>> {
+        let _ = run_id;
+        Ok(Vec::new())
+    }
+
+    /// Creates or updates an admin override (`recall_mode` / `priority`) for a repo memory file.
+    async fn upsert_repo_memory_override(
+        &self,
+        input: crate::UpsertRepoMemoryOverride,
+    ) -> BridgeResult<crate::RepoMemoryOverride> {
+        let _ = input;
+        Err(memories_unsupported())
+    }
+
+    /// Lists all admin repo-memory overrides for `project_slug`.
+    async fn list_repo_memory_overrides(
+        &self,
+        project_slug: &str,
+    ) -> BridgeResult<Vec<crate::RepoMemoryOverride>> {
+        let _ = project_slug;
+        Ok(Vec::new())
+    }
+
+    /// Deletes an admin override for `(project_slug, repo_path)`. Returns `true` if a row existed.
+    async fn delete_repo_memory_override(
+        &self,
+        project_slug: &str,
+        repo_path: &str,
+    ) -> BridgeResult<bool> {
+        let _ = (project_slug, repo_path);
+        Err(memories_unsupported())
+    }
+
     // --- Live event stream ---
 
     /// Subscribes to live [`HubEvent`] notifications for SSE streams and `bridge_wait`.
@@ -3622,4 +3813,8 @@ pub trait BridgeStore: Send + Sync {
 
 fn calls_unsupported() -> crate::BridgeError {
     crate::BridgeError::Storage("voice calls are not implemented for this store".to_string())
+}
+
+fn memories_unsupported() -> crate::BridgeError {
+    crate::BridgeError::Storage("project memories are not implemented for this store".to_string())
 }

@@ -8,16 +8,20 @@ use std::sync::{Arc, Mutex, OnceLock, RwLock};
 use std::time::{Duration, Instant};
 
 use bridge_core::{
-    BridgeError, BridgeResult, BridgeStore, DEFAULT_MIN_SIMILARITY_BPS, HubEvent, MemoryConfidence,
-    MemoryEmbeddingRecord, MemoryEmbeddingStatus, MemoryFilter, MemoryPromptInput, MemoryRecallHit,
-    MemoryRecallMode, MemoryRecallResponse, MemorySource, ProjectMemory, ProjectMemorySettings,
-    RecordMemoryRecall, RepoMemoryOverride, SkillMode, format_memory_prompt_section, now_rfc3339,
-    redact_secrets,
+    BridgeError, BridgeResult, BridgeStore, CachePersistenceStore, Clock,
+    DEFAULT_MIN_SIMILARITY_BPS, HubEvent, InMemoryCachePersistenceStore, MAX_CACHE_ENTRY_BYTES,
+    MemoryConfidence, MemoryEmbeddingRecord, MemoryEmbeddingStatus, MemoryFilter,
+    MemoryPromptInput, MemoryRecallHit, MemoryRecallMode, MemoryRecallResponse, MemorySource,
+    ProjectMemory, ProjectMemorySettings, RecordMemoryRecall, RepoMemoryOverride, SkillMode,
+    SystemClock, format_memory_prompt_section, l2_normalize, now_rfc3339, redact_secrets,
 };
 use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
 use tokio::sync::Notify;
 use tokio::sync::broadcast;
 use tracing::{debug, warn};
+
+use crate::cache::{PersistentTtlCache, TtlCacheConfig};
 
 use crate::memory::embeddings::{
     EmbeddingConfig, EmbeddingProvider, EmbeddingProviderRegistry, MAX_EMBEDDING_INPUT_CHARS,
@@ -44,6 +48,53 @@ pub use crate::memory::scoring::{
 const QUERY_EMBED_TIMEOUT: Duration = Duration::from_millis(2_500);
 const MIN_CANDIDATE_POOL: usize = 25;
 const MAX_SIMILAR_RESULTS: usize = 5;
+
+/// Persistent TTL cache namespace storing L2-normalized query embedding vectors (`Vec<f32>`).
+///
+/// Keys are `SHA-256` hashes over `(provider, model, redacted_truncated_query)` and values store
+/// only floating-point vectors — never raw query text or unredacted secrets.
+pub const QUERY_EMBEDDING_CACHE_NAMESPACE: &str = "memory.query_embeddings";
+
+/// Active schema version for [`QUERY_EMBEDDING_CACHE_NAMESPACE`].
+pub const QUERY_EMBEDDING_CACHE_SCHEMA_VERSION: u32 = 1;
+
+/// Default TTL (`24h`) for cached query embedding vectors.
+pub const QUERY_EMBEDDING_CACHE_DEFAULT_TTL: Duration = Duration::from_hours(24);
+
+/// Default maximum cached query embeddings retained per project partition.
+pub const QUERY_EMBEDDING_CACHE_MAX_PER_PROJECT: usize = 512;
+
+/// Default maximum total cached query embeddings retained across all projects.
+pub const QUERY_EMBEDDING_CACHE_MAX_TOTAL: usize = 4_096;
+
+/// Returns the default [`TtlCacheConfig`] for [`MemoryEngine`]'s query embedding cache.
+#[must_use]
+pub fn default_query_embedding_cache_config() -> TtlCacheConfig {
+    TtlCacheConfig {
+        namespace: QUERY_EMBEDDING_CACHE_NAMESPACE.to_string(),
+        schema_version: QUERY_EMBEDDING_CACHE_SCHEMA_VERSION,
+        default_ttl: QUERY_EMBEDDING_CACHE_DEFAULT_TTL,
+        max_entries_per_project: QUERY_EMBEDDING_CACHE_MAX_PER_PROJECT,
+        max_total_entries: QUERY_EMBEDDING_CACHE_MAX_TOTAL,
+        max_entry_bytes: MAX_CACHE_ENTRY_BYTES,
+    }
+}
+
+/// Computes the deterministic, secret-free cache key for a redacted, truncated query string.
+#[must_use]
+pub(crate) fn query_embedding_cache_key(
+    provider_name: &str,
+    model_name: &str,
+    redacted_truncated_query: &str,
+) -> String {
+    let mut hasher = Sha256::new();
+    hasher.update(provider_name.as_bytes());
+    hasher.update([0_u8]);
+    hasher.update(model_name.as_bytes());
+    hasher.update([0_u8]);
+    hasher.update(redacted_truncated_query.as_bytes());
+    hex::encode(hasher.finalize())
+}
 
 /// Empirically calibrated default minimum cosine similarity (`0.56`) for `nomic-embed-text` when
 /// the project keeps the untouched [`DEFAULT_MIN_SIMILARITY_BPS`] (`3500` = `0.35`), eliminating
@@ -417,6 +468,7 @@ pub struct MemoryEngine {
     registry: Arc<EmbeddingProviderRegistry>,
     vector_cache: Arc<ProjectVectorCache>,
     repo_cache: Arc<RepoMemoryCache>,
+    query_embedding_cache: Arc<PersistentTtlCache<Vec<f32>>>,
     recall_cache: RwLock<RecallCacheState>,
     store_events: Mutex<broadcast::Receiver<HubEvent>>,
     data_dir: PathBuf,
@@ -473,11 +525,17 @@ impl MemoryEngine {
         data_dir: PathBuf,
     ) -> Self {
         let store_events = Mutex::new(store.subscribe());
+        let query_embedding_cache = Arc::new(PersistentTtlCache::new(
+            default_query_embedding_cache_config(),
+            Arc::new(SystemClock),
+            Arc::new(InMemoryCachePersistenceStore::new()),
+        ));
         Self {
             store,
             registry,
             vector_cache: Arc::new(ProjectVectorCache::new()),
             repo_cache: Arc::new(RepoMemoryCache::new()),
+            query_embedding_cache,
             recall_cache: RwLock::new(RecallCacheState::default()),
             store_events,
             data_dir,
@@ -590,6 +648,31 @@ impl MemoryEngine {
         }
     }
 
+    /// Attaches a custom [`PersistentTtlCache`] for query embeddings (useful for custom TTLs or
+    /// tests).
+    #[must_use]
+    pub fn with_query_embedding_cache(mut self, cache: Arc<PersistentTtlCache<Vec<f32>>>) -> Self {
+        self.query_embedding_cache = cache;
+        self
+    }
+
+    /// Configures the query embedding cache with an injected [`Clock`] and
+    /// [`CachePersistenceStore`] (e.g. `SystemClock` + `SqliteStore` in `bridge serve`, or
+    /// `FakeClock` + `InMemoryCachePersistenceStore`/`SqliteStore` in tests).
+    #[must_use]
+    pub fn with_cache_persistence(
+        mut self,
+        clock: Arc<dyn Clock>,
+        persistence: Arc<dyn CachePersistenceStore>,
+    ) -> Self {
+        self.query_embedding_cache = Arc::new(PersistentTtlCache::new(
+            default_query_embedding_cache_config(),
+            clock,
+            persistence,
+        ));
+        self
+    }
+
     /// Attaches a dynamic fallback resolver for mapping `project_slug -> repo_root` (e.g.
     /// `DispatchBaseline::repo_path_for`).
     #[must_use]
@@ -669,6 +752,13 @@ impl MemoryEngine {
     #[must_use]
     pub fn repo_cache(&self) -> &Arc<RepoMemoryCache> {
         &self.repo_cache
+    }
+
+    /// Returns the shared persistent query-embedding TTL cache for lifecycle registration and
+    /// inspection.
+    #[must_use]
+    pub fn query_embedding_cache(&self) -> Arc<PersistentTtlCache<Vec<f32>>> {
+        Arc::clone(&self.query_embedding_cache)
     }
 
     /// Returns the Hub data directory used for optional disk mirrors.
@@ -1398,7 +1488,10 @@ impl MemoryEngine {
         if probe_text.trim().is_empty() {
             return cosine_scores;
         }
-        let Some(query_vec) = self.embed_query_bounded(provider, &probe_text).await else {
+        let Some(query_vec) = self
+            .embed_query_bounded(project_slug, provider, &probe_text)
+            .await
+        else {
             return cosine_scores;
         };
         if self
@@ -1672,11 +1765,15 @@ impl MemoryEngine {
 
     async fn embed_query_bounded(
         &self,
+        project_slug: &str,
         provider: &dyn EmbeddingProvider,
         query: &str,
     ) -> Option<Vec<f32>> {
+        if provider.is_lexical_only() {
+            return None;
+        }
         let trimmed = query.trim();
-        if trimmed.is_empty() || provider.is_lexical_only() {
+        if trimmed.is_empty() {
             return None;
         }
         let redacted = redact_secrets(trimmed);
@@ -1684,26 +1781,53 @@ impl MemoryEngine {
         if bounded.is_empty() {
             return None;
         }
-        let inputs = vec![bounded];
-        match tokio::time::timeout(QUERY_EMBED_TIMEOUT, provider.embed_batch(&inputs)).await {
-            Ok(Ok(mut vecs)) => vecs.pop().filter(|v| !v.is_empty()),
-            Ok(Err(err)) => {
-                debug!(
-                    provider = %provider.name(),
-                    error = %err,
-                    "memory query embedding failed; degrading to lexical fallback"
-                );
-                None
-            }
-            Err(_) => {
-                warn!(
-                    provider = %provider.name(),
-                    timeout_ms = QUERY_EMBED_TIMEOUT.as_millis(),
-                    "memory query embedding timed out; degrading to lexical fallback"
-                );
-                None
-            }
+        let slug = normalize_slug(project_slug);
+        let cache_key = query_embedding_cache_key(provider.name(), provider.model(), &bounded);
+        if !slug.is_empty()
+            && let Some(cached) = self.query_embedding_cache.get(&slug, &cache_key)
+        {
+            return Some(cached);
         }
+        let epoch_token = (!slug.is_empty()).then(|| self.query_embedding_cache.begin_load(&slug));
+        let inputs = vec![bounded];
+        let raw_vec =
+            match tokio::time::timeout(QUERY_EMBED_TIMEOUT, provider.embed_batch(&inputs)).await {
+                Ok(Ok(mut vecs)) => vecs.pop().filter(|v| !v.is_empty())?,
+                Ok(Err(err)) => {
+                    debug!(
+                        provider = %provider.name(),
+                        error = %err,
+                        "memory query embedding failed; degrading to lexical fallback"
+                    );
+                    return None;
+                }
+                Err(_) => {
+                    warn!(
+                        provider = %provider.name(),
+                        timeout_ms = QUERY_EMBED_TIMEOUT.as_millis(),
+                        "memory query embedding timed out; degrading to lexical fallback"
+                    );
+                    return None;
+                }
+            };
+        if !raw_vec.iter().all(|v| v.is_finite()) {
+            warn!(
+                provider = %provider.name(),
+                "ignoring non-finite query embedding vector"
+            );
+            return None;
+        }
+        let normalized = l2_normalize(&raw_vec);
+        if let Some(ref token) = epoch_token {
+            let _ = self.query_embedding_cache.commit_loaded(
+                token,
+                &slug,
+                cache_key,
+                normalized.clone(),
+                None,
+            );
+        }
+        Some(normalized)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1769,7 +1893,10 @@ impl MemoryEngine {
         pool_size: usize,
     ) -> (HashMap<String, (usize, f64)>, bool) {
         let mut vec_ranks = HashMap::new();
-        let Some(query_vec) = self.embed_query_bounded(provider, query).await else {
+        let Some(query_vec) = self
+            .embed_query_bounded(project_slug, provider, query)
+            .await
+        else {
             return (vec_ranks, false);
         };
         if let Err(err) = self

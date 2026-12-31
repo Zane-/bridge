@@ -5,6 +5,7 @@ mod assign;
 mod attachments;
 mod autopilots;
 mod board;
+mod cache;
 mod calls;
 mod dispatch;
 pub(crate) mod dispatch_config;
@@ -61,6 +62,7 @@ pub fn api_router() -> Router<AppState> {
             post(releases::mark_release_seen),
         )
         .route("/api/telemetry/agents", get(telemetry::get_agent_telemetry))
+        .merge(cache::routes())
         .route("/api/github/sync", post(workspace::post_github_sync))
         // Projects & agents
         .route(

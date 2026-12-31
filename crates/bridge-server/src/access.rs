@@ -22,6 +22,7 @@ pub const ROUTE_ACCESS: &[(Method, &str, MemberAccess)] = &[
     (Method::GET, "/api/releases", MemberProjects(Viewer)),
     (Method::POST, "/api/releases/{version}/seen", OwnData),
     (Method::GET, "/api/telemetry/agents", MemberProjects(Viewer)),
+    (Method::GET, "/api/cache/stats", OwnerOnly),
     (Method::POST, "/api/github/sync", OwnerOnly),
     (Method::GET, "/api/search", MemberProjects(Viewer)),
     (Method::GET, "/api/events", MemberProjects(Viewer)),
@@ -548,6 +549,7 @@ mod tests {
             Project(Approval, Admin)
         );
         for (method, path) in [
+            (Method::GET, "/api/cache/stats"),
             (Method::POST, "/api/verifications"),
             (Method::POST, "/api/approvals/{id}/consume"),
             (Method::DELETE, "/api/milestones/{id}"),

@@ -5,6 +5,7 @@ pub mod auth;
 pub mod autopilot;
 pub mod autopilot_recipes;
 pub mod build_lease;
+pub mod cache;
 pub mod checks;
 pub mod config;
 pub mod diff;
@@ -64,6 +65,12 @@ pub use build_lease::{
     DEFAULT_BUILD_LEASE_TTL_SECS, DEFAULT_BUILD_LEASE_UNITS, HostLoadMetrics,
     MAX_BUILD_LEASE_TTL_SECS, MIN_BUILD_LEASE_TTL_SECS, QUEUED_WAITER_STALE_SECS, QueuedBuildLease,
     default_load_high_watermark, default_pool_capacity,
+};
+pub use cache::{
+    CacheFlushReport, CachePersistenceStore, CacheReloadReport, CacheStats, Clock, FakeClock,
+    InMemoryCachePersistenceStore, MAX_CACHE_ENTRY_BYTES, MAX_CACHE_KEY_CHARS,
+    MAX_CACHE_NAMESPACE_CHARS, MAX_CACHE_PROJECT_SLUG_CHARS, PersistedCacheEntry, SystemClock,
+    validate_cache_entry, validate_cache_namespace, validate_cache_project_slug,
 };
 pub use checks::{FailedCheck, ItemChecks, PullRequestChecks, failure_log_tail};
 pub use config::{

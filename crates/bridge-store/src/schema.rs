@@ -1071,6 +1071,24 @@ CREATE TABLE IF NOT EXISTS repo_memory_overrides (
     updated_at TEXT NOT NULL,
     PRIMARY KEY (project_slug, repo_path)
 );
+
+CREATE TABLE IF NOT EXISTS context_cache_entries (
+    namespace TEXT NOT NULL,
+    project_slug TEXT NOT NULL,
+    cache_key TEXT NOT NULL,
+    schema_version INTEGER NOT NULL,
+    payload_bytes BLOB NOT NULL,
+    created_at_ms INTEGER NOT NULL,
+    expires_at_ms INTEGER NOT NULL,
+    last_accessed_at_ms INTEGER NOT NULL,
+    PRIMARY KEY (namespace, project_slug, cache_key)
+);
+
+CREATE INDEX IF NOT EXISTS idx_context_cache_expiry
+    ON context_cache_entries (expires_at_ms);
+
+CREATE INDEX IF NOT EXISTS idx_context_cache_ns_ver_exp
+    ON context_cache_entries (namespace, schema_version, expires_at_ms DESC, last_accessed_at_ms DESC);
 ";
 
 /// Configures `SQLite` pragmas and applies idempotent DDL + additive migrations.

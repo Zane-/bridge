@@ -276,7 +276,7 @@ impl SqliteStore {
         }
     }
 
-    async fn with_conn<T, F>(&self, op: F) -> BridgeResult<T>
+    pub(crate) async fn with_conn<T, F>(&self, op: F) -> BridgeResult<T>
     where
         T: Send + 'static,
         F: FnOnce(&mut Connection) -> BridgeResult<T> + Send + 'static,

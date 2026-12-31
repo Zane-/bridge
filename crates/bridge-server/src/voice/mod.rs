@@ -37,6 +37,18 @@ pub struct VoiceRuntime {
     pub sessions: CallSessions,
 }
 
+/// The plain HTTP form of a `LiveKit` address: `ws://` becomes `http://` and `wss://` becomes
+/// `https://`. Anything else is returned as it is.
+fn http_url(url: &str) -> String {
+    url.strip_prefix("ws://")
+        .map(|host| format!("http://{host}"))
+        .or_else(|| {
+            url.strip_prefix("wss://")
+                .map(|host| format!("https://{host}"))
+        })
+        .unwrap_or_else(|| url.to_string())
+}
+
 impl std::fmt::Debug for VoiceRuntime {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("VoiceRuntime")
@@ -106,15 +118,7 @@ impl VoiceRuntime {
             .ok_or("voice.livekit_url is not set")?;
         let api_url = match config.livekit_api_url.as_deref().map(str::trim) {
             Some(api) if !api.is_empty() => api.trim_end_matches('/').to_string(),
-            // `ws://` becomes `http://` and `wss://` becomes `https://`.
-            _ => url
-                .strip_prefix("ws://")
-                .map(|host| format!("http://{host}"))
-                .or_else(|| {
-                    url.strip_prefix("wss://")
-                        .map(|host| format!("https://{host}"))
-                })
-                .unwrap_or_else(|| url.clone()),
+            _ => http_url(&url),
         };
         if !api_url.starts_with("http://") && !api_url.starts_with("https://") {
             return Err(

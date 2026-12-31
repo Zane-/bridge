@@ -1067,6 +1067,10 @@ pub struct DecideApproval {
     /// Decision cards: free-form "Other" answer (requires `allow_other`).
     #[serde(default, alias = "decision_text")]
     pub other_text: Option<String>,
+    /// Tool-command approval cards: optional validated granular command prefix override
+    /// (e.g. `"python3 scripts/check-filenames.py"` instead of blanket `"python3"`).
+    #[serde(default)]
+    pub allowed_command: Option<String>,
     /// Optional operator note.
     #[serde(default)]
     pub note: Option<String>,
@@ -3805,14 +3809,19 @@ pub trait BridgeStore: Send + Sync {
     }
 
     /// Records that a voice worker's events stream is open, until the returned guard is dropped.
-    /// Running calls show the worker as down while there is none.
-    fn connect_voice_worker(&self) -> Box<dyn std::any::Any + Send + Sync> {
+    /// Running calls show the worker as down while there is none. `engine` is what the worker
+    /// says it runs.
+    fn connect_voice_worker(
+        &self,
+        engine: Option<crate::SpeechEngine>,
+    ) -> Box<dyn std::any::Any + Send + Sync> {
+        let _ = engine;
         Box::new(())
     }
 
-    /// Whether a voice worker's events stream is open.
-    fn voice_worker_connected(&self) -> bool {
-        false
+    /// What the voice worker says of speech, or `None` while no events stream is open.
+    fn voice_speech_status(&self) -> Option<crate::SpeechStatus> {
+        None
     }
 
     /// Takes the voice worker's report on its speech vendors in a running call, and broadcasts

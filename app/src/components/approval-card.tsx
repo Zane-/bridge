@@ -20,6 +20,12 @@ import {
   getApprovalDisplayTimestamp,
   type ResolvedApprovalOutcome,
 } from '@/lib/needs-you-filters';
+import {
+  buildToolCommandDecisionPayload,
+  detectToolchainOption,
+  extractGranularCommandCandidates,
+  validateToolCommandPrefix,
+} from '@/lib/tool-command-approval';
 import { useBridgeMedia } from '@/state/bridge-store';
 import { MIN_TOUCH_TARGET, radius, spacing, typography, useAppTheme } from '@/theme';
 import type { ApprovalOption, ApprovalRequest } from '@/types/bridge';
@@ -112,6 +118,7 @@ export const ApprovalCard = React.memo(function ApprovalCard({
 
   const requester = agentProfilesById.get(approval.requester_id.toLowerCase());
   const isDecision = approval.kind === 'decision';
+  const isToolCommand = !isDecision && approval.action_kind === 'tool_command';
   const isMultiSelect = isDecision && Boolean(approval.multi_select);
   const allowOther = isDecision && Boolean(approval.allow_other);
   const isPending = approval.state === 'pending';
@@ -133,6 +140,48 @@ export const ApprovalCard = React.memo(function ApprovalCard({
         caller.agent_id.toLowerCase() === approval.requester_id.toLowerCase()));
 
   const optionSpecs = useMemo(() => resolveOptionSpecs(approval), [approval]);
+  const toolCommandCandidates = useMemo(
+    () =>
+      isToolCommand
+        ? extractGranularCommandCandidates(approval.target, approval.details)
+        : [],
+    [isToolCommand, approval.target, approval.details],
+  );
+  const toolchainOption = useMemo(
+    () => (isToolCommand ? detectToolchainOption(optionSpecs) : null),
+    [isToolCommand, optionSpecs],
+  );
+  const hasToolAllowAlways = useMemo(
+    () =>
+      isToolCommand &&
+      optionSpecs.some(
+        (spec) => spec.approves && spec.label.trim().toLowerCase().startsWith('allow always'),
+      ),
+    [isToolCommand, optionSpecs],
+  );
+  const hasToolAllowOnce = useMemo(
+    () =>
+      isToolCommand &&
+      optionSpecs.some((spec) => spec.approves && spec.label.trim().toLowerCase() === 'allow once'),
+    [isToolCommand, optionSpecs],
+  );
+  const defaultToolCommand = toolCommandCandidates[0] ?? approval.target.trim();
+  const toolScopeMode: 'command' | 'toolchain' =
+    draft.toolScopeMode === 'toolchain' && toolchainOption ? 'toolchain' : 'command';
+  const toolCommandPrefix = draft.toolCommandPrefix ?? defaultToolCommand;
+  const setToolScopeMode = (mode: 'command' | 'toolchain') =>
+    updateApprovalDraft(draftKey, () => ({ toolScopeMode: mode }));
+  const setToolCommandPrefix = (value: string) =>
+    updateApprovalDraft(draftKey, () => ({ toolScopeMode: 'command', toolCommandPrefix: value }));
+  const toolCommandError =
+    hasToolAllowAlways && toolScopeMode === 'command'
+      ? validateToolCommandPrefix(toolCommandPrefix)
+      : null;
+  const effectiveOnceCommand =
+    toolScopeMode === 'command' ? toolCommandPrefix : defaultToolCommand;
+  const toolOnceError = hasToolAllowAlways
+    ? validateToolCommandPrefix(effectiveOnceCommand)
+    : null;
   const displayTimestamp = useMemo(() => getApprovalDisplayTimestamp(approval), [approval]);
   const resolvedOutcome = useMemo(() => formatResolvedApprovalOutcome(approval), [approval]);
   const badge = useMemo(
@@ -199,6 +248,31 @@ export const ApprovalCard = React.memo(function ApprovalCard({
     setBusyOption(option);
     try {
       await decideApproval(approval.id, option, note.trim() || undefined);
+      clearApprovalDraft(draftKey);
+    } catch (err) {
+      showToast(err instanceof Error ? err.message : 'Failed to record decision', 'danger');
+    } finally {
+      submittingRef.current = false;
+      setBusyOption(null);
+    }
+  };
+
+  const handleDecideToolCommand = async (action: 'always' | 'once' | 'deny') => {
+    if (submittingRef.current || busyOption || decisionLockedByCutDetails) return;
+    if (action === 'always' && toolScopeMode === 'command' && toolCommandError) return;
+    if (action === 'once' && toolOnceError) return;
+    submittingRef.current = true;
+    setBusyOption(`__tool_${action}__`);
+    try {
+      const payload = buildToolCommandDecisionPayload({
+        action,
+        scopeMode: toolScopeMode,
+        commandPrefix: action === 'once' ? effectiveOnceCommand : toolCommandPrefix,
+        approval,
+        optionSpecs,
+        note,
+      });
+      await decideApproval(approval.id, payload);
       clearApprovalDraft(draftKey);
     } catch (err) {
       showToast(err instanceof Error ? err.message : 'Failed to record decision', 'danger');
@@ -682,6 +756,285 @@ export const ApprovalCard = React.memo(function ApprovalCard({
                     : 'Confirm decision'}
                 </Text>
               </Pressable>
+            </View>
+          ) : hasToolAllowAlways ? (
+            <View style={{ gap: spacing.sm }}>
+              {/* Granular command scope picker + editable prefix */}
+              <View
+                style={{
+                  backgroundColor: colors.canvas,
+                  borderRadius: radius.md,
+                  borderCurve: 'continuous',
+                  borderWidth: 1,
+                  borderColor: colors.border,
+                  padding: spacing.sm + 2,
+                  gap: spacing.xs + 2,
+                }}
+              >
+                <Text style={[typography.caption, { color: colors.textSecondary, fontWeight: '700' }]}>
+                  Scope to allow
+                </Text>
+
+                {toolCommandCandidates.length > 1 || toolchainOption ? (
+                  <View style={{ flexDirection: 'row', flexWrap: 'wrap', gap: 6 }}>
+                    {toolCommandCandidates.map((candidate) => {
+                      const active =
+                        toolScopeMode === 'command' &&
+                        toolCommandPrefix.trim().toLowerCase() === candidate.toLowerCase();
+                      return (
+                        <Pressable
+                          key={candidate}
+                          accessibilityRole="radio"
+                          accessibilityState={{ checked: active, disabled: busyOption !== null }}
+                          disabled={busyOption !== null}
+                          onPress={() => setToolCommandPrefix(candidate)}
+                          style={({ pressed }) => ({
+                            paddingHorizontal: spacing.sm + 2,
+                            paddingVertical: 5,
+                            borderRadius: radius.sm,
+                            backgroundColor: active ? colors.accentSoft : colors.surfaceRaised,
+                            borderWidth: 1,
+                            borderColor: active ? colors.accent : colors.border,
+                            opacity: busyOption !== null ? 0.5 : pressed ? 0.8 : 1,
+                          })}
+                        >
+                          <Text
+                            style={[
+                              typography.mono,
+                              {
+                                fontSize: 12,
+                                color: active ? colors.accent : colors.text,
+                                fontWeight: active ? '700' : '500',
+                              },
+                            ]}
+                          >
+                            {candidate}
+                          </Text>
+                        </Pressable>
+                      );
+                    })}
+                    {toolchainOption ? (
+                      <Pressable
+                        accessibilityRole="radio"
+                        accessibilityState={{
+                          checked: toolScopeMode === 'toolchain',
+                          disabled: busyOption !== null,
+                        }}
+                        disabled={busyOption !== null}
+                        onPress={() => setToolScopeMode('toolchain')}
+                        style={({ pressed }) => ({
+                          paddingHorizontal: spacing.sm + 2,
+                          paddingVertical: 5,
+                          borderRadius: radius.sm,
+                          backgroundColor:
+                            toolScopeMode === 'toolchain'
+                              ? colors.accentSoft
+                              : colors.surfaceRaised,
+                          borderWidth: 1,
+                          borderColor:
+                            toolScopeMode === 'toolchain' ? colors.accent : colors.border,
+                          opacity: busyOption !== null ? 0.5 : pressed ? 0.8 : 1,
+                        })}
+                      >
+                        <Text
+                          style={[
+                            typography.caption,
+                            {
+                              color:
+                                toolScopeMode === 'toolchain' ? colors.accent : colors.text,
+                              fontWeight: toolScopeMode === 'toolchain' ? '700' : '600',
+                            },
+                          ]}
+                        >
+                          {`${toolchainOption.toolchainName} toolchain`}
+                        </Text>
+                      </Pressable>
+                    ) : null}
+                  </View>
+                ) : null}
+
+                {toolScopeMode === 'toolchain' && toolchainOption ? (
+                  <View style={{ gap: 2 }}>
+                    <Text style={[typography.caption, { color: colors.textSecondary, lineHeight: 16 }]}>
+                      {toolchainOption.commandsPreview
+                        ? `Enables the ${toolchainOption.toolchainName} toolchain (${toolchainOption.commandsPreview}) for this project.`
+                        : `Enables the ${toolchainOption.toolchainName} toolchain for this project.`}
+                    </Text>
+                    {hasToolAllowOnce && effectiveOnceCommand ? (
+                      <Text style={[typography.caption, { color: colors.textMuted, lineHeight: 16 }]}>
+                        {`“Allow once” still permits only \`${effectiveOnceCommand}\` for the next turn.`}
+                      </Text>
+                    ) : null}
+                  </View>
+                ) : (
+                  <View style={{ gap: 4 }}>
+                    <BridgeTextInput
+                      value={toolCommandPrefix}
+                      onChangeText={setToolCommandPrefix}
+                      placeholder="e.g. python3 scripts/check.py"
+                      placeholderTextColor={colors.textMuted}
+                      autoCapitalize="none"
+                      autoCorrect={false}
+                      editable={busyOption === null}
+                      style={[
+                        typography.mono,
+                        {
+                          backgroundColor: colors.surface,
+                          color: colors.text,
+                          borderRadius: radius.sm,
+                          borderWidth: 1,
+                          borderColor: toolCommandError ? colors.dangerBorder : colors.border,
+                          paddingHorizontal: spacing.sm + 2,
+                          paddingVertical: 7,
+                          fontSize: 12,
+                        },
+                      ]}
+                    />
+                    {toolCommandError ? (
+                      <Text style={[typography.caption, { color: colors.danger, fontWeight: '600' }]}>
+                        {toolCommandError}
+                      </Text>
+                    ) : (
+                      <Text style={[typography.caption, { color: colors.textMuted, lineHeight: 16 }]}>
+                        {`Allow always adds \`${toolCommandPrefix.trim()}\` to project allowed commands${hasToolAllowOnce ? '; Allow once permits it for the next turn only.' : '.'}`}
+                      </Text>
+                    )}
+                  </View>
+                )}
+              </View>
+
+              <BridgeTextInput
+                value={note}
+                onChangeText={setNote}
+                placeholder="Optional note…"
+                placeholderTextColor={colors.textMuted}
+                editable={busyOption === null}
+                style={{
+                  backgroundColor: colors.canvas,
+                  color: colors.text,
+                  borderRadius: radius.sm,
+                  borderWidth: 1,
+                  borderColor: colors.border,
+                  paddingHorizontal: spacing.md,
+                  paddingVertical: 8,
+                  fontSize: 13,
+                }}
+              />
+
+              <View style={{ flexDirection: 'row', flexWrap: 'wrap', gap: spacing.xs }}>
+                <Pressable
+                  accessibilityRole="button"
+                  disabled={
+                    busyOption !== null ||
+                    decisionLockedByCutDetails ||
+                    (toolScopeMode === 'command' && toolCommandError !== null)
+                  }
+                  onPress={() => void handleDecideToolCommand('always')}
+                  style={({ pressed }) => ({
+                    flexDirection: 'row',
+                    alignItems: 'center',
+                    gap: 6,
+                    paddingHorizontal: spacing.md,
+                    paddingVertical: 8,
+                    borderRadius: radius.sm,
+                    backgroundColor: colors.accent,
+                    borderWidth: 1,
+                    borderColor: colors.accent,
+                    opacity:
+                      busyOption !== null ||
+                      decisionLockedByCutDetails ||
+                      (toolScopeMode === 'command' && toolCommandError !== null)
+                        ? 0.45
+                        : pressed
+                          ? 0.8
+                          : 1,
+                  })}
+                >
+                  {busyOption === '__tool_always__' ? (
+                    <BridgeLoader
+                      size="xs"
+                      color={colors.onAccent}
+                      accessibilityLabel="Submitting decision"
+                    />
+                  ) : null}
+                  <Text style={[typography.caption, { color: colors.onAccent, fontWeight: '700' }]}>
+                    {toolScopeMode === 'toolchain' && toolchainOption
+                      ? toolchainOption.label
+                      : 'Allow always'}
+                  </Text>
+                </Pressable>
+
+                {hasToolAllowOnce ? (
+                  <Pressable
+                    accessibilityRole="button"
+                    disabled={
+                      busyOption !== null ||
+                      decisionLockedByCutDetails ||
+                      toolOnceError !== null
+                    }
+                    onPress={() => void handleDecideToolCommand('once')}
+                    style={({ pressed }) => ({
+                      flexDirection: 'row',
+                      alignItems: 'center',
+                      gap: 6,
+                      paddingHorizontal: spacing.md,
+                      paddingVertical: 8,
+                      borderRadius: radius.sm,
+                      backgroundColor: colors.accentSoft,
+                      borderWidth: 1,
+                      borderColor: colors.accentBorder,
+                      opacity:
+                        busyOption !== null ||
+                        decisionLockedByCutDetails ||
+                        toolOnceError !== null
+                          ? 0.45
+                          : pressed
+                            ? 0.8
+                            : 1,
+                    })}
+                  >
+                    {busyOption === '__tool_once__' ? (
+                      <BridgeLoader
+                        size="xs"
+                        color={colors.accent}
+                        accessibilityLabel="Submitting decision"
+                      />
+                    ) : null}
+                    <Text style={[typography.caption, { color: colors.accent, fontWeight: '700' }]}>
+                      Allow once
+                    </Text>
+                  </Pressable>
+                ) : null}
+
+                <Pressable
+                  accessibilityRole="button"
+                  disabled={busyOption !== null || decisionLockedByCutDetails}
+                  onPress={() => void handleDecideToolCommand('deny')}
+                  style={({ pressed }) => ({
+                    flexDirection: 'row',
+                    alignItems: 'center',
+                    gap: 6,
+                    paddingHorizontal: spacing.md,
+                    paddingVertical: 8,
+                    borderRadius: radius.sm,
+                    backgroundColor: colors.dangerSoft,
+                    borderWidth: 1,
+                    borderColor: colors.dangerBorder,
+                    opacity: busyOption !== null || decisionLockedByCutDetails ? 0.45 : pressed ? 0.8 : 1,
+                  })}
+                >
+                  {busyOption === '__tool_deny__' ? (
+                    <BridgeLoader
+                      size="xs"
+                      color={colors.danger}
+                      accessibilityLabel="Submitting decision"
+                    />
+                  ) : null}
+                  <Text style={[typography.caption, { color: colors.danger, fontWeight: '700' }]}>
+                    Deny
+                  </Text>
+                </Pressable>
+              </View>
             </View>
           ) : (
             <>

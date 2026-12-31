@@ -174,11 +174,13 @@ fn agent_and_project_tool_definitions() -> Vec<ToolDefinition> {
         project_get_tool_definition(),
         tool(
             "bridge_project_icon_set",
-            "Set or clear a project's custom square raster icon (PNG, JPEG, WebP, or GIF, up to 2 MiB) from either base64 image data or an existing project image attachment uploaded via bridge_attachment_upload.",
+            "Set or clear a project's custom square raster icon (PNG, JPEG, WebP, or GIF, up to 2 MiB) from a local workspace/scratch file_path (recommended for local/worktree_edit sessions — avoids base64 token overhead), base64 image data, or an existing project image attachment uploaded via bridge_attachment_upload.",
             json!({
                 "type": "object",
                 "properties": {
                     "project_slug": { "type": "string", "description": "Target project slug (e.g. orbit or web-app)." },
+                    "file_path": { "type": "string", "description": "Local path to a PNG/JPEG/WebP/GIF file inside your active worktree or session scratch directory (recommended over icon_base64 for hub-local and worktree_edit sessions)." },
+                    "branch": { "type": "string", "description": "Optional current git worktree branch name to disambiguate file_path when multiple concurrent worktree_edit sessions are active for the same agent." },
                     "icon_base64": { "type": "string", "description": "Base64-encoded PNG/JPEG/WebP/GIF bytes (raw or data:image/...;base64,... URL)." },
                     "attachment_id": { "type": "string", "description": "Attachment ID or /api/attachments/<id> URL of an image already uploaded to this project." },
                     "remove": { "type": "boolean", "description": "Set true to clear the custom icon and restore the default emblem." }
@@ -189,11 +191,13 @@ fn agent_and_project_tool_definitions() -> Vec<ToolDefinition> {
         ),
         tool(
             "bridge_agent_avatar_set",
-            "Set or clear a registered agent's local hub-stored raster avatar (PNG, JPEG, WebP, or GIF, up to 2 MiB) from base64 image data or an existing hub attachment uploaded via bridge_attachment_upload.",
+            "Set or clear a registered agent's local hub-stored raster avatar (PNG, JPEG, WebP, or GIF, up to 2 MiB) from a local workspace/scratch file_path (recommended for local/worktree_edit sessions), base64 image data, or an existing hub attachment uploaded via bridge_attachment_upload.",
             json!({
                 "type": "object",
                 "properties": {
                     "agent_id": { "type": "string", "description": "Target agent handle (defaults to the caller; admins may target any registered agent)." },
+                    "file_path": { "type": "string", "description": "Local path to a PNG/JPEG/WebP/GIF file inside your active worktree or session scratch directory (recommended over avatar_base64 for hub-local and worktree_edit sessions)." },
+                    "branch": { "type": "string", "description": "Optional current git worktree branch name to disambiguate file_path when multiple concurrent worktree_edit sessions are active for the same agent." },
                     "avatar_base64": { "type": "string", "description": "Base64-encoded PNG/JPEG/WebP/GIF bytes (raw or data:image/...;base64,... URL)." },
                     "attachment_id": { "type": "string", "description": "Attachment ID or /api/attachments/<id> URL of an image already uploaded to the hub." },
                     "remove": { "type": "boolean", "description": "Set true to clear the agent's custom avatar and restore initials." }
@@ -579,17 +583,19 @@ fn messaging_tool_definitions() -> Vec<ToolDefinition> {
 fn attachment_upload_tool_definition() -> ToolDefinition {
     tool(
         "bridge_attachment_upload",
-        "Upload a file, raster image, or self-contained HTML UI mockup attachment to Bridge. Returns an authenticated /api/attachments/<id> URL and ready-to-embed markdown snippet. HTML mockups (.html) render inside the app's offline sandboxed mockup viewer (no network, no cookies/origin access).",
+        "Upload a file, raster image, or self-contained HTML UI mockup attachment to Bridge. Returns an authenticated /api/attachments/<id> URL and ready-to-embed markdown snippet. For local/worktree_edit sessions, pass file_path to upload directly from disk without base64 token overhead. HTML mockups (.html) render inside the app's offline sandboxed mockup viewer (no network, no cookies/origin access).",
         json!({
             "type": "object",
             "properties": {
                 "project_slug": { "type": "string", "description": "Owning project slug." },
-                "filename": { "type": "string", "description": "Filename (e.g. 'approval-card-mockup.html' or 'screenshot.png')." },
+                "filename": { "type": "string", "description": "Filename (e.g. 'approval-card-mockup.html' or 'screenshot.png'). Required for text_content/data_base64; optional when file_path is supplied (defaults to basename)." },
                 "content_type": { "type": "string", "description": "Optional MIME type (e.g. 'text/html', 'image/png')." },
-                "text_content": { "type": "string", "description": "UTF-8 text payload (for self-contained HTML mockups, markdown, JSON). Mutually exclusive with data_base64." },
-                "data_base64": { "type": "string", "description": "Base64-encoded binary payload (for PNG/JPEG/WebP screenshots or files). Mutually exclusive with text_content." }
+                "text_content": { "type": "string", "description": "UTF-8 text payload (for self-contained HTML mockups, markdown, JSON). Mutually exclusive with data_base64 and file_path." },
+                "data_base64": { "type": "string", "description": "Base64-encoded binary payload (for PNG/JPEG/WebP screenshots or files). Mutually exclusive with text_content and file_path." },
+                "file_path": { "type": "string", "description": "Local path to a regular file inside your active worktree or session scratch directory (recommended over data_base64 for hub-local and worktree_edit sessions). Mutually exclusive with text_content and data_base64." },
+                "branch": { "type": "string", "description": "Optional current git worktree branch name to disambiguate file_path when multiple concurrent worktree_edit sessions are active for the same agent." }
             },
-            "required": ["project_slug", "filename"],
+            "required": ["project_slug"],
             "additionalProperties": false
         }),
     )

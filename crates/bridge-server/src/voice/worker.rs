@@ -14,7 +14,7 @@ use axum::routing::{get, post};
 use axum::{Json, Router};
 use bridge_core::{
     BridgeError, Call, HeardLine, HubEvent, MAX_WORKER_USAGE_AUDIO_MS, ParticipantKind,
-    RouteDecision, SpeechCommand, SpeechReport, SpeechState, UsdCost, VendorStatus,
+    RouteDecision, SpeechCommand, SpeechEngine, SpeechReport, SpeechState, UsdCost, VendorStatus,
     WorkerCallUsage, WorkerUsageKind,
 };
 use futures_util::stream::{self, PollNext, StreamExt};
@@ -89,8 +89,10 @@ fn speech_event(command: &SpeechCommand) -> Event {
     Event::default().event(name).data(data.to_string())
 }
 
-#[derive(Debug, Default, Deserialize)]
+#[derive(Debug, Deserialize)]
 struct EventsQuery {
+    /// The speech engines the worker runs. Text, so that a newer worker's answer is not refused.
+    speech: Option<String>,
     /// Vendor of the worker's router, when it has one.
     router: Option<String>,
 }
@@ -101,10 +103,15 @@ async fn events(
     State(state): State<AppState>,
     Query(query): Query<EventsQuery>,
 ) -> ApiResult<Response> {
+    let engine = match query.speech.as_deref() {
+        Some("local") => Some(SpeechEngine::Local),
+        Some("stand_ins") => Some(SpeechEngine::StandIns),
+        _ => None,
+    };
     // Subscribe first, so a change made while the snapshot is read is not lost.
     let changes = state.store.subscribe();
     let speech = state.store.subscribe_speech();
-    let connection = state.store.connect_voice_worker();
+    let connection = state.store.connect_voice_worker(engine);
     state.store.set_voice_router(query.router);
     let calls = state
         .store

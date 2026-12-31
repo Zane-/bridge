@@ -16,7 +16,9 @@ use crate::{BridgeError, BridgeResult};
 /// Maximum number of custom allowed command prefixes stored per project.
 pub const MAX_PROJECT_ALLOWED_COMMANDS: usize = 32;
 /// Maximum character length of a single allowed command prefix.
-pub const MAX_ALLOWED_COMMAND_CHARS: usize = 64;
+pub const MAX_ALLOWED_COMMAND_CHARS: usize = 128;
+/// Maximum whitespace-separated tokens permitted in a single allowed command prefix.
+pub const MAX_ALLOWED_COMMAND_TOKENS: usize = 4;
 
 /// Canonical `ApprovalRequest::action_kind` for tool-call permission cards.
 pub const TOOL_COMMAND_APPROVAL_ACTION_KIND: &str = "tool_command";
@@ -26,6 +28,28 @@ pub const TOOL_APPROVAL_ALLOW_ALWAYS_PREFIX: &str = "Allow always";
 pub const TOOL_APPROVAL_ALLOW_ONCE: &str = "Allow once";
 /// Exact option label for declining a command approval.
 pub const TOOL_APPROVAL_DENY: &str = "Deny";
+
+/// Extracted command scopes for a blocked CLI command, ordered from narrowest to broadest.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ApprovableCommandScopes {
+    /// Narrowest safe command prefix (e.g. `"python3 scripts/check-filenames.py"`, `"npm run lint"`, `"swiftc"`).
+    pub granular: String,
+    /// Base binary (or safe `xcrun <subcommand>`) prefix (e.g. `"python3"`, `"npm"`, `"xcrun simctl"`).
+    pub base: String,
+    /// Matching built-in toolchain preset for `base`, if any.
+    pub preset: Option<ToolchainPreset>,
+}
+
+/// Resolved effect of an approved `tool_command` approval card.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ToolCommandApprovalEffect {
+    /// Permanently enable a built-in toolchain preset for the project.
+    EnableToolchain(ToolchainPreset),
+    /// Permanently add a validated command prefix to the project's `allowed_commands`.
+    AllowCommandAlways(String),
+    /// Temporarily allow a validated command prefix for the next resumed turn only.
+    AllowCommandOnce(String),
+}
 
 /// Built-in, vetted per-project toolchain presets selectable in Settings → Projects or
 /// `dispatch.toml`.
@@ -178,7 +202,7 @@ impl ToolchainPreset {
         }
     }
 
-    /// Returns the preset that owns `command_prefix`, if any.
+    /// Returns the preset that owns `command_prefix` (exact or word-boundary prefix match), if any.
     #[must_use]
     pub fn for_command(command_prefix: &str) -> Option<Self> {
         let trimmed = command_prefix.trim();
@@ -186,7 +210,7 @@ impl ToolchainPreset {
             preset
                 .commands()
                 .iter()
-                .any(|cmd| cmd.eq_ignore_ascii_case(trimmed))
+                .any(|cmd| command_matches_prefix(trimmed, cmd))
         })
     }
 }
@@ -333,23 +357,50 @@ fn has_shell_metachar(s: &str) -> bool {
     })
 }
 
+fn command_matches_prefix(command: &str, prefix: &str) -> bool {
+    let cmd = command.trim();
+    let pre = prefix.trim();
+    if cmd.is_empty() || pre.is_empty() {
+        return false;
+    }
+    if cmd.eq_ignore_ascii_case(pre) {
+        return true;
+    }
+    cmd.len() > pre.len()
+        && cmd.is_char_boundary(pre.len())
+        && cmd[..pre.len()].eq_ignore_ascii_case(pre)
+        && cmd[pre.len()..].starts_with(char::is_whitespace)
+}
+
+fn strip_prefix_ascii_ci<'a>(value: &'a str, prefix: &str) -> Option<&'a str> {
+    if value.len() >= prefix.len()
+        && value.is_char_boundary(prefix.len())
+        && value[..prefix.len()].eq_ignore_ascii_case(prefix)
+    {
+        Some(&value[prefix.len()..])
+    } else {
+        None
+    }
+}
+
+fn is_valid_path_segment(seg: &str) -> bool {
+    !seg.is_empty()
+        && !seg.starts_with('.')
+        && seg
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'))
+}
+
 fn is_valid_command_program(token: &str) -> bool {
     if token.is_empty() || token.starts_with('-') || token.starts_with('/') {
         return false;
     }
     if token.contains('/') {
-        let Some(rest) = token.strip_prefix("scripts/") else {
+        let normalized = token.strip_prefix("./").unwrap_or(token);
+        let Some(rest) = normalized.strip_prefix("scripts/") else {
             return false;
         };
-        return !rest.is_empty()
-            && rest.split('/').all(|seg| {
-                !seg.is_empty()
-                    && seg != "."
-                    && seg != ".."
-                    && seg
-                        .bytes()
-                        .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'))
-            });
+        return !rest.is_empty() && rest.split('/').all(is_valid_path_segment);
     }
     token
         .bytes()
@@ -363,17 +414,59 @@ fn is_valid_command_program(token: &str) -> bool {
 fn is_valid_subcommand_token(token: &str) -> bool {
     !token.is_empty()
         && !token.starts_with('-')
+        && !token.starts_with('.')
+        && !token.contains('/')
         && token
             .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'))
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-' | b':'))
+}
+
+fn is_valid_relative_path_token(token: &str) -> bool {
+    if !token.contains('/') || token.starts_with('/') || token.starts_with('-') {
+        return false;
+    }
+    let normalized = token.strip_prefix("./").unwrap_or(token);
+    if normalized.is_empty() || normalized.starts_with('/') || normalized.ends_with('/') {
+        return false;
+    }
+    normalized.split('/').all(is_valid_path_segment)
+}
+
+fn validate_arg_tokens(tokens: &[&str]) -> BridgeResult<()> {
+    let mut i = 0;
+    while i < tokens.len() {
+        let tok = tokens[i];
+        if tok == "-m" {
+            let Some(module) = tokens.get(i + 1) else {
+                return Err(BridgeError::InvalidInput(
+                    "allowed command '-m' flag requires a module name".to_string(),
+                ));
+            };
+            if !is_valid_subcommand_token(module) {
+                return Err(BridgeError::InvalidInput(format!(
+                    "allowed command module {module:?} is invalid"
+                )));
+            }
+            i += 2;
+            continue;
+        }
+        if !is_valid_subcommand_token(tok) && !is_valid_relative_path_token(tok) {
+            return Err(BridgeError::InvalidInput(format!(
+                "allowed command argument {tok:?} is invalid"
+            )));
+        }
+        i += 1;
+    }
+    Ok(())
 }
 
 /// Validates and normalizes one custom command prefix allowed for a project's `worktree_edit`
-/// sessions (e.g. `"just"`, `"cmake"`, `"swiftformat"`, `"xcrun simctl"`, `"scripts/check.py"`).
+/// sessions (e.g. `"just"`, `"cmake"`, `"xcrun simctl"`, `"scripts/check.py"`,
+/// `"python3 scripts/check-filenames.py"`, `"npm run lint"`, `"python3 -m pytest"`).
 ///
 /// # Errors
 /// Returns [`BridgeError::InvalidInput`] if the command is empty, uses shell metacharacters,
-/// exceeds length/token limits, or names a hard-denied binary.
+/// exceeds length/token limits, uses unsafe flags/paths, or names a hard-denied binary.
 pub fn validate_allowed_command(raw: &str) -> BridgeResult<String> {
     let trimmed = raw.trim();
     if trimmed.is_empty() {
@@ -399,9 +492,9 @@ pub fn validate_allowed_command(raw: &str) -> BridgeResult<String> {
     {
         tokens.remove(0);
     }
-    if tokens.is_empty() || tokens.len() > 2 {
+    if tokens.is_empty() || tokens.len() > MAX_ALLOWED_COMMAND_TOKENS {
         return Err(BridgeError::InvalidInput(format!(
-            "allowed command {trimmed:?} must be a program name or '<program> <subcommand>'"
+            "allowed command {trimmed:?} must contain 1 to {MAX_ALLOWED_COMMAND_TOKENS} safe tokens"
         )));
     }
 
@@ -435,16 +528,16 @@ pub fn validate_allowed_command(raw: &str) -> BridgeResult<String> {
                 "'xcrun {sub}' is not in the safe xcrun subcommand allow-list"
             )));
         }
+        if tokens.len() > 2 {
+            validate_arg_tokens(&tokens[2..])?;
+            return Ok(format!("xcrun {sub_lower} {}", tokens[2..].join(" ")));
+        }
         return Ok(format!("xcrun {sub_lower}"));
     }
 
-    if let Some(sub) = tokens.get(1) {
-        if !is_valid_subcommand_token(sub) {
-            return Err(BridgeError::InvalidInput(format!(
-                "allowed command subcommand {sub:?} is invalid"
-            )));
-        }
-        return Ok(format!("{program} {sub}"));
+    if tokens.len() > 1 {
+        validate_arg_tokens(&tokens[1..])?;
+        return Ok(tokens.join(" "));
     }
 
     Ok(program.to_string())
@@ -473,29 +566,169 @@ pub fn normalize_allowed_commands(raw: Vec<String>) -> BridgeResult<Vec<String>>
     Ok(set.into_iter().collect())
 }
 
-/// Extracts a safe, approvable command prefix from a raw CLI command line that was blocked by the
-/// sandbox (e.g. `"swiftc -version"` → `Some("swiftc")`, `"xcrun simctl list"` → `Some("xcrun simctl")`).
+fn looks_like_script_file(token: &str) -> bool {
+    const SCRIPT_EXTS: &[&str] = &[
+        "py", "js", "mjs", "cjs", "ts", "mts", "cts", "rb", "pl", "sh", "swift", "go",
+    ];
+    Path::new(token)
+        .extension()
+        .and_then(|e| e.to_str())
+        .is_some_and(|ext| SCRIPT_EXTS.iter().any(|s| ext.eq_ignore_ascii_case(s)))
+}
+
+fn is_runner_subcommand(token: &str) -> bool {
+    matches!(token.to_ascii_lowercase().as_str(), "run" | "exec" | "x")
+}
+
+fn is_script_interpreter(token: &str) -> bool {
+    matches!(
+        token.to_ascii_lowercase().as_str(),
+        "python" | "python3" | "node" | "deno" | "bun" | "tsx" | "ruby" | "perl"
+    )
+}
+
+/// Extracts granular and base approvable command scopes from a raw CLI command line that was
+/// blocked by the sandbox (e.g. `"python3 scripts/check-filenames.py --fix"` → granular
+/// `"python3 scripts/check-filenames.py"`, base `"python3"`, preset `Some(ToolchainPreset::Python)`).
+///
+/// Returns `None` for chained shell commands (`&&`, `|`, `;`, `$()`, redirects) or any hard-denied
+/// binary so dangerous commands never produce a tool-approval card.
+#[must_use]
+pub fn extract_approvable_command_scopes(raw_command: &str) -> Option<ApprovableCommandScopes> {
+    let trimmed = raw_command.trim();
+    if trimmed.is_empty() || has_shell_metachar(trimmed) {
+        return None;
+    }
+    let mut tokens: Vec<&str> = trimmed.split_whitespace().collect();
+    if tokens
+        .first()
+        .is_some_and(|t| t.eq_ignore_ascii_case("rtk"))
+    {
+        tokens.remove(0);
+    }
+    let first = *tokens.first()?;
+    let (base, next_idx) = if first.eq_ignore_ascii_case("xcrun") {
+        let sub = *tokens.get(1)?;
+        let base = validate_allowed_command(&format!("xcrun {sub}")).ok()?;
+        (base, 2usize)
+    } else {
+        let base = validate_allowed_command(first).ok()?;
+        (base, 1usize)
+    };
+
+    let granular = if first.contains('/') || looks_like_script_file(first) {
+        base.clone()
+    } else {
+        let candidate = match tokens.get(next_idx).copied() {
+            Some("-m") => tokens
+                .get(next_idx + 1)
+                .copied()
+                .filter(|m| is_valid_subcommand_token(m))
+                .map(|m| format!("{base} -m {m}")),
+            Some(tok) if is_valid_relative_path_token(tok) || looks_like_script_file(tok) => {
+                Some(format!("{base} {tok}"))
+            }
+            Some(tok) if is_valid_subcommand_token(tok) => {
+                let mut parts: Vec<&str> = vec![base.as_str(), tok];
+                if is_runner_subcommand(tok)
+                    && let Some(target_tok) = tokens.get(next_idx + 1).copied()
+                {
+                    if is_valid_relative_path_token(target_tok)
+                        || looks_like_script_file(target_tok)
+                    {
+                        parts.push(target_tok);
+                    } else if is_valid_subcommand_token(target_tok) {
+                        parts.push(target_tok);
+                        if is_script_interpreter(target_tok)
+                            && let Some(script_tok) = tokens.get(next_idx + 2).copied()
+                            && (is_valid_relative_path_token(script_tok)
+                                || looks_like_script_file(script_tok))
+                        {
+                            parts.push(script_tok);
+                        }
+                    }
+                }
+                Some(parts.join(" "))
+            }
+            _ => None,
+        };
+        candidate
+            .and_then(|c| validate_allowed_command(&c).ok())
+            .unwrap_or_else(|| base.clone())
+    };
+
+    let preset = ToolchainPreset::for_command(&base);
+    Some(ApprovableCommandScopes {
+        granular,
+        base,
+        preset,
+    })
+}
+
+/// Extracts the narrowest safe, approvable command prefix from a raw CLI command line that was
+/// blocked by the sandbox (e.g. `"python3 scripts/check-filenames.py --fix"` →
+/// `Some("python3 scripts/check-filenames.py")`, `"swiftc -version"` → `Some("swiftc")`,
+/// `"xcrun simctl list devices"` → `Some("xcrun simctl list")`).
 ///
 /// Returns `None` for chained shell commands (`&&`, `|`, `;`, `$()`, redirects) or any hard-denied
 /// binary so dangerous commands never produce a tool-approval card.
 #[must_use]
 pub fn extract_approvable_command(raw_command: &str) -> Option<String> {
-    let trimmed = raw_command.trim();
-    if trimmed.is_empty() || has_shell_metachar(trimmed) {
-        return None;
+    extract_approvable_command_scopes(raw_command).map(|scopes| scopes.granular)
+}
+
+/// Resolves the canonical effect of a decided `tool_command` approval card from its `target` and
+/// recorded `decision` label.
+///
+/// Supports granular permanent grants (`"Allow always: <cmd>"`), toolchain preset grants
+/// (`"Allow always (<Toolchain>)"`), legacy plain `"Allow always"`, and one-time grants
+/// (`"Allow once"` or `"Allow once: <cmd>"`). Returns `Ok(None)` for denials or unrecognized
+/// labels.
+///
+/// # Errors
+/// Returns [`BridgeError::InvalidInput`] if the resolved command prefix fails
+/// [`validate_allowed_command`].
+pub fn resolve_tool_command_approval_effect(
+    target: &str,
+    decision: &str,
+) -> BridgeResult<Option<ToolCommandApprovalEffect>> {
+    let trimmed = decision.trim();
+    if let Some(rest) = strip_prefix_ascii_ci(trimmed, TOOL_APPROVAL_ALLOW_ALWAYS_PREFIX) {
+        let rest_trimmed = rest.trim();
+        if let Some(cmd_raw) = rest_trimmed.strip_prefix(':') {
+            let cmd = validate_allowed_command(cmd_raw)?;
+            return Ok(Some(ToolCommandApprovalEffect::AllowCommandAlways(cmd)));
+        }
+        let target_cmd = validate_allowed_command(target)?;
+        if let Some(preset) = ToolchainPreset::for_command(&target_cmd)
+            && trimmed.eq_ignore_ascii_case(&format!(
+                "{TOOL_APPROVAL_ALLOW_ALWAYS_PREFIX} ({})",
+                preset.label()
+            ))
+        {
+            return Ok(Some(ToolCommandApprovalEffect::EnableToolchain(preset)));
+        }
+        if rest_trimmed.is_empty() {
+            return Ok(Some(ToolCommandApprovalEffect::AllowCommandAlways(
+                target_cmd,
+            )));
+        }
+        return Ok(None);
     }
-    let mut tokens = trimmed.split_whitespace();
-    let mut first = tokens.next()?;
-    if first.eq_ignore_ascii_case("rtk") {
-        first = tokens.next()?;
+
+    if let Some(rest) = strip_prefix_ascii_ci(trimmed, TOOL_APPROVAL_ALLOW_ONCE) {
+        let rest_trimmed = rest.trim();
+        if rest_trimmed.is_empty() {
+            let cmd = validate_allowed_command(target)?;
+            return Ok(Some(ToolCommandApprovalEffect::AllowCommandOnce(cmd)));
+        }
+        if let Some(cmd_raw) = rest_trimmed.strip_prefix(':') {
+            let cmd = validate_allowed_command(cmd_raw)?;
+            return Ok(Some(ToolCommandApprovalEffect::AllowCommandOnce(cmd)));
+        }
     }
-    let candidate = if first.eq_ignore_ascii_case("xcrun") {
-        let sub = tokens.next()?;
-        format!("xcrun {sub}")
-    } else {
-        first.to_string()
-    };
-    validate_allowed_command(&candidate).ok()
+
+    Ok(None)
 }
 
 /// Scans a local repository directory (top-level plus select immediate subdirectories) and returns
@@ -583,6 +816,15 @@ mod tests {
             Some(ToolchainPreset::SwiftIos)
         );
         assert_eq!(
+            ToolchainPreset::for_command("xcrun simctl list"),
+            Some(ToolchainPreset::SwiftIos)
+        );
+        assert_eq!(
+            ToolchainPreset::for_command("python3 scripts/check-filenames.py"),
+            Some(ToolchainPreset::Python)
+        );
+        assert_eq!(ToolchainPreset::for_command("python30"), None);
+        assert_eq!(
             ToolchainPreset::for_command("cargo"),
             Some(ToolchainPreset::Rust)
         );
@@ -613,13 +855,42 @@ mod tests {
             "xcrun simctl"
         );
         assert_eq!(
+            validate_allowed_command("xcrun simctl list").unwrap(),
+            "xcrun simctl list"
+        );
+        assert_eq!(
             validate_allowed_command("scripts/check.py").unwrap(),
             "scripts/check.py"
+        );
+        assert_eq!(
+            validate_allowed_command("./scripts/check.py").unwrap(),
+            "./scripts/check.py"
+        );
+        assert_eq!(
+            validate_allowed_command("python3 scripts/check-filenames.py").unwrap(),
+            "python3 scripts/check-filenames.py"
+        );
+        assert_eq!(
+            validate_allowed_command("python3 ./scripts/check-filenames.py").unwrap(),
+            "python3 ./scripts/check-filenames.py"
+        );
+        assert_eq!(
+            validate_allowed_command("python3 -m pytest").unwrap(),
+            "python3 -m pytest"
+        );
+        assert_eq!(
+            validate_allowed_command("npm run test:unit").unwrap(),
+            "npm run test:unit"
+        );
+        assert_eq!(
+            validate_allowed_command("uv run scripts/check.py").unwrap(),
+            "uv run scripts/check.py"
         );
 
         for blocked in [
             "",
             "bash",
+            "bash scripts/check.sh",
             "sh",
             "zsh",
             "cat",
@@ -642,7 +913,14 @@ mod tests {
             "../evil",
             "/usr/bin/swiftc",
             "scripts/../evil.sh",
-            "a b c",
+            "python3 ../evil.py",
+            "python3 /tmp/evil.py",
+            "python3 .env",
+            "python3 scripts/.hidden.py",
+            "python3 -c",
+            "python3 -m",
+            "node -e",
+            "a b c d e",
         ] {
             assert!(
                 validate_allowed_command(blocked).is_err(),
@@ -652,7 +930,7 @@ mod tests {
     }
 
     #[test]
-    fn extract_approvable_command_extracts_prefix_and_rejects_chains() {
+    fn extract_approvable_command_extracts_granular_prefix_and_rejects_chains() {
         assert_eq!(
             extract_approvable_command("swiftc -version").as_deref(),
             Some("swiftc")
@@ -664,7 +942,55 @@ mod tests {
         );
         assert_eq!(
             extract_approvable_command("xcrun simctl list devices").as_deref(),
-            Some("xcrun simctl")
+            Some("xcrun simctl list")
+        );
+        assert_eq!(
+            extract_approvable_command_scopes("python3 scripts/check-filenames.py --fix"),
+            Some(ApprovableCommandScopes {
+                granular: "python3 scripts/check-filenames.py".to_string(),
+                base: "python3".to_string(),
+                preset: Some(ToolchainPreset::Python),
+            })
+        );
+        assert_eq!(
+            extract_approvable_command_scopes("python3 -m pytest tests/test_a.py"),
+            Some(ApprovableCommandScopes {
+                granular: "python3 -m pytest".to_string(),
+                base: "python3".to_string(),
+                preset: Some(ToolchainPreset::Python),
+            })
+        );
+        assert_eq!(
+            extract_approvable_command_scopes("uv run scripts/check-filenames.py --strict"),
+            Some(ApprovableCommandScopes {
+                granular: "uv run scripts/check-filenames.py".to_string(),
+                base: "uv".to_string(),
+                preset: Some(ToolchainPreset::Python),
+            })
+        );
+        assert_eq!(
+            extract_approvable_command_scopes("uv run python3 scripts/check-filenames.py"),
+            Some(ApprovableCommandScopes {
+                granular: "uv run python3 scripts/check-filenames.py".to_string(),
+                base: "uv".to_string(),
+                preset: Some(ToolchainPreset::Python),
+            })
+        );
+        assert_eq!(
+            extract_approvable_command_scopes("npm run lint:check -- --fix"),
+            Some(ApprovableCommandScopes {
+                granular: "npm run lint:check".to_string(),
+                base: "npm".to_string(),
+                preset: Some(ToolchainPreset::Node),
+            })
+        );
+        assert_eq!(
+            extract_approvable_command_scopes("just check-filenames"),
+            Some(ApprovableCommandScopes {
+                granular: "just check-filenames".to_string(),
+                base: "just".to_string(),
+                preset: None,
+            })
         );
         assert_eq!(extract_approvable_command("xcrun bash -c id"), None);
         assert_eq!(
@@ -673,6 +999,71 @@ mod tests {
         );
         assert_eq!(extract_approvable_command("swiftc -version && ls"), None);
         assert_eq!(extract_approvable_command("cat .env"), None);
+    }
+
+    #[test]
+    fn resolve_tool_command_approval_effect_handles_granular_toolchain_and_once() {
+        assert_eq!(
+            resolve_tool_command_approval_effect(
+                "python3 scripts/check-filenames.py",
+                "Allow always: python3 scripts/check-filenames.py"
+            )
+            .unwrap(),
+            Some(ToolCommandApprovalEffect::AllowCommandAlways(
+                "python3 scripts/check-filenames.py".to_string()
+            ))
+        );
+        assert_eq!(
+            resolve_tool_command_approval_effect(
+                "python3",
+                "Allow always: python3 scripts/check-filenames.py"
+            )
+            .unwrap(),
+            Some(ToolCommandApprovalEffect::AllowCommandAlways(
+                "python3 scripts/check-filenames.py".to_string()
+            ))
+        );
+        assert_eq!(
+            resolve_tool_command_approval_effect(
+                "python3 scripts/check-filenames.py",
+                "Allow always (Python)"
+            )
+            .unwrap(),
+            Some(ToolCommandApprovalEffect::EnableToolchain(
+                ToolchainPreset::Python
+            ))
+        );
+        assert_eq!(
+            resolve_tool_command_approval_effect("just", "Allow always").unwrap(),
+            Some(ToolCommandApprovalEffect::AllowCommandAlways(
+                "just".to_string()
+            ))
+        );
+        assert_eq!(
+            resolve_tool_command_approval_effect(
+                "python3 scripts/check-filenames.py",
+                "Allow once"
+            )
+            .unwrap(),
+            Some(ToolCommandApprovalEffect::AllowCommandOnce(
+                "python3 scripts/check-filenames.py".to_string()
+            ))
+        );
+        assert_eq!(
+            resolve_tool_command_approval_effect(
+                "python3",
+                "Allow once: python3 scripts/check-filenames.py"
+            )
+            .unwrap(),
+            Some(ToolCommandApprovalEffect::AllowCommandOnce(
+                "python3 scripts/check-filenames.py".to_string()
+            ))
+        );
+        assert_eq!(
+            resolve_tool_command_approval_effect("python3", "Deny").unwrap(),
+            None
+        );
+        assert!(resolve_tool_command_approval_effect("python3", "Allow always: bash").is_err());
     }
 
     #[test]

@@ -9,6 +9,7 @@ mod findings;
 mod forum;
 mod git_ops;
 mod goals;
+mod local_files;
 mod memory;
 mod memory_checkpoint;
 mod memory_helpers;
@@ -446,7 +447,7 @@ async fn invoke_json_tool(
         "bridge_who" => work::handle_who(state, caller, raw_args).await,
         "bridge_project_upsert" => work::handle_project_upsert(state, caller, raw_args).await,
         "bridge_project_get" => forum::handle_project_get(state, raw_args).await,
-        "bridge_project_icon_set" => work::handle_project_icon_set(state, raw_args).await,
+        "bridge_project_icon_set" => work::handle_project_icon_set(state, caller, raw_args).await,
         "bridge_item_create" => work::handle_item_create(state, caller, raw_args).await,
         "bridge_item_update" => work::handle_item_update(state, caller, raw_args).await,
         "bridge_item_list" => work::handle_item_list(state, caller, raw_args).await,

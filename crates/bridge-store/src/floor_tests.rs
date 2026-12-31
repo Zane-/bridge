@@ -321,7 +321,7 @@ async fn the_router_is_asked_only_at_a_pause_and_held_to_the_limits() {
     room.says(line).await;
     assert_eq!(room.pause().await, None, "no router is connected");
 
-    let _worker = room.store.connect_voice_worker();
+    let _worker = room.store.connect_voice_worker(None);
     room.store.set_voice_router(Some("acme".to_string()));
     assert_eq!(room.now().await.router.as_deref(), Some("acme"));
     room.sql("UPDATE call_routing SET heard_at = ?1", ago(0))
@@ -374,7 +374,7 @@ async fn the_router_is_asked_only_at_a_pause_and_held_to_the_limits() {
 #[tokio::test]
 async fn a_line_that_addresses_an_agent_never_reaches_the_router() {
     let mut room = room().await;
-    let _worker = room.store.connect_voice_worker();
+    let _worker = room.store.connect_voice_worker(None);
     room.store.set_voice_router(Some("acme".to_string()));
     room.says("Builder, can you tell us why the nightly release keeps failing?")
         .await;

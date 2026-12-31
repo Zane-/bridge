@@ -21,6 +21,9 @@ tokio-stream.workspace = true
 tracing.workspace = true
 uuid.workspace = true
 
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
+
 [dev-dependencies]
 bridge-store.workspace = true
 tokio = { workspace = true, features = ["test-util"] }

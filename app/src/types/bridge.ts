@@ -534,6 +534,14 @@ export interface VoiceSetupStatus {
   livekit_url: string | null;
   secrets: { env: string; label: string; set: boolean }[];
   worker_connected: boolean;
+  /** What the worker says of speech: null without a worker, absent from an older hub. */
+  speech?: {
+    /** `null` when the worker does not say. */
+    engine: 'local' | 'stand_ins' | null;
+    /** `down` when it is down in any running call. */
+    stt: 'ok' | 'down';
+    tts: 'ok' | 'down';
+  } | null;
 }
 
 export interface VoiceCheck {
@@ -1104,6 +1112,7 @@ export interface DecideApprovalInput {
   decision?: string;
   selected_options?: string[];
   other_text?: string;
+  allowed_command?: string;
   note?: string;
 }
 

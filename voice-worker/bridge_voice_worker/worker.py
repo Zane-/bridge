@@ -284,7 +284,12 @@ async def _run_hub_worker(
         voice_map=effective_voice_map,
         default_voice_id=effective_default_voice,
     )
-    hub = HubClient(config.hub_url, config.worker_token, sse_read_timeout_secs=config.sse_read_timeout_secs)
+    hub = HubClient(
+        config.hub_url,
+        config.worker_token,
+        sse_read_timeout_secs=config.sse_read_timeout_secs,
+        speech_engine="stand_ins" if fake_vendors else "local",
+    )
     runtime = VoiceWorkerRuntime(
         config,
         hub,

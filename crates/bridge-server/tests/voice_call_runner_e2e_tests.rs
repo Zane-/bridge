@@ -1000,7 +1000,7 @@ done
     let dir = std::env::temp_dir().join(format!("bridge-call-draft-{}", uuid::Uuid::new_v4()));
     std::fs::create_dir_all(&dir)?;
     let store = &call.server.store;
-    let _worker = store.connect_voice_worker();
+    let _worker = store.connect_voice_worker(None);
     store.set_voice_router(Some("acme".to_string()));
     let mut speech = store.subscribe_speech();
     let runner = call.dispatcher_with(&dir, "claude", SCRIPT)?;

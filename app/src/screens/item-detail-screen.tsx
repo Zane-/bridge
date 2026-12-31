@@ -15,6 +15,7 @@ import {
   Pressable,
   ScrollView,
   Text,
+  useWindowDimensions,
   View,
 } from 'react-native';
 import { BridgeTextInput } from '@/components/bridge-text-input';
@@ -38,7 +39,11 @@ import { LiveRunCard } from '@/components/live-run-card';
 import { MentionComposer, type MentionComposerHandle } from '@/components/mention-composer';
 import { buildSendToCandidates, MessageActions } from '@/components/message-actions';
 import { InlineApprovalAuditChip } from '@/components/message-row';
-import { PrActionsBar } from '@/components/pr-actions-bar';
+import {
+  PrActionConfirmPanel,
+  type PrConfirmState,
+  PrMenuActionRows,
+} from '@/components/pr-actions-menu';
 import { PrDiffViewer } from '@/components/pr-diff-viewer';
 import {
   type DiffStaleInfo,
@@ -206,6 +211,7 @@ function ItemDetailContent({ itemId }: { itemId: string }) {
   const { colors } = useAppTheme();
   const router = useRouter();
   const insets = useSafeAreaInsets();
+  const { width: windowWidth, height: windowHeight } = useWindowDimensions();
   const {
     api,
     items,
@@ -268,6 +274,10 @@ function ItemDetailContent({ itemId }: { itemId: string }) {
   const [menuOpen, setMenuOpen] = useState(false);
   const [menuTop, setMenuTop] = useState<number>(106);
   const [confirmDelete, setConfirmDelete] = useState(false);
+  const [prConfirm, setPrConfirm] = useState<PrConfirmState>(null);
+  const [prMergeMethod, setPrMergeMethod] = useState<PrMergeMethod>('merge');
+  const [prActionBusy, setPrActionBusy] = useState<PrAction | null>(null);
+  const [prActionError, setPrActionError] = useState<string | null>(null);
   const [togglingArchive, setTogglingArchive] = useState(false);
   const [deletingItem, setDeletingItem] = useState(false);
   const moreButtonRef = useRef<React.ComponentRef<typeof View>>(null);
@@ -303,11 +313,17 @@ function ItemDetailContent({ itemId }: { itemId: string }) {
   useEffect(() => {
     if (!menuOpen) {
       setConfirmDelete(false);
+      setPrConfirm(null);
+      setPrActionError(null);
     }
   }, [menuOpen]);
 
   useEffect(() => {
     setConfirmDelete(false);
+    setPrConfirm(null);
+    setPrMergeMethod('merge');
+    setPrActionBusy(null);
+    setPrActionError(null);
   }, [itemId]);
 
   const handleUpdateDiffViewPrefs = useCallback((patch: Partial<DiffViewPrefs>) => {
@@ -626,6 +642,28 @@ function ItemDetailContent({ itemId }: { itemId: string }) {
     } finally {
       await loadItem();
       setDiffRefreshNonce((n) => n + 1);
+    }
+  };
+  useEffect(() => {
+    if (prConfirm && (!canActOnPr || (prConfirm.kind === 'merge' && item?.is_draft))) {
+      setPrConfirm(null);
+    }
+  }, [canActOnPr, item?.is_draft, prConfirm]);
+  const runPrAction = async (action: PrAction) => {
+    if (prActionBusy) return;
+    if (action === 'merge' && prConfirm?.kind !== 'merge') return;
+    const mergeHeadSha =
+      action === 'merge' && prConfirm?.kind === 'merge' ? prConfirm.headSha : undefined;
+    setPrActionBusy(action);
+    setPrActionError(null);
+    try {
+      await handlePrAction(action, action === 'merge' ? prMergeMethod : undefined, mergeHeadSha);
+      setPrConfirm(null);
+      setMenuOpen(false);
+    } catch (err) {
+      setPrActionError(err instanceof Error ? err.message : String(err));
+    } finally {
+      setPrActionBusy(null);
     }
   };
   // Same rule as the board: no run is offered on items mirrored from elsewhere.
@@ -1633,10 +1671,6 @@ function ItemDetailContent({ itemId }: { itemId: string }) {
                   </Pressable>
                 ) : null}
               </View>
-            ) : null}
-
-            {canActOnPr ? (
-              <PrActionsBar key={item.id} item={item} reviews={reviews} onAction={handlePrAction} />
             ) : null}
 
             {/* 4-Tab Segmented Switcher */}
@@ -3395,14 +3429,18 @@ function ItemDetailContent({ itemId }: { itemId: string }) {
               visible
               transparent
               animationType="fade"
-              onRequestClose={() => setMenuOpen(false)}
+              onRequestClose={() => {
+                if (!prActionBusy) setMenuOpen(false);
+              }}
             >
               <Pressable
                 style={{
                   flex: 1,
                   backgroundColor: 'rgba(6, 10, 18, 0.35)',
                 }}
-                onPress={() => setMenuOpen(false)}
+                onPress={() => {
+                  if (!prActionBusy) setMenuOpen(false);
+                }}
               >
                 <Pressable
                   onPress={(e) => e.stopPropagation()}
@@ -3410,326 +3448,32 @@ function ItemDetailContent({ itemId }: { itemId: string }) {
                     position: 'absolute',
                     top: menuTop,
                     right: spacing.lg,
-                    width: 268,
+                    width: Math.min(288, Math.max(240, windowWidth - spacing.lg * 2)),
+                    maxHeight: Math.max(240, windowHeight - menuTop - insets.bottom - spacing.lg),
                     backgroundColor: colors.surface,
                     borderRadius: radius.md,
                     borderCurve: 'continuous',
                     borderWidth: 1,
                     borderColor: colors.border,
                     boxShadow: colors.shadowCard,
-                    paddingVertical: confirmDelete ? spacing.md : 4,
-                    paddingHorizontal: confirmDelete ? spacing.md : 0,
                     overflow: 'hidden',
                   }}
                 >
-                  {confirmDelete ? (
-                    <View style={{ gap: spacing.sm }}>
-                      <View style={{ flexDirection: 'row', alignItems: 'center', gap: spacing.sm }}>
-                        <View
-                          style={{
-                            width: 30,
-                            height: 30,
-                            borderRadius: radius.sm,
-                            backgroundColor: colors.dangerSoft,
-                            alignItems: 'center',
-                            justifyContent: 'center',
-                          }}
-                        >
-                          <Icon name="trash" size={15} color={colors.danger} />
-                        </View>
-                        <View style={{ flex: 1, minWidth: 0 }}>
-                          <Text style={[typography.headline, { color: colors.text }]}>
-                            Delete task?
-                          </Text>
-                          <Text
-                            numberOfLines={1}
-                            style={[typography.caption, { color: colors.textMuted }]}
-                          >
-                            {item.title}
-                          </Text>
-                        </View>
-                      </View>
-                      <Text
-                        style={[
-                          typography.caption,
-                          { color: colors.textSecondary, lineHeight: 17 },
-                        ]}
-                      >
-                        Permanently deletes this task and its discussion notes. Subtasks will be
-                        unlinked. This cannot be undone.
-                      </Text>
-                      <View
-                        style={{
-                          flexDirection: 'row',
-                          alignItems: 'center',
-                          justifyContent: 'flex-end',
-                          flexWrap: 'wrap',
-                          gap: spacing.xs,
-                          marginTop: 2,
-                        }}
-                      >
-                        <Pressable
-                          accessibilityRole="button"
-                          accessibilityLabel="Cancel delete task"
-                          disabled={deletingItem}
-                          onPress={() => setConfirmDelete(false)}
-                          style={({ pressed }) => ({
-                            minHeight: 36,
-                            paddingHorizontal: spacing.md,
-                            borderRadius: radius.sm,
-                            borderCurve: 'continuous',
-                            backgroundColor: pressed ? colors.surfaceRaised : colors.surfaceMuted,
-                            borderWidth: 1,
-                            borderColor: colors.border,
-                            alignItems: 'center',
-                            justifyContent: 'center',
-                            opacity: deletingItem ? 0.5 : 1,
-                          })}
-                        >
-                          <Text
-                            style={[
-                              typography.caption,
-                              { color: colors.textSecondary, fontWeight: '600' },
-                            ]}
-                          >
-                            Cancel
-                          </Text>
-                        </Pressable>
-                        <Pressable
-                          accessibilityRole="button"
-                          accessibilityLabel="Confirm delete task"
-                          disabled={deletingItem}
-                          onPress={() => {
-                            if (Platform.OS === 'ios') {
-                              void Haptics.notificationAsync(
-                                Haptics.NotificationFeedbackType.Warning,
-                              );
-                            }
-                            setMenuOpen(false);
-                            setConfirmDelete(false);
-                            void handleDeleteItem();
-                          }}
-                          style={({ pressed }) => ({
-                            minHeight: 36,
-                            paddingHorizontal: spacing.md,
-                            borderRadius: radius.sm,
-                            borderCurve: 'continuous',
-                            backgroundColor: colors.danger,
-                            flexDirection: 'row',
-                            alignItems: 'center',
-                            justifyContent: 'center',
-                            gap: 6,
-                            opacity: pressed || deletingItem ? 0.78 : 1,
-                          })}
-                        >
-                          {deletingItem ? (
-                            <BridgeLoader
-                              size="xs"
-                              color={colors.onAccent}
-                              accessibilityLabel="Deleting task"
-                            />
-                          ) : (
-                            <Icon name="trash" size={13} color={colors.onAccent} />
-                          )}
-                          <Text style={[typography.caption, { color: colors.onAccent, fontWeight: '700' }]}>
-                            {deletingItem ? 'Deleting…' : 'Delete'}
-                          </Text>
-                        </Pressable>
-                      </View>
-                    </View>
-                  ) : (
-                    <>
-                      {(
-                        [
-                          {
-                            key: 'link',
-                            icon: 'link' as IconName,
-                            label: 'Copy link',
-                            subtitle: 'Deep link to this task',
-                            tone: 'default' as const,
-                            busy: false,
-                            onPress: () => {
-                              setMenuOpen(false);
-                              void copyText(formatItemDeepLink(item), 'Copied item link');
-                            },
-                          },
-                          {
-                            key: 'handoff',
-                            icon: 'clipboard' as IconName,
-                            label: copyingHandoff ? 'Copying handoff…' : 'Copy handoff',
-                            subtitle: 'Portable Markdown summary',
-                            tone: 'default' as const,
-                            busy: copyingHandoff,
-                            onPress: () => {
-                              setMenuOpen(false);
-                              void handleCopyHandoff();
-                            },
-                          },
-                        ] as const
-                      ).map((row) => (
-                        <Pressable
-                          key={row.key}
-                          accessibilityRole="button"
-                          accessibilityLabel={row.label}
-                          disabled={row.busy}
-                          onPress={row.onPress}
-                          style={({ pressed }) => ({
-                            flexDirection: 'row',
-                            alignItems: 'center',
-                            gap: spacing.sm,
-                            paddingHorizontal: spacing.md,
-                            paddingVertical: 11,
-                            minHeight: MIN_TOUCH_TARGET,
-                            backgroundColor: pressed ? colors.surfaceRaised : 'transparent',
-                            opacity: row.busy ? 0.55 : 1,
-                          })}
-                        >
+                  <ScrollView
+                    bounces={false}
+                    showsVerticalScrollIndicator={false}
+                    contentContainerStyle={{
+                      paddingVertical: confirmDelete || prConfirm ? spacing.md : 4,
+                      paddingHorizontal: confirmDelete || prConfirm ? spacing.md : 0,
+                    }}
+                  >
+                    {confirmDelete ? (
+                      <View style={{ gap: spacing.sm }}>
+                        <View style={{ flexDirection: 'row', alignItems: 'center', gap: spacing.sm }}>
                           <View
                             style={{
-                              width: 28,
-                              height: 28,
-                              borderRadius: radius.sm,
-                              backgroundColor: colors.surfaceMuted,
-                              alignItems: 'center',
-                              justifyContent: 'center',
-                            }}
-                          >
-                            {row.busy ? (
-                              <BridgeLoader
-                                size="xs"
-                                color={colors.accent}
-                                accessibilityLabel="Working"
-                              />
-                            ) : (
-                              <Icon name={row.icon} size={15} color={colors.textSecondary} />
-                            )}
-                          </View>
-                          <View style={{ flex: 1, minWidth: 0 }}>
-                            <Text
-                              numberOfLines={1}
-                              style={[
-                                typography.subhead,
-                                { color: colors.text, fontWeight: '600' },
-                              ]}
-                            >
-                              {row.label}
-                            </Text>
-                            <Text
-                              numberOfLines={1}
-                              style={[typography.caption, { color: colors.textMuted }]}
-                            >
-                              {row.subtitle}
-                            </Text>
-                          </View>
-                        </Pressable>
-                      ))}
-
-                      {!isReadOnly || canDeleteItem ? (
-                        <View
-                          style={{
-                            height: 1,
-                            backgroundColor: colors.borderSubtle,
-                            marginVertical: 4,
-                          }}
-                        />
-                      ) : null}
-
-                      {!isReadOnly ? (
-                        <Pressable
-                          accessibilityRole="button"
-                          accessibilityLabel={item.archived_at ? 'Restore task' : 'Archive task'}
-                          disabled={togglingArchive}
-                          onPress={() => {
-                            if (Platform.OS === 'ios') void Haptics.selectionAsync();
-                            setMenuOpen(false);
-                            void handleToggleArchiveItem();
-                          }}
-                          style={({ pressed }) => ({
-                            flexDirection: 'row',
-                            alignItems: 'center',
-                            gap: spacing.sm,
-                            paddingHorizontal: spacing.md,
-                            paddingVertical: 11,
-                            minHeight: MIN_TOUCH_TARGET,
-                            backgroundColor: pressed ? colors.surfaceRaised : 'transparent',
-                            opacity: togglingArchive ? 0.55 : 1,
-                          })}
-                        >
-                          <View
-                            style={{
-                              width: 28,
-                              height: 28,
-                              borderRadius: radius.sm,
-                              backgroundColor: item.archived_at
-                                ? colors.accentSoft
-                                : colors.warningSoft,
-                              alignItems: 'center',
-                              justifyContent: 'center',
-                            }}
-                          >
-                            {togglingArchive ? (
-                              <BridgeLoader
-                                size="xs"
-                                color={item.archived_at ? colors.accent : colors.warning}
-                                accessibilityLabel="Updating archive status"
-                              />
-                            ) : (
-                              <Icon
-                                name={item.archived_at ? 'refresh' : 'archive'}
-                                size={15}
-                                color={item.archived_at ? colors.accent : colors.warning}
-                              />
-                            )}
-                          </View>
-                          <View style={{ flex: 1, minWidth: 0 }}>
-                            <Text
-                              numberOfLines={1}
-                              style={[
-                                typography.subhead,
-                                {
-                                  color: item.archived_at ? colors.accent : colors.warning,
-                                  fontWeight: '600',
-                                },
-                              ]}
-                            >
-                              {item.archived_at ? 'Restore task' : 'Archive task'}
-                            </Text>
-                            <Text
-                              numberOfLines={1}
-                              style={[typography.caption, { color: colors.textMuted }]}
-                            >
-                              {item.archived_at
-                                ? 'Return to active tasks & board'
-                                : 'Hide from active tasks & board'}
-                            </Text>
-                          </View>
-                        </Pressable>
-                      ) : null}
-
-                      {canDeleteItem ? (
-                        <Pressable
-                          accessibilityRole="button"
-                          accessibilityLabel="Delete task"
-                          disabled={deletingItem}
-                          onPress={() => {
-                            if (Platform.OS === 'ios') void Haptics.selectionAsync();
-                            setConfirmDelete(true);
-                          }}
-                          style={({ pressed }) => ({
-                            flexDirection: 'row',
-                            alignItems: 'center',
-                            gap: spacing.sm,
-                            paddingHorizontal: spacing.md,
-                            paddingVertical: 11,
-                            minHeight: MIN_TOUCH_TARGET,
-                            backgroundColor: pressed ? colors.surfaceRaised : 'transparent',
-                            opacity: deletingItem ? 0.55 : 1,
-                          })}
-                        >
-                          <View
-                            style={{
-                              width: 28,
-                              height: 28,
+                              width: 30,
+                              height: 30,
                               borderRadius: radius.sm,
                               backgroundColor: colors.dangerSoft,
                               alignItems: 'center',
@@ -3739,26 +3483,388 @@ function ItemDetailContent({ itemId }: { itemId: string }) {
                             <Icon name="trash" size={15} color={colors.danger} />
                           </View>
                           <View style={{ flex: 1, minWidth: 0 }}>
-                            <Text
-                              numberOfLines={1}
-                              style={[
-                                typography.subhead,
-                                { color: colors.danger, fontWeight: '600' },
-                              ]}
-                            >
-                              Delete task
+                            <Text style={[typography.headline, { color: colors.text }]}>
+                              Delete task?
                             </Text>
                             <Text
                               numberOfLines={1}
                               style={[typography.caption, { color: colors.textMuted }]}
                             >
-                              Permanently remove this task
+                              {item.title}
                             </Text>
                           </View>
-                        </Pressable>
-                      ) : null}
-                    </>
-                  )}
+                        </View>
+                        <Text
+                          style={[
+                            typography.caption,
+                            { color: colors.textSecondary, lineHeight: 17 },
+                          ]}
+                        >
+                          Permanently deletes this task and its discussion notes. Subtasks will be
+                          unlinked. This cannot be undone.
+                        </Text>
+                        <View
+                          style={{
+                            flexDirection: 'row',
+                            alignItems: 'center',
+                            justifyContent: 'flex-end',
+                            flexWrap: 'wrap',
+                            gap: spacing.xs,
+                            marginTop: 2,
+                          }}
+                        >
+                          <Pressable
+                            accessibilityRole="button"
+                            accessibilityLabel="Cancel delete task"
+                            disabled={deletingItem}
+                            onPress={() => setConfirmDelete(false)}
+                            style={({ pressed }) => ({
+                              minHeight: 36,
+                              paddingHorizontal: spacing.md,
+                              borderRadius: radius.sm,
+                              borderCurve: 'continuous',
+                              backgroundColor: pressed ? colors.surfaceRaised : colors.surfaceMuted,
+                              borderWidth: 1,
+                              borderColor: colors.border,
+                              alignItems: 'center',
+                              justifyContent: 'center',
+                              opacity: deletingItem ? 0.5 : 1,
+                            })}
+                          >
+                            <Text
+                              style={[
+                                typography.caption,
+                                { color: colors.textSecondary, fontWeight: '600' },
+                              ]}
+                            >
+                              Cancel
+                            </Text>
+                          </Pressable>
+                          <Pressable
+                            accessibilityRole="button"
+                            accessibilityLabel="Confirm delete task"
+                            disabled={deletingItem}
+                            onPress={() => {
+                              if (Platform.OS === 'ios') {
+                                void Haptics.notificationAsync(
+                                  Haptics.NotificationFeedbackType.Warning,
+                                );
+                              }
+                              setMenuOpen(false);
+                              setConfirmDelete(false);
+                              void handleDeleteItem();
+                            }}
+                            style={({ pressed }) => ({
+                              minHeight: 36,
+                              paddingHorizontal: spacing.md,
+                              borderRadius: radius.sm,
+                              borderCurve: 'continuous',
+                              backgroundColor: colors.danger,
+                              flexDirection: 'row',
+                              alignItems: 'center',
+                              justifyContent: 'center',
+                              gap: 6,
+                              opacity: pressed || deletingItem ? 0.78 : 1,
+                            })}
+                          >
+                            {deletingItem ? (
+                              <BridgeLoader
+                                size="xs"
+                                color={colors.onAccent}
+                                accessibilityLabel="Deleting task"
+                              />
+                            ) : (
+                              <Icon name="trash" size={13} color={colors.onAccent} />
+                            )}
+                            <Text style={[typography.caption, { color: colors.onAccent, fontWeight: '700' }]}>
+                              {deletingItem ? 'Deleting…' : 'Delete'}
+                            </Text>
+                          </Pressable>
+                        </View>
+                      </View>
+                    ) : prConfirm ? (
+                      <PrActionConfirmPanel
+                        item={item}
+                        reviews={reviews}
+                        confirming={prConfirm}
+                        method={prMergeMethod}
+                        onChangeMethod={setPrMergeMethod}
+                        busy={prActionBusy}
+                        error={prActionError}
+                        onConfirm={() => void runPrAction(prConfirm.kind)}
+                        onCancel={() => {
+                          setPrActionError(null);
+                          setPrConfirm(null);
+                        }}
+                      />
+                    ) : (
+                      <>
+                        {prActionError ? (
+                          <View
+                            style={{
+                              marginHorizontal: spacing.sm,
+                              marginTop: spacing.xs,
+                              marginBottom: spacing.xs,
+                              paddingHorizontal: spacing.sm,
+                              paddingVertical: spacing.xs,
+                              borderRadius: radius.sm,
+                              backgroundColor: colors.dangerSoft,
+                              borderWidth: 1,
+                              borderColor: colors.dangerBorder,
+                            }}
+                          >
+                            <Text
+                              accessibilityRole="alert"
+                              selectable
+                              style={[typography.caption, { color: colors.danger }]}
+                            >
+                              {prActionError}
+                            </Text>
+                          </View>
+                        ) : null}
+
+                        {canActOnPr ? (
+                          <>
+                            <PrMenuActionRows
+                              item={item}
+                              busy={prActionBusy}
+                              onStartConfirm={(next) => {
+                                setPrActionError(null);
+                                setPrConfirm(next);
+                              }}
+                              onRunImmediate={(action) => void runPrAction(action)}
+                            />
+                            <View
+                              style={{
+                                height: 1,
+                                backgroundColor: colors.borderSubtle,
+                                marginVertical: 4,
+                              }}
+                            />
+                          </>
+                        ) : null}
+
+                        {(
+                          [
+                            {
+                              key: 'link',
+                              icon: 'link' as IconName,
+                              label: 'Copy link',
+                              subtitle: 'Deep link to this task',
+                              tone: 'default' as const,
+                              busy: false,
+                              onPress: () => {
+                                setMenuOpen(false);
+                                void copyText(formatItemDeepLink(item), 'Copied item link');
+                              },
+                            },
+                            {
+                              key: 'handoff',
+                              icon: 'clipboard' as IconName,
+                              label: copyingHandoff ? 'Copying handoff…' : 'Copy handoff',
+                              subtitle: 'Portable Markdown summary',
+                              tone: 'default' as const,
+                              busy: copyingHandoff,
+                              onPress: () => {
+                                setMenuOpen(false);
+                                void handleCopyHandoff();
+                              },
+                            },
+                          ] as const
+                        ).map((row) => (
+                          <Pressable
+                            key={row.key}
+                            accessibilityRole="button"
+                            accessibilityLabel={row.label}
+                            disabled={row.busy || Boolean(prActionBusy)}
+                            onPress={row.onPress}
+                            style={({ pressed }) => ({
+                              flexDirection: 'row',
+                              alignItems: 'center',
+                              gap: spacing.sm,
+                              paddingHorizontal: spacing.md,
+                              paddingVertical: 11,
+                              minHeight: MIN_TOUCH_TARGET,
+                              backgroundColor: pressed ? colors.surfaceRaised : 'transparent',
+                              opacity: row.busy || prActionBusy ? 0.55 : 1,
+                            })}
+                          >
+                            <View
+                              style={{
+                                width: 28,
+                                height: 28,
+                                borderRadius: radius.sm,
+                                backgroundColor: colors.surfaceMuted,
+                                alignItems: 'center',
+                                justifyContent: 'center',
+                              }}
+                            >
+                              {row.busy ? (
+                                <BridgeLoader
+                                  size="xs"
+                                  color={colors.accent}
+                                  accessibilityLabel="Working"
+                                />
+                              ) : (
+                                <Icon name={row.icon} size={15} color={colors.textSecondary} />
+                              )}
+                            </View>
+                            <View style={{ flex: 1, minWidth: 0 }}>
+                              <Text
+                                numberOfLines={1}
+                                style={[
+                                  typography.subhead,
+                                  { color: colors.text, fontWeight: '600' },
+                                ]}
+                              >
+                                {row.label}
+                              </Text>
+                              <Text
+                                numberOfLines={1}
+                                style={[typography.caption, { color: colors.textMuted }]}
+                              >
+                                {row.subtitle}
+                              </Text>
+                            </View>
+                          </Pressable>
+                        ))}
+
+                        {!isReadOnly || canDeleteItem ? (
+                          <View
+                            style={{
+                              height: 1,
+                              backgroundColor: colors.borderSubtle,
+                              marginVertical: 4,
+                            }}
+                          />
+                        ) : null}
+
+                        {!isReadOnly ? (
+                          <Pressable
+                            accessibilityRole="button"
+                            accessibilityLabel={item.archived_at ? 'Restore task' : 'Archive task'}
+                            disabled={togglingArchive || Boolean(prActionBusy)}
+                            onPress={() => {
+                              if (Platform.OS === 'ios') void Haptics.selectionAsync();
+                              setMenuOpen(false);
+                              void handleToggleArchiveItem();
+                            }}
+                            style={({ pressed }) => ({
+                              flexDirection: 'row',
+                              alignItems: 'center',
+                              gap: spacing.sm,
+                              paddingHorizontal: spacing.md,
+                              paddingVertical: 11,
+                              minHeight: MIN_TOUCH_TARGET,
+                              backgroundColor: pressed ? colors.surfaceRaised : 'transparent',
+                              opacity: togglingArchive || prActionBusy ? 0.55 : 1,
+                            })}
+                          >
+                            <View
+                              style={{
+                                width: 28,
+                                height: 28,
+                                borderRadius: radius.sm,
+                                backgroundColor: item.archived_at
+                                  ? colors.accentSoft
+                                  : colors.warningSoft,
+                                alignItems: 'center',
+                                justifyContent: 'center',
+                              }}
+                            >
+                              {togglingArchive ? (
+                                <BridgeLoader
+                                  size="xs"
+                                  color={item.archived_at ? colors.accent : colors.warning}
+                                  accessibilityLabel="Updating archive status"
+                                />
+                              ) : (
+                                <Icon
+                                  name={item.archived_at ? 'refresh' : 'archive'}
+                                  size={15}
+                                  color={item.archived_at ? colors.accent : colors.warning}
+                                />
+                              )}
+                            </View>
+                            <View style={{ flex: 1, minWidth: 0 }}>
+                              <Text
+                                numberOfLines={1}
+                                style={[
+                                  typography.subhead,
+                                  {
+                                    color: item.archived_at ? colors.accent : colors.warning,
+                                    fontWeight: '600',
+                                  },
+                                ]}
+                              >
+                                {item.archived_at ? 'Restore task' : 'Archive task'}
+                              </Text>
+                              <Text
+                                numberOfLines={1}
+                                style={[typography.caption, { color: colors.textMuted }]}
+                              >
+                                {item.archived_at
+                                  ? 'Return to active tasks & board'
+                                  : 'Hide from active tasks & board'}
+                              </Text>
+                            </View>
+                          </Pressable>
+                        ) : null}
+
+                        {canDeleteItem ? (
+                          <Pressable
+                            accessibilityRole="button"
+                            accessibilityLabel="Delete task"
+                            disabled={deletingItem || Boolean(prActionBusy)}
+                            onPress={() => {
+                              if (Platform.OS === 'ios') void Haptics.selectionAsync();
+                              setConfirmDelete(true);
+                            }}
+                            style={({ pressed }) => ({
+                              flexDirection: 'row',
+                              alignItems: 'center',
+                              gap: spacing.sm,
+                              paddingHorizontal: spacing.md,
+                              paddingVertical: 11,
+                              minHeight: MIN_TOUCH_TARGET,
+                              backgroundColor: pressed ? colors.surfaceRaised : 'transparent',
+                              opacity: deletingItem || prActionBusy ? 0.55 : 1,
+                            })}
+                          >
+                            <View
+                              style={{
+                                width: 28,
+                                height: 28,
+                                borderRadius: radius.sm,
+                                backgroundColor: colors.dangerSoft,
+                                alignItems: 'center',
+                                justifyContent: 'center',
+                              }}
+                            >
+                              <Icon name="trash" size={15} color={colors.danger} />
+                            </View>
+                            <View style={{ flex: 1, minWidth: 0 }}>
+                              <Text
+                                numberOfLines={1}
+                                style={[
+                                  typography.subhead,
+                                  { color: colors.danger, fontWeight: '600' },
+                                ]}
+                              >
+                                Delete task
+                              </Text>
+                              <Text
+                                numberOfLines={1}
+                                style={[typography.caption, { color: colors.textMuted }]}
+                              >
+                                Permanently remove this task
+                              </Text>
+                            </View>
+                          </Pressable>
+                        ) : null}
+                      </>
+                    )}
+                  </ScrollView>
                 </Pressable>
               </Pressable>
             </Modal>

@@ -1,6 +1,7 @@
 //! Core domain model, authentication helpers, configuration, and storage trait for Bridge.
 
 pub mod access;
+pub mod agent_voice;
 pub mod auth;
 pub mod autopilot;
 pub mod autopilot_recipes;
@@ -38,6 +39,10 @@ pub mod verify;
 pub mod voice;
 pub mod work_queue;
 
+pub use agent_voice::{
+    AgentVoice, MAX_VOICE_ID_CHARS, MAX_VOICES, StoredVoice, VoiceCatalog, VoiceSource,
+    assign_voices, validate_voice_id,
+};
 pub use auth::{
     INVITE_PREFIX, TOKEN_PREFIX, extract_mentions, generate_invite_code, generate_token,
     hash_token, redact_webhook_url, resolve_mentions_against_agents, validate_discord_webhook_url,

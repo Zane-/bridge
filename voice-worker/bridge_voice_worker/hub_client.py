@@ -120,14 +120,16 @@ class HubClient:
         return headers
 
     def _post_json_sync(self, path: str, body: dict[str, object]) -> dict[str, Any]:
+        return self._post_sync(path, json.dumps(body).encode("utf-8"), "application/json")
+
+    def _post_sync(self, path: str, payload: bytes, content_type: str) -> dict[str, Any]:
         conn, base_path = _make_connection(self.hub_url, self.timeout_secs)
-        payload = json.dumps(body).encode("utf-8")
         try:
             conn.request(
                 "POST",
                 f"{base_path}{path}",
                 body=payload,
-                headers=self._auth_headers(content_type="application/json", accept="application/json"),
+                headers=self._auth_headers(content_type=content_type, accept="application/json"),
             )
             resp = conn.getresponse()
             raw = resp.read().decode("utf-8", errors="replace")
@@ -191,6 +193,16 @@ class HubClient:
             self._post_json_sync,
             f"/api/voice/worker/calls/{encoded_call}/usage",
             payload.to_dict(),
+        )
+
+    async def post_voices(self, catalog: dict[str, object]) -> None:
+        await asyncio.to_thread(self._post_json_sync, "/api/voice/worker/voices", catalog)
+
+    async def post_preview(self, preview_id: str, wav: bytes) -> None:
+        """An empty ``wav`` tells the hub the sample could not be made."""
+        encoded = quote(preview_id, safe="")
+        await asyncio.to_thread(
+            self._post_sync, f"/api/voice/worker/previews/{encoded}", wav, "audio/wav"
         )
 
     async def iter_events(self, stop_event: asyncio.Event) -> AsyncIterator[SseEvent]:

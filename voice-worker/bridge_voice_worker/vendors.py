@@ -94,6 +94,9 @@ class FakeTtsProvider:
         self.synthesized_chars = 0
         self.cancelled_mid_stream = False
 
+    def list_voices(self) -> list[str]:
+        return ["fake-a", "fake-b", "fake-c"]
+
     async def synthesize_stream(
         self,
         text: str,

@@ -5,6 +5,7 @@ use std::convert::Infallible;
 use std::future;
 use std::time::Duration;
 
+use axum::body::Bytes;
 use axum::extract::{Path, Query, Request, State};
 use axum::http::{StatusCode, header};
 use axum::middleware::{self, Next};
@@ -14,13 +15,14 @@ use axum::routing::{get, post};
 use axum::{Json, Router};
 use bridge_core::{
     BridgeError, Call, HeardLine, HubEvent, MAX_WORKER_USAGE_AUDIO_MS, ParticipantKind,
-    SpeechCommand, SpeechEngine, SpeechReport, SpeechState, UsdCost, VendorStatus, WorkerCallUsage,
-    WorkerUsageKind,
+    SpeechCommand, SpeechEngine, SpeechReport, SpeechState, UsdCost, VendorStatus, VoiceCatalog,
+    WorkerCallUsage, WorkerUsageKind,
 };
 use futures_util::stream::{self, PollNext, StreamExt};
 use serde::Deserialize;
 use serde_json::json;
 use tokio_stream::wrappers::BroadcastStream;
+use tracing::warn;
 
 use crate::error::{ApiError, ApiResult};
 use crate::routes::events::wait_for_shutdown;
@@ -47,6 +49,8 @@ pub fn router(state: AppState) -> Router {
         )
         .route("/api/voice/worker/calls/{id}/status", post(vendor_status))
         .route("/api/voice/worker/calls/{id}/usage", post(worker_usage))
+        .route("/api/voice/worker/voices", post(voice_catalog))
+        .route("/api/voice/worker/previews/{id}", post(preview_audio))
         .route_layer(middleware::from_fn_with_state(
             state.clone(),
             require_worker,
@@ -76,9 +80,32 @@ fn call_event(call: &Call) -> Event {
         .data(json!({ "call": call }).to_string())
 }
 
-fn speech_event(command: &SpeechCommand) -> Event {
+/// The voice an agent is to speak in. Without one the worker uses its own settings.
+async fn voice_of(state: &AppState, agent_id: &str) -> Option<String> {
+    let catalog = state.voice.as_ref()?.voices.catalog();
+    match state
+        .store
+        .agent_voices(catalog, vec![agent_id.to_string()])
+        .await
+    {
+        Ok(voices) => voices.into_iter().next().and_then(|voice| voice.voice_id),
+        Err(error) => {
+            warn!(%error, "could not read an agent's voice");
+            None
+        }
+    }
+}
+
+async fn speech_event(state: AppState, command: SpeechCommand) -> Event {
     let (name, data) = match command {
-        SpeechCommand::Speak(speech) => ("speak", json!(speech)),
+        SpeechCommand::Speak(speech) => {
+            let voice_id = voice_of(&state, &speech.agent_id).await;
+            let mut data = json!(speech);
+            if let Some(voice_id) = voice_id {
+                data["voice_id"] = json!(voice_id);
+            }
+            ("speak", data)
+        }
         SpeechCommand::Stop { speech_id } => ("stop_speech", json!({ "speech_id": speech_id })),
     };
     Event::default().event(name).data(data.to_string())
@@ -90,8 +117,8 @@ struct EventsQuery {
     speech: Option<String>,
 }
 
-/// `GET /api/voice/worker/events`: the running calls, then every change, reply to speak and reply
-/// to stop. Calls show the worker as down while no such stream is open.
+/// `GET /api/voice/worker/events`: the running calls, then every change, reply to speak, reply to
+/// stop and voice sample to make. Calls show the worker as down while no such stream is open.
 async fn events(
     State(state): State<AppState>,
     Query(query): Query<EventsQuery>,
@@ -118,8 +145,33 @@ async fn events(
             _ => None,
         })
     });
-    let speech =
-        BroadcastStream::new(speech).map(|item| item.map(|command| Some(speech_event(&command))));
+    let speaker = state.clone();
+    // One at a time and in order, so a stop cannot overtake what it stops.
+    let speech = BroadcastStream::new(speech).then(move |item| {
+        let state = speaker.clone();
+        async move {
+            match item {
+                Ok(command) => Ok(Some(speech_event(state, command).await)),
+                Err(lagged) => Err(lagged),
+            }
+        }
+    });
+    let samples = state
+        .voice
+        .as_ref()
+        .map(|voice| voice.voices.subscribe())
+        .ok_or_else(|| ApiError::not_found("voice"))?;
+    // Whoever asked for a missed sample gives up on it, so falling behind loses nothing else.
+    let samples = BroadcastStream::new(samples).filter_map(|item| {
+        future::ready(item.ok().map(|request| {
+            Ok(Some(
+                Event::default()
+                    .event("preview_voice")
+                    .data(json!(request).to_string()),
+            ))
+        }))
+    });
+    let changes = stream::select(changes, samples);
     // Speech goes first: it is sent once, so it must be out before a stream that fell behind on
     // calls is closed.
     let live = stream::select_with_strategy(speech, changes, |(): &mut ()| PollNext::Left)
@@ -308,6 +360,37 @@ async fn worker_usage(
         )
         .await?;
     Ok(StatusCode::NO_CONTENT)
+}
+
+/// `POST /api/voice/worker/voices`: which voices the worker can speak with.
+async fn voice_catalog(
+    State(state): State<AppState>,
+    Json(catalog): Json<VoiceCatalog>,
+) -> ApiResult<StatusCode> {
+    catalog.validate()?;
+    let voice = state
+        .voice
+        .as_ref()
+        .ok_or_else(|| ApiError::not_found("voice"))?;
+    voice.voices.set_catalog(catalog);
+    Ok(StatusCode::NO_CONTENT)
+}
+
+/// `POST /api/voice/worker/previews/{id}`: a voice sample, or nothing when it could not be made.
+async fn preview_audio(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+    audio: Bytes,
+) -> ApiResult<StatusCode> {
+    let voice = state
+        .voice
+        .as_ref()
+        .ok_or_else(|| ApiError::not_found("voice"))?;
+    if voice.voices.answer(&id, audio.into()) {
+        Ok(StatusCode::NO_CONTENT)
+    } else {
+        Err(ApiError::not_found(format!("preview '{id}'")))
+    }
 }
 
 /// `POST /api/voice/worker/calls/{id}/participants/{handle}/left`: a person's connection dropped.

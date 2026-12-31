@@ -76,6 +76,16 @@ class SpeakEvent:
     call_id: str
     agent_id: str
     text: str
+    voice_id: str | None = None
+
+
+@dataclass(frozen=True)
+class PreviewVoiceEvent:
+    """Hub -> Worker SSE ``preview_voice`` payload: a sample for Settings."""
+
+    preview_id: str
+    voice_id: str
+    text: str
 
 
 @dataclass(frozen=True)
@@ -359,6 +369,18 @@ def parse_speak_event(raw: str) -> SpeakEvent:
         call_id=_require_str(payload, "call_id"),
         agent_id=_require_str(payload, "agent_id"),
         text=_require_str(payload, "text", allow_empty=True),
+        voice_id=_optional_str(payload, "voice_id"),
+    )
+
+
+def parse_preview_voice_event(raw: str) -> PreviewVoiceEvent:
+    payload = json.loads(raw)
+    if not isinstance(payload, dict):
+        raise ValueError("preview_voice event must be a JSON object")
+    return PreviewVoiceEvent(
+        preview_id=_require_str(payload, "preview_id"),
+        voice_id=_require_str(payload, "voice_id"),
+        text=_require_str(payload, "text"),
     )
 
 

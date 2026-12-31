@@ -151,7 +151,10 @@ async def connect_call_room(
         _publication: Any,
         participant: Any,
     ) -> None:
-        if track.kind != rtc_module.TrackKind.TRACK_KIND_AUDIO:
+        audio_kind = getattr(rtc_module.TrackKind, "KIND_AUDIO", None)
+        if audio_kind is None:
+            audio_kind = rtc_module.TrackKind.TRACK_KIND_AUDIO
+        if track.kind != audio_kind:
             return
         own_id = room.local_participant.identity
         kind = str(participant.attributes.get("bridge_kind", "human"))

@@ -11,7 +11,7 @@ import threading
 from collections.abc import AsyncIterator, Iterable, Iterator
 from dataclasses import dataclass
 from typing import Any
-from urllib.parse import quote, urlsplit
+from urllib.parse import quote, urlencode, urlsplit
 
 from .protocol import (
     HubTicket,
@@ -100,9 +100,15 @@ class HubClient:
         timeout_secs: float = 10.0,
         sse_read_timeout_secs: float = 45.0,
         speech_engine: str | None = None,
+        router_label: str | None = None,
     ) -> None:
-        """``speech_engine`` is ``"local"`` or ``"stand_ins"``, told to the hub on connect."""
+        """``speech_engine`` is ``"local"`` or ``"stand_ins"``, told to the hub on connect.
+
+        ``router_label`` names the router, when there is one. The hub asks only a worker that
+        sent it, and shows it in the call's disclosure.
+        """
         self.speech_engine = speech_engine
+        self.router_label = router_label
         self.hub_url = validate_hub_url(hub_url)
         self._worker_token = validate_worker_token_value(worker_token)
         self.timeout_secs = timeout_secs
@@ -193,6 +199,20 @@ class HubClient:
             payload.to_dict(),
         )
 
+    async def post_route(self, call_id: str, route_id: str, body: dict[str, object]) -> None:
+        encoded_call = quote(call_id, safe="")
+        encoded_route = quote(route_id, safe="")
+        await asyncio.to_thread(
+            self._post_json_sync,
+            f"/api/voice/worker/calls/{encoded_call}/routes/{encoded_route}",
+            body,
+        )
+
+    def _events_query(self) -> str:
+        params = {"speech": self.speech_engine, "router": self.router_label}
+        query = urlencode({key: value for key, value in params.items() if value}, quote_via=quote)
+        return f"?{query}" if query else ""
+
     async def iter_events(self, stop_event: asyncio.Event) -> AsyncIterator[SseEvent]:
         """Yield parsed SSE events from ``GET /api/voice/worker/events`` until EOF or stop."""
         loop = asyncio.get_running_loop()
@@ -229,10 +249,9 @@ class HubClient:
                         conn.close()
                         return
                     active_conn.append(conn)
-                query = f"?speech={quote(self.speech_engine, safe='')}" if self.speech_engine else ""
                 conn.request(
                     "GET",
-                    f"{base_path}/api/voice/worker/events{query}",
+                    f"{base_path}/api/voice/worker/events{self._events_query()}",
                     headers={
                         **self._auth_headers(accept="text/event-stream"),
                         "Cache-Control": "no-cache",

@@ -161,7 +161,7 @@ async fn a_raised_hand_is_silent_until_called_on() {
     assert_eq!(hand.state, HandState::Raised);
     assert_eq!(hand.preview.as_deref(), Some("About the build"));
     assert!(hand.ready);
-    assert!(room.spoken().is_empty());
+    assert!(room.spoken().is_empty(), "nobody called on it");
     assert!(
         room.store
             .request_speech(&room.call, "builder", "Let me in.", None)
@@ -240,7 +240,7 @@ async fn an_interrupt_stops_the_speaker_and_holds_the_queue() {
     );
     room.report(&speaking, SpeechState::Interrupted, Some(3))
         .await;
-    assert!(room.spoken().is_empty());
+    assert!(room.spoken().is_empty(), "the queue is held");
     let held = room.hand("scout").await.unwrap();
     assert_eq!(held.state, HandState::Raised);
     assert_eq!(room.hand("builder").await, None);

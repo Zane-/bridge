@@ -168,8 +168,7 @@ pub(crate) fn ask(
     let routing = read(&tx, &call.id)?;
     let pause = now_utc()
         .checked_sub(jiff::SignedDuration::from_millis(ROUTE_PAUSE_MS))
-        .map(format_timestamp)
-        .unwrap_or_default();
+        .map_or_default(format_timestamp);
     let waiting = routing.route_id.is_some()
         && routing
             .asked_at

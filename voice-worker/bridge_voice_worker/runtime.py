@@ -19,6 +19,7 @@ from .playback import PlaybackCutoffTracker
 from .protocol import (
     HubCall,
     HubTicket,
+    RouteRequest,
     SpeechReportPayload,
     TranscriptPayload,
     UsagePayload,
@@ -28,11 +29,13 @@ from .protocol import (
     extract_human_handle,
     parse_call_updated_event,
     parse_rfc3339,
+    parse_route_event,
     parse_snapshot_event,
     parse_speak_event,
     parse_stop_speech_event,
     should_transcribe_track,
     validate_hub_url,
+    validate_route_response,
     validate_worker_token_value,
 )
 from .room import AgentPublisher, CallRoom, CallRoomFactory, HumanAudioTrack
@@ -364,9 +367,31 @@ class VoiceWorkerRuntime:
             stop_ev = parse_stop_speech_event(event.data)
             await self._handle_stop_speech(stop_ev.speech_id)
         elif event.event == "route":
-            logger.debug("ignoring route event until Voice 2b handler is configured")
+            question = parse_route_event(event.data)
+            self._track_task(self._handle_route(question), name=f"route-{question.route_id}")
         else:
             logger.debug("ignoring unknown worker SSE event %r", event.event)
+
+    async def _handle_route(self, question: RouteRequest) -> None:
+        """Ask the router and send the hub its answer. A failed ask is left to expire there."""
+        if self._router is None:
+            return
+        try:
+            raw = await self._router.route(question)
+        except Exception as exc:  # noqa: BLE001 - a router outage must not disturb the call
+            logger.warning("router failed for call %s: %s", question.call_id, exc)
+            return
+        answer = validate_route_response(raw, set(question.agent_ids) | set(question.raised_hands))
+        try:
+            await self._hub.post_route(question.call_id, question.route_id, answer.to_dict())
+        except HubHttpError as exc:
+            # 409: the question closed or the call ended while the router was thinking.
+            if exc.status != 409:
+                logger.warning(
+                    "failed to post router answer for call %s (HTTP %d)", question.call_id, exc.status
+                )
+        except Exception as exc:  # noqa: BLE001
+            logger.warning("failed to post router answer for call %s: %s", question.call_id, exc)
 
     async def _apply_snapshot(self, calls: tuple[HubCall, ...]) -> None:
         active_by_id = {call.id: call for call in calls if call.is_active}

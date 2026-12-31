@@ -42,6 +42,9 @@ class TtsProvider(Protocol):
 
 
 class RouterProvider(Protocol):
+    label: str
+    """What the call's disclosure says the transcript is sent to."""
+
     async def route(self, req: RouteRequest) -> RouteResponse: ...
 
 
@@ -123,22 +126,24 @@ class FakeTtsProvider:
 
 
 class FakeRouterProvider:
-    """Deterministic cheap-router fake waking agents whose handle or keyword matches."""
+    """Deterministic cheap-router fake waking agents whose name or keyword matches."""
+
+    label = "stand-in router"
 
     def __init__(self, wake_on_keywords: dict[str, tuple[str, ...]] | None = None) -> None:
         self._keywords = wake_on_keywords or {}
 
     async def route(self, req: RouteRequest) -> RouteResponse:
-        lowered = req.masked_window.lower()
+        said = " ".join(line.text for line in req.lines if line.kind == "human").lower()
         wake: list[str] = []
-        for agent_id in req.allowed_agent_ids:
-            terms = self._keywords.get(agent_id, (agent_id.lower(),))
-            if any(term.lower() in lowered for term in terms):
-                wake.append(agent_id)
+        for agent in req.agents:
+            terms = self._keywords.get(agent.agent_id, (agent.agent_id, *agent.names))
+            if any(term.lower() in said for term in terms):
+                wake.append(agent.agent_id)
         return RouteResponse(
             wake=tuple(wake),
             withdraw=(),
             reason="fake keyword match" if wake else "no relevant match",
-            input_tokens=max(1, len(req.masked_window) // 4),
+            input_tokens=max(1, len(said) // 4),
             output_tokens=12,
         )

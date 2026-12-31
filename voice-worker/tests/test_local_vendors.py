@@ -41,6 +41,7 @@ from bridge_voice_worker.protocol import (  # noqa: E402
     SpeechReportPayload,
     TranscriptDelta,
     TranscriptPayload,
+    UsagePayload,
     VendorStatusPayload,
 )
 from bridge_voice_worker.room import HumanAudioTrack, _open_audio_stream  # noqa: E402
@@ -97,6 +98,7 @@ class _MiniHub:
         self.transcripts: list[dict[str, Any]] = []
         self.speech_reports: list[dict[str, Any]] = []
         self.status_reports: list[dict[str, Any]] = []
+        self.usage_reports: list[dict[str, Any]] = []
 
     async def iter_events(self, stop_event: asyncio.Event) -> AsyncIterator[SseEvent]:
         yield SseEvent(event="snapshot", data=json.dumps({"calls": [self._call]}))
@@ -119,6 +121,10 @@ class _MiniHub:
     async def post_status(self, call_id: str, payload: VendorStatusPayload) -> None:
         del call_id
         self.status_reports.append(payload.to_dict())
+
+    async def post_usage(self, call_id: str, payload: UsagePayload) -> None:
+        del call_id
+        self.usage_reports.append(payload.to_dict())
 
 
 class _MiniPublisher:
@@ -572,6 +578,9 @@ class LocalVendorsTests(unittest.TestCase):
         # 4000 voiced samples + 300 trailing silence samples finalized = 4300 samples (no drop!).
         self.assertEqual(max(seen_samples), 4_300)
         self.assertEqual(finals[0]["text"], "len=4300")
+        stt_secs = sum(u["audio_seconds"] for u in hub.usage_reports if u["kind"] == "stt")
+        self.assertAlmostEqual(stt_secs, 4.4, places=6)
+        self.assertTrue(all(u["cost_usd"] == 0.0 for u in hub.usage_reports))
 
         # Also verify two concurrent speakers at 0.5s inference each drop zero speech samples.
         seen_by_speaker: list[int] = []
@@ -631,6 +640,9 @@ class LocalVendorsTests(unittest.TestCase):
         self.assertEqual(max_active, 1)
         finals_dual = sorted(t["text"] for t in hub_dual.transcripts if t["final"])
         self.assertEqual(finals_dual, ["len=4300", "len=4300"])
+        dual_stt_secs = sum(u["audio_seconds"] for u in hub_dual.usage_reports if u["kind"] == "stt")
+        self.assertAlmostEqual(dual_stt_secs, 8.8, places=6)
+        self.assertTrue(all(u["cost_usd"] == 0.0 for u in hub_dual.usage_reports))
 
     def test_runtime_clears_stale_partial_on_empty_and_echo_suppressed_final(self) -> None:
         class _ScriptedStt:
@@ -749,6 +761,19 @@ class LocalVendorsTests(unittest.TestCase):
             self.assertEqual(seen_sentences, [("am_michael", "First sentence right here.")])
             self.assertEqual(tts.synthesized_chars, len("First sentence right here."))
 
+            async def _collect_chunk_chars() -> list[int]:
+                chunks = [
+                    c
+                    async for c in tts.synthesize_stream(
+                        "One. Two words here.", "af_heart", asyncio.Event()
+                    )
+                ]
+                return [c.chars_synthesized for c in chunks]
+
+            chunk_chars = asyncio.run(_collect_chunk_chars())
+            self.assertEqual(chunk_chars, [len("One."), 0, 0, len("Two words here."), 0, 0])
+            self.assertEqual(sum(chunk_chars), len("One.") + len("Two words here."))
+
             # Cancelling one synthesis mid-flight and starting another must stay serialized.
             async def _overlap_check() -> list[TtsChunk]:
                 cancel = asyncio.Event()
@@ -803,6 +828,40 @@ class LocalVendorsTests(unittest.TestCase):
             self.assertTrue(closed)
             self.assertTrue(res.interrupted)
             self.assertEqual(res.played_ms, 200.0)
+        finally:
+            tts.close()
+
+    def test_kokoro_create_stream_emits_chars_on_first_non_empty_chunk(self) -> None:
+        class LeadingEmptyStreamKokoro:
+            def get_voices(self) -> list[str]:
+                return ["af_heart"]
+
+            def create_stream(
+                self, *, text: str, voice: str, speed: float, lang: str
+            ) -> AsyncIterator[tuple[list[float], int]]:
+                del text, voice, speed, lang
+
+                async def _gen() -> AsyncIterator[tuple[list[float], int]]:
+                    yield ([], 1_000)
+                    yield ([0.25] * 400, 1_000)
+
+                return _gen()
+
+        tts = KokoroOnnxTtsProvider(
+            LocalTtsConfig(sample_rate_hz=1_000, chunk_samples=200),
+            kokoro=LeadingEmptyStreamKokoro(),
+        )
+        try:
+            line = "alpha beta gamma"
+
+            async def _collect() -> list[int]:
+                return [
+                    c.chars_synthesized
+                    async for c in tts.synthesize_stream(line, "default", asyncio.Event())
+                ]
+
+            self.assertEqual(asyncio.run(_collect()), [len(line), 0])
+            self.assertEqual(tts.synthesized_chars, len(line))
         finally:
             tts.close()
 

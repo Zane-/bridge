@@ -250,6 +250,7 @@ class VoiceWorkerTests(unittest.TestCase):
         )
         self.assertEqual(res.played_ms, 500.0)
         self.assertEqual(res.unplayed_ms, 250.0)
+        self.assertEqual(res.chars_synthesized, len("first second third"))
         self.assertEqual(res.timing_source, "word_aligned")
 
     def test_self_test_pipeline(self) -> None:

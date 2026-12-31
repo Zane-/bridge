@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import hmac
 import json
+import math
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from typing import Any, Literal
@@ -12,6 +13,7 @@ from urllib.parse import urlsplit
 ParticipantKind = Literal["human", "agent", "worker"]
 SpeechState = Literal["started", "finished", "interrupted", "failed"]
 VendorHealth = Literal["ok", "down"]
+UsageKind = Literal["stt", "tts", "router"]
 
 MIN_WORKER_TOKEN_CHARS = 32
 
@@ -128,6 +130,30 @@ class VendorStatusPayload:
         return {
             "stt": self.stt,
             "tts": self.tts,
+        }
+
+
+@dataclass(frozen=True)
+class UsagePayload:
+    """Worker -> Hub ``POST /api/voice/worker/calls/{id}/usage`` payload."""
+
+    kind: UsageKind
+    audio_seconds: float = 0.0
+    characters: int = 0
+    input_tokens: int = 0
+    output_tokens: int = 0
+    cost_usd: float = 0.0
+
+    def to_dict(self) -> dict[str, object]:
+        audio_seconds = float(self.audio_seconds)
+        cost_usd = float(self.cost_usd)
+        return {
+            "kind": self.kind,
+            "audio_seconds": max(0.0, audio_seconds) if math.isfinite(audio_seconds) else 0.0,
+            "characters": max(0, int(self.characters)),
+            "input_tokens": max(0, int(self.input_tokens)),
+            "output_tokens": max(0, int(self.output_tokens)),
+            "cost_usd": max(0.0, cost_usd) if math.isfinite(cost_usd) else 0.0,
         }
 
 

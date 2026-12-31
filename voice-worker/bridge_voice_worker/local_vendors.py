@@ -16,7 +16,7 @@ import os
 import re
 import sys
 from collections.abc import AsyncIterator, Callable, Iterable
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Any
 
@@ -705,10 +705,10 @@ class KokoroOnnxTtsProvider:
                 chunks = self._iter_sub_chunks(samples, rate)
                 if chunks:
                     self.synthesized_chars += len(sentence)
-                for chunk in chunks:
+                for idx, chunk in enumerate(chunks):
                     if cancel_event.is_set():
                         return
-                    yield chunk
+                    yield replace(chunk, chars_synthesized=len(sentence)) if idx == 0 else chunk
                     await asyncio.sleep(0)
             return
 
@@ -723,14 +723,17 @@ class KokoroOnnxTtsProvider:
             async for samples, sample_rate in stream:
                 if cancel_event.is_set():
                     return
-                if not counted:
-                    self.synthesized_chars += len(text)
-                    counted = True
                 rate = int(sample_rate) if sample_rate else self.config.sample_rate_hz
-                for chunk in self._iter_sub_chunks(samples, rate):
+                chunks = self._iter_sub_chunks(samples, rate)
+                for chunk in chunks:
                     if cancel_event.is_set():
                         return
-                    yield chunk
+                    if not counted:
+                        self.synthesized_chars += len(text)
+                        counted = True
+                        yield replace(chunk, chars_synthesized=len(text))
+                    else:
+                        yield chunk
                     await asyncio.sleep(0)
         finally:
             aclose = getattr(stream, "aclose", None)

@@ -21,6 +21,7 @@ from .protocol import (
     HubTicket,
     SpeechReportPayload,
     TranscriptPayload,
+    UsagePayload,
     VendorHealth,
     VendorStatusPayload,
     call_started_epoch_ms,
@@ -68,6 +69,7 @@ class VoiceWorkerConfig:
     echo_tail_window_ms: float = 600.0
     barge_in_on_transcript: bool = True
     sse_read_timeout_secs: float = 45.0
+    usage_flush_interval_secs: float = 10.0
 
     def __post_init__(self) -> None:
         validate_hub_url(self.hub_url)
@@ -128,6 +130,14 @@ async def _next_chunk_or_stop(
         raise
 
 
+def _stt_sample_rate_hz(stt: SttProvider) -> int:
+    cfg = getattr(stt, "config", None)
+    rate = getattr(cfg, "sample_rate_hz", None)
+    if isinstance(rate, int) and not isinstance(rate, bool) and rate > 0:
+        return rate
+    return 16_000
+
+
 def _room_start_accepts_on_disconnected(room: CallRoom) -> bool:
     try:
         params = inspect.signature(room.start).parameters
@@ -184,6 +194,9 @@ class _CallSession:
     closing: bool = False
     started_epoch_ms: int | None = None
     local_start_ms: float = 0.0
+    pending_stt_samples: dict[int, int] = field(default_factory=dict)
+    stt_last_flush_ms: float = 0.0
+    pending_usage_tasks: set[asyncio.Task[None]] = field(default_factory=set)
 
 
 class VoiceWorkerRuntime:
@@ -344,10 +357,12 @@ class VoiceWorkerRuntime:
     async def _ensure_call(self, call: HubCall, *, force_status: bool = False) -> None:
         session = self._sessions.get(call.id)
         if session is None:
+            now_ms = self._clock_ms()
             session = _CallSession(
                 call=call,
                 started_epoch_ms=call_started_epoch_ms(call.started_at),
-                local_start_ms=self._clock_ms(),
+                local_start_ms=now_ms,
+                stt_last_flush_ms=now_ms,
                 force_status_report=force_status,
                 needs_agent_sync=True,
             )
@@ -674,6 +689,8 @@ class VoiceWorkerRuntime:
             room = session.room
             session.room = None
             await self._teardown_room_state(session, room)
+            self._enqueue_stt_flush(session)
+            await self._drain_usage_tasks(session)
         finally:
             self._closing_calls.discard(call_id)
 
@@ -792,6 +809,7 @@ class VoiceWorkerRuntime:
                 to_await.append(task)
         if to_await:
             await asyncio.gather(*to_await, return_exceptions=True)
+        self._enqueue_stt_flush(session)
 
     async def _run_stt_loop(
         self,
@@ -806,52 +824,47 @@ class VoiceWorkerRuntime:
         track_ended = False
         current_utterance_id: str | None = None
         current_started_at_ms = 0
+        stt_rate = _stt_sample_rate_hz(self._stt)
+        remainder_bytes = 0
 
         async def _iter_frames() -> AsyncIterator[bytes]:
-            nonlocal track_ended
+            nonlocal track_ended, remainder_bytes
             while not stop_event.is_set() and not session.closing:
                 frame = await queue.get()
                 if frame is None:
                     track_ended = True
                     return
+                if frame:
+                    total_bytes = remainder_bytes + len(frame)
+                    samples = total_bytes // 2
+                    remainder_bytes = total_bytes & 1
+                    if samples > 0:
+                        session.pending_stt_samples[stt_rate] = (
+                            session.pending_stt_samples.get(stt_rate, 0) + samples
+                        )
+                        if (
+                            self._clock_ms() - session.stt_last_flush_ms
+                            >= self._config.usage_flush_interval_secs * 1000.0
+                        ):
+                            self._enqueue_stt_flush(session)
                 yield frame
 
-        while not stop_event.is_set() and not session.closing and not track_ended:
-            stream: Any = None
-            try:
-                stream = self._stt.transcribe(call_id, identity, "human", _iter_frames())
-                async for delta in stream:
-                    if stop_event.is_set() or session.closing:
-                        return
-                    if not should_transcribe_track(identity, "human", WORKER_IDENTITY):
-                        return
-                    if session.stt_health != "ok":
-                        await self._set_vendor_health(session, stt="ok")
-                    retry_delay = self._config.stt_retry_initial_secs
+        try:
+            while not stop_event.is_set() and not session.closing and not track_ended:
+                stream: Any = None
+                try:
+                    stream = self._stt.transcribe(call_id, identity, "human", _iter_frames())
+                    async for delta in stream:
+                        if stop_event.is_set() or session.closing:
+                            return
+                        if not should_transcribe_track(identity, "human", WORKER_IDENTITY):
+                            return
+                        if session.stt_health != "ok":
+                            await self._set_vendor_health(session, stt="ok")
+                        retry_delay = self._config.stt_retry_initial_secs
 
-                    text = delta.text
-                    if not text.strip():
-                        if delta.is_final:
-                            if current_utterance_id is not None:
-                                await self._post_transcript_safe(
-                                    call_id,
-                                    TranscriptPayload(
-                                        identity=identity,
-                                        utterance_id=current_utterance_id,
-                                        text="",
-                                        final=True,
-                                        started_at_ms=current_started_at_ms,
-                                    ),
-                                )
-                            current_utterance_id = None
-                        continue
-
-                    if self._config.echo_guard_enabled:
-                        decision = self._echo_guard.classify_delta(
-                            call_id, text, is_final=delta.is_final
-                        )
-                        if decision in ("echo", "hold"):
-                            logger.debug("suppressed (%s) delta in call %s", decision, call_id)
+                        text = delta.text
+                        if not text.strip():
                             if delta.is_final:
                                 if current_utterance_id is not None:
                                     await self._post_transcript_safe(
@@ -865,43 +878,69 @@ class VoiceWorkerRuntime:
                                         ),
                                     )
                                 current_utterance_id = None
+                                self._enqueue_stt_flush(session)
                             continue
 
-                    if self._config.barge_in_on_transcript and session.active_speech is not None:
-                        await self._interrupt_speech_obj(session.active_speech, reason="barge_in")
+                        if self._config.echo_guard_enabled:
+                            decision = self._echo_guard.classify_delta(
+                                call_id, text, is_final=delta.is_final
+                            )
+                            if decision in ("echo", "hold"):
+                                logger.debug("suppressed (%s) delta in call %s", decision, call_id)
+                                if delta.is_final:
+                                    if current_utterance_id is not None:
+                                        await self._post_transcript_safe(
+                                            call_id,
+                                            TranscriptPayload(
+                                                identity=identity,
+                                                utterance_id=current_utterance_id,
+                                                text="",
+                                                final=True,
+                                                started_at_ms=current_started_at_ms,
+                                            ),
+                                        )
+                                    current_utterance_id = None
+                                    self._enqueue_stt_flush(session)
+                                continue
 
-                    if current_utterance_id is None:
-                        self._utt_seq += 1
-                        current_utterance_id = f"{self._instance_id}-{handle}-{self._utt_seq}"
-                        current_started_at_ms = self._utterance_started_ms(session)
+                        if self._config.barge_in_on_transcript and session.active_speech is not None:
+                            await self._interrupt_speech_obj(session.active_speech, reason="barge_in")
 
-                    payload = TranscriptPayload(
-                        identity=identity,
-                        utterance_id=current_utterance_id,
-                        text=text,
-                        final=delta.is_final,
-                        started_at_ms=current_started_at_ms,
-                    )
-                    await self._post_transcript_safe(call_id, payload)
-                    if delta.is_final:
-                        current_utterance_id = None
-                if track_ended:
-                    return
-            except asyncio.CancelledError:
-                raise
-            except Exception as exc:  # noqa: BLE001 - report vendor outage and retry
-                logger.warning("STT failure in call %s for %s: %s", call_id, identity, exc)
-                await self._set_vendor_health(session, stt="down")
-                if await self._sleep_fn(retry_delay, stop_event):
-                    return
-                retry_delay = min(self._config.stt_retry_max_secs, retry_delay * 2.0)
-            finally:
-                aclose = getattr(stream, "aclose", None)
-                if callable(aclose):
-                    try:
-                        await aclose()
-                    except Exception:  # noqa: BLE001
-                        pass
+                        if current_utterance_id is None:
+                            self._utt_seq += 1
+                            current_utterance_id = f"{self._instance_id}-{handle}-{self._utt_seq}"
+                            current_started_at_ms = self._utterance_started_ms(session)
+
+                        payload = TranscriptPayload(
+                            identity=identity,
+                            utterance_id=current_utterance_id,
+                            text=text,
+                            final=delta.is_final,
+                            started_at_ms=current_started_at_ms,
+                        )
+                        await self._post_transcript_safe(call_id, payload)
+                        if delta.is_final:
+                            current_utterance_id = None
+                            self._enqueue_stt_flush(session)
+                    if track_ended:
+                        return
+                except asyncio.CancelledError:
+                    raise
+                except Exception as exc:  # noqa: BLE001 - report vendor outage and retry
+                    logger.warning("STT failure in call %s for %s: %s", call_id, identity, exc)
+                    await self._set_vendor_health(session, stt="down")
+                    if await self._sleep_fn(retry_delay, stop_event):
+                        return
+                    retry_delay = min(self._config.stt_retry_max_secs, retry_delay * 2.0)
+                finally:
+                    aclose = getattr(stream, "aclose", None)
+                    if callable(aclose):
+                        try:
+                            await aclose()
+                        except Exception:  # noqa: BLE001
+                            pass
+        finally:
+            self._enqueue_stt_flush(session)
 
     def _utterance_started_ms(self, session: _CallSession) -> int:
         elapsed_ms = max(0.0, self._clock_ms() - session.local_start_ms)
@@ -1025,6 +1064,8 @@ class VoiceWorkerRuntime:
         failed = False
         played_text = ""
         tts_stream: Any = None
+        saw_chunk = False
+        chars_synthesized = 0
 
         await self._post_speech_safe(
             call_id, speech_id, SpeechReportPayload(state="started", played_chars=0)
@@ -1048,6 +1089,8 @@ class VoiceWorkerRuntime:
                 if chunk is _TTS_CANCELLED:
                     interrupted = True
                     break
+                saw_chunk = True
+                chars_synthesized += max(0, int(chunk.chars_synthesized))
                 if session.tts_health != "ok":
                     await self._set_vendor_health(session, tts="ok")
                 if tracker is None:
@@ -1126,6 +1169,12 @@ class VoiceWorkerRuntime:
 
             if self._config.echo_guard_enabled:
                 self._echo_guard.end_speech(call_id, speech_id, played_text)
+            tts_chars = chars_synthesized if chars_synthesized > 0 else (len(text) if saw_chunk else 0)
+            if tts_chars > 0:
+                self._enqueue_usage_post(
+                    session,
+                    UsagePayload(kind="tts", characters=tts_chars, cost_usd=0.0),
+                )
             if session.active_speech is active:
                 session.active_speech = None
             await self._post_speech_safe(call_id, speech_id, final_payload)
@@ -1217,6 +1266,59 @@ class VoiceWorkerRuntime:
             logger.warning("failed to post transcript for call %s (HTTP %d)", call_id, exc.status)
         except Exception as exc:  # noqa: BLE001
             logger.warning("failed to post transcript for call %s: %s", call_id, exc)
+
+    def _enqueue_usage_post(
+        self, session: _CallSession, payload: UsagePayload
+    ) -> asyncio.Task[None]:
+        task = self._track_task(
+            self._post_usage_safe(session.call.id, payload),
+            name=f"usage-{payload.kind}-{session.call.id}",
+        )
+        session.pending_usage_tasks.add(task)
+        task.add_done_callback(session.pending_usage_tasks.discard)
+        return task
+
+    def _enqueue_stt_flush(self, session: _CallSession) -> None:
+        if not session.pending_stt_samples:
+            return
+        total_seconds = sum(
+            samples / rate
+            for rate, samples in session.pending_stt_samples.items()
+            if samples > 0 and rate > 0
+        )
+        if total_seconds * 1000.0 < 0.5:
+            return
+        session.pending_stt_samples.clear()
+        session.stt_last_flush_ms = self._clock_ms()
+        self._enqueue_usage_post(
+            session,
+            UsagePayload(kind="stt", audio_seconds=total_seconds, cost_usd=0.0),
+        )
+
+    async def _drain_usage_tasks(self, session: _CallSession) -> None:
+        while session.pending_usage_tasks:
+            tasks = list(session.pending_usage_tasks)
+            await asyncio.gather(*tasks, return_exceptions=True)
+
+    async def _post_usage_safe(self, call_id: str, payload: UsagePayload) -> None:
+        try:
+            await self._hub.post_usage(call_id, payload)
+        except HubHttpError as exc:
+            if exc.status == 409:
+                logger.debug("usage report ignored for ended call %s (HTTP 409)", call_id)
+                self._schedule_close_call(call_id)
+                return
+            if exc.status == 404:
+                logger.debug("hub /usage route unavailable (HTTP 404) for call %s", call_id)
+                return
+            logger.warning(
+                "failed to post %s usage for call %s (HTTP %d)",
+                payload.kind,
+                call_id,
+                exc.status,
+            )
+        except Exception as exc:  # noqa: BLE001
+            logger.warning("failed to post %s usage for call %s: %s", payload.kind, call_id, exc)
 
     async def _post_speech_safe(
         self, call_id: str, speech_id: str, payload: SpeechReportPayload

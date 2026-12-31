@@ -10,10 +10,11 @@ import React, {
   useSyncExternalStore,
 } from 'react';
 import {
-  Modal,
+  BackHandler,
   Platform,
   Pressable,
   ScrollView,
+  StyleSheet,
   Text,
   useWindowDimensions,
   View,
@@ -272,7 +273,8 @@ function ItemDetailContent({ itemId }: { itemId: string }) {
   const [resettingRouteId, setResettingRouteId] = useState<string | null>(null);
   const [copyingHandoff, setCopyingHandoff] = useState(false);
   const [menuOpen, setMenuOpen] = useState(false);
-  const [menuTop, setMenuTop] = useState<number>(106);
+  const [menuTop, setMenuTop] = useState<number>(70);
+  const [containerHeight, setContainerHeight] = useState<number | null>(null);
   const [confirmDelete, setConfirmDelete] = useState(false);
   const [prConfirm, setPrConfirm] = useState<PrConfirmState>(null);
   const [prMergeMethod, setPrMergeMethod] = useState<PrMergeMethod>('merge');
@@ -280,6 +282,7 @@ function ItemDetailContent({ itemId }: { itemId: string }) {
   const [prActionError, setPrActionError] = useState<string | null>(null);
   const [togglingArchive, setTogglingArchive] = useState(false);
   const [deletingItem, setDeletingItem] = useState(false);
+  const screenRootRef = useRef<React.ComponentRef<typeof View>>(null);
   const moreButtonRef = useRef<React.ComponentRef<typeof View>>(null);
   const [activeTab, setActiveTab] = useState<ItemDetailTab>('overview');
   const [visitedFiles, setVisitedFiles] = useState(false);
@@ -339,37 +342,83 @@ function ItemDetailContent({ itemId }: { itemId: string }) {
     void writePref(DIFF_VIEW_PREFS_STORAGE_KEY, JSON.stringify(diffDefaults));
   }, [diffDefaults]);
 
+  useEffect(() => {
+    if (!menuOpen && !diffSettingsOpen) return undefined;
+    if (Platform.OS === 'web') {
+      const onKeyDown = (event: KeyboardEvent) => {
+        if (event.key !== 'Escape') return;
+        if (menuOpen && !prActionBusy) setMenuOpen(false);
+        if (diffSettingsOpen) setDiffSettingsOpen(false);
+      };
+      window.addEventListener('keydown', onKeyDown);
+      return () => window.removeEventListener('keydown', onKeyDown);
+    }
+    const sub = BackHandler.addEventListener('hardwareBackPress', () => {
+      if (menuOpen) {
+        if (!prActionBusy) setMenuOpen(false);
+        return true;
+      }
+      if (diffSettingsOpen) {
+        setDiffSettingsOpen(false);
+        return true;
+      }
+      return false;
+    });
+    return () => sub.remove();
+  }, [diffSettingsOpen, menuOpen, prActionBusy]);
+
+  const measurePopoverTop = useCallback(
+    (
+      buttonRef: React.RefObject<React.ComponentRef<typeof View> | null>,
+      onMeasured: (top: number) => void,
+    ) => {
+      const fallbackTop = Platform.OS === 'ios' ? spacing.sm + 8 + 54 : insets.top + 54;
+      const btn = buttonRef.current;
+      if (!btn || typeof btn.measureInWindow !== 'function') {
+        onMeasured(fallbackTop);
+        return;
+      }
+      btn.measureInWindow((_bx, by, _bw, bh) => {
+        if (!Number.isFinite(by) || bh <= 0) {
+          onMeasured(fallbackTop);
+          return;
+        }
+        const root = screenRootRef.current;
+        if (root && typeof root.measureInWindow === 'function') {
+          root.measureInWindow((_rx, ry, _rw, rh) => {
+            if (Number.isFinite(rh) && rh > 0) {
+              setContainerHeight(rh);
+            }
+            const relativeTop = Number.isFinite(ry) ? by - ry + bh + 6 : by + bh + 6;
+            onMeasured(Math.max(spacing.sm, relativeTop));
+          });
+        } else {
+          onMeasured(by + bh + 6);
+        }
+      });
+    },
+    [insets.top],
+  );
+
   const handleOpenDiffSettings = useCallback(() => {
     if (Platform.OS !== 'web') {
       void Haptics.selectionAsync().catch(() => {});
     }
-    const fallbackTop = (Platform.OS === 'ios' ? insets.top + 56 : insets.top + 52);
-    if (gearButtonRef.current && typeof gearButtonRef.current.measureInWindow === 'function') {
-      gearButtonRef.current.measureInWindow((_x, y, _w, h) => {
-        setDiffSettingsTop(Number.isFinite(y) && h > 0 ? y + h + 6 : fallbackTop);
-        setDiffSettingsOpen(true);
-      });
-    } else {
-      setDiffSettingsTop(fallbackTop);
+    measurePopoverTop(gearButtonRef, (top) => {
+      setDiffSettingsTop(top);
       setDiffSettingsOpen(true);
-    }
-  }, [insets.top]);
+    });
+  }, [measurePopoverTop]);
 
   const handleOpenMenu = useCallback(() => {
     if (Platform.OS !== 'web') {
       void Haptics.selectionAsync().catch(() => {});
     }
-    const fallbackTop = Platform.OS === 'ios' ? insets.top + 56 : insets.top + 52;
-    if (moreButtonRef.current && typeof moreButtonRef.current.measureInWindow === 'function') {
-      moreButtonRef.current.measureInWindow((_x, y, _w, h) => {
-        setMenuTop(Number.isFinite(y) && h > 0 ? y + h + 6 : fallbackTop);
-        setMenuOpen(true);
-      });
-    } else {
-      setMenuTop(fallbackTop);
+    measurePopoverTop(moreButtonRef, (top) => {
+      setMenuTop(top);
       setMenuOpen(true);
-    }
-  }, [insets.top]);
+    });
+  }, [measurePopoverTop]);
 
   const diffViewOverrideCount = useMemo(
     () => countActiveDiffViewOverrides(diffViewPrefs, diffDefaults),
@@ -1327,7 +1376,11 @@ function ItemDetailContent({ itemId }: { itemId: string }) {
 
   return (
     <ComposerBubbleMenuProvider>
-      <View style={{ flex: 1, backgroundColor: colors.canvas }}>
+      <View
+        ref={screenRootRef}
+        collapsable={false}
+        style={{ flex: 1, backgroundColor: colors.canvas }}
+      >
         {/* Modal Header */}
       <View
         style={{
@@ -3407,6 +3460,7 @@ function ItemDetailContent({ itemId }: { itemId: string }) {
           />
           <DiffViewSettingsModal
             visible={diffSettingsOpen}
+            inline
             topOffset={diffSettingsTop}
             prefs={diffViewPrefs}
             defaults={diffDefaults}
@@ -3423,15 +3477,16 @@ function ItemDetailContent({ itemId }: { itemId: string }) {
             onClose={() => setDiffSettingsOpen(false)}
           />
 
-          {/* 3-Dot Overflow Actions Popover Menu */}
+          {/* 3-Dot Overflow Actions Popover Menu (rendered inside screenRootRef so iOS modal sheets share the same coordinate space) */}
           {menuOpen ? (
-            <Modal
-              visible
-              transparent
-              animationType="fade"
-              onRequestClose={() => {
-                if (!prActionBusy) setMenuOpen(false);
-              }}
+            <View
+              style={[
+                StyleSheet.absoluteFill,
+                {
+                  zIndex: 1000,
+                  elevation: 1000,
+                },
+              ]}
             >
               <Pressable
                 style={{
@@ -3449,7 +3504,10 @@ function ItemDetailContent({ itemId }: { itemId: string }) {
                     top: menuTop,
                     right: spacing.lg,
                     width: Math.min(288, Math.max(240, windowWidth - spacing.lg * 2)),
-                    maxHeight: Math.max(240, windowHeight - menuTop - insets.bottom - spacing.lg),
+                    maxHeight: Math.max(
+                      240,
+                      (containerHeight ?? windowHeight) - menuTop - insets.bottom - spacing.lg,
+                    ),
                     backgroundColor: colors.surface,
                     borderRadius: radius.md,
                     borderCurve: 'continuous',
@@ -3867,7 +3925,7 @@ function ItemDetailContent({ itemId }: { itemId: string }) {
                   </ScrollView>
                 </Pressable>
               </Pressable>
-            </Modal>
+            </View>
           ) : null}
         </>
       )}

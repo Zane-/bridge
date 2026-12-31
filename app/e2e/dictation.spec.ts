@@ -105,11 +105,12 @@ test('unified composer + menu, mode pill, and live dictation capsule work end to
 }) => {
   await openChatWithMockSpeech(page, hub);
 
-  // '+' menu consolidates Photo, Files, Mention, and Format text cleanly.
+  // '+' menu consolidates Photo, Files, and Format text without duplicating '@'.
   await page.getByRole('button', { name: 'Add to message' }).click();
   await expect(page.getByRole('button', { name: 'Attach photo' })).toBeVisible();
   await expect(page.getByRole('button', { name: 'Attach files' })).toBeVisible();
   await expect(page.getByRole('button', { name: 'Formatting options' })).toBeVisible();
+  await expect(page.getByRole('button', { name: 'Insert @mention' })).toHaveCount(1);
   await page.getByRole('button', { name: 'Dismiss menu' }).click();
 
   // Mode pill switches turn mode cleanly.

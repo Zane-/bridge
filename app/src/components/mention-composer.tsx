@@ -1378,18 +1378,6 @@ export const MentionComposer = forwardRef<MentionComposerHandle, MentionComposer
               },
             },
             {
-              key: 'mention',
-              label: 'Mention',
-              hint: 'Wake an agent or human',
-              glyph: '@',
-              glyphStyle: { fontWeight: '800' },
-              accessibilityRole: 'button',
-              accessibilityLabel: 'Insert @mention',
-              onPress: () => {
-                applyRichFormat('mention');
-              },
-            },
-            {
               key: 'format',
               label: 'Format text',
               hint: activeFormatBadge ? `Active: ${activeFormatBadge}` : 'Bold, italic, code, or quote',
@@ -1407,7 +1395,6 @@ export const MentionComposer = forwardRef<MentionComposerHandle, MentionComposer
       });
     }, [
       activeFormatBadge,
-      applyRichFormat,
       attachMenuId,
       closeMenu,
       handlePickFile,

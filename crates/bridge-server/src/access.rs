@@ -247,6 +247,8 @@ pub const ROUTE_ACCESS: &[(Method, &str, MemberAccess)] = &[
     (Method::POST, "/api/verifications", OwnerOnly),
     (Method::GET, "/api/verifications/{id}", Project(Verification, Viewer)),
     (Method::GET, "/api/autopilots", MemberProjects(Viewer)),
+    (Method::GET, "/api/autopilots/recipes", Project(Named, Viewer)),
+    (Method::POST, "/api/autopilots/onboard", OwnerOnly),
     (Method::POST, "/api/autopilots", OwnerOnly),
     (Method::PATCH, "/api/autopilots/{id}", OwnerOnly),
     (Method::DELETE, "/api/autopilots/{id}", OwnerOnly),

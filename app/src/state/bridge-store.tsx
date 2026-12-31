@@ -50,6 +50,7 @@ import type {
   ApnsStatus,
   ApprovalRequest,
   AttachmentMeta,
+  AutopilotRecipeCatalog,
   AutopilotRule,
   AutopilotRun,
   BootstrapResponse,
@@ -75,6 +76,7 @@ import type {
   MessageReadEvent,
   Milestone,
   NotificationPreferences,
+  OnboardAutopilotsResponse,
   PendingChatJump,
   Priority,
   Project,
@@ -391,6 +393,12 @@ interface BridgeStoreValue {
     force?: boolean;
   }) => Promise<TriggerVerificationsResponse>;
   loadAutopilots: (projectOverride?: string) => Promise<AutopilotRule[]>;
+  loadAutopilotRecipes: (projectOverride?: string) => Promise<AutopilotRecipeCatalog | null>;
+  onboardAutopilots: (options?: {
+    project_slug?: string;
+    recipe_keys?: string[];
+    include_workflow_defaults?: boolean;
+  }) => Promise<OnboardAutopilotsResponse>;
   createAutopilot: (
     payload: Omit<CreateAutopilotRuleInput, 'project_slug'> & { project_slug?: string },
   ) => Promise<AutopilotRule>;
@@ -3080,6 +3088,56 @@ export function BridgeStoreProvider({ children }: { children: React.ReactNode })
     [api],
   );
 
+  const loadAutopilotRecipesAction = useCallback(
+    async (projectOverride?: string): Promise<AutopilotRecipeCatalog | null> => {
+      const slug = (projectOverride ?? activeProjectRef.current)?.trim();
+      if (!slug) return null;
+      try {
+        return await api.listAutopilotRecipes(slug);
+      } catch {
+        // Older hub without /api/autopilots/recipes falls back to built-in recipes.
+        return null;
+      }
+    },
+    [api],
+  );
+
+  const onboardAutopilotsAction = useCallback(
+    async (options?: {
+      project_slug?: string;
+      recipe_keys?: string[];
+      include_workflow_defaults?: boolean;
+    }): Promise<OnboardAutopilotsResponse> => {
+      const slug = (options?.project_slug ?? activeProjectRef.current)?.trim();
+      if (!slug) throw new Error('No active project selected');
+      const res = await api.onboardAutopilots({
+        project_slug: slug,
+        recipe_keys: options?.recipe_keys,
+        include_workflow_defaults: options?.include_workflow_defaults,
+      });
+      if (res.created.length > 0) {
+        setAutopilots((prev) => {
+          let next = prev;
+          for (const rule of res.created) {
+            next = upsertByKey(next, rule, (r) => r.id);
+          }
+          return next;
+        });
+        if (Platform.OS === 'ios') {
+          void Haptics.notificationAsync(Haptics.NotificationFeedbackType.Success);
+        }
+        showToast(
+          `Onboarded ${res.created.length} autopilot${res.created.length === 1 ? '' : 's'}`,
+          'success',
+        );
+      } else {
+        showToast('All recommended autopilots are already enabled', 'info');
+      }
+      return res;
+    },
+    [api, showToast],
+  );
+
   const createAutopilotAction = useCallback(
     async (
       payload: Omit<CreateAutopilotRuleInput, 'project_slug'> & { project_slug?: string },
@@ -3655,6 +3713,8 @@ export function BridgeStoreProvider({ children }: { children: React.ReactNode })
       loadVerifications: loadVerificationsAction,
       triggerVerifications: triggerVerificationsAction,
       loadAutopilots: loadAutopilotsAction,
+      loadAutopilotRecipes: loadAutopilotRecipesAction,
+      onboardAutopilots: onboardAutopilotsAction,
       createAutopilot: createAutopilotAction,
       updateAutopilot: updateAutopilotAction,
       deleteAutopilot: deleteAutopilotAction,
@@ -3801,6 +3861,8 @@ export function BridgeStoreProvider({ children }: { children: React.ReactNode })
       loadVerificationsAction,
       triggerVerificationsAction,
       loadAutopilotsAction,
+      loadAutopilotRecipesAction,
+      onboardAutopilotsAction,
       createAutopilotAction,
       updateAutopilotAction,
       deleteAutopilotAction,

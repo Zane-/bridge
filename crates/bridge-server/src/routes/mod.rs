@@ -7,7 +7,7 @@ mod autopilots;
 mod board;
 mod calls;
 mod dispatch;
-mod dispatch_config;
+pub(crate) mod dispatch_config;
 pub(crate) mod events;
 mod files;
 mod findings;

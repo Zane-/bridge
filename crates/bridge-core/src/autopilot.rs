@@ -20,6 +20,12 @@
 //!   only the responsible authors/reviewers (and staying quiet on scheduled ticks when all clear).
 //! - `auto_merge`: attempts a hub-gated merge for eligible open non-draft PRs when the project
 //!   enables `auto_merge` and all cross-model, verification, and live CI gates pass.
+//! - `cleanup_worktrees`: deterministically removes clean, idle merged/closed Bridge ephemeral
+//!   worktrees and clean detached `.claude/worktrees/review-*` / `sync-*` checkouts, then prunes
+//!   git worktree metadata.
+//! - `cleanup_caches`: deterministically sweeps idle language-specific build, test, and bundler
+//!   caches (`Rust`, `Node`, `Python`, `Swift/iOS`, `Go`) for the project's detected toolchains
+//!   without touching active runs or source files.
 
 use std::fmt;
 use std::str::FromStr;
@@ -137,6 +143,10 @@ pub enum AutopilotAction {
     HealthCheck,
     /// Attempts a gated hub auto-merge when all cross-model, verification, and CI checks pass.
     AutoMerge,
+    /// Deterministically removes clean, idle merged/closed ephemeral and detached review worktrees.
+    CleanupWorktrees,
+    /// Deterministically sweeps idle build/test/bundler caches for the project's detected toolchains.
+    CleanupCaches,
 }
 
 impl AutopilotAction {
@@ -148,6 +158,8 @@ impl AutopilotAction {
             Self::PostWakeup => "post_wakeup",
             Self::HealthCheck => "health_check",
             Self::AutoMerge => "auto_merge",
+            Self::CleanupWorktrees => "cleanup_worktrees",
+            Self::CleanupCaches => "cleanup_caches",
         }
     }
 }
@@ -161,6 +173,8 @@ impl FromStr for AutopilotAction {
             "post_wakeup" => Ok(Self::PostWakeup),
             "health_check" => Ok(Self::HealthCheck),
             "auto_merge" => Ok(Self::AutoMerge),
+            "cleanup_worktrees" => Ok(Self::CleanupWorktrees),
+            "cleanup_caches" => Ok(Self::CleanupCaches),
             other => Err(BridgeError::InvalidInput(format!(
                 "invalid autopilot action '{other}'"
             ))),
@@ -469,10 +483,17 @@ fn validate_trigger_action_pair(
                 .to_string(),
         ));
     }
-    if action == AutopilotAction::HealthCheck && trigger != AutopilotTrigger::Schedule {
-        return Err(BridgeError::InvalidInput(
-            "health_check action is only allowed with schedule trigger".to_string(),
-        ));
+    if matches!(
+        action,
+        AutopilotAction::HealthCheck
+            | AutopilotAction::CleanupWorktrees
+            | AutopilotAction::CleanupCaches
+    ) && trigger != AutopilotTrigger::Schedule
+    {
+        return Err(BridgeError::InvalidInput(format!(
+            "{} action is only allowed with schedule trigger",
+            action.as_str()
+        )));
     }
     if action == AutopilotAction::AutoMerge
         && !matches!(
@@ -698,6 +719,8 @@ mod tests {
             AutopilotAction::PostWakeup,
             AutopilotAction::HealthCheck,
             AutopilotAction::AutoMerge,
+            AutopilotAction::CleanupWorktrees,
+            AutopilotAction::CleanupCaches,
         ] {
             assert_eq!(a.as_str().parse::<AutopilotAction>().unwrap(), a);
             assert_eq!(a.to_string(), a.as_str());
@@ -722,7 +745,47 @@ mod tests {
                 "expected green for {raw:?}"
             );
         }
+    }
 
+    #[test]
+    fn maintenance_actions_require_schedule_trigger() {
+        for action in [
+            AutopilotAction::CleanupWorktrees,
+            AutopilotAction::CleanupCaches,
+        ] {
+            assert!(
+                validate_autopilot_spec(
+                    "Maint",
+                    "desc",
+                    AutopilotTrigger::PrHeadUpdated,
+                    None,
+                    action,
+                    None,
+                    Some("general"),
+                    "",
+                    Some(300),
+                )
+                .is_err()
+            );
+            let ok = validate_autopilot_spec(
+                "Maint",
+                "desc",
+                AutopilotTrigger::Schedule,
+                Some(120),
+                action,
+                None,
+                Some("general"),
+                "toolchain=rust",
+                Some(1800),
+            )
+            .unwrap();
+            assert_eq!(ok.action, action);
+            assert_eq!(ok.schedule_interval_mins, Some(120));
+        }
+    }
+
+    #[test]
+    fn classifies_checks_status_more_cases() {
         for raw in [
             "failed",
             "FAILING",

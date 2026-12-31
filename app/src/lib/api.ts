@@ -8,6 +8,7 @@ import type {
   ApprovalRequest,
   ApprovalState,
   AttachmentMeta,
+  AutopilotRecipeCatalog,
   AutopilotRule,
   AutopilotRun,
   BootstrapResponse,
@@ -37,6 +38,8 @@ import type {
   MemberSummary,
   MyAccount,
   MyProjectWorkGrants,
+  OnboardAutopilotsInput,
+  OnboardAutopilotsResponse,
   ProjectInvite,
   ProjectMembership,
   RedeemedInvite,
@@ -1114,6 +1117,12 @@ export function createBridgeApi(config: ApiClientConfig) {
 
     listAutopilots: (project?: string) =>
       request<AutopilotRule[]>('GET', `/api/autopilots${buildQuery({ project })}`),
+
+    listAutopilotRecipes: (project: string) =>
+      request<AutopilotRecipeCatalog>('GET', `/api/autopilots/recipes${buildQuery({ project })}`),
+
+    onboardAutopilots: (payload: OnboardAutopilotsInput) =>
+      request<OnboardAutopilotsResponse>('POST', '/api/autopilots/onboard', payload),
 
     createAutopilot: (payload: CreateAutopilotRuleInput) =>
       request<AutopilotRule>('POST', '/api/autopilots', payload),

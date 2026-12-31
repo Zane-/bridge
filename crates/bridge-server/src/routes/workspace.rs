@@ -25,6 +25,7 @@ use crate::error::{ApiError, ApiResult};
 use crate::hooks::BridgesStatusResponse;
 use crate::review_summary::ReviewSummary;
 use crate::routes::attachments::decode_base64_payload;
+use crate::routes::autopilots::onboard_project_autopilots;
 use crate::routes::dispatch::hide_admin_settings;
 use crate::routes::dispatch_config::{enroll_new_project_in_dispatch, resolve_local_checkout_dir};
 use crate::routes::telemetry::{
@@ -614,13 +615,30 @@ pub async fn upsert_project(
         && caller.role == AgentRole::Admin
         && !headers.contains_key(DISPATCHED_SESSION_HEADER)
         && let Some(cwd) = resolve_local_checkout_dir(&project.slug, &project.codepaths)
-        && let Err(err) = enroll_new_project_in_dispatch(&state, &project.slug, &cwd).await
     {
-        tracing::warn!(
-            slug = %project.slug,
-            error = %err,
-            "auto-enrolling newly created project in dispatch.toml failed"
-        );
+        if let Err(err) = enroll_new_project_in_dispatch(&state, &project.slug, &cwd).await {
+            tracing::warn!(
+                slug = %project.slug,
+                error = %err,
+                "auto-enrolling newly created project in dispatch.toml failed"
+            );
+        }
+        if let Err(err) = onboard_project_autopilots(
+            &state,
+            &project.slug,
+            &caller.agent_id,
+            Some(&cwd),
+            None,
+            false,
+        )
+        .await
+        {
+            tracing::warn!(
+                slug = %project.slug,
+                error = %err,
+                "auto-onboarding language maintenance autopilots for new project failed"
+            );
+        }
     }
     Ok(Json(project))
 }

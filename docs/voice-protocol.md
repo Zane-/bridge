@@ -120,6 +120,13 @@ the dispatcher keeps one CLI session until the agent leaves or the call ends.
   call, after which its session ends. Call turns aren't recorded as runs, so they don't count
   towards the daily cap.
 
+The automated tests use a stand-in for `claude`. To check the session against the real CLI, run
+this signed in to it; it costs a little:
+
+```bash
+cargo test -p bridge-server --test voice_call_runner_e2e_tests -- --ignored --nocapture
+```
+
 The session's `token` starts with `bcall_` and is sent as `Authorization: Bearer` to `/mcp`. The hub
 enforces what it opens, whatever headers come with it:
 

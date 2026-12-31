@@ -1,6 +1,6 @@
 //! Shared test helpers, `RecordingHooks`, and loopback server launcher.
 
-#![allow(dead_code)]
+#![allow(dead_code, unused_imports)]
 
 mod mock_store;
 mod mock_store_ops;

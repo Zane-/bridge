@@ -48,6 +48,7 @@ import {
 import { ReviewFindingCard } from '@/components/review-finding-card';
 import { ReviewMarksRow } from '@/components/review-marks-row';
 import { RichText } from '@/components/rich-text';
+import { MemoryEditorModal } from '@/components/settings/memory-editor-modal';
 import {
   isFullCommitSha,
   summarizeVerificationsForSha,
@@ -79,6 +80,12 @@ import {
   collectMissingApprovalIds,
   resolveInlineApproval,
 } from '@/lib/inline-approvals';
+import {
+  buildMemoryDraftFromMessage,
+  canWriteMemories,
+  resolveMemoryProjectSlug,
+  type MemoryDraft,
+} from '@/lib/project-memory';
 import {
   classifyItemLoadError,
   describeLoadError,
@@ -216,6 +223,7 @@ function ItemDetailContent({ itemId }: { itemId: string }) {
     projectDispatchSettings,
     listRuns,
     resetSessionRoute,
+    activeProjectSlug,
     loadChannelApprovals,
     loadApprovalById,
     caller,
@@ -522,6 +530,12 @@ function ItemDetailContent({ itemId }: { itemId: string }) {
     const humanIds = new Set<string>(humanMembersById.keys());
     return buildSendToCandidates(agentMapById, humanIds, caller?.agent_id);
   }, [agentMapById, caller?.agent_id, humanMembersById]);
+
+  const [memoryDraftToSave, setMemoryDraftToSave] = useState<{
+    draft: Partial<MemoryDraft>;
+    projectSlug: string;
+  } | null>(null);
+  const canSaveMemory = canWriteMemories(caller?.role);
 
   const itemMessages = useMemo(() => {
     const targetCh = `item:${itemId}`;
@@ -2738,6 +2752,26 @@ function ItemDetailContent({ itemId }: { itemId: string }) {
                               onCopyLink={() => {
                                 void copyText(formatMessageDeepLink(m), `Copied link to #${m.seq}`);
                               }}
+                              onSaveAsMemory={
+                                (() => {
+                                  const msgMemorySlug = resolveMemoryProjectSlug(
+                                    m.project_slug,
+                                    item.project_slug,
+                                    activeProjectSlug,
+                                  );
+                                  if (!canSaveMemory || !msgMemorySlug) return undefined;
+                                  return () =>
+                                    setMemoryDraftToSave({
+                                      projectSlug: msgMemorySlug,
+                                      draft: buildMemoryDraftFromMessage({
+                                        body: m.body,
+                                        authorId: m.author_id,
+                                        channel: m.channel,
+                                        seq: m.seq,
+                                      }),
+                                    });
+                                })()
+                              }
                               onSendTo={
                                 caller?.role !== 'read_only'
                                   ? async (targets) => {
@@ -3731,6 +3765,16 @@ function ItemDetailContent({ itemId }: { itemId: string }) {
           ) : null}
         </>
       )}
+      <MemoryEditorModal
+        visible={memoryDraftToSave !== null}
+        projectSlug={
+          memoryDraftToSave?.projectSlug ??
+          resolveMemoryProjectSlug(item?.project_slug, activeProjectSlug)
+        }
+        initialDraft={memoryDraftToSave?.draft ?? null}
+        modalTitle="Save as Memory"
+        onClose={() => setMemoryDraftToSave(null)}
+      />
       </View>
     </ComposerBubbleMenuProvider>
   );

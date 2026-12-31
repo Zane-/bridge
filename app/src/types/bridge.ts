@@ -1264,6 +1264,223 @@ export interface UpdateProjectSkillInput {
   enabled?: boolean;
 }
 
+export type MemoryRecallMode = 'pinned' | 'ambient' | 'indexed' | 'hidden';
+
+export type MemorySource = 'human' | 'agent' | 'repo' | 'import';
+
+export type MemoryConfidence = 'confirmed' | 'inferred' | 'needs_review';
+
+export type MemoryLinkRel = 'relates_to' | 'supersedes' | 'contradicts' | 'evidence';
+
+export interface MemoryLink {
+  rel: MemoryLinkRel;
+  target: string;
+}
+
+export interface MemoryScope {
+  agents: string[];
+  modes: SkillMode[];
+}
+
+export interface ProjectMemory {
+  id: string;
+  project_slug: string;
+  slug: string;
+  title: string;
+  body: string;
+  recall: MemoryRecallMode;
+  kind: string;
+  concepts: string[];
+  triggers: string[];
+  scope: MemoryScope;
+  priority: number;
+  source: MemorySource;
+  repo_path?: string | null;
+  author_id: string;
+  confidence: MemoryConfidence;
+  links: MemoryLink[];
+  meta: Record<string, unknown>;
+  content_hash: string;
+  recall_count: number;
+  last_recalled_at?: string | null;
+  embedded: boolean;
+  created_at: string;
+  updated_at: string;
+}
+
+export interface CreateProjectMemoryInput {
+  slug?: string;
+  title: string;
+  body: string;
+  recall?: MemoryRecallMode;
+  kind?: string;
+  concepts?: string[];
+  triggers?: string[];
+  scope?: Partial<MemoryScope>;
+  priority?: number;
+  confidence?: MemoryConfidence;
+  links?: MemoryLink[];
+  meta?: Record<string, unknown>;
+}
+
+export interface UpdateProjectMemoryInput {
+  slug?: string;
+  title?: string;
+  body?: string;
+  recall?: MemoryRecallMode;
+  kind?: string;
+  concepts?: string[];
+  triggers?: string[];
+  scope?: Partial<MemoryScope>;
+  priority?: number;
+  confidence?: MemoryConfidence;
+  links?: MemoryLink[];
+  meta?: Record<string, unknown>;
+  approve_pin?: boolean;
+}
+
+export interface ProjectMemorySettings {
+  project_slug: string;
+  pinned_char_budget: number;
+  ambient_char_budget: number;
+  ambient_top_k: number;
+  min_similarity_bps: number;
+  require_pin_approval: boolean;
+  mirror_to_disk: boolean;
+  embedding_provider?: string | null;
+  embedding_model?: string | null;
+  updated_at: string;
+}
+
+export interface UpdateProjectMemorySettingsInput {
+  pinned_char_budget?: number;
+  ambient_char_budget?: number;
+  ambient_top_k?: number;
+  min_similarity_bps?: number;
+  require_pin_approval?: boolean;
+  mirror_to_disk?: boolean;
+  embedding_provider?: string | null;
+  embedding_model?: string | null;
+}
+
+export interface MemoryEmbeddingStatus {
+  provider: string;
+  model?: string | null;
+  available: boolean;
+  embedded_count: number;
+  total_embeddable: number;
+  mode: 'hybrid' | 'lexical_fallback' | string;
+}
+
+export interface ProjectMemoriesCounts {
+  pinned: number;
+  ambient: number;
+  indexed: number;
+  hidden: number;
+  needs_review: number;
+}
+
+export interface ProjectMemoriesResponse {
+  project_slug: string;
+  settings: ProjectMemorySettings;
+  counts: ProjectMemoriesCounts;
+  pinned_chars_used: number;
+  embedding_status: MemoryEmbeddingStatus;
+  repo_ref?: string | null;
+  repo_commit_sha?: string | null;
+  repo_error?: string | null;
+  warnings: string[];
+  memories: ProjectMemory[];
+}
+
+export interface MemoryRecallRequest {
+  query: string;
+  agent_id?: string | null;
+  mode?: SkillMode | null;
+}
+
+export interface MemoryRecallHit {
+  memory: ProjectMemory;
+  score: number;
+  vector_score?: number | null;
+  lexical_score?: number | null;
+  trigger_boost: number;
+  reason: string;
+}
+
+export interface MemoryRecallResponse {
+  project_slug: string;
+  pinned: ProjectMemory[];
+  pinned_chars: number;
+  pinned_budget: number;
+  pinned_dropped: number;
+  pinned_revision: string;
+  ambient: MemoryRecallHit[];
+  ambient_chars: number;
+  ambient_budget: number;
+  indexed_concepts: string[];
+  indexed_count: number;
+  retrieval_mode: string;
+  embedding_provider: string;
+  embedding_model?: string | null;
+  prompt_section: string;
+}
+
+export interface MemoryRecallLogEntry {
+  id: number;
+  project_slug: string;
+  memory_id: string;
+  memory_title: string;
+  memory_slug: string;
+  run_id?: string | null;
+  agent_id: string;
+  recall_mode: MemoryRecallMode;
+  score?: number | null;
+  reason: string;
+  created_at: string;
+}
+
+export interface MemoryExportFile {
+  path: string;
+  content: string;
+  filename?: string;
+  slug?: string;
+  markdown?: string;
+}
+
+export interface MemoryExportResponse {
+  project_slug?: string;
+  files: MemoryExportFile[];
+}
+
+export interface MemoryImportFileInput {
+  path: string;
+  content: string;
+}
+
+export interface MemoryImportInput {
+  files: MemoryImportFileInput[];
+  overwrite?: boolean;
+}
+
+export interface MemoryImportResponse {
+  imported?: number;
+  created?: number;
+  updated?: number;
+  skipped?: number;
+  errors?: string[];
+  warnings?: string[];
+  memories?: ProjectMemory[];
+}
+
+export interface MemoryReindexResponse {
+  project_slug?: string;
+  embedded?: number;
+  failed?: number;
+  embedding_status?: MemoryEmbeddingStatus;
+  error?: string | null;
+}
+
 export interface RunDetailResponse {
   run: DispatchRun;
   events: RunEvent[];
@@ -1712,7 +1929,21 @@ export type HubEvent =
     }
   | { type: 'call_updated'; data: Call }
   | { type: 'proposal_updated'; data: CallProposal }
-  | { type: 'caption'; data: CallLine };
+  | { type: 'caption'; data: CallLine }
+  | {
+      type: 'memory_updated';
+      data: {
+        project_slug: string;
+        memory_id: string;
+      };
+    }
+  | {
+      type: 'memory_deleted';
+      data: {
+        project_slug: string;
+        memory_id: string;
+      };
+    };
 
 export type DiffSource = 'local_git' | 'github';
 

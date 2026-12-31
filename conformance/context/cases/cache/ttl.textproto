@@ -1,0 +1,57 @@
+# proto-file: ../../schema/context_test.proto
+# proto-message: TestSuite
+
+cases {
+  name: "cache.hit_until_the_ttl_elapses"
+  description: "An entry is readable up to, but not at, its deadline."
+  interface: INTERFACE_CACHE
+  steps { call { cache_put { key: "k" value: "v" ttl_ms: 1000 } } }
+  steps { advance_ms: 999 }
+  steps { call { cache_get { key: "k" } } expect { cache_value { value: "v" } } }
+  steps { advance_ms: 1 }
+  steps { call { cache_get { key: "k" } } expect { cache_value {} } }
+}
+
+cases {
+  name: "cache.unknown_key_is_a_miss"
+  description: "A key that was never written returns nothing."
+  interface: INTERFACE_CACHE
+  steps { call { cache_get { key: "nope" } } expect { cache_value {} } }
+}
+
+cases {
+  name: "cache.empty_value_is_not_a_miss"
+  description: "An empty string is a stored value."
+  interface: INTERFACE_CACHE
+  steps { call { cache_put { key: "k" value: "" ttl_ms: 1000 } } }
+  steps { call { cache_get { key: "k" } } expect { cache_value { value: "" } } }
+}
+
+cases {
+  name: "cache.zero_ttl_is_already_expired"
+  description: "A zero TTL stores nothing readable."
+  interface: INTERFACE_CACHE
+  steps { call { cache_put { key: "k" value: "v" ttl_ms: 0 } } }
+  steps { call { cache_get { key: "k" } } expect { cache_value {} } }
+}
+
+cases {
+  name: "cache.overwrite_replaces_value_and_deadline"
+  description: "The last write sets both the value and the expiry, even a shorter one."
+  interface: INTERFACE_CACHE
+  steps { call { cache_put { key: "k" value: "old" ttl_ms: 5000 } } }
+  steps { call { cache_put { key: "k" value: "new" ttl_ms: 1000 } } }
+  steps { call { cache_get { key: "k" } } expect { cache_value { value: "new" } } }
+  steps { advance_ms: 1000 }
+  steps { call { cache_get { key: "k" } } expect { cache_value {} } }
+}
+
+cases {
+  name: "cache.overwrite_extends_the_deadline"
+  description: "A rewrite must not be evicted at the deadline of the write it replaced."
+  interface: INTERFACE_CACHE
+  steps { call { cache_put { key: "k" value: "old" ttl_ms: 1000 } } }
+  steps { call { cache_put { key: "k" value: "new" ttl_ms: 5000 } } }
+  steps { advance_ms: 2000 }
+  steps { call { cache_get { key: "k" } } expect { cache_value { value: "new" } } }
+}

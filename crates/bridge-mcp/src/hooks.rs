@@ -7,8 +7,8 @@ use std::path::{Path, PathBuf};
 use async_trait::async_trait;
 use bridge_core::{
     BridgeError, BridgeResult, BuildLeaseSnapshot, CreateGitHubRepo, DefaultBranchChecks,
-    GitHubRepoInfo, PrMergeMethod, PullRequestChecks, ReviewRecord, VerificationRun, VerifySuite,
-    WorkItem,
+    GitHubRepoInfo, MemoryFilter, MemoryRecallHit, MemoryRecallMode, PrMergeMethod, ProjectMemory,
+    PullRequestChecks, ReviewRecord, SkillMode, VerificationRun, VerifySuite, WorkItem,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -323,6 +323,66 @@ pub trait BridgeHooks: Send + Sync {
     ) -> BridgeResult<()> {
         let _ = (project_slug, target_agent_id);
         Ok(())
+    }
+
+    /// Runs hybrid (vector + lexical + trigger) search over project memories via the hub memory
+    /// engine, returning `Ok(None)` when no memory engine is attached so MCP falls back to `FTS5`.
+    #[allow(clippy::too_many_arguments)]
+    async fn search_project_memories(
+        &self,
+        project: &str,
+        query: &str,
+        concepts: &[String],
+        kinds: &[String],
+        recall_modes: &[MemoryRecallMode],
+        agent_id: Option<&str>,
+        mode: Option<SkillMode>,
+        top_k: usize,
+        min_similarity_override: Option<f64>,
+    ) -> BridgeResult<Option<Vec<MemoryRecallHit>>> {
+        let _ = (
+            project,
+            query,
+            concepts,
+            kinds,
+            recall_modes,
+            agent_id,
+            mode,
+            top_k,
+            min_similarity_override,
+        );
+        Ok(None)
+    }
+
+    /// Lists effective project memories (Hub SQLite + pinned default-branch repo memories with
+    /// admin overrides applied), returning `Ok(None)` when no memory engine is attached.
+    async fn list_effective_project_memories(
+        &self,
+        project: &str,
+        filter: &MemoryFilter,
+    ) -> BridgeResult<Option<Vec<ProjectMemory>>> {
+        let _ = (project, filter);
+        Ok(None)
+    }
+
+    /// Notifies the hub memory engine that `memory_id` in `project` was created, updated, or
+    /// deleted so it can refresh caches, mirrors, and background embeddings.
+    async fn on_memory_mutated(&self, project: &str, memory_id: &str, deleted: bool) {
+        let _ = (project, memory_id, deleted);
+    }
+
+    /// Finds near-duplicate memories in `project` using the hub memory engine's semantic +
+    /// lexical matcher, returning `Ok(None)` when no memory engine is attached.
+    async fn find_similar_project_memories(
+        &self,
+        project: &str,
+        title: &str,
+        body: &str,
+        concepts: &[String],
+        exclude_id: Option<&str>,
+    ) -> BridgeResult<Option<Vec<MemoryRecallHit>>> {
+        let _ = (project, title, body, concepts, exclude_id);
+        Ok(None)
     }
 }
 

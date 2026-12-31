@@ -608,6 +608,7 @@ pub async fn upsert_project(
     .await?;
 
     let project = redact_project(state.store.upsert_project(input).await?);
+    state.memory_engine.invalidate_project_recall(&project.slug);
     if is_new_project
         && caller.role == AgentRole::Admin
         && !headers.contains_key(DISPATCHED_SESSION_HEADER)

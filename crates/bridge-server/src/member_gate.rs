@@ -115,6 +115,26 @@ pub(crate) async fn authorize_request(
         // Human profile display names never touch the agent roster or mention routing.
         fields.retain(|(key, _)| key != "display_name");
     }
+    if matches!(
+        (&method, path.as_str()),
+        (&Method::GET, "/api/projects/{slug}/memories")
+    ) {
+        // `source` here is a read-only facet filter (`human`/`agent`/`repo`/`import`), not a
+        // write-side message/evidence source.
+        fields.retain(|(key, _)| key != "source");
+    }
+    if matches!(
+        (&method, path.as_str()),
+        (&Method::POST, "/api/projects/{slug}/memories/recall")
+    ) {
+        let writes_telemetry = fields
+            .iter()
+            .any(|(key, value)| key == "record_telemetry" && value.as_bool() == Some(true));
+        if !writes_telemetry {
+            // Read-only Live Recall Tester lets viewers simulate any agent's scope without writing.
+            fields.retain(|(key, _)| key != "agent_id");
+        }
+    }
     let locked = match (&method, path.as_str()) {
         (&Method::POST, "/api/items") | (&Method::PATCH, "/api/items/{id}") => ITEM_GITHUB_FIELDS,
         (&Method::PATCH, "/api/milestones/{id}") => MILESTONE_ADMIN_FIELDS,

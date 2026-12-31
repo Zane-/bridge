@@ -18,6 +18,7 @@ mod items;
 mod leases;
 mod me;
 mod members;
+mod memories;
 mod milestones;
 mod notifications;
 mod pr_actions;
@@ -79,6 +80,7 @@ pub fn api_router() -> Router<AppState> {
         .merge(leases::routes())
         .merge(autopilots::routes())
         .merge(skills::routes())
+        .merge(memories::routes())
         .merge(files::routes())
         .merge(reports::routes())
         .merge(goals::routes())

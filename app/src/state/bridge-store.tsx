@@ -164,6 +164,8 @@ interface BridgeStoreValue {
   agentTelemetry: AgentTelemetry[];
   buildLeases: BuildLeaseSnapshot | null;
   subagents: SubagentTask[];
+  memoryRevision: number;
+  bumpMemoryRevision: () => void;
   latestSeq: number;
   bridges: BridgesStatusResponse;
   connectionState: ConnectionState;
@@ -916,6 +918,10 @@ export function BridgeStoreProvider({ children }: { children: React.ReactNode })
   const [subagents, setSubagents] = useState<SubagentTask[]>([]);
   const subagentsRef = useRef<SubagentTask[]>(subagents);
   subagentsRef.current = subagents;
+  const [memoryRevision, setMemoryRevision] = useState<number>(0);
+  const bumpMemoryRevision = useCallback(() => {
+    setMemoryRevision((prev) => prev + 1);
+  }, []);
   const [latestSeq, setLatestSeq] = useState<number>(0);
   const [bridges, setBridges] = useState<BridgesStatusResponse>(EMPTY_BRIDGES);
 
@@ -1668,6 +1674,11 @@ export function BridgeStoreProvider({ children }: { children: React.ReactNode })
           if (!subagent?.id) return;
           if (activeProjectRef.current && subagent.project_slug !== activeProjectRef.current) return;
           setSubagents((prev) => reconcileByJson(prev, mergeSubagentList(prev, [subagent])));
+          break;
+        }
+        case 'memory_updated':
+        case 'memory_deleted': {
+          setMemoryRevision((prev) => prev + 1);
           break;
         }
         case 'user_profile_updated': {
@@ -3543,6 +3554,8 @@ export function BridgeStoreProvider({ children }: { children: React.ReactNode })
       agentTelemetry,
       buildLeases,
       subagents,
+      memoryRevision,
+      bumpMemoryRevision,
       latestSeq,
       bridges,
       connectionState,
@@ -3689,6 +3702,8 @@ export function BridgeStoreProvider({ children }: { children: React.ReactNode })
       agentTelemetry,
       buildLeases,
       subagents,
+      memoryRevision,
+      bumpMemoryRevision,
       latestSeq,
       bridges,
       connectionState,

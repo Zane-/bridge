@@ -70,6 +70,18 @@ async fn readonly_caller_rejected_on_all_writes_and_allowed_on_reads() {
             "bridge_thread_update",
             json!({ "thread_id": "thr-1", "pinned": true }),
         ),
+        (
+            "bridge_memory_remember",
+            json!({ "project": "x", "title": "T", "body": "B" }),
+        ),
+        (
+            "bridge_memory_update",
+            json!({ "project": "x", "id": "mem-1", "title": "T2" }),
+        ),
+        (
+            "bridge_memory_forget",
+            json!({ "project": "x", "id": "mem-1" }),
+        ),
     ];
 
     for (tool_name, args) in write_calls {
@@ -87,6 +99,11 @@ async fn readonly_caller_rejected_on_all_writes_and_allowed_on_reads() {
         ("bridge_review_queue", json!({})),
         ("bridge_read", json!({})),
         ("bridge_thread_list", json!({})),
+        (
+            "bridge_memory_search",
+            json!({ "project": "x", "query": "test" }),
+        ),
+        ("bridge_memory_index", json!({ "project": "x" })),
     ] {
         let (is_err, _) = call_tool(&client, &base, read_tool, args).await.unwrap();
         assert!(!is_err, "ReadOnly caller should succeed on {read_tool}");
@@ -185,6 +202,18 @@ async fn dispatched_session_posts_are_marked_and_it_cannot_act_for_the_agent() {
             json!({ "project_slug": "x", "channel": "general", "title": "T", "target": "t", "action_kind": "merge" }),
         ),
         ("bridge_approval_consume", json!({ "approval_id": "a" })),
+        (
+            "bridge_memory_remember",
+            json!({ "project": "x", "title": "T", "body": "B" }),
+        ),
+        (
+            "bridge_memory_update",
+            json!({ "project": "x", "id": "mem-1", "title": "T2" }),
+        ),
+        (
+            "bridge_memory_forget",
+            json!({ "project": "x", "id": "mem-1" }),
+        ),
     ] {
         let (is_err, body) = call_tool(&dispatched, &base, tool, args).await.unwrap();
         assert!(is_err, "{tool}");

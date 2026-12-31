@@ -1,4 +1,4 @@
-//! Strict JSON Schema definitions for all 62 Bridge MCP tools.
+//! Strict JSON Schema definitions for all 68 Bridge MCP tools.
 
 use bridge_core::{
     DEFAULT_SUBAGENT_WAIT_TIMEOUT_SECS, MAX_FINDING_NOTE_CHARS, MAX_MODEL_ID_CHARS,
@@ -10,6 +10,7 @@ use serde_json::{Value, json};
 use crate::protocol::ToolDefinition;
 use crate::tools::forum::{forum_tool_definitions, project_get_tool_definition};
 use crate::tools::goals::goal_tool_definitions;
+use crate::tools::memory::memory_tool_definitions;
 
 fn tool(name: &str, description: &str, input_schema: Value) -> ToolDefinition {
     ToolDefinition {
@@ -1132,10 +1133,10 @@ fn orchestrator_subagent_tool_definitions() -> Vec<ToolDefinition> {
     ]
 }
 
-/// Returns the complete deterministic list of all 62 Bridge MCP tool definitions.
+/// Returns the complete deterministic list of all 68 Bridge MCP tool definitions.
 #[must_use]
 pub fn tool_definitions() -> Vec<ToolDefinition> {
-    let mut defs = Vec::with_capacity(62);
+    let mut defs = Vec::with_capacity(68);
     defs.extend(agent_and_project_tool_definitions());
     defs.extend(item_tool_definitions());
     let mut review_locks = review_and_lock_tool_definitions();
@@ -1155,5 +1156,6 @@ pub fn tool_definitions() -> Vec<ToolDefinition> {
     defs.extend(orchestrator_observability_tool_definitions());
     defs.extend(orchestrator_run_control_tool_definitions());
     defs.extend(orchestrator_subagent_tool_definitions());
+    defs.extend(memory_tool_definitions());
     defs
 }

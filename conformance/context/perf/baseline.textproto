@@ -1,0 +1,23 @@
+# proto-file: ../schema/context_test.proto
+# proto-message: PerfSuite
+
+profiles {
+  name: "cache.read_heavy"
+  seed: 1
+  operations: 20000
+  cache { keys: 1000 value_bytes: 256 read_percent: 90 ttl_ms: 5000 }
+}
+
+profiles {
+  name: "cache.write_heavy_short_ttl"
+  seed: 2
+  operations: 20000
+  cache { keys: 5000 value_bytes: 1024 read_percent: 20 ttl_ms: 200 }
+}
+
+profiles {
+  name: "skills.full_project"
+  seed: 3
+  operations: 500
+  skills { skills: 40 body_bytes: 1500 char_budget: 6000 }
+}

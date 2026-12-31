@@ -10,13 +10,14 @@ use bridge_core::{
     detect_toolchains_in_dir, normalize_toolchains,
 };
 use bridge_dispatch::{DispatchConfig, DispatchReloader};
-use bridge_mcp::{BridgeHooks, McpState};
+use bridge_mcp::{BridgeHooks, McpState, MemoryThrottler};
 use tokio::sync::{Notify, watch};
 
 use crate::auth::AuthConfig;
 use crate::build_lease::BuildLeaseService;
 use crate::hooks::BridgeRuntimeStatus;
 use crate::item_diff::GithubDiffCache;
+use crate::memory::{EmbeddingConfig, MemoryEngine};
 use crate::push::PushService;
 use crate::task_sync::TaskSyncRunner;
 use crate::voice::VoiceRuntime;
@@ -56,6 +57,10 @@ pub struct AppState {
     pub voice_config: Arc<VoiceConfig>,
     /// Hub build-lease priority queue service coordinating concurrent builds across projects.
     pub build_leases: Arc<BuildLeaseService>,
+    /// Host memory-pressure admission controller shared with the MCP server.
+    pub memory_throttler: Arc<MemoryThrottler>,
+    /// Project-isolated hybrid memory recall, vector cache, repo loader, and embedding engine.
+    pub memory_engine: Arc<MemoryEngine>,
 }
 
 #[derive(Debug, Default)]
@@ -272,6 +277,16 @@ impl AppState {
         hub_public_url: impl Into<String>,
     ) -> Self {
         let (_tx, shutdown_rx) = watch::channel(false);
+        let dispatch_baseline = DispatchBaseline::default();
+        let baseline_for_memory = dispatch_baseline.clone();
+        let memory_engine = Arc::new(
+            MemoryEngine::new(
+                Arc::clone(&store),
+                EmbeddingConfig::lexical_only(),
+                std::env::temp_dir().join("bridge-memory-default"),
+            )
+            .with_repo_root_resolver(move |slug| baseline_for_memory.repo_path_for(slug)),
+        );
         Self {
             store,
             hooks,
@@ -280,7 +295,7 @@ impl AppState {
             push: Arc::new(PushService::disabled()),
             hub_public_url: hub_public_url.into(),
             shutdown_rx,
-            dispatch_baseline: DispatchBaseline::default(),
+            dispatch_baseline,
             github_diffs: Arc::default(),
             work_queue_wake: Arc::default(),
             task_sync: Arc::default(),
@@ -289,6 +304,8 @@ impl AppState {
             voice: None,
             voice_config: Arc::default(),
             build_leases: Arc::new(BuildLeaseService::new()),
+            memory_throttler: Arc::new(MemoryThrottler::disabled()),
+            memory_engine,
         }
     }
 
@@ -310,6 +327,21 @@ impl AppState {
     #[must_use]
     pub fn with_build_leases(mut self, build_leases: Arc<BuildLeaseService>) -> Self {
         self.build_leases = build_leases;
+        self
+    }
+
+    /// Attaches a host memory-pressure [`MemoryThrottler`] enforced on MCP `tools/call` requests.
+    #[must_use]
+    pub fn with_memory_throttler(mut self, throttler: Arc<MemoryThrottler>) -> Self {
+        self.memory_throttler = throttler;
+        self
+    }
+
+    /// Attaches a configured [`MemoryEngine`] (e.g. production `EmbeddingConfig::from_env()` or a
+    /// test double provider).
+    #[must_use]
+    pub fn with_memory_engine(mut self, memory_engine: Arc<MemoryEngine>) -> Self {
+        self.memory_engine = memory_engine;
         self
     }
 
@@ -355,13 +387,13 @@ impl AppState {
         self
     }
 
-    /// Builds the [`McpState`] sharing this server's `store` and `hooks`.
+    /// Builds the [`McpState`] sharing this server's `store`, `hooks`, and `memory_throttler`.
     #[must_use]
     pub fn mcp_state(&self) -> Arc<McpState> {
-        Arc::new(McpState::with_hooks(
-            Arc::clone(&self.store),
-            Arc::clone(&self.hooks),
-        ))
+        Arc::new(
+            McpState::with_hooks(Arc::clone(&self.store), Arc::clone(&self.hooks))
+                .with_throttler(Arc::clone(&self.memory_throttler)),
+        )
     }
 }
 

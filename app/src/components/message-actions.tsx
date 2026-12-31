@@ -92,6 +92,7 @@ export interface MessageActionsProps {
   onReply?: () => void;
   onCopyLink?: () => void;
   onTogglePin?: () => void;
+  onSaveAsMemory?: () => void;
   onSendTo?: (targets: string[]) => Promise<void>;
   sendToAgents?: SendToCandidate[];
   existingMentions?: string[];
@@ -104,6 +105,7 @@ export const MessageActions = React.memo(function MessageActions({
   onReply,
   onCopyLink,
   onTogglePin,
+  onSaveAsMemory,
   onSendTo,
   sendToAgents = [],
   existingMentions = [],
@@ -119,7 +121,7 @@ export const MessageActions = React.memo(function MessageActions({
   const [selected, setSelected] = useState<string[]>([]);
   const [sending, setSending] = useState(false);
 
-  const hasOverflow = Boolean(onCopyLink || onSendTo);
+  const hasOverflow = Boolean(onCopyLink || onSendTo || onSaveAsMemory);
 
   const triggerHaptic = () => {
     if (Platform.OS === 'ios') {
@@ -204,7 +206,7 @@ export const MessageActions = React.memo(function MessageActions({
   const estHeight =
     step === 'send-to'
       ? Math.min(390, 118 + Math.min(sendToAgents.length + 1, 5) * 52)
-      : (onSendTo ? 54 : 0) + (onCopyLink ? 46 : 0) + 12;
+      : (onSendTo ? 54 : 0) + (onSaveAsMemory ? 54 : 0) + (onCopyLink ? 46 : 0) + 16;
 
   let popoverLeft = Math.max(12, winWidth - popoverWidth - 12);
   let popoverTop = Math.max(48, (winHeight - estHeight) / 2);
@@ -350,7 +352,7 @@ export const MessageActions = React.memo(function MessageActions({
           <Pressable
             accessibilityRole="button"
             accessibilityLabel="More message actions"
-            accessibilityHint="Opens menu with Send to and Copy link"
+            accessibilityHint="Opens menu with Send to, Save as Memory, and Copy link"
             hitSlop={6}
             onPress={openOverflow}
             style={({ pressed }) => ({
@@ -466,7 +468,52 @@ export const MessageActions = React.memo(function MessageActions({
                     </Pressable>
                   ) : null}
 
-                  {onSendTo && onCopyLink ? (
+                  {onSendTo && (onSaveAsMemory || onCopyLink) ? (
+                    <View
+                      style={{
+                        height: 1,
+                        backgroundColor: colors.borderSubtle,
+                        marginHorizontal: spacing.xs,
+                      }}
+                    />
+                  ) : null}
+
+                  {onSaveAsMemory ? (
+                    <Pressable
+                      accessibilityRole="button"
+                      accessibilityLabel="Save message as memory"
+                      onPress={() => {
+                        triggerHaptic();
+                        closeMenu();
+                        onSaveAsMemory();
+                      }}
+                      style={({ pressed }) => ({
+                        flexDirection: 'row',
+                        alignItems: 'center',
+                        gap: spacing.sm,
+                        paddingHorizontal: spacing.sm + 2,
+                        paddingVertical: spacing.sm + 1,
+                        borderRadius: radius.md,
+                        borderCurve: 'continuous',
+                        backgroundColor: pressed ? colors.accentSoft : 'transparent',
+                      })}
+                    >
+                      <Icon name="layers" size={15} color={colors.accent} />
+                      <View style={{ flex: 1, minWidth: 0 }}>
+                        <Text style={[typography.subhead, { color: colors.text, fontWeight: '600' }]}>
+                          Save as Memory…
+                        </Text>
+                        <Text
+                          numberOfLines={1}
+                          style={[typography.caption, { color: colors.textMuted, fontSize: 11 }]}
+                        >
+                          Keep for project recall
+                        </Text>
+                      </View>
+                    </Pressable>
+                  ) : null}
+
+                  {onSaveAsMemory && onCopyLink ? (
                     <View
                       style={{
                         height: 1,

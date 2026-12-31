@@ -46,6 +46,7 @@ import {
 import { MessageRow } from '@/components/message-row';
 import { NotStartedNotes } from '@/components/not-started-notes';
 import { RichText } from '@/components/rich-text';
+import { MemoryEditorModal } from '@/components/settings/memory-editor-modal';
 import { ChannelTypingDot, TypingIndicatorBar } from '@/components/typing-indicator-bar';
 import { formatThreadDeepLink } from '@/lib/bridge-links';
 import {
@@ -59,6 +60,12 @@ import {
   collectMissingApprovalIds,
   resolveInlineApproval,
 } from '@/lib/inline-approvals';
+import {
+  buildMemoryDraftFromMessage,
+  canWriteMemories,
+  resolveMemoryProjectSlug,
+  type MemoryDraft,
+} from '@/lib/project-memory';
 import { useBridgeMedia, useBridgeStore } from '@/state/bridge-store';
 import {
   DESKTOP_BREAKPOINT,
@@ -246,7 +253,29 @@ export function ChatScreen() {
 
   const [mode, setMode] = useState<'channels' | 'forum'>('channels');
   const [createChannelOpen, setCreateChannelOpen] = useState(false);
+  const [memoryDraftToSave, setMemoryDraftToSave] = useState<{
+    draft: Partial<MemoryDraft>;
+    projectSlug: string;
+  } | null>(null);
   const [pinningSeq, setPinningSeq] = useState<number | null>(null);
+  const canSaveMemory = canWriteMemories(caller?.role);
+
+  const handleSaveMessageAsMemory = useCallback(
+    (msg: Message) => {
+      const resolvedSlug = resolveMemoryProjectSlug(msg.project_slug, activeProjectSlug);
+      if (!resolvedSlug) return;
+      setMemoryDraftToSave({
+        projectSlug: resolvedSlug,
+        draft: buildMemoryDraftFromMessage({
+          body: msg.body,
+          authorId: msg.author_id,
+          channel: msg.channel,
+          seq: msg.seq,
+        }),
+      });
+    },
+    [activeProjectSlug],
+  );
   const [highlightedSeq, setHighlightedSeq] = useState<number | null>(null);
   const [showJumpLatest, setShowJumpLatest] = useState(false);
   const [pendingChannelScroll, setPendingChannelScroll] = useState<{
@@ -659,6 +688,26 @@ export function ChatScreen() {
   }, [agentProfilesById, caller?.agent_id, humanMembersById]);
 
   const canWriteDesktopThread = caller?.role !== 'read_only';
+  const handleSaveDesktopReplyAsMemory = useCallback(
+    (msg: Message) => {
+      const resolvedSlug = resolveMemoryProjectSlug(
+        msg.project_slug,
+        activeDesktopThread?.project_slug,
+        activeProjectSlug,
+      );
+      if (!resolvedSlug) return;
+      setMemoryDraftToSave({
+        projectSlug: resolvedSlug,
+        draft: buildMemoryDraftFromMessage({
+          body: msg.body,
+          authorId: msg.author_id,
+          channel: msg.channel,
+          seq: msg.seq,
+        }),
+      });
+    },
+    [activeDesktopThread?.project_slug, activeProjectSlug],
+  );
   const canDeleteDesktopThread = Boolean(
     activeDesktopThread &&
       caller &&
@@ -1051,6 +1100,7 @@ export function ChatScreen() {
         resolved && resolved.mode !== 'missing' ? resolved.approval : null;
       const inlineApprovalMode =
         resolved && resolved.mode !== 'missing' ? resolved.mode : null;
+      const msgMemorySlug = resolveMemoryProjectSlug(item.project_slug, activeProjectSlug);
       return (
         <MessageRow
           item={item}
@@ -1068,17 +1118,23 @@ export function ChatScreen() {
           onQuote={handleQuoteChannelMessage}
           onReply={handleReplyChannelMessage}
           onTogglePin={handleTogglePinMessage}
+          onSaveAsMemory={
+            canSaveMemory && msgMemorySlug ? handleSaveMessageAsMemory : undefined
+          }
         />
       );
     },
     [
       activeHighlightSeq,
+      activeProjectSlug,
       agentProfilesById,
+      canSaveMemory,
       channelApprovalIndex,
       findAgent,
       handleJumpToChannelApprovalSeq,
       handleQuoteChannelMessage,
       handleReplyChannelMessage,
+      handleSaveMessageAsMemory,
       handleTogglePinMessage,
       highlightedSeq,
       pinningSeq,
@@ -1864,6 +1920,27 @@ export function ChatScreen() {
                                   ? () => void handleDesktopToggleThreadPin()
                                   : undefined
                               }
+                              onSaveAsMemory={
+                                (() => {
+                                  const threadMemorySlug = resolveMemoryProjectSlug(
+                                    activeDesktopThread.project_slug,
+                                    activeProjectSlug,
+                                  );
+                                  if (!canSaveMemory || !threadMemorySlug) return undefined;
+                                  return () =>
+                                    setMemoryDraftToSave({
+                                      projectSlug: threadMemorySlug,
+                                      draft: buildMemoryDraftFromMessage({
+                                        body:
+                                          activeDesktopThread.body || activeDesktopThread.title,
+                                        threadTitle: activeDesktopThread.title,
+                                        authorId: activeDesktopThread.author_id,
+                                        channel: `thread:${activeDesktopThread.id}`,
+                                        seq: desktopOpMessage?.seq ?? null,
+                                      }),
+                                    });
+                                })()
+                              }
                               onSendTo={
                                 canWriteDesktopThread && !activeDesktopThread.locked
                                   ? async (targets) => {
@@ -1967,6 +2044,11 @@ export function ChatScreen() {
                           resolved && resolved.mode !== 'missing' ? resolved.approval : null;
                         const inlineApprovalMode =
                           resolved && resolved.mode !== 'missing' ? resolved.mode : null;
+                        const replyMemorySlug = resolveMemoryProjectSlug(
+                          reply.project_slug,
+                          activeDesktopThread.project_slug,
+                          activeProjectSlug,
+                        );
                         return (
                           <MessageRow
                             item={reply}
@@ -1985,6 +2067,11 @@ export function ChatScreen() {
                             onQuote={handleQuoteDesktopReply}
                             onReply={handleReplyDesktopReply}
                             onTogglePin={handleTogglePinMessage}
+                            onSaveAsMemory={
+                              canSaveMemory && replyMemorySlug
+                                ? handleSaveDesktopReplyAsMemory
+                                : undefined
+                            }
                           />
                         );
                       }}
@@ -2032,6 +2119,14 @@ export function ChatScreen() {
         visible={createChannelOpen}
         existingChannels={channels}
         onClose={() => setCreateChannelOpen(false)}
+      />
+
+      <MemoryEditorModal
+        visible={memoryDraftToSave !== null}
+        projectSlug={memoryDraftToSave?.projectSlug ?? ''}
+        initialDraft={memoryDraftToSave?.draft ?? null}
+        modalTitle="Save as Memory"
+        onClose={() => setMemoryDraftToSave(null)}
       />
 
       {desktopThreadMenuOpen && activeDesktopThread ? (

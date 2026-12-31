@@ -1,0 +1,24 @@
+# proto-file: ../../schema/context_test.proto
+# proto-message: TestSuite
+
+cases {
+  name: "cache.failed_snapshot_save_does_not_block_restart"
+  description: "Losing the snapshot costs cached entries, never the restart."
+  interface: INTERFACE_CACHE
+  inject: INJECTION_SNAPSHOT_SAVE_FAILS
+  steps { call { cache_put { key: "k" value: "v" ttl_ms: 60000 } } }
+  steps { call { restart { graceful: true } } expect { done {} } }
+  steps { call { cache_get { key: "k" } } expect { cache_value {} } }
+  steps { call { cache_put { key: "k" value: "again" ttl_ms: 60000 } } expect { done {} } }
+  steps { call { cache_get { key: "k" } } expect { cache_value { value: "again" } } }
+}
+
+cases {
+  name: "cache.corrupt_snapshot_starts_empty"
+  description: "An unreadable snapshot is ignored."
+  interface: INTERFACE_CACHE
+  inject: INJECTION_SNAPSHOT_CORRUPT
+  steps { call { cache_put { key: "k" value: "v" ttl_ms: 60000 } } }
+  steps { call { restart { graceful: true } } expect { done {} } }
+  steps { call { cache_get { key: "k" } } expect { cache_value {} } }
+}

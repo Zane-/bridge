@@ -36,6 +36,14 @@ pub const ENV_BRIDGE_HUB_URL: &str = "BRIDGE_HUB_URL";
 pub const ENV_BRIDGE_DB: &str = "BRIDGE_DB";
 /// Environment variable overriding the Hub-wide total attachment storage quota in bytes.
 pub const ENV_BRIDGE_MAX_ATTACHMENT_STORAGE_BYTES: &str = "BRIDGE_MAX_ATTACHMENT_STORAGE_BYTES";
+/// Environment variable toggling MCP host memory-pressure throttling (`true`/`false`/`1`/`0`).
+pub const ENV_BRIDGE_MEMORY_THROTTLE_ENABLED: &str = "BRIDGE_MEMORY_THROTTLE_ENABLED";
+/// Environment variable overriding the MCP memory throttling high-watermark percentage (`1..=99`).
+pub const ENV_BRIDGE_MEMORY_THROTTLE_HIGH_WATERMARK_PERCENT: &str =
+    "BRIDGE_MEMORY_THROTTLE_HIGH_WATERMARK_PERCENT";
+/// Environment variable overriding the MCP memory throttling minimum available RAM floor (MiB).
+pub const ENV_BRIDGE_MEMORY_THROTTLE_MIN_AVAILABLE_MIB: &str =
+    "BRIDGE_MEMORY_THROTTLE_MIN_AVAILABLE_MIB";
 /// Default Discord bot token environment variable name.
 pub const CLI_DEFAULT_DISCORD_TOKEN_ENV: &str = DEFAULT_DISCORD_BOT_TOKEN_ENV;
 /// Fallback Discord bot token environment variable name.

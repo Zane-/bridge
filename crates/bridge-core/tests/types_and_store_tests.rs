@@ -367,6 +367,36 @@ fn pr_checks_changed_hub_event_round_trips_json() {
 }
 
 #[test]
+fn memory_hub_events_round_trip_json() {
+    for (event, expected_name) in [
+        (
+            HubEvent::MemoryUpdated {
+                project_slug: "bridge".to_string(),
+                memory_id: "mem-1".to_string(),
+            },
+            "memory_updated",
+        ),
+        (
+            HubEvent::MemoryDeleted {
+                project_slug: "bridge".to_string(),
+                memory_id: "mem-1".to_string(),
+            },
+            "memory_deleted",
+        ),
+    ] {
+        assert_eq!(event.event_name(), expected_name);
+        assert_eq!(event.project_slug(), Some("bridge"));
+
+        let value = serde_json::to_value(&event).unwrap();
+        assert_eq!(value["type"], expected_name);
+        assert!(value.get("data").is_some());
+
+        let decoded: HubEvent = serde_json::from_value(value).unwrap();
+        assert_eq!(decoded, event);
+    }
+}
+
+#[test]
 fn store_project_agent_and_item_dtos_round_trip() {
     let upsert: UpsertProject =
         serde_json::from_str(r#"{"slug":"bridge","name":"Bridge"}"#).unwrap();

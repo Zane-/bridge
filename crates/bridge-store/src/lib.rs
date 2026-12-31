@@ -9,6 +9,7 @@ mod attachments;
 mod autopilots;
 mod backup;
 mod cache;
+mod call_wrapup;
 mod calls;
 mod claim_guards;
 mod context_hooks;

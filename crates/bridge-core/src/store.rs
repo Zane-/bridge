@@ -3752,6 +3752,39 @@ pub trait BridgeStore: Send + Sync {
         Err(calls_unsupported())
     }
 
+    /// Adds a screenshot someone in a running call shared to its transcript, and sends it as a
+    /// caption. Sharing the same one again returns its line.
+    async fn share_call_screenshot(
+        &self,
+        call_id: &str,
+        handle: &str,
+        attachment_id: &str,
+        caption: &str,
+    ) -> BridgeResult<crate::CallLine> {
+        let _ = (call_id, handle, attachment_id, caption);
+        Err(calls_unsupported())
+    }
+
+    /// Gives `agent_id`, which was in an ended call, the job of summarizing it. Refused when the
+    /// summary is written, another agent holds the job, or the call ended too long ago.
+    async fn claim_call_summary(&self, call_id: &str, agent_id: &str) -> BridgeResult<crate::Call> {
+        let _ = (call_id, agent_id);
+        Err(calls_unsupported())
+    }
+
+    /// Saves the summary of the agent holding the job, adds what it found missing as proposals,
+    /// counts its cost, and broadcasts [`HubEvent::CallUpdated`] and
+    /// [`HubEvent::ProposalUpdated`].
+    async fn save_call_summary(
+        &self,
+        call_id: &str,
+        agent_id: &str,
+        summary: crate::NewCallSummary,
+    ) -> BridgeResult<crate::Call> {
+        let _ = (call_id, agent_id, summary);
+        Err(calls_unsupported())
+    }
+
     /// Subscribes to captions. They are kept off [`Self::subscribe`] so that a talkative call
     /// cannot crowd out other events, and nothing that wakes agents or mirrors messages ever sees
     /// them.

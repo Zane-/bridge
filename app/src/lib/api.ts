@@ -871,6 +871,10 @@ export function createBridgeApi(config: ApiClientConfig) {
         })}`,
       ),
 
+    /** Adds an uploaded image to the call's transcript. */
+    shareCallScreenshot: (id: string, payload: { attachment_id: string; caption?: string }) =>
+      request<CallLine>('POST', `/api/calls/${encodeURIComponent(id)}/screenshots`, payload),
+
     inviteCallAgent: (id: string, agentId: string) =>
       request<Call>('POST', `/api/calls/${encodeURIComponent(id)}/agents`, {
         agent_id: agentId,

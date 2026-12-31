@@ -20,6 +20,8 @@ import {
   CallProposalsTab,
   type ProposalDraftSeed,
 } from '@/components/voice/call-proposals-tab';
+import { ShareScreenshotBar } from '@/components/voice/call-screenshots';
+import { CallSummaryCard } from '@/components/voice/call-summary-card';
 import { CallTranscriptTab } from '@/components/voice/call-transcript-tab';
 import {
   countOpenProposals,
@@ -27,6 +29,7 @@ import {
   formatUtteranceOffset,
   getActiveSpeakerLine,
   getCallHealthSummary,
+  getSharedScreenshotIds,
   isCallParticipantPresent,
 } from '@/lib/voice';
 import { useBridgeStore } from '@/state/bridge-store';
@@ -131,6 +134,7 @@ export function CallScreen({ callId }: { callId: string }) {
     [lines, nowMs, updatedAtByKey],
   );
   const openProposalCount = useMemo(() => countOpenProposals(proposals), [proposals]);
+  const sharedScreenshots = useMemo(() => getSharedScreenshotIds(lines), [lines]);
   const health = useMemo(() => getCallHealthSummary(call), [call]);
   const participantCount = useMemo(
     () => (call ? call.participants.filter((p) => p.left_at === null).length : 0),
@@ -215,6 +219,7 @@ export function CallScreen({ callId }: { callId: string }) {
     setDraftSeed({
       kind: 'task',
       description: `From ${line.speaker} (${time}): "${line.text}"`,
+      screenshots: line.attachment_id ? [line.attachment_id] : [],
       nonce: Date.now(),
     });
     setActiveTab('proposals');
@@ -903,6 +908,17 @@ export function CallScreen({ callId }: { callId: string }) {
           </View>
         ) : null}
 
+        {canPropose ? <ShareScreenshotBar call={call} /> : null}
+
+        {activeTab === 'call' ? (
+          <CallSummaryCard
+            call={call}
+            nowMs={Date.now()}
+            openProposalCount={openProposalCount}
+            onReviewProposals={() => setActiveTab('proposals')}
+          />
+        ) : null}
+
         {activeTab === 'call' ? (
           <CallOverviewTab
             call={call}
@@ -932,6 +948,7 @@ export function CallScreen({ callId }: { callId: string }) {
             proposals={proposals}
             draftSeed={draftSeed}
             onClearDraftSeed={clearDraftSeed}
+            sharedScreenshots={sharedScreenshots}
           />
         ) : null}
 

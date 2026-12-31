@@ -2,7 +2,9 @@
 
 mod approvals;
 mod attachments;
+mod autopilots;
 mod checks;
+mod config_authority;
 mod findings;
 mod forum;
 mod git_ops;
@@ -18,6 +20,8 @@ mod orchestrator;
 mod pr_actions;
 mod review_lock;
 mod schemas;
+mod skills;
+mod skills_autopilots_schemas;
 mod verify;
 mod work;
 
@@ -47,8 +51,8 @@ pub use work::{
     authorize_project_codepaths, authorize_project_default_branch, authorize_project_repo,
 };
 
-/// All supported MCP tool names in deterministic order (71 tools).
-pub const TOOL_NAMES: [&str; 71] = [
+/// All supported MCP tool names in deterministic order (79 tools).
+pub const TOOL_NAMES: [&str; 79] = [
     "bridge_register",
     "bridge_agent_avatar_set",
     "bridge_who",
@@ -120,6 +124,14 @@ pub const TOOL_NAMES: [&str; 71] = [
     "bridge_memory_forget",
     "bridge_memory_checkpoint",
     "bridge_skill_promote_from_playbook",
+    "bridge_skill_list",
+    "bridge_skill_create",
+    "bridge_skill_update",
+    "bridge_skill_delete",
+    "bridge_autopilot_list",
+    "bridge_autopilot_create",
+    "bridge_autopilot_update",
+    "bridge_autopilot_delete",
 ];
 
 pub use bridge_core::CALL_SESSION_TOOLS;
@@ -178,6 +190,12 @@ pub fn is_mutating_tool(tool_name: &str) -> bool {
             | "bridge_memory_forget"
             | "bridge_memory_checkpoint"
             | "bridge_skill_promote_from_playbook"
+            | "bridge_skill_create"
+            | "bridge_skill_update"
+            | "bridge_skill_delete"
+            | "bridge_autopilot_create"
+            | "bridge_autopilot_update"
+            | "bridge_autopilot_delete"
     )
 }
 
@@ -186,8 +204,8 @@ pub fn is_mutating_tool(tool_name: &str) -> bool {
 /// - [`PermissionProfile::ReadReviewReply`]: reads and replies only (`bridge_post`, `bridge_ack`,
 ///   `bridge_typing`, plus read-only tools excluding `bridge_subagent_wait`).
 /// - [`PermissionProfile::WorktreeEdit`]: adds coordination, work item, review, lock, attachment,
-///   approval-request, hub-local project icon / self-avatar, and orchestrator control/subagent
-///   tools while keeping project admin (`bridge_project_upsert`) and identity registration
+///   approval-request, hub-local project icon / self-avatar, orchestrator control/subagent, and
+///   owner-config skill/autopilot write tools (further gated by the run's owner provenance) while keeping project admin (`bridge_project_upsert`) and identity registration
 ///   (`bridge_register`) restricted to interactive sessions (held member turns are blocked from
 ///   hub-global mutations such as `bridge_agent_avatar_set`).
 #[must_use]
@@ -242,6 +260,12 @@ pub fn is_dispatched_session_tool_for_profile(tool_name: &str, profile: Permissi
                 | "bridge_memory_forget"
                 | "bridge_memory_checkpoint"
                 | "bridge_skill_promote_from_playbook"
+                | "bridge_skill_create"
+                | "bridge_skill_update"
+                | "bridge_skill_delete"
+                | "bridge_autopilot_create"
+                | "bridge_autopilot_update"
+                | "bridge_autopilot_delete"
         ),
     }
 }
@@ -373,11 +397,40 @@ pub(crate) async fn dispatch_tool(
             },
         );
     }
-    let outcome = invoke_json_tool(state, caller, name, raw_args).await?;
+    let outcome = match invoke_config_tool(state, caller, name, raw_args).await {
+        Ok(outcome) => outcome,
+        Err(raw_args) => invoke_json_tool(state, caller, name, raw_args).await?,
+    };
 
     Ok(match outcome {
         Ok(value) => ToolCallResult::ok_json(&value),
         Err(err) => ToolCallResult::from_bridge_error(&err),
+    })
+}
+
+/// Runs the skill and autopilot tools, handing `raw_args` back for every other tool.
+async fn invoke_config_tool(
+    state: &McpState,
+    caller: &McpCaller,
+    name: &str,
+    raw_args: Value,
+) -> Result<bridge_core::BridgeResult<Value>, Value> {
+    Ok(match name {
+        "bridge_skill_list" => skills::handle_skill_list(state, caller, raw_args).await,
+        "bridge_skill_create" => skills::handle_skill_create(state, caller, raw_args).await,
+        "bridge_skill_update" => skills::handle_skill_update(state, caller, raw_args).await,
+        "bridge_skill_delete" => skills::handle_skill_delete(state, caller, raw_args).await,
+        "bridge_autopilot_list" => autopilots::handle_autopilot_list(state, caller, raw_args).await,
+        "bridge_autopilot_create" => {
+            autopilots::handle_autopilot_create(state, caller, raw_args).await
+        }
+        "bridge_autopilot_update" => {
+            autopilots::handle_autopilot_update(state, caller, raw_args).await
+        }
+        "bridge_autopilot_delete" => {
+            autopilots::handle_autopilot_delete(state, caller, raw_args).await
+        }
+        _ => return Err(raw_args),
     })
 }
 

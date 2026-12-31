@@ -393,6 +393,14 @@ fn write_project_memory_directive(out: &mut String, input: &TurnPromptInput<'_>)
                  `bridge_skill_promote_from_playbook` to scaffold `.bridge/skills/<slug>/SKILL.md` \
                  with YAML triggers and starter eval tests for a draft PR."
             );
+            let _ = writeln!(
+                out,
+                "- When the owner asks you to create or refine a project or Hub-global skill or \
+                 autopilot rule, first inspect existing ones via `bridge_skill_list` / \
+                 `bridge_autopilot_list`, then configure it directly with `bridge_skill_create` / \
+                 `bridge_skill_update` (including YAML v2 triggers and `should_fire` / \
+                 `must_not_fire` evals) or `bridge_autopilot_create` / `bridge_autopilot_update`."
+            );
         }
         PermissionProfile::ReadReviewReply => {
             let _ = writeln!(

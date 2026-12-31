@@ -78,6 +78,24 @@ fn readonly_write_calls() -> Vec<(&'static str, serde_json::Value)> {
             "bridge_skill_promote_from_playbook",
             json!({ "project": "x", "memory_id": "mem-1" }),
         ),
+        (
+            "bridge_skill_create",
+            json!({ "project": "x", "name": "N", "body": "B" }),
+        ),
+        (
+            "bridge_skill_update",
+            json!({ "id": "skill-1", "enabled": false }),
+        ),
+        ("bridge_skill_delete", json!({ "id": "skill-1" })),
+        (
+            "bridge_autopilot_create",
+            json!({ "project": "x", "name": "N", "trigger": "checks_passed", "action": "auto_merge" }),
+        ),
+        (
+            "bridge_autopilot_update",
+            json!({ "id": "rule-1", "enabled": false }),
+        ),
+        ("bridge_autopilot_delete", json!({ "id": "rule-1" })),
     ]
 }
 
@@ -114,6 +132,8 @@ async fn readonly_caller_rejected_on_all_writes_and_allowed_on_reads() {
             json!({ "project": "x", "query": "test" }),
         ),
         ("bridge_memory_index", json!({ "project": "x" })),
+        ("bridge_skill_list", json!({})),
+        ("bridge_autopilot_list", json!({ "include_recipes": true })),
     ] {
         let (is_err, _) = call_tool(&client, &base, read_tool, args).await.unwrap();
         assert!(!is_err, "ReadOnly caller should succeed on {read_tool}");
@@ -232,6 +252,24 @@ async fn dispatched_session_posts_are_marked_and_it_cannot_act_for_the_agent() {
             "bridge_skill_promote_from_playbook",
             json!({ "project": "x", "memory_id": "mem-1" }),
         ),
+        (
+            "bridge_skill_create",
+            json!({ "project": "x", "name": "N", "body": "B" }),
+        ),
+        (
+            "bridge_skill_update",
+            json!({ "id": "s", "enabled": false }),
+        ),
+        ("bridge_skill_delete", json!({ "id": "s" })),
+        (
+            "bridge_autopilot_create",
+            json!({ "project": "x", "name": "N", "trigger": "checks_passed", "action": "auto_merge" }),
+        ),
+        (
+            "bridge_autopilot_update",
+            json!({ "id": "r", "enabled": false }),
+        ),
+        ("bridge_autopilot_delete", json!({ "id": "r" })),
     ] {
         let (is_err, body) = call_tool(&dispatched, &base, tool, args).await.unwrap();
         assert!(is_err, "{tool}");

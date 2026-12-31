@@ -1,5 +1,6 @@
 //! The dispatcher in a call: it starts a session for an invited agent, feeds it what was said and
-//! has the reply spoken. A shell script stands in for `claude`.
+//! has the reply spoken. A shell script stands in for `claude`, except in the ignored test, which
+//! is run by hand against the real CLI.
 
 #![cfg(unix)]
 
@@ -7,7 +8,7 @@ mod common;
 
 use std::collections::BTreeMap;
 use std::os::unix::fs::PermissionsExt;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -15,6 +16,7 @@ use anyhow::{Context, Result, ensure};
 use bridge_core::{
     AgentRole, HeardLine, RegisterAgent, SpeechCommand, SpeechReport, SpeechState, VoiceConfig,
 };
+use bridge_dispatch::call_session::{CallSessionConfig, ClaudeCallSession};
 use bridge_dispatch::{DispatchConfig, DispatcherRunner, RunOptions};
 use bridge_server::AuthConfig;
 use bridge_server::voice::VoiceRuntime;
@@ -414,6 +416,81 @@ async fn an_agent_invited_again_answers_until_the_cap_is_lowered() -> Result<()>
 
     stop.send(true)?;
     timeout(WAIT, running).await???;
+    std::fs::remove_dir_all(&dir)?;
+    Ok(())
+}
+
+/// What a stand-in can't show: that the real CLI starts with only the allowed tools, reads the hub
+/// with the call credential, takes an interrupt and resumes. It costs a little, so it is run by
+/// hand, signed in to `claude`:
+///
+/// `cargo test -p bridge-server --test voice_call_runner_e2e_tests -- --ignored --nocapture`
+///
+/// `BRIDGE_LIVE_CLAUDE` names a binary other than `claude`.
+#[tokio::test]
+#[ignore = "runs the real claude CLI, which costs money"]
+async fn a_real_claude_session_reads_the_hub_takes_an_interrupt_and_resumes() -> Result<()> {
+    const PATIENCE: Duration = Duration::from_mins(2);
+    let call = call_with_an_agent().await?;
+    // Only the hub holds it, so saying it shows the hub's tools were used.
+    let codeword = format!("heron-{}", &uuid::Uuid::new_v4().simple().to_string()[..8]);
+    let item = json!({
+        "project_slug": "alpha",
+        "title": format!("The codeword is {codeword}"),
+        "kind": "task",
+    });
+    let (status, body) = send(&call.server, Method::POST, "/api/items", &call.person, item).await?;
+    ensure!(status.is_success(), "{status}: {body}");
+    let path = format!("/api/calls/{}/session", call.id);
+    let (status, body) = send(&call.server, Method::POST, &path, &call.agent, json!({})).await?;
+    ensure!(status == StatusCode::OK, "{status}: {body}");
+    let dir = std::env::temp_dir().join(format!("bridge-call-live-{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir_all(&dir)?;
+    let mut config = CallSessionConfig {
+        binary: std::env::var_os("BRIDGE_LIVE_CLAUDE")
+            .map_or_else(|| PathBuf::from("claude"), PathBuf::from),
+        cwd: dir.clone(),
+        hub_url: call.server.base_url.clone(),
+        call_token: body["token"].as_str().context("no token")?.to_string(),
+        session_id: uuid::Uuid::new_v4().to_string(),
+        resume: false,
+        model: None,
+    };
+
+    let mut session = ClaudeCallSession::start(&config)?;
+    let first = "Remember the word 'juniper'. Then use your Bridge tools to list the work items \
+                 of project 'alpha', and reply with the codeword in the title and nothing else.";
+    let reply = session.ask(first, PATIENCE, None).await?;
+    println!("hub read: {reply:?}");
+    assert!(reply.text.contains(&codeword), "{}", reply.text);
+
+    let (stop, interrupt) = watch::channel(false);
+    let long = "Count from one to five hundred in words, one number per line.";
+    let (reply, ()) = tokio::join!(session.ask(long, PATIENCE, Some(interrupt)), async {
+        tokio::time::sleep(Duration::from_secs(5)).await;
+        stop.send_replace(true);
+    });
+    let reply = reply?;
+    println!("interrupted: {reply:?}");
+    assert!(reply.interrupted, "it finished before the interrupt");
+    assert!(
+        !reply.text.to_lowercase().contains("five hundred"),
+        "the interrupt did not stop it"
+    );
+
+    // A new process, so only the resumed conversation holds the word.
+    session.close().await;
+    config.resume = true;
+    let mut session = ClaudeCallSession::start(&config)?;
+    let asked = "What word did I ask you to remember? Reply with the word only.";
+    let reply = session.ask(asked, PATIENCE, None).await?;
+    println!("resumed: {reply:?}");
+    assert!(
+        reply.text.to_lowercase().contains("juniper"),
+        "{}",
+        reply.text
+    );
+    session.close().await;
     std::fs::remove_dir_all(&dir)?;
     Ok(())
 }

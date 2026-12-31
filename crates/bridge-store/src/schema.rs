@@ -725,6 +725,33 @@ CREATE UNIQUE INDEX IF NOT EXISTS idx_project_skills_project_name
 CREATE INDEX IF NOT EXISTS idx_project_skills_project_enabled
     ON project_skills (project_slug, enabled, LOWER(name));
 
+CREATE TABLE IF NOT EXISTS skill_embeddings (
+    project_slug TEXT NOT NULL,
+    skill_id TEXT NOT NULL,
+    provider TEXT NOT NULL,
+    model TEXT NOT NULL,
+    dims INTEGER NOT NULL,
+    intent_hash TEXT NOT NULL,
+    vector_blob BLOB NOT NULL,
+    updated_at TEXT NOT NULL,
+    PRIMARY KEY (project_slug, skill_id)
+);
+
+CREATE INDEX IF NOT EXISTS idx_skill_embeddings_skill
+    ON skill_embeddings (skill_id);
+
+CREATE TABLE IF NOT EXISTS project_skill_overrides (
+    project_slug TEXT NOT NULL,
+    skill_id TEXT NOT NULL,
+    enabled INTEGER NOT NULL,
+    updated_by TEXT,
+    updated_at TEXT NOT NULL,
+    PRIMARY KEY (project_slug, skill_id)
+);
+
+CREATE INDEX IF NOT EXISTS idx_project_skill_overrides_skill
+    ON project_skill_overrides (skill_id);
+
 CREATE TABLE IF NOT EXISTS goals (
     id TEXT PRIMARY KEY NOT NULL,
     project_slug TEXT NOT NULL,
@@ -1163,10 +1190,37 @@ pub(crate) fn init_schema(conn: &Connection) -> BridgeResult<()> {
     ensure_milestone_columns(conn)?;
     ensure_forum_threads_columns(conn)?;
     ensure_memory_settings_columns(conn)?;
+    ensure_project_skill_columns(conn)?;
     ensure_search_fts(conn)?;
     ensure_memories_fts(conn)?;
     crate::milestones::backfill_milestone_threads(conn)?;
     ensure_shared_projects(conn)?;
+    Ok(())
+}
+
+/// Ensures legacy `project_skills` tables gain the `bridge-skill/v2` and Hub-global columns.
+fn ensure_project_skill_columns(conn: &Connection) -> BridgeResult<()> {
+    let columns = table_columns(conn, "project_skills")?;
+    for (col, ty) in [
+        ("activation_json", "TEXT NOT NULL DEFAULT '{}'"),
+        ("triggers_json", "TEXT NOT NULL DEFAULT '{}'"),
+        ("evals_json", "TEXT NOT NULL DEFAULT '{}'"),
+        ("intent_hash", "TEXT NOT NULL DEFAULT ''"),
+        ("is_global", "INTEGER NOT NULL DEFAULT 0"),
+    ] {
+        if !columns.contains(col) {
+            conn.execute(
+                &format!("ALTER TABLE project_skills ADD COLUMN {col} {ty}"),
+                [],
+            )
+            .map_err(|err| map_sqlite_err(&format!("add project_skills.{col}"), &err))?;
+        }
+    }
+    conn.execute_batch(
+        "CREATE INDEX IF NOT EXISTS idx_project_skills_global
+             ON project_skills (is_global, project_slug, LOWER(name));",
+    )
+    .map_err(|err| map_sqlite_err("create project_skills global index", &err))?;
     Ok(())
 }
 

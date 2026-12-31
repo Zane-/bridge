@@ -1,158 +1,115 @@
 import * as Haptics from 'expo-haptics';
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import {
-  Platform,
-  Pressable,
-  Text,
-  View,
-} from 'react-native';
+import { Platform, Pressable, Text, View } from 'react-native';
 
 import { Badge } from '@/components/badge';
 import { BridgeLoader } from '@/components/bridge-loader';
-import { BridgeSwitch } from '@/components/bridge-switch';
-import { BridgeTextInput } from '@/components/bridge-text-input';
 import { Icon } from '@/components/icon';
+import {
+  canCreateGlobalSkill,
+  canDeleteSkill,
+  canEditSkillContent,
+  canManageSkills,
+  canToggleProjectSkillOverride,
+  countSkillsByActivation,
+  countSkillsBySource,
+  createEmptySkillDraft,
+  filterSkills,
+  formatSkillActivationMeta,
+  formatSkillSourceMeta,
+  formatSkillTurnModeLabel,
+  normalizeProjectSkills,
+  SKILL_ACTIVATION_MODES,
+  SKILL_LIMITS,
+  SKILL_SOURCES,
+  skillDraftFromSkill,
+  validateSkillDraft,
+  type SkillDraft,
+  type SkillFilterState,
+} from '@/lib/skill-triggers';
 import { useBridgeStore } from '@/state/bridge-store';
 import { MIN_TOUCH_TARGET, radius, spacing, typography, useAppTheme } from '@/theme';
-import type {
-  Project,
-  ProjectSkill,
-  ProjectSkillsResponse,
-  SkillMode,
-} from '@/types/bridge';
+import type { Project, ProjectSkill, ProjectSkillsResponse, SkillMode, SkillSource } from '@/types/bridge';
 
+import { ProjectSkillCard } from './project-skills-card';
+import { ProjectSkillEditor } from './project-skills-editor';
+import { SkillActionButton, SkillChoicePill } from './project-skills-primitives';
+import { SkillTriggerTestModal } from './project-skills-trigger-tester';
 import { SettingsSectionCard } from './settings-primitives';
 
-const MAX_SKILL_NAME_CHARS = 80;
-const MAX_SKILL_DESCRIPTION_CHARS = 240;
-const MAX_SKILL_BODY_CHARS = 8_000;
-const MAX_SKILLS_PER_PROJECT = 40;
-
-const SKILL_MODES: { value: SkillMode; label: string }[] = [
-  { value: 'build', label: 'Build' },
-  { value: 'review', label: 'Review' },
-  { value: 'plan', label: 'Plan' },
-  { value: 'health_check', label: 'Health check' },
-];
-
 export function formatSkillModeLabel(mode: SkillMode): string {
-  switch (mode) {
-    case 'build':
-      return 'Build';
-    case 'review':
-      return 'Review';
-    case 'plan':
-      return 'Plan';
-    case 'health_check':
-      return 'Health check';
+  return formatSkillTurnModeLabel(mode);
+}
+
+const DEFAULT_FILTER: SkillFilterState = { source: 'all', activation: 'all' };
+
+const SECTION_ORDER: SkillSource[] = ['admin', 'repo', 'hub_global'];
+
+function sectionTitle(source: SkillSource, count: number): string {
+  switch (source) {
+    case 'admin':
+      return `Project Skills (${count})`;
+    case 'repo':
+      return `Default-Branch Repo Skills (${count})`;
+    case 'hub_global':
+      return `Hub-Global Defaults (${count})`;
   }
 }
 
-function ModePill({
-  label,
-  selected,
-  disabled,
-  onPress,
-}: {
-  label: string;
-  selected: boolean;
-  disabled?: boolean;
-  onPress: () => void;
-}) {
-  const { colors } = useAppTheme();
-  return (
-    <Pressable
-      accessibilityRole="button"
-      disabled={disabled}
-      onPress={onPress}
-      style={({ pressed }) => ({
-        paddingHorizontal: spacing.sm + 2,
-        paddingVertical: 6,
-        borderRadius: radius.sm,
-        borderWidth: 1,
-        borderColor: selected ? colors.accentBorder : colors.border,
-        backgroundColor: selected
-          ? colors.accentSoft
-          : pressed
-            ? colors.surfaceRaised
-            : colors.canvas,
-        opacity: disabled ? 0.5 : 1,
-      })}
-    >
-      <Text
-        style={[
-          typography.caption,
-          {
-            color: selected ? colors.accent : colors.textSecondary,
-            fontWeight: selected ? '700' : '500',
-          },
-        ]}
-      >
-        {label}
-      </Text>
-    </Pressable>
-  );
+function isAbortError(err: unknown): boolean {
+  return err instanceof Error && (err.name === 'AbortError' || /aborted/i.test(err.message));
 }
 
-interface SkillFormState {
-  editingId: string | null;
-  name: string;
-  description: string;
-  modes: SkillMode[];
-  body: string;
-  enabled: boolean;
-}
-
-const EMPTY_FORM: SkillFormState = {
-  editingId: null,
-  name: '',
-  description: '',
-  modes: [],
-  body: '',
-  enabled: true,
-};
-
-export function ProjectSkillsView({
-  project,
-  onBack,
-}: {
-  project: Project;
-  onBack: () => void;
-}) {
+export function ProjectSkillsView({ project, onBack }: { project: Project; onBack: () => void }) {
   const { colors } = useAppTheme();
   const { api, caller, copyText, showToast } = useBridgeStore();
-  const isAdmin = caller?.role === 'admin';
+  const isAdmin = canManageSkills(caller);
 
   const [data, setData] = useState<ProjectSkillsResponse | null>(null);
   const [loading, setLoading] = useState(true);
   const [loadError, setLoadError] = useState<string | null>(null);
   const [warningsOpen, setWarningsOpen] = useState(false);
+  const [filter, setFilter] = useState<SkillFilterState>(DEFAULT_FILTER);
 
   const [formOpen, setFormOpen] = useState(false);
-  const [form, setForm] = useState<SkillFormState>(EMPTY_FORM);
+  const [draft, setDraft] = useState<SkillDraft>(() => createEmptySkillDraft());
   const [formError, setFormError] = useState<string | null>(null);
   const [saving, setSaving] = useState(false);
   const [togglingId, setTogglingId] = useState<string | null>(null);
+  const [overridingId, setOverridingId] = useState<string | null>(null);
   const [confirmDeleteId, setConfirmDeleteId] = useState<string | null>(null);
   const [deletingId, setDeletingId] = useState<string | null>(null);
   const [expandedIds, setExpandedIds] = useState<Record<string, boolean>>({});
+  const [testerOpen, setTesterOpen] = useState(false);
+  const [reindexing, setReindexing] = useState(false);
+
   const loadSeqRef = useRef(0);
+  const loadAbortRef = useRef<AbortController | null>(null);
+  const activeProjectSlugRef = useRef(project.slug);
+  activeProjectSlugRef.current = project.slug;
 
   const loadSkills = useCallback(async () => {
+    const requestSlug = project.slug;
     const seq = loadSeqRef.current + 1;
     loadSeqRef.current = seq;
+    loadAbortRef.current?.abort();
+    const controller = new AbortController();
+    loadAbortRef.current = controller;
+    const isCurrent = () =>
+      loadSeqRef.current === seq && activeProjectSlugRef.current === requestSlug && !controller.signal.aborted;
     setLoading(true);
     setLoadError(null);
     try {
-      const res = await api.listProjectSkills(project.slug);
-      if (loadSeqRef.current !== seq) return;
-      setData(res);
+      const res = await api.listProjectSkills(requestSlug, { signal: controller.signal });
+      if (!isCurrent()) return;
+      setData({ ...res, skills: normalizeProjectSkills(res.skills) });
     } catch (err) {
-      if (loadSeqRef.current !== seq) return;
+      if (!isCurrent() || isAbortError(err)) return;
       setLoadError(err instanceof Error ? err.message : 'Failed to load project skills');
     } finally {
       if (loadSeqRef.current === seq) {
-        setLoading(false);
+        if (loadAbortRef.current === controller) loadAbortRef.current = null;
+        if (activeProjectSlugRef.current === requestSlug) setLoading(false);
       }
     }
   }, [api, project.slug]);
@@ -160,456 +117,210 @@ export function ProjectSkillsView({
   useEffect(() => {
     setData(null);
     setFormOpen(false);
-    setForm(EMPTY_FORM);
+    setDraft(createEmptySkillDraft());
     setFormError(null);
     setConfirmDeleteId(null);
     setExpandedIds({});
     setWarningsOpen(false);
+    setFilter(DEFAULT_FILTER);
+    setTesterOpen(false);
+    setReindexing(false);
     void loadSkills();
   }, [loadSkills]);
 
-  const adminSkills = useMemo(
-    () => (data?.skills ?? []).filter((s) => s.source === 'admin'),
-    [data],
-  );
-  const repoSkills = useMemo(
-    () => (data?.skills ?? []).filter((s) => s.source === 'repo'),
-    [data],
-  );
-  const adminNamesLower = useMemo(() => {
-    const map = new Map<string, ProjectSkill>();
-    for (const s of adminSkills) {
-      map.set(s.name.trim().toLowerCase(), s);
-    }
-    return map;
-  }, [adminSkills]);
+  useEffect(() => () => loadAbortRef.current?.abort(), []);
+
+  const skills = useMemo(() => data?.skills ?? [], [data]);
+  const sourceCounts = useMemo(() => countSkillsBySource(skills), [skills]);
+  const activationCounts = useMemo(() => countSkillsByActivation(skills), [skills]);
+  const filtered = useMemo(() => filterSkills(skills, filter), [skills, filter]);
+  const adminSkills = useMemo(() => skills.filter((s) => s.source === 'admin'), [skills]);
 
   const triggerHaptic = () => {
-    if (Platform.OS !== 'web') {
-      void Haptics.selectionAsync().catch(() => {});
-    }
+    if (Platform.OS !== 'web') void Haptics.selectionAsync().catch(() => {});
   };
 
-  const toggleExpanded = (id: string) => {
-    setExpandedIds((prev) => ({ ...prev, [id]: !prev[id] }));
+  /** True when a mutation started for `slug` may still touch state (the user did not switch projects). */
+  const stillOn = (slug: string) => activeProjectSlugRef.current === slug;
+
+  const closeForm = () => {
+    setFormOpen(false);
+    setDraft(createEmptySkillDraft());
+    setFormError(null);
   };
 
   const openCreateForm = () => {
     if (!isAdmin) return;
     triggerHaptic();
-    setForm(EMPTY_FORM);
+    setDraft(createEmptySkillDraft());
     setFormError(null);
     setFormOpen(true);
   };
 
   const openEditForm = (skill: ProjectSkill) => {
-    if (!isAdmin || skill.source !== 'admin') return;
+    if (!canEditSkillContent(skill, caller)) return;
     triggerHaptic();
     setConfirmDeleteId((prev) => (prev === skill.id ? null : prev));
-    setForm({
-      editingId: skill.id,
-      name: skill.name,
-      description: skill.description ?? '',
-      modes: [...(skill.modes ?? [])],
-      body: skill.body,
-      enabled: skill.enabled,
-    });
+    setDraft(skillDraftFromSkill(skill));
     setFormError(null);
     setFormOpen(true);
   };
 
-  const toggleFormMode = (mode: SkillMode) => {
-    setForm((prev) => {
-      const exists = prev.modes.includes(mode);
-      return {
-        ...prev,
-        modes: exists ? prev.modes.filter((m) => m !== mode) : [...prev.modes, mode],
-      };
-    });
-  };
-
   const handleSubmitForm = async () => {
     if (!isAdmin || saving) return;
-    const cleanName = form.name.trim();
-    const cleanDescription = form.description.trim();
-    const cleanBody = form.body.trim();
-
-    if (!cleanName) {
-      setFormError('Skill name is required.');
+    const validated = validateSkillDraft(draft, skills);
+    if (!validated.ok) {
+      setFormError(validated.error);
       return;
     }
-    if (Array.from(cleanName).length > MAX_SKILL_NAME_CHARS) {
-      setFormError(`Skill name must be at most ${MAX_SKILL_NAME_CHARS} characters.`);
+    const creatingGlobal = !draft.editingId && draft.scope === 'hub_global';
+    if (creatingGlobal && !canCreateGlobalSkill(caller)) {
+      setFormError('Only admins can create Hub-global skills.');
       return;
     }
-    if (Array.from(cleanDescription).length > MAX_SKILL_DESCRIPTION_CHARS) {
-      setFormError(`Description must be at most ${MAX_SKILL_DESCRIPTION_CHARS} characters.`);
+    if (!draft.editingId && !creatingGlobal && adminSkills.length >= SKILL_LIMITS.skillsPerProject) {
+      setFormError(`This project already has the maximum of ${SKILL_LIMITS.skillsPerProject} project skills.`);
       return;
     }
-    if (!cleanBody) {
-      setFormError('Markdown playbook body is required.');
-      return;
-    }
-    if (Array.from(cleanBody).length > MAX_SKILL_BODY_CHARS) {
-      setFormError(`Playbook body must be at most ${MAX_SKILL_BODY_CHARS.toLocaleString()} characters.`);
-      return;
-    }
-
-    const dup = adminSkills.find(
-      (s) =>
-        s.id !== form.editingId &&
-        s.name.trim().toLowerCase() === cleanName.toLowerCase(),
-    );
-    if (dup) {
-      setFormError(`An admin skill named "${dup.name}" already exists in this project.`);
-      return;
-    }
-
+    const requestSlug = project.slug;
+    const payload = validated.value;
     setSaving(true);
     setFormError(null);
     try {
-      if (form.editingId) {
-        await api.updateProjectSkill(form.editingId, {
-          name: cleanName,
-          description: cleanDescription,
-          modes: form.modes,
-          body: cleanBody,
-          enabled: form.enabled,
-        });
-        showToast(`Updated skill "${cleanName}"`, 'success');
+      if (draft.editingId) {
+        await api.updateProjectSkill(draft.editingId, payload);
+        if (!stillOn(requestSlug)) return;
+        showToast(`Updated skill "${payload.name}"`, 'success');
+      } else if (creatingGlobal) {
+        await api.createGlobalSkill(payload);
+        if (!stillOn(requestSlug)) return;
+        showToast(`Added Hub-global skill "${payload.name}"`, 'success');
       } else {
-        await api.createProjectSkill(project.slug, {
-          name: cleanName,
-          description: cleanDescription,
-          modes: form.modes,
-          body: cleanBody,
-          enabled: form.enabled,
-        });
-        showToast(`Added skill "${cleanName}"`, 'success');
+        await api.createProjectSkill(requestSlug, payload);
+        if (!stillOn(requestSlug)) return;
+        showToast(`Added skill "${payload.name}"`, 'success');
       }
-      setFormOpen(false);
-      setForm(EMPTY_FORM);
+      closeForm();
       await loadSkills();
     } catch (err) {
+      if (!stillOn(requestSlug)) return;
       setFormError(err instanceof Error ? err.message : 'Failed to save skill');
     } finally {
-      setSaving(false);
+      if (stillOn(requestSlug)) setSaving(false);
     }
   };
 
   const handleToggleEnabled = async (skill: ProjectSkill) => {
-    if (
-      !isAdmin ||
-      skill.source !== 'admin' ||
-      togglingId ||
-      (formOpen && form.editingId === skill.id)
-    ) {
-      return;
-    }
+    if (!canEditSkillContent(skill, caller) || togglingId || (formOpen && draft.editingId === skill.id)) return;
     triggerHaptic();
+    const requestSlug = project.slug;
     setTogglingId(skill.id);
     try {
       await api.updateProjectSkill(skill.id, { enabled: !skill.enabled });
+      if (!stillOn(requestSlug)) return;
       await loadSkills();
     } catch (err) {
+      if (!stillOn(requestSlug)) return;
       showToast(err instanceof Error ? err.message : 'Failed to update skill', 'danger');
     } finally {
-      setTogglingId(null);
+      if (stillOn(requestSlug)) setTogglingId(null);
+    }
+  };
+
+  const handleToggleOverride = async (skill: ProjectSkill) => {
+    if (!canToggleProjectSkillOverride(skill, caller) || !skill.enabled || overridingId) return;
+    triggerHaptic();
+    const requestSlug = project.slug;
+    const enabled = skill.overridden_disabled === true;
+    setOverridingId(skill.id);
+    setData((prev) =>
+      prev
+        ? {
+            ...prev,
+            skills: prev.skills.map((s) => (s.id === skill.id ? { ...s, overridden_disabled: !enabled } : s)),
+          }
+        : prev,
+    );
+    try {
+      await api.overrideProjectSkill(requestSlug, skill.id, { enabled });
+      if (!stillOn(requestSlug)) return;
+      showToast(
+        enabled ? `Re-enabled "${skill.name}" for ${project.name}` : `Disabled "${skill.name}" for ${project.name}`,
+        'success',
+      );
+      await loadSkills();
+    } catch (err) {
+      if (!stillOn(requestSlug)) return;
+      showToast(err instanceof Error ? err.message : 'Failed to update project override', 'danger');
+      await loadSkills();
+    } finally {
+      if (stillOn(requestSlug)) setOverridingId(null);
     }
   };
 
   const handleDelete = async (skill: ProjectSkill) => {
-    if (
-      !isAdmin ||
-      skill.source !== 'admin' ||
-      deletingId ||
-      (formOpen && form.editingId === skill.id)
-    ) {
-      return;
-    }
+    if (!canDeleteSkill(skill, caller) || deletingId || (formOpen && draft.editingId === skill.id)) return;
     triggerHaptic();
+    const requestSlug = project.slug;
     setDeletingId(skill.id);
     try {
       await api.deleteProjectSkill(skill.id);
+      if (!stillOn(requestSlug)) return;
       setConfirmDeleteId(null);
       showToast(`Deleted skill "${skill.name}"`, 'success');
       await loadSkills();
     } catch (err) {
+      if (!stillOn(requestSlug)) return;
       showToast(err instanceof Error ? err.message : 'Failed to delete skill', 'danger');
     } finally {
-      setDeletingId(null);
+      if (stillOn(requestSlug)) setDeletingId(null);
     }
   };
 
-  const inputStyle = {
-    minHeight: 40,
-    paddingHorizontal: spacing.md,
-    paddingVertical: spacing.sm,
-    borderRadius: radius.sm,
-    borderWidth: 1,
-    borderColor: colors.border,
-    backgroundColor: colors.canvas,
-    color: colors.text,
+  const handleReindex = async () => {
+    if (!isAdmin || reindexing) return;
+    triggerHaptic();
+    const requestSlug = project.slug;
+    setReindexing(true);
+    try {
+      const res = await api.reindexProjectSkills(requestSlug);
+      if (!stillOn(requestSlug)) return;
+      showToast(
+        `Skill index (${res.mode}): ${res.embedded} embedded · ${res.skipped} skipped${res.failed > 0 ? ` · ${res.failed} failed` : ''}`,
+        res.failed > 0 ? 'warning' : 'success',
+      );
+    } catch (err) {
+      if (!stillOn(requestSlug)) return;
+      showToast(err instanceof Error ? err.message : 'Failed to re-index skills', 'danger');
+    } finally {
+      if (stillOn(requestSlug)) setReindexing(false);
+    }
   };
 
-  const bodyCharCount = Array.from(form.body).length;
   const warnings = data?.warnings ?? [];
+  const filterActive = filter.source !== 'all' || filter.activation !== 'all';
 
-  const renderSkillCard = (skill: ProjectSkill) => {
-    const isAdminSkill = skill.source === 'admin';
-    const expanded = Boolean(expandedIds[skill.id]);
-    const overriddenBy =
-      !isAdminSkill ? adminNamesLower.get(skill.name.trim().toLowerCase()) ?? null : null;
-    const confirmingDelete = confirmDeleteId === skill.id;
-    const editingThisSkill = formOpen && form.editingId === skill.id;
-    const busy = togglingId === skill.id || deletingId === skill.id;
-    const actionsDisabled = busy || editingThisSkill;
-
-    return (
-      <SettingsSectionCard key={skill.id}>
-        <View style={{ gap: spacing.xs }}>
-          <View
-            style={{
-              flexDirection: 'row',
-              alignItems: 'center',
-              justifyContent: 'space-between',
-              flexWrap: 'wrap',
-              gap: spacing.sm,
-            }}
-          >
-            <View style={{ flex: 1, minWidth: 160, gap: 4 }}>
-              <View style={{ flexDirection: 'row', alignItems: 'center', flexWrap: 'wrap', gap: 6 }}>
-                <Text
-                  selectable
-                  style={[
-                    typography.headline,
-                    {
-                      color: skill.enabled ? colors.text : colors.textMuted,
-                      fontSize: 15,
-                    },
-                  ]}
-                >
-                  {skill.name}
-                </Text>
-                <Badge
-                  label={isAdminSkill ? 'Admin' : 'Repo'}
-                  tone={isAdminSkill ? 'accent' : 'neutral'}
-                  icon={isAdminSkill ? 'shield' : 'code-branch'}
-                />
-                {!skill.enabled ? <Badge label="Disabled" tone="muted" /> : null}
-                {editingThisSkill ? <Badge label="Editing" tone="accent" /> : null}
-                {overriddenBy ? (
-                  <Badge
-                    label={
-                      overriddenBy.enabled
-                        ? 'Overridden by admin'
-                        : 'Suppressed by admin'
-                    }
-                    tone="warning"
-                  />
-                ) : null}
-              </View>
-              {skill.description ? (
-                <Text style={[typography.caption, { color: colors.textSecondary, lineHeight: 17 }]}>
-                  {skill.description}
-                </Text>
-              ) : null}
-              {skill.path ? (
-                <Text selectable style={[typography.mono, { color: colors.textMuted, fontSize: 11 }]}>
-                  {skill.path}
-                </Text>
-              ) : null}
-            </View>
-
-            {isAdminSkill && isAdmin ? (
-              <BridgeSwitch
-                value={skill.enabled}
-                disabled={actionsDisabled}
-                onValueChange={() => void handleToggleEnabled(skill)}
-              />
-            ) : null}
-          </View>
-
-          <View style={{ flexDirection: 'row', flexWrap: 'wrap', gap: 6, paddingTop: 2 }}>
-            {skill.modes.length === 0 ? (
-              <Badge label="All modes" tone="accent" />
-            ) : (
-              skill.modes.map((m) => (
-                <Badge key={m} label={formatSkillModeLabel(m)} tone="neutral" />
-              ))
-            )}
-            <Badge
-              label={`${Array.from(skill.body).length.toLocaleString()} chars`}
-              tone="muted"
-            />
-          </View>
-
-          <View
-            style={{
-              flexDirection: 'row',
-              alignItems: 'center',
-              justifyContent: 'space-between',
-              flexWrap: 'wrap',
-              gap: spacing.xs,
-              paddingTop: spacing.xs,
-              borderTopWidth: 1,
-              borderTopColor: colors.borderSubtle,
-            }}
-          >
-            <Pressable
-              accessibilityRole="button"
-              onPress={() => toggleExpanded(skill.id)}
-              style={({ pressed }) => ({
-                flexDirection: 'row',
-                alignItems: 'center',
-                gap: 4,
-                minHeight: 32,
-                paddingRight: spacing.sm,
-                opacity: pressed ? 0.75 : 1,
-              })}
-            >
-              <Icon
-                name={expanded ? 'chevron-up' : 'chevron-down'}
-                size={14}
-                color={colors.accent}
-              />
-              <Text style={[typography.caption, { color: colors.accent, fontWeight: '600' }]}>
-                {expanded ? 'Hide playbook' : 'View playbook'}
-              </Text>
-            </Pressable>
-
-            <View style={{ flexDirection: 'row', alignItems: 'center', gap: spacing.xs }}>
-              <Pressable
-                accessibilityRole="button"
-                accessibilityLabel={`Copy ${skill.name} playbook`}
-                onPress={() => void copyText(skill.body, `Copied ${skill.name}`)}
-                style={({ pressed }) => ({
-                  flexDirection: 'row',
-                  alignItems: 'center',
-                  gap: 4,
-                  minHeight: 32,
-                  paddingHorizontal: spacing.sm,
-                  borderRadius: radius.sm,
-                  borderWidth: 1,
-                  borderColor: colors.border,
-                  backgroundColor: colors.canvas,
-                  opacity: pressed ? 0.75 : 1,
-                })}
-              >
-                <Icon name="copy" size={12} color={colors.textSecondary} />
-                <Text style={[typography.caption, { color: colors.textSecondary, fontWeight: '600' }]}>
-                  Copy
-                </Text>
-              </Pressable>
-
-              {isAdminSkill && isAdmin ? (
-                <>
-                  <Pressable
-                    accessibilityRole="button"
-                    disabled={actionsDisabled}
-                    onPress={() => openEditForm(skill)}
-                    style={({ pressed }) => ({
-                      flexDirection: 'row',
-                      alignItems: 'center',
-                      gap: 4,
-                      minHeight: 32,
-                      paddingHorizontal: spacing.sm,
-                      borderRadius: radius.sm,
-                      borderWidth: 1,
-                      borderColor: colors.accentBorder,
-                      backgroundColor: colors.accentSoft,
-                      opacity: actionsDisabled ? 0.5 : pressed ? 0.75 : 1,
-                    })}
-                  >
-                    <Icon name="edit" size={12} color={colors.accent} />
-                    <Text style={[typography.caption, { color: colors.accent, fontWeight: '600' }]}>
-                      {editingThisSkill ? 'Editing' : 'Edit'}
-                    </Text>
-                  </Pressable>
-
-                  <Pressable
-                    accessibilityRole="button"
-                    disabled={actionsDisabled}
-                    onPress={() =>
-                      setConfirmDeleteId(confirmingDelete ? null : skill.id)
-                    }
-                    style={({ pressed }) => ({
-                      minHeight: 32,
-                      paddingHorizontal: spacing.sm,
-                      borderRadius: radius.sm,
-                      justifyContent: 'center',
-                      borderWidth: 1,
-                      borderColor: colors.dangerBorder,
-                      backgroundColor: colors.dangerSoft,
-                      opacity: actionsDisabled ? 0.5 : pressed ? 0.75 : 1,
-                    })}
-                  >
-                    <Text style={[typography.caption, { color: colors.danger, fontWeight: '600' }]}>
-                      {confirmingDelete ? 'Cancel' : 'Delete'}
-                    </Text>
-                  </Pressable>
-                </>
-              ) : null}
-            </View>
-          </View>
-
-          {confirmingDelete && !editingThisSkill && isAdminSkill && isAdmin ? (
-            <View
-              style={{
-                flexDirection: 'row',
-                alignItems: 'center',
-                justifyContent: 'space-between',
-                flexWrap: 'wrap',
-                gap: spacing.sm,
-                padding: spacing.sm,
-                borderRadius: radius.sm,
-                backgroundColor: colors.dangerSoft,
-                borderWidth: 1,
-                borderColor: colors.dangerBorder,
-              }}
-            >
-              <Text style={[typography.caption, { color: colors.danger, flex: 1, minWidth: 160 }]}>
-                {`Delete "${skill.name}"?${repoSkills.some((r) => r.name.trim().toLowerCase() === skill.name.trim().toLowerCase()) ? ' The default-branch repo skill with this name will apply again.' : ''}`}
-              </Text>
-              <Pressable
-                accessibilityRole="button"
-                disabled={busy}
-                onPress={() => void handleDelete(skill)}
-                style={({ pressed }) => ({
-                  minHeight: 32,
-                  paddingHorizontal: spacing.md,
-                  borderRadius: radius.sm,
-                  justifyContent: 'center',
-                  backgroundColor: colors.danger,
-                  opacity: busy ? 0.5 : pressed ? 0.8 : 1,
-                })}
-              >
-                <Text style={[typography.caption, { color: colors.onAccent, fontWeight: '700' }]}>
-                  {deletingId === skill.id ? 'Deleting…' : 'Confirm Delete'}
-                </Text>
-              </Pressable>
-            </View>
-          ) : null}
-
-          {expanded ? (
-            <View
-              style={{
-                padding: spacing.sm + 2,
-                borderRadius: radius.sm,
-                backgroundColor: colors.codeBg,
-                borderWidth: 1,
-                borderColor: colors.borderSubtle,
-              }}
-            >
-              <Text selectable style={[typography.mono, { color: colors.text, fontSize: 12, lineHeight: 18 }]}>
-                {skill.body}
-              </Text>
-            </View>
-          ) : null}
-        </View>
-      </SettingsSectionCard>
-    );
-  };
+  const renderCard = (skill: ProjectSkill) => (
+    <ProjectSkillCard
+      key={skill.id}
+      skill={skill}
+      allSkills={skills}
+      caller={caller}
+      expanded={Boolean(expandedIds[skill.id])}
+      editing={formOpen && draft.editingId === skill.id}
+      confirmingDelete={confirmDeleteId === skill.id}
+      toggling={togglingId === skill.id}
+      overriding={overridingId === skill.id}
+      deleting={deletingId === skill.id}
+      onToggleExpanded={() => setExpandedIds((prev) => ({ ...prev, [skill.id]: !prev[skill.id] }))}
+      onCopy={() => void copyText(skill.body, `Copied ${skill.name}`)}
+      onEdit={() => openEditForm(skill)}
+      onToggleEnabled={() => void handleToggleEnabled(skill)}
+      onToggleOverride={() => void handleToggleOverride(skill)}
+      onRequestDelete={() => setConfirmDeleteId((prev) => (prev === skill.id ? null : skill.id))}
+      onConfirmDelete={() => void handleDelete(skill)}
+    />
+  );
 
   return (
     <View style={{ gap: spacing.md }}>
@@ -640,57 +351,49 @@ export function ProjectSkillsView({
           <Text style={[typography.headline, { color: colors.accent }]}>{project.name}</Text>
         </Pressable>
 
-        <View style={{ flexDirection: 'row', alignItems: 'center', gap: spacing.xs }}>
-          <Pressable
-            accessibilityRole="button"
+        <View style={{ flexDirection: 'row', alignItems: 'center', flexWrap: 'wrap', gap: spacing.xs }}>
+          <SkillActionButton
+            label="Refresh"
+            icon="refresh"
             accessibilityLabel="Refresh skills"
             disabled={loading}
             onPress={() => void loadSkills()}
-            style={({ pressed }) => ({
-              minHeight: 36,
-              paddingHorizontal: spacing.sm + 2,
-              borderRadius: radius.sm,
-              flexDirection: 'row',
-              alignItems: 'center',
-              gap: 5,
-              borderWidth: 1,
-              borderColor: colors.border,
-              backgroundColor: colors.surface,
-              opacity: loading ? 0.55 : pressed ? 0.78 : 1,
-            })}
-          >
-            {loading ? (
-              <BridgeLoader size="xs" color={colors.accent} accessibilityLabel="Refreshing skills" />
-            ) : (
-              <Icon name="refresh" size={14} color={colors.textSecondary} />
-            )}
-            <Text style={[typography.caption, { color: colors.textSecondary, fontWeight: '600' }]}>
-              Refresh
-            </Text>
-          </Pressable>
-
+            loading={
+              loading ? <BridgeLoader size="xs" color={colors.accent} accessibilityLabel="Refreshing skills" /> : undefined
+            }
+          />
+          <SkillActionButton
+            label="Test Triggers"
+            icon="now"
+            tone="accent"
+            accessibilityLabel="Open skill trigger tester"
+            onPress={() => {
+              triggerHaptic();
+              setTesterOpen(true);
+            }}
+          />
+          {isAdmin ? (
+            <SkillActionButton
+              label={reindexing ? 'Re-indexing…' : 'Re-index'}
+              icon="layers"
+              accessibilityLabel="Re-index skill embeddings"
+              disabled={reindexing}
+              onPress={() => void handleReindex()}
+              loading={
+                reindexing ? (
+                  <BridgeLoader size="xs" color={colors.accent} accessibilityLabel="Re-indexing skills" />
+                ) : undefined
+              }
+            />
+          ) : null}
           {isAdmin && !formOpen ? (
-            <Pressable
-              accessibilityRole="button"
+            <SkillActionButton
+              label="New Skill"
+              icon="plus"
+              tone="primary"
               accessibilityLabel="Add new skill"
-              disabled={adminSkills.length >= MAX_SKILLS_PER_PROJECT}
               onPress={openCreateForm}
-              style={({ pressed }) => ({
-                minHeight: 36,
-                paddingHorizontal: spacing.md,
-                borderRadius: radius.sm,
-                flexDirection: 'row',
-                alignItems: 'center',
-                gap: 5,
-                backgroundColor: colors.accent,
-                opacity: adminSkills.length >= MAX_SKILLS_PER_PROJECT ? 0.45 : pressed ? 0.82 : 1,
-              })}
-            >
-              <Icon name="plus" size={14} color={colors.onAccent} />
-              <Text style={[typography.caption, { color: colors.onAccent, fontWeight: '700' }]}>
-                New Skill
-              </Text>
-            </Pressable>
+            />
           ) : null}
         </View>
       </View>
@@ -703,20 +406,26 @@ export function ProjectSkillsView({
         </View>
         <Text style={[typography.caption, { color: colors.textMuted, lineHeight: 17 }]}>
           {isAdmin
-            ? 'Trusted SKILL.md playbooks injected into matching turns (6,000-char prompt budget). Admin skills override or suppress default-branch repo skills of the same name; PR branches can never supply skills.'
-            : 'Read-only view — sign in as an admin to add or edit skills. Trusted playbooks load from the default branch and admin settings.'}
+            ? 'Trusted SKILL.md playbooks merged from Hub-global defaults, default-branch repo skills, and project skills. Always skills inject on matching modes; Triggered skills fire only on a path, keyword, error, or high-precision semantic match. Project skills override repo and Hub skills of the same name, and any Hub or repo skill can be disabled for this project.'
+            : 'Read-only view — sign in as an admin to add, edit, or override skills. Trusted playbooks load from Hub defaults, the default branch, and admin settings.'}
         </Text>
         {data ? (
           <View style={{ flexDirection: 'row', flexWrap: 'wrap', gap: spacing.xs }}>
-            <Badge label={`${adminSkills.length} admin`} tone={adminSkills.length > 0 ? 'accent' : 'muted'} icon="shield" />
-            <Badge label={`${repoSkills.length} repo`} tone={repoSkills.length > 0 ? 'success' : 'muted'} icon="code-branch" />
+            <Badge label={`${sourceCounts.admin} project`} tone={sourceCounts.admin > 0 ? 'accent' : 'muted'} icon="shield" />
+            <Badge label={`${sourceCounts.repo} repo`} tone={sourceCounts.repo > 0 ? 'neutral' : 'muted'} icon="code-branch" />
+            <Badge
+              label={`${sourceCounts.hub_global} hub global`}
+              tone={sourceCounts.hub_global > 0 ? 'success' : 'muted'}
+              icon="broadcast"
+            />
+            <Badge
+              label={`${activationCounts.triggered} triggered`}
+              tone={activationCounts.triggered > 0 ? 'warning' : 'muted'}
+              icon="now"
+            />
             {data.repo_ref ? (
               <Badge
-                label={
-                  data.repo_commit_sha
-                    ? `${data.repo_ref} · ${data.repo_commit_sha.slice(0, 7)}`
-                    : data.repo_ref
-                }
+                label={data.repo_commit_sha ? `${data.repo_ref} · ${data.repo_commit_sha.slice(0, 7)}` : data.repo_ref}
                 tone="neutral"
               />
             ) : null}
@@ -724,7 +433,6 @@ export function ProjectSkillsView({
         ) : null}
       </SettingsSectionCard>
 
-      {/* Non-fatal repo checkout error */}
       {data?.repo_error ? (
         <View
           style={{
@@ -745,18 +453,12 @@ export function ProjectSkillsView({
         </View>
       ) : null}
 
-      {/* Per-file repo loader warnings */}
       {warnings.length > 0 ? (
         <SettingsSectionCard>
           <Pressable
             accessibilityRole="button"
             onPress={() => setWarningsOpen((v) => !v)}
-            style={{
-              flexDirection: 'row',
-              alignItems: 'center',
-              justifyContent: 'space-between',
-              gap: spacing.sm,
-            }}
+            style={{ flexDirection: 'row', alignItems: 'center', gap: spacing.sm }}
           >
             <View style={{ flexDirection: 'row', alignItems: 'center', gap: 6, flex: 1 }}>
               <Icon name="alert" size={14} color={colors.warning} />
@@ -764,11 +466,7 @@ export function ProjectSkillsView({
                 {`${warnings.length} repo skill ${warnings.length === 1 ? 'warning' : 'warnings'}`}
               </Text>
             </View>
-            <Icon
-              name={warningsOpen ? 'chevron-up' : 'chevron-down'}
-              size={15}
-              color={colors.warning}
-            />
+            <Icon name={warningsOpen ? 'chevron-up' : 'chevron-down'} size={15} color={colors.warning} />
           </Pressable>
           {warningsOpen ? (
             <View style={{ gap: 4 }}>
@@ -786,221 +484,59 @@ export function ProjectSkillsView({
         </SettingsSectionCard>
       ) : null}
 
-      {/* Admin Create / Edit Form */}
       {formOpen && isAdmin ? (
-        <SettingsSectionCard>
-          <View
-            style={{
-              flexDirection: 'row',
-              alignItems: 'center',
-              justifyContent: 'space-between',
-              gap: spacing.sm,
-            }}
-          >
-            <Text style={[typography.headline, { color: colors.text }]}>
-              {form.editingId ? 'Edit Skill' : 'New Admin Skill'}
-            </Text>
-            <Pressable
-              accessibilityRole="button"
-              disabled={saving}
-              onPress={() => {
-                setFormOpen(false);
-                setForm(EMPTY_FORM);
-                setFormError(null);
-              }}
-            >
-              <Icon name="close" size={18} color={colors.textMuted} />
-            </Pressable>
-          </View>
-
-          <View style={{ gap: 5 }}>
-            <Text style={[typography.caption, { color: colors.textMuted, fontWeight: '600' }]}>
-              Name
-            </Text>
-            <BridgeTextInput
-              value={form.name}
-              onChangeText={(name) => setForm((prev) => ({ ...prev, name }))}
-              placeholder="e.g. rust-conventions"
-              placeholderTextColor={colors.textMuted}
-              autoCapitalize="none"
-              autoCorrect={false}
-              editable={!saving}
-              style={[typography.mono, inputStyle]}
-            />
-          </View>
-
-          <View style={{ gap: 5 }}>
-            <Text style={[typography.caption, { color: colors.textMuted, fontWeight: '600' }]}>
-              Description (optional)
-            </Text>
-            <BridgeTextInput
-              value={form.description}
-              onChangeText={(description) => setForm((prev) => ({ ...prev, description }))}
-              placeholder="When agents should follow this playbook"
-              placeholderTextColor={colors.textMuted}
-              editable={!saving}
-              style={[typography.body, inputStyle]}
-            />
-          </View>
-
-          <View style={{ gap: 6 }}>
-            <Text style={[typography.caption, { color: colors.textMuted, fontWeight: '600' }]}>
-              Turn Modes
-            </Text>
-            <Text style={[typography.caption, { color: colors.textMuted }]}>
-              Select one or more modes, or leave on All modes to inject on every turn.
-            </Text>
-            <View style={{ flexDirection: 'row', flexWrap: 'wrap', gap: spacing.xs }}>
-              <ModePill
-                label="All modes"
-                selected={form.modes.length === 0}
-                disabled={saving}
-                onPress={() => setForm((prev) => ({ ...prev, modes: [] }))}
-              />
-              {SKILL_MODES.map((m) => (
-                <ModePill
-                  key={m.value}
-                  label={m.label}
-                  selected={form.modes.includes(m.value)}
-                  disabled={saving}
-                  onPress={() => toggleFormMode(m.value)}
-                />
-              ))}
-            </View>
-          </View>
-
-          <View style={{ gap: 5 }}>
-            <View
-              style={{
-                flexDirection: 'row',
-                alignItems: 'center',
-                justifyContent: 'space-between',
-                gap: spacing.sm,
-              }}
-            >
-              <Text style={[typography.caption, { color: colors.textMuted, fontWeight: '600' }]}>
-                Playbook Body (Markdown)
-              </Text>
-              <Text
-                style={[
-                  typography.caption,
-                  typography.tabular,
-                  {
-                    color:
-                      bodyCharCount > MAX_SKILL_BODY_CHARS
-                        ? colors.danger
-                        : colors.textMuted,
-                  },
-                ]}
-              >
-                {`${bodyCharCount.toLocaleString()} / ${MAX_SKILL_BODY_CHARS.toLocaleString()}`}
-              </Text>
-            </View>
-            <BridgeTextInput
-              value={form.body}
-              onChangeText={(body) => setForm((prev) => ({ ...prev, body }))}
-              placeholder="Write clear instructions injected into [PROJECT SKILLS]…"
-              placeholderTextColor={colors.textMuted}
-              multiline
-              editable={!saving}
-              style={[
-                typography.mono,
-                inputStyle,
-                { minHeight: 140, textAlignVertical: 'top', fontSize: 12.5 },
-              ]}
-            />
-          </View>
-
-          <View
-            style={{
-              flexDirection: 'row',
-              alignItems: 'center',
-              justifyContent: 'space-between',
-              gap: spacing.md,
-            }}
-          >
-            <View style={{ flex: 1 }}>
-              <Text style={[typography.subhead, { color: colors.text, fontWeight: '600' }]}>
-                Enabled
-              </Text>
-              <Text style={[typography.caption, { color: colors.textMuted }]}>
-                Disabled admin skills suppress matching repo skills of the same name.
-              </Text>
-            </View>
-            <BridgeSwitch
-              value={form.enabled}
-              disabled={saving}
-              onValueChange={(enabled) => setForm((prev) => ({ ...prev, enabled }))}
-            />
-          </View>
-
-          {formError ? (
-            <View
-              style={{
-                padding: spacing.sm,
-                borderRadius: radius.sm,
-                backgroundColor: colors.dangerSoft,
-                borderWidth: 1,
-                borderColor: colors.dangerBorder,
-              }}
-            >
-              <Text style={[typography.caption, { color: colors.danger }]}>{formError}</Text>
-            </View>
-          ) : null}
-
-          <View style={{ flexDirection: 'row', justifyContent: 'flex-end', gap: spacing.sm }}>
-            <Pressable
-              accessibilityRole="button"
-              disabled={saving}
-              onPress={() => {
-                setFormOpen(false);
-                setForm(EMPTY_FORM);
-                setFormError(null);
-              }}
-              style={({ pressed }) => ({
-                minHeight: 38,
-                paddingHorizontal: spacing.md,
-                borderRadius: radius.sm,
-                justifyContent: 'center',
-                borderWidth: 1,
-                borderColor: colors.border,
-                backgroundColor: colors.canvas,
-                opacity: pressed ? 0.78 : 1,
-              })}
-            >
-              <Text style={[typography.caption, { color: colors.textSecondary, fontWeight: '600' }]}>
-                Cancel
-              </Text>
-            </Pressable>
-            <Pressable
-              accessibilityRole="button"
-              disabled={saving}
-              onPress={() => void handleSubmitForm()}
-              style={({ pressed }) => ({
-                minHeight: 38,
-                paddingHorizontal: spacing.lg,
-                borderRadius: radius.sm,
-                flexDirection: 'row',
-                alignItems: 'center',
-                gap: 6,
-                backgroundColor: colors.accent,
-                opacity: saving ? 0.55 : pressed ? 0.82 : 1,
-              })}
-            >
-              {saving ? (
-                <BridgeLoader size="xs" color={colors.onAccent} accessibilityLabel="Saving skill" />
-              ) : (
-                <Icon name="check" size={14} color={colors.onAccent} />
-              )}
-              <Text style={[typography.caption, { color: colors.onAccent, fontWeight: '700' }]}>
-                {form.editingId ? 'Save Skill' : 'Create Skill'}
-              </Text>
-            </Pressable>
-          </View>
-        </SettingsSectionCard>
+        <ProjectSkillEditor
+          draft={draft}
+          setDraft={setDraft}
+          saving={saving}
+          error={formError}
+          canCreateGlobal={canCreateGlobalSkill(caller)}
+          projectName={project.name}
+          onCancel={closeForm}
+          onSubmit={() => void handleSubmitForm()}
+        />
       ) : null}
 
-      {/* Loading / Error / Lists */}
+      {skills.length > 0 ? (
+        <View style={{ gap: spacing.xs }}>
+          <View style={{ flexDirection: 'row', flexWrap: 'wrap', gap: spacing.xs }}>
+            <SkillChoicePill
+              label="All sources"
+              selected={filter.source === 'all'}
+              count={skills.length}
+              onPress={() => setFilter((prev) => ({ ...prev, source: 'all' }))}
+            />
+            {SKILL_SOURCES.map((source) => (
+              <SkillChoicePill
+                key={source}
+                label={formatSkillSourceMeta(source).label}
+                selected={filter.source === source}
+                count={sourceCounts[source]}
+                onPress={() => setFilter((prev) => ({ ...prev, source: prev.source === source ? 'all' : source }))}
+              />
+            ))}
+          </View>
+          <View style={{ flexDirection: 'row', flexWrap: 'wrap', gap: spacing.xs }}>
+            <SkillChoicePill
+              label="Any activation"
+              selected={filter.activation === 'all'}
+              onPress={() => setFilter((prev) => ({ ...prev, activation: 'all' }))}
+            />
+            {SKILL_ACTIVATION_MODES.map((mode) => (
+              <SkillChoicePill
+                key={mode}
+                label={formatSkillActivationMeta(mode).label}
+                selected={filter.activation === mode}
+                count={activationCounts[mode]}
+                onPress={() =>
+                  setFilter((prev) => ({ ...prev, activation: prev.activation === mode ? 'all' : mode }))
+                }
+              />
+            ))}
+          </View>
+        </View>
+      ) : null}
+
       {loadError ? (
         <View
           style={{
@@ -1012,17 +548,13 @@ export function ProjectSkillsView({
             gap: spacing.xs,
           }}
         >
-          <Text style={[typography.subhead, { color: colors.danger, fontWeight: '600' }]}>
-            {loadError}
-          </Text>
+          <Text style={[typography.subhead, { color: colors.danger, fontWeight: '600' }]}>{loadError}</Text>
           <Pressable
             accessibilityRole="button"
             onPress={() => void loadSkills()}
             style={{ alignSelf: 'flex-start', paddingVertical: 4 }}
           >
-            <Text style={[typography.caption, { color: colors.danger, fontWeight: '700' }]}>
-              Try again
-            </Text>
+            <Text style={[typography.caption, { color: colors.danger, fontWeight: '700' }]}>Try again</Text>
           </Pressable>
         </View>
       ) : loading && !data ? (
@@ -1031,49 +563,50 @@ export function ProjectSkillsView({
         </View>
       ) : (
         <View style={{ gap: spacing.md }}>
-          {adminSkills.length > 0 ? (
-            <View style={{ gap: spacing.xs }}>
-              <Text
-                style={[
-                  typography.sectionTitle,
-                  { color: colors.textMuted, paddingHorizontal: spacing.xs },
-                ]}
-              >
-                {`Admin Skills (${adminSkills.length})`}
-              </Text>
-              {adminSkills.map(renderSkillCard)}
-            </View>
+          {SECTION_ORDER.map((source) => {
+            const list = filtered.filter((s) => s.source === source);
+            if (list.length === 0) return null;
+            return (
+              <View key={source} style={{ gap: spacing.xs }}>
+                <Text style={[typography.sectionTitle, { color: colors.textMuted, paddingHorizontal: spacing.xs }]}>
+                  {sectionTitle(source, list.length)}
+                </Text>
+                {list.map(renderCard)}
+              </View>
+            );
+          })}
+
+          {skills.length > 0 && filtered.length === 0 && filterActive ? (
+            <SettingsSectionCard>
+              <View style={{ alignItems: 'center', gap: spacing.xs, paddingVertical: spacing.sm }}>
+                <Icon name="filter" size={20} color={colors.textMuted} />
+                <Text style={[typography.subhead, { color: colors.text, fontWeight: '600' }]}>
+                  No skills match these filters
+                </Text>
+                <Pressable accessibilityRole="button" onPress={() => setFilter(DEFAULT_FILTER)}>
+                  <Text style={[typography.caption, { color: colors.accent, fontWeight: '700' }]}>Clear filters</Text>
+                </Pressable>
+              </View>
+            </SettingsSectionCard>
           ) : null}
 
-          {repoSkills.length > 0 ? (
-            <View style={{ gap: spacing.xs }}>
-              <Text
-                style={[
-                  typography.sectionTitle,
-                  { color: colors.textMuted, paddingHorizontal: spacing.xs },
-                ]}
-              >
-                {`Default-Branch Repo Skills (${repoSkills.length})`}
-              </Text>
-              {repoSkills.map(renderSkillCard)}
-            </View>
-          ) : null}
-
-          {adminSkills.length === 0 && repoSkills.length === 0 ? (
+          {skills.length === 0 ? (
             <SettingsSectionCard>
               <View style={{ alignItems: 'center', gap: spacing.xs, paddingVertical: spacing.md }}>
                 <Icon name="sparkles" size={24} color={colors.textMuted} />
-                <Text style={[typography.headline, { color: colors.text }]}>
-                  No skills configured yet
-                </Text>
-                <Text style={[typography.caption, { color: colors.textMuted, textAlign: 'center', lineHeight: 17 }]}>
-                  {`Add an admin skill above, or commit SKILL.md playbooks under .bridge/skills/ on ${data?.default_branch || project.default_branch || 'main'}.`}
+                <Text style={[typography.headline, { color: colors.text }]}>No skills configured yet</Text>
+                <Text
+                  style={[typography.caption, { color: colors.textMuted, textAlign: 'center', lineHeight: 17 }]}
+                >
+                  {`Add a project or Hub-global skill above, or commit SKILL.md playbooks under .bridge/skills/ on ${data?.default_branch || project.default_branch || 'main'}.`}
                 </Text>
               </View>
             </SettingsSectionCard>
           ) : null}
         </View>
       )}
+
+      <SkillTriggerTestModal visible={testerOpen} projectSlug={project.slug} onClose={() => setTesterOpen(false)} />
     </View>
   );
 }

@@ -362,6 +362,11 @@ async fn load_single_repo_skill(
             created_by: None,
             created_at: None,
             updated_at: None,
+            activation: spec.activation,
+            triggers: spec.triggers,
+            evals: spec.evals,
+            intent_hash: spec.intent_hash,
+            overridden_disabled: false,
         }),
         Err(err) => {
             debug!(path = %entry.path, error = %err, "skipping invalid SKILL.md");

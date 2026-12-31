@@ -2584,6 +2584,7 @@ fn skills_prompt_injection_respects_mode_and_budget() {
             created_by: Some("zane".to_string()),
             created_at: None,
             updated_at: None,
+            ..ProjectSkill::default()
         },
         ProjectSkill {
             id: "repo:.bridge/skills/build-only/SKILL.md".to_string(),
@@ -2598,6 +2599,7 @@ fn skills_prompt_injection_respects_mode_and_budget() {
             created_by: None,
             created_at: None,
             updated_at: None,
+            ..ProjectSkill::default()
         },
     ];
 

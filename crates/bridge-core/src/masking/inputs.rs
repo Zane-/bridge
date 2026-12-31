@@ -8,9 +8,9 @@ use crate::{
     CloseHandout, CompleteDispatchRun, CreateApproval, CreateAttachment, CreateAutopilotRule,
     CreateGoal, CreateGoalCheckin, CreateItem, CreateMilestone, CreateProjectSkill, CreateThread,
     DecideApproval, FinalizeGoalCheckin, GoalChecklistItem, PostMessage, RecordAutopilotRun,
-    RecordGoalEvidence, RegisterAgent, ReviewFinding, SetTyping, SubmitReview, UpdateAutopilotRule,
-    UpdateFinding, UpdateGoal, UpdateItem, UpdateMilestone, UpdateProjectSkill, UpdateThread,
-    UpsertProject,
+    RecordGoalEvidence, RegisterAgent, ReviewFinding, SetTyping, SkillEvalCase, SkillEvals,
+    SkillTriggers, SubmitReview, UpdateAutopilotRule, UpdateFinding, UpdateGoal, UpdateItem,
+    UpdateMilestone, UpdateProjectSkill, UpdateThread, UpsertProject,
 };
 
 tokio::task_local! {
@@ -207,10 +207,17 @@ mask_fields! {
                cooldown_secs]
     }
     CreateProjectSkill by created_by {
-        mask: [description, body],
-        keep: [project_slug, name, modes, enabled, created_by]
+        mask: [description, body, triggers, evals],
+        keep: [project_slug, name, modes, enabled, created_by, activation]
     }
-    UpdateProjectSkill { mask: [description, body], keep: [name, modes, enabled] }
+    UpdateProjectSkill {
+        mask: [description, body, triggers, evals],
+        keep: [name, modes, enabled, activation]
+    }
+    // Path globs are kept verbatim: masking could corrupt a pattern other records match on.
+    SkillTriggers { mask: [keywords, error_patterns, semantic_phrases], keep: [paths] }
+    SkillEvalCase { mask: [query], keep: [touched_paths, mode] }
+    SkillEvals { mask: [should_fire, must_not_fire], keep: [] }
     RecordAutopilotRun {
         mask: [summary],
         keep: [rule_id, project_slug, trigger_ref, scope_key, outcome]

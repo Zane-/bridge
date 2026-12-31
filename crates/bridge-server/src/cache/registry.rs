@@ -58,6 +58,19 @@ impl CacheLifecycleRegistry {
         true
     }
 
+    /// Registers `cache`, replacing any cache already registered under the same namespace (used
+    /// when an engine is rebuilt with a new cache instance). Returns `true` if one was replaced.
+    pub fn register_or_replace(&self, cache: Arc<dyn ManagedTtlCache>) -> bool {
+        let ns = cache.namespace().to_string();
+        let mut guard = self.caches.write().unwrap_or_else(PoisonError::into_inner);
+        if let Some(slot) = guard.iter_mut().find(|existing| existing.namespace() == ns) {
+            *slot = cache;
+            return true;
+        }
+        guard.push(cache);
+        false
+    }
+
     /// Returns the number of registered caches.
     #[must_use]
     pub fn len(&self) -> usize {

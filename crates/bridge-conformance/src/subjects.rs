@@ -260,6 +260,7 @@ impl Subject for CoreSelector {
                     created_by: None,
                     created_at: None,
                     updated_at: None,
+                    ..ProjectSkill::default()
                 })
             })
             .collect::<Result<Vec<_>, String>>()?;

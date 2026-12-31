@@ -26,6 +26,7 @@ use bridge_server::context::{
     MemoryRecallHook,
 };
 use bridge_server::memory::{EmbeddingConfig, EmbeddingHealth, EmbeddingProvider, MemoryEngine};
+use bridge_server::skill_engine::SKILL_TRIGGER_HOOK_ID;
 use bridge_store::SqliteStore;
 use common::TestServer;
 use reqwest::StatusCode;
@@ -857,9 +858,21 @@ async fn memory_recall_hook_http_e2e_trace_cache_hit_and_subagent_privacy() -> R
     )?;
     assert_eq!(run_trace_owner.run_id, run_id);
     assert_eq!(run_trace_owner.project_slug, "alpha");
-    assert_eq!(run_trace_owner.traces.len(), 1);
-    assert_eq!(run_trace_owner.traces[0].hook_id, MEMORY_RECALL_HOOK_ID);
-    assert_eq!(run_trace_owner.traces[0].items.len(), 2);
+    // Both built-in PreTurn hooks record a trace: `memory.recall` injected, while
+    // `skills.trigger` found no triggered skills and skipped (zero prompt clutter).
+    assert_eq!(run_trace_owner.traces.len(), 2);
+    let owner_memory_trace = run_trace_owner
+        .traces
+        .iter()
+        .find(|t| t.hook_id == MEMORY_RECALL_HOOK_ID)
+        .context("memory.recall run trace")?;
+    assert_eq!(owner_memory_trace.items.len(), 2);
+    assert!(
+        run_trace_owner
+            .traces
+            .iter()
+            .any(|t| t.hook_id == SKILL_TRIGGER_HOOK_ID && t.status == HookRunStatus::Skipped)
+    );
 
     let run_trace_viewer: RunContextTraceResponse = serde_json::from_value(
         server
@@ -869,7 +882,7 @@ async fn memory_recall_hook_http_e2e_trace_cache_hit_and_subagent_privacy() -> R
             )
             .await?,
     )?;
-    assert_eq!(run_trace_viewer.traces.len(), 1);
+    assert_eq!(run_trace_viewer.traces.len(), 2);
 
     // Turn 2: repeat query confirms query_embedding_cache hit == true, and resume dedup skips pinned.
     let pre2: PreTurnHookResponse = serde_json::from_value(
@@ -934,7 +947,7 @@ async fn memory_recall_hook_http_e2e_trace_cache_hit_and_subagent_privacy() -> R
             )
             .await?,
     )?;
-    assert_eq!(sub_owner.traces.len(), 1);
+    assert_eq!(sub_owner.traces.len(), 2);
 
     let sub_member_resp = server
         .get(
@@ -1026,6 +1039,7 @@ async fn hook_settings_rbac_post_turn_trusted_origin_and_session_event_http_e2e(
     assert_eq!(
         ids,
         vec![
+            SKILL_TRIGGER_HOOK_ID,
             MEMORY_RECALL_HOOK_ID,
             CHECKPOINT_HOOK_ID,
             AUTO_CAPTURE_HOOK_ID,
@@ -1038,7 +1052,7 @@ async fn hook_settings_rbac_post_turn_trusted_origin_and_session_event_http_e2e(
             .get_json("/api/projects/alpha/hooks/settings", Some(&viewer_tok))
             .await?,
     )?;
-    assert_eq!(settings_viewer.hooks.len(), 4);
+    assert_eq!(settings_viewer.hooks.len(), 5);
 
     // PATCH RBAC & validation: 403 for member, 404 for unknown hook, 400 for out-of-range patch.
     assert_eq!(

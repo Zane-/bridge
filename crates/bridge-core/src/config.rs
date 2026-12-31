@@ -27,6 +27,21 @@ pub const DEFAULT_DISCORD_POLL_SECS: u64 = 15;
 /// Default polling interval in seconds for the GitHub bridge.
 pub const DEFAULT_GITHUB_POLL_SECS: u64 = 30;
 
+/// Default host memory utilization high watermark (%) that triggers MCP throttling.
+pub const DEFAULT_MEMORY_THROTTLE_HIGH_WATERMARK_PERCENT: u8 = 88;
+
+/// Default minimum available host memory floor (MiB) before MCP throttling engages.
+pub const DEFAULT_MEMORY_THROTTLE_MIN_AVAILABLE_MIB: u64 = 4_096;
+
+/// Default base `retry_after_secs` returned to throttled MCP callers.
+pub const DEFAULT_MEMORY_THROTTLE_BASE_RETRY_SECS: u64 = 5;
+
+/// Default maximum `retry_after_secs` returned under sustained or critical memory pressure.
+pub const DEFAULT_MEMORY_THROTTLE_MAX_RETRY_SECS: u64 = 60;
+
+/// Default cache window (ms) for host memory sampling.
+pub const DEFAULT_MEMORY_THROTTLE_SAMPLE_CACHE_MS: u64 = 2_000;
+
 /// Top-level runtime configuration for `bridge-server`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
@@ -47,6 +62,8 @@ pub struct BridgeConfig {
     pub github: GitHubConfig,
     /// Voice call settings.
     pub voice: VoiceConfig,
+    /// Host memory-pressure admission control settings for the MCP server.
+    pub memory_throttle: MemoryThrottleConfig,
 }
 
 impl Default for BridgeConfig {
@@ -60,6 +77,7 @@ impl Default for BridgeConfig {
             discord: DiscordConfig::default(),
             github: GitHubConfig::default(),
             voice: VoiceConfig::default(),
+            memory_throttle: MemoryThrottleConfig::default(),
         }
     }
 }
@@ -160,6 +178,74 @@ impl BridgeConfig {
             }
         }
 
+        self.memory_throttle.validate()?;
+
+        Ok(())
+    }
+}
+
+/// Configuration for host memory-pressure throttling on the MCP server.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct MemoryThrottleConfig {
+    /// Whether host memory-pressure admission control is active on MCP `tools/call` requests.
+    pub enabled: bool,
+    /// Reject non-exempt MCP tool calls when host memory utilization reaches or exceeds this
+    /// percentage (`1..=99`, default: `88`).
+    pub high_watermark_percent: u8,
+    /// Also reject when host available RAM falls below this floor in MiB (`0` disables the floor,
+    /// default: `4096`).
+    pub min_available_mib: u64,
+    /// Also reject when the OS reports elevated VM pressure (macOS `kern.memorystatus_vm_pressure_level`
+    /// >= Warn; default: `true`).
+    pub respect_os_pressure: bool,
+    /// Base `retry_after_secs` hint returned to throttled callers (default: `5`, must be `>= 1`).
+    pub base_retry_after_secs: u64,
+    /// Upper bound for server-suggested `retry_after_secs` under sustained or critical pressure
+    /// (default: `60`, must be `>= base_retry_after_secs`).
+    pub max_retry_after_secs: u64,
+    /// Duration in milliseconds to cache host memory readings between samples (default: `2000`).
+    pub sample_cache_ms: u64,
+}
+
+impl Default for MemoryThrottleConfig {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            high_watermark_percent: DEFAULT_MEMORY_THROTTLE_HIGH_WATERMARK_PERCENT,
+            min_available_mib: DEFAULT_MEMORY_THROTTLE_MIN_AVAILABLE_MIB,
+            respect_os_pressure: true,
+            base_retry_after_secs: DEFAULT_MEMORY_THROTTLE_BASE_RETRY_SECS,
+            max_retry_after_secs: DEFAULT_MEMORY_THROTTLE_MAX_RETRY_SECS,
+            sample_cache_ms: DEFAULT_MEMORY_THROTTLE_SAMPLE_CACHE_MS,
+        }
+    }
+}
+
+impl MemoryThrottleConfig {
+    /// Validates memory throttling bounds when enabled.
+    ///
+    /// # Errors
+    /// Returns [`BridgeError::InvalidInput`] if watermark or retry-after bounds are out of range.
+    pub fn validate(&self) -> BridgeResult<()> {
+        if !self.enabled {
+            return Ok(());
+        }
+        if !(1..=99).contains(&self.high_watermark_percent) {
+            return Err(BridgeError::InvalidInput(
+                "memory_throttle.high_watermark_percent must be between 1 and 99".to_string(),
+            ));
+        }
+        if self.base_retry_after_secs == 0 {
+            return Err(BridgeError::InvalidInput(
+                "memory_throttle.base_retry_after_secs must be >= 1".to_string(),
+            ));
+        }
+        if self.max_retry_after_secs < self.base_retry_after_secs {
+            return Err(BridgeError::InvalidInput(
+                "memory_throttle.max_retry_after_secs must be >= base_retry_after_secs".to_string(),
+            ));
+        }
         Ok(())
     }
 }
@@ -250,4 +336,64 @@ fn is_loopback_host(host: &str) -> bool {
     trimmed
         .parse::<std::net::IpAddr>()
         .is_ok_and(|ip| ip.is_loopback())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn memory_throttle_config_defaults_and_toml_parsing() {
+        let cfg = BridgeConfig::from_toml_str("").unwrap();
+        assert!(cfg.memory_throttle.enabled);
+        assert_eq!(
+            cfg.memory_throttle.high_watermark_percent,
+            DEFAULT_MEMORY_THROTTLE_HIGH_WATERMARK_PERCENT
+        );
+        assert_eq!(
+            cfg.memory_throttle.min_available_mib,
+            DEFAULT_MEMORY_THROTTLE_MIN_AVAILABLE_MIB
+        );
+        assert!(cfg.validate().is_ok());
+
+        let custom = BridgeConfig::from_toml_str(
+            r"
+            [memory_throttle]
+            enabled = true
+            high_watermark_percent = 80
+            min_available_mib = 2048
+            respect_os_pressure = false
+            base_retry_after_secs = 3
+            max_retry_after_secs = 30
+            sample_cache_ms = 1000
+            ",
+        )
+        .unwrap();
+        assert_eq!(custom.memory_throttle.high_watermark_percent, 80);
+        assert_eq!(custom.memory_throttle.min_available_mib, 2048);
+        assert!(!custom.memory_throttle.respect_os_pressure);
+        assert!(custom.validate().is_ok());
+    }
+
+    #[test]
+    fn memory_throttle_config_validation_rejects_bad_bounds() {
+        let mut cfg = BridgeConfig::default();
+        cfg.memory_throttle.high_watermark_percent = 0;
+        assert!(cfg.validate().is_err());
+
+        cfg.memory_throttle.high_watermark_percent = 100;
+        assert!(cfg.validate().is_err());
+
+        cfg.memory_throttle.high_watermark_percent = 85;
+        cfg.memory_throttle.base_retry_after_secs = 0;
+        assert!(cfg.validate().is_err());
+
+        cfg.memory_throttle.base_retry_after_secs = 20;
+        cfg.memory_throttle.max_retry_after_secs = 10;
+        assert!(cfg.validate().is_err());
+
+        // Disabled config bypasses active-bound errors.
+        cfg.memory_throttle.enabled = false;
+        assert!(cfg.validate().is_ok());
+    }
 }

@@ -21,7 +21,7 @@ use std::sync::Arc;
 use bridge_core::{BridgeError, PermissionProfile};
 use serde::de::DeserializeOwned;
 use serde_json::Value;
-use tracing::debug;
+use tracing::{debug, warn};
 
 use crate::access::tool_access;
 use crate::member::{
@@ -310,6 +310,19 @@ pub(crate) async fn dispatch_tool(
 
     if let Some(denied) = enforce_tool_access(caller, name) {
         return Ok(denied);
+    }
+
+    if let Some(rejection) = state.throttler().check(name) {
+        warn!(
+            agent_id = %caller.agent_id,
+            tool = name,
+            used_percent = rejection.metrics.used_percent,
+            available_mib = rejection.metrics.available_mib(),
+            pressure = rejection.metrics.pressure_level.as_str(),
+            retry_after_secs = rejection.retry_after_secs,
+            "throttling MCP tool call due to host memory overload"
+        );
+        return Ok(rejection.to_tool_call_result());
     }
 
     if let Some(member) = &caller.member

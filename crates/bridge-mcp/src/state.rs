@@ -13,6 +13,7 @@ use uuid::Uuid;
 use crate::hooks::{BridgeHooks, NoopBridgeHooks};
 use crate::member::MemberScope;
 use crate::reach::ProjectReach;
+use crate::throttle::MemoryThrottler;
 use crate::tools::WAIT_PRESENCE_HEARTBEAT_INTERVAL;
 
 /// The one call and project a call session's credential opens.
@@ -168,6 +169,7 @@ pub struct McpState {
     pub store: Arc<dyn BridgeStore>,
     /// Optional external bridge callbacks (GitHub sync and review posting).
     pub hooks: Arc<dyn BridgeHooks>,
+    throttler: Arc<MemoryThrottler>,
     wait_presence_heartbeat_interval: Duration,
     sessions: RwLock<BTreeSet<String>>,
 }
@@ -185,9 +187,23 @@ impl McpState {
         Self {
             store,
             hooks,
+            throttler: Arc::new(MemoryThrottler::disabled()),
             wait_presence_heartbeat_interval: WAIT_PRESENCE_HEARTBEAT_INTERVAL,
             sessions: RwLock::new(BTreeSet::new()),
         }
+    }
+
+    /// Attaches a host memory-pressure [`MemoryThrottler`] for MCP `tools/call` admission control.
+    #[must_use]
+    pub fn with_throttler(mut self, throttler: Arc<MemoryThrottler>) -> Self {
+        self.throttler = throttler;
+        self
+    }
+
+    /// Returns the active [`MemoryThrottler`].
+    #[must_use]
+    pub fn throttler(&self) -> &MemoryThrottler {
+        &self.throttler
     }
 
     /// Posts a message caused by `caller`, naming the run its session is serving, if any.

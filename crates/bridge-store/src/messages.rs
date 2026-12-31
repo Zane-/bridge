@@ -224,6 +224,33 @@ fn validate_thread_reply_target(
     Ok(Some(tid))
 }
 
+/// Resolves `session_run_id` to its canonical `dispatch_runs.id` only when the run exists and
+/// belongs to `author_id` on a non-external, non-system message.
+fn verified_dispatch_run_id(
+    tx: &Connection,
+    author_id: &str,
+    source: MessageSource,
+    session_run_id: Option<&str>,
+) -> BridgeResult<Option<String>> {
+    if matches!(
+        source,
+        MessageSource::System | MessageSource::Discord | MessageSource::GitHub
+    ) {
+        return Ok(None);
+    }
+    let Some(run_id) = session_run_id.map(str::trim).filter(|s| !s.is_empty()) else {
+        return Ok(None);
+    };
+    tx.query_row(
+        "SELECT id FROM dispatch_runs
+         WHERE id = ?1 AND LOWER(agent_id) = LOWER(?2)",
+        params![run_id, author_id],
+        |row| row.get::<_, String>(0),
+    )
+    .optional()
+    .map_err(|err| map_sqlite_err("verify message dispatch_run_id", &err))
+}
+
 /// Inserts a message inside an already-open write transaction, deduplicating by `external_ref`
 /// and updating `forum_threads` when targeting `thread:<id>`.
 pub(crate) fn insert_message_in_tx(
@@ -323,13 +350,14 @@ fn insert_in_tx(
         crate::origin::for_new_message(tx, &author_id, input.source, session_run_id)?
     };
     let origin_json = crate::origin::encode(origin.as_ref())?;
+    let dispatch_run_id = verified_dispatch_run_id(tx, &author_id, input.source, session_run_id)?;
 
     let created_at = now_rfc3339();
     tx.execute(
         "INSERT INTO messages (
             project_slug, channel, author_id, author_display, author_role, body,
-            mentions_json, source, external_ref, created_at, origin_json, quiet
-        ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)",
+            mentions_json, source, external_ref, created_at, origin_json, quiet, dispatch_run_id
+        ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)",
         params![
             project_slug,
             channel,
@@ -343,6 +371,7 @@ fn insert_in_tx(
             created_at,
             origin_json,
             i64::from(quiet),
+            dispatch_run_id,
         ],
     )
     .map_err(|err| map_sqlite_err("insert message", &err))?;

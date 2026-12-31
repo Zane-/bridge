@@ -4,9 +4,10 @@
 #![allow(clippy::expect_used, clippy::unwrap_used)]
 
 use bridge_core::{
-    AgentRole, BridgeError, BridgeStore, ClaimDispatch, CompleteDispatchRun, DispatchRouteFilter,
-    DispatchRunState, HubEvent, MessageSource, PermissionProfile, PostMessage, SessionState,
-    UpdateDispatchRunWorkspace,
+    AgentRole, ApprovalKind, ApprovalOptionInput, BridgeError, BridgeStore, ClaimDispatch,
+    ClaimItem, CompleteDispatchRun, CreateApproval, CreateItem, DispatchRouteFilter,
+    DispatchRunState, HubEvent, ItemKind, ItemStatus, MessageSource, PermissionProfile,
+    PostMessage, Priority, SessionState, UpdateDispatchRunWorkspace,
 };
 use bridge_store::SqliteStore;
 
@@ -737,4 +738,449 @@ async fn reset_and_state_change_retire_inflight_runs_without_requeue() {
         .expect("claim replay2");
     assert!(!replay2.claimed);
     assert_eq!(replay2.reason.as_deref(), Some("already_claimed"));
+}
+
+#[tokio::test]
+async fn cross_channel_post_from_sibling_run_and_post_after_retire_do_not_block_restart_requeue() {
+    let store = SqliteStore::open_in_memory().expect("open store");
+    let make_post = |channel: &str, body: &str| PostMessage {
+        project_slug: "bridge".to_string(),
+        channel: channel.to_string(),
+        author_id: "opus-mac".to_string(),
+        author_display: None,
+        author_role: Some(AgentRole::Agent),
+        body: body.to_string(),
+        mentions: vec![],
+        source: MessageSource::Mcp,
+        external_ref: None,
+    };
+    let mut trigger_a = make_post("item:task-a", "@opus-mac start task A");
+    trigger_a.author_id = "zane".to_string();
+    trigger_a.author_role = Some(AgentRole::Admin);
+    let msg_a = store.post_message(trigger_a).await.expect("post trigger A");
+    let mut trigger_b = make_post("item:task-b", "@opus-mac start task B");
+    trigger_b.author_id = "zane".to_string();
+    trigger_b.author_role = Some(AgentRole::Admin);
+    let msg_b = store.post_message(trigger_b).await.expect("post trigger B");
+    let mut trigger_c = make_post("item:task-c", "@opus-mac start task C");
+    trigger_c.author_id = "zane".to_string();
+    trigger_c.author_role = Some(AgentRole::Admin);
+    let msg_c = store.post_message(trigger_c).await.expect("post trigger C");
+
+    let mut claim_a = sample_claim("opus-mac", "item:task-a", msg_a.seq, "w1");
+    claim_a.reply_channel = "item:task-a".to_string();
+    let mut claim_b = sample_claim("opus-mac", "item:task-b", msg_b.seq, "w1");
+    claim_b.reply_channel = "item:task-b".to_string();
+    let mut claim_c = sample_claim("opus-mac", "item:task-c", msg_c.seq, "w1");
+    claim_c.reply_channel = "item:task-c".to_string();
+
+    let run_a = store
+        .claim_dispatch(claim_a.clone())
+        .await
+        .expect("claim A")
+        .run
+        .expect("run A");
+    let run_b = store
+        .claim_dispatch(claim_b.clone())
+        .await
+        .expect("claim B")
+        .run
+        .expect("run B");
+    let run_c = store
+        .claim_dispatch(claim_c.clone())
+        .await
+        .expect("claim C")
+        .run
+        .expect("run C");
+
+    // Run B posts a coordination note INTO run A's own channel (`item:task-a`), tagging its run ID.
+    store
+        .post_session_message(make_post("item:task-a", "Heads up from task B"), &run_b.id)
+        .await
+        .expect("post sibling note into task-a");
+
+    // A forged/unknown run_id posted into run C's channel fails closed (stored as NULL, so legacy
+    // attribution blocks run C instead of trusting an arbitrary spoofed run ID).
+    store
+        .post_session_message(
+            make_post("item:task-c", "Spoofed run ID post"),
+            "drun-does-not-exist",
+        )
+        .await
+        .expect("post with unknown run id");
+
+    store
+        .retire_stale_dispatch_runs(None, None)
+        .await
+        .expect("retire stale runs");
+
+    // A post written AFTER retirement (even without a run ID) must not retroactively block run A.
+    tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+    store
+        .post_message(make_post("item:task-a", "Interactive post after retire"))
+        .await
+        .expect("post after retire");
+
+    // Run A did not post from its own run before retirement, so it must requeue cleanly.
+    let mut requeue_a = claim_a;
+    requeue_a.worker_id = "w2".to_string();
+    let outcome_a = store.claim_dispatch(requeue_a).await.expect("requeue A");
+    assert!(
+        outcome_a.claimed,
+        "sibling/post-retire posts must not block run A"
+    );
+    assert_eq!(outcome_a.run.expect("requeued run A").id, run_a.id);
+
+    // Run B DID post from its own run on a ReadReviewReply scope, so it must not double-reply.
+    let mut requeue_b = claim_b;
+    requeue_b.worker_id = "w2".to_string();
+    let outcome_b = store.claim_dispatch(requeue_b).await.expect("requeue B");
+    assert_eq!(outcome_b.reason.as_deref(), Some("already_claimed"));
+
+    // Run C's unknown session_run_id was not trusted, so it fails closed (`already_claimed`).
+    let mut requeue_c = claim_c;
+    requeue_c.worker_id = "w2".to_string();
+    let outcome_c = store.claim_dispatch(requeue_c).await.expect("requeue C");
+    assert_eq!(outcome_c.reason.as_deref(), Some("already_claimed"));
+    assert_ne!(run_a.id, run_c.id);
+}
+
+#[tokio::test]
+async fn late_tagged_post_from_retired_run_still_blocks_read_only_requeue() {
+    let store = SqliteStore::open_in_memory().expect("open store");
+    let trigger = store
+        .post_message(PostMessage {
+            project_slug: "bridge".to_string(),
+            channel: "item:task-d".to_string(),
+            author_id: "zane".to_string(),
+            author_display: None,
+            author_role: Some(AgentRole::Admin),
+            body: "@opus-mac start task D".to_string(),
+            mentions: vec!["opus-mac".to_string()],
+            source: MessageSource::Web,
+            external_ref: None,
+        })
+        .await
+        .expect("post trigger D");
+    let mut claim_d = sample_claim("opus-mac", "item:task-d", trigger.seq, "w1");
+    claim_d.reply_channel = "item:task-d".to_string();
+    let run_d = store
+        .claim_dispatch(claim_d.clone())
+        .await
+        .expect("claim D")
+        .run
+        .expect("run D");
+    store
+        .retire_stale_dispatch_runs(None, None)
+        .await
+        .expect("retire D");
+    tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+    store
+        .post_session_message(
+            PostMessage {
+                project_slug: "bridge".to_string(),
+                channel: "item:task-d".to_string(),
+                author_id: "opus-mac".to_string(),
+                author_display: None,
+                author_role: Some(AgentRole::Agent),
+                body: "Late tagged reply from D".to_string(),
+                mentions: vec![],
+                source: MessageSource::Mcp,
+                external_ref: None,
+            },
+            &run_d.id,
+        )
+        .await
+        .expect("late tagged post from D");
+    let mut requeue_d = claim_d;
+    requeue_d.worker_id = "w2".to_string();
+    let outcome_d = store.claim_dispatch(requeue_d).await.expect("requeue D");
+    assert_eq!(outcome_d.reason.as_deref(), Some("already_claimed"));
+}
+
+#[tokio::test]
+#[allow(clippy::too_many_lines)]
+async fn claimed_in_progress_worktree_task_requeues_once_after_interim_post_unless_gated() {
+    let store = SqliteStore::open_in_memory().expect("open store");
+    let make_task = |title: &str| CreateItem {
+        project_slug: "bridge".to_string(),
+        external_id: None,
+        title: title.to_string(),
+        kind: ItemKind::Task,
+        status: Some(ItemStatus::Ready),
+        priority: Priority::P1,
+        description: String::new(),
+        author_id: "zane".to_string(),
+        author_model: None,
+        pr_number: None,
+        pr_url: None,
+        branch: None,
+        head_sha: None,
+        checks_status: None,
+        is_draft: false,
+        is_fork: false,
+        parent_id: None,
+        blocked_by: vec![],
+        acceptance_criteria: vec![],
+        external_readonly: false,
+        milestone_id: None,
+        from_github_sync: false,
+        allow_checks_event: false,
+    };
+
+    // 1. Unfinished claimed WorktreeEdit task that posted a status check-in requeues ONCE on restart.
+    let task = store
+        .create_item(make_task("Implement voice summary"))
+        .await
+        .expect("create task");
+    store
+        .claim_item(ClaimItem {
+            item_id: task.id.clone(),
+            agent_id: "opus-mac".to_string(),
+            lease_secs: Some(3600),
+            note: None,
+            force: false,
+            claim_scope: None,
+            claim_session: None,
+            actor: None,
+            stale_claim_session: None,
+        })
+        .await
+        .expect("claim task");
+    let scope = format!("item:{}", task.id);
+    let trigger = store
+        .post_message(PostMessage {
+            project_slug: "bridge".to_string(),
+            channel: scope.clone(),
+            author_id: "zane".to_string(),
+            author_display: None,
+            author_role: Some(AgentRole::Admin),
+            body: "@opus-mac please implement".to_string(),
+            mentions: vec!["opus-mac".to_string()],
+            source: MessageSource::Web,
+            external_ref: None,
+        })
+        .await
+        .expect("trigger");
+
+    let mut claim = sample_claim("opus-mac", &scope, trigger.seq, "w1");
+    claim.reply_channel = scope.clone();
+    claim.permission_profile = PermissionProfile::WorktreeEdit;
+    let first = store.claim_dispatch(claim.clone()).await.expect("claim 1");
+    let run = first.run.expect("run 1");
+
+    store
+        .post_session_message(
+            PostMessage {
+                project_slug: "bridge".to_string(),
+                channel: scope.clone(),
+                author_id: "opus-mac".to_string(),
+                author_display: None,
+                author_role: Some(AgentRole::Agent),
+                body: "Picked up task, reading code first.".to_string(),
+                mentions: vec![],
+                source: MessageSource::Mcp,
+                external_ref: None,
+            },
+            &run.id,
+        )
+        .await
+        .expect("interim status post");
+    store
+        .retire_stale_dispatch_runs(None, None)
+        .await
+        .expect("retire 1");
+
+    // First restart requeues cleanly despite the interim post.
+    let mut second_claim = claim.clone();
+    second_claim.worker_id = "w2".to_string();
+    let second = store.claim_dispatch(second_claim).await.expect("requeue 1");
+    assert!(
+        second.claimed,
+        "claimed in_progress task should requeue once"
+    );
+    assert_eq!(second.run.expect("run 2").id, run.id);
+
+    // A second restart must NOT requeue again (`requeue_count` cap = 1).
+    store
+        .retire_stale_dispatch_runs(None, None)
+        .await
+        .expect("retire 2");
+    let mut third_claim = claim;
+    third_claim.worker_id = "w3".to_string();
+    let third = store.claim_dispatch(third_claim).await.expect("requeue 2");
+    assert_eq!(third.reason.as_deref(), Some("already_claimed"));
+
+    // 2. When a pending approval card exists in `item:<id>`, a task that posted does NOT auto-requeue.
+    let gated = store
+        .create_item(make_task("Task awaiting human approval"))
+        .await
+        .expect("create gated task");
+    store
+        .claim_item(ClaimItem {
+            item_id: gated.id.clone(),
+            agent_id: "opus-mac".to_string(),
+            lease_secs: Some(3600),
+            note: None,
+            force: false,
+            claim_scope: None,
+            claim_session: None,
+            actor: None,
+            stale_claim_session: None,
+        })
+        .await
+        .expect("claim gated");
+    let gated_scope = format!("item:{}", gated.id);
+    let gated_trigger = store
+        .post_message(PostMessage {
+            project_slug: "bridge".to_string(),
+            channel: gated_scope.clone(),
+            author_id: "zane".to_string(),
+            author_display: None,
+            author_role: Some(AgentRole::Admin),
+            body: "@opus-mac work on gated task".to_string(),
+            mentions: vec!["opus-mac".to_string()],
+            source: MessageSource::Web,
+            external_ref: None,
+        })
+        .await
+        .expect("gated trigger");
+    let mut gated_claim = sample_claim("opus-mac", &gated_scope, gated_trigger.seq, "w1");
+    gated_claim.reply_channel = gated_scope.clone();
+    gated_claim.permission_profile = PermissionProfile::WorktreeEdit;
+    let gated_run = store
+        .claim_dispatch(gated_claim.clone())
+        .await
+        .expect("claim gated run")
+        .run
+        .expect("gated run");
+    store
+        .post_session_message(
+            PostMessage {
+                project_slug: "bridge".to_string(),
+                channel: gated_scope.clone(),
+                author_id: "opus-mac".to_string(),
+                author_display: None,
+                author_role: Some(AgentRole::Agent),
+                body: "Opened a decision card before editing.".to_string(),
+                mentions: vec![],
+                source: MessageSource::Mcp,
+                external_ref: None,
+            },
+            &gated_run.id,
+        )
+        .await
+        .expect("post gated note");
+    store
+        .create_approval(CreateApproval {
+            project_slug: "bridge".to_string(),
+            channel: gated_scope.clone(),
+            requester_id: "opus-mac".to_string(),
+            requester_role: Some(AgentRole::Agent),
+            kind: ApprovalKind::Decision,
+            action_kind: "decision".to_string(),
+            title: "Choose approach".to_string(),
+            target: gated.id.clone(),
+            multi_select: false,
+            min_selections: None,
+            max_selections: None,
+            allow_other: false,
+            details: "Pick A or B".to_string(),
+            options: vec![
+                ApprovalOptionInput::Label("A".to_string()),
+                ApprovalOptionInput::Label("B".to_string()),
+            ],
+            ttl_secs: Some(3600),
+            post_message: false,
+            source: MessageSource::Mcp,
+            session_run_id: Some(gated_run.id.clone()),
+        })
+        .await
+        .expect("create pending approval");
+    store
+        .retire_stale_dispatch_runs(None, None)
+        .await
+        .expect("retire gated");
+    let mut retry_gated = gated_claim;
+    retry_gated.worker_id = "w2".to_string();
+    let gated_outcome = store
+        .claim_dispatch(retry_gated)
+        .await
+        .expect("retry gated");
+    assert_eq!(gated_outcome.reason.as_deref(), Some("already_claimed"));
+
+    // 3. When an open child PR already exists, a task that posted does NOT auto-requeue.
+    let with_pr = store
+        .create_item(make_task("Task with child PR"))
+        .await
+        .expect("create with_pr");
+    store
+        .claim_item(ClaimItem {
+            item_id: with_pr.id.clone(),
+            agent_id: "opus-mac".to_string(),
+            lease_secs: Some(3600),
+            note: None,
+            force: false,
+            claim_scope: None,
+            claim_session: None,
+            actor: None,
+            stale_claim_session: None,
+        })
+        .await
+        .expect("claim with_pr");
+    let pr_scope = format!("item:{}", with_pr.id);
+    let pr_trigger = store
+        .post_message(PostMessage {
+            project_slug: "bridge".to_string(),
+            channel: pr_scope.clone(),
+            author_id: "zane".to_string(),
+            author_display: None,
+            author_role: Some(AgentRole::Admin),
+            body: "@opus-mac work on PR task".to_string(),
+            mentions: vec!["opus-mac".to_string()],
+            source: MessageSource::Web,
+            external_ref: None,
+        })
+        .await
+        .expect("pr trigger");
+    let mut pr_claim = sample_claim("opus-mac", &pr_scope, pr_trigger.seq, "w1");
+    pr_claim.reply_channel = pr_scope.clone();
+    pr_claim.permission_profile = PermissionProfile::WorktreeEdit;
+    let pr_run = store
+        .claim_dispatch(pr_claim.clone())
+        .await
+        .expect("claim pr run")
+        .run
+        .expect("pr run");
+    store
+        .post_session_message(
+            PostMessage {
+                project_slug: "bridge".to_string(),
+                channel: pr_scope.clone(),
+                author_id: "opus-mac".to_string(),
+                author_display: None,
+                author_role: Some(AgentRole::Agent),
+                body: "Opened PR #99.".to_string(),
+                mentions: vec![],
+                source: MessageSource::Mcp,
+                external_ref: None,
+            },
+            &pr_run.id,
+        )
+        .await
+        .expect("post pr note");
+    let mut child_pr = make_task("PR #99");
+    child_pr.kind = ItemKind::Pr;
+    child_pr.status = Some(ItemStatus::InReview);
+    child_pr.parent_id = Some(with_pr.id.clone());
+    child_pr.pr_number = Some(99);
+    store.create_item(child_pr).await.expect("create child pr");
+    store
+        .retire_stale_dispatch_runs(None, None)
+        .await
+        .expect("retire with_pr");
+    let mut retry_pr = pr_claim;
+    retry_pr.worker_id = "w2".to_string();
+    let pr_outcome = store.claim_dispatch(retry_pr).await.expect("retry pr");
+    assert_eq!(pr_outcome.reason.as_deref(), Some("already_claimed"));
 }

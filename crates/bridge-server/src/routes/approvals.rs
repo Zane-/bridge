@@ -138,8 +138,12 @@ pub async fn create_approval(
             options: body.options,
             ttl_secs: body.ttl_secs,
             post_message: body.post_message,
-            source: MessageSource::Web,
-            session_run_id: None,
+            source: if caller.dispatched {
+                MessageSource::Dispatched
+            } else {
+                MessageSource::Web
+            },
+            session_run_id: caller.dispatched_run_id.clone(),
         })
         .await?;
     Ok(Json(created))

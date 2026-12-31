@@ -54,7 +54,7 @@ async fn list_project_skills(
     let repo_outcome = match state.hooks.project_repo_dir(&project.slug).await {
         Ok(repo_dir) => {
             // Refreshing runs `git fetch` with the hub owner's credentials.
-            let refresh = caller.member.is_none();
+            let refresh = caller.member.is_none() && caller.held_to.is_none();
             load_trusted_repo_skills(&repo_dir, &clean_slug, &default_branch, refresh).await
         }
         Err(BridgeError::Connector(msg) | BridgeError::InvalidInput(msg)) => {

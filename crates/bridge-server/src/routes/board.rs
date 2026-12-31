@@ -287,7 +287,11 @@ pub async fn post_message(
         }
     }
 
-    let source = body.source.unwrap_or(MessageSource::Web);
+    let source = if caller.dispatched {
+        MessageSource::Dispatched
+    } else {
+        body.source.unwrap_or(MessageSource::Web)
+    };
     let author_display = match body.author_display {
         Some(display) => Some(display),
         None if source == MessageSource::Web => {
@@ -313,9 +317,15 @@ pub async fn post_message(
         external_ref: body.external_ref,
     };
     let msg = if body.wake.unwrap_or(true) {
-        state.store.post_message(post).await?
+        match &caller.dispatched_run_id {
+            Some(run_id) => state.store.post_session_message(post, run_id).await?,
+            None => state.store.post_message(post).await?,
+        }
     } else {
-        state.store.post_quiet_message(post, None).await?
+        state
+            .store
+            .post_quiet_message(post, caller.dispatched_run_id.as_deref())
+            .await?
     };
     Ok((StatusCode::CREATED, Json(msg)))
 }
@@ -379,23 +389,33 @@ async fn send_message_to_seq(
         .or_else(|| caller.member.as_deref().map(|m| m.display_name.clone()));
 
     let nonce = SENDTO_NONCE.fetch_add(1, Ordering::Relaxed);
-    let wakeup = state
-        .store
-        .post_message(PostMessage {
-            project_slug: updated.project_slug.clone(),
-            channel: updated.channel.clone(),
-            author_id: caller.agent_id.clone(),
-            author_display: caller_display,
-            author_role: Some(caller.role),
-            body: wakeup_body,
-            mentions: resolved_targets.clone(),
-            source: MessageSource::Web,
-            external_ref: Some(format!(
-                "{SENDTO_EXTERNAL_REF_PREFIX}{seq}:{}:{nonce}",
-                now_rfc3339()
-            )),
-        })
-        .await?;
+    let wakeup_post = PostMessage {
+        project_slug: updated.project_slug.clone(),
+        channel: updated.channel.clone(),
+        author_id: caller.agent_id.clone(),
+        author_display: caller_display,
+        author_role: Some(caller.role),
+        body: wakeup_body,
+        mentions: resolved_targets.clone(),
+        source: if caller.dispatched {
+            MessageSource::Dispatched
+        } else {
+            MessageSource::Web
+        },
+        external_ref: Some(format!(
+            "{SENDTO_EXTERNAL_REF_PREFIX}{seq}:{}:{nonce}",
+            now_rfc3339()
+        )),
+    };
+    let wakeup = match &caller.dispatched_run_id {
+        Some(run_id) => {
+            state
+                .store
+                .post_session_message(wakeup_post, run_id)
+                .await?
+        }
+        None => state.store.post_message(wakeup_post).await?,
+    };
 
     Ok(Json(json!({
         "message": updated,
@@ -682,20 +702,25 @@ pub async fn create_thread(
         } else {
             format!("**{}**\n\n{}", thread.title.trim(), thread.body.trim())
         };
-        let _ = state
-            .store
-            .post_message(PostMessage {
-                project_slug: thread.project_slug.clone(),
-                channel: thread_channel(&thread.id),
-                author_id: thread.author_id.clone(),
-                author_display: None,
-                author_role: Some(caller.role),
-                body: op_body,
-                mentions: Vec::new(),
-                source: MessageSource::Web,
-                external_ref: Some(thread_op_external_ref(&thread.id)),
-            })
-            .await;
+        let post = PostMessage {
+            project_slug: thread.project_slug.clone(),
+            channel: thread_channel(&thread.id),
+            author_id: thread.author_id.clone(),
+            author_display: None,
+            author_role: Some(caller.role),
+            body: op_body,
+            mentions: Vec::new(),
+            source: if caller.dispatched {
+                MessageSource::Dispatched
+            } else {
+                MessageSource::Web
+            },
+            external_ref: Some(thread_op_external_ref(&thread.id)),
+        };
+        let _ = match &caller.dispatched_run_id {
+            Some(run_id) => state.store.post_session_message(post, run_id).await,
+            None => state.store.post_message(post).await,
+        };
     }
 
     Ok((StatusCode::CREATED, Json(thread)))

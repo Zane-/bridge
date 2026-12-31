@@ -125,11 +125,16 @@ pub async fn get_dispatch_status(
     let project = clean_opt(query.project);
     let agent_id = clean_opt(query.agent_id);
     let own = member_agents(&state, &caller).await?;
+    let held = caller.held_to.is_some();
     let mut control = state.store.get_dispatch_control().await?;
-    if own.is_some() {
+    if own.is_some() || held {
         control.updated_at = String::new();
         control.updated_by = None;
-        control.cursor_seq = state.store.get_runner_cursor(&caller.agent_id).await?;
+        control.cursor_seq = if own.is_some() {
+            state.store.get_runner_cursor(&caller.agent_id).await?
+        } else {
+            None
+        };
     }
     let mut waiters = state.store.list_active_waiters(agent_id.as_deref()).await?;
     let mut routes = state
@@ -159,19 +164,29 @@ pub async fn get_dispatch_status(
                 .list_work_grantee_handles(&member.member_id)
                 .await?
         }
+        None if held => Vec::new(),
         None => state.store.list_member_sign_in_handles().await?,
     };
-    if own.is_some() {
+    if own.is_some() || held {
         let own = own.as_ref();
         let reach = caller.reach(MemberRole::Contributor);
-        waiters.retain(|w| is_own(own, &w.agent_id));
+        waiters.retain(|w| {
+            is_own(own, &w.agent_id)
+                && (!held || w.project_slug.as_deref().is_some_and(|p| reach.includes(p)))
+        });
         routes.retain(|r| is_own(own, &r.agent_id) && reach.includes(&r.project_slug));
         recent_runs.retain(|r| is_own(own, &r.agent_id) && reach.includes(&r.project_slug));
-        agent_settings.retain(|s| is_own(own, &s.agent_id));
+        if held {
+            agent_settings.clear();
+        } else {
+            agent_settings.retain(|s| is_own(own, &s.agent_id));
+        }
+        let empty = BTreeSet::new();
+        let overrides_for = if own.is_some() { own } else { Some(&empty) };
         project_settings.retain(|s| reach.includes(&s.project_slug));
         project_settings = project_settings
             .into_iter()
-            .map(|s| member_project_settings(own, s))
+            .map(|s| member_project_settings(overrides_for, s))
             .collect();
     } else {
         // The baseline is read from the owner's `dispatch.toml`, so only the owner gets it.
@@ -398,6 +413,10 @@ pub async fn list_waiters(
     let own = member_agents(&state, &caller).await?;
     let mut waiters = state.store.list_active_waiters(agent.as_deref()).await?;
     waiters.retain(|w| is_own(own.as_ref(), &w.agent_id));
+    if caller.held_to.is_some() {
+        let reach = caller.reach(MemberRole::Contributor);
+        waiters.retain(|w| w.project_slug.as_deref().is_some_and(|p| reach.includes(p)));
+    }
     Ok(Json(waiters))
 }
 

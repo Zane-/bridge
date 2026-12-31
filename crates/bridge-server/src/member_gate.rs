@@ -10,7 +10,9 @@ use axum::http::Method;
 use axum::response::{IntoResponse, Response};
 use bridge_core::access::MemberAccess;
 use bridge_core::{BridgeError, BridgeStore};
-use bridge_mcp::{ITEM_GITHUB_FIELDS, McpCaller, MemberScope, authorize_member};
+use bridge_mcp::{
+    ITEM_GITHUB_FIELDS, MILESTONE_ADMIN_FIELDS, McpCaller, MemberScope, authorize_member,
+};
 use serde_json::Value;
 
 use crate::access::route_access;
@@ -113,11 +115,11 @@ pub(crate) async fn authorize_request(
         // Human profile display names never touch the agent roster or mention routing.
         fields.retain(|(key, _)| key != "display_name");
     }
-    let writes_item = matches!(
-        (&method, path.as_str()),
-        (&Method::POST, "/api/items") | (&Method::PATCH, "/api/items/{id}")
-    );
-    let locked = if writes_item { ITEM_GITHUB_FIELDS } else { &[] };
+    let locked = match (&method, path.as_str()) {
+        (&Method::POST, "/api/items") | (&Method::PATCH, "/api/items/{id}") => ITEM_GITHUB_FIELDS,
+        (&Method::PATCH, "/api/milestones/{id}") => MILESTONE_ADMIN_FIELDS,
+        _ => &[],
+    };
     authorize_member(store, &caller.agent_id, scope, access, &fields, locked)
         .await
         .map_err(refuse)?;

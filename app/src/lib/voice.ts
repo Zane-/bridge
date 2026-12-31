@@ -1,0 +1,431 @@
+import type { Call, CallLine, CallProposal, ParticipantKind } from '../types/bridge.ts';
+
+export const DEFAULT_AUDIO_CAPTURE_OPTIONS = {
+  echoCancellation: true,
+  noiseSuppression: true,
+} as const;
+
+export const TRANSCRIPT_PAGE_LIMIT = 500;
+export const CAPTION_STALE_MS = 15_000;
+
+export const MAX_PROPOSAL_TITLE_CHARS = 200;
+export const MAX_PROPOSAL_DESCRIPTION_CHARS = 8_000;
+export const MAX_PROPOSAL_FEEDBACK_CHARS = 2_000;
+
+export function utteranceKey(line: Pick<CallLine, 'kind' | 'speaker' | 'utterance_id'>): string {
+  return `${line.kind}\0${line.speaker.trim().toLowerCase()}\0${line.utterance_id}`;
+}
+
+export function sortCallLines(lines: readonly CallLine[]): CallLine[] {
+  return [...lines].sort((a, b) => {
+    const aSaved = a.seq !== null;
+    const bSaved = b.seq !== null;
+    if (aSaved && bSaved) return (a.seq as number) - (b.seq as number);
+    if (aSaved) return -1;
+    if (bSaved) return 1;
+    if (a.started_at_ms !== b.started_at_ms) return a.started_at_ms - b.started_at_ms;
+    return a.utterance_id.localeCompare(b.utterance_id);
+  });
+}
+
+/**
+ * Merges a live `caption` event into a call's transcript list according to `docs/voice-protocol.md`:
+ * - Replaces any earlier line with the same `(kind, speaker, utterance_id)`.
+ * - Clears an utterance when an empty `final` line arrives (never saved or rendered).
+ * - Ignores a non-final caption arriving after a saved (`seq !== null`) final line for that utterance.
+ */
+export function mergeCallCaption(lines: readonly CallLine[], incoming: CallLine): CallLine[] {
+  const key = utteranceKey(incoming);
+  const existingIdx = lines.findIndex((line) => utteranceKey(line) === key);
+  const existing = existingIdx >= 0 ? lines[existingIdx] : null;
+
+  if (existing && existing.final && existing.seq !== null && !incoming.final) {
+    return [...lines];
+  }
+
+  // Empty final line clears any provisional captions for this utterance.
+  if (incoming.final && incoming.text.trim() === '') {
+    if (existingIdx < 0) return [...lines];
+    return lines.filter((_, idx) => idx !== existingIdx);
+  }
+
+  // Preserve an existing seq if a duplicate final caption arrives without one.
+  const nextLine: CallLine =
+    incoming.final && incoming.seq === null && existing?.seq !== null && existing?.seq !== undefined
+      ? { ...incoming, seq: existing.seq }
+      : incoming;
+
+  const updated =
+    existingIdx >= 0
+      ? lines.map((line, idx) => (idx === existingIdx ? nextLine : line))
+      : [...lines, nextLine];
+  return sortCallLines(updated);
+}
+
+/**
+ * Reconciles saved transcript lines fetched from `GET /api/calls/{id}/transcript`
+ * while keeping any active live (non-final) captions intact.
+ */
+export function mergeSavedTranscript(
+  lines: readonly CallLine[],
+  saved: readonly CallLine[],
+): CallLine[] {
+  let next = [...lines];
+  for (const line of saved) {
+    next = mergeCallCaption(next, line);
+  }
+  return sortCallLines(next);
+}
+
+export function lastTranscriptSeq(lines: readonly CallLine[]): number {
+  let max = 0;
+  for (const line of lines) {
+    if (line.seq !== null && line.seq > max) {
+      max = line.seq;
+    }
+  }
+  return max;
+}
+
+/**
+ * Removes unfinished (`!final`) captions, e.g. on SSE reconnect or when a call ends so an
+ * utterance whose final post was lost can never stay stuck on screen or keep someone "speaking".
+ */
+export function dropNonFinalCaptions(lines: readonly CallLine[]): CallLine[] {
+  const kept = lines.filter((line) => line.final);
+  return kept.length === lines.length ? [...lines] : kept;
+}
+
+/**
+ * Drops unfinished (`!final`) human captions that have not received an update within `staleMs`.
+ * Agent replies receive a single non-final caption at speech start and stay until finished,
+ * interrupted, reconnect, call end, agent removal, or worker disconnect.
+ */
+export function pruneStaleLiveCaptions(
+  lines: readonly CallLine[],
+  updatedAtByKey: Readonly<Record<string, number>>,
+  nowMs: number,
+  staleMs = CAPTION_STALE_MS,
+): CallLine[] {
+  let dropped = false;
+  const kept = lines.filter((line) => {
+    if (line.final || line.kind !== 'human') return true;
+    const seenAt = updatedAtByKey[utteranceKey(line)];
+    if (seenAt === undefined) return true;
+    if (nowMs - seenAt >= staleMs) {
+      dropped = true;
+      return false;
+    }
+    return true;
+  });
+  return dropped ? kept : [...lines];
+}
+
+/**
+ * Reconciles unfinished captions against the latest `Call` snapshot:
+ * - When the call has ended, clears all unfinished captions.
+ * - While running, clears unfinished agent captions if the voice worker is down or that agent left.
+ */
+export function reconcileLiveCaptionsWithCall(
+  lines: readonly CallLine[],
+  call: Pick<Call, 'ended_at' | 'participants' | 'health'>,
+): CallLine[] {
+  if (call.ended_at !== null) {
+    return dropNonFinalCaptions(lines);
+  }
+  const workerDown = call.health?.worker === 'down';
+  let dropped = false;
+  const kept = lines.filter((line) => {
+    if (line.final || line.kind !== 'agent') return true;
+    if (workerDown) {
+      dropped = true;
+      return false;
+    }
+    const stillPresent = call.participants.some(
+      (p) =>
+        p.kind === 'agent' &&
+        p.left_at === null &&
+        p.handle.toLowerCase() === line.speaker.trim().toLowerCase(),
+    );
+    if (!stillPresent) {
+      dropped = true;
+      return false;
+    }
+    return true;
+  });
+  return dropped ? kept : [...lines];
+}
+
+/**
+ * Fetches every saved transcript page strictly after `afterSeq`, advancing the cursor only
+ * with contiguous REST pages (never live SSE caption seqs) until a short page is returned.
+ */
+export async function fetchTranscriptPages(
+  fetchPage: (params: { after?: number; limit: number }) => Promise<CallLine[]>,
+  afterSeq: number,
+  pageLimit = TRANSCRIPT_PAGE_LIMIT,
+  maxPages = 100,
+): Promise<{ lines: CallLine[]; fetchedSeq: number }> {
+  let cursor = Math.max(0, afterSeq);
+  const collected: CallLine[] = [];
+
+  for (let pageIdx = 0; pageIdx < maxPages; pageIdx += 1) {
+    const page = await fetchPage({
+      after: cursor > 0 ? cursor : undefined,
+      limit: pageLimit,
+    });
+    if (page.length === 0) break;
+
+    collected.push(...page);
+    const pageMaxSeq = lastTranscriptSeq(page);
+    if (page.length < pageLimit || pageMaxSeq <= cursor) {
+      if (pageMaxSeq > cursor) cursor = pageMaxSeq;
+      break;
+    }
+    cursor = pageMaxSeq;
+  }
+
+  return { lines: collected, fetchedSeq: cursor };
+}
+
+/** On `GET /api/voice`, 404 means an older hub without voice and 409 means voice is off. */
+export function isVoiceStatusRouteDisabled(status: number | null | undefined): boolean {
+  return status === 404 || status === 409;
+}
+
+/** On call and project routes, only 409 means voice is off; 404 means a missing call or project. */
+export function isCallRouteVoiceDisabled(status: number | null | undefined): boolean {
+  return status === 409;
+}
+
+export function hasProposalVersionDrift(
+  openedVersion: number | null,
+  currentVersion: number,
+): boolean {
+  return openedVersion !== null && currentVersion !== openedVersion;
+}
+
+/**
+ * Keeps the highest `version` when `proposal_updated` events arrive out of order.
+ */
+export function upsertCallProposal(
+  proposals: readonly CallProposal[],
+  incoming: CallProposal,
+): CallProposal[] {
+  const existingIdx = proposals.findIndex((p) => p.id === incoming.id);
+  if (existingIdx >= 0) {
+    const existing = proposals[existingIdx];
+    if (existing.version > incoming.version) {
+      return [...proposals];
+    }
+    const next = [...proposals];
+    next[existingIdx] = incoming;
+    return sortProposals(next);
+  }
+  return sortProposals([incoming, ...proposals]);
+}
+
+export function sortProposals(proposals: readonly CallProposal[]): CallProposal[] {
+  return [...proposals].sort((a, b) => {
+    const createdCmp = b.created_at.localeCompare(a.created_at);
+    if (createdCmp !== 0) return createdCmp;
+    return a.id.localeCompare(b.id);
+  });
+}
+
+export function countOpenProposals(proposals: readonly CallProposal[]): number {
+  let count = 0;
+  for (const p of proposals) {
+    if (p.state === 'proposed' || p.state === 'revising') {
+      count += 1;
+    }
+  }
+  return count;
+}
+
+export function isProposalOpen(proposal: Pick<CallProposal, 'state'>): boolean {
+  return proposal.state === 'proposed' || proposal.state === 'revising';
+}
+
+export function upsertCall(calls: readonly Call[], incoming: Call): Call[] {
+  const idx = calls.findIndex((c) => c.id === incoming.id);
+  const next = idx >= 0 ? calls.map((c, i) => (i === idx ? incoming : c)) : [incoming, ...calls];
+  return next.sort((a, b) => {
+    const activeA = a.ended_at === null ? 1 : 0;
+    const activeB = b.ended_at === null ? 1 : 0;
+    if (activeA !== activeB) return activeB - activeA;
+    return b.started_at.localeCompare(a.started_at);
+  });
+}
+
+export function getActiveCallForProject(
+  calls: readonly Call[],
+  projectSlug: string,
+): Call | null {
+  const target = projectSlug.trim().toLowerCase();
+  return (
+    calls.find(
+      (c) => c.ended_at === null && (!target || c.project_slug.toLowerCase() === target),
+    ) ?? null
+  );
+}
+
+export function isCallParticipantPresent(
+  call: Call | null | undefined,
+  handle: string,
+  kind: ParticipantKind,
+): boolean {
+  if (!call || !handle.trim()) return false;
+  const target = handle.trim().toLowerCase();
+  return call.participants.some(
+    (p) => p.kind === kind && p.left_at === null && p.handle.toLowerCase() === target,
+  );
+}
+
+export function getActiveSpeakerLine(
+  lines: readonly CallLine[],
+  updatedAtByKey?: Readonly<Record<string, number>>,
+  nowMs?: number,
+  staleMs = CAPTION_STALE_MS,
+): CallLine | null {
+  for (let i = lines.length - 1; i >= 0; i -= 1) {
+    const line = lines[i];
+    if (line.final || line.text.trim().length === 0) continue;
+    if (line.kind === 'human' && updatedAtByKey && nowMs !== undefined) {
+      const seenAt = updatedAtByKey[utteranceKey(line)];
+      if (seenAt !== undefined && nowMs - seenAt >= staleMs) {
+        continue;
+      }
+    }
+    return line;
+  }
+  return null;
+}
+
+export function formatElapsed(totalSecs: number): string {
+  const safe = Math.max(0, Math.floor(totalSecs));
+  const hours = Math.floor(safe / 3600);
+  const mins = Math.floor((safe % 3600) / 60);
+  const secs = safe % 60;
+  const mm = String(mins).padStart(2, '0');
+  const ss = String(secs).padStart(2, '0');
+  if (hours > 0) return `${hours}:${mm}:${ss}`;
+  return `${mm}:${ss}`;
+}
+
+export function formatCallDuration(
+  startedAt: string,
+  endedAt?: string | null,
+  nowMs = Date.now(),
+): string {
+  const startMs = Date.parse(startedAt);
+  if (!Number.isFinite(startMs)) return '00:00';
+  const endMs = endedAt ? Date.parse(endedAt) : nowMs;
+  if (!Number.isFinite(endMs)) return '00:00';
+  return formatElapsed((endMs - startMs) / 1000);
+}
+
+export function formatUtteranceOffset(startedAtMs: number): string {
+  return formatElapsed(startedAtMs / 1000);
+}
+
+export interface TextSegment {
+  text: string;
+  redacted: boolean;
+}
+
+export function splitRedactedSegments(text: string): TextSegment[] {
+  const token = '[REDACTED]';
+  if (!text.includes(token)) {
+    return [{ text, redacted: false }];
+  }
+  const parts = text.split(token);
+  const out: TextSegment[] = [];
+  for (let i = 0; i < parts.length; i += 1) {
+    if (parts[i]) {
+      out.push({ text: parts[i], redacted: false });
+    }
+    if (i < parts.length - 1) {
+      out.push({ text: token, redacted: true });
+    }
+  }
+  return out;
+}
+
+export interface CallHealthSummary {
+  anyDown: boolean;
+  label: string;
+  downServices: ('worker' | 'stt' | 'tts')[];
+}
+
+export function getCallHealthSummary(call: Call | null | undefined): CallHealthSummary | null {
+  if (!call || call.ended_at !== null || !call.health) return null;
+  const downServices: ('worker' | 'stt' | 'tts')[] = [];
+  if (call.health.worker === 'down') downServices.push('worker');
+  if (call.health.stt === 'down') downServices.push('stt');
+  if (call.health.tts === 'down') downServices.push('tts');
+  if (downServices.length === 0) {
+    return { anyDown: false, label: 'All healthy', downServices };
+  }
+  if (downServices.includes('worker')) {
+    return { anyDown: true, label: 'Voice worker offline', downServices };
+  }
+  const pretty = downServices.map((s) => s.toUpperCase()).join(' & ');
+  return { anyDown: true, label: `${pretty} down`, downServices };
+}
+
+export interface DisclosureSummary {
+  headline: string;
+  servicesDetail: string;
+  safetyNote: string;
+}
+
+/**
+ * Builds truthful disclosure wording grounded only in what the app knows from `call` state.
+ */
+export function getDisclosureSummary(
+  call: Pick<Call, 'ended_at' | 'health'>,
+  mediaAvailable: boolean,
+): DisclosureSummary {
+  const health = call.ended_at === null ? call.health ?? null : null;
+  let headline: string;
+  if (call.ended_at !== null) {
+    headline = 'This call has ended — Bridge does not store audio.';
+  } else if (health?.worker === 'down') {
+    headline = 'Voice worker is offline — live transcription is unavailable right now. Bridge does not store audio.';
+  } else if (health?.stt === 'down') {
+    headline = 'Transcription service is down — live transcription is unavailable right now. Bridge does not store audio.';
+  } else if (health?.worker === 'ok') {
+    headline = 'Live transcription is enabled — Bridge does not store audio.';
+  } else {
+    headline = 'When connected, calls are transcribed — Bridge does not store audio.';
+  }
+
+  const workerStatus =
+    call.ended_at !== null
+      ? 'call ended'
+      : health?.worker === 'down'
+        ? 'offline'
+        : health?.worker === 'ok'
+          ? 'connected'
+          : 'status unknown';
+
+  const speechStatus =
+    call.ended_at !== null
+      ? 'inactive'
+      : !health
+        ? 'not reported yet'
+        : `STT ${health.stt}, TTS ${health.tts}`;
+
+  const servicesDetail =
+    `Unmasked microphone audio goes to the configured LiveKit server and speech-to-text service for transcription. ` +
+    `Only masked text goes to the transcript, call router, and text-to-speech service ` +
+    `(worker: ${workerStatus}; ${speechStatus}). ` +
+    `Echo cancellation and noise suppression default on when browser audio is available.`;
+
+  const safetyNote =
+    `Agents use single-project read-only bcall_ credentials. Speaking never approves tasks, merges, or deploys.` +
+    (mediaAvailable ? '' : " Audio isn't available in this version yet.");
+
+  return { headline, servicesDetail, safetyNote };
+}

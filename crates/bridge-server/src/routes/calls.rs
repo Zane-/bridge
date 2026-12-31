@@ -8,7 +8,8 @@ use axum::extract::{Extension, Path, Query, State};
 use axum::http::{HeaderMap, StatusCode};
 use axum::routing::{delete, get, post};
 use bridge_core::{
-    BridgeError, Call, CallLine, DISPATCHED_SESSION_HEADER, ParticipantKind, request_by_person,
+    BridgeError, Call, CallLine, DISPATCHED_SESSION_HEADER, ParticipantKind, Speech,
+    request_by_person,
 };
 use bridge_mcp::McpCaller;
 use serde::{Deserialize, Serialize};
@@ -45,9 +46,10 @@ pub fn routes() -> Router<AppState> {
         .route("/api/calls/{id}/agents", post(invite_agent))
         .route("/api/calls/{id}/agents/{agent_id}", delete(remove_agent))
         .route("/api/calls/{id}/session", post(start_session))
+        .route("/api/calls/{id}/speech", post(say))
 }
 
-fn voice(state: &AppState) -> ApiResult<&Arc<VoiceRuntime>> {
+pub(super) fn voice(state: &AppState) -> ApiResult<&Arc<VoiceRuntime>> {
     state.voice.as_ref().ok_or_else(|| {
         ApiError(BridgeError::Conflict(
             "voice calls are not configured".to_string(),
@@ -57,7 +59,7 @@ fn voice(state: &AppState) -> ApiResult<&Arc<VoiceRuntime>> {
 
 /// Who is changing a call. It must be a person: agents and dispatched sessions do not start,
 /// join or end calls.
-fn person(caller_ext: Option<Extension<McpCaller>>) -> ApiResult<McpCaller> {
+pub(super) fn person(caller_ext: Option<Extension<McpCaller>>) -> ApiResult<McpCaller> {
     let caller = extract_caller(caller_ext)?;
     require_write(&caller)?;
     if request_by_person() {
@@ -67,7 +69,22 @@ fn person(caller_ext: Option<Extension<McpCaller>>) -> ApiResult<McpCaller> {
     }
 }
 
-async fn find(state: &AppState, id: &str) -> ApiResult<Call> {
+/// An agent's runner, using that agent's own token. A call session only reads, so what its agent
+/// says or proposes reaches the hub this way, as data. Dispatched sessions and members are refused,
+/// as for `POST /api/calls/{id}/session`.
+pub(super) fn runner(
+    caller_ext: Option<Extension<McpCaller>>,
+    headers: &HeaderMap,
+) -> ApiResult<McpCaller> {
+    let caller = extract_caller(caller_ext)?;
+    require_write(&caller)?;
+    if headers.contains_key(DISPATCHED_SESSION_HEADER) || caller.member.is_some() {
+        return Err(ApiError(BridgeError::Forbidden));
+    }
+    Ok(caller)
+}
+
+pub(super) async fn find(state: &AppState, id: &str) -> ApiResult<Call> {
     state
         .store
         .get_call(id)
@@ -93,6 +110,7 @@ async fn setup_status(
     Ok(Json(setup::status(
         &state.voice_config,
         state.voice.as_deref(),
+        state.store.voice_worker_connected(),
         |name| std::env::var(name).ok(),
     )))
 }
@@ -359,4 +377,33 @@ async fn start_session(
         project_slug: call.project_slug,
         token,
     }))
+}
+
+#[derive(Debug, Deserialize)]
+struct SayRequest {
+    text: String,
+}
+
+/// `POST /api/calls/{id}/speech`: an invited agent's runner hands in the agent's reply, which the
+/// voice worker speaks. Who is speaking comes from the token, never from the request.
+async fn say(
+    State(state): State<AppState>,
+    caller_ext: Option<Extension<McpCaller>>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+    Json(body): Json<SayRequest>,
+) -> ApiResult<(StatusCode, Json<Speech>)> {
+    voice(&state)?;
+    let caller = runner(caller_ext, &headers)?;
+    if !find(&state, &id)
+        .await?
+        .has_present(&caller.agent_id, ParticipantKind::Agent)
+    {
+        return Err(ApiError(BridgeError::Forbidden));
+    }
+    let speech = state
+        .store
+        .request_speech(&id, &caller.agent_id, &body.text)
+        .await?;
+    Ok((StatusCode::ACCEPTED, Json(speech)))
 }

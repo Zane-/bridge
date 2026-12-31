@@ -54,6 +54,38 @@ async fn post_project_msg(
         .await
 }
 
+async fn seed_beta_pr_item(
+    store: &InMemoryStore,
+) -> bridge_core::BridgeResult<bridge_core::WorkItem> {
+    store
+        .create_item(CreateItem {
+            project_slug: "beta".to_string(),
+            external_id: None,
+            title: "Beta PR".to_string(),
+            kind: ItemKind::Pr,
+            status: None,
+            priority: Priority::P1,
+            description: String::new(),
+            author_id: "opus".to_string(),
+            author_model: None,
+            pr_number: Some(7),
+            pr_url: None,
+            branch: None,
+            head_sha: Some("abcdef1234567".to_string()),
+            checks_status: None,
+            is_draft: false,
+            is_fork: false,
+            parent_id: None,
+            blocked_by: Vec::new(),
+            acceptance_criteria: Vec::new(),
+            external_readonly: false,
+            milestone_id: None,
+            from_github_sync: false,
+            allow_checks_event: false,
+        })
+        .await
+}
+
 #[tokio::test]
 async fn discord_per_project_channels_route_outbound_events() {
     let mock = MockDiscordServer::spawn().await.unwrap();
@@ -86,32 +118,7 @@ async fn discord_per_project_channels_route_outbound_events() {
         .unwrap();
 
     // Review on beta item resolves beta's channel via store.get_item().
-    let beta_item = store
-        .create_item(CreateItem {
-            project_slug: "beta".to_string(),
-            external_id: None,
-            title: "Beta PR".to_string(),
-            kind: ItemKind::Pr,
-            status: None,
-            priority: Priority::P1,
-            description: String::new(),
-            author_id: "opus".to_string(),
-            author_model: None,
-            pr_number: Some(7),
-            pr_url: None,
-            branch: None,
-            head_sha: Some("abcdef1234567".to_string()),
-            checks_status: None,
-            is_draft: false,
-            parent_id: None,
-            blocked_by: Vec::new(),
-            acceptance_criteria: Vec::new(),
-            external_readonly: false,
-            milestone_id: None,
-            from_github_sync: false,
-        })
-        .await
-        .unwrap();
+    let beta_item = seed_beta_pr_item(&store).await.unwrap();
     let beta_review = store
         .submit_review(SubmitReview {
             item_id: beta_item.id.clone(),
@@ -283,4 +290,39 @@ async fn discord_new_thread_mirrors_once_and_ignores_pin_lock_updates() {
         "**[Forum · #rfcs] New thread by zane:** RFC: Per-project Discord channels\nHey @opus please check this proposal"
     );
     assert!(is_bridge_mirror_message(&posts[0].content));
+}
+
+#[tokio::test]
+async fn discord_skips_internal_subagent_channel_messages() {
+    let mock = MockDiscordServer::spawn().await.unwrap();
+    let store = InMemoryStore::new();
+    seed_project(&store, "alpha", Some("chan-alpha"))
+        .await
+        .unwrap();
+
+    let bridge = DiscordBridge::new(
+        store.clone(),
+        "chan-global".to_string(),
+        "bot-secret".to_string(),
+        Some(mock.base_url()),
+        15,
+    );
+
+    let internal = post_project_msg(
+        &store,
+        "alpha",
+        "subagent:sub-1234abcd",
+        "worker-1",
+        "Internal delegated subagent output",
+    )
+    .await
+    .unwrap();
+    assert!(
+        bridge
+            .handle_hub_event(&HubEvent::MessagePosted(internal))
+            .await
+            .unwrap()
+            .is_none()
+    );
+    assert!(mock.recorded_posts().is_empty());
 }

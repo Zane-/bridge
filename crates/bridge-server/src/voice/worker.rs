@@ -13,9 +13,10 @@ use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::{Json, Router};
 use bridge_core::{
-    BridgeError, Call, HeardLine, HubEvent, ParticipantKind, SpeechReport, SpeechState, VoiceEvent,
+    BridgeError, Call, HeardLine, HubEvent, ParticipantKind, SpeechCommand, SpeechReport,
+    SpeechState, VendorStatus,
 };
-use futures_util::stream::{self, StreamExt};
+use futures_util::stream::{self, PollNext, StreamExt};
 use serde::Deserialize;
 use serde_json::json;
 use tokio_stream::wrappers::BroadcastStream;
@@ -23,8 +24,8 @@ use tokio_stream::wrappers::BroadcastStream;
 use crate::error::{ApiError, ApiResult};
 use crate::routes::events::wait_for_shutdown;
 use crate::state::AppState;
+use crate::voice::Ticket;
 use crate::voice::token::VideoGrant;
-use crate::voice::{Ticket, VoiceRuntime};
 
 /// Most running calls a snapshot holds (one per project).
 const MAX_SNAPSHOT_CALLS: u32 = 500;
@@ -43,6 +44,7 @@ pub fn router(state: AppState) -> Router {
             "/api/voice/worker/calls/{id}/speech/{speech_id}",
             post(speech_report),
         )
+        .route("/api/voice/worker/calls/{id}/status", post(vendor_status))
         .route_layer(middleware::from_fn_with_state(
             state.clone(),
             require_worker,
@@ -72,12 +74,21 @@ fn call_event(call: &Call) -> Event {
         .data(json!({ "call": call }).to_string())
 }
 
-/// `GET /api/voice/worker/events`: the running calls, then every change and reply to speak.
+fn speech_event(command: &SpeechCommand) -> Event {
+    let (name, data) = match command {
+        SpeechCommand::Speak(speech) => ("speak", json!(speech)),
+        SpeechCommand::Stop { speech_id } => ("stop_speech", json!({ "speech_id": speech_id })),
+    };
+    Event::default().event(name).data(data.to_string())
+}
+
+/// `GET /api/voice/worker/events`: the running calls, then every change, reply to speak and reply
+/// to stop. Calls show the worker as down while no such stream is open.
 async fn events(State(state): State<AppState>) -> ApiResult<Response> {
     // Subscribe first, so a change made while the snapshot is read is not lost.
     let changes = state.store.subscribe();
-    let spoken = state.store.subscribe_voice();
-    let connection = state.voice.as_ref().map(VoiceRuntime::connect_worker);
+    let speech = state.store.subscribe_speech();
+    let connection = state.store.connect_voice_worker();
     let calls = state
         .store
         .list_calls(None, true, MAX_SNAPSHOT_CALLS)
@@ -91,17 +102,11 @@ async fn events(State(state): State<AppState>) -> ApiResult<Response> {
             _ => None,
         })
     });
-    let spoken = BroadcastStream::new(spoken).map(|item| {
-        item.map(|event| match event {
-            VoiceEvent::Speak(speech) => Some(
-                Event::default()
-                    .event("speak")
-                    .data(json!(speech).to_string()),
-            ),
-            VoiceEvent::Caption(_) => None,
-        })
-    });
-    let live = stream::select(changes, spoken)
+    let speech =
+        BroadcastStream::new(speech).map(|item| item.map(|command| Some(speech_event(&command))));
+    // Speech goes first: it is sent once, so it must be out before a stream that fell behind on
+    // calls is closed.
+    let live = stream::select_with_strategy(speech, changes, |(): &mut ()| PollNext::Left)
         // A worker that fell behind reconnects and starts from a new snapshot.
         .take_while(|item| future::ready(item.is_ok()))
         .filter_map(|item| future::ready(item.ok().flatten()));
@@ -216,6 +221,16 @@ async fn speech_report(
         played_chars: body.played_chars,
     };
     state.store.report_speech(&id, &speech_id, report).await?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+/// `POST /api/voice/worker/calls/{id}/status`: whether the speech vendors are working.
+async fn vendor_status(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+    Json(body): Json<VendorStatus>,
+) -> ApiResult<StatusCode> {
+    state.store.report_voice_status(&id, body).await?;
     Ok(StatusCode::NO_CONTENT)
 }
 

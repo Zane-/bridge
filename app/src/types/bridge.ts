@@ -242,10 +242,51 @@ export interface Milestone {
   status: MilestoneStatus;
   target_date?: string | null;
   sort_order: number;
+  thread_id?: string | null;
+  auto_drive?: boolean;
   created_by: string;
   created_at: string;
   updated_at: string;
   counts: MilestoneCounts;
+}
+
+export interface CreateMilestoneInput {
+  title: string;
+  description?: string;
+  status?: MilestoneStatus;
+  target_date?: string;
+  sort_order?: number;
+  auto_drive?: boolean;
+}
+
+export interface UpdateMilestoneInput {
+  title?: string;
+  description?: string;
+  status?: MilestoneStatus;
+  target_date?: string;
+  clear_target_date?: boolean;
+  sort_order?: number;
+  auto_drive?: boolean;
+}
+
+export type StallKind =
+  | 'expired_lease'
+  | 'quiet_in_progress'
+  | 'approved_unmerged'
+  | 'unaddressed_review_or_conflict'
+  | 'stale_blocker_ref';
+
+export interface StalledItem {
+  item_id: string;
+  project_slug: string;
+  milestone_id?: string | null;
+  title: string;
+  kind: StallKind;
+  summary: string;
+  owner_id?: string | null;
+  pr_number?: number | null;
+  stale_since: string;
+  recommended_action: string;
 }
 
 export interface ReviewQueueEntry extends WorkItem, ReviewSummary {}
@@ -416,12 +457,22 @@ export interface ProjectFilesResponse {
   storage?: AttachmentStorageUsage | null;
 }
 
+export interface DefaultBranchChecks {
+  branch: string;
+  sha: string;
+  status: string;
+  failed_checks?: string[];
+  commit_summary?: string | null;
+  checked_at?: string | null;
+}
+
 export interface GitHubBridgeStatus {
   enabled: boolean;
   connected: boolean;
   repo?: string | null;
   last_sync_at?: string | null;
   error?: string | null;
+  main_checks?: DefaultBranchChecks | null;
 }
 
 export interface DiscordBridgeStatus {
@@ -715,10 +766,12 @@ export type AutopilotTrigger =
   | 'pr_head_updated'
   | 'verification_failed'
   | 'verification_passed'
+  | 'checks_failed'
+  | 'checks_passed'
   | 'changes_requested'
   | 'schedule';
 
-export type AutopilotAction = 'run_verify' | 'post_wakeup' | 'health_check';
+export type AutopilotAction = 'run_verify' | 'post_wakeup' | 'health_check' | 'auto_merge';
 
 export type AutopilotRunOutcome =
   | 'fired'
@@ -830,12 +883,63 @@ export interface DispatchModelCatalogResponse {
 
 export type ToolchainPreset = 'rust' | 'node' | 'python' | 'swift_ios' | 'go';
 
+export type BuildPriority = 'high' | 'normal' | 'low';
+
+export type BuildLeaseWaitReason = 'pool_full' | 'host_load_high';
+
+export interface HostLoadMetrics {
+  cpu_count: number;
+  load_1m: number;
+  load_5m: number;
+  load_15m: number;
+  load_high_watermark: number;
+  load_shedding: boolean;
+}
+
+export interface ActiveBuildLease {
+  id: string;
+  project_slug: string;
+  holder: string;
+  label: string;
+  units: number;
+  priority: BuildPriority;
+  nice_level: number;
+  pid?: number | null;
+  acquired_at: string;
+  heartbeat_at: string;
+  expires_at: string;
+}
+
+export interface QueuedBuildLease {
+  id: string;
+  project_slug: string;
+  holder: string;
+  label: string;
+  units: number;
+  priority: BuildPriority;
+  effective_priority: BuildPriority;
+  position: number;
+  enqueued_at: string;
+  wait_reason: BuildLeaseWaitReason;
+}
+
+export interface BuildLeaseSnapshot {
+  pool_capacity: number;
+  used_units: number;
+  available_units: number;
+  host: HostLoadMetrics;
+  active: ActiveBuildLease[];
+  queued: QueuedBuildLease[];
+  updated_at: string;
+}
+
 export interface ProjectDispatchLocalBaseline {
   enabled: boolean;
   allow_agent_worktree_edit: boolean;
   lead_agent?: string | null;
   toolchains?: ToolchainPreset[] | null;
   detected_toolchains?: ToolchainPreset[];
+  build_priority?: BuildPriority | null;
 }
 
 export interface ProjectDispatchSettings {
@@ -851,6 +955,7 @@ export interface ProjectDispatchSettings {
   model_overrides?: Record<string, AgentPhaseModelOverrides> | null;
   toolchains?: ToolchainPreset[] | null;
   allowed_commands?: string[] | null;
+  build_priority?: BuildPriority | null;
   local?: ProjectDispatchLocalBaseline | null;
   updated_at?: string | null;
   updated_by?: string | null;
@@ -870,6 +975,7 @@ export type ProjectDispatchSettingsPatch = Partial<
     | 'model_overrides'
     | 'toolchains'
     | 'allowed_commands'
+    | 'build_priority'
   >
 >;
 
@@ -1213,6 +1319,34 @@ export interface DispatchBootstrapSnapshot {
   recent_runs?: DispatchRun[];
 }
 
+export type SubagentWorktreeMode = 'isolated' | 'read_only';
+
+export type SubagentStatus = 'queued' | 'running' | 'completed' | 'failed' | 'cancelled';
+
+export interface SubagentTask {
+  id: string;
+  project_slug: string;
+  parent_run_id?: string | null;
+  parent_agent_id: string;
+  parent_item_id?: string | null;
+  target_agent_id: string;
+  role?: string | null;
+  prompt: string;
+  worktree_mode: SubagentWorktreeMode;
+  model_override?: string | null;
+  effort?: string | null;
+  depth: number;
+  channel: string;
+  branch?: string | null;
+  child_run_id?: string | null;
+  status: SubagentStatus;
+  result_summary?: string | null;
+  error?: string | null;
+  created_at: string;
+  updated_at: string;
+  finished_at?: string | null;
+}
+
 export type DerivedAgentState =
   | 'working'
   | 'needs_input'
@@ -1276,6 +1410,8 @@ export interface BootstrapResponse {
   notification_prefs?: NotificationPreferences;
   dispatch?: DispatchBootstrapSnapshot;
   agent_telemetry?: AgentTelemetry[];
+  build_leases?: BuildLeaseSnapshot | null;
+  subagents?: SubagentTask[] | null;
   latest_seq: number;
   bridges: BridgesStatusResponse;
   auth: AuthStatus;
@@ -1561,7 +1697,18 @@ export type HubEvent =
   | {
       type: 'project_updated';
       data: Project;
-    };
+    }
+  | {
+      type: 'build_leases_updated';
+      data: BuildLeaseSnapshot;
+    }
+  | {
+      type: 'subagent_updated';
+      data: SubagentTask;
+    }
+  | { type: 'call_updated'; data: Call }
+  | { type: 'proposal_updated'; data: CallProposal }
+  | { type: 'caption'; data: CallLine };
 
 export type DiffSource = 'local_git' | 'github';
 
@@ -1817,4 +1964,97 @@ export interface RecordGoalEvidenceInput {
   commit_sha?: string;
   attachment_id?: string;
   summary?: string;
+}
+
+export type ParticipantKind = 'human' | 'agent';
+
+export type ServiceHealth = 'ok' | 'down';
+
+export interface CallHealth {
+  worker: ServiceHealth;
+  stt: ServiceHealth;
+  tts: ServiceHealth;
+}
+
+export interface CallParticipant {
+  handle: string;
+  kind: ParticipantKind;
+  joined_at: string;
+  left_at: string | null;
+}
+
+export interface Call {
+  id: string;
+  project_slug: string;
+  title: string;
+  started_by: string;
+  started_at: string;
+  ended_at: string | null;
+  ended_by: string | null;
+  participants: CallParticipant[];
+  health?: CallHealth | null;
+}
+
+export interface VoiceStatus {
+  enabled: boolean;
+}
+
+export interface CallTicket {
+  url: string;
+  identity: string;
+  token: string;
+  expires_at: string;
+}
+
+export interface JoinCallResponse extends CallTicket {
+  call: Call;
+}
+
+export interface CallLine {
+  seq: number | null;
+  call_id: string;
+  project_slug: string;
+  utterance_id: string;
+  speaker: string;
+  kind: ParticipantKind;
+  text: string;
+  started_at_ms: number;
+  final: boolean;
+  interrupted: boolean;
+}
+
+export type ProposalKind = 'task' | 'bug';
+
+export type ProposalState = 'proposed' | 'revising' | 'approved' | 'denied';
+
+export interface CallProposal {
+  id: string;
+  call_id: string;
+  project_slug: string;
+  kind: ProposalKind;
+  title: string;
+  description: string;
+  proposed_by: string;
+  proposed_by_kind: ParticipantKind;
+  version: number;
+  state: ProposalState;
+  feedback: string | null;
+  feedback_by: string | null;
+  item_id: string | null;
+  decided_by: string | null;
+  created_at: string;
+  updated_at: string;
+}
+
+export interface CreateCallProposalInput {
+  kind: ProposalKind;
+  title: string;
+  description?: string;
+}
+
+export interface EditCallProposalInput {
+  version: number;
+  kind?: ProposalKind;
+  title?: string;
+  description?: string;
 }

@@ -5,6 +5,7 @@
 mod approvals;
 mod attachments;
 mod autopilots;
+mod backup;
 mod calls;
 mod claim_guards;
 mod delegation;
@@ -25,19 +26,27 @@ mod notifications;
 mod origin;
 mod profiles;
 mod projects;
+mod proposals;
 mod releases;
+mod reports;
 mod reviews;
 mod runs;
 mod schema;
 mod search;
 mod skills;
 mod store;
+mod subagents;
 mod task_sync;
 mod threads;
 mod tokens;
 mod transcript;
 mod verifications;
+mod voice_health;
 mod wakeups;
 mod work_queue;
 
+pub use backup::{
+    BackupDbSummary, BackupTableCounts, DiskAttachmentRef, ensure_database_not_in_use,
+    is_valid_attachment_id, snapshot_database, sqlite_sidecar_path, verify_backup_database,
+};
 pub use store::{EVENT_CHANNEL_CAPACITY, SqliteStore};

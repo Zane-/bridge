@@ -3,8 +3,9 @@
 #![allow(clippy::expect_used, clippy::unwrap_used, clippy::assert_is_empty)]
 
 use bridge_core::{
-    BridgeStore, ClaimItem, CreateItem, HubEvent, ItemKind, ItemStatus, Message, MessageSource,
-    Priority, ReadMessagesFilter, ReleaseItem, SYSTEM_AUTHOR_ID, UpdateItem, WorkItem,
+    AgentRole, BridgeStore, ClaimDispatch, ClaimItem, CreateItem, HubEvent, ItemKind, ItemStatus,
+    Message, MessageSource, PermissionProfile, Priority, ReadMessagesFilter, ReleaseItem,
+    SYSTEM_AUTHOR_ID, UpdateItem, UpsertProject, WorkItem,
 };
 use bridge_store::SqliteStore;
 
@@ -25,12 +26,14 @@ fn task(title: &str, author: &str, blocked_by: Vec<String>) -> CreateItem {
         head_sha: None,
         checks_status: None,
         is_draft: false,
+        is_fork: false,
         parent_id: None,
         blocked_by,
         acceptance_criteria: Vec::new(),
         external_readonly: false,
         milestone_id: None,
         from_github_sync: false,
+        allow_checks_event: false,
     }
 }
 
@@ -284,4 +287,154 @@ async fn blocked_dependent_auto_transitions_to_ready_when_last_blocker_resolves(
         saw_middle_updated,
         "unblocked dependent must emit ItemUpdated(Ready)"
     );
+}
+
+fn claim_route(agent: &str, scope_item: &WorkItem, wt_branch: &str, seq: i64) -> ClaimDispatch {
+    ClaimDispatch {
+        agent_id: agent.to_string(),
+        project_slug: "bridge".to_string(),
+        scope_key: format!("item:{}", scope_item.id),
+        reply_channel: format!("item:{}", scope_item.id),
+        runtime: "mock".to_string(),
+        cwd: "/tmp/repo".to_string(),
+        worktree_branch: Some(wt_branch.to_string()),
+        permission_profile: PermissionProfile::WorktreeEdit,
+        preassigned_session_id: None,
+        trigger_seq: seq,
+        trigger_source: MessageSource::Web,
+        trigger_author_id: "zane".to_string(),
+        trigger_author_role: Some(AgentRole::Admin),
+        coalesced_seqs: Vec::new(),
+        worker_id: "worker-1".to_string(),
+        force_rotate: false,
+        streams_events: false,
+    }
+}
+
+async fn make_pr_item(
+    store: &SqliteStore,
+    title: &str,
+    pr_number: u64,
+    branch: &str,
+    sha: &str,
+    parent_id: Option<String>,
+) -> WorkItem {
+    let mut input = task(title, "opus-mac", Vec::new());
+    input.kind = ItemKind::Pr;
+    input.pr_number = Some(pr_number);
+    input.branch = Some(branch.to_string());
+    input.head_sha = Some(sha.to_string());
+    input.parent_id = parent_id;
+    input.from_github_sync = true;
+    store.create_item(input).await.unwrap()
+}
+
+async fn trigger_conflict(store: &SqliteStore, item: &WorkItem) {
+    store
+        .update_item(
+            &item.id,
+            UpdateItem {
+                has_conflicts: Some(true),
+                wake_author_on_conflicts: true,
+                from_github_sync: true,
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+}
+
+#[tokio::test]
+async fn conflict_wakeup_routes_to_branch_owning_item_route_and_falls_back_when_closed() {
+    let store = SqliteStore::open_in_memory().expect("open store");
+    store
+        .upsert_project(UpsertProject {
+            slug: "bridge".to_string(),
+            name: "Bridge".to_string(),
+            repo: Some("org/bridge".to_string()),
+            default_branch: Some("main".to_string()),
+            goal: None,
+            codepaths: None,
+            conventions: None,
+            discord_channel_id: None,
+            discord_webhook_url: None,
+        })
+        .await
+        .unwrap();
+
+    let branch = "bridge/opus-mac/item-conflict-fix";
+    let parent_task = store
+        .create_item(task("Parent task owning branch", "opus-mac", Vec::new()))
+        .await
+        .unwrap();
+    let other_task = store
+        .create_item(task("Competing task on branch", "neon-mac", Vec::new()))
+        .await
+        .unwrap();
+    let case_mismatch_task = store
+        .create_item(task("Different case branch", "opus-mac", Vec::new()))
+        .await
+        .unwrap();
+
+    store
+        .claim_dispatch(claim_route("neon-mac", &other_task, branch, 1))
+        .await
+        .unwrap();
+    store
+        .claim_dispatch(claim_route("opus-mac", &parent_task, branch, 2))
+        .await
+        .unwrap();
+    store
+        .claim_dispatch(claim_route(
+            "opus-mac",
+            &case_mismatch_task,
+            "BRIDGE/OPUS-MAC/ITEM-CONFLICT-FIX",
+            3,
+        ))
+        .await
+        .unwrap();
+
+    let pr_item = make_pr_item(
+        &store,
+        "PR #77 fix conflicts",
+        77,
+        branch,
+        "1111111111111111111111111111111111111111",
+        Some(parent_task.id.clone()),
+    )
+    .await;
+    trigger_conflict(&store, &pr_item).await;
+
+    // Wakeup must land in `item:<parent_task.id>`, NOT `item:<pr_item.id>` or `item:<other_task.id>`.
+    let parent_msgs = item_messages(&store, &parent_task).await;
+    assert_eq!(parent_msgs.len(), 1, "{parent_msgs:?}");
+    let wake = &parent_msgs[0];
+    assert_eq!(wake.author_id, SYSTEM_AUTHOR_ID);
+    assert_eq!(wake.source, MessageSource::System);
+    assert_eq!(wake.mentions, vec!["opus-mac".to_string()]);
+    assert!(wake.body.contains("[Conflicts] PR #77"), "{}", wake.body);
+    assert!(wake.body.contains(&pr_item.id), "{}", wake.body);
+    assert!(item_messages(&store, &pr_item).await.is_empty());
+    assert!(item_messages(&store, &other_task).await.is_empty());
+
+    // Close both open matching owners; only the case-mismatched route remains open.
+    // A new conflicting PR on `branch` must fall back to its own `item:<fallback_pr.id>`.
+    set_status(&store, &parent_task, ItemStatus::Merged).await;
+    set_status(&store, &other_task, ItemStatus::Closed).await;
+
+    let fallback_pr = make_pr_item(
+        &store,
+        "PR #78 fallback conflict",
+        78,
+        branch,
+        "2222222222222222222222222222222222222222",
+        None,
+    )
+    .await;
+    trigger_conflict(&store, &fallback_pr).await;
+
+    let fallback_msgs = item_messages(&store, &fallback_pr).await;
+    assert_eq!(fallback_msgs.len(), 1, "{fallback_msgs:?}");
+    assert!(fallback_msgs[0].body.contains("[Conflicts] PR #78"));
+    assert!(item_messages(&store, &case_mismatch_task).await.is_empty());
 }

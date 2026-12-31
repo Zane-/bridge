@@ -6,18 +6,26 @@ mod runner;
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 use std::sync::Arc;
+use std::time::Duration;
 
 use bridge_core::{
-    BridgeError, BridgeResult, BridgeStore, CreateGitHubRepo, CreateItem, FailedCheck,
-    GitHubRepoInfo, ItemFilter, ItemKind, ItemStatus, PrMergeMethod, Priority, PullRequestChecks,
-    ReviewRecord, ReviewVerdict, SubmitReview, UpdateItem, WorkItem, checks::MAX_CHECK_LOGS,
-    failure_log_tail, parse_timestamp, redact_secrets,
+    AC_OPEN_ON_MERGE_EXTERNAL_REF_PREFIX, AgentRole, BridgeError, BridgeResult, BridgeStore,
+    CreateGitHubRepo, CreateItem, DefaultBranchChecks, FailedCheck, GitHubRepoInfo, ItemFilter,
+    ItemKind, ItemStatus, MessageSource, PostMessage, PrMergeMethod, Priority, PullRequestChecks,
+    ReviewRecord, ReviewVerdict, SYSTEM_AUTHOR_ID, SubmitReview, UpdateItem, WorkItem,
+    checks::MAX_CHECK_LOGS, failure_log_tail, has_unchecked_acceptance_criteria, now_rfc3339,
+    parse_timestamp, redact_secrets,
 };
 use futures_util::future::join_all;
 use serde::{Deserialize, Serialize};
 use tracing::{debug, warn};
 
-use self::parse::{GhPrLifecycle, GhPullRequest, failed_checks, is_trusted_association};
+use self::parse::{
+    GhCheckAnnotation, GhJobDetails, GhPrLifecycle, GhPullRequest, GhRestCheckRunsResponse,
+    GhRestCombinedStatus, GhRestCommit, MAX_DEFAULT_BRANCH_FAILED_CHECKS,
+    collect_failed_check_names, failed_checks, format_job_fallback_summary, is_trusted_association,
+    sanitize_commit_summary,
+};
 pub use self::parse::{
     GhStatusCheck, ParsedCrossReview, detect_author_model, extract_task_refs,
     format_cross_review_comment, normalize_reviewer_identity, parse_bridge_branch_agent,
@@ -29,7 +37,8 @@ const PR_LIST_JSON_FIELDS: &str = "number,title,url,headRefName,headRefOid,isDra
 const PR_VIEW_JSON_FIELDS: &str = "number,title,url,headRefName,headRefOid,isDraft,body,statusCheckRollup,comments,reviews,mergeable,isCrossRepository,state,mergedAt";
 const PR_MERGED_LIST_JSON_FIELDS: &str = "number,mergedAt,headRefOid";
 const PR_STATE_VIEW_JSON_FIELDS: &str = "number,state,mergedAt,headRefOid";
-const PR_MERGE_VIEW_JSON_FIELDS: &str = "number,state,mergedAt,headRefOid,isDraft,headRefName,body";
+const PR_MERGE_VIEW_JSON_FIELDS: &str =
+    "number,state,mergedAt,headRefOid,isDraft,headRefName,body,statusCheckRollup";
 const PR_CREATE_LOOKUP_JSON_FIELDS: &str = "number,url,isDraft,headRefOid,baseRefName,headRefName";
 const MAX_PR_TITLE_CHARS: usize = 256;
 const MAX_PR_BODY_BYTES: usize = 64 * 1024;
@@ -37,6 +46,14 @@ const MAX_PR_BODY_BYTES: usize = 64 * 1024;
 const MAX_API_JSON_BYTES: usize = 4 * 1024 * 1024;
 /// A job log longer than this isn't read: only its start would arrive, not the failure.
 const MAX_JOB_LOG_BYTES: usize = 8 * 1024 * 1024;
+/// Delay before retrying a failed raw job-log fetch once.
+const JOB_LOG_RETRY_DELAY: Duration = Duration::from_millis(250);
+
+enum JobLogAttempt {
+    Tail(String),
+    TooLong,
+    Unavailable,
+}
 
 /// Result returned by [`GitHubBridge::push_branch`].
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -198,6 +215,13 @@ pub struct PrMergeState {
     /// Name of the PR's head branch on GitHub; empty if GitHub did not report one.
     #[serde(default)]
     pub head_branch: String,
+    /// Summarized GitHub `statusCheckRollup` verdict (`"green"`, `"pending"`, `"failed"`), or
+    /// `None` when no checks are attached to the pull request.
+    #[serde(default)]
+    pub checks_status: Option<String>,
+    /// Number of entries in GitHub's `statusCheckRollup` for this pull request.
+    #[serde(default)]
+    pub checks_count: usize,
 }
 
 /// One PR head's diff as computed by GitHub, returned by [`GitHubBridge::pr_diff`].
@@ -450,6 +474,8 @@ impl GitHubBridge {
             task_refs: extract_task_refs(&pr.head_ref_name, &pr.body),
             head_sha: pr.head_ref_oid,
             head_branch: pr.head_ref_name,
+            checks_status: summarize_checks_status(&pr.status_check_rollup),
+            checks_count: pr.status_check_rollup.len(),
         })
     }
 
@@ -633,19 +659,305 @@ impl GitHubBridge {
         })
     }
 
-    /// Puts the end of Actions job `job`'s log on `check`, or a note saying why it can't.
+    /// Polls the latest CI status of `branch` (typically the repository's default branch) via
+    /// GitHub's REST commit, check-runs, and combined status endpoints.
+    ///
+    /// Returns `Ok(None)` when the tip commit has neither check runs nor commit statuses.
+    /// Summarizes all entries through [`summarize_checks_status`] (fail-closed on in-progress,
+    /// missing, or unrecognized states), mapping `"failed"` to `"failing"`.
+    ///
+    /// # Errors
+    /// Returns [`BridgeError::InvalidInput`] for malformed `repo` or `branch`, or
+    /// [`BridgeError::Connector`] when any `gh api` call fails or returns malformed data.
+    pub async fn default_branch_checks(
+        &self,
+        repo: &str,
+        branch: &str,
+    ) -> BridgeResult<Option<DefaultBranchChecks>> {
+        let repo = repo.trim();
+        if !is_api_repo_path(repo) {
+            return Err(BridgeError::InvalidInput(format!(
+                "repo '{repo}' is not an owner/name pair"
+            )));
+        }
+        let branch = validate_safe_branch_name(branch)?;
+
+        let commit_raw = self
+            .gh_api(
+                vec![format!("repos/{repo}/commits/{branch}")],
+                MAX_API_JSON_BYTES,
+            )
+            .await?;
+        let commit: GhRestCommit = serde_json::from_str(&commit_raw).map_err(|err| {
+            BridgeError::Connector(format!(
+                "failed to parse GitHub commit JSON for {repo}@{branch}: {err}"
+            ))
+        })?;
+        let sha = commit.sha.trim().to_ascii_lowercase();
+        if !is_full_sha(&sha) {
+            return Err(BridgeError::Connector(format!(
+                "GitHub returned an invalid commit SHA for {repo}@{branch}"
+            )));
+        }
+        let commit_summary = commit
+            .commit
+            .as_ref()
+            .and_then(|details| sanitize_commit_summary(&details.message));
+
+        let check_runs_raw = self
+            .gh_api(
+                vec![format!(
+                    "repos/{repo}/commits/{sha}/check-runs?per_page=100"
+                )],
+                MAX_API_JSON_BYTES,
+            )
+            .await?;
+        let check_runs: GhRestCheckRunsResponse =
+            serde_json::from_str(&check_runs_raw).map_err(|err| {
+                BridgeError::Connector(format!(
+                    "failed to parse GitHub check-runs JSON for {repo}@{sha}: {err}"
+                ))
+            })?;
+
+        let status_raw = self
+            .gh_api(
+                vec![format!("repos/{repo}/commits/{sha}/status")],
+                MAX_API_JSON_BYTES,
+            )
+            .await?;
+        let combined: GhRestCombinedStatus = serde_json::from_str(&status_raw).map_err(|err| {
+            BridgeError::Connector(format!(
+                "failed to parse GitHub commit status JSON for {repo}@{sha}: {err}"
+            ))
+        })?;
+
+        let mut checks = Vec::with_capacity(check_runs.check_runs.len() + combined.statuses.len());
+        checks.extend(check_runs.check_runs.into_iter().map(GhStatusCheck::from));
+        checks.extend(combined.statuses.into_iter().map(GhStatusCheck::from));
+
+        let Some(raw_status) = summarize_checks_status(&checks) else {
+            return Ok(None);
+        };
+        let status = if raw_status == "failed" {
+            "failing".to_string()
+        } else {
+            raw_status
+        };
+        let failed_checks = collect_failed_check_names(&checks, MAX_DEFAULT_BRANCH_FAILED_CHECKS);
+
+        Ok(Some(DefaultBranchChecks {
+            branch,
+            sha,
+            status,
+            failed_checks,
+            commit_summary,
+            checked_at: Some(now_rfc3339()),
+        }))
+    }
+
+    /// Puts the end of Actions job `job`'s log on `check`, falling back across three tiers:
+    /// 1. `gh api repos/{repo}/actions/jobs/{job}/logs` (retrying once after 250ms on error),
+    /// 2. `gh run view --job <job> --repo <repo> --log-failed` (filtered to failed steps),
+    /// 3. Best-effort check-run annotations and failed job steps summary.
     async fn read_job_log(&self, repo: &str, job: u64, check: &mut FailedCheck) {
-        let request = vec![format!("repos/{repo}/actions/jobs/{job}/logs")];
-        match self.gh_api(request, MAX_JOB_LOG_BYTES).await {
-            Ok(log) if log.len() >= MAX_JOB_LOG_BYTES => {
-                check.log_note = Some("The log is too long to read here.".to_string());
+        let mut hit_size_cap = false;
+        match self.read_primary_job_log(repo, job).await {
+            JobLogAttempt::Tail(tail) => {
+                check.log_tail = Some(tail);
+                return;
             }
-            Ok(log) => check.log_tail = Some(failure_log_tail(&log)),
+            JobLogAttempt::TooLong => hit_size_cap = true,
+            JobLogAttempt::Unavailable => {}
+        }
+
+        match self.read_failed_step_job_log(repo, job).await {
+            JobLogAttempt::Tail(tail) => {
+                check.log_tail = Some(tail);
+                return;
+            }
+            JobLogAttempt::TooLong => hit_size_cap = true,
+            JobLogAttempt::Unavailable => {}
+        }
+
+        if let Some(summary) = self.read_job_annotations_and_steps(repo, job).await {
+            check.log_tail = Some(summary);
+            check.log_note = Some(
+                "Raw job log unavailable; showing failed steps and check annotations.".to_string(),
+            );
+            return;
+        }
+
+        check.log_note = Some(if hit_size_cap {
+            "The log is too long to read here.".to_string()
+        } else {
+            "GitHub didn't return this log.".to_string()
+        });
+    }
+
+    async fn read_primary_job_log(&self, repo: &str, job: u64) -> JobLogAttempt {
+        let log_endpoint = format!("repos/{repo}/actions/jobs/{job}/logs");
+        let primary = match self
+            .gh_api(vec![log_endpoint.clone()], MAX_JOB_LOG_BYTES)
+            .await
+        {
+            Ok(log) => Ok(log),
             Err(err) => {
-                debug!(repo, job, error = %err, "failed to read a job log");
-                check.log_note = Some("GitHub didn't return this log.".to_string());
+                debug!(
+                    repo,
+                    job,
+                    error = %err,
+                    "primary job log fetch failed; retrying once"
+                );
+                tokio::time::sleep(JOB_LOG_RETRY_DELAY).await;
+                self.gh_api(vec![log_endpoint], MAX_JOB_LOG_BYTES).await
+            }
+        };
+        match primary {
+            Ok(log) if log.len() >= MAX_JOB_LOG_BYTES => {
+                debug!(
+                    repo,
+                    job,
+                    bytes = log.len(),
+                    "raw job log exceeded size cap; falling back to --log-failed"
+                );
+                JobLogAttempt::TooLong
+            }
+            Ok(log) if !log.trim().is_empty() => {
+                let tail = failure_log_tail(&log);
+                if !tail.trim().is_empty() {
+                    return JobLogAttempt::Tail(tail);
+                }
+                JobLogAttempt::Unavailable
+            }
+            Ok(_) => {
+                debug!(
+                    repo,
+                    job, "raw job log was empty; falling back to --log-failed"
+                );
+                JobLogAttempt::Unavailable
+            }
+            Err(err) => {
+                debug!(
+                    repo,
+                    job,
+                    error = %err,
+                    "raw job log retry failed; falling back to --log-failed"
+                );
+                JobLogAttempt::Unavailable
             }
         }
+    }
+
+    async fn read_failed_step_job_log(&self, repo: &str, job: u64) -> JobLogAttempt {
+        let log_failed_args = vec![
+            "run".to_string(),
+            "view".to_string(),
+            "--job".to_string(),
+            job.to_string(),
+            "--repo".to_string(),
+            repo.to_string(),
+            "--log-failed".to_string(),
+        ];
+        match self
+            .runner
+            .run_read("gh", &log_failed_args, MAX_JOB_LOG_BYTES)
+            .await
+        {
+            Ok(output) if output.is_success() && output.stdout.len() >= MAX_JOB_LOG_BYTES => {
+                debug!(
+                    repo,
+                    job,
+                    bytes = output.stdout.len(),
+                    "gh run view --log-failed exceeded size cap; falling back to annotations/steps"
+                );
+                JobLogAttempt::TooLong
+            }
+            Ok(output) if output.is_success() && !output.stdout.trim().is_empty() => {
+                let tail = failure_log_tail(&output.stdout);
+                if !tail.trim().is_empty() {
+                    return JobLogAttempt::Tail(tail);
+                }
+                JobLogAttempt::Unavailable
+            }
+            Ok(output) => {
+                debug!(
+                    repo,
+                    job,
+                    exit = output.status_code,
+                    stderr = first_stderr_line(&output.stderr),
+                    "gh run view --log-failed returned no log; falling back to annotations/steps"
+                );
+                JobLogAttempt::Unavailable
+            }
+            Err(err) => {
+                debug!(
+                    repo,
+                    job,
+                    error = %err,
+                    "gh run view --log-failed failed; falling back to annotations/steps"
+                );
+                JobLogAttempt::Unavailable
+            }
+        }
+    }
+
+    /// Best-effort fetch of check-run annotations and failed job steps when raw logs fail.
+    async fn read_job_annotations_and_steps(&self, repo: &str, job: u64) -> Option<String> {
+        let annotations = match self
+            .gh_api(
+                vec![format!(
+                    "repos/{repo}/check-runs/{job}/annotations?per_page=30"
+                )],
+                MAX_API_JSON_BYTES,
+            )
+            .await
+        {
+            Ok(raw) => serde_json::from_str::<Vec<GhCheckAnnotation>>(&raw).unwrap_or_else(|err| {
+                debug!(
+                    repo,
+                    job,
+                    error = %err,
+                    "failed to parse check-run annotations JSON"
+                );
+                Vec::new()
+            }),
+            Err(err) => {
+                debug!(
+                    repo,
+                    job,
+                    error = %err,
+                    "best-effort check-run annotations fetch failed"
+                );
+                Vec::new()
+            }
+        };
+
+        let steps = match self
+            .gh_api(
+                vec![format!("repos/{repo}/actions/jobs/{job}")],
+                MAX_API_JSON_BYTES,
+            )
+            .await
+        {
+            Ok(raw) => serde_json::from_str::<GhJobDetails>(&raw).map_or_else(
+                |err| {
+                    debug!(repo, job, error = %err, "failed to parse job details JSON");
+                    Vec::new()
+                },
+                |details| details.steps,
+            ),
+            Err(err) => {
+                debug!(
+                    repo,
+                    job,
+                    error = %err,
+                    "best-effort job details fetch failed"
+                );
+                Vec::new()
+            }
+        };
+
+        format_job_fallback_summary(&steps, &annotations)
     }
 
     /// Runs a read-only `gh api` request and returns at most `max_bytes` of its stdout.
@@ -1312,9 +1624,62 @@ impl GitHubBridge {
         )
     }
 
+    /// Posts one deduplicated `[Open ACs Remaining]` system note in `item:<id>` listing every
+    /// unchecked acceptance criterion (defanged against `@mention` injection).
+    async fn post_open_acs_remaining_note(
+        &self,
+        item: &WorkItem,
+        trigger_summary: &str,
+        external_ref: String,
+    ) -> BridgeResult<()> {
+        if self
+            .store
+            .message_exists_by_external_ref(MessageSource::System, &external_ref)
+            .await?
+        {
+            return Ok(());
+        }
+        let unchecked: Vec<String> = item
+            .acceptance_criteria
+            .iter()
+            .filter(|ac| !ac.done)
+            .map(|ac| {
+                let defanged = defang_mentions(ac.text.trim()).replace(['\r', '\n'], " ");
+                format!("- [ ] {defanged}")
+            })
+            .collect();
+        if unchecked.is_empty() {
+            return Ok(());
+        }
+        let noun = if unchecked.len() == 1 {
+            "criterion"
+        } else {
+            "criteria"
+        };
+        let body = format!(
+            "[Open ACs Remaining] {trigger_summary}, but this task still has {} unchecked acceptance {noun}, so it was kept open:\n{}\nCheck off the remaining acceptance criteria once verified, or close the task manually.",
+            unchecked.len(),
+            unchecked.join("\n"),
+        );
+        self.store
+            .post_message(PostMessage {
+                project_slug: item.project_slug.clone(),
+                channel: format!("item:{}", item.id),
+                author_id: SYSTEM_AUTHOR_ID.to_string(),
+                author_display: Some("Bridge".to_string()),
+                author_role: Some(AgentRole::Agent),
+                body,
+                mentions: Vec::new(),
+                source: MessageSource::System,
+                external_ref: Some(external_ref),
+            })
+            .await?;
+        Ok(())
+    }
+
     /// Closes any open non-PR tasks explicitly referenced by `Closes`/`Fixes`/`Resolves` in a
     /// merged PR body (e.g. stacked PRs shipping several tasks), provided those tasks do not have
-    /// open child subtasks or an unrelated unmerged PR.
+    /// open child subtasks, an unrelated unmerged PR, or unchecked acceptance criteria.
     async fn close_referenced_tasks_on_merge(
         &self,
         project_slug: &str,
@@ -1360,6 +1725,32 @@ impl GitHubBridge {
             if has_open_children {
                 continue;
             }
+            if has_unchecked_acceptance_criteria(target) {
+                let has_open_blockers = item_has_open_blockers(target, &project_items);
+                let next_status = status_for_open_acs_after_merge(target, has_open_blockers);
+                if let Some(status) = next_status {
+                    let updated = self
+                        .store
+                        .update_item(
+                            &target.id,
+                            UpdateItem {
+                                status: Some(status),
+                                from_github_sync: true,
+                                ..Default::default()
+                            },
+                        )
+                        .await?;
+                    report.updated += 1;
+                    report.item_ids.push(updated.id);
+                }
+                self.post_open_acs_remaining_note(
+                    target,
+                    &format!("PR #{pr_number} merged"),
+                    open_acs_pr_external_ref(&target.id, pr_number),
+                )
+                .await?;
+                continue;
+            }
             let updated = self
                 .store
                 .update_item(
@@ -1378,7 +1769,8 @@ impl GitHubBridge {
     }
 
     /// Idempotent safety sweep: closes any open top-level non-PR task whose children are all
-    /// resolved (`Merged`/`Closed`) with at least one `Merged` child.
+    /// resolved (`Merged`/`Closed`) with at least one `Merged` child and no unchecked acceptance
+    /// criteria.
     async fn reconcile_parent_completions(
         &self,
         project_slug: &str,
@@ -1419,6 +1811,18 @@ impl GitHubBridge {
             if !all_resolved || !any_merged {
                 continue;
             }
+            if has_unchecked_acceptance_criteria(parent) {
+                self.post_open_acs_remaining_note(
+                    parent,
+                    "All linked child items resolved",
+                    format!(
+                        "{AC_OPEN_ON_MERGE_EXTERNAL_REF_PREFIX}{}:children",
+                        parent.id
+                    ),
+                )
+                .await?;
+                continue;
+            }
             let updated = self
                 .store
                 .update_item(
@@ -1434,6 +1838,21 @@ impl GitHubBridge {
             report.item_ids.push(updated.id);
         }
         Ok(())
+    }
+
+    async fn fetch_has_open_blockers(&self, item: &WorkItem) -> BridgeResult<bool> {
+        for bid in &item.blocked_by {
+            let trimmed = bid.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            if let Some(blocker) = self.store.get_item(trimmed).await?
+                && !matches!(blocker.status, ItemStatus::Merged | ItemStatus::Closed)
+            {
+                return Ok(true);
+            }
+        }
+        Ok(false)
     }
 
     async fn upsert_pr(
@@ -1454,7 +1873,17 @@ impl GitHubBridge {
         }
 
         if let Some(existing) = self.store.find_item_by_pr(project_slug, pr.number).await? {
-            let (mut patch, reopened) = build_pr_update_patch(&existing, pr, checks_status);
+            let kept_open_for_acs = pr.is_merged()
+                && existing.kind != ItemKind::Pr
+                && !existing.external_readonly
+                && has_unchecked_acceptance_criteria(&existing);
+            let has_open_blockers = if kept_open_for_acs {
+                self.fetch_has_open_blockers(&existing).await?
+            } else {
+                false
+            };
+            let (mut patch, reopened) =
+                build_pr_update_patch(&existing, pr, checks_status, has_open_blockers);
             if existing.kind == ItemKind::Pr && existing.parent_id.is_none() {
                 patch.parent_id = self
                     .resolve_unique_parent_id(
@@ -1482,6 +1911,14 @@ impl GitHubBridge {
                 report.unchanged += 1;
                 existing
             };
+            if kept_open_for_acs {
+                self.post_open_acs_remaining_note(
+                    &result,
+                    &format!("PR #{} merged", pr.number),
+                    open_acs_pr_external_ref(&result.id, pr.number),
+                )
+                .await?;
+            }
             if pr.is_merged() {
                 self.close_referenced_tasks_on_merge(project_slug, pr.number, &pr.body, report)
                     .await?;
@@ -1507,6 +1944,86 @@ impl GitHubBridge {
         }
     }
 
+    async fn collect_missing_open_prs(
+        &self,
+        existing_items: &[WorkItem],
+        open_pr_numbers: &BTreeSet<u64>,
+    ) -> BridgeResult<Vec<(u64, WorkItem)>> {
+        let mut missing_open = Vec::new();
+        for item in existing_items {
+            if matches!(item.status, ItemStatus::Merged | ItemStatus::Closed) {
+                continue;
+            }
+            // A mirrored task stays open after its PR, so once it has left review there is
+            // nothing more to look up.
+            if item.external_readonly && !is_reviewing(item.status) {
+                continue;
+            }
+            let Some(pr_num) = item.pr_number else {
+                continue;
+            };
+            if open_pr_numbers.contains(&pr_num) {
+                continue;
+            }
+            // A native task kept open on merge because of unchecked ACs has already been
+            // reconciled once it has left review and its `[Open ACs Remaining]` note was posted.
+            if item.kind != ItemKind::Pr
+                && !item.external_readonly
+                && has_unchecked_acceptance_criteria(item)
+                && !is_reviewing(item.status)
+                && self
+                    .store
+                    .message_exists_by_external_ref(
+                        MessageSource::System,
+                        &open_acs_pr_external_ref(&item.id, pr_num),
+                    )
+                    .await?
+            {
+                continue;
+            }
+            missing_open.push((pr_num, item.clone()));
+        }
+        missing_open.sort_by_key(|(pr_num, _)| *pr_num);
+        Ok(missing_open)
+    }
+
+    async fn resolve_closed_pr_lifecycle(
+        &self,
+        project_slug: &str,
+        repo: &str,
+        pr_num: u64,
+        merged_by_num: &BTreeMap<u64, GhPrLifecycle>,
+    ) -> (Option<ItemStatus>, Option<String>) {
+        if let Some(merged) = merged_by_num.get(&pr_num).filter(|m| m.is_merged()) {
+            return (
+                Some(ItemStatus::Merged),
+                non_empty(&merged.head_ref_oid).map(str::to_string),
+            );
+        }
+        match self.fetch_pr_lifecycle(repo, pr_num).await {
+            Ok(info) => {
+                let status = if info.is_merged() {
+                    Some(ItemStatus::Merged)
+                } else if info.is_closed_unmerged() {
+                    Some(ItemStatus::Closed)
+                } else {
+                    None
+                };
+                (status, non_empty(&info.head_ref_oid).map(str::to_string))
+            }
+            Err(err) => {
+                warn!(
+                    project_slug,
+                    repo,
+                    pr_number = pr_num,
+                    error = %err,
+                    "failed to check lifecycle state for PR absent from open list"
+                );
+                (None, None)
+            }
+        }
+    }
+
     async fn reconcile_closed_prs(
         &self,
         project_slug: &str,
@@ -1524,67 +2041,32 @@ impl GitHubBridge {
             })
             .await?;
 
-        let mut missing_open: Vec<(u64, WorkItem)> = existing_items
-            .into_iter()
-            .filter_map(|item| {
-                if matches!(item.status, ItemStatus::Merged | ItemStatus::Closed) {
-                    return None;
-                }
-                // A mirrored task stays open after its PR, so once it has left review there is
-                // nothing more to look up.
-                if item.external_readonly && !is_reviewing(item.status) {
-                    return None;
-                }
-                let pr_num = item.pr_number?;
-                (!open_pr_numbers.contains(&pr_num)).then_some((pr_num, item))
-            })
-            .collect();
-
+        let missing_open = self
+            .collect_missing_open_prs(&existing_items, open_pr_numbers)
+            .await?;
         if missing_open.is_empty() {
             return Ok(());
         }
-        missing_open.sort_by_key(|(pr_num, _)| *pr_num);
 
         let merged_by_num = self.fetch_recently_merged_prs(repo).await?;
 
         for (pr_num, item) in missing_open {
-            let (next_status, new_sha) =
-                if let Some(merged) = merged_by_num.get(&pr_num).filter(|m| m.is_merged()) {
-                    (
-                        Some(ItemStatus::Merged),
-                        non_empty(&merged.head_ref_oid).map(str::to_string),
-                    )
-                } else {
-                    match self.fetch_pr_lifecycle(repo, pr_num).await {
-                        Ok(info) => {
-                            let status = if info.is_merged() {
-                                Some(ItemStatus::Merged)
-                            } else if info.is_closed_unmerged() {
-                                Some(ItemStatus::Closed)
-                            } else {
-                                None
-                            };
-                            (status, non_empty(&info.head_ref_oid).map(str::to_string))
-                        }
-                        Err(err) => {
-                            warn!(
-                                project_slug,
-                                repo,
-                                pr_number = pr_num,
-                                error = %err,
-                                "failed to check lifecycle state for PR absent from open list"
-                            );
-                            (None, None)
-                        }
-                    }
-                };
-
+            let (next_status, new_sha) = self
+                .resolve_closed_pr_lifecycle(project_slug, repo, pr_num, &merged_by_num)
+                .await;
             let Some(status) = next_status else {
                 continue;
             };
 
+            let kept_open_for_acs = status == ItemStatus::Merged
+                && item.kind != ItemKind::Pr
+                && !item.external_readonly
+                && has_unchecked_acceptance_criteria(&item);
+            let has_open_blockers =
+                kept_open_for_acs && item_has_open_blockers(&item, &existing_items);
+
             let mut patch = UpdateItem {
-                status: status_after_pr(&item, status),
+                status: status_after_pr(&item, status, has_open_blockers),
                 from_github_sync: true,
                 ..Default::default()
             };
@@ -1597,10 +2079,29 @@ impl GitHubBridge {
                 patch.has_conflicts = Some(false);
             }
 
-            let updated = self.store.update_item(&item.id, patch).await?;
+            let did_update = has_update(&patch);
+            let updated = if did_update {
+                self.store.update_item(&item.id, patch).await?
+            } else {
+                item
+            };
             match status {
                 ItemStatus::Merged => {
-                    report.merged += 1;
+                    if kept_open_for_acs {
+                        if did_update {
+                            report.updated += 1;
+                            report.item_ids.push(updated.id.clone());
+                        }
+                        self.post_open_acs_remaining_note(
+                            &updated,
+                            &format!("PR #{pr_num} merged"),
+                            open_acs_pr_external_ref(&updated.id, pr_num),
+                        )
+                        .await?;
+                    } else {
+                        report.merged += 1;
+                        report.item_ids.push(updated.id.clone());
+                    }
                     self.close_referenced_tasks_on_merge(
                         project_slug,
                         pr_num,
@@ -1609,10 +2110,12 @@ impl GitHubBridge {
                     )
                     .await?;
                 }
-                ItemStatus::Closed => report.closed += 1,
+                ItemStatus::Closed => {
+                    report.closed += 1;
+                    report.item_ids.push(updated.id);
+                }
                 _ => {}
             }
-            report.item_ids.push(updated.id);
         }
 
         Ok(())
@@ -2024,12 +2527,17 @@ fn build_pr_create_input(
         head_sha: non_empty(&pr.head_ref_oid).map(str::to_string),
         checks_status,
         is_draft: pr.is_draft,
+        // Fail closed: treat any PR without explicit `isCrossRepository == false` as a fork.
+        is_fork: pr.is_cross_repository != Some(false),
         parent_id: None,
         blocked_by: Vec::new(),
         acceptance_criteria: Vec::new(),
         external_readonly: false,
         milestone_id: None,
         from_github_sync: true,
+        // Fork PRs (`isCrossRepository != Some(false)`) must never trigger CI autopilot wakeups
+        // or `WorktreeEdit` agent turns.
+        allow_checks_event: pr.is_cross_repository == Some(false),
     }
 }
 
@@ -2040,12 +2548,60 @@ const fn is_reviewing(status: ItemStatus) -> bool {
     )
 }
 
+fn open_acs_pr_external_ref(item_id: &str, pr_number: u64) -> String {
+    format!("{AC_OPEN_ON_MERGE_EXTERNAL_REF_PREFIX}{item_id}:pr:{pr_number}")
+}
+
+fn item_has_open_blockers(item: &WorkItem, project_items: &[WorkItem]) -> bool {
+    item.blocked_by.iter().any(|bid| {
+        project_items
+            .iter()
+            .find(|it| it.id == *bid)
+            .is_some_and(|b| !matches!(b.status, ItemStatus::Merged | ItemStatus::Closed))
+    })
+}
+
+/// Computes the open status for a non-PR task that still has unchecked acceptance criteria when
+/// its PR (or a referencing PR) merges. Checks open blockers before claim state so a claimed
+/// `Blocked` task with open blockers stays `Blocked`, and moves unclaimed reviewing statuses back
+/// to `Ready`.
+fn status_for_open_acs_after_merge(item: &WorkItem, has_open_blockers: bool) -> Option<ItemStatus> {
+    let is_claimed = item
+        .assignee_id
+        .as_deref()
+        .is_some_and(|a| !a.trim().is_empty());
+    let desired = if has_open_blockers {
+        if item.status == ItemStatus::Blocked || is_reviewing(item.status) {
+            ItemStatus::Blocked
+        } else {
+            item.status
+        }
+    } else if is_claimed {
+        ItemStatus::InProgress
+    } else if item.status == ItemStatus::Blocked || is_reviewing(item.status) {
+        ItemStatus::Ready
+    } else {
+        item.status
+    };
+    (item.status != desired).then_some(desired)
+}
+
 /// The status change, if any, for the item tracking a PR that ended as `finished` (merged or
 /// closed). A mirrored task is only done once its file says so, so its PR just takes it out of
-/// review. Finishing it here would make this sync and the task sync undo each other forever.
-fn status_after_pr(item: &WorkItem, finished: ItemStatus) -> Option<ItemStatus> {
+/// review. A native non-PR task with unchecked acceptance criteria stays open on merge.
+fn status_after_pr(
+    item: &WorkItem,
+    finished: ItemStatus,
+    has_open_blockers: bool,
+) -> Option<ItemStatus> {
     if item.external_readonly {
         return is_reviewing(item.status).then_some(ItemStatus::InProgress);
+    }
+    if finished == ItemStatus::Merged
+        && item.kind != ItemKind::Pr
+        && has_unchecked_acceptance_criteria(item)
+    {
+        return status_for_open_acs_after_merge(item, has_open_blockers);
     }
     (item.status != finished).then_some(finished)
 }
@@ -2074,6 +2630,7 @@ fn build_pr_update_patch(
     existing: &WorkItem,
     pr: &GhPullRequest,
     checks_status: Option<String>,
+    has_open_blockers: bool,
 ) -> (UpdateItem, bool) {
     let new_sha = non_empty(&pr.head_ref_oid);
     let sha_changed = match (existing.head_sha.as_deref(), new_sha) {
@@ -2083,6 +2640,9 @@ fn build_pr_update_patch(
     };
 
     let mut patch = conflicts_patch(existing, pr);
+    // Fork PRs (`isCrossRepository != Some(false)`) must never emit `PrChecksChanged` or trigger
+    // `autopilot-work:` agent turns.
+    patch.allow_checks_event = pr.is_cross_repository == Some(false);
     // A mirrored task's title comes from its file, and its description isn't the PR's either.
     if !existing.external_readonly {
         // The store masks credentials, so compare with what it would keep.
@@ -2114,13 +2674,17 @@ fn build_pr_update_patch(
     if existing.is_draft != pr.is_draft {
         patch.is_draft = Some(pr.is_draft);
     }
+    let is_fork = pr.is_cross_repository != Some(false);
+    if existing.is_fork != is_fork {
+        patch.is_fork = Some(is_fork);
+    }
 
     if pr.is_merged() {
-        patch.status = status_after_pr(existing, ItemStatus::Merged);
+        patch.status = status_after_pr(existing, ItemStatus::Merged, has_open_blockers);
         return (patch, false);
     }
     if pr.is_closed_unmerged() {
-        patch.status = status_after_pr(existing, ItemStatus::Closed);
+        patch.status = status_after_pr(existing, ItemStatus::Closed, has_open_blockers);
         return (patch, false);
     }
 
@@ -2144,6 +2708,10 @@ fn build_pr_update_patch(
     }
 
     (patch, reopened)
+}
+
+fn defang_mentions(text: &str) -> String {
+    text.replace('@', "@\u{200B}")
 }
 
 fn non_empty(value: &str) -> Option<&str> {
@@ -2203,6 +2771,7 @@ fn has_update(patch: &UpdateItem) -> bool {
         || patch.head_sha.is_some()
         || patch.checks_status.is_some()
         || patch.is_draft.is_some()
+        || patch.is_fork.is_some()
         || patch.has_conflicts.is_some()
         || patch.parent_id.is_some()
         || patch.clear_parent

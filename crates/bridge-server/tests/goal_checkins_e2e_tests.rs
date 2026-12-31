@@ -101,15 +101,15 @@ impl GoalTestServer {
                 repo: None,
                 last_sync_at: None,
                 error: None,
+                main_checks: None,
             },
             DiscordBridgeStatus::default(),
         );
-        let hooks = Arc::new(GitHubBridgeHooks::new(
-            Arc::clone(&store),
-            gh_bridge,
-            None,
-            bridges.clone(),
-        ));
+        let build_leases = Arc::new(bridge_server::BuildLeaseService::new_for_test(8, 15.0, 0.0));
+        let hooks = Arc::new(
+            GitHubBridgeHooks::new(Arc::clone(&store), gh_bridge, None, bridges.clone())
+                .with_build_leases(Arc::clone(&build_leases)),
+        );
         let (shutdown_tx, shutdown_rx) = watch::channel(false);
         let listener = TcpListener::bind("127.0.0.1:0").await?;
         let base_url = format!("http://{}", listener.local_addr()?);
@@ -119,7 +119,8 @@ impl GoalTestServer {
             AuthConfig::fail_closed(),
             bridges,
             base_url.clone(),
-        );
+        )
+        .with_build_leases(build_leases);
         let worker_state = state.clone();
         let worker_handle = tokio::spawn(async move {
             run_goal_checkin_worker(worker_state, shutdown_rx).await;
@@ -347,12 +348,14 @@ async fn checkin_measures_default_branch_ignores_side_branch_and_stops_when_met(
             head_sha: None,
             checks_status: None,
             is_draft: false,
+            is_fork: false,
             parent_id: None,
             blocked_by: Vec::new(),
             acceptance_criteria: Vec::new(),
             external_readonly: false,
             milestone_id: None,
             from_github_sync: false,
+            allow_checks_event: false,
         })
         .await?;
     let active_item = srv
@@ -373,12 +376,14 @@ async fn checkin_measures_default_branch_ignores_side_branch_and_stops_when_met(
             head_sha: None,
             checks_status: None,
             is_draft: false,
+            is_fork: false,
             parent_id: None,
             blocked_by: Vec::new(),
             acceptance_criteria: Vec::new(),
             external_readonly: false,
             milestone_id: None,
             from_github_sync: false,
+            allow_checks_event: false,
         })
         .await?;
     for id in [&blocked_item.id, &active_item.id] {
@@ -434,6 +439,7 @@ async fn checkin_measures_default_branch_ignores_side_branch_and_stops_when_met(
             before: None,
             mention: None,
             limit: Some(20),
+            exclude_subagent_channels: false,
         })
         .await?;
     assert_eq!(msgs.len(), 1);
@@ -507,6 +513,7 @@ async fn checkin_measures_default_branch_ignores_side_branch_and_stops_when_met(
             before: None,
             mention: None,
             limit: Some(20),
+            exclude_subagent_channels: false,
         })
         .await?;
     let r3_msg = msgs_after
@@ -676,12 +683,14 @@ async fn budget_exhaustion_stops_goal_counting_only_today_non_retired_goal_turns
             head_sha: None,
             checks_status: None,
             is_draft: false,
+            is_fork: false,
             parent_id: None,
             blocked_by: Vec::new(),
             acceptance_criteria: Vec::new(),
             external_readonly: false,
             milestone_id: None,
             from_github_sync: false,
+            allow_checks_event: false,
         })
         .await?;
     let goal = srv
@@ -867,12 +876,14 @@ async fn on_merge_checkin_respects_pause_and_unparseable_metric_does_not_stall()
             head_sha: Some("a".repeat(40)),
             checks_status: None,
             is_draft: false,
+            is_fork: false,
             parent_id: None,
             blocked_by: Vec::new(),
             acceptance_criteria: Vec::new(),
             external_readonly: false,
             milestone_id: None,
             from_github_sync: false,
+            allow_checks_event: false,
         })
         .await?;
     srv.store
@@ -938,12 +949,14 @@ async fn on_merge_checkin_respects_pause_and_unparseable_metric_does_not_stall()
             head_sha: Some("b".repeat(40)),
             checks_status: None,
             is_draft: false,
+            is_fork: false,
             parent_id: None,
             blocked_by: Vec::new(),
             acceptance_criteria: Vec::new(),
             external_readonly: false,
             milestone_id: None,
             from_github_sync: false,
+            allow_checks_event: false,
         })
         .await?;
     srv.store
@@ -1028,12 +1041,14 @@ async fn mk_item(srv: &GoalTestServer, goal_id: &str, kind: ItemKind, pr: u64) -
             head_sha: Some(format!("{pr:040}")),
             checks_status: None,
             is_draft: false,
+            is_fork: false,
             parent_id: None,
             blocked_by: Vec::new(),
             acceptance_criteria: Vec::new(),
             external_readonly: false,
             milestone_id: None,
             from_github_sync: false,
+            allow_checks_event: false,
         })
         .await?;
     srv.store
@@ -1242,12 +1257,14 @@ async fn daily_turn_budget_counts_pr_review_turns_and_child_items() -> Result<()
             head_sha: Some(format!("{:040}", 43)),
             checks_status: None,
             is_draft: false,
+            is_fork: false,
             parent_id: Some(parent_id),
             blocked_by: Vec::new(),
             acceptance_criteria: Vec::new(),
             external_readonly: false,
             milestone_id: None,
             from_github_sync: false,
+            allow_checks_event: false,
         })
         .await?;
 

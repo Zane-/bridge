@@ -163,6 +163,7 @@ fn push_classification_respects_all_preferences_and_deduplicates() {
         pr_number: Some(3),
         pr_url: None,
         is_draft: false,
+        is_fork: false,
         has_conflicts: None,
         branch: Some("neon/inline-mentions".to_string()),
         head_sha: Some("abc1234".to_string()),

@@ -480,12 +480,14 @@ async fn link_or_seed_pr_item(
             head_sha: (!pr.head_sha.is_empty()).then(|| pr.head_sha.clone()),
             checks_status: None,
             is_draft: pr.is_draft,
+            is_fork: false,
             parent_id: seed_parent_id,
             blocked_by: Vec::new(),
             acceptance_criteria: Vec::new(),
             external_readonly: false,
             milestone_id: None,
             from_github_sync: false,
+            allow_checks_event: false,
         })
         .await?;
     Ok(true)

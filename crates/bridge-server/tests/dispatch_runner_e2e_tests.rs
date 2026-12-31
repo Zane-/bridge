@@ -1741,12 +1741,14 @@ async fn an_owner_message_releases_a_turn_held_on_a_spent_goal_budget() -> Resul
             head_sha: None,
             checks_status: None,
             is_draft: false,
+            is_fork: false,
             parent_id: None,
             blocked_by: Vec::new(),
             acceptance_criteria: Vec::new(),
             external_readonly: false,
             milestone_id: None,
             from_github_sync: false,
+            allow_checks_event: false,
         })
         .await?;
     let goal = server
@@ -2206,6 +2208,7 @@ async fn non_held_turn_resolves_detected_swift_toolchain_extra_commands_and_auto
             lead_agent: None,
             toolchains: None,
             allowed_commands: Vec::new(),
+            build_priority: None,
         },
     );
     for agent in &mut cfg.agents {
@@ -2222,7 +2225,8 @@ async fn non_held_turn_resolves_detected_swift_toolchain_extra_commands_and_auto
     let mut agent_tokens = BTreeMap::new();
     agent_tokens.insert("opus-mac".to_string(), opus_tok);
     let runner =
-        DispatcherRunner::with_tokens_and_drivers(cfg, &admin_tok, &agent_tokens, &drivers, false)?;
+        DispatcherRunner::with_tokens_and_drivers(cfg, &admin_tok, &agent_tokens, &drivers, false)?
+            .with_worktree_root(tmp.join("worktrees"));
 
     server
         .store

@@ -16,11 +16,14 @@ import {
   type BridgeFilterSection,
 } from '@/components/bridge-filter-dropdown';
 import { BridgeRefreshScrollView } from '@/components/bridge-refresh-scroll-view';
+import { BuildPoolCard } from '@/components/build-pool-card';
 import { ConflictRadarCard } from '@/components/conflict-radar-card';
+import { DefaultBranchCiBanner } from '@/components/default-branch-ci-banner';
 import { Icon, type IconName } from '@/components/icon';
 import { isRunActive, LiveRunCard } from '@/components/live-run-card';
 import { RelativeTime } from '@/components/relative-time';
 import { ReviewMarksRow } from '@/components/review-marks-row';
+import { SubagentsStrip } from '@/components/subagents-strip';
 import {
   buildItemStatusMap,
   classifyModel,
@@ -31,6 +34,7 @@ import {
   PRIORITY_ORDER,
   shortSha,
 } from '@/lib/format';
+import { findSubagentForScope, resolveAgentDisplayName } from '@/lib/run-lifecycle';
 import { useBridgeStore } from '@/state/bridge-store';
 import { DESKTOP_BREAKPOINT, MIN_TOUCH_TARGET, radius, spacing, typography, useAppTheme } from '@/theme';
 import type {
@@ -71,6 +75,7 @@ function formatScopeLabel(scopeKey: string): string {
   if (scopeKey.startsWith('channel:')) return `#${scopeKey.slice(8)}`;
   if (scopeKey.startsWith('thread:')) return `Thread ${scopeKey.slice(7, 15)}`;
   if (scopeKey.startsWith('item:')) return `Item ${scopeKey.slice(5, 13)}`;
+  if (scopeKey.startsWith('subagent:')) return 'Subagent';
   return scopeKey;
 }
 
@@ -129,6 +134,7 @@ export function NowScreen() {
   const router = useRouter();
   const {
     agents,
+    humanMembersById,
     approvals,
     pendingApprovals: allPendingApprovals,
     caller,
@@ -139,15 +145,19 @@ export function NowScreen() {
     dispatchControl,
     sessionRoutes,
     activeRuns,
+    subagents,
     listRuns,
     agentTelemetry,
     refreshAgentTelemetry,
+    refreshBuildLeases,
+    refreshSubagents,
     setDispatchPaused,
     resetSessionRoute,
     loading,
     lastSyncedAt,
     refreshAll,
     activeProject,
+    bridges,
     copyText,
     showToast,
   } = useBridgeStore();
@@ -165,22 +175,28 @@ export function NowScreen() {
       project: activeProject?.slug,
       limit: 40,
     }).catch(() => {});
-  }, [activeProject?.slug, listRuns]);
+    void refreshBuildLeases();
+    void refreshSubagents({ project: activeProject?.slug });
+  }, [activeProject?.slug, listRuns, refreshBuildLeases, refreshSubagents]);
 
-  // Refresh server-derived telemetry every 30s so silent agents decay visibly even with zero new SSE traffic.
+  // Refresh server-derived telemetry, host load, and subagents every 30s even with zero new SSE traffic.
   useEffect(() => {
     const timer = setInterval(() => {
       void refreshAgentTelemetry();
+      void refreshBuildLeases();
+      void refreshSubagents({ project: activeProject?.slug });
     }, 30_000);
     return () => clearInterval(timer);
-  }, [refreshAgentTelemetry]);
+  }, [activeProject?.slug, refreshAgentTelemetry, refreshBuildLeases, refreshSubagents]);
 
   const handleRefresh = useCallback(async () => {
     await Promise.all([
       refreshAll(),
       listRuns({ project: activeProject?.slug, limit: 40 }).catch(() => {}),
+      refreshBuildLeases(),
+      refreshSubagents({ project: activeProject?.slug }),
     ]);
-  }, [activeProject?.slug, listRuns, refreshAll]);
+  }, [activeProject?.slug, listRuns, refreshAll, refreshBuildLeases, refreshSubagents]);
 
   const projectSessions = useMemo(() => {
     return activeRuns.filter(
@@ -383,6 +399,18 @@ export function NowScreen() {
       const tid = route.scope_key.slice(7);
       const found = threads.find((t) => t.id === tid);
       if (found) return found.title;
+    }
+    if (route.scope_key.startsWith('subagent:')) {
+      const matched = findSubagentForScope(route.scope_key, subagents);
+      if (matched) {
+        const parentDisplay = resolveAgentDisplayName(
+          matched.parent_agent_id,
+          agents,
+          humanMembersById,
+        );
+        return `Subagent · from ${parentDisplay}`;
+      }
+      return 'Subagent';
     }
     return formatScopeLabel(route.scope_key);
   };
@@ -593,6 +621,8 @@ export function NowScreen() {
           alignSelf: 'center',
         }}
       >
+        <DefaultBranchCiBanner checks={bridges.github.main_checks} onCopySha={copyText} />
+
         {activeTab === 'needs_you' ? (
           <>
             {/* Hero Answer: Does anything need you? */}
@@ -1190,8 +1220,14 @@ export function NowScreen() {
               )}
             </View>
 
+            {/* Live Build Pool & Host Load Card */}
+            <BuildPoolCard />
+
             {/* File-Overlap Radar for active sessions */}
             <ConflictRadarCard activeRuns={inProgressSessions} />
+
+            {/* Cross-Model Subagents Strip (zero clutter when none exist) */}
+            <SubagentsStrip />
 
             {/* Agent Sessions List with Unified Status Dropdown */}
             <View style={{ gap: spacing.sm }}>

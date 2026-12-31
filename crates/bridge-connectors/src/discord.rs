@@ -12,6 +12,7 @@ use std::time::Duration;
 
 use bridge_core::{
     BridgeError, BridgeResult, BridgeStore, HubEvent, MessageSource, SENDTO_EXTERNAL_REF_PREFIX,
+    SUBAGENT_CHANNEL_PREFIX,
 };
 use reqwest::Client;
 use serde::{Deserialize, Serialize};
@@ -192,6 +193,7 @@ impl DiscordBridge {
         match event {
             HubEvent::MessagePosted(msg) => {
                 if msg.source == MessageSource::Discord
+                    || msg.channel.starts_with(SUBAGENT_CHANNEL_PREFIX)
                     || msg
                         .external_ref
                         .as_deref()
@@ -309,7 +311,11 @@ impl DiscordBridge {
             | HubEvent::DispatchControlUpdated(_)
             | HubEvent::UserProfileUpdated(_)
             | HubEvent::ProjectUpdated(_)
-            | HubEvent::CallUpdated(_) => Ok(None),
+            | HubEvent::CallUpdated(_)
+            | HubEvent::ProposalUpdated(_)
+            | HubEvent::BuildLeasesUpdated(_)
+            | HubEvent::SubagentUpdated(_)
+            | HubEvent::PrChecksChanged { .. } => Ok(None),
         }
     }
 

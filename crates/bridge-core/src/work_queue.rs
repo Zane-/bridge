@@ -7,6 +7,15 @@ use serde::{Deserialize, Serialize};
 /// post it, because it can start an edit session.
 pub const WORK_QUEUE_EXTERNAL_REF_PREFIX: &str = "work-queue:";
 
+/// Prefix for synthetic `work_queue_handouts.shift_id` values created by milestone `auto_drive`.
+pub const MILESTONE_AUTO_DRIVE_SHIFT_PREFIX: &str = "milestone:";
+
+/// Returns the canonical `work_queue_handouts.shift_id` for an `auto_drive` milestone.
+#[must_use]
+pub fn milestone_auto_drive_shift_id(milestone_id: &str) -> String {
+    format!("{MILESTONE_AUTO_DRIVE_SHIFT_PREFIX}{}", milestone_id.trim())
+}
+
 /// The time during which the hub hands out tasks for one project.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct WorkQueueShift {
@@ -85,13 +94,17 @@ pub struct WorkQueueHandout {
 }
 
 /// A request to hand one ready task to one agent.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct HandOutTask {
     pub shift_id: String,
     pub item_id: String,
     pub agent_id: String,
     /// How long the agent holds the claim unless it renews it.
     pub lease_secs: u64,
+    /// When `true`, allows handing out a task without an active project shift, provided the task
+    /// belongs to an `Active` milestone with `auto_drive = true` in the same project.
+    #[serde(default)]
+    pub allow_milestone_auto_drive: bool,
 }
 
 /// A request to end an open handout.

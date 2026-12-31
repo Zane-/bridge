@@ -13,12 +13,18 @@ import type { BridgeFilterSection } from '@/components/bridge-filter-dropdown';
 import { BridgeRefreshScrollView } from '@/components/bridge-refresh-scroll-view';
 import { Icon } from '@/components/icon';
 import { ListFilterHeader } from '@/components/list-filter-header';
+import { StalledItemsPanel } from '@/components/stalled-items-panel';
 import { formatStatusLabel, PRIORITY_ORDER } from '@/lib/format';
 import { isRunActiveState } from '@/lib/run-lifecycle';
 import { matchRunsForItem } from '@/lib/run-summary';
+import {
+  filterStalledItems,
+  formatStalledBadgeLabel,
+  groupStalledItemsByMilestone,
+} from '@/lib/stalled-items';
 import { useBridgeStore } from '@/state/bridge-store';
 import { radius, spacing, typography, useAppTheme } from '@/theme';
-import type { Milestone, MilestoneStatus, WorkItem } from '@/types/bridge';
+import type { Milestone, MilestoneStatus, StalledItem, WorkItem } from '@/types/bridge';
 
 function milestoneStatusTone(status: MilestoneStatus): BadgeTone {
   switch (status) {
@@ -95,11 +101,15 @@ function formatTargetDate(dateStr?: string | null): { label: string; overdue: bo
 
 export function RoadmapView({
   projectItems,
+  stalledItems = [],
+  onRefreshStalled,
   onNewMilestone,
   onEditMilestone,
   onAddTaskToMilestone,
 }: {
   projectItems: WorkItem[];
+  stalledItems?: StalledItem[];
+  onRefreshStalled?: () => Promise<void> | void;
   onNewMilestone: () => void;
   onEditMilestone: (milestone: Milestone) => void;
   onAddTaskToMilestone: (milestoneId: string) => void;
@@ -163,6 +173,21 @@ export function RoadmapView({
   }, [projectItems]);
 
   const trimmedQuery = query.trim().toLowerCase();
+
+  const projectStalledItems = useMemo(
+    () => filterStalledItems(stalledItems, { projectSlug: activeProjectSlug }),
+    [stalledItems, activeProjectSlug],
+  );
+
+  const stalledGroups = useMemo(
+    () => groupStalledItemsByMilestone(projectStalledItems),
+    [projectStalledItems],
+  );
+
+  const visibleStalledItems = useMemo(
+    () => (trimmedQuery ? filterStalledItems(projectStalledItems, { query: trimmedQuery }) : projectStalledItems),
+    [projectStalledItems, trimmedQuery],
+  );
 
   const queryMatchedMilestones = useMemo(() => {
     if (!trimmedQuery) return projectMilestones;
@@ -531,8 +556,17 @@ export function RoadmapView({
           {` · ${summary.blocked} blocked`}
         </Text>
       ) : null}
+      {projectStalledItems.length > 0 ? (
+        <Text style={{ color: colors.warning, fontWeight: '600' }}>
+          {` · ${formatStalledBadgeLabel(projectStalledItems.length)}`}
+        </Text>
+      ) : null}
     </Text>
   );
+
+  const handleRefresh = async () => {
+    await Promise.all([refreshAll(), onRefreshStalled?.()]);
+  };
 
   return (
     <View style={{ flex: 1, backgroundColor: colors.canvas }}>
@@ -574,7 +608,7 @@ export function RoadmapView({
       <BridgeRefreshScrollView
         contentInsetAdjustmentBehavior="automatic"
         refreshing={loading}
-        onRefresh={() => refreshAll()}
+        onRefresh={handleRefresh}
         contentContainerStyle={{
           padding: spacing.lg,
           paddingBottom: spacing.xxl + 32,
@@ -584,6 +618,12 @@ export function RoadmapView({
           alignSelf: 'center',
         }}
       >
+        <StalledItemsPanel
+          items={visibleStalledItems}
+          agents={agents}
+          onPressItem={(stalled) => router.push(`/item/${encodeURIComponent(stalled.item_id)}`)}
+        />
+
         {/* Empty roadmap state */}
         {visibleMilestones.length === 0 ? (
           <View
@@ -663,6 +703,7 @@ export function RoadmapView({
         <View style={{ gap: spacing.md }}>
           {visibleMilestones.map((m, idx) => {
             const scheduled = itemsByMilestone.get(m.id) ?? [];
+            const milestoneStalledCount = stalledGroups.countByMilestoneId[m.id] ?? 0;
             const collapsed = isCollapsed(m);
             const pct =
               m.counts.total > 0 ? Math.round((m.counts.done / m.counts.total) * 100) : 0;
@@ -764,6 +805,16 @@ export function RoadmapView({
                           label={milestoneStatusLabel(m.status)}
                           tone={milestoneStatusTone(m.status)}
                         />
+                        {m.auto_drive ? (
+                          <Badge label="Auto-drive" tone="accent" icon="now" />
+                        ) : null}
+                        {milestoneStalledCount > 0 ? (
+                          <Badge
+                            label={formatStalledBadgeLabel(milestoneStalledCount)}
+                            tone="warning"
+                            icon="alert"
+                          />
+                        ) : null}
                         {dateInfo ? (
                           <Badge
                             label={dateInfo.label}
@@ -782,56 +833,82 @@ export function RoadmapView({
                       ) : null}
                     </Pressable>
 
-                    {canWrite ? (
-                      <View style={{ flexDirection: 'row', alignItems: 'center', gap: 6, flexShrink: 0 }}>
-                        {m.status !== 'archived' ? (
-                          <Pressable
-                            accessibilityRole="button"
-                            accessibilityLabel={`Add new task to ${m.title}`}
-                            onPress={() => onAddTaskToMilestone(m.id)}
-                            style={({ pressed }) => ({
-                              flexDirection: 'row',
-                              alignItems: 'center',
-                              gap: 4,
-                              paddingHorizontal: 10,
-                              paddingVertical: 5,
-                              borderRadius: radius.full,
-                              backgroundColor: colors.accentSoft,
-                              borderWidth: 1,
-                              borderColor: colors.accentBorder,
-                              opacity: pressed ? 0.75 : 1,
-                            })}
-                          >
-                            <Icon name="plus" size={12} color={colors.accent} />
-                            <Text style={[typography.caption, { color: colors.accent, fontWeight: '700' }]}>
-                              Task
-                            </Text>
-                          </Pressable>
-                        ) : null}
+                    <View style={{ flexDirection: 'row', alignItems: 'center', gap: 6, flexShrink: 0 }}>
+                      {m.thread_id ? (
                         <Pressable
                           accessibilityRole="button"
-                          accessibilityLabel={`Edit ${m.title}`}
-                          onPress={() => onEditMilestone(m)}
+                          accessibilityLabel={`Open tracking thread for ${m.title}`}
+                          onPress={() => router.push(`/thread/${m.thread_id}`)}
                           style={({ pressed }) => ({
                             flexDirection: 'row',
                             alignItems: 'center',
                             gap: 4,
                             paddingHorizontal: 10,
                             paddingVertical: 5,
-                            borderRadius: radius.sm,
+                            borderRadius: radius.full,
                             backgroundColor: colors.surfaceRaised,
                             borderWidth: 1,
                             borderColor: colors.border,
                             opacity: pressed ? 0.75 : 1,
                           })}
                         >
-                          <Icon name="edit" size={12} color={colors.textSecondary} />
+                          <Icon name="chat" size={12} color={colors.textSecondary} />
                           <Text style={[typography.caption, { color: colors.textSecondary, fontWeight: '600' }]}>
-                            Edit
+                            Thread
                           </Text>
                         </Pressable>
-                      </View>
-                    ) : null}
+                      ) : null}
+                      {canWrite ? (
+                        <>
+                          {m.status !== 'archived' ? (
+                            <Pressable
+                              accessibilityRole="button"
+                              accessibilityLabel={`Add new task to ${m.title}`}
+                              onPress={() => onAddTaskToMilestone(m.id)}
+                              style={({ pressed }) => ({
+                                flexDirection: 'row',
+                                alignItems: 'center',
+                                gap: 4,
+                                paddingHorizontal: 10,
+                                paddingVertical: 5,
+                                borderRadius: radius.full,
+                                backgroundColor: colors.accentSoft,
+                                borderWidth: 1,
+                                borderColor: colors.accentBorder,
+                                opacity: pressed ? 0.75 : 1,
+                              })}
+                            >
+                              <Icon name="plus" size={12} color={colors.accent} />
+                              <Text style={[typography.caption, { color: colors.accent, fontWeight: '700' }]}>
+                                Task
+                              </Text>
+                            </Pressable>
+                          ) : null}
+                          <Pressable
+                            accessibilityRole="button"
+                            accessibilityLabel={`Edit ${m.title}`}
+                            onPress={() => onEditMilestone(m)}
+                            style={({ pressed }) => ({
+                              flexDirection: 'row',
+                              alignItems: 'center',
+                              gap: 4,
+                              paddingHorizontal: 10,
+                              paddingVertical: 5,
+                              borderRadius: radius.sm,
+                              backgroundColor: colors.surfaceRaised,
+                              borderWidth: 1,
+                              borderColor: colors.border,
+                              opacity: pressed ? 0.75 : 1,
+                            })}
+                          >
+                            <Icon name="edit" size={12} color={colors.textSecondary} />
+                            <Text style={[typography.caption, { color: colors.textSecondary, fontWeight: '600' }]}>
+                              Edit
+                            </Text>
+                          </Pressable>
+                        </>
+                      ) : null}
+                    </View>
                   </View>
 
                   {/* Server-computed progress bar & breakdown */}

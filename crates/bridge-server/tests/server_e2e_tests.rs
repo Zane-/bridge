@@ -490,7 +490,7 @@ async fn mcp_initialize_tools_project_thread_and_wait_wakeup() {
         .json()
         .await
         .unwrap();
-    assert_eq!(tools_json["result"]["tools"].as_array().unwrap().len(), 49);
+    assert_eq!(tools_json["result"]["tools"].as_array().unwrap().len(), 61);
 
     let proj = srv
         .mcp_tool_call(
@@ -1895,4 +1895,224 @@ async fn tool_command_approval_cards_apply_to_project_settings_and_stay_one_time
         .collect();
     assert!(toolchains.contains(&"swift_ios"), "{toolchains:?}");
     assert_eq!(ios_row["allowed_commands"], json!(["just"]));
+}
+
+#[tokio::test]
+async fn creating_milestones_and_goals_auto_creates_categorized_tracking_threads() {
+    let srv = TestServer::spawn(AuthConfig::fail_closed(), vec![])
+        .await
+        .unwrap();
+    let (_, admin_tok) = srv.mint_token("zane", AgentRole::Admin).await.unwrap();
+
+    srv.post_expect_json(
+        "/api/projects",
+        Some(&admin_tok),
+        json!({ "slug": "demo", "name": "Demo" }),
+        StatusCode::OK,
+    )
+    .await
+    .unwrap();
+
+    let ms = srv
+        .post_expect_json(
+            "/api/projects/demo/milestones",
+            Some(&admin_tok),
+            json!({
+                "title": "Release 2.0",
+                "description": "Major roadmap milestone",
+                "status": "active",
+                "target_date": "2027-02-01"
+            }),
+            StatusCode::CREATED,
+        )
+        .await
+        .unwrap();
+    let ms_tid = ms["thread_id"]
+        .as_str()
+        .expect("milestone auto-created thread_id");
+    let ms_thread = srv
+        .get_json(&format!("/api/threads/{ms_tid}"), Some(&admin_tok))
+        .await
+        .unwrap();
+    assert_eq!(ms_thread["thread"]["category"], "milestones");
+    assert_eq!(ms_thread["thread"]["title"], "Release 2.0");
+
+    let goal = srv
+        .post_expect_json(
+            "/api/projects/demo/goals",
+            Some(&admin_tok),
+            json!({
+                "title": "10x Faster Builds",
+                "statement": "Cut full workspace compile time by 10x",
+                "kind": "numeric",
+                "metric_name": "build_secs",
+                "metric_unit": "s",
+                "direction": "lower",
+                "baseline_value": 100.0,
+                "target_value": 10.0
+            }),
+            StatusCode::CREATED,
+        )
+        .await
+        .unwrap();
+    let goal_tid = goal["thread_id"]
+        .as_str()
+        .expect("goal auto-created thread_id");
+    let goal_thread = srv
+        .get_json(&format!("/api/threads/{goal_tid}"), Some(&admin_tok))
+        .await
+        .unwrap();
+    assert_eq!(goal_thread["thread"]["category"], "goals");
+    assert_eq!(goal_thread["thread"]["title"], "10x Faster Builds");
+}
+
+#[tokio::test]
+async fn reconcile_stale_merge_approvals_cancels_merged_prs_and_keeps_open_ones() {
+    let srv = TestServer::spawn(AuthConfig::fail_closed(), vec![])
+        .await
+        .unwrap();
+    let (_, admin_tok) = srv.mint_token("zane", AgentRole::Admin).await.unwrap();
+    let (_, agent_tok) = srv
+        .mint_token("worker-bot", AgentRole::Agent)
+        .await
+        .unwrap();
+
+    srv.post_expect_json(
+        "/api/projects",
+        Some(&admin_tok),
+        json!({ "slug": "demo", "name": "Demo" }),
+        StatusCode::OK,
+    )
+    .await
+    .unwrap();
+
+    let merged_item = srv
+        .store
+        .create_item(bridge_core::CreateItem {
+            project_slug: "demo".into(),
+            external_id: None,
+            title: "PR #42".into(),
+            kind: bridge_core::ItemKind::Pr,
+            status: Some(bridge_core::ItemStatus::Merged),
+            priority: bridge_core::Priority::P2,
+            description: String::new(),
+            author_id: "worker-bot".into(),
+            author_model: None,
+            pr_number: Some(42),
+            pr_url: None,
+            branch: None,
+            head_sha: None,
+            checks_status: None,
+            is_draft: false,
+            is_fork: false,
+            parent_id: None,
+            blocked_by: vec![],
+            acceptance_criteria: vec![],
+            external_readonly: false,
+            milestone_id: None,
+            from_github_sync: true,
+            allow_checks_event: false,
+        })
+        .await
+        .unwrap();
+    assert_eq!(merged_item.status, bridge_core::ItemStatus::Merged);
+
+    let open_pr = json!({"project_slug": "demo", "title": "PR #43", "kind": "pr", "status": "in_review", "pr_number": 43});
+    srv.post_expect_json("/api/items", Some(&agent_tok), open_pr, StatusCode::CREATED)
+        .await
+        .unwrap();
+
+    let stale = srv
+        .post_expect_json(
+            "/api/approvals",
+            Some(&agent_tok),
+            json!({"project_slug": "demo", "channel": "reviews", "kind": "approval", "action_kind": "merge_pr", "title": "Merge PR #42", "target": "org/demo PR #42 @ aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", "details": "Ready"}),
+            StatusCode::OK,
+        )
+        .await
+        .unwrap();
+    let open = srv
+        .post_expect_json(
+            "/api/approvals",
+            Some(&agent_tok),
+            json!({"project_slug": "demo", "channel": "reviews", "kind": "approval", "action_kind": "merge_pr", "title": "Merge PR #43", "target": "org/demo PR #43 @ bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb", "details": "Ready"}),
+            StatusCode::OK,
+        )
+        .await
+        .unwrap();
+    let stale_id = stale["id"].as_str().unwrap();
+    let open_id = open["id"].as_str().unwrap();
+
+    let cancelled = srv
+        .store
+        .reconcile_stale_merge_approvals(Some("demo"))
+        .await
+        .unwrap();
+    assert_eq!(cancelled.len(), 1);
+    assert_eq!(cancelled[0].id, stale_id);
+    assert_eq!(cancelled[0].state, bridge_core::ApprovalState::Cancelled);
+    assert!(
+        cancelled[0]
+            .decision_note
+            .as_deref()
+            .unwrap_or("")
+            .contains("already merged")
+    );
+
+    let open_after = srv.store.get_approval(open_id).await.unwrap().unwrap();
+    assert_eq!(open_after.state, bridge_core::ApprovalState::Pending);
+}
+
+#[tokio::test]
+async fn bootstrap_always_includes_core_chat_channels_under_high_item_traffic() {
+    let srv = TestServer::spawn(AuthConfig::fail_closed(), vec![])
+        .await
+        .unwrap();
+    let (_, admin_tok) = srv.mint_token("zane", AgentRole::Admin).await.unwrap();
+
+    srv.post_expect_json(
+        "/api/projects",
+        Some(&admin_tok),
+        json!({ "slug": "demo", "name": "Demo" }),
+        StatusCode::OK,
+    )
+    .await
+    .unwrap();
+
+    // Post earlier #general messages, then flood #reviews with 70 newer messages (> 60 window).
+    for i in 0..3 {
+        srv.post_expect_json(
+            "/api/messages",
+            Some(&admin_tok),
+            json!({ "project_slug": "demo", "channel": "general", "body": format!("general hello {i}") }),
+            StatusCode::CREATED,
+        )
+        .await
+        .unwrap();
+    }
+    for i in 0..70 {
+        srv.post_expect_json(
+            "/api/messages",
+            Some(&admin_tok),
+            json!({ "project_slug": "demo", "channel": "reviews", "body": format!("review noise {i}") }),
+            StatusCode::CREATED,
+        )
+        .await
+        .unwrap();
+    }
+
+    let boot = srv
+        .get_json("/api/bootstrap?project=demo", Some(&admin_tok))
+        .await
+        .unwrap();
+    let msgs = boot["messages"].as_array().expect("bootstrap messages");
+    let general_msgs: Vec<&str> = msgs
+        .iter()
+        .filter(|m| m["channel"] == "general")
+        .filter_map(|m| m["body"].as_str())
+        .collect();
+    assert_eq!(
+        general_msgs,
+        vec!["general hello 0", "general hello 1", "general hello 2"]
+    );
 }

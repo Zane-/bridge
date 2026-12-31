@@ -1465,3 +1465,101 @@ async fn resuming_the_dispatcher_ends_a_usage_limit_hold_early() -> Result<()> {
     assert_eq!(runs[0].state, DispatchRunState::Succeeded);
     Ok(())
 }
+
+#[tokio::test]
+async fn a_second_worktree_turn_waits_for_the_first_to_release_its_lock() -> Result<()> {
+    use bridge_dispatch::try_acquire_worktree_lock;
+    use std::process::Command;
+
+    let rig = Rig::new(&[SUCCEED]).await?;
+    let init_git = |args: &[&str]| -> Result<()> {
+        let ok = Command::new("git")
+            .arg("-C")
+            .arg(&rig.dir)
+            .args(args)
+            .status()?
+            .success();
+        anyhow::ensure!(ok, "git {args:?} failed");
+        Ok(())
+    };
+    init_git(&["init", "-b", "main"])?;
+    init_git(&["config", "user.email", "test@example.com"])?;
+    init_git(&["config", "user.name", "Test"])?;
+    std::fs::write(rig.dir.join("README.md"), "# test\n")?;
+    init_git(&["add", "."])?;
+    init_git(&["commit", "-q", "-m", "init"])?;
+
+    let wt_root = rig.dir.join("worktrees");
+    let thread = rig
+        .server
+        .store
+        .create_thread(CreateThread {
+            project_slug: "penny".to_string(),
+            title: "Worktree lock check".to_string(),
+            body: "Check single-writer exclusion.".to_string(),
+            category: None,
+            author_id: "zane".to_string(),
+            author_model: None,
+            tags: vec![],
+            pinned: false,
+        })
+        .await?;
+    let scope = format!("thread:{}", thread.id);
+    let wt_loc = bridge_dispatch::resolve_worktree_location(&wt_root, "penny", AGENT, &scope);
+    let holder = try_acquire_worktree_lock(
+        &wt_root,
+        "penny",
+        AGENT,
+        &scope,
+        true,
+        Some("pid=999 worker=old-turn\n"),
+    )?
+    .expect("acquire initial worktree lock");
+
+    let call_log = rig.dir.join("wt-call-cwd");
+    let wt_cli = rig.dir.join("wt-fake-claude");
+    std::fs::write(
+        &wt_cli,
+        format!("#!/bin/sh\npwd > '{}'\n{}\n", call_log.display(), SUCCEED),
+    )?;
+    std::fs::set_permissions(&wt_cli, std::fs::Permissions::from_mode(0o755))?;
+
+    let mut config = rig.config();
+    config
+        .projects
+        .get_mut("penny")
+        .unwrap()
+        .allow_agent_worktree_edit = true;
+    config.agents[0].permission_profile = PermissionProfile::WorktreeEdit;
+    config.agents[0].binary = Some(wt_cli);
+    rig.post(&scope, "zane", AgentRole::Admin, "@opus-mac fix it")
+        .await?;
+
+    let live = Rig::start(rig.runner(config)?);
+    // While the previous writer still holds the OS lock, the new dispatcher must neither claim
+    // the route nor invoke the CLI or create the worktree.
+    tokio::time::sleep(Duration::from_millis(1500)).await;
+    assert!(
+        rig.runs().await?.is_empty(),
+        "must not claim route while worktree lock is held"
+    );
+    assert!(
+        !call_log.exists(),
+        "must not spawn CLI while worktree lock is held"
+    );
+    assert!(
+        !wt_loc.path.exists(),
+        "must not create worktree while lock is held"
+    );
+
+    // Once the previous writer releases the lock, the waiting turn proceeds promptly in the
+    // isolated worktree.
+    drop(holder);
+    let runs = rig.ended(1).await?;
+    live.stop().await?;
+    assert_eq!(runs[0].state, DispatchRunState::Succeeded);
+    let recorded_cwd = std::fs::canonicalize(std::fs::read_to_string(&call_log)?.trim())?;
+    let expected_cwd = std::fs::canonicalize(&wt_loc.path)?;
+    assert_eq!(recorded_cwd, expected_cwd);
+    Ok(())
+}

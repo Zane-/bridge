@@ -989,11 +989,14 @@ mod tests {
             toolchains: Vec::new(),
             extra_allowed_commands: Vec::new(),
             extra_args: Vec::new(),
-            shared_cargo_target_dir: None,
+            cargo_target_dir: None,
+            nice_level: None,
+            lease_env: None,
             hooks: TurnHooks {
                 cancel: None,
                 stdout_lines: None,
                 run_events: Some(ev_tx),
+                worktree_lock: None,
             },
         };
 

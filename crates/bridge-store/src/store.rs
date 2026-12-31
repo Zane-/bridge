@@ -4,32 +4,34 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 use async_trait::async_trait;
 use bridge_core::{
     AcquireLock, ActingSession, ActiveWaiter, AgentActivity, AgentDispatchSettings, AgentPresence,
     AgentRunStats, ApplyTaskExport, ApprovalFilter, ApprovalRequest, AttachmentMeta,
-    AttachmentStorageUsage, BridgeError, BridgeResult, BridgeStore, Call, CallLine, ChatSearchHit,
-    ChatSearchQuery, ClaimDispatch, ClaimDispatchOutcome, ClaimItem, CloseHandout,
+    AttachmentStorageUsage, BridgeError, BridgeResult, BridgeStore, Call, CallLine, CallProposal,
+    ChatSearchHit, ChatSearchQuery, ClaimDispatch, ClaimDispatchOutcome, ClaimItem, CloseHandout,
     CompleteDispatchRun, CreateApproval, CreateAttachment, CreateInvite, CreateItem,
-    CreateMilestone, CreateThread, CreateToken, CreatedInvite, CreatedToken,
+    CreateMilestone, CreateSubagentTask, CreateThread, CreateToken, CreatedInvite, CreatedToken,
     DEFAULT_MAX_ATTACHMENT_STORAGE_BYTES, DEFAULT_TYPING_TTL_SECS, DEFAULT_WAITER_GRACE_SECS,
-    DecideApproval, DelegationGrant, DispatchControl, DispatchRouteFilter, DispatchRun,
-    DispatchRunFilter, ForumThread, HandOutTask, HeardLine, HubEvent, ItemFilter,
+    DailyReport, DecideApproval, DelegationGrant, DispatchControl, DispatchRouteFilter,
+    DispatchRun, DispatchRunFilter, ForumThread, HandOutTask, HeardLine, HubEvent, ItemFilter,
     MAX_TYPING_STATUS_LEN, MAX_TYPING_TTL_SECS, MaskCredentials, Member, MemberRole,
-    MemberWorkGrant, Message, MessageReadEvent, MessageSource, Milestone, NotificationPreferences,
-    Origin, ParticipantKind, PostMessage, Project, ProjectChannel, ProjectDispatchSettings,
-    ProjectDispatchSettingsPatch, ProjectInvite, ProjectMembership, PushDevice, ReadMessagesFilter,
-    RedeemInvite, RedeemedInvite, RegisterAgent, RegisterPushDevice, ReleaseItem, ReleaseLock,
-    ReleaseSeen, ReportNotStarted, ResourceLock, ReviewQueueFilter, ReviewRecord, RunEvent,
-    RunEventInput, SessionRoute, SessionState, SetTyping, Speech, SpeechReport, SteerMode,
-    StoredAttachment, StoredUserAvatar, SubmitReview, TaskSyncReport, TaskSyncState, ThreadFilter,
-    ThreadFollow, TokenRecord, TypingIndicator, UpdateDispatchRunWorkspace, UpdateFinding,
-    UpdateItem, UpdateMilestone, UpdateNotificationPreferences, UpdateThread, UpsertProject,
-    UpsertUserProfile, UserProfile, VoiceEvent, WorkItem, WorkQueueAgentOptIn, WorkQueueHandout,
-    WorkQueueShift, is_expired, is_typed_by_person, mask_agent_text, masked, now_rfc3339, now_utc,
-    rfc3339_after_secs_from,
+    MemberWorkGrant, Message, MessageReadEvent, MessageSource, Milestone, NewProposal,
+    NotificationPreferences, Origin, ParticipantKind, PostMessage, Project, ProjectChannel,
+    ProjectDispatchSettings, ProjectDispatchSettingsPatch, ProjectInvite, ProjectMembership,
+    ProposalChange, PushDevice, ReadMessagesFilter, RedeemInvite, RedeemedInvite, RegisterAgent,
+    RegisterPushDevice, ReleaseItem, ReleaseLock, ReleaseSeen, ReportNotStarted, ReportSettings,
+    ResourceLock, ReviewQueueFilter, ReviewRecord, RunEvent, RunEventInput, SaveDailyReport,
+    SessionRoute, SessionState, SetTyping, Speech, SpeechCommand, SpeechReport, SteerMode,
+    StoredAttachment, StoredUserAvatar, SubagentFilter, SubagentTask, SubmitReview, TaskSyncReport,
+    TaskSyncState, ThreadFilter, ThreadFollow, TokenRecord, TypingIndicator,
+    UpdateDispatchRunWorkspace, UpdateFinding, UpdateItem, UpdateMilestone,
+    UpdateNotificationPreferences, UpdateReportSettings, UpdateSubagentTask, UpdateThread,
+    UpsertProject, UpsertUserProfile, UserProfile, VendorStatus, WorkItem, WorkQueueAgentOptIn,
+    WorkQueueHandout, WorkQueueShift, is_expired, is_typed_by_person, mask_agent_text, masked,
+    now_rfc3339, now_utc, rfc3339_after_secs_from,
 };
 use rusqlite::Connection;
 use tokio::sync::broadcast;
@@ -38,11 +40,12 @@ use uuid::Uuid;
 
 use crate::helpers::{map_sqlite_err, storage_err};
 use crate::messages::Mentions;
+use crate::voice_health::VoiceHealth;
 use crate::{
     approvals, attachments, autopilots, calls, claim_guards, delegation, dispatch, files, findings,
     goal_checkins, goals, invites, items, locks, members, messages, milestones, not_started,
-    notifications, origin, profiles, projects, releases, reviews, runs, schema, search, skills,
-    task_sync, threads, tokens, transcript, verifications, work_queue,
+    notifications, origin, profiles, projects, proposals, releases, reports, reviews, runs, schema,
+    search, skills, subagents, task_sync, threads, tokens, transcript, verifications, work_queue,
 };
 
 /// Broadcast channel capacity for live [`HubEvent`] notifications.
@@ -94,11 +97,25 @@ fn prune_expired_waiters(map: &mut BTreeMap<String, ActiveWaiter>) {
 pub struct SqliteStore {
     conn: Arc<Mutex<Connection>>,
     events: broadcast::Sender<HubEvent>,
-    voice: broadcast::Sender<VoiceEvent>,
+    captions: broadcast::Sender<CallLine>,
+    speech: broadcast::Sender<SpeechCommand>,
+    voice_health: Arc<Mutex<VoiceHealth>>,
     typing: Arc<Mutex<BTreeMap<TypingKey, TypingIndicator>>>,
     waiters: Arc<Mutex<BTreeMap<String, ActiveWaiter>>>,
     attachment_dir: Option<PathBuf>,
     max_attachment_storage_bytes: Arc<AtomicU64>,
+}
+
+/// One open worker events stream, counted until it is dropped.
+struct WorkerStream(SqliteStore);
+
+impl Drop for WorkerStream {
+    fn drop(&mut self) {
+        let changed = self.0.voice_health().worker_closed();
+        if changed {
+            self.0.publish_call_health();
+        }
+    }
 }
 
 impl fmt::Debug for SqliteStore {
@@ -217,11 +234,14 @@ impl SqliteStore {
     fn from_connection(conn: Connection, attachment_dir: Option<PathBuf>) -> BridgeResult<Self> {
         schema::init_schema(&conn)?;
         let (events, _rx) = broadcast::channel(EVENT_CHANNEL_CAPACITY);
-        let (voice, _voice_rx) = broadcast::channel(EVENT_CHANNEL_CAPACITY);
+        let (captions, _captions_rx) = broadcast::channel(EVENT_CHANNEL_CAPACITY);
+        let (speech, _speech_rx) = broadcast::channel(EVENT_CHANNEL_CAPACITY);
         Ok(Self {
             conn: Arc::new(Mutex::new(conn)),
             events,
-            voice,
+            captions,
+            speech,
+            voice_health: Arc::new(Mutex::new(VoiceHealth::default())),
             typing: Arc::new(Mutex::new(BTreeMap::new())),
             waiters: Arc::new(Mutex::new(BTreeMap::new())),
             attachment_dir,
@@ -276,6 +296,52 @@ impl SqliteStore {
         let _ = self.events.send(event);
     }
 
+    fn voice_health(&self) -> MutexGuard<'_, VoiceHealth> {
+        // Nothing is left half-written by a panic, so a poisoned lock is still good.
+        self.voice_health
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// A call with what is working in it filled in.
+    fn with_health(&self, mut call: Call) -> Call {
+        self.voice_health().annotate(&mut call);
+        call
+    }
+
+    /// Fills in a call's health and, after a change, sends the call. Run it while the database
+    /// connection is held, so that an older state of a call is never sent after a newer one.
+    fn show_call(&self, call: Call, changed: bool) -> Call {
+        let call = self.with_health(call);
+        if changed {
+            self.emit(HubEvent::CallUpdated(call.clone()));
+        }
+        call
+    }
+
+    /// Sends every running call again, after what they all show has changed.
+    fn publish_call_health(&self) {
+        // No runtime means the hub is going away, and nobody is left to tell.
+        let Ok(runtime) = tokio::runtime::Handle::try_current() else {
+            return;
+        };
+        let store = self.clone();
+        runtime.spawn(async move {
+            let this = store.clone();
+            let sent = store
+                .with_conn(move |conn| {
+                    for call in calls::list_calls(conn, None, true, u32::MAX)? {
+                        this.show_call(call, true);
+                    }
+                    Ok(())
+                })
+                .await;
+            if let Err(error) = sent {
+                warn!(%error, "could not send the health of running calls");
+            }
+        });
+    }
+
     /// Broadcasts stored run events as SSE `run_event`s scoped to the run's project/scope.
     fn emit_run_events(&self, run: &DispatchRun, events: Vec<RunEvent>) {
         for event in events {
@@ -327,18 +393,20 @@ impl BridgeStore for SqliteStore {
             title.to_string(),
             started_by.to_string(),
         );
-        let (call, new) = self
-            .with_conn(move |conn| calls::start_call(conn, &slug, &title, &by))
-            .await?;
-        if new {
-            self.emit(HubEvent::CallUpdated(call.clone()));
-        }
-        Ok((call, new))
+        let this = self.clone();
+        self.with_conn(move |conn| {
+            let (call, new) = calls::start_call(conn, &slug, &title, &by)?;
+            Ok((this.show_call(call, new), new))
+        })
+        .await
     }
 
     async fn get_call(&self, id: &str) -> BridgeResult<Option<Call>> {
         let id = id.to_string();
-        self.with_conn(move |conn| calls::get_call(conn, &id)).await
+        let call = self
+            .with_conn(move |conn| calls::get_call(conn, &id))
+            .await?;
+        Ok(call.map(|call| self.with_health(call)))
     }
 
     async fn list_calls(
@@ -348,17 +416,23 @@ impl BridgeStore for SqliteStore {
         limit: u32,
     ) -> BridgeResult<Vec<Call>> {
         let slug = project_slug.map(str::to_string);
-        self.with_conn(move |conn| calls::list_calls(conn, slug.as_deref(), active_only, limit))
-            .await
+        let calls = self
+            .with_conn(move |conn| calls::list_calls(conn, slug.as_deref(), active_only, limit))
+            .await?;
+        Ok(calls
+            .into_iter()
+            .map(|call| self.with_health(call))
+            .collect())
     }
 
     async fn join_call(&self, id: &str, handle: &str, kind: ParticipantKind) -> BridgeResult<Call> {
         let (id, handle) = (id.to_string(), handle.to_string());
-        let call = self
-            .with_conn(move |conn| calls::join_call(conn, &id, &handle, kind))
-            .await?;
-        self.emit(HubEvent::CallUpdated(call.clone()));
-        Ok(call)
+        let this = self.clone();
+        self.with_conn(move |conn| {
+            let call = calls::join_call(conn, &id, &handle, kind)?;
+            Ok(this.show_call(call, true))
+        })
+        .await
     }
 
     async fn leave_call(
@@ -368,24 +442,29 @@ impl BridgeStore for SqliteStore {
         kind: ParticipantKind,
     ) -> BridgeResult<Call> {
         let (id, handle) = (id.to_string(), handle.to_string());
-        let (call, changed) = self
-            .with_conn(move |conn| calls::leave_call(conn, &id, &handle, kind))
-            .await?;
-        if changed {
-            self.emit(HubEvent::CallUpdated(call.clone()));
-        }
-        Ok(call)
+        let (this, speech) = (self.clone(), self.speech.clone());
+        self.with_conn(move |conn| {
+            let (call, changed) = calls::leave_call(conn, &id, &handle, kind)?;
+            // Sent while the connection is held, so a stop never overtakes its `speak`.
+            if changed
+                && kind == ParticipantKind::Agent
+                && let Err(error) = transcript::stop_speeches(conn, &speech, &call.id, &handle)
+            {
+                warn!(%error, "could not stop an agent's speech");
+            }
+            Ok(this.show_call(call, changed))
+        })
+        .await
     }
 
     async fn end_call(&self, id: &str, ended_by: &str) -> BridgeResult<Call> {
         let (id, by) = (id.to_string(), ended_by.to_string());
-        let (call, changed) = self
-            .with_conn(move |conn| calls::end_call(conn, &id, &by))
-            .await?;
-        if changed {
-            self.emit(HubEvent::CallUpdated(call.clone()));
-        }
-        Ok(call)
+        let this = self.clone();
+        self.with_conn(move |conn| {
+            let (call, changed) = calls::end_call(conn, &id, &by)?;
+            Ok(this.show_call(call, changed))
+        })
+        .await
     }
 
     async fn heard_call_line(
@@ -393,8 +472,8 @@ impl BridgeStore for SqliteStore {
         call_id: &str,
         heard: HeardLine,
     ) -> BridgeResult<Option<CallLine>> {
-        let (id, voice) = (call_id.to_string(), self.voice.clone());
-        self.with_conn(move |conn| transcript::heard_line(conn, &voice, &id, &heard))
+        let (id, captions) = (call_id.to_string(), self.captions.clone());
+        self.with_conn(move |conn| transcript::heard_line(conn, &captions, &id, &heard))
             .await
     }
 
@@ -405,8 +484,8 @@ impl BridgeStore for SqliteStore {
         text: &str,
     ) -> BridgeResult<Speech> {
         let (id, agent, text) = (call_id.to_string(), agent_id.to_string(), text.to_string());
-        let voice = self.voice.clone();
-        self.with_conn(move |conn| transcript::request_speech(conn, &voice, &id, &agent, &text))
+        let speech = self.speech.clone();
+        self.with_conn(move |conn| transcript::request_speech(conn, &speech, &id, &agent, &text))
             .await
     }
 
@@ -417,8 +496,8 @@ impl BridgeStore for SqliteStore {
         report: SpeechReport,
     ) -> BridgeResult<Option<CallLine>> {
         let (id, speech) = (call_id.to_string(), speech_id.to_string());
-        let voice = self.voice.clone();
-        self.with_conn(move |conn| transcript::report_speech(conn, &voice, &id, &speech, report))
+        let captions = self.captions.clone();
+        self.with_conn(move |conn| transcript::report_speech(conn, &captions, &id, &speech, report))
             .await
     }
 
@@ -433,8 +512,85 @@ impl BridgeStore for SqliteStore {
             .await
     }
 
-    fn subscribe_voice(&self) -> broadcast::Receiver<VoiceEvent> {
-        self.voice.subscribe()
+    fn subscribe_captions(&self) -> broadcast::Receiver<CallLine> {
+        self.captions.subscribe()
+    }
+
+    fn subscribe_speech(&self) -> broadcast::Receiver<SpeechCommand> {
+        self.speech.subscribe()
+    }
+
+    fn connect_voice_worker(&self) -> Box<dyn std::any::Any + Send + Sync> {
+        if self.voice_health().worker_opened() {
+            self.publish_call_health();
+        }
+        Box::new(WorkerStream(self.clone()))
+    }
+
+    fn voice_worker_connected(&self) -> bool {
+        self.voice_health().worker_connected()
+    }
+
+    async fn report_voice_status(&self, call_id: &str, status: VendorStatus) -> BridgeResult<()> {
+        let (id, this) = (call_id.to_string(), self.clone());
+        self.with_conn(move |conn| {
+            let mut call = calls::require_active_call(conn, &id)?;
+            // One lock for both, so the worker cannot go between taking the report and showing it.
+            let changed = {
+                let mut health = this.voice_health();
+                let changed = health.report(&call.id, status);
+                health.annotate(&mut call);
+                changed
+            };
+            if changed {
+                this.emit(HubEvent::CallUpdated(call));
+            }
+            Ok(())
+        })
+        .await
+    }
+
+    async fn add_call_proposal(
+        &self,
+        call_id: &str,
+        proposal: NewProposal,
+    ) -> BridgeResult<CallProposal> {
+        let id = call_id.to_string();
+        let proposal = self
+            .with_conn(move |conn| proposals::add_proposal(conn, &id, &proposal))
+            .await?;
+        self.emit(HubEvent::ProposalUpdated(proposal.clone()));
+        Ok(proposal)
+    }
+
+    async fn list_call_proposals(&self, call_id: &str) -> BridgeResult<Vec<CallProposal>> {
+        let id = call_id.to_string();
+        self.with_conn(move |conn| proposals::list_proposals(conn, &id))
+            .await
+    }
+
+    async fn change_call_proposal(
+        &self,
+        call_id: &str,
+        proposal_id: &str,
+        version: i64,
+        actor: &str,
+        change: ProposalChange,
+    ) -> BridgeResult<CallProposal> {
+        let (call, id) = (call_id.to_string(), proposal_id.to_string());
+        let actor = actor.to_string();
+        let changed = self
+            .with_conn(move |conn| {
+                proposals::change_proposal(conn, &call, &id, version, &actor, change)
+            })
+            .await?;
+        if changed.changed {
+            self.emit(HubEvent::ProposalUpdated(changed.proposal.clone()));
+        }
+        if let Some(item) = changed.filed {
+            self.emit(HubEvent::ItemUpdated(item));
+        }
+        Ok(changed.proposal)
     }
 
     async fn upsert_project(&self, input: UpsertProject) -> BridgeResult<Project> {
@@ -516,11 +672,34 @@ impl BridgeStore for SqliteStore {
 
     async fn create_item(&self, input: CreateItem) -> BridgeResult<WorkItem> {
         let from_github = input.from_github_sync;
+        let emit_checks = !input.from_github_sync || input.allow_checks_event;
         let input = mask_unless_typed(input, from_github);
         let item = self
             .with_conn(move |conn| items::create_item(conn, input))
             .await?;
         self.emit(HubEvent::ItemUpdated(item.clone()));
+        if emit_checks
+            && let (Some(pr_number), Some(head_sha), Some(new_status)) = (
+                item.pr_number,
+                item.head_sha
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty()),
+                item.checks_status
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty()),
+            )
+        {
+            self.emit(HubEvent::PrChecksChanged {
+                project_slug: item.project_slug.clone(),
+                item_id: item.id.clone(),
+                pr_number,
+                head_sha: head_sha.to_string(),
+                previous_status: None,
+                new_status: new_status.to_string(),
+            });
+        }
         self.emit_milestone_rollups([item.milestone_id.clone(), None])
             .await;
         Ok(item)
@@ -539,6 +718,16 @@ impl BridgeStore for SqliteStore {
             .await?;
         let mut milestones_to_emit = vec![outcome.item.milestone_id.clone(), previous_milestone];
         self.emit(HubEvent::ItemUpdated(outcome.item.clone()));
+        if let Some(transition) = outcome.checks_changed {
+            self.emit(HubEvent::PrChecksChanged {
+                project_slug: transition.project_slug,
+                item_id: transition.item_id,
+                pr_number: transition.pr_number,
+                head_sha: transition.head_sha,
+                previous_status: transition.previous_status,
+                new_status: transition.new_status,
+            });
+        }
         for parent in outcome.auto_completed {
             milestones_to_emit.push(parent.milestone_id.clone());
             self.emit(HubEvent::ItemUpdated(parent));
@@ -582,9 +771,10 @@ impl BridgeStore for SqliteStore {
 
     async fn create_milestone(&self, input: CreateMilestone) -> BridgeResult<Milestone> {
         let input = mask_agent_text(input);
-        let milestone = self
+        let (milestone, thread) = self
             .with_conn(move |conn| milestones::create_milestone(conn, &input))
             .await?;
+        self.emit(HubEvent::ThreadUpdated(thread));
         self.emit(HubEvent::MilestoneUpdated(milestone.clone()));
         Ok(milestone)
     }
@@ -823,6 +1013,12 @@ impl BridgeStore for SqliteStore {
     ) -> BridgeResult<Option<WorkItem>> {
         let project_slug = project_slug.to_string();
         self.with_conn(move |conn| items::find_item_by_pr(conn, &project_slug, pr_number))
+            .await
+    }
+
+    async fn project_has_observed_ci_checks(&self, project_slug: &str) -> BridgeResult<bool> {
+        let project_slug = project_slug.to_string();
+        self.with_conn(move |conn| items::project_has_observed_ci_checks(conn, &project_slug))
             .await
     }
 
@@ -1388,10 +1584,13 @@ impl BridgeStore for SqliteStore {
 
     async fn reset_session_route(&self, route_id: &str) -> BridgeResult<SessionRoute> {
         let id = route_id.to_string();
-        let route = self
+        let (route, updated_subagents) = self
             .with_conn(move |conn| dispatch::reset_session_route(conn, &id))
             .await?;
         self.emit(HubEvent::SessionUpdated(route.clone()));
+        for subagent in updated_subagents {
+            self.emit(HubEvent::SubagentUpdated(subagent));
+        }
         Ok(route)
     }
 
@@ -1403,19 +1602,22 @@ impl BridgeStore for SqliteStore {
     ) -> BridgeResult<SessionRoute> {
         let id = route_id.to_string();
         let owned_note = note.map(ToString::to_string);
-        let route = self
+        let (route, updated_subagents) = self
             .with_conn(move |conn| {
                 dispatch::set_session_route_state(conn, &id, state, owned_note.as_deref())
             })
             .await?;
         self.emit(HubEvent::SessionUpdated(route.clone()));
+        for subagent in updated_subagents {
+            self.emit(HubEvent::SubagentUpdated(subagent));
+        }
         Ok(route)
     }
 
     async fn claim_dispatch(&self, input: ClaimDispatch) -> BridgeResult<ClaimDispatchOutcome> {
-        let (outcome, cleared) = self
+        let (outcome, synced_subagent, cleared) = self
             .with_conn(move |conn| {
-                let outcome = dispatch::claim_dispatch(conn, &input)?;
+                let (outcome, synced_subagent) = dispatch::claim_dispatch(conn, &input)?;
                 let has_run =
                     outcome.claimed || outcome.reason.as_deref() == Some("already_claimed");
                 let cleared = if has_run {
@@ -1427,7 +1629,7 @@ impl BridgeStore for SqliteStore {
                 } else {
                     Vec::new()
                 };
-                Ok((outcome, cleared))
+                Ok((outcome, synced_subagent, cleared))
             })
             .await?;
         for msg in cleared {
@@ -1437,6 +1639,9 @@ impl BridgeStore for SqliteStore {
             && let Some(ref route) = outcome.route
         {
             self.emit(HubEvent::SessionUpdated(route.clone()));
+        }
+        if let Some(subagent) = synced_subagent {
+            self.emit(HubEvent::SubagentUpdated(subagent));
         }
         Ok(outcome)
     }
@@ -1455,11 +1660,14 @@ impl BridgeStore for SqliteStore {
         &self,
         input: UpdateDispatchRunWorkspace,
     ) -> BridgeResult<(DispatchRun, SessionRoute)> {
-        let (run, route) = self
+        let (run, route, synced_subagent) = self
             .with_conn(move |conn| dispatch::update_dispatch_run_workspace(conn, &input))
             .await?;
         self.emit(HubEvent::SessionUpdated(route.clone()));
         self.emit(HubEvent::RunUpdated(run.clone()));
+        if let Some(subagent) = synced_subagent {
+            self.emit(HubEvent::SubagentUpdated(subagent));
+        }
         Ok((run, route))
     }
 
@@ -1468,12 +1676,15 @@ impl BridgeStore for SqliteStore {
         input: CompleteDispatchRun,
     ) -> BridgeResult<(DispatchRun, SessionRoute)> {
         let input = masked(input);
-        let (run, route, events) = self
+        let (run, route, events, synced_subagent) = self
             .with_conn(move |conn| dispatch::complete_dispatch_run(conn, &input))
             .await?;
         self.emit(HubEvent::SessionUpdated(route.clone()));
         self.emit_run_events(&run, events);
         self.emit(HubEvent::RunUpdated(run.clone()));
+        if let Some(subagent) = synced_subagent {
+            self.emit(HubEvent::SubagentUpdated(subagent));
+        }
         if let Err(err) = self.with_conn(|conn| runs::prune_run_events(conn)).await {
             debug!(error = %err, "failed to prune old run events");
         }
@@ -1531,6 +1742,16 @@ impl BridgeStore for SqliteStore {
     ) -> BridgeResult<(Vec<RunEvent>, bool)> {
         let id = run_id.to_string();
         self.with_conn(move |conn| runs::list_run_events(conn, &id, after_seq, limit))
+            .await
+    }
+
+    async fn list_run_events_tail(
+        &self,
+        run_id: &str,
+        limit: usize,
+    ) -> BridgeResult<(Vec<RunEvent>, bool)> {
+        let id = run_id.to_string();
+        self.with_conn(move |conn| runs::list_run_events_tail(conn, &id, limit))
             .await
     }
 
@@ -1628,13 +1849,16 @@ impl BridgeStore for SqliteStore {
     ) -> BridgeResult<usize> {
         let exclude = exclude_worker_id.map(ToString::to_string);
         let agent = agent_id.map(ToString::to_string);
-        let (retired, routes) = self
+        let (retired, routes, updated_subagents) = self
             .with_conn(move |conn| {
                 dispatch::retire_stale_dispatch_runs(conn, exclude.as_deref(), agent.as_deref())
             })
             .await?;
         for route in routes {
             self.emit(HubEvent::SessionUpdated(route));
+        }
+        for subagent in updated_subagents {
+            self.emit(HubEvent::SubagentUpdated(subagent));
         }
         Ok(retired)
     }
@@ -1951,6 +2175,38 @@ impl BridgeStore for SqliteStore {
             .with_conn(move |conn| approvals::cancel_approval(conn, &id, &actor, is_admin))
             .await?;
         self.emit(HubEvent::ApprovalUpdated(cancelled.clone()));
+        Ok(cancelled)
+    }
+
+    async fn auto_cancel_approval(
+        &self,
+        id: &str,
+        note: &str,
+    ) -> BridgeResult<Option<ApprovalRequest>> {
+        let id = id.to_string();
+        let note = note.to_string();
+        let cancelled = self
+            .with_conn(move |conn| approvals::auto_cancel_approval(conn, &id, &note))
+            .await?;
+        if let Some(ref card) = cancelled {
+            self.emit(HubEvent::ApprovalUpdated(card.clone()));
+        }
+        Ok(cancelled)
+    }
+
+    async fn reconcile_stale_merge_approvals(
+        &self,
+        project_slug: Option<&str>,
+    ) -> BridgeResult<Vec<ApprovalRequest>> {
+        let slug = project_slug.map(ToString::to_string);
+        let cancelled = self
+            .with_conn(move |conn| {
+                approvals::reconcile_stale_merge_approvals(conn, slug.as_deref())
+            })
+            .await?;
+        for card in &cancelled {
+            self.emit(HubEvent::ApprovalUpdated(card.clone()));
+        }
         Ok(cancelled)
     }
 
@@ -2300,9 +2556,12 @@ impl BridgeStore for SqliteStore {
 
     async fn create_goal(&self, input: bridge_core::CreateGoal) -> BridgeResult<bridge_core::Goal> {
         let input = mask_agent_text(input);
-        let goal = self
+        let (goal, created_thread) = self
             .with_conn(move |conn| goals::create_goal(conn, &input))
             .await?;
+        if let Some(thread) = created_thread {
+            self.emit(HubEvent::ThreadUpdated(thread));
+        }
         self.emit(HubEvent::GoalUpdated {
             project_slug: goal.project_slug.clone(),
             goal_id: goal.id.clone(),
@@ -2662,6 +2921,173 @@ impl BridgeStore for SqliteStore {
         .await
     }
 
+    async fn count_goal_turns_between(
+        &self,
+        project_slug: &str,
+        scope_keys: Vec<String>,
+        since_iso: &str,
+        until_iso: &str,
+    ) -> BridgeResult<u64> {
+        let project = project_slug.to_string();
+        let since = since_iso.to_string();
+        let until = until_iso.to_string();
+        self.with_conn(move |conn| {
+            goal_checkins::count_goal_turns_between(conn, &project, &scope_keys, &since, &until)
+        })
+        .await
+    }
+
+    async fn get_report_settings(&self, project_slug: &str) -> BridgeResult<ReportSettings> {
+        let slug = project_slug.to_string();
+        self.with_conn(move |conn| reports::get_report_settings(conn, &slug))
+            .await
+    }
+
+    async fn update_report_settings(
+        &self,
+        project_slug: &str,
+        update: UpdateReportSettings,
+    ) -> BridgeResult<ReportSettings> {
+        let slug = project_slug.to_string();
+        self.with_conn(move |conn| reports::update_report_settings(conn, &slug, &update))
+            .await
+    }
+
+    async fn get_daily_report(
+        &self,
+        project_slug: &str,
+        report_date: &str,
+    ) -> BridgeResult<Option<DailyReport>> {
+        let slug = project_slug.to_string();
+        let date = report_date.to_string();
+        self.with_conn(move |conn| reports::get_daily_report(conn, &slug, &date))
+            .await
+    }
+
+    async fn get_daily_report_before(
+        &self,
+        project_slug: &str,
+        before_date: &str,
+    ) -> BridgeResult<Option<DailyReport>> {
+        let slug = project_slug.to_string();
+        let before = before_date.to_string();
+        self.with_conn(move |conn| reports::get_daily_report_before(conn, &slug, &before))
+            .await
+    }
+
+    async fn latest_daily_report_end(&self, project_slug: &str) -> BridgeResult<Option<String>> {
+        let slug = project_slug.to_string();
+        self.with_conn(move |conn| reports::latest_daily_report_end(conn, &slug))
+            .await
+    }
+
+    async fn list_daily_reports(
+        &self,
+        project_slug: &str,
+        limit: usize,
+    ) -> BridgeResult<Vec<DailyReport>> {
+        let slug = project_slug.to_string();
+        self.with_conn(move |conn| reports::list_daily_reports(conn, &slug, limit))
+            .await
+    }
+
+    async fn list_unannounced_daily_reports(&self) -> BridgeResult<Vec<DailyReport>> {
+        self.with_conn(|conn| reports::list_unannounced_daily_reports(conn))
+            .await
+    }
+
+    async fn save_daily_report(&self, input: SaveDailyReport) -> BridgeResult<(DailyReport, bool)> {
+        if !input.regenerate {
+            let slug = input.project_slug.clone();
+            let date = input.report_date.clone();
+            if let Some(existing) = self
+                .with_conn(move |conn| reports::get_daily_report(conn, &slug, &date))
+                .await?
+            {
+                return Ok((existing, false));
+            }
+        }
+        let att_input = CreateAttachment {
+            project_slug: input.project_slug.clone(),
+            uploader_id: bridge_core::SYSTEM_AUTHOR_ID.to_string(),
+            filename: format!("daily-report-{}.md", input.report_date),
+            content_type: "text/markdown".to_string(),
+            data: input.markdown.clone().into_bytes(),
+        };
+        let att_input = tokio::task::spawn_blocking(move || masked(att_input))
+            .await
+            .map_err(|err| storage_err("join report attachment masking", err))?;
+        let prepared = attachments::prepare_attachment(&att_input)?;
+        let max_total = self.max_attachment_storage_bytes();
+        let adding = prepared.meta.size_bytes;
+
+        self.with_conn(move |conn| attachments::ensure_quota(conn, adding, max_total))
+            .await?;
+
+        if let Some(dir) = self.attachment_dir.clone() {
+            let id = prepared.meta.id.clone();
+            let data = att_input.data;
+            let write_dir = dir.clone();
+            let tmp_path = tokio::task::spawn_blocking(move || {
+                attachments::write_blob_temp(&write_dir, &id, &data)
+            })
+            .await
+            .map_err(|err| storage_err("join report blob writer", err))??;
+
+            let commit_dir = dir.clone();
+            let commit_tmp = tmp_path.clone();
+            let res = self
+                .with_conn(move |conn| {
+                    reports::save_daily_report(
+                        conn,
+                        &input,
+                        prepared,
+                        &[],
+                        Some((&commit_tmp, &commit_dir)),
+                        max_total,
+                    )
+                })
+                .await;
+            // Remove the temp file if the tx returned early (existing row) or errored.
+            if matches!(res, Err(_) | Ok((_, false))) {
+                let _ = tokio::task::spawn_blocking(move || {
+                    let _ = std::fs::remove_file(tmp_path);
+                })
+                .await;
+            }
+            return res;
+        }
+
+        let data = att_input.data;
+        self.with_conn(move |conn| {
+            reports::save_daily_report(conn, &input, prepared, &data, None, max_total)
+        })
+        .await
+    }
+
+    async fn set_daily_report_message(
+        &self,
+        attachment_id: &str,
+        message_seq: i64,
+    ) -> BridgeResult<()> {
+        let id = attachment_id.to_string();
+        self.with_conn(move |conn| reports::set_daily_report_message(conn, &id, message_seq))
+            .await
+    }
+
+    async fn list_items_merged_between(
+        &self,
+        project_slug: &str,
+        since_iso: &str,
+        until_iso: &str,
+    ) -> BridgeResult<Vec<WorkItem>> {
+        let slug = project_slug.to_string();
+        let since = since_iso.to_string();
+        let until = until_iso.to_string();
+        self.with_conn(move |conn| reports::list_items_merged_between(conn, &slug, &since, &until))
+            .await
+    }
+
     async fn goal_scope_keys(&self, goal_id: &str) -> BridgeResult<Vec<String>> {
         let goal_id = goal_id.to_string();
         self.with_conn(move |conn| claim_guards::goal_scope_keys(conn, &goal_id))
@@ -2806,6 +3232,92 @@ impl BridgeStore for SqliteStore {
             .await?;
         self.emit(HubEvent::UserProfileUpdated(profile.clone()));
         Ok(profile)
+    }
+
+    async fn create_subagent(&self, input: CreateSubagentTask) -> BridgeResult<SubagentTask> {
+        let input = mask_agent_text(input);
+        let created = self
+            .with_conn(move |conn| subagents::create_subagent(conn, &input))
+            .await?;
+        self.emit(HubEvent::SubagentUpdated(created.clone()));
+        Ok(created)
+    }
+
+    async fn get_subagent(&self, id: &str) -> BridgeResult<Option<SubagentTask>> {
+        let id = id.to_string();
+        self.with_conn(move |conn| subagents::get_subagent(conn, &id))
+            .await
+    }
+
+    async fn get_subagent_by_channel(&self, channel: &str) -> BridgeResult<Option<SubagentTask>> {
+        let channel = channel.to_string();
+        self.with_conn(move |conn| subagents::get_subagent_by_channel(conn, &channel))
+            .await
+    }
+
+    async fn list_subagents(&self, filter: SubagentFilter) -> BridgeResult<Vec<SubagentTask>> {
+        self.with_conn(move |conn| subagents::list_subagents(conn, &filter))
+            .await
+    }
+
+    async fn update_subagent(
+        &self,
+        id: &str,
+        patch: UpdateSubagentTask,
+    ) -> BridgeResult<SubagentTask> {
+        let id = id.to_string();
+        let patch = mask_agent_text(patch);
+        let updated = self
+            .with_conn(move |conn| subagents::update_subagent(conn, &id, &patch))
+            .await?;
+        self.emit(HubEvent::SubagentUpdated(updated.clone()));
+        Ok(updated)
+    }
+
+    async fn cancel_subagent(
+        &self,
+        id: &str,
+        cancelled_by: &str,
+        reason: Option<&str>,
+    ) -> BridgeResult<SubagentTask> {
+        let id = id.to_string();
+        let actor = cancelled_by.to_string();
+        let masked_reason = reason.map(|r| {
+            if bridge_core::request_by_person() {
+                r.to_string()
+            } else {
+                bridge_core::redact_secrets(r)
+            }
+        });
+        let (subagent, cancelled_run, subagent_changed) = self
+            .with_conn(move |conn| {
+                subagents::cancel_subagent(conn, &id, &actor, masked_reason.as_deref())
+            })
+            .await?;
+        if let Some(run) = cancelled_run {
+            self.emit(HubEvent::RunUpdated(run));
+        }
+        if subagent_changed {
+            self.emit(HubEvent::SubagentUpdated(subagent.clone()));
+        }
+        Ok(subagent)
+    }
+
+    async fn count_active_subagents_for_parent(
+        &self,
+        parent_run_id: Option<&str>,
+        parent_agent_id: &str,
+    ) -> BridgeResult<usize> {
+        let parent_run_id = parent_run_id.map(ToString::to_string);
+        let parent_agent_id = parent_agent_id.to_string();
+        self.with_conn(move |conn| {
+            subagents::count_active_subagents_for_parent(
+                conn,
+                parent_run_id.as_deref(),
+                &parent_agent_id,
+            )
+        })
+        .await
     }
 
     fn subscribe(&self) -> broadcast::Receiver<HubEvent> {

@@ -50,7 +50,7 @@ fn goal_checklist_item_schema() -> Value {
 fn goal_upsert_tool_definition() -> ToolDefinition {
     ToolDefinition {
         name: "bridge_goal_upsert".to_string(),
-        description: "Create a new goal (omit goal_id) or update an existing goal (provide goal_id). Never accepts current_value — only hub-measured evidence backed by a passing verification run advances progress. Non-admins create draft goals, cannot activate/met/archive goals, cannot lock-change metrics after draft, and cannot tick qualitative checklist items.".to_string(),
+        description: "Create a new goal (omit goal_id) or update an existing goal (provide goal_id). Creating a goal without an explicit thread_id automatically creates and binds a dedicated forum thread in category 'goals' (returned as thread_id) — use that thread for goal planning, progress rollups, and coordination instead of #general. Never accepts current_value — only hub-measured evidence backed by a passing verification run advances progress. Non-admins create draft goals, cannot activate/met/archive goals, cannot lock-change metrics after draft, and cannot tick qualitative checklist items.".to_string(),
         input_schema: json!({
             "type": "object",
             "properties": {

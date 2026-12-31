@@ -1,12 +1,18 @@
 //! Clap CLI definitions and subcommand dispatch for the `bridge` binary.
 
+mod backup;
+mod backup_io;
+mod backup_verify;
 mod commands;
 mod doctor;
+pub mod lease;
 pub(crate) mod serve;
 
 use std::path::{Path, PathBuf};
+use std::process::ExitCode;
 
 use anyhow::Result;
+use bridge_core::BuildPriority;
 use bridge_core::config::{DEFAULT_DISCORD_BOT_TOKEN_ENV, FALLBACK_DISCORD_BOT_TOKEN_ENV};
 use clap::{Args, Parser, Subcommand};
 
@@ -30,6 +36,14 @@ pub const ENV_BRIDGE_HUB_URL: &str = "BRIDGE_HUB_URL";
 pub const ENV_BRIDGE_DB: &str = "BRIDGE_DB";
 /// Environment variable overriding the Hub-wide total attachment storage quota in bytes.
 pub const ENV_BRIDGE_MAX_ATTACHMENT_STORAGE_BYTES: &str = "BRIDGE_MAX_ATTACHMENT_STORAGE_BYTES";
+/// Environment variable toggling MCP host memory-pressure throttling (`true`/`false`/`1`/`0`).
+pub const ENV_BRIDGE_MEMORY_THROTTLE_ENABLED: &str = "BRIDGE_MEMORY_THROTTLE_ENABLED";
+/// Environment variable overriding the MCP memory throttling high-watermark percentage (`1..=99`).
+pub const ENV_BRIDGE_MEMORY_THROTTLE_HIGH_WATERMARK_PERCENT: &str =
+    "BRIDGE_MEMORY_THROTTLE_HIGH_WATERMARK_PERCENT";
+/// Environment variable overriding the MCP memory throttling minimum available RAM floor (MiB).
+pub const ENV_BRIDGE_MEMORY_THROTTLE_MIN_AVAILABLE_MIB: &str =
+    "BRIDGE_MEMORY_THROTTLE_MIN_AVAILABLE_MIB";
 /// Default Discord bot token environment variable name.
 pub const CLI_DEFAULT_DISCORD_TOKEN_ENV: &str = DEFAULT_DISCORD_BOT_TOKEN_ENV;
 /// Fallback Discord bot token environment variable name.
@@ -161,6 +175,77 @@ pub enum Commands {
     Doctor(DoctorArgs),
     /// Run the Auto-Routing Session Dispatcher daemon (ships disabled until opted in).
     Dispatch(DispatchArgs),
+    /// Create a WAL-safe backup of the hub database and referenced attachments.
+    Backup(BackupArgs),
+    /// Verify a backup directory and restore the hub database and attachments.
+    Restore(RestoreArgs),
+    /// Inspect or acquire Hub build leases for coordinating heavy compilation and test commands.
+    Lease {
+        /// Build-lease subcommand.
+        #[command(subcommand)]
+        action: LeaseCmd,
+    },
+}
+
+/// Subcommands for `bridge lease`.
+#[derive(Debug, Subcommand)]
+pub enum LeaseCmd {
+    /// Display live Hub build-lease pool status, CPU load, active leases, and queued waiters.
+    Status(LeaseStatusArgs),
+    /// Acquire a Hub build lease, execute a command with CPU/job bounds, and release on exit.
+    Run(LeaseRunArgs),
+}
+
+/// Arguments for `bridge lease status`.
+#[derive(Debug, Args)]
+pub struct LeaseStatusArgs {
+    /// Hub base URL (env `BRIDGE_LEASE_URL`, fallback `BRIDGE_HUB_URL`, default `http://127.0.0.1:7777`).
+    #[arg(long, alias = "url")]
+    pub hub: Option<String>,
+    /// Local Hub Unix-domain socket path (env `BRIDGE_LEASE_SOCK`).
+    #[arg(long)]
+    pub sock: Option<PathBuf>,
+    /// Bearer token (env `BRIDGE_LEASE_TOKEN`, fallback `BRIDGE_TOKEN`).
+    #[arg(long)]
+    pub token: Option<String>,
+    /// Print the raw JSON [`bridge_core::BuildLeaseSnapshot`].
+    #[arg(long)]
+    pub json: bool,
+}
+
+/// Arguments for `bridge lease run`.
+#[derive(Debug, Args)]
+pub struct LeaseRunArgs {
+    /// Owning project slug (env `BRIDGE_LEASE_PROJECT`, default `external`).
+    #[arg(long)]
+    pub project: Option<String>,
+    /// Holder / agent identifier (env `BRIDGE_LEASE_AGENT`, default `cli`).
+    #[arg(long)]
+    pub holder: Option<String>,
+    /// Short command or build label (defaults to `<cmd>` basename + subcommand).
+    #[arg(long)]
+    pub label: Option<String>,
+    /// Desired build pool units (defaults to 4, clamped by Hub pool capacity).
+    #[arg(long)]
+    pub units: Option<usize>,
+    /// Explicit build priority (`high`, `normal`, or `low`; omitted inherits project setting).
+    #[arg(long)]
+    pub priority: Option<BuildPriority>,
+    /// Hub base URL (env `BRIDGE_LEASE_URL`, fallback `BRIDGE_HUB_URL`, default `http://127.0.0.1:7777`).
+    #[arg(long, alias = "url")]
+    pub hub: Option<String>,
+    /// Local Hub Unix-domain socket path (env `BRIDGE_LEASE_SOCK`).
+    #[arg(long)]
+    pub sock: Option<PathBuf>,
+    /// Bearer token (env `BRIDGE_LEASE_TOKEN`, fallback `BRIDGE_TOKEN`).
+    #[arg(long)]
+    pub token: Option<String>,
+    /// Skip wrapping the child process with `/usr/bin/nice` (also set by `BRIDGE_LEASE_SKIP_NICE=1`).
+    #[arg(long)]
+    pub no_renice: bool,
+    /// Command and arguments to execute under the acquired build lease.
+    #[arg(required = true, trailing_var_arg = true, allow_hyphen_values = true)]
+    pub command: Vec<String>,
 }
 
 /// Arguments for `bridge serve`.
@@ -410,6 +495,32 @@ pub struct DispatchArgs {
     pub since_seq: Option<i64>,
 }
 
+/// Arguments for `bridge backup`.
+#[derive(Debug, Args)]
+pub struct BackupArgs {
+    /// Destination directory for the backup bundle (must not already exist).
+    pub output: PathBuf,
+    /// SQLite database path (env `BRIDGE_DB`, default `~/.local/share/bridge/bridge.db`).
+    #[arg(long)]
+    pub db: Option<PathBuf>,
+}
+
+/// Arguments for `bridge restore`.
+#[derive(Debug, Args)]
+pub struct RestoreArgs {
+    /// Backup directory created by `bridge backup`.
+    pub backup: PathBuf,
+    /// SQLite database path to restore into (env `BRIDGE_DB`, default `~/.local/share/bridge/bridge.db`).
+    #[arg(long)]
+    pub db: Option<PathBuf>,
+    /// Replace an existing database and attachments (previous data is moved to a rollback folder).
+    #[arg(long)]
+    pub force: bool,
+    /// Verify the backup manifest, checksums, integrity, and attachments without modifying data.
+    #[arg(long)]
+    pub verify_only: bool,
+}
+
 /// Returns the default dispatcher config path (`~/.local/share/bridge/dispatch.toml`).
 #[must_use]
 pub fn default_dispatch_config_path() -> PathBuf {
@@ -428,18 +539,48 @@ pub fn default_dispatch_config_path() -> PathBuf {
 ///
 /// # Errors
 /// Returns an error if configuration validation, storage, networking, or a bridge fails.
-pub async fn run(cli: Cli) -> Result<()> {
+pub async fn run(cli: Cli) -> Result<ExitCode> {
     match cli.command {
-        Commands::Serve(args) => serve::run_serve(args).await,
-        Commands::McpStdio(args) => commands::run_mcp_stdio(args).await,
-        Commands::Token { action } => commands::run_token(action).await,
-        Commands::Project { action } => commands::run_project(action).await,
-        Commands::SyncGithub(args) => commands::run_sync_github(args).await,
+        Commands::Serve(args) => {
+            serve::run_serve(args).await?;
+            Ok(ExitCode::SUCCESS)
+        }
+        Commands::McpStdio(args) => {
+            commands::run_mcp_stdio(args).await?;
+            Ok(ExitCode::SUCCESS)
+        }
+        Commands::Token { action } => {
+            commands::run_token(action).await?;
+            Ok(ExitCode::SUCCESS)
+        }
+        Commands::Project { action } => {
+            commands::run_project(action).await?;
+            Ok(ExitCode::SUCCESS)
+        }
+        Commands::SyncGithub(args) => {
+            commands::run_sync_github(args).await?;
+            Ok(ExitCode::SUCCESS)
+        }
         Commands::ConfigSnippet(args) => {
             commands::run_config_snippet(&args);
-            Ok(())
+            Ok(ExitCode::SUCCESS)
         }
-        Commands::Doctor(args) => doctor::run_doctor(args).await,
-        Commands::Dispatch(args) => commands::run_dispatch(args).await,
+        Commands::Doctor(args) => {
+            doctor::run_doctor(args).await?;
+            Ok(ExitCode::SUCCESS)
+        }
+        Commands::Dispatch(args) => {
+            commands::run_dispatch(args).await?;
+            Ok(ExitCode::SUCCESS)
+        }
+        Commands::Backup(args) => {
+            backup::run_backup(&args)?;
+            Ok(ExitCode::SUCCESS)
+        }
+        Commands::Restore(args) => {
+            backup::run_restore(&args)?;
+            Ok(ExitCode::SUCCESS)
+        }
+        Commands::Lease { action } => lease::run_lease(action).await,
     }
 }

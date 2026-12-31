@@ -55,12 +55,14 @@ async fn make_item(
             head_sha: None,
             checks_status: None,
             is_draft: false,
+            is_fork: false,
             parent_id: None,
             blocked_by,
             acceptance_criteria: Vec::new(),
             external_readonly: false,
             milestone_id: None,
             from_github_sync: false,
+            allow_checks_event: false,
         })
         .await
         .unwrap()
@@ -916,6 +918,7 @@ async fn work_queue_handout_binds_item_scope_and_clears_on_close() {
             item_id: task.id.clone(),
             agent_id: "opus-mac".into(),
             lease_secs: 3600,
+            allow_milestone_auto_drive: false,
         })
         .await
         .unwrap()

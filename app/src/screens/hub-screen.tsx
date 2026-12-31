@@ -15,6 +15,7 @@ import { Badge } from '@/components/badge';
 import { BridgeLoader } from '@/components/bridge-loader';
 import { Icon } from '@/components/icon';
 import { ModalHeader } from '@/components/modal-header';
+import { formatDefaultBranchChecksBadge } from '@/lib/default-branch-checks';
 import { formatClockTime } from '@/lib/format';
 import {
   AgentsSettingsSection,
@@ -54,6 +55,7 @@ export function HubScreen() {
   const {
     agents,
     agentTelemetry,
+    bridges,
     projects,
     activeProject,
     caller,
@@ -104,6 +106,10 @@ export function HubScreen() {
   }, [agentTelemetry, agents]);
 
   const onlineAgentCount = useMemo(() => agents.filter((a) => a.online).length, [agents]);
+  const mainChecksBadge = useMemo(
+    () => formatDefaultBranchChecksBadge(bridges.github.main_checks),
+    [bridges.github.main_checks],
+  );
 
   const connectionMeta = useMemo(() => {
     const syncedText = lastSyncedAt ? `Synced ${formatClockTime(lastSyncedAt)}` : 'Awaiting sync';
@@ -154,9 +160,6 @@ export function HubScreen() {
   const renderConnectionCard = (compact = false) => (
     <View
       style={{
-        flexDirection: 'row',
-        alignItems: 'center',
-        justifyContent: 'space-between',
         gap: spacing.sm,
         paddingHorizontal: compact ? spacing.sm + 2 : spacing.md + 2,
         paddingVertical: compact ? spacing.sm : spacing.md,
@@ -167,69 +170,117 @@ export function HubScreen() {
         borderColor: connectionMeta.border,
       }}
     >
-      <View style={{ flexDirection: 'row', alignItems: 'center', gap: spacing.sm, flex: 1, minWidth: 0 }}>
-        <View
-          style={{
-            width: 10,
-            height: 10,
-            borderRadius: 5,
-            backgroundColor: connectionMeta.dotColor,
-            flexShrink: 0,
-          }}
-        />
-        <View style={{ flex: 1, minWidth: 0, gap: 2 }}>
-          <Text
-            numberOfLines={1}
-            style={[
-              compact ? typography.subhead : typography.headline,
-              { color: colors.text, fontWeight: '700' },
-            ]}
-          >
-            {connectionMeta.title}
-          </Text>
-          <Text numberOfLines={1} style={[typography.caption, { color: colors.textSecondary }]}>
-            {connectionMeta.detail}
-          </Text>
-          {!compact ? (
-            <Text
-              numberOfLines={1}
-              style={[typography.mono, { fontSize: 11, color: colors.textMuted }]}
-            >
-              {connectionMeta.host}
-            </Text>
-          ) : null}
-        </View>
-      </View>
-      <Pressable
-        accessibilityRole="button"
-        accessibilityLabel="Refresh Hub connection"
-        disabled={loading}
-        onPress={() => void refreshAll()}
-        style={({ pressed }) => ({
+      <View
+        style={{
           flexDirection: 'row',
           alignItems: 'center',
-          gap: 5,
-          paddingHorizontal: spacing.sm + 2,
-          paddingVertical: 6,
-          borderRadius: radius.full,
-          backgroundColor: colors.surface,
-          borderWidth: 1,
-          borderColor: colors.border,
-          opacity: loading ? 0.65 : pressed ? 0.78 : 1,
-          flexShrink: 0,
-        })}
+          justifyContent: 'space-between',
+          gap: spacing.sm,
+        }}
       >
-        {loading ? (
-          <BridgeLoader size="xs" tone="accent" accessibilityLabel="Refreshing" />
-        ) : (
-          <Icon name="refresh" size={13} color={colors.textSecondary} />
-        )}
-        {!compact ? (
-          <Text style={[typography.caption, { color: colors.text, fontWeight: '600' }]}>
-            Refresh
-          </Text>
-        ) : null}
-      </Pressable>
+        <View style={{ flexDirection: 'row', alignItems: 'center', gap: spacing.sm, flex: 1, minWidth: 0 }}>
+          <View
+            style={{
+              width: 10,
+              height: 10,
+              borderRadius: 5,
+              backgroundColor: connectionMeta.dotColor,
+              flexShrink: 0,
+            }}
+          />
+          <View style={{ flex: 1, minWidth: 0, gap: 2 }}>
+            <Text
+              numberOfLines={1}
+              style={[
+                compact ? typography.subhead : typography.headline,
+                { color: colors.text, fontWeight: '700' },
+              ]}
+            >
+              {connectionMeta.title}
+            </Text>
+            <Text numberOfLines={1} style={[typography.caption, { color: colors.textSecondary }]}>
+              {connectionMeta.detail}
+            </Text>
+            {!compact ? (
+              <Text
+                numberOfLines={1}
+                style={[typography.mono, { fontSize: 11, color: colors.textMuted }]}
+              >
+                {connectionMeta.host}
+              </Text>
+            ) : null}
+          </View>
+        </View>
+        <Pressable
+          accessibilityRole="button"
+          accessibilityLabel="Refresh Hub connection"
+          disabled={loading}
+          onPress={() => void refreshAll()}
+          style={({ pressed }) => ({
+            flexDirection: 'row',
+            alignItems: 'center',
+            gap: 5,
+            paddingHorizontal: spacing.sm + 2,
+            paddingVertical: 6,
+            borderRadius: radius.full,
+            backgroundColor: colors.surface,
+            borderWidth: 1,
+            borderColor: colors.border,
+            opacity: loading ? 0.65 : pressed ? 0.78 : 1,
+            flexShrink: 0,
+          })}
+        >
+          {loading ? (
+            <BridgeLoader size="xs" tone="accent" accessibilityLabel="Refreshing" />
+          ) : (
+            <Icon name="refresh" size={13} color={colors.textSecondary} />
+          )}
+          {!compact ? (
+            <Text style={[typography.caption, { color: colors.text, fontWeight: '600' }]}>
+              Refresh
+            </Text>
+          ) : null}
+        </Pressable>
+      </View>
+
+      {mainChecksBadge ? (
+        <View
+          style={{
+            flexDirection: 'row',
+            alignItems: 'center',
+            flexWrap: 'wrap',
+            gap: spacing.xs,
+            paddingTop: spacing.xs,
+            borderTopWidth: 1,
+            borderTopColor: connectionMeta.border,
+          }}
+        >
+          <Badge
+            label={
+              bridges.github.error
+                ? 'GitHub · Error'
+                : !compact && bridges.github.repo
+                  ? `GitHub · ${bridges.github.repo}`
+                  : bridges.github.connected
+                    ? 'GitHub · Connected'
+                    : 'GitHub'
+            }
+            tone={
+              bridges.github.error
+                ? 'danger'
+                : bridges.github.connected
+                  ? 'success'
+                  : 'neutral'
+            }
+            icon="code-branch"
+          />
+          <Badge
+            label={mainChecksBadge.badgeLabel}
+            tone={mainChecksBadge.tone}
+            icon={mainChecksBadge.icon}
+          />
+        </View>
+      ) : null}
     </View>
   );
 

@@ -5,15 +5,16 @@ use std::path::PathBuf;
 use std::sync::{Arc, RwLock};
 
 use bridge_core::{
-    BridgeStore, DEFAULT_FALLBACK_TOOLCHAINS, DispatchModelCatalogResponse, LocalProjectDispatch,
-    ProjectDispatchSettings, ToolchainPreset, VoiceConfig, detect_toolchains_in_dir,
-    normalize_toolchains,
+    BridgeStore, BuildPriority, DEFAULT_FALLBACK_TOOLCHAINS, DispatchModelCatalogResponse,
+    LocalProjectDispatch, ProjectDispatchSettings, ToolchainPreset, VoiceConfig,
+    detect_toolchains_in_dir, normalize_toolchains,
 };
 use bridge_dispatch::{DispatchConfig, DispatchReloader};
-use bridge_mcp::{BridgeHooks, McpState};
+use bridge_mcp::{BridgeHooks, McpState, MemoryThrottler};
 use tokio::sync::{Notify, watch};
 
 use crate::auth::AuthConfig;
+use crate::build_lease::BuildLeaseService;
 use crate::hooks::BridgeRuntimeStatus;
 use crate::item_diff::GithubDiffCache;
 use crate::push::PushService;
@@ -45,10 +46,18 @@ pub struct AppState {
     pub work_queue_wake: Arc<Notify>,
     /// Task file syncs under way.
     pub task_sync: Arc<TaskSyncRunner>,
+    /// Hub-wide default daily report hour (in hub local time) for projects without `time_utc`.
+    pub daily_report_hour: i8,
+    /// Whether the hub's scheduled daily report worker is running (`false` with `--no-daily-report`).
+    pub daily_report_enabled: bool,
     /// Voice call settings and secrets; `None` when calls are off.
     pub voice: Option<Arc<VoiceRuntime>>,
     /// The `[voice]` config as written, to explain why calls are off.
     pub voice_config: Arc<VoiceConfig>,
+    /// Hub build-lease priority queue service coordinating concurrent builds across projects.
+    pub build_leases: Arc<BuildLeaseService>,
+    /// Host memory-pressure admission controller shared with the MCP server.
+    pub memory_throttler: Arc<MemoryThrottler>,
 }
 
 #[derive(Debug, Default)]
@@ -132,6 +141,7 @@ impl DispatchBaseline {
                             .map(str::to_ascii_lowercase),
                         toolchains: p.toolchains.clone().map(normalize_toolchains),
                         detected_toolchains: detect_toolchains_in_dir(&p.cwd),
+                        build_priority: p.build_priority,
                     },
                 )
             })
@@ -176,6 +186,16 @@ impl DispatchBaseline {
             .read()
             .ok()
             .and_then(|g| g.repo_paths.get(&key).cloned())
+    }
+
+    /// Returns the `dispatch.toml` `build_priority` baseline for `project_slug`, if configured.
+    #[must_use]
+    pub fn build_priority_for(&self, project_slug: &str) -> Option<BuildPriority> {
+        let key = project_slug.trim().to_ascii_lowercase();
+        self.0
+            .read()
+            .ok()
+            .and_then(|g| g.projects.get(&key).and_then(|local| local.build_priority))
     }
 
     /// Returns the effective toolchains currently active for `project_slug` given an optional
@@ -266,9 +286,48 @@ impl AppState {
             github_diffs: Arc::default(),
             work_queue_wake: Arc::default(),
             task_sync: Arc::default(),
+            daily_report_hour: crate::daily_report::DEFAULT_DAILY_REPORT_HOUR,
+            daily_report_enabled: true,
             voice: None,
             voice_config: Arc::default(),
+            build_leases: Arc::new(BuildLeaseService::new()),
+            memory_throttler: Arc::new(MemoryThrottler::disabled()),
         }
+    }
+
+    /// Sets the hub-wide default daily report hour (in hub local time) shown by report settings.
+    #[must_use]
+    pub const fn with_daily_report_hour(mut self, hour: i8) -> Self {
+        self.daily_report_hour = hour;
+        self
+    }
+
+    /// Records whether the hub's scheduled daily report worker is enabled.
+    #[must_use]
+    pub const fn with_daily_report_enabled(mut self, enabled: bool) -> Self {
+        self.daily_report_enabled = enabled;
+        self
+    }
+
+    /// Attaches a shared or test-configured [`BuildLeaseService`].
+    #[must_use]
+    pub fn with_build_leases(mut self, build_leases: Arc<BuildLeaseService>) -> Self {
+        self.build_leases = build_leases;
+        self
+    }
+
+    /// Attaches a host memory-pressure [`MemoryThrottler`] enforced on MCP `tools/call` requests.
+    #[must_use]
+    pub fn with_memory_throttler(mut self, throttler: Arc<MemoryThrottler>) -> Self {
+        self.memory_throttler = throttler;
+        self
+    }
+
+    /// Resolves a project's effective [`BuildPriority`]: live `dispatch_project_settings`
+    /// override -> `dispatch.toml` baseline -> [`BuildPriority::Normal`].
+    pub async fn effective_project_build_priority(&self, project_slug: &str) -> BuildPriority {
+        resolve_effective_build_priority(self.store.as_ref(), &self.dispatch_baseline, project_slug)
+            .await
     }
 
     /// Turns voice calls on.
@@ -306,14 +365,36 @@ impl AppState {
         self
     }
 
-    /// Builds the [`McpState`] sharing this server's `store` and `hooks`.
+    /// Builds the [`McpState`] sharing this server's `store`, `hooks`, and `memory_throttler`.
     #[must_use]
     pub fn mcp_state(&self) -> Arc<McpState> {
-        Arc::new(McpState::with_hooks(
-            Arc::clone(&self.store),
-            Arc::clone(&self.hooks),
-        ))
+        Arc::new(
+            McpState::with_hooks(Arc::clone(&self.store), Arc::clone(&self.hooks))
+                .with_throttler(Arc::clone(&self.memory_throttler)),
+        )
     }
+}
+
+/// Resolves a project's effective [`BuildPriority`]: live `dispatch_project_settings` override,
+/// falling back to the `dispatch.toml` baseline, defaulting to [`BuildPriority::Normal`].
+pub(crate) async fn resolve_effective_build_priority(
+    store: &dyn BridgeStore,
+    baseline: &DispatchBaseline,
+    project_slug: &str,
+) -> BuildPriority {
+    let key = project_slug.trim().to_ascii_lowercase();
+    if !key.is_empty()
+        && let Ok(rows) = store.list_project_dispatch_settings().await
+        && let Some(priority) = rows
+            .into_iter()
+            .find(|row| row.project_slug.eq_ignore_ascii_case(&key))
+            .and_then(|row| row.build_priority)
+    {
+        return priority;
+    }
+    baseline
+        .build_priority_for(&key)
+        .unwrap_or(BuildPriority::Normal)
 }
 
 impl std::fmt::Debug for AppState {
@@ -338,6 +419,7 @@ mod tests {
             lead_agent: None,
             toolchains: None,
             detected_toolchains: Vec::new(),
+            build_priority: None,
         };
         baseline.set(BTreeMap::from([
             ("bridge".to_string(), local(true)),

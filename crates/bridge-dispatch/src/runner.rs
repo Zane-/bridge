@@ -10,15 +10,15 @@ use std::time::Duration;
 use anyhow::{Context, Result, bail};
 use bridge_core::{
     ActiveWaiter, AgentDispatchSettings, AgentRole, ApprovalKind, ApprovalOptionInput,
-    ClaimDispatch, CompleteDispatchRun, DEFAULT_SKILLS_PROMPT_CHAR_BUDGET, DispatchRunState,
-    GOAL_BUDGET_CLAIM_REASON, HubEvent, MEMBER_LIMIT_CLAIM_REASON, Message, MessageSource,
-    NotStartedReason, PermissionProfile, Project, RunEventData, RunEventInput,
-    SENDTO_EXTERNAL_REF_PREFIX, SessionRoute, SessionState, TALK_ONLY_CLAIM_REASON,
-    THREAD_OP_EXTERNAL_REF_PREFIX, TOOL_APPROVAL_ALLOW_ALWAYS_PREFIX, TOOL_APPROVAL_ALLOW_ONCE,
-    TOOL_APPROVAL_DENY, TOOL_COMMAND_APPROVAL_ACTION_KIND, ThreadWakeMode, ToolchainPreset,
-    TypingIndicator, UpdateDispatchRunWorkspace, WORK_BUSY_CLAIM_REASON,
-    extract_approvable_command, now_rfc3339, now_utc, select_skills_for_mode,
-    validate_allowed_command,
+    BuildPriority, ClaimDispatch, CompleteDispatchRun, DEFAULT_SKILLS_PROMPT_CHAR_BUDGET,
+    DispatchRunState, GOAL_BUDGET_CLAIM_REASON, HubEvent, MEMBER_LIMIT_CLAIM_REASON, Message,
+    MessageSource, NotStartedReason, PermissionProfile, Project, RunEventData, RunEventInput,
+    SENDTO_EXTERNAL_REF_PREFIX, SessionRoute, SessionState, SubagentTask, SubagentWorktreeMode,
+    TALK_ONLY_CLAIM_REASON, THREAD_OP_EXTERNAL_REF_PREFIX, TOOL_APPROVAL_ALLOW_ALWAYS_PREFIX,
+    TOOL_APPROVAL_ALLOW_ONCE, TOOL_APPROVAL_DENY, TOOL_COMMAND_APPROVAL_ACTION_KIND,
+    ThreadWakeMode, ToolchainPreset, TypingIndicator, UpdateDispatchRunWorkspace,
+    WORK_BUSY_CLAIM_REASON, extract_approvable_command, now_rfc3339, now_utc,
+    select_skills_for_mode, subagent_id_from_channel, validate_allowed_command,
 };
 use tokio::sync::{Mutex, Notify, OnceCell, mpsc, watch};
 use tokio::task::JoinSet;
@@ -33,6 +33,10 @@ use crate::driver::{
     AgentDriver, DriverError, DriverTurnOutput, DriverTurnRequest, TurnHooks, driver_for_agent,
 };
 use crate::hub_client::{HubClient, is_refusal};
+use crate::lease_shims::{
+    TurnLeaseEnv, ensure_lease_shims, lease_shim_dir_for_worktree_root,
+    lease_socket_path_for_worktree_root, resolve_bridge_binary,
+};
 use crate::prompt::{TurnPromptInput, build_turn_prompt, retry_prompt};
 use crate::router::{
     LeadRouting, ResolvedScope, RoutePolicyDecision, SkipReason, TriggerDecision, WaiterStandDown,
@@ -43,10 +47,13 @@ use crate::router::{
 };
 use crate::run_live::{CancelCause, LiveRun};
 use crate::worktree::{
-    default_worktree_root, ensure_shared_cargo_target_dir, ensure_worktree_for_branch,
-    existing_worktree, prune_merged_ephemeral_worktrees, resolve_worktree_location,
+    WorktreeLock, WorktreeLockHandle, default_worktree_root, ensure_worktree_cargo_target_dir,
+    ensure_worktree_for_branch, existing_worktree, prune_merged_ephemeral_worktrees,
+    read_worktree_lock_holder, resolve_worktree_location, try_acquire_worktree_lock,
+    worktree_lock_path_for_scope,
 };
 
+mod calls;
 mod completion;
 mod notes;
 mod retry;
@@ -521,8 +528,8 @@ pub struct DispatcherRunner {
     member_handles: OnceCell<Option<BTreeSet<String>>>,
 }
 
-/// Interval between background sweeps that prune clean, idle, merged ephemeral (`pr-*`/`item-*`)
-/// worktrees so per-PR checkouts do not accumulate indefinitely on disk.
+/// Interval between background sweeps that prune clean, idle, merged ephemeral
+/// (`pr-*`/`item-*`/`sub-*`) worktrees so temporary checkouts do not accumulate on disk.
 const WORKTREE_PRUNE_INTERVAL: Duration = Duration::from_hours(6);
 
 /// Initial delay after daemon startup before the first background worktree prune sweep.
@@ -534,8 +541,15 @@ const WORKTREE_PRUNE_MIN_IDLE_AGE: Duration = Duration::from_hours(6);
 /// The error on a run that a stopping dispatcher cut off.
 const CUT_OFF: &str = "cut off by a dispatcher restart";
 
+/// Refusal reason returned by `claim_dispatch` when a subagent was cancelled atomically before claim.
+const SUBAGENT_CANCELLED_CLAIM_REASON: &str = "subagent_cancelled";
+
 /// How often a turn held on the daily cap checks whether it may run.
 const DEFAULT_CAPPED_RETRY: Duration = Duration::from_secs(30);
+
+/// How often a turn waits before re-trying an OS-locked worktree (kept short so restart
+/// takeovers proceed promptly once the previous turn finishes terminating its process group).
+const WORKTREE_LOCK_RETRY: Duration = Duration::from_secs(1);
 
 /// What a scope task needs to hold a capped turn without blocking shutdown.
 struct CapHold {
@@ -559,10 +573,15 @@ impl CapHold {
 
     /// Waits for the next check. `false` means the dispatcher is shutting down.
     async fn wait(&mut self) -> bool {
+        self.wait_for(self.retry).await
+    }
+
+    /// Waits up to `duration` for the next check. `false` means the dispatcher is shutting down.
+    async fn wait_for(&mut self, duration: Duration) -> bool {
         tokio::select! {
             biased;
             _ = self.draining.wait_for(|draining| *draining) => false,
-            () = tokio::time::sleep(self.retry) => true,
+            () = tokio::time::sleep(duration) => true,
         }
     }
 
@@ -834,6 +853,8 @@ impl DispatcherRunner {
 
         let (tx, mut rx) = mpsc::channel::<SseSignal>(256);
         let sse_handle = spawn_sse_reconnect_loop(self.hub.clone(), tx);
+        let (end_calls, calls_ended) = watch::channel(false);
+        let calls = (!self.dry_run).then(|| tokio::spawn(self.call_host().run(calls_ended)));
 
         // Immediately catch up any messages posted while paused or across a Hub restart.
         let mut totals = DispatchStats::default();
@@ -893,9 +914,24 @@ impl DispatcherRunner {
         }
 
         sse_handle.abort();
+        let _ = end_calls.send(true);
+        if let Some(calls) = calls
+            && let Err(err) = calls.await
+        {
+            warn!(error = %err, "voice call sessions did not end cleanly");
+        }
         self.finish_shutdown(&mut tasks, &mut requeue_rx, &mut cursor)
             .await;
         Ok(totals)
+    }
+
+    /// What keeps this dispatcher's agents in the voice calls they are invited to.
+    fn call_host(&self) -> calls::CallHost {
+        calls::CallHost {
+            snapshot: Arc::clone(&self.snapshot),
+            hub: self.hub.clone(),
+            usage_limits: self.usage_limits.clone(),
+        }
     }
 
     async fn sweep_merged_worktrees(&self) {
@@ -951,7 +987,7 @@ impl DispatcherRunner {
                     &active_paths,
                     WORKTREE_PRUNE_MIN_IDLE_AGE,
                 );
-                if report.pruned > 0 {
+                if report.pruned > 0 || report.pruned_target_dirs > 0 {
                     summary.push((slug, report));
                 }
             }
@@ -963,11 +999,12 @@ impl DispatcherRunner {
                 info!(
                     project = %slug,
                     pruned = report.pruned,
+                    pruned_target_dirs = report.pruned_target_dirs,
                     kept_dirty = report.kept_dirty,
                     kept_unmerged = report.kept_unmerged,
                     kept_active = report.kept_active,
                     kept_recent = report.kept_recent,
-                    "pruned clean merged ephemeral worktrees"
+                    "pruned clean merged ephemeral worktrees and idle cargo target dirs"
                 );
             }
         }
@@ -1612,6 +1649,9 @@ enum TriggerOutcome {
     /// The hub won't start the turn yet: a goal is out of turns, or another turn is editing the
     /// same PR or item. It is retried in place.
     Held,
+    /// Another live OS process holds the advisory lock on this scope's isolated worktree.
+    /// Retried quickly in place without burning a claim or touching the worktree.
+    WorktreeBusy,
     /// The dispatcher is stopping and cut the turn off. The next start may run it again.
     Interrupted,
     /// A usage limit refused the turn. It may run again once the limit resets.
@@ -1730,8 +1770,16 @@ async fn run_scope_loop(
                 trigger.interrupted = Some(CutOff::UsageLimit);
                 hold.held = true;
             }
-            if matches!(outcome, TriggerOutcome::Held | TriggerOutcome::Limited) {
-                if !hold.wait().await {
+            if matches!(
+                outcome,
+                TriggerOutcome::Held | TriggerOutcome::Limited | TriggerOutcome::WorktreeBusy
+            ) {
+                let waited = if outcome == TriggerOutcome::WorktreeBusy {
+                    hold.wait_for(WORKTREE_LOCK_RETRY).await
+                } else {
+                    hold.wait().await
+                };
+                if !waited {
                     break TriggerOutcome::Requeue;
                 }
                 // Newer messages join the held turn, so one the owner sent isn't stuck behind it.
@@ -1797,7 +1845,8 @@ struct ResolvedWorkspace {
     branch: Option<String>,
     rotated_from: Option<String>,
     dirty_warning: Option<String>,
-    shared_cargo_target_dir: Option<PathBuf>,
+    cargo_target_dir: Option<PathBuf>,
+    late_lock: Option<WorktreeLock>,
 }
 
 impl ResolvedWorkspace {
@@ -1808,7 +1857,8 @@ impl ResolvedWorkspace {
             branch,
             rotated_from: None,
             dirty_warning: None,
-            shared_cargo_target_dir: None,
+            cargo_target_dir: None,
+            late_lock: None,
         }
     }
 }
@@ -1873,9 +1923,12 @@ async fn resolve_turn_workspace(
     base_cwd: &Path,
     worktree_root: &Path,
     default_branch: &str,
+    has_worktree_lock: bool,
+    worktree_lock_failed: bool,
 ) -> ResolvedWorkspace {
     let caps = agent.driver.capabilities();
-    let requested = if trigger.escalate_worktree
+    let requested = if !worktree_lock_failed
+        && trigger.escalate_worktree
         && matches!(
             agent.config.permission_profile,
             PermissionProfile::WorktreeEdit
@@ -1886,6 +1939,10 @@ async fn resolve_turn_workspace(
     } else {
         PermissionProfile::ReadReviewReply
     };
+
+    if worktree_lock_failed {
+        return ResolvedWorkspace::read_only(base_cwd.to_path_buf(), None);
+    }
 
     let project_slug = trigger.message.project_slug.clone();
     let agent_id = agent.config.agent_id.clone();
@@ -1904,13 +1961,12 @@ async fn resolve_turn_workspace(
                 &scope_key,
                 &default_br,
             )?;
-            let shared_cargo_target_dir =
-                ensure_shared_cargo_target_dir(&root, &repo, &project_slug);
-            Ok::<_, crate::worktree::WorktreeError>((info, shared_cargo_target_dir))
+            let cargo_target_dir = ensure_worktree_cargo_target_dir(&root, &repo, &info.path);
+            Ok::<_, crate::worktree::WorktreeError>((info, cargo_target_dir))
         })
         .await
         {
-            Ok(Ok((info, shared_cargo_target_dir))) => {
+            Ok(Ok((info, cargo_target_dir))) => {
                 info!(
                     agent = %agent.config.agent_id,
                     scope = %trigger.scope.scope_key,
@@ -1918,7 +1974,7 @@ async fn resolve_turn_workspace(
                     rotated_from = ?info.rotated_from,
                     dirty_warning = ?info.dirty_warning,
                     worktree = %info.path.display(),
-                    shared_cargo_target_dir = ?shared_cargo_target_dir,
+                    cargo_target_dir = ?cargo_target_dir,
                     created = info.created,
                     "resolved isolated git worktree for worktree_edit turn"
                 );
@@ -1928,7 +1984,8 @@ async fn resolve_turn_workspace(
                     branch: Some(info.branch),
                     rotated_from: info.rotated_from,
                     dirty_warning: info.dirty_warning,
-                    shared_cargo_target_dir,
+                    cargo_target_dir,
+                    late_lock: None,
                 };
             }
             Ok(Err(err)) => {
@@ -1953,12 +2010,23 @@ async fn resolve_turn_workspace(
 
     // Read-only turns reuse an existing isolated worktree (if already created for this scope)
     // in strict read_review_reply mode so replies see the branch state and keep CLI resume cwd stable.
-    if let Ok(Some(loc)) = tokio::task::spawn_blocking(move || {
-        existing_worktree(&root, &project_slug, &agent_id, &scope_key)
+    if let Ok(Some((loc, late_lock))) = tokio::task::spawn_blocking(move || {
+        let loc = existing_worktree(&root, &project_slug, &agent_id, &scope_key)?;
+        if has_worktree_lock {
+            return Some((loc, None));
+        }
+        // If a worktree appeared after pre-claim preview, only reuse it when a shared lock can be
+        // acquired so we never inspect files while another turn mutates the checkout.
+        match try_acquire_worktree_lock(&root, &project_slug, &agent_id, &scope_key, false, None) {
+            Ok(Some(lock)) => Some((loc, Some(lock))),
+            Ok(None) | Err(_) => None,
+        }
     })
     .await
     {
-        return ResolvedWorkspace::read_only(loc.path, Some(loc.branch));
+        let mut ws = ResolvedWorkspace::read_only(loc.path, Some(loc.branch));
+        ws.late_lock = late_lock;
+        return ws;
     }
 
     ResolvedWorkspace::read_only(base_cwd.to_path_buf(), None)
@@ -1975,6 +2043,7 @@ struct Admitted {
     toolchains: Vec<ToolchainPreset>,
     allowed_commands: Vec<String>,
     merge_policy: ProjectMergePolicy,
+    build_priority: BuildPriority,
 }
 
 /// Waits until `trigger` may be claimed.
@@ -2082,7 +2151,9 @@ async fn admit_turn(
                     hold.held = true;
                 } else {
                     let mut trigger = trigger.clone();
-                    let (toolchains, allowed_commands, merge_policy) = if let Some(project) =
+                    let (toolchains, allowed_commands, merge_policy, build_priority) = if let Some(
+                        project,
+                    ) =
                         project
                     {
                         let policy = EffectiveProjectPolicy::resolve(
@@ -2105,6 +2176,7 @@ async fn admit_turn(
                             policy.toolchains,
                             policy.allowed_commands,
                             policy.merge_policy,
+                            policy.build_priority,
                         )
                     } else {
                         let fallback = ProjectDispatchConfig {
@@ -2121,6 +2193,7 @@ async fn admit_turn(
                             policy.toolchains,
                             policy.allowed_commands,
                             policy.merge_policy,
+                            policy.build_priority,
                         )
                     };
                     return Ok(Admitted {
@@ -2133,6 +2206,7 @@ async fn admit_turn(
                         toolchains,
                         allowed_commands,
                         merge_policy,
+                        build_priority,
                     });
                 }
             }
@@ -2171,6 +2245,94 @@ async fn narrow_permissions(
         trigger.escalate_worktree && policy.allow_approval_gated_merge;
 }
 
+/// Applies non-empty `model_override` and `effort` from a [`SubagentTask`] over the baseline
+/// `(model, effort)` selection resolved for a turn.
+#[must_use]
+pub fn apply_subagent_model_overrides(
+    base_model: Option<String>,
+    base_effort: Option<String>,
+    subagent: Option<&SubagentTask>,
+) -> (Option<String>, Option<String>) {
+    let Some(sub) = subagent else {
+        return (base_model, base_effort);
+    };
+    let model = sub
+        .model_override
+        .as_deref()
+        .map(str::trim)
+        .filter(|m| !m.is_empty())
+        .map(ToString::to_string)
+        .or(base_model);
+    let effort = sub
+        .effort
+        .as_deref()
+        .map(str::trim)
+        .filter(|e| !e.is_empty())
+        .map(ToString::to_string)
+        .or(base_effort);
+    (model, effort)
+}
+
+async fn fetch_subagent_context(client: &HubClient, scope_key: &str) -> Option<SubagentTask> {
+    let sub_id = subagent_id_from_channel(scope_key)?;
+    client.get_subagent(sub_id).await.ok().flatten()
+}
+
+async fn ack_trigger_messages(agent: &AgentRuntimeHandle, trigger: &PendingTrigger) {
+    let mut seqs = trigger.coalesced_seqs.clone();
+    seqs.push(trigger.message.seq);
+    if let Err(err) = agent
+        .client
+        .ack_messages(&agent.config.agent_id, &seqs)
+        .await
+    {
+        debug!(
+            agent = %agent.config.agent_id,
+            ?seqs,
+            error = %err,
+            "failed to ack cancelled subagent trigger message(s)"
+        );
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn cancel_terminal_subagent_run(
+    agent: &AgentRuntimeHandle,
+    trigger: &PendingTrigger,
+    run_id: String,
+    needs_fresh_session: bool,
+    worker_id: &str,
+    worktree_branch: Option<String>,
+    sub: &SubagentTask,
+    hold: &mut CapHold,
+) {
+    info!(
+        agent = %agent.config.agent_id,
+        scope = %trigger.scope.scope_key,
+        run_id = %run_id,
+        subagent_id = %sub.id,
+        status = %sub.status,
+        "subagent reached terminal state before start; cancelling claimed run"
+    );
+    ack_trigger_messages(agent, trigger).await;
+    let cancelled = CompleteDispatchRun {
+        run_id,
+        run_state: DispatchRunState::Cancelled,
+        session_state: SessionState::Idle,
+        session_id: None,
+        clear_session_id: needs_fresh_session,
+        last_dispatched_seq: Some(trigger.message.seq),
+        human_triggered: trigger.human_triggered,
+        summary: None,
+        error: Some(format!("subagent {} before start", sub.status)),
+        expected_agent_id: None,
+        expected_worker_id: Some(worker_id.to_string()),
+        worktree_branch,
+        usage: None,
+    };
+    report_completion(&agent.client, &cancelled, worker_id, hold).await;
+}
+
 #[allow(clippy::too_many_lines, clippy::too_many_arguments)]
 async fn execute_single_trigger(
     agent: &Arc<AgentRuntimeHandle>,
@@ -2185,7 +2347,7 @@ async fn execute_single_trigger(
     // 1-2. Pause switch, concurrency permit and daily turn cap.
     let Admitted {
         agent,
-        trigger,
+        mut trigger,
         cwd,
         snapshot,
         mut permit,
@@ -2193,6 +2355,7 @@ async fn execute_single_trigger(
         toolchains,
         allowed_commands,
         merge_policy,
+        build_priority,
     } = {
         let mut stopping = hold.stopping.clone();
         let admitted = tokio::select! {
@@ -2205,11 +2368,38 @@ async fn execute_single_trigger(
             Err(outcome) => return outcome,
         }
     };
+    let mut subagent_context =
+        fetch_subagent_context(&agent.client, &trigger.scope.scope_key).await;
+    if subagent_context
+        .as_ref()
+        .is_some_and(|sub| sub.worktree_mode == SubagentWorktreeMode::ReadOnly)
+    {
+        // Keep read-only subagents strictly read-only even on follow-up `orch-steer:` turns.
+        trigger.escalate_worktree = false;
+        trigger.allow_approval_gated_merge = false;
+    }
     let (agent, trigger, cwd) = (&agent, &trigger, cwd.as_path());
     let agent_id = &agent.config.agent_id;
     let project_slug = &trigger.message.project_slug;
     let scope = &trigger.scope;
     let now = now_utc();
+
+    // 2b. For `subagent:<id>` scopes, skip cleanly if the subagent already reached a terminal
+    //     state (e.g. cancelled while queued) before claiming a run.
+    if let Some(ref sub) = subagent_context
+        && sub.status.is_terminal()
+    {
+        info!(
+            agent = %agent_id,
+            scope = %scope.scope_key,
+            subagent_id = %sub.id,
+            status = %sub.status,
+            "subagent already terminal before pickup; acking trigger and skipping turn"
+        );
+        ack_trigger_messages(agent, trigger).await;
+        note_trigger(agent, trigger, None).await;
+        return TriggerOutcome::Done;
+    }
 
     // 3. Evaluate bounce cap & rotation policy against existing route.
     let existing_route: Option<&SessionRoute> = snapshot.routes.iter().find(|r| {
@@ -2253,8 +2443,105 @@ async fn execute_single_trigger(
     };
 
     // 4. Preview workspace strictly read-only (no git mutations before claim_dispatch).
-    let (preview_profile, preview_cwd, preview_branch) =
+    let (mut preview_profile, mut preview_cwd, mut preview_branch) =
         preview_turn_workspace(agent, trigger, cwd, worktree_root).await;
+
+    // 4b. Acquire an OS advisory lock for the isolated worktree BEFORE claiming the route so a
+    //     restarted or concurrent dispatcher never rotates, edits, or spawns a second CLI inside
+    //     a worktree whose previous process group is still alive.
+    let need_worktree_lock = if preview_profile == PermissionProfile::WorktreeEdit {
+        Some(true)
+    } else if preview_cwd != cwd {
+        Some(false)
+    } else {
+        None
+    };
+    let mut worktree_lock_failed = false;
+    let mut worktree_lock: Option<WorktreeLock> = if let Some(exclusive) = need_worktree_lock {
+        let root_owned = worktree_root.to_path_buf();
+        let proj_owned = project_slug.clone();
+        let agent_owned = agent_id.clone();
+        let scope_owned = scope.scope_key.clone();
+        let owner_note = exclusive.then(|| {
+            format!(
+                "pid={} worker={} agent={} scope={}\n",
+                std::process::id(),
+                worker_id,
+                agent_id,
+                scope.scope_key
+            )
+        });
+        match tokio::task::spawn_blocking(move || {
+            match try_acquire_worktree_lock(
+                &root_owned,
+                &proj_owned,
+                &agent_owned,
+                &scope_owned,
+                exclusive,
+                owner_note.as_deref(),
+            ) {
+                Ok(Some(lock)) => Ok(Ok(lock)),
+                Ok(None) => {
+                    let lock_path = worktree_lock_path_for_scope(
+                        &root_owned,
+                        &proj_owned,
+                        &agent_owned,
+                        &scope_owned,
+                    );
+                    Ok(Err(read_worktree_lock_holder(&lock_path)))
+                }
+                Err(err) => Err(err),
+            }
+        })
+        .await
+        {
+            Ok(Ok(Ok(lock))) => Some(lock),
+            Ok(Ok(Err(holder))) => {
+                if !hold.held {
+                    info!(
+                        agent = %agent_id,
+                        scope = %scope.scope_key,
+                        worktree = %preview_cwd.display(),
+                        holder = ?holder,
+                        exclusive,
+                        "isolated worktree is locked by another live turn; waiting before claiming"
+                    );
+                    note_trigger(agent, trigger, Some(NotStartedReason::ScopeBusy)).await;
+                }
+                hold.held = true;
+                return TriggerOutcome::WorktreeBusy;
+            }
+            Ok(Err(err)) => {
+                warn!(
+                    agent = %agent_id,
+                    scope = %scope.scope_key,
+                    error = %err,
+                    "failed to acquire worktree advisory lock; failing closed to read_review_reply"
+                );
+                worktree_lock_failed = true;
+                preview_profile = PermissionProfile::ReadReviewReply;
+                preview_cwd = cwd.to_path_buf();
+                preview_branch = None;
+                None
+            }
+            Err(err) => {
+                warn!(
+                    agent = %agent_id,
+                    scope = %scope.scope_key,
+                    error = %err,
+                    "worktree lock task panicked; failing closed to read_review_reply"
+                );
+                worktree_lock_failed = true;
+                preview_profile = PermissionProfile::ReadReviewReply;
+                preview_cwd = cwd.to_path_buf();
+                preview_branch = None;
+                None
+            }
+        }
+    } else {
+        None
+    };
+
     let cwd_changed = existing_route
         .is_some_and(|r| !r.cwd.trim().is_empty() && Path::new(&r.cwd) != preview_cwd.as_path());
     let force_rotate = force_rotate || cwd_changed;
@@ -2296,6 +2583,17 @@ async fn execute_single_trigger(
         }
     };
     if !outcome.claimed {
+        if outcome.reason.as_deref() == Some(SUBAGENT_CANCELLED_CLAIM_REASON) {
+            info!(
+                agent = %agent_id,
+                scope = %scope.scope_key,
+                seq = trigger.message.seq,
+                "subagent cancelled before claim; acking trigger and skipping turn"
+            );
+            ack_trigger_messages(agent, trigger).await;
+            note_trigger(agent, trigger, None).await;
+            return TriggerOutcome::Done;
+        }
         if outcome.reason.as_deref() == Some(TALK_ONLY_CLAIM_REASON) {
             info!(
                 agent = %agent_id,
@@ -2350,6 +2648,28 @@ async fn execute_single_trigger(
     };
     needs_fresh_session |= preassigned_session_id.as_deref() == Some(route.session_id.as_str());
 
+    if subagent_id_from_channel(&scope.scope_key).is_some() {
+        if let Some(fresh_sub) = fetch_subagent_context(&agent.client, &scope.scope_key).await {
+            subagent_context = Some(fresh_sub);
+        }
+        if let Some(ref sub) = subagent_context
+            && sub.status.is_terminal()
+        {
+            cancel_terminal_subagent_run(
+                agent,
+                trigger,
+                run.id,
+                needs_fresh_session,
+                worker_id,
+                preview_branch,
+                sub,
+                hold,
+            )
+            .await;
+            return TriggerOutcome::Done;
+        }
+    }
+
     // 5b. Now that we exclusively own this route, fetch project metadata and provision/rotate
     //     the isolated git worktree (failing closed to read_review_reply on git errors).
     let project_meta: Option<Project> = agent
@@ -2363,16 +2683,27 @@ async fn execute_single_trigger(
         .map(|p| p.default_branch.trim())
         .filter(|b| !b.is_empty())
         .unwrap_or("main");
-    let workspace =
-        resolve_turn_workspace(agent, trigger, cwd, worktree_root, default_branch).await;
+    let workspace = resolve_turn_workspace(
+        agent,
+        trigger,
+        cwd,
+        worktree_root,
+        default_branch,
+        worktree_lock.is_some(),
+        worktree_lock_failed,
+    )
+    .await;
     let turn_profile = workspace.profile;
     let effective_cwd = workspace.cwd;
     let worktree_branch = workspace.branch;
     let worktree_rotated_from = workspace.rotated_from;
     let worktree_dirty_warning = workspace.dirty_warning;
-    let shared_cargo_target_dir = toolchains
+    if worktree_lock.is_none() {
+        worktree_lock = workspace.late_lock;
+    }
+    let cargo_target_dir = toolchains
         .contains(&ToolchainPreset::Rust)
-        .then_some(workspace.shared_cargo_target_dir)
+        .then_some(workspace.cargo_target_dir)
         .flatten();
 
     // If post-claim provisioning rotated the branch or failed closed into a different cwd/profile,
@@ -2434,12 +2765,14 @@ async fn execute_single_trigger(
         thread_meta.as_ref().map(|t| t.category.as_str()),
         trigger.lead_roster.is_some(),
     );
-    let (turn_model, turn_effort) = resolve_turn_model_selection(
+    let (base_model, base_effort) = resolve_turn_model_selection(
         agent_id,
         turn_phase,
         project_live_settings,
         effective.model.as_deref(),
     );
+    let (turn_model, turn_effort) =
+        apply_subagent_model_overrides(base_model, base_effort, subagent_context.as_ref());
     let run_reason = match (&turn_model, &turn_effort) {
         (Some(m), Some(e)) => Some(format!("{turn_phase} · {m} ({e})")),
         (Some(m), None) => Some(format!("{turn_phase} · {m}")),
@@ -2639,6 +2972,7 @@ async fn execute_single_trigger(
             lead_roster: trigger.lead_roster.as_deref(),
             skills_section,
             collaborator: trigger.collaborator,
+            subagent: subagent_context.clone(),
         })
     };
     let mut first_prompt = if already_seen {
@@ -2681,6 +3015,17 @@ async fn execute_single_trigger(
     }
 
     // 7-8. Run the turn, again if it fails in a way that may pass.
+    let lease_env = if turn_profile == PermissionProfile::WorktreeEdit {
+        prepare_turn_lease_env(
+            agent,
+            project_slug,
+            worktree_root,
+            effective.turn_timeout_secs,
+        )
+        .await
+    } else {
+        None
+    };
     let mut turn_req = DriverTurnRequest {
         agent_id: agent_id.clone(),
         run_id: run.id.clone(),
@@ -2706,7 +3051,9 @@ async fn execute_single_trigger(
         toolchains: toolchains.clone(),
         extra_allowed_commands: effective_extra_commands,
         extra_args: effective.extra_args.clone(),
-        shared_cargo_target_dir,
+        cargo_target_dir,
+        nice_level: Some(build_priority.nice_level()),
+        lease_env,
         hooks: TurnHooks::default(),
     };
     // The hub claims a message a second time only if its turn was cut off.
@@ -2742,6 +3089,7 @@ async fn execute_single_trigger(
             permit,
             worker_id,
             &hold.stopping,
+            worktree_lock.as_ref().map(WorktreeLock::handle),
         )
         .await;
         let err = match (result, cancelled_by) {
@@ -2822,6 +3170,15 @@ async fn execute_single_trigger(
         }
         let ended = if timed_out { "timed out" } else { "failed" };
         turn_req.prompt = retry_prompt(&first_prompt, ended);
+        if turn_profile == PermissionProfile::WorktreeEdit {
+            turn_req.lease_env = prepare_turn_lease_env(
+                agent,
+                project_slug,
+                worktree_root,
+                effective.turn_timeout_secs,
+            )
+            .await;
+        }
         // Also tells whoever watches for overdue turns that this one has a fresh time limit.
         let again = [RunEventInput {
             ts: None,
@@ -2902,6 +3259,7 @@ async fn execute_single_trigger(
                     &scope.reply_channel,
                     agent_id,
                     &output.denied_commands,
+                    &turn_req.allowed_tools,
                 )
                 .await;
             }
@@ -2997,6 +3355,9 @@ async fn execute_single_trigger(
     };
 
     let recorded = report_completion(&agent.client, &completion, worker_id, hold).await;
+    // Release the OS worktree lock only after the CLI process group has exited and completion has
+    // transitioned the Hub route back out of `working`.
+    drop(worktree_lock);
     if limited && recorded.is_none_or(|state| state == DispatchRunState::Retired) {
         TriggerOutcome::Limited
     } else if interrupted {
@@ -3056,6 +3417,34 @@ pub fn build_tool_command_approval_options(
     ]
 }
 
+/// Returns `true` when `command_prefix` is already permitted by core read-only commands or by the
+/// current turn's `allowed_tools` list.
+///
+/// When an already-allowed command (such as `ls` or `rg`) is denied by the CLI sandbox, the block
+/// came from a path/sandbox guard (for example reading `~/.claude/` outside the worktree) rather
+/// than a missing command allow-list entry — so prompting the user to "Allow `ls`" would be
+/// misleading and cannot unblock that call.
+pub(crate) fn is_command_already_allowed(command_prefix: &str, allowed_tools: &[String]) -> bool {
+    let trimmed = command_prefix.trim();
+    if trimmed.is_empty() {
+        return false;
+    }
+    if bridge_core::is_core_read_only_command(trimmed) {
+        return true;
+    }
+    let bash_prefix = format!("Bash({trimmed}:*)");
+    let bash_exact = format!("Bash({trimmed})");
+    let rtk_prefix = format!("Bash(rtk {trimmed}:*)");
+    let rtk_exact = format!("Bash(rtk {trimmed})");
+    allowed_tools.iter().any(|rule| {
+        let r = rule.trim();
+        r.eq_ignore_ascii_case(&bash_prefix)
+            || r.eq_ignore_ascii_case(&bash_exact)
+            || r.eq_ignore_ascii_case(&rtk_prefix)
+            || r.eq_ignore_ascii_case(&rtk_exact)
+    })
+}
+
 /// Surfaces one-tap "Allow always" / "Allow once" / "Deny" approval cards in Needs You for any
 /// safe, approvable commands blocked by the CLI sandbox during a `WorktreeEdit` turn.
 async fn maybe_request_tool_command_approvals(
@@ -3065,10 +3454,20 @@ async fn maybe_request_tool_command_approvals(
     channel: &str,
     agent_id: &str,
     raw_denied_commands: &[String],
+    allowed_tools: &[String],
 ) {
     let mut candidates: BTreeMap<String, String> = BTreeMap::new();
     for raw in raw_denied_commands {
         if let Some(prefix) = extract_approvable_command(raw) {
+            if is_command_already_allowed(&prefix, allowed_tools) {
+                info!(
+                    agent = %agent_id,
+                    project = %project_slug,
+                    command = %prefix,
+                    "skipping tool-command approval card for already-allowed command (blocked by path/sandbox policy)"
+                );
+                continue;
+            }
             candidates
                 .entry(prefix)
                 .or_insert_with(|| raw.trim().chars().take(180).collect());
@@ -3186,6 +3585,69 @@ async fn note_bounce_cap(
     Ok(())
 }
 
+/// Best-effort preparation of transparent build-lease shims and an ephemeral `/api/leases/*`
+/// turn token for `WorktreeEdit` turns. Any failure logs at debug level and returns `None` so
+/// turns never block on lease setup or older Hubs.
+async fn prepare_turn_lease_env(
+    agent: &AgentRuntimeHandle,
+    project_slug: &str,
+    worktree_root: &Path,
+    turn_timeout_secs: u64,
+) -> Option<TurnLeaseEnv> {
+    let Some(bridge_bin) = resolve_bridge_binary() else {
+        debug!(
+            agent = %agent.config.agent_id,
+            project = %project_slug,
+            "bridge binary not found on PATH; skipping build-lease shims for turn"
+        );
+        return None;
+    };
+    let shim_dir_target = lease_shim_dir_for_worktree_root(worktree_root);
+    let shim_dir = match ensure_lease_shims(&shim_dir_target) {
+        Ok(dir) => dir,
+        Err(err) => {
+            debug!(
+                agent = %agent.config.agent_id,
+                project = %project_slug,
+                path = %shim_dir_target.display(),
+                error = %err,
+                "failed to materialize build-lease shims; continuing without shims"
+            );
+            return None;
+        }
+    };
+    let ttl_secs = if turn_timeout_secs == 0 {
+        3_600
+    } else {
+        turn_timeout_secs.saturating_add(120)
+    };
+    let lease_token = match agent
+        .client
+        .issue_turn_lease_token(project_slug, &agent.config.agent_id, ttl_secs)
+        .await
+    {
+        Ok(token) => token,
+        Err(err) => {
+            debug!(
+                agent = %agent.config.agent_id,
+                project = %project_slug,
+                error = %err,
+                "hub did not issue turn build-lease token; continuing without shims"
+            );
+            return None;
+        }
+    };
+    Some(TurnLeaseEnv {
+        shim_dir,
+        hub_url: agent.client.base_url().to_string(),
+        lease_token,
+        project_slug: project_slug.to_string(),
+        agent_id: agent.config.agent_id.clone(),
+        bridge_bin,
+        lease_sock: Some(lease_socket_path_for_worktree_root(worktree_root)),
+    })
+}
+
 /// How one run of the driver went.
 struct Attempt {
     result: std::result::Result<DriverTurnOutput, DriverError>,
@@ -3205,6 +3667,7 @@ async fn run_attempt(
     _permit: DynamicPermit,
     worker_id: &str,
     stopping: &watch::Receiver<Stop>,
+    worktree_lock_handle: Option<WorktreeLockHandle>,
 ) -> Attempt {
     let typing_task = tokio::spawn(keep_typing(
         Arc::clone(agent),
@@ -3212,7 +3675,7 @@ async fn run_attempt(
         request.permission_profile,
     ));
     let caps = agent.driver.capabilities();
-    let (live, hooks) = LiveRun::start(
+    let (live, mut hooks) = LiveRun::start(
         &agent.client,
         &request.run_id,
         request.cwd.clone(),
@@ -3221,6 +3684,7 @@ async fn run_attempt(
         worker_id,
         stopping.clone(),
     );
+    hooks.worktree_lock = worktree_lock_handle;
     request.hooks = hooks;
     let result = agent.driver.run_turn(request).await;
     let (streamed_lines, cancelled_by) = live.finish().await;
@@ -3762,5 +4226,21 @@ mod reloader_tests {
         assert!(url_outcome.hub_url_changed);
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn is_command_already_allowed_skips_core_readonly_and_turn_allowed_commands() {
+        let turn_tools = vec![
+            "Read".to_string(),
+            "Bash(xcodebuild:*)".to_string(),
+            "Bash(rtk swift:*)".to_string(),
+        ];
+        assert!(is_command_already_allowed("ls", &turn_tools));
+        assert!(is_command_already_allowed("jq", &turn_tools));
+        assert!(is_command_already_allowed("xcodebuild", &turn_tools));
+        assert!(is_command_already_allowed("swift", &turn_tools));
+        assert!(!is_command_already_allowed("lilypond", &turn_tools));
+        assert!(!is_command_already_allowed("just", &turn_tools));
+        assert!(!is_command_already_allowed("", &turn_tools));
     }
 }

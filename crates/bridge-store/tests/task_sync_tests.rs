@@ -92,12 +92,14 @@ async fn by_hand(store: &SqliteStore, project: &str, external_id: Option<&str>) 
         head_sha: None,
         checks_status: None,
         is_draft: false,
+        is_fork: false,
         parent_id: None,
         blocked_by: Vec::new(),
         acceptance_criteria: Vec::new(),
         external_readonly: false,
         milestone_id: None,
         from_github_sync: false,
+        allow_checks_event: false,
     };
     store.create_item(input).await.unwrap()
 }
@@ -174,6 +176,7 @@ async fn adopts_items_and_milestones_made_by_hand() {
                 status: None,
                 target_date: None,
                 sort_order: Some(5),
+                auto_drive: false,
                 created_by: "zane".to_string(),
             })
             .await

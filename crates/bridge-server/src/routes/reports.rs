@@ -1,10 +1,9 @@
 //! REST handlers for daily project reports and their per-project schedule settings.
 //!
 //! Anyone who can view a project may list, read, and download its Viewer-safe reports. Reports
-//! that include agent run or goal turn data (and pre-migration rows) are withheld from Viewers by
-//! these endpoints; gating `GET /api/attachments/{id}` and `GET /api/projects/{slug}/files` for
-//! pre-upgrade and superseded report files is tracked separately. Generating on demand posts to the
-//! project and report settings configure hub scheduling, so both stay owner-only.
+//! that include agent run or goal turn data (and pre-migration rows) are withheld from Viewers across
+//! these endpoints as well as Files listings and attachment routes. Generating on demand posts to
+//! the project and report settings configure hub scheduling, so both stay owner-only.
 
 use axum::Json;
 use axum::Router;
@@ -14,8 +13,8 @@ use axum::http::{HeaderValue, StatusCode, header};
 use axum::response::{IntoResponse, Response};
 use axum::routing::get;
 use bridge_core::{
-    BridgeError, DEFAULT_REPORTS_LIMIT, DailyReport, MAX_REPORTS_LIMIT, MemberRole, Project,
-    ReportSettings, StoredAttachment, UpdateReportSettings, now_utc,
+    BridgeError, DEFAULT_REPORTS_LIMIT, DailyReport, MAX_REPORTS_LIMIT, Project, ReportSettings,
+    StoredAttachment, UpdateReportSettings, now_utc,
 };
 use bridge_mcp::McpCaller;
 use jiff::tz::TimeZone;
@@ -75,10 +74,6 @@ impl ReportSettingsView {
     }
 }
 
-fn can_see_private_activity(caller: &McpCaller, project_slug: &str) -> bool {
-    caller.reach(MemberRole::Contributor).includes(project_slug)
-}
-
 async fn require_project(state: &AppState, slug: &str) -> ApiResult<Project> {
     let clean = slug.trim().to_ascii_lowercase();
     state
@@ -100,7 +95,7 @@ async fn load_report(
         .get_daily_report(&project.slug, date)
         .await?
         .ok_or_else(|| BridgeError::NotFound(format!("report for {date}")))?;
-    if report.includes_private_activity && !can_see_private_activity(caller, &project.slug) {
+    if report.includes_private_activity && !caller.can_see_private_activity(&project.slug) {
         return Err(BridgeError::Forbidden.into());
     }
     let stored = state.store.get_attachment(&report.attachment_id).await?;
@@ -119,7 +114,7 @@ async fn list_reports(
         .limit
         .unwrap_or(DEFAULT_REPORTS_LIMIT)
         .clamp(1, MAX_REPORTS_LIMIT);
-    let can_see_private = can_see_private_activity(&caller, &project.slug);
+    let can_see_private = caller.can_see_private_activity(&project.slug);
     let fetch_limit = if can_see_private {
         limit
     } else {

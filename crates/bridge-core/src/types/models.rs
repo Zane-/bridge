@@ -1626,6 +1626,10 @@ pub struct AttachmentMeta {
     /// RFC 3339 UTC archive timestamp (`None` while active; recoverable while archived).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub archived_at: Option<String>,
+    /// `true` when this attachment holds private daily report activity (agent runs or goal turns)
+    /// and must be withheld from `MemberRole::Viewer` callers.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub includes_private_activity: bool,
 }
 
 /// Full attachment record including raw bytes for authenticated download.

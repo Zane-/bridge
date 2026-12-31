@@ -126,6 +126,9 @@ pub struct ProjectFilesQuery {
     pub same_project_only: bool,
     /// When `true`, return only archived files (recoverable); when `false` (default), return only active files.
     pub archived: bool,
+    /// When `true`, include attachments containing private daily report activity (agent runs or
+    /// goal turns). Defaults to `false` (fail-closed) so Viewer callers never see them.
+    pub include_private_activity: bool,
 }
 
 /// Hub-wide attachment storage usage and enforced limits.

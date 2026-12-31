@@ -236,6 +236,7 @@ pub(crate) fn save_daily_report(
     let revision = existing.map_or(1, |report| report.revision.saturating_add(1));
     prepared.meta.project_slug.clone_from(&project);
     prepared.meta.filename = default_report_filename(date, revision);
+    prepared.meta.includes_private_activity = input.includes_private_activity;
     let (attachment, moved_to) = insert_prepared_attachment_in_tx(
         &tx,
         &prepared,

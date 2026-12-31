@@ -516,6 +516,11 @@ pub(super) async fn handle_attachment_read(
         normalize_attachment_id(&args.attachment_id),
     )?;
     let stored = state.store.get_attachment(&id).await?;
+    if stored.meta.includes_private_activity
+        && !caller.can_see_private_activity(&stored.meta.project_slug)
+    {
+        return Err(BridgeError::Forbidden);
+    }
 
     if args.stage_to_workspace == Some(true) {
         return handle_stage_to_workspace(state, caller, stored, args.branch.as_deref()).await;
@@ -628,7 +633,7 @@ struct FileListArgs {
 
 pub(super) async fn handle_file_list(
     state: &McpState,
-    _caller: &McpCaller,
+    caller: &McpCaller,
     raw_args: Value,
 ) -> BridgeResult<Value> {
     let args: FileListArgs = parse_args(raw_args)?;
@@ -638,6 +643,7 @@ pub(super) async fn handle_file_list(
         .get_project(&clean_slug)
         .await?
         .ok_or_else(|| BridgeError::NotFound(format!("project '{clean_slug}'")))?;
+    let include_private_activity = caller.can_see_private_activity(&project.slug);
 
     let response = state
         .store
@@ -650,6 +656,7 @@ pub(super) async fn handle_file_list(
             offset: args.offset.unwrap_or(0),
             same_project_only: true,
             archived: args.archived.unwrap_or(false),
+            include_private_activity,
         })
         .await?;
     serde_json::to_value(response)

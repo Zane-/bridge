@@ -137,17 +137,28 @@ fn load_files(
     refs: &RefMap,
     channel_only: bool,
     same_project_only: bool,
+    include_private_activity: bool,
 ) -> BridgeResult<Vec<ProjectFile>> {
+    let include_private = i64::from(include_private_activity);
     let mut files = Vec::new();
     let mut seen = BTreeSet::new();
     if !channel_only {
         let mut stmt = conn
             .prepare(&format!(
-                "SELECT {METADATA_COLUMNS} FROM attachments WHERE LOWER(project_slug) = LOWER(?1)"
+                "SELECT {METADATA_COLUMNS} FROM attachments
+                 WHERE LOWER(project_slug) = LOWER(?1)
+                   AND (?2 != 0 OR (
+                       includes_private_activity = 0
+                       AND NOT EXISTS (
+                           SELECT 1 FROM daily_reports r
+                           WHERE r.attachment_id = attachments.id
+                             AND r.includes_private_activity != 0
+                       )
+                   ))"
             ))
             .map_err(|err| map_sqlite_err("prepare project files", &err))?;
         let rows = stmt
-            .query_map(params![project], row_to_file)
+            .query_map(params![project, include_private], row_to_file)
             .map_err(|err| map_sqlite_err("query project files", &err))?;
         for row in rows {
             let file = with_size(row.map_err(|err| map_sqlite_err("read project file", &err))?)?;
@@ -159,13 +170,22 @@ fn load_files(
     let mut by_id = conn
         .prepare(&format!(
             "SELECT {METADATA_COLUMNS} FROM attachments
-             WHERE id = ?1 AND (?2 IS NULL OR LOWER(project_slug) = LOWER(?2))"
+             WHERE id = ?1
+               AND (?2 IS NULL OR LOWER(project_slug) = LOWER(?2))
+               AND (?3 != 0 OR (
+                   includes_private_activity = 0
+                   AND NOT EXISTS (
+                       SELECT 1 FROM daily_reports r
+                       WHERE r.attachment_id = attachments.id
+                         AND r.includes_private_activity != 0
+                   )
+               ))"
         ))
         .map_err(|err| map_sqlite_err("prepare linked file", &err))?;
     let owner = same_project_only.then_some(project);
     for id in refs.keys().filter(|id| !seen.contains(*id)) {
         let found = by_id
-            .query_row(params![id, owner], row_to_file)
+            .query_row(params![id, owner, include_private], row_to_file)
             .optional()
             .map_err(|err| map_sqlite_err("query linked file", &err))?;
         if let Some(found) = found {
@@ -200,6 +220,7 @@ pub(crate) fn list_project_files(
         &refs,
         channel.is_some(),
         query.same_project_only,
+        query.include_private_activity,
     )?;
     if let Some(needle) = needle {
         let matches = |text: &str| text.to_lowercase().contains(&needle);

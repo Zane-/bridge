@@ -4,7 +4,7 @@ use axum::Json;
 use axum::extract::{Extension, Path, State};
 use axum::http::{HeaderValue, StatusCode, header};
 use axum::response::{IntoResponse, Response};
-use bridge_core::{AttachmentMeta, CreateAttachment, MAX_ATTACHMENT_BYTES};
+use bridge_core::{AttachmentMeta, BridgeError, CreateAttachment, MAX_ATTACHMENT_BYTES};
 use bridge_mcp::McpCaller;
 use serde::Deserialize;
 
@@ -190,8 +190,13 @@ pub async fn get_attachment(
     caller_ext: Option<Extension<McpCaller>>,
     Path(id): Path<String>,
 ) -> ApiResult<Response> {
-    let _caller = extract_caller(caller_ext)?;
+    let caller = extract_caller(caller_ext)?;
     let stored = state.store.get_attachment(&id).await?;
+    if stored.meta.includes_private_activity
+        && !caller.can_see_private_activity(&stored.meta.project_slug)
+    {
+        return Err(BridgeError::Forbidden.into());
+    }
 
     let mut resp = Response::new(axum::body::Body::from(stored.data));
     *resp.status_mut() = StatusCode::OK;

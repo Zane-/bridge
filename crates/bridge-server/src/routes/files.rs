@@ -36,13 +36,14 @@ async fn list_project_files(
     Path(slug): Path<String>,
     Query(params): Query<FilesParams>,
 ) -> ApiResult<Json<ProjectFilesResponse>> {
-    let _caller = extract_caller(caller_ext)?;
+    let caller = extract_caller(caller_ext)?;
     let clean_slug = slug.trim().to_ascii_lowercase();
     let project = state
         .store
         .get_project(&clean_slug)
         .await?
         .ok_or_else(|| ApiError::not_found(format!("project '{clean_slug}'")))?;
+    let include_private_activity = caller.can_see_private_activity(&project.slug);
 
     let files = state
         .store
@@ -56,6 +57,7 @@ async fn list_project_files(
             // Files are always strictly project-scoped; never bleed attachments from other projects.
             same_project_only: true,
             archived: params.archived,
+            include_private_activity,
         })
         .await?;
     Ok(Json(files))

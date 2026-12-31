@@ -118,6 +118,13 @@ impl McpCaller {
         }
     }
 
+    /// Whether this caller may see private daily report activity (agent runs and goal turns) for
+    /// `project_slug`. Only `MemberRole::Contributor` and higher (or the hub owner) may see it.
+    #[must_use]
+    pub fn can_see_private_activity(&self, project_slug: &str) -> bool {
+        self.reach(MemberRole::Contributor).includes(project_slug)
+    }
+
     /// The transport to record on a message this caller causes.
     #[must_use]
     pub const fn message_source(&self) -> MessageSource {

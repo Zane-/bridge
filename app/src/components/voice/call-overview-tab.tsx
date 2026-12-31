@@ -277,7 +277,7 @@ export function CallOverviewTab({
 
         {recentLines.length === 0 ? (
           <Text style={[typography.caption, { color: colors.textMuted }]}>
-            No captions yet. Live partial and final lines appear automatically over SSE.
+            No captions yet. Lines appear here as people and agents speak.
           </Text>
         ) : (
           recentLines.map((line) => (

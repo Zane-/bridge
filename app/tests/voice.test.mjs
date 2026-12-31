@@ -7,6 +7,7 @@ import {
   DEFAULT_AUDIO_CAPTURE_OPTIONS,
   beginAudioAttempt,
   cancelAudioAttempt,
+  collectNativePollCallIds,
   countOpenProposals,
   describeVoiceDisconnect,
   dropNonFinalCaptions,
@@ -794,4 +795,47 @@ test('getCallUsageSummary formats all four buckets and trusts hub total_cost_usd
       { key: 'agent', label: 'Agent turns', metric: '1 turn', costUsd: 0.05, costLabel: '$0.05' },
     ],
   });
+});
+
+test('collectNativePollCallIds targets running, audio, and pending-summary calls while skipping archived calls', () => {
+  const ended = '2027-01-01T10:00:00Z';
+  const soon = Date.parse(ended) + 60_000;
+  const later = Date.parse(ended) + 20 * 60_000;
+  const agentAtEnd = { handle: 'claude-dev', kind: 'agent', joined_at: ended, left_at: ended };
+
+  const callsById = {
+    'call-running': { id: 'call-running', ended_at: null, participants: [] },
+    'call-pending-summary': { id: 'call-pending-summary', ended_at: ended, participants: [agentAtEnd] },
+    'call-written-summary': {
+      id: 'call-written-summary',
+      ended_at: ended,
+      participants: [agentAtEnd],
+      summary: { text: 'Summary done.' },
+    },
+    'call-archived': { id: 'call-archived', ended_at: ended, participants: [] },
+  };
+
+  // Deduplicates audio/active/open calls and includes unloaded + pending-summary open calls.
+  assert.deepEqual(
+    collectNativePollCallIds({
+      openCallIds: ['call-running', 'call-unloaded', 'call-pending-summary', 'call-written-summary', 'call-archived'],
+      audioCallId: 'call-audio',
+      activeCallId: 'call-running',
+      callsById,
+      nowMs: soon,
+    }),
+    ['call-audio', 'call-running', 'call-unloaded', 'call-pending-summary'],
+  );
+
+  // Stops polling an ended open call once its summary pending window expires.
+  assert.deepEqual(
+    collectNativePollCallIds({
+      openCallIds: ['call-pending-summary', 'call-archived'],
+      audioCallId: null,
+      activeCallId: null,
+      callsById,
+      nowMs: later,
+    }),
+    [],
+  );
 });

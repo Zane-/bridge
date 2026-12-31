@@ -371,6 +371,9 @@ make one (`204`; `404` when nobody is waiting any more).
 **App routes**, all for the hub owner. Changing a voice or asking for a sample takes a person's
 sign-in.
 
+These routes cover the owner's agents, the ones a call can invite. A member's agent is not listed,
+and naming one is `404`.
+
 | Route | Returns |
 |---|---|
 | `GET /api/voice/agents` | `{ worker_connected, voices, agents: [{ agent_id, display_name, voice_id, source, unavailable }] }`. `source` is `chosen`, `worker`, `assigned` or `unknown`; `unavailable` is a chosen voice the worker no longer offers |

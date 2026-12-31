@@ -64,6 +64,12 @@ class VoiceListTest(unittest.TestCase):
             ["af_heart", "am_adam", "af_bella", "am_michael", "bm_george", "bf_emma"],
         )
 
+    def test_an_iterator_of_voices_gives_the_same_order(self) -> None:
+        self.assertEqual(
+            voices_for_language(iter(KOKORO), "en-us", "af_heart"),
+            voices_for_language(KOKORO, "en-us", "af_heart"),
+        )
+
     def test_other_languages_get_their_own_voices(self) -> None:
         self.assertEqual(voices_for_language(KOKORO, "ja", "af_heart"), ["af_heart", "jf_alpha"])
 

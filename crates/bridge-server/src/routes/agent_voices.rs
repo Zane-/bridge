@@ -46,10 +46,11 @@ struct Voices {
     agents: Vec<Row>,
 }
 
+/// Only the owner's agents can be invited to a call, so only they have voices.
 async fn find_agent(state: &AppState, agent_id: &str) -> ApiResult<AgentPresence> {
     state
         .store
-        .list_agents()
+        .list_owner_agents()
         .await?
         .into_iter()
         .find(|agent| agent.agent_id.eq_ignore_ascii_case(agent_id))
@@ -58,7 +59,7 @@ async fn find_agent(state: &AppState, agent_id: &str) -> ApiResult<AgentPresence
 
 async fn voices_of(state: &AppState) -> ApiResult<Voices> {
     let catalog = voice(state)?.voices.catalog();
-    let agents = state.store.list_agents().await?;
+    let agents = state.store.list_owner_agents().await?;
     let ids = agents.iter().map(|agent| agent.agent_id.clone()).collect();
     let assigned = state.store.agent_voices(catalog.clone(), ids).await?;
     let worker_connected = state.store.voice_speech_status().is_some();

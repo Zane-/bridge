@@ -195,7 +195,7 @@ export function VoiceSettingsSection() {
         </SettingsGroup>
       ) : null}
 
-      {status?.enabled ? <AgentVoicesSection /> : null}
+      {status?.enabled ? <AgentVoicesSection refreshOn={status} /> : null}
 
       {status && !status.enabled ? (
         <SettingsSectionCard>

@@ -206,7 +206,7 @@ export function createBridgeApi(config: ApiClientConfig) {
       binary?: boolean;
     },
   ): Promise<T> {
-    const base =(opts?.serverUrlOverride ?? config.getServerUrl()).trim().replace(/\/+$/, '');
+    const base = (opts?.serverUrlOverride ?? config.getServerUrl()).trim().replace(/\/+$/, '');
     const url = `${base}${path}`;
     const headers: Record<string, string> = {
       Accept: 'application/json',

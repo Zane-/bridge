@@ -15,6 +15,12 @@ enabled = true
 livekit_url = "wss://<hub>.<tailnet>.ts.net:7880"
 livekit_api_url = "http://127.0.0.1:7880"`;
 
+const ENGINE_TEXT = {
+  local: { value: 'Local', detail: 'No vendor key needed' },
+  stand_ins: { value: 'Stand-ins', detail: 'No real speech: started with --fake-vendors' },
+  unknown: { value: 'Unknown', detail: 'Update and restart the voice worker' },
+};
+
 function errorText(err: unknown): string {
   if (err instanceof ApiError && err.status === 404) {
     return 'This hub is older than the app. Update and restart it to set up voice calls.';
@@ -87,6 +93,15 @@ export function VoiceSettingsSection() {
       value={check.ok ? 'Works' : 'Failed'}
     />
   );
+  // A worker says nothing until something fails, so this is not proof that speech works.
+  const serviceRow = (title: string, health: 'ok' | 'down') => (
+    <SettingsRow
+      icon={health === 'ok' ? 'check-circle' : 'x-circle'}
+      iconTone={health === 'ok' ? 'neutral' : 'danger'}
+      title={title}
+      value={health === 'ok' ? 'No problem reported' : 'Down'}
+    />
+  );
   const failures = report ? [report.server, report.address].filter((check) => !check.ok) : [];
 
   return (
@@ -151,7 +166,10 @@ export function VoiceSettingsSection() {
       ) : null}
 
       {status?.enabled ? (
-        <SettingsGroup title="Speech">
+        <SettingsGroup
+          title="Speech"
+          footer="Problems show here only during a call. The voice worker's output says what went wrong."
+        >
           <SettingsRow
             isFirst
             icon="hub"
@@ -160,13 +178,19 @@ export function VoiceSettingsSection() {
             subtitle={status.worker_connected ? undefined : 'Needed for captions and agent voices'}
             value={status.worker_connected ? 'Connected' : 'Not running'}
           />
-          <SettingsRow
-            icon="alert"
-            iconTone="neutral"
-            title="Speech vendors"
-            subtitle="None is built into the worker yet"
-            value="Not set up"
-          />
+          {status.speech ? (
+            <>
+              <SettingsRow
+                icon={status.speech.engine === 'local' ? 'check-circle' : 'alert'}
+                iconTone={status.speech.engine === 'local' ? 'success' : 'warning'}
+                title="Speech engines"
+                subtitle={ENGINE_TEXT[status.speech.engine ?? 'unknown'].detail}
+                value={ENGINE_TEXT[status.speech.engine ?? 'unknown'].value}
+              />
+              {serviceRow('Speech to text', status.speech.stt)}
+              {serviceRow('Text to speech', status.speech.tts)}
+            </>
+          ) : null}
         </SettingsGroup>
       ) : null}
 

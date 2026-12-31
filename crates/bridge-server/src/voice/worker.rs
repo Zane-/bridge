@@ -5,7 +5,7 @@ use std::convert::Infallible;
 use std::future;
 use std::time::Duration;
 
-use axum::extract::{Path, Request, State};
+use axum::extract::{Path, Query, Request, State};
 use axum::http::{StatusCode, header};
 use axum::middleware::{self, Next};
 use axum::response::sse::{Event, KeepAlive, Sse};
@@ -14,7 +14,7 @@ use axum::routing::{get, post};
 use axum::{Json, Router};
 use bridge_core::{
     BridgeError, Call, HeardLine, HubEvent, MAX_WORKER_USAGE_AUDIO_MS, ParticipantKind,
-    SpeechCommand, SpeechReport, SpeechState, UsdCost, VendorStatus, WorkerCallUsage,
+    SpeechCommand, SpeechEngine, SpeechReport, SpeechState, UsdCost, VendorStatus, WorkerCallUsage,
     WorkerUsageKind,
 };
 use futures_util::stream::{self, PollNext, StreamExt};
@@ -84,13 +84,27 @@ fn speech_event(command: &SpeechCommand) -> Event {
     Event::default().event(name).data(data.to_string())
 }
 
+#[derive(Debug, Deserialize)]
+struct EventsQuery {
+    /// The speech engines the worker runs. Text, so that a newer worker's answer is not refused.
+    speech: Option<String>,
+}
+
 /// `GET /api/voice/worker/events`: the running calls, then every change, reply to speak and reply
 /// to stop. Calls show the worker as down while no such stream is open.
-async fn events(State(state): State<AppState>) -> ApiResult<Response> {
+async fn events(
+    State(state): State<AppState>,
+    Query(query): Query<EventsQuery>,
+) -> ApiResult<Response> {
+    let engine = match query.speech.as_deref() {
+        Some("local") => Some(SpeechEngine::Local),
+        Some("stand_ins") => Some(SpeechEngine::StandIns),
+        _ => None,
+    };
     // Subscribe first, so a change made while the snapshot is read is not lost.
     let changes = state.store.subscribe();
     let speech = state.store.subscribe_speech();
-    let connection = state.store.connect_voice_worker();
+    let connection = state.store.connect_voice_worker(engine);
     let calls = state
         .store
         .list_calls(None, true, MAX_SNAPSHOT_CALLS)

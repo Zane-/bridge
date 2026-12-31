@@ -295,7 +295,8 @@ pub use voice::{
     MAX_PROPOSAL_DESCRIPTION_CHARS, MAX_PROPOSAL_FEEDBACK_CHARS, MAX_PROPOSAL_TITLE_CHARS,
     MAX_UTTERANCE_ID_CHARS, MAX_WORKER_USAGE_AUDIO_MS, NewProposal, ParticipantKind,
     ProposalChange, ProposalKind, ProposalState, ServiceHealth, Speech, SpeechCommand,
-    SpeechReport, SpeechState, VendorStatus, WorkerCallUsage, WorkerUsageKind,
+    SpeechEngine, SpeechReport, SpeechState, SpeechStatus, VendorStatus, WorkerCallUsage,
+    WorkerUsageKind,
 };
 pub use work_queue::{
     CloseHandout, HandOutTask, HandoutState, MAX_AUTO_DRIVE_FINISHED_ATTEMPTS,

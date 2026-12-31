@@ -69,16 +69,109 @@ pub(super) async fn check(report: &mut Report, client: &Client, url: &str, sign_
         }
         None => report.warn(VOICE, "could not ask the hub to try LiveKit"),
     }
-    if status["worker_connected"] == true {
-        report.ok(VOICE, "a voice worker is connected");
-    } else {
+    check_speech(report, &status);
+}
+
+/// The voice worker, and what it says of speech.
+fn check_speech(report: &mut Report, status: &Value) {
+    if status["worker_connected"] != true {
         report.warn(
             VOICE,
-            "no voice worker is connected, so calls have no captions or agent voices",
+            "no voice worker is connected, so calls have no captions or agent voices. If you \
+             started one, its output says why it stopped",
+        );
+        return;
+    }
+    report.ok(VOICE, "a voice worker is connected");
+    // A hub older than this command does not say.
+    let Some(speech) = status.get("speech") else {
+        return;
+    };
+    match speech["engine"].as_str() {
+        Some("local") => report.ok(
+            VOICE,
+            "speech runs on the voice worker's machine and needs no vendor key",
+        ),
+        Some("stand_ins") => report.warn(
+            VOICE,
+            "the voice worker runs stand-ins (--fake-vendors), so captions and agent voices are \
+             not real. Start it without that flag",
+        ),
+        _ => report.warn(
+            VOICE,
+            "the voice worker does not say which speech engines it runs. Update and restart it",
+        ),
+    }
+    for (service, name) in [("stt", "speech to text"), ("tts", "text to speech")] {
+        if speech[service] == "down" {
+            report.fail(
+                VOICE,
+                format!("{name} is down in a running call. The voice worker's output says why"),
+            );
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use serde_json::json;
+
+    use super::super::Level;
+    use super::*;
+
+    fn lines(status: &Value) -> Vec<(Level, String)> {
+        let mut report = Report { lines: Vec::new() };
+        check_speech(&mut report, status);
+        report
+            .lines
+            .into_iter()
+            .map(|(level, _, text)| (level, text))
+            .collect()
+    }
+
+    fn connected(engine: &Value, stt: &str, tts: &str) -> Value {
+        json!({
+            "worker_connected": true,
+            "speech": { "engine": engine, "stt": stt, "tts": tts },
+        })
+    }
+
+    #[test]
+    fn a_service_that_is_down_fails() {
+        let shown = lines(&connected(&json!("local"), "ok", "down"));
+        let failed: Vec<&str> = shown
+            .iter()
+            .filter(|(level, _)| *level == Level::Fail)
+            .map(|(_, text)| text.as_str())
+            .collect();
+        assert_eq!(failed.len(), 1, "{shown:?}");
+        assert!(failed[0].starts_with("text to speech is down"), "{shown:?}");
+    }
+
+    #[test]
+    fn local_speech_with_nothing_down_is_all_well() {
+        let shown = lines(&connected(&json!("local"), "ok", "ok"));
+        assert!(
+            shown.iter().all(|(level, _)| *level == Level::Ok),
+            "{shown:?}"
         );
     }
-    report.warn(
-        VOICE,
-        "speech vendors are not checked: none is built into the voice worker yet",
-    );
+
+    #[test]
+    fn stand_ins_and_an_unsaid_engine_are_warned_of() {
+        for engine in [json!("stand_ins"), Value::Null] {
+            let shown = lines(&connected(&engine, "ok", "ok"));
+            assert!(
+                shown.iter().any(|(level, _)| *level == Level::Warn),
+                "{engine}: {shown:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn an_older_hub_is_only_asked_about_the_connection() {
+        assert_eq!(lines(&json!({ "worker_connected": true })).len(), 1);
+        let shown = lines(&json!({ "worker_connected": false, "speech": null }));
+        assert!(matches!(shown.as_slice(), [(Level::Warn, _)]), "{shown:?}");
+    }
 }

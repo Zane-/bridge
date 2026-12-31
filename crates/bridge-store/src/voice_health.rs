@@ -3,7 +3,7 @@
 
 use std::collections::BTreeMap;
 
-use bridge_core::{Call, CallHealth, ServiceHealth, VendorStatus};
+use bridge_core::{Call, CallHealth, MAX_ROUTER_LABEL_CHARS, ServiceHealth, VendorStatus};
 
 #[derive(Debug, Default)]
 pub(crate) struct VoiceHealth {
@@ -11,6 +11,8 @@ pub(crate) struct VoiceHealth {
     workers: usize,
     /// The last report for each call whose vendors are not all working.
     vendors: BTreeMap<String, VendorStatus>,
+    /// Vendor of the connected worker's router, if it has one.
+    router: Option<String>,
 }
 
 impl VoiceHealth {
@@ -32,7 +34,27 @@ impl VoiceHealth {
         }
         // A worker reports again when it reconnects, so nothing it said before still holds.
         self.vendors.clear();
+        self.router = None;
         true
+    }
+
+    pub(crate) fn router(&self) -> Option<&str> {
+        self.router.as_deref()
+    }
+
+    /// Records the worker's router. Returns whether calls now show something else.
+    pub(crate) fn set_router(&mut self, label: Option<String>) -> bool {
+        let label = label
+            .map(|l| {
+                l.trim()
+                    .chars()
+                    .take(MAX_ROUTER_LABEL_CHARS)
+                    .collect::<String>()
+            })
+            .filter(|l| !l.is_empty() && self.workers > 0);
+        let changed = label != self.router;
+        self.router = label;
+        changed
     }
 
     /// Takes a report on a call's vendors. Returns whether it differs from the last one.
@@ -55,8 +77,10 @@ impl VoiceHealth {
         if !call.is_active() {
             self.vendors.remove(&call.id);
             call.health = None;
+            call.router = None;
             return;
         }
+        call.router.clone_from(&self.router);
         call.health = Some(if self.workers == 0 {
             CallHealth {
                 worker: ServiceHealth::Down,

@@ -18,6 +18,7 @@ use uuid::Uuid;
 
 use crate::calls::{require_active_call, require_call};
 use crate::helpers::{map_sqlite_err, require_non_empty};
+use crate::routing;
 
 /// What a request asks the agent's runner for.
 const WANTS_DRAFT: &str = "draft";
@@ -664,8 +665,11 @@ pub(crate) fn heard(conn: &Connection, call: &Call, text: &str) -> BridgeResult<
     }
     let everyone = names.concat();
     let mut changed = false;
+    let mut addressed = false;
     for (agent, own) in agents.iter().zip(&names) {
-        changed |= match address(text, own, &everyone) {
+        let how = address(text, own, &everyone);
+        addressed |= how.is_some();
+        changed |= match how {
             Some(Address::CallOn) => {
                 call_on_agent(conn, &call.id, agent, HandReason::Addressed)?
             }
@@ -688,6 +692,9 @@ pub(crate) fn heard(conn: &Connection, call: &Call, text: &str) -> BridgeResult<
             }
             _ => false,
         };
+    }
+    if addressed {
+        routing::handled(conn, &call.id)?;
     }
     for mut hand in hands(conn, &call.id)? {
         if hand.state == HandState::Raised

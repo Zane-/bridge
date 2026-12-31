@@ -5,21 +5,19 @@
 
 use bridge_core::{
     BridgeError, BridgeResult, Call, CallLine, HeardLine, LATE_LINE_SECS, MAX_CALL_LINE_CHARS,
-    MAX_UTTERANCE_ID_CHARS, ParticipantKind, Speech, SpeechCommand, SpeechReport, SpeechState,
+    MAX_UTTERANCE_ID_CHARS, ParticipantKind, SpeechCommand, SpeechReport, SpeechState,
     now_rfc3339, now_utc, redact_secrets,
 };
 use rusqlite::{Connection, OptionalExtension, Row, TransactionBehavior, params};
 use tokio::sync::broadcast;
-use uuid::Uuid;
 
-use crate::calls::{require_active_call, require_call};
+use crate::calls::require_call;
 use crate::helpers::{map_sqlite_err, require_non_empty};
+use crate::{floor, routing};
 
 const LINE_COLUMNS: &str =
     "seq, call_id, agent_id, kind, utterance_id, text, started_at_ms, interrupted";
 
-/// A speech the worker has not started.
-const QUEUED: &str = "queued";
 /// A speech being played.
 const SPEAKING: &str = "speaking";
 /// A speech the worker is finished with.
@@ -106,9 +104,10 @@ fn send<T>(events: &broadcast::Sender<T>, event: T) {
 pub(crate) fn heard_line(
     conn: &mut Connection,
     events: &broadcast::Sender<CallLine>,
+    commands: &broadcast::Sender<SpeechCommand>,
     call_id: &str,
     heard: &HeardLine,
-) -> BridgeResult<Option<CallLine>> {
+) -> BridgeResult<(Option<CallLine>, Option<Call>)> {
     let utterance_id = require_non_empty("utterance_id", &heard.utterance_id)?.to_string();
     check_length("utterance_id", &utterance_id, MAX_UTTERANCE_ID_CHARS)?;
     check_length("text", &heard.text, MAX_CALL_LINE_CHARS)?;
@@ -140,7 +139,7 @@ pub(crate) fn heard_line(
         )
         .map_err(|err| map_sqlite_err("check transcript line", &err))?;
     if over {
-        return Ok(None);
+        return Ok((None, None));
     }
     let mut line = CallLine {
         seq: None,
@@ -154,74 +153,28 @@ pub(crate) fn heard_line(
         is_final: heard.is_final,
         interrupted: false,
     };
+    let running = call.ended_at.is_none();
+    if running && !line.text.is_empty() {
+        routing::heard_now(&tx, &line.call_id)?;
+    }
     // An utterance that came to nothing still sends its last caption, which clears the others.
+    let mut floor_call = None;
+    let mut speech = None;
     if line.is_final && !line.text.is_empty() {
         line.seq = Some(insert_line(&tx, &line)?);
+        if running {
+            let call = require_call(&tx, &line.call_id)?;
+            if floor::heard(&tx, &call, &line.text)? {
+                speech = floor::release(&tx, &call)?;
+                floor_call = Some(require_call(&tx, &call.id)?);
+            }
+        }
     }
     tx.commit()
         .map_err(|err| map_sqlite_err("commit transcript line", &err))?;
     send(events, line.clone());
-    Ok(Some(line))
-}
-
-/// Hands an agent's reply to the worker to speak.
-pub(crate) fn request_speech(
-    conn: &mut Connection,
-    events: &broadcast::Sender<SpeechCommand>,
-    call_id: &str,
-    agent_id: &str,
-    text: &str,
-) -> BridgeResult<Speech> {
-    let text = require_non_empty("text", text)?;
-    check_length("text", text, MAX_CALL_LINE_CHARS)?;
-    let tx = conn
-        .transaction_with_behavior(TransactionBehavior::Immediate)
-        .map_err(|err| map_sqlite_err("begin speech", &err))?;
-    let call = require_active_call(&tx, call_id)?;
-    let Some(agent_part) = call.participants.iter().find(|p| {
-        p.kind == ParticipantKind::Agent
-            && p.left_at.is_none()
-            && p.handle.eq_ignore_ascii_case(agent_id)
-    }) else {
-        return Err(BridgeError::InvalidInput(format!(
-            "agent '{agent_id}' is not in this call"
-        )));
-    };
-    if let (Some(used), Some(budget)) = (agent_part.replies_used, agent_part.reply_budget)
-        && budget > 0
-        && used >= budget
-    {
-        return Err(BridgeError::Conflict(format!(
-            "agent '{agent_id}' has reached its reply budget ({used}/{budget}) for this call"
-        )));
-    }
-    let agent = agent_part.handle.clone();
-    let speech = Speech {
-        speech_id: Uuid::new_v4().to_string(),
-        call_id: call.id,
-        project_slug: call.project_slug,
-        agent_id: agent,
-        // Masked before the worker sees it, so the vendor never gets a credential and
-        // `played_chars` counts into the same text the transcript keeps.
-        text: redact_secrets(text),
-    };
-    tx.execute(
-        "INSERT INTO call_speeches (id, call_id, agent_id, text, state, created_at) \
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
-        params![
-            speech.speech_id,
-            speech.call_id,
-            speech.agent_id,
-            speech.text,
-            QUEUED,
-            now_rfc3339()
-        ],
-    )
-    .map_err(|err| map_sqlite_err("insert speech", &err))?;
-    tx.commit()
-        .map_err(|err| map_sqlite_err("commit speech", &err))?;
-    send(events, SpeechCommand::Speak(speech.clone()));
-    Ok(speech)
+    floor::send(commands, speech);
+    Ok((Some(line), floor_call))
 }
 
 /// Tells the worker to stop whatever an agent has not finished saying in a call. Its reports on
@@ -250,14 +203,16 @@ pub(crate) fn stop_speeches(
 }
 
 /// Takes the worker's report on a speech. A finished or cut-off one joins the transcript with only
-/// what was played. Returns the caption sent, or `None` when the report changed nothing.
+/// what was played, and lets the next reply through. Returns the caption sent and the call, or
+/// neither when the report changed nothing.
 pub(crate) fn report_speech(
     conn: &mut Connection,
     events: &broadcast::Sender<CallLine>,
+    commands: &broadcast::Sender<SpeechCommand>,
     call_id: &str,
     speech_id: &str,
     report: SpeechReport,
-) -> BridgeResult<Option<CallLine>> {
+) -> BridgeResult<(Option<CallLine>, Option<Call>)> {
     let tx = conn
         .transaction_with_behavior(TransactionBehavior::Immediate)
         .map_err(|err| map_sqlite_err("begin speech report", &err))?;
@@ -273,7 +228,7 @@ pub(crate) fn report_speech(
         .map_err(|err| map_sqlite_err("read speech", &err))?
         .ok_or_else(|| BridgeError::NotFound(format!("speech '{speech_id}'")))?;
     if state == DONE || (report.state == SpeechState::Started && state == SPEAKING) {
-        return Ok(None);
+        return Ok((None, None));
     }
     let played = match report.state {
         SpeechState::Started | SpeechState::Finished => None,
@@ -321,10 +276,15 @@ pub(crate) fn report_speech(
     if is_final && !never_said {
         line.seq = Some(insert_line(&tx, &line)?);
     }
+    let call = require_call(&tx, &line.call_id)?;
+    floor::reported(&tx, &call, speech_id, report.state, played)?;
+    let speech = floor::release(&tx, &call)?;
+    let call = require_call(&tx, &call.id)?;
     tx.commit()
         .map_err(|err| map_sqlite_err("commit speech report", &err))?;
     send(events, line.clone());
-    Ok(Some(line))
+    floor::send(commands, speech);
+    Ok((Some(line), Some(call)))
 }
 
 /// A call's transcript in order, starting after the line `after`.

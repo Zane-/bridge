@@ -908,6 +908,10 @@ CREATE TABLE IF NOT EXISTS call_participants (
     state_detail TEXT,
     replies_used INTEGER,
     reply_budget INTEGER,
+    -- When the agent last spoke or was dismissed, which the router's cooldown counts from.
+    cooled_at TEXT,
+    -- What the agent's runner says people call it, as a JSON array.
+    spoken_names TEXT,
     PRIMARY KEY (call_id, kind, agent_id)
 );
 
@@ -958,7 +962,49 @@ CREATE TABLE IF NOT EXISTS call_speeches (
     text TEXT NOT NULL,
     state TEXT NOT NULL,
     started_at_ms INTEGER,
-    created_at TEXT NOT NULL
+    created_at TEXT NOT NULL,
+    -- Kept to raise the hand again if none of it is heard.
+    preview TEXT,
+    based_on_seq INTEGER,
+    -- When a reply that was already drafted was called on, and how long it took to start.
+    prepared_call_at TEXT,
+    start_latency_ms INTEGER
+);
+
+-- Agents' hands: asked for a draft, raised with one, or called on. One per agent. The draft is
+-- never sent to clients.
+CREATE TABLE IF NOT EXISTS call_hands (
+    call_id TEXT NOT NULL REFERENCES calls(id) ON DELETE CASCADE,
+    agent_id TEXT NOT NULL COLLATE NOCASE,
+    state TEXT NOT NULL,
+    reason TEXT NOT NULL,
+    wants TEXT NOT NULL,
+    request_id TEXT NOT NULL,
+    preview TEXT,
+    draft TEXT,
+    speech_id TEXT,
+    based_on_seq INTEGER NOT NULL DEFAULT 0,
+    stale INTEGER NOT NULL DEFAULT 0,
+    prepared INTEGER NOT NULL DEFAULT 0,
+    requested_at TEXT NOT NULL,
+    raised_at TEXT,
+    called_at TEXT,
+    PRIMARY KEY (call_id, agent_id)
+);
+
+-- What the router has been asked about in a call.
+CREATE TABLE IF NOT EXISTS call_routing (
+    call_id TEXT PRIMARY KEY NOT NULL REFERENCES calls(id) ON DELETE CASCADE,
+    -- The last transcript line it was given or that needed no asking.
+    routed_seq INTEGER NOT NULL DEFAULT 0,
+    -- When a person was last heard, mid-sentence or not.
+    heard_at TEXT,
+    asked_at TEXT,
+    -- The question still waiting for an answer, and the agents it offered (JSON).
+    route_id TEXT,
+    offered TEXT,
+    -- Drafts the router has asked for, against the cap on unprompted ones.
+    unprompted INTEGER NOT NULL DEFAULT 0
 );
 
 -- Tasks and bugs proposed in a call. Approving one files a work item.
@@ -1207,6 +1253,7 @@ pub(crate) fn init_schema(conn: &Connection) -> BridgeResult<()> {
     ensure_goal_checkin_columns(conn)?;
     ensure_invite_columns(conn)?;
     ensure_call_participant_columns(conn)?;
+    ensure_call_speech_columns(conn)?;
     ensure_member_columns(conn)?;
     ensure_milestone_columns(conn)?;
     ensure_forum_threads_columns(conn)?;
@@ -1362,6 +1409,25 @@ fn ensure_invite_columns(conn: &Connection) -> BridgeResult<()> {
 }
 
 /// Ensures `call_participants` tables written before Voice 2a status/budget tracking carry those columns.
+fn ensure_call_speech_columns(conn: &Connection) -> BridgeResult<()> {
+    let columns = table_columns(conn, "call_speeches")?;
+    for (column, ty) in [
+        ("preview", "TEXT"),
+        ("based_on_seq", "INTEGER"),
+        ("prepared_call_at", "TEXT"),
+        ("start_latency_ms", "INTEGER"),
+    ] {
+        if !columns.contains(column) {
+            conn.execute(
+                &format!("ALTER TABLE call_speeches ADD COLUMN {column} {ty}"),
+                [],
+            )
+            .map_err(|err| map_sqlite_err("add call_speeches column", &err))?;
+        }
+    }
+    Ok(())
+}
+
 fn ensure_call_participant_columns(conn: &Connection) -> BridgeResult<()> {
     let columns = table_columns(conn, "call_participants")?;
     for (column, ty) in [
@@ -1369,6 +1435,8 @@ fn ensure_call_participant_columns(conn: &Connection) -> BridgeResult<()> {
         ("state_detail", "TEXT"),
         ("replies_used", "INTEGER"),
         ("reply_budget", "INTEGER"),
+        ("cooled_at", "TEXT"),
+        ("spoken_names", "TEXT"),
     ] {
         if !columns.contains(column) {
             conn.execute(

@@ -14,7 +14,7 @@ use uuid::Uuid;
 
 use crate::calls::{require_active_call, require_call};
 use crate::helpers::{map_sqlite_err, require_non_empty};
-use crate::items;
+use crate::{floor, items};
 
 const PROPOSAL_COLUMNS: &str = "p.id, p.call_id, c.project_slug, p.kind, p.title, p.description, \
      p.proposed_by, p.proposed_by_kind, p.version, p.state, p.feedback, p.feedback_by, p.item_id, \
@@ -28,6 +28,8 @@ pub(crate) struct Outcome {
     pub changed: bool,
     /// The work item an approval filed.
     pub filed: Option<WorkItem>,
+    /// Whether the change called on the proposing agent.
+    pub called: bool,
 }
 
 fn row_to_proposal(row: &Row<'_>) -> rusqlite::Result<CallProposal> {
@@ -357,6 +359,7 @@ pub(crate) fn change_proposal(
             proposal,
             changed: false,
             filed: None,
+            called: false,
         });
     }
     if !proposal.state.is_open() {
@@ -372,6 +375,7 @@ pub(crate) fn change_proposal(
         )));
     }
     let mut filed = None;
+    let mut called = false;
     match change {
         ProposalChange::Edit {
             kind,
@@ -389,7 +393,11 @@ pub(crate) fn change_proposal(
             title.as_deref(),
             description.as_deref(),
         )?,
-        ProposalChange::Feedback { feedback } => ask(&mut proposal, &call, &feedback, actor)?,
+        ProposalChange::Feedback { feedback } => {
+            ask(&mut proposal, &call, &feedback, actor)?;
+            floor::feedback_asked(&tx, &call, &proposal.proposed_by)?;
+            called = true;
+        }
         ProposalChange::Approve => {
             let item = file_item(&tx, &proposal, actor)?;
             proposal.item_id = Some(item.id.clone());
@@ -411,5 +419,6 @@ pub(crate) fn change_proposal(
         proposal,
         changed: true,
         filed,
+        called,
     })
 }

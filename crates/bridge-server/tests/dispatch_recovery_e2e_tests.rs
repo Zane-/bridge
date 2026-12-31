@@ -13,10 +13,11 @@ use std::time::Duration;
 
 use anyhow::{Result, bail};
 use bridge_core::{
-    AgentRole, ClaimDispatch, CompleteDispatchRun, CreateThread, DispatchRouteFilter, DispatchRun,
-    DispatchRunState, Message, MessageSource, NotStarted, PermissionProfile, PostMessage,
-    ReadMessagesFilter, RunEventData, RunEventInput, SessionRoute, SessionState,
-    UpdateDispatchRunWorkspace, UsageLimit, format_timestamp,
+    AgentRole, ClaimDispatch, ClaimItem, CompleteDispatchRun, CreateItem, CreateThread,
+    DispatchRouteFilter, DispatchRun, DispatchRunState, ItemKind, ItemStatus, Message,
+    MessageSource, NotStarted, PermissionProfile, PostMessage, Priority, ReadMessagesFilter,
+    RunEventData, RunEventInput, SessionRoute, SessionState, UpdateDispatchRunWorkspace,
+    UsageLimit, format_timestamp,
 };
 use bridge_dispatch::{
     AgentDispatchConfig, DispatchConfig, DispatchStats, DispatcherRunner, DriverRuntime, HubClient,
@@ -1372,7 +1373,7 @@ async fn a_batch_held_over_a_restart_says_so_until_it_starts() -> Result<()> {
 async fn a_turn_whose_usage_limit_has_reset_says_that_the_agent_is_busy() -> Result<()> {
     let busy = "while [ ! -e refused ]; do sleep 0.02; done";
     let other = format!("{busy}\n{SUCCEED}");
-    let rig = Rig::new(&[&other, &refused(1), SUCCEED]).await?;
+    let rig = Rig::new(&[&other, &refused(3), SUCCEED]).await?;
     let mut config = rig.config();
     config.agents[0].max_concurrent = 2;
     let runner = rig
@@ -1405,7 +1406,7 @@ async fn a_turn_whose_usage_limit_has_reset_says_that_the_agent_is_busy() -> Res
 
 #[tokio::test]
 async fn a_turn_that_posted_before_a_usage_limit_is_not_run_again() -> Result<()> {
-    let refused = format!("while [ ! -e posted ]; do sleep 0.02; done\n{}", refused(1));
+    let refused = format!("while [ ! -e posted ]; do sleep 0.02; done\n{}", refused(2));
     let rig = Rig::new(&[&refused, SUCCEED]).await?;
     rig.ask().await?;
     let live = rig.start_checking(Some(0))?;
@@ -1423,7 +1424,7 @@ async fn a_turn_that_posted_before_a_usage_limit_is_not_run_again() -> Result<()
 
 #[tokio::test]
 async fn a_post_from_another_turn_does_not_stop_the_retry_after_a_usage_limit() -> Result<()> {
-    let refuse_when_told = format!("while [ ! -e posted ]; do sleep 0.02; done\n{}", refused(1));
+    let refuse_when_told = format!("while [ ! -e posted ]; do sleep 0.02; done\n{}", refused(2));
     let busy = "while [ ! -e refused ]; do sleep 0.02; done";
     let other = format!("{busy}\n{SUCCEED}");
     let rig = Rig::new(&[&refuse_when_told, &other, SUCCEED]).await?;
@@ -1561,5 +1562,203 @@ async fn a_second_worktree_turn_waits_for_the_first_to_release_its_lock() -> Res
     let recorded_cwd = std::fs::canonicalize(std::fs::read_to_string(&call_log)?.trim())?;
     let expected_cwd = std::fs::canonicalize(&wt_loc.path)?;
     assert_eq!(recorded_cwd, expected_cwd);
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_cross_channel_post_from_a_sibling_run_does_not_block_restart_recovery() -> Result<()> {
+    let rig = Rig::new(&[HANG, HANG, SUCCEED]).await?;
+    let mut config = rig.config();
+    config.agents[0].max_concurrent = 2;
+
+    // Stagger the two triggers so `fake-claude` writes `args-1` before the second CLI starts.
+    rig.post("item:task-a", "zane", AgentRole::Admin, "@opus-mac start A")
+        .await?;
+    let live = Rig::start(rig.runner(config.clone())?);
+    rig.called(1).await?;
+    rig.post("item:task-b", "zane", AgentRole::Admin, "@opus-mac start B")
+        .await?;
+    rig.called(2).await?;
+
+    let runs = rig.runs().await?;
+    let run_a = runs
+        .iter()
+        .find(|r| r.scope_key == "item:task-a")
+        .expect("run A")
+        .clone();
+    let run_b = runs
+        .iter()
+        .find(|r| r.scope_key == "item:task-b")
+        .expect("run B")
+        .clone();
+
+    // Sibling run B posts a coordination note INTO run A's own channel (`item:task-a`).
+    rig.server
+        .store
+        .post_session_message(
+            PostMessage {
+                project_slug: "penny".to_string(),
+                channel: "item:task-a".to_string(),
+                author_id: AGENT.to_string(),
+                author_display: None,
+                author_role: Some(AgentRole::Agent),
+                body: "Heads up from task B".to_string(),
+                mentions: vec![],
+                source: MessageSource::Mcp,
+                external_ref: None,
+            },
+            &run_b.id,
+        )
+        .await?;
+    live.stop().await?;
+
+    let live = Rig::start_from(rig.runner(config)?, None);
+    rig.called(3).await?;
+    let ended = rig.ended(2).await?;
+    live.stop().await?;
+
+    let final_a = ended.iter().find(|r| r.id == run_a.id).expect("final A");
+    let final_b = ended.iter().find(|r| r.id == run_b.id).expect("final B");
+    assert_eq!(
+        final_a.state,
+        DispatchRunState::Succeeded,
+        "sibling cross-channel post must not block restart recovery for run A"
+    );
+    assert_eq!(
+        final_b.state,
+        DispatchRunState::Retired,
+        "run B posted on a read-only turn and should not double-reply"
+    );
+    Ok(())
+}
+
+fn init_git_repo(dir: &std::path::Path) -> Result<()> {
+    use std::process::Command;
+
+    let run_git = |args: &[&str]| -> Result<()> {
+        let ok = Command::new("git")
+            .arg("-C")
+            .arg(dir)
+            .args(args)
+            .status()?
+            .success();
+        anyhow::ensure!(ok, "git {args:?} failed");
+        Ok(())
+    };
+    run_git(&["init", "-b", "main"])?;
+    run_git(&["config", "user.email", "test@example.com"])?;
+    run_git(&["config", "user.name", "Test"])?;
+    std::fs::write(dir.join("README.md"), "# test\n")?;
+    run_git(&["add", "."])?;
+    run_git(&["commit", "-q", "-m", "init"])?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_claimed_in_progress_worktree_task_requeues_after_restart_despite_interim_post()
+-> Result<()> {
+    let rig = Rig::new(&[HANG, SUCCEED]).await?;
+    init_git_repo(&rig.dir)?;
+
+    let task = rig
+        .server
+        .store
+        .create_item(CreateItem {
+            project_slug: "penny".to_string(),
+            external_id: None,
+            title: "Finish implementation".to_string(),
+            kind: ItemKind::Task,
+            status: Some(ItemStatus::Ready),
+            priority: Priority::P1,
+            description: String::new(),
+            author_id: "zane".to_string(),
+            author_model: None,
+            pr_number: None,
+            pr_url: None,
+            branch: None,
+            head_sha: None,
+            checks_status: None,
+            is_draft: false,
+            is_fork: false,
+            parent_id: None,
+            blocked_by: vec![],
+            acceptance_criteria: vec![],
+            external_readonly: false,
+            milestone_id: None,
+            from_github_sync: false,
+            allow_checks_event: false,
+        })
+        .await?;
+    rig.server
+        .store
+        .claim_item(ClaimItem {
+            item_id: task.id.clone(),
+            agent_id: AGENT.to_string(),
+            lease_secs: Some(3600),
+            note: None,
+            force: false,
+            claim_scope: None,
+            claim_session: None,
+            actor: None,
+            stale_claim_session: None,
+        })
+        .await?;
+
+    // Ephemeral worktrees run in a subdirectory, so wrap `fake-claude` to run from `rig.dir`.
+    let wt_cli = rig.dir.join("wt-fake-claude");
+    std::fs::write(
+        &wt_cli,
+        format!(
+            "#!/bin/sh\ncd '{}'\nexec '{}' \"$@\"\n",
+            rig.dir.display(),
+            rig.dir.join("fake-claude").display()
+        ),
+    )?;
+    std::fs::set_permissions(&wt_cli, std::fs::Permissions::from_mode(0o755))?;
+
+    let mut config = rig.config();
+    config
+        .projects
+        .get_mut("penny")
+        .unwrap()
+        .allow_agent_worktree_edit = true;
+    config.agents[0].permission_profile = PermissionProfile::WorktreeEdit;
+    config.agents[0].binary = Some(wt_cli);
+
+    let scope = format!("item:{}", task.id);
+    rig.post(&scope, "zane", AgentRole::Admin, "@opus-mac implement it")
+        .await?;
+    let live = Rig::start(rig.runner(config.clone())?);
+    rig.called(1).await?;
+
+    let run = rig.runs().await?.remove(0);
+    rig.server
+        .store
+        .post_session_message(
+            PostMessage {
+                project_slug: "penny".to_string(),
+                channel: scope.clone(),
+                author_id: AGENT.to_string(),
+                author_display: None,
+                author_role: Some(AgentRole::Agent),
+                body: "Picked up task, reading the codebase first.".to_string(),
+                mentions: vec![],
+                source: MessageSource::Mcp,
+                external_ref: None,
+            },
+            &run.id,
+        )
+        .await?;
+    live.stop().await?;
+    assert_eq!(rig.runs().await?[0].state, DispatchRunState::Retired);
+
+    // Next dispatcher restarts and automatically requeues the unfinished claimed task.
+    let live = Rig::start_from(rig.runner(config)?, None);
+    rig.called(2).await?;
+    let ended = rig.ended(1).await?;
+    live.stop().await?;
+    assert_eq!(ended[0].id, run.id);
+    assert_eq!(ended[0].state, DispatchRunState::Succeeded);
+    assert!(rig.prompt(2).contains("was cut off by a restart"));
     Ok(())
 }

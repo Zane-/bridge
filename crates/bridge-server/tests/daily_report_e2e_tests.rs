@@ -1721,3 +1721,103 @@ async fn viewer_cannot_read_private_or_superseded_reports_in_files_attachments_o
 
     assert_mcp_viewer_privacy(&server, &fx).await
 }
+
+#[tokio::test]
+async fn on_demand_report_includes_activity_recorded_in_the_same_millisecond_without_double_counting()
+-> Result<()> {
+    let server = TestServer::spawn(AuthConfig::default(), vec![]).await?;
+    let proj = server.store.upsert_project(project("penny")).await?;
+    server.mint_token("zane", AgentRole::Admin).await?;
+
+    add_verification_run(
+        &server,
+        "penny",
+        "cccccccccccccccccccccccccccccccccccccccc",
+        "rust",
+        VerificationState::Failed,
+    )
+    .await?;
+    let runs = server
+        .store
+        .list_verification_runs(bridge_core::VerificationFilter {
+            project_slug: Some("penny".to_string()),
+            sha: None,
+            suite: None,
+            limit: Some(5),
+        })
+        .await?;
+    let exact_ts = bridge_core::parse_timestamp(
+        runs[0]
+            .finished_at
+            .as_deref()
+            .context("verification finished_at")?,
+    )?;
+
+    // Generating on-demand at the exact same millisecond as `finished_at` must include the run.
+    let (report, created) =
+        generate_report(server.store.as_ref(), &proj, exact_ts, "zane", false).await?;
+    assert!(created);
+    let md = String::from_utf8(
+        server
+            .store
+            .get_attachment(&report.attachment_id)
+            .await?
+            .data,
+    )?;
+    assert!(md.contains("## Failed verification (1)"), "{md}");
+    assert!(md.contains("rust at `cccccccccccc`: failed"), "{md}");
+
+    // A later report chained from `report.window_end` must not double-count the same run.
+    let tomorrow_ts = exact_ts.checked_add(24.hours()).expect("next day");
+    let (next_report, created_next) =
+        generate_report(server.store.as_ref(), &proj, tomorrow_ts, "zane", false).await?;
+    assert!(created_next);
+    let next_md = String::from_utf8(
+        server
+            .store
+            .get_attachment(&next_report.attachment_id)
+            .await?
+            .data,
+    )?;
+    assert!(
+        !next_md.contains("## Failed verification"),
+        "next report must not double-count prior boundary event:\n{next_md}"
+    );
+
+    // Midnight-rollover boundary: an on-demand report at 23:59:59.999Z advances `window_end` to
+    // 00:00:00.000Z of the next day; generating the next day's report right at 00:00:00.000Z
+    // must chain cleanly from `prev.window_end` rather than falling back 24h.
+    let rollover_proj = server.store.upsert_project(project("midnight")).await?;
+    server
+        .store
+        .update_report_settings(
+            "midnight",
+            UpdateReportSettings {
+                time_utc: Some(Some("07:00".to_string())),
+                ..UpdateReportSettings::default()
+            },
+        )
+        .await?;
+    let before_midnight: Timestamp = "2027-02-10T23:59:59.999Z".parse()?;
+    let at_midnight: Timestamp = "2027-02-11T00:00:00.000Z".parse()?;
+    let (late_report, _) = generate_report(
+        server.store.as_ref(),
+        &rollover_proj,
+        before_midnight,
+        "zane",
+        false,
+    )
+    .await?;
+    assert_eq!(late_report.window_end, "2027-02-11T00:00:00.000Z");
+    let (midnight_report, _) = generate_report(
+        server.store.as_ref(),
+        &rollover_proj,
+        at_midnight,
+        "zane",
+        false,
+    )
+    .await?;
+    assert_eq!(midnight_report.window_start, "2027-02-11T00:00:00.000Z");
+    assert_eq!(midnight_report.window_end, "2027-02-11T00:00:00.001Z");
+    Ok(())
+}

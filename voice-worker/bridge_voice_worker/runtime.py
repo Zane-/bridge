@@ -70,6 +70,7 @@ class VoiceWorkerConfig:
     barge_in_on_transcript: bool = True
     sse_read_timeout_secs: float = 45.0
     usage_flush_interval_secs: float = 10.0
+    shutdown_usage_drain_secs: float = 10.0
 
     def __post_init__(self) -> None:
         validate_hub_url(self.hub_url)
@@ -196,7 +197,6 @@ class _CallSession:
     local_start_ms: float = 0.0
     pending_stt_samples: dict[int, int] = field(default_factory=dict)
     stt_last_flush_ms: float = 0.0
-    pending_usage_tasks: set[asyncio.Task[None]] = field(default_factory=set)
 
 
 class VoiceWorkerRuntime:
@@ -235,6 +235,7 @@ class VoiceWorkerRuntime:
         self._reconnect_attempts = 0
         self._loop: asyncio.AbstractEventLoop | None = None
         self._bg_tasks: set[asyncio.Task[None]] = set()
+        self._shutdown_drain_tasks: set[asyncio.Task[None]] = set()
 
     @property
     def active_call_ids(self) -> frozenset[str]:
@@ -265,11 +266,17 @@ class VoiceWorkerRuntime:
         task.add_done_callback(self._bg_tasks.discard)
         return task
 
+    def _track_drain_task(self, coro: Awaitable[None], *, name: str) -> asyncio.Task[None]:
+        task = self._track_task(coro, name=name)
+        self._shutdown_drain_tasks.add(task)
+        task.add_done_callback(self._shutdown_drain_tasks.discard)
+        return task
+
     def _schedule_close_call(self, call_id: str) -> None:
         if call_id in self._closing_calls or call_id not in self._sessions:
             return
         self._closing_calls.add(call_id)
-        self._track_task(self._close_call(call_id), name=f"close-{call_id}")
+        self._track_drain_task(self._close_call(call_id), name=f"close-{call_id}")
 
     async def run(self, stop_event: asyncio.Event) -> None:
         """Connect to the hub SSE stream, reconcile state on snapshots, and recover on drops."""
@@ -310,9 +317,30 @@ class VoiceWorkerRuntime:
             await self.close()
 
     async def close(self) -> None:
-        """Tear down every active call session and background task cleanly."""
+        """Tear down every active call session and drain close/usage tasks before cancelling."""
         for call_id in list(self._sessions):
             await self._close_call(call_id)
+        deadline = asyncio.get_running_loop().time() + max(0.0, self._config.shutdown_usage_drain_secs)
+        while self._shutdown_drain_tasks:
+            remaining = deadline - asyncio.get_running_loop().time()
+            draining = list(self._shutdown_drain_tasks)
+            if remaining <= 0.0:
+                logger.warning(
+                    "timed out waiting for %d close/usage task(s) on shutdown",
+                    len(draining),
+                )
+                break
+            try:
+                await asyncio.wait_for(
+                    asyncio.gather(*draining, return_exceptions=True),
+                    timeout=remaining,
+                )
+            except asyncio.TimeoutError:
+                logger.warning(
+                    "timed out waiting for %d close/usage task(s) on shutdown",
+                    len(draining),
+                )
+                break
         pending = [task for task in self._bg_tasks if not task.done()]
         for task in pending:
             task.cancel()
@@ -690,7 +718,6 @@ class VoiceWorkerRuntime:
             session.room = None
             await self._teardown_room_state(session, room)
             self._enqueue_stt_flush(session)
-            await self._drain_usage_tasks(session)
         finally:
             self._closing_calls.discard(call_id)
 
@@ -780,7 +807,14 @@ class VoiceWorkerRuntime:
 
         pump_task = asyncio.create_task(_pump_frames(), name=f"pump-{call_id}-{handle}")
         stt_task = asyncio.create_task(
-            self._run_stt_loop(session, track.identity, handle, queue, stop_event),
+            self._run_stt_loop(
+                session,
+                track.identity,
+                handle,
+                queue,
+                stop_event,
+                track_sample_rate_hz=track.sample_rate_hz,
+            ),
             name=f"stt-loop-{call_id}-{handle}",
         )
         session.human_tracks[track.identity] = _HumanTrackState(
@@ -818,13 +852,21 @@ class VoiceWorkerRuntime:
         handle: str,
         queue: asyncio.Queue[bytes | None],
         stop_event: asyncio.Event,
+        *,
+        track_sample_rate_hz: int | None = None,
     ) -> None:
         call_id = session.call.id
         retry_delay = self._config.stt_retry_initial_secs
         track_ended = False
         current_utterance_id: str | None = None
         current_started_at_ms = 0
-        stt_rate = _stt_sample_rate_hz(self._stt)
+        stt_rate = (
+            track_sample_rate_hz
+            if isinstance(track_sample_rate_hz, int)
+            and not isinstance(track_sample_rate_hz, bool)
+            and track_sample_rate_hz > 0
+            else _stt_sample_rate_hz(self._stt)
+        )
         remainder_bytes = 0
 
         async def _iter_frames() -> AsyncIterator[bytes]:
@@ -1270,13 +1312,10 @@ class VoiceWorkerRuntime:
     def _enqueue_usage_post(
         self, session: _CallSession, payload: UsagePayload
     ) -> asyncio.Task[None]:
-        task = self._track_task(
+        return self._track_drain_task(
             self._post_usage_safe(session.call.id, payload),
             name=f"usage-{payload.kind}-{session.call.id}",
         )
-        session.pending_usage_tasks.add(task)
-        task.add_done_callback(session.pending_usage_tasks.discard)
-        return task
 
     def _enqueue_stt_flush(self, session: _CallSession) -> None:
         if not session.pending_stt_samples:
@@ -1294,11 +1333,6 @@ class VoiceWorkerRuntime:
             session,
             UsagePayload(kind="stt", audio_seconds=total_seconds, cost_usd=0.0),
         )
-
-    async def _drain_usage_tasks(self, session: _CallSession) -> None:
-        while session.pending_usage_tasks:
-            tasks = list(session.pending_usage_tasks)
-            await asyncio.gather(*tasks, return_exceptions=True)
 
     async def _post_usage_safe(self, call_id: str, payload: UsagePayload) -> None:
         try:

@@ -556,6 +556,7 @@ async fn a_members_agent_token_changes_no_proposal() -> Result<()> {
                 kind: ProposalKind::Task,
                 title: "Ship it".to_string(),
                 description: String::new(),
+                screenshots: Vec::new(),
                 proposed_by: "kim-bot".to_string(),
                 proposed_by_kind: ParticipantKind::Agent,
             },

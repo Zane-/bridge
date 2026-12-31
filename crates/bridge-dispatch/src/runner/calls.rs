@@ -10,6 +10,8 @@
 //! so a call never waits behind worktree runs, while dispatch pause, usage limits, daily turn caps,
 //! and the per-stay reply budget all apply.
 
+mod wrapup;
+
 use std::collections::BTreeMap;
 use std::convert::Infallible;
 use std::path::PathBuf;
@@ -18,24 +20,24 @@ use std::time::{Duration, Instant};
 
 use anyhow::Result;
 use bridge_core::{
-    Call, CallAgentState, CallHand, CallProposal, DispatchControl, HandReason, HandState,
-    MAX_CALL_AGENT_REPLIES, ParticipantKind, ProposalState, now_utc,
+    Call, CallAgentState, CallHand, CallParticipant, CallProposal, DispatchControl, HandReason,
+    HandState, MAX_CALL_AGENT_REPLIES, ParticipantKind, ProposalState, now_utc,
 };
 use tokio::sync::watch;
 use tokio::task::JoinHandle;
 use tracing::{debug, info, warn};
 use uuid::Uuid;
 
-use super::call_prompt::{Ask, Heard, call_system_prompt};
+use super::call_prompt::{Ask, Heard, SCREENSHOT_RULES, call_system_prompt};
 use super::usage_limit::UsageLimits;
 use super::{
     AgentRuntimeHandle, RunnerConfigSnapshot, effective_agent_config, utc_day_start_rfc3339,
 };
 use crate::call_session::{CallReply, CallSessionConfig, ClaudeCallSession};
 use crate::call_session_agy::AgyCallSession;
-use crate::config::{DispatchConfig, DriverRuntime, EffectiveProjectPolicy};
+use crate::config::{DispatchConfig, DriverRuntime, EffectiveProjectPolicy, ProjectDispatchConfig};
 use crate::driver::DriverError;
-use crate::hub_client::{HubClient, is_refusal};
+use crate::hub_client::{DispatchSnapshot, HubClient, is_refusal};
 
 /// How often the dispatcher looks for calls its agents are in.
 const LOOK: Duration = Duration::from_secs(2);
@@ -144,6 +146,7 @@ impl CallHost {
     pub(super) async fn run(self, mut stop: watch::Receiver<bool>) {
         let host = Arc::new(self);
         let mut sessions: BTreeMap<Place, Attending> = BTreeMap::new();
+        let summaries = tokio::spawn(wrapup::run(Arc::clone(&host), stop.clone()));
         loop {
             // A hub that doesn't answer must not hold up a shutdown.
             let looked = tokio::select! {
@@ -182,6 +185,9 @@ impl CallHost {
             }
         }
         end(sessions).await;
+        if let Err(err) = summaries.await {
+            warn!(error = %err, "writing call summaries ended badly");
+        }
     }
 
     fn attend(host: &Arc<Self>, seat: Seat) -> Attending {
@@ -237,48 +243,9 @@ impl CallHost {
                 .participants
                 .iter()
                 .filter(|p| p.kind == ParticipantKind::Agent && p.left_at.is_none());
-            for participant in present {
-                let Some(agent) = snap
-                    .agents
-                    .iter()
-                    .find(|a| a.config.agent_id.eq_ignore_ascii_case(&participant.handle))
-                else {
-                    continue;
-                };
-                let config = effective_agent_config(&agent.config, &settings.agent_settings);
-                if !matches!(config.runtime, DriverRuntime::Claude | DriverRuntime::Agy)
-                    || !config.enabled
-                    || !policy.enabled
-                    || !policy.allows_agent(&config.agent_id)
-                    || !config.allows_project(&call.project_slug)
-                {
-                    continue;
-                }
-                let reply_budget = participant
-                    .reply_budget
-                    .filter(|&b| b > 0)
-                    .map_or(MAX_REPLIES, |b| b.min(MAX_REPLIES));
-                let replies_used = participant.replies_used.unwrap_or(0);
-                let initial_state = participant
-                    .state
-                    .map(|state| (state, participant.state_detail.clone()));
-                seats.push(Seat {
-                    place: Place {
-                        call_id: call.id.clone(),
-                        agent_id: participant.handle.clone(),
-                        joined_at: participant.joined_at.clone(),
-                    },
-                    project_slug: call.project_slug.clone(),
-                    agent: Arc::clone(agent),
-                    runtime: config.runtime,
-                    names: config.display_name.clone().into_iter().collect(),
-                    model: config.model.clone(),
-                    cwd: DispatchConfig::expand_tilde(&project.cwd),
-                    replies_used,
-                    reply_budget,
-                    initial_state,
-                });
-            }
+            seats.extend(present.filter_map(|participant| {
+                seat_for(&snap, &settings, &policy, project, &call, participant)
+            }));
         }
         Ok(Some(seats))
     }
@@ -294,6 +261,18 @@ impl CallHost {
             .client
             .call_credential(&seat.place.call_id, &seat.names)
             .await?;
+        self.open_session(seat, call_token, session_id, resume)
+            .await
+    }
+
+    /// Starts the CLI session with a credential already taken.
+    async fn open_session(
+        &self,
+        seat: &Seat,
+        call_token: String,
+        session_id: &str,
+        resume: bool,
+    ) -> Result<CallSession> {
         let default_bin = match seat.runtime {
             DriverRuntime::Agy => "agy",
             _ => "claude",
@@ -687,6 +666,52 @@ impl CallHost {
     }
 }
 
+/// The seat of an invited agent this dispatcher runs, if it may take part in `call`'s project.
+fn seat_for(
+    snap: &RunnerConfigSnapshot,
+    settings: &DispatchSnapshot,
+    policy: &EffectiveProjectPolicy,
+    project: &ProjectDispatchConfig,
+    call: &Call,
+    participant: &CallParticipant,
+) -> Option<Seat> {
+    let agent = snap
+        .agents
+        .iter()
+        .find(|a| a.config.agent_id.eq_ignore_ascii_case(&participant.handle))?;
+    let config = effective_agent_config(&agent.config, &settings.agent_settings);
+    if !matches!(config.runtime, DriverRuntime::Claude | DriverRuntime::Agy)
+        || !config.enabled
+        || !policy.enabled
+        || !policy.allows_agent(&config.agent_id)
+        || !config.allows_project(&call.project_slug)
+    {
+        return None;
+    }
+    let reply_budget = participant
+        .reply_budget
+        .filter(|&b| b > 0)
+        .map_or(MAX_REPLIES, |b| b.min(MAX_REPLIES));
+    Some(Seat {
+        place: Place {
+            call_id: call.id.clone(),
+            agent_id: participant.handle.clone(),
+            joined_at: participant.joined_at.clone(),
+        },
+        project_slug: call.project_slug.clone(),
+        agent: Arc::clone(agent),
+        runtime: config.runtime,
+        names: config.display_name.clone().into_iter().collect(),
+        model: config.model.clone(),
+        cwd: DispatchConfig::expand_tilde(&project.cwd),
+        replies_used: participant.replies_used.unwrap_or(0),
+        reply_budget,
+        initial_state: participant
+            .state
+            .map(|state| (state, participant.state_detail.clone())),
+    })
+}
+
 /// Whether the hub is waiting on the agent's runner for this hand.
 fn wants_turn(hand: &CallHand) -> bool {
     matches!(hand.state, HandState::Drafting | HandState::Called) && !hand.ready
@@ -809,6 +834,7 @@ mod tests {
             feedback_by: Some("owner".to_string()),
             item_id: None,
             decided_by: None,
+            screenshots: Vec::new(),
             created_at: String::new(),
             updated_at: String::new(),
         };

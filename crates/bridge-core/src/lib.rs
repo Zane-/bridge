@@ -8,6 +8,7 @@ pub mod autopilot;
 pub mod autopilot_recipes;
 pub mod build_lease;
 pub mod cache;
+pub mod call_wrapup;
 pub mod checks;
 pub mod config;
 pub mod context_hooks;
@@ -19,6 +20,7 @@ pub mod github_repo;
 pub mod goal;
 pub mod goal_checkin;
 pub mod handoff;
+pub mod harnesses;
 pub mod masking;
 pub mod memory;
 pub mod model_catalog;
@@ -80,6 +82,11 @@ pub use cache::{
     InMemoryCachePersistenceStore, MAX_CACHE_ENTRY_BYTES, MAX_CACHE_KEY_CHARS,
     MAX_CACHE_NAMESPACE_CHARS, MAX_CACHE_PROJECT_SLUG_CHARS, PersistedCacheEntry, SystemClock,
     validate_cache_entry, validate_cache_namespace, validate_cache_project_slug,
+};
+pub use call_wrapup::{
+    CallSummary, MAX_CALL_SCREENSHOTS, MAX_CALL_SUMMARY_CHARS, MAX_PROPOSAL_SCREENSHOTS,
+    MAX_SUMMARY_PROPOSALS, NewCallSummary, SCREENSHOT_LINE, SUMMARY_CLAIM_SECS,
+    SUMMARY_WINDOW_SECS, SummaryProposal,
 };
 pub use checks::{FailedCheck, ItemChecks, PullRequestChecks, failure_log_tail};
 pub use config::{
@@ -144,6 +151,10 @@ pub use goal_checkin::{
 pub use handoff::{
     DEFAULT_HANDOFF_MAX_CHARS, HandoffScope, MAX_HANDOFF_MAX_CHARS, MIN_HANDOFF_MAX_CHARS,
     build_handoff_packet,
+};
+pub use harnesses::{
+    HarnessDescriptor, HarnessMcpHeaderMode, SUPPORTED_DISPATCH_HARNESSES,
+    harness_descriptor_for_runtime, runtime_uses_static_mcp_config,
 };
 pub use masking::{
     MaskCredentials, is_typed_by_person, mask_agent_text, masked, redact_known_credentials,

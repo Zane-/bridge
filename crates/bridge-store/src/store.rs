@@ -18,20 +18,20 @@ use bridge_core::{
     DailyReport, DecideApproval, DelegationGrant, DispatchControl, DispatchRouteFilter,
     DispatchRun, DispatchRunFilter, ForumThread, HandOutTask, HeardLine, HubEvent, ItemFilter,
     MAX_TYPING_STATUS_LEN, MAX_TYPING_TTL_SECS, MaskCredentials, Member, MemberRole,
-    MemberWorkGrant, Message, MessageReadEvent, MessageSource, Milestone, NewProposal,
-    NotificationPreferences, Origin, ParticipantKind, PostMessage, Project, ProjectChannel,
-    ProjectDispatchSettings, ProjectDispatchSettingsPatch, ProjectInvite, ProjectMembership,
-    ProposalChange, PushDevice, ReadMessagesFilter, RedeemInvite, RedeemedInvite, RegisterAgent,
-    RegisterPushDevice, ReleaseItem, ReleaseLock, ReleaseSeen, ReportNotStarted, ReportSettings,
-    ResourceLock, ReviewQueueFilter, ReviewRecord, RunEvent, RunEventInput, SaveDailyReport,
-    SessionRoute, SessionState, SetTyping, Speech, SpeechCommand, SpeechEngine, SpeechReport,
-    SpeechStatus, SteerMode, StoredAttachment, StoredUserAvatar, SubagentFilter, SubagentTask,
-    SubmitReview, TaskSyncReport, TaskSyncState, ThreadFilter, ThreadFollow, TokenRecord,
-    TypingIndicator, UpdateDispatchRunWorkspace, UpdateFinding, UpdateItem, UpdateMilestone,
-    UpdateNotificationPreferences, UpdateReportSettings, UpdateSubagentTask, UpdateThread,
-    UpsertProject, UpsertUserProfile, UserProfile, VendorStatus, VoiceCatalog, WorkItem,
-    WorkQueueAgentOptIn, WorkQueueHandout, WorkQueueShift, is_expired, is_typed_by_person,
-    mask_agent_text, masked, now_rfc3339, now_utc, rfc3339_after_secs_from,
+    MemberWorkGrant, Message, MessageReadEvent, MessageSource, Milestone, NewCallSummary,
+    NewProposal, NotificationPreferences, Origin, ParticipantKind, PostMessage, Project,
+    ProjectChannel, ProjectDispatchSettings, ProjectDispatchSettingsPatch, ProjectInvite,
+    ProjectMembership, ProposalChange, PushDevice, ReadMessagesFilter, RedeemInvite,
+    RedeemedInvite, RegisterAgent, RegisterPushDevice, ReleaseItem, ReleaseLock, ReleaseSeen,
+    ReportNotStarted, ReportSettings, ResourceLock, ReviewQueueFilter, ReviewRecord, RunEvent,
+    RunEventInput, SaveDailyReport, SessionRoute, SessionState, SetTyping, Speech, SpeechCommand,
+    SpeechEngine, SpeechReport, SpeechStatus, SteerMode, StoredAttachment, StoredUserAvatar,
+    SubagentFilter, SubagentTask, SubmitReview, TaskSyncReport, TaskSyncState, ThreadFilter,
+    ThreadFollow, TokenRecord, TypingIndicator, UpdateDispatchRunWorkspace, UpdateFinding,
+    UpdateItem, UpdateMilestone, UpdateNotificationPreferences, UpdateReportSettings,
+    UpdateSubagentTask, UpdateThread, UpsertProject, UpsertUserProfile, UserProfile, VendorStatus,
+    VoiceCatalog, WorkItem, WorkQueueAgentOptIn, WorkQueueHandout, WorkQueueShift, is_expired,
+    is_typed_by_person, mask_agent_text, masked, now_rfc3339, now_utc, rfc3339_after_secs_from,
 };
 use rusqlite::Connection;
 use tokio::sync::broadcast;
@@ -42,11 +42,11 @@ use crate::helpers::{map_sqlite_err, storage_err};
 use crate::messages::Mentions;
 use crate::voice_health::VoiceHealth;
 use crate::{
-    agent_voices, approvals, attachments, autopilots, calls, claim_guards, context_hooks,
-    delegation, dispatch, files, findings, floor, goal_checkins, goals, invites, items, locks,
-    members, memories, messages, milestones, not_started, notifications, origin, profiles,
-    projects, proposals, releases, reports, reviews, routing, runs, schema, search, skills,
-    subagents, task_sync, threads, tokens, transcript, verifications, work_queue,
+    agent_voices, approvals, attachments, autopilots, call_wrapup, calls, claim_guards,
+    context_hooks, delegation, dispatch, files, findings, floor, goal_checkins, goals, invites,
+    items, locks, members, memories, messages, milestones, not_started, notifications, origin,
+    profiles, projects, proposals, releases, reports, reviews, routing, runs, schema, search,
+    skills, subagents, task_sync, threads, tokens, transcript, verifications, work_queue,
 };
 
 /// Broadcast channel capacity for live [`HubEvent`] notifications.
@@ -779,6 +779,57 @@ impl BridgeStore for SqliteStore {
             self.emit(HubEvent::ItemUpdated(item));
         }
         Ok(changed.proposal)
+    }
+
+    async fn share_call_screenshot(
+        &self,
+        call_id: &str,
+        handle: &str,
+        attachment_id: &str,
+        caption: &str,
+    ) -> BridgeResult<CallLine> {
+        let (id, handle) = (call_id.to_string(), handle.to_string());
+        let (attachment, caption) = (attachment_id.to_string(), caption.to_string());
+        let (captions, this) = (self.captions.clone(), self.clone());
+        self.with_conn(move |conn| {
+            let (line, call) = call_wrapup::share_screenshot(
+                conn,
+                &captions,
+                &this.speech,
+                &id,
+                &handle,
+                &attachment,
+                &caption,
+            )?;
+            if let Some(call) = call {
+                this.show_call(call, true);
+            }
+            Ok(line)
+        })
+        .await
+    }
+
+    async fn claim_call_summary(&self, call_id: &str, agent_id: &str) -> BridgeResult<Call> {
+        let (id, agent) = (call_id.to_string(), agent_id.to_string());
+        self.with_conn(move |conn| call_wrapup::claim_summary(conn, &id, &agent))
+            .await
+    }
+
+    async fn save_call_summary(
+        &self,
+        call_id: &str,
+        agent_id: &str,
+        summary: NewCallSummary,
+    ) -> BridgeResult<Call> {
+        let (id, agent, this) = (call_id.to_string(), agent_id.to_string(), self.clone());
+        self.with_conn(move |conn| {
+            let (call, added) = call_wrapup::save_summary(conn, &id, &agent, &summary)?;
+            for proposal in added {
+                this.emit(HubEvent::ProposalUpdated(proposal));
+            }
+            Ok(this.show_call(call, true))
+        })
+        .await
     }
 
     async fn upsert_project(&self, input: UpsertProject) -> BridgeResult<Project> {

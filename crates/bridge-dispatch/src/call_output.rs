@@ -18,6 +18,8 @@ pub enum ProposalAction {
         kind: ProposalKind,
         title: String,
         description: String,
+        /// Screenshots from the call, by attachment ID.
+        screenshots: Vec<String>,
     },
     /// Revise an existing proposal that the agent previously submitted.
     Revise {
@@ -37,6 +39,8 @@ enum RawProposalDirective {
         title: String,
         #[serde(default)]
         description: String,
+        #[serde(default)]
+        screenshots: Vec<String>,
     },
     Revise {
         proposal_id: String,
@@ -90,6 +94,7 @@ fn parse_directive(payload: &str) -> Option<ProposalAction> {
             kind,
             title,
             description,
+            screenshots,
         } => {
             let title = title.trim().to_string();
             if title.is_empty() {
@@ -99,6 +104,7 @@ fn parse_directive(payload: &str) -> Option<ProposalAction> {
                 kind,
                 title,
                 description: description.trim().to_string(),
+                screenshots,
             })
         }
         RawProposalDirective::Revise {
@@ -502,6 +508,7 @@ mod tests {
                 kind: ProposalKind::Bug,
                 title: "Fix timeout".to_string(),
                 description: "Retries stop early".to_string(),
+                screenshots: Vec::new(),
             }
         );
         assert_eq!(

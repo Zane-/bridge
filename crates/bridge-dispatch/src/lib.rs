@@ -30,7 +30,7 @@ pub use config::{
     DEFAULT_MAX_CONCURRENT, DEFAULT_POLL_INTERVAL_SECS, DEFAULT_ROTATE_AFTER_IDLE_SECS,
     DEFAULT_ROTATE_AFTER_TURNS, DEFAULT_TURN_TIMEOUT_SECS, DispatchConfig, DriverRuntime,
     EffectiveProjectPolicy, PERMITTED_READ_REVIEW_TOOLS, PERMITTED_WORKTREE_EDIT_TOOLS,
-    ProjectDispatchConfig, ProjectMergePolicy, starter_config_toml,
+    ProjectDispatchConfig, ProjectMergePolicy, registered_dispatch_harnesses, starter_config_toml,
 };
 pub use driver::{
     AgentDriver, AgyDriver, CLAUDE_READ_ONLY_DISALLOWED_TOOLS, CLAUDE_READ_ONLY_TOOLS,
@@ -41,8 +41,9 @@ pub use driver::{
     build_agy_worktree_edit_settings_json_with_git_dir,
     build_agy_worktree_edit_settings_json_with_options,
     build_agy_worktree_edit_settings_json_with_toolchains, build_bridge_only_mcp_json,
-    build_bridge_only_mcp_json_for_profile, driver_for_agent, execute_command_spec,
-    execute_command_spec_with_hooks, parse_cli_json_output, usage_from_result,
+    build_bridge_only_mcp_json_for_profile, build_bridge_only_mcp_json_for_run, driver_for_agent,
+    execute_command_spec, execute_command_spec_with_hooks, parse_cli_json_output,
+    usage_from_result,
 };
 pub use hub_client::{
     DispatchSnapshot, DispatchedHeaders, HubClient, PreTurnContextOutcome,

@@ -2,6 +2,7 @@
 
 use serde::{Deserialize, Serialize};
 
+use crate::call_wrapup::CallSummary;
 use crate::floor::{CallHand, CallLatency, RouteAsk};
 use crate::runs::UsdCost;
 
@@ -135,6 +136,9 @@ pub struct CallProposal {
     pub title: String,
     /// Description, with credentials masked.
     pub description: String,
+    /// Screenshots from the call that go with it, by attachment ID.
+    #[serde(default)]
+    pub screenshots: Vec<String>,
     /// Handle of the person or agent who proposed it.
     pub proposed_by: String,
     /// Person or agent. Only an agent's proposal takes feedback.
@@ -166,6 +170,8 @@ pub struct NewProposal {
     pub title: String,
     /// Description.
     pub description: String,
+    /// Screenshots from the call that go with it, by attachment ID.
+    pub screenshots: Vec<String>,
     /// Who proposes it, from their sign-in.
     pub proposed_by: String,
     /// Person or agent.
@@ -183,6 +189,8 @@ pub enum ProposalChange {
         title: Option<String>,
         /// New description.
         description: Option<String>,
+        /// The screenshots that go with it, replacing the ones it has.
+        screenshots: Option<Vec<String>>,
     },
     /// A person asks the agent that proposed it for changes.
     Feedback {
@@ -230,6 +238,9 @@ pub struct CallLine {
     pub is_final: bool,
     /// Whether an agent was cut off; `text` is then only what was played.
     pub interrupted: bool,
+    /// Attachment ID of the screenshot this line shares.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub attachment_id: Option<String>,
 }
 
 /// What the voice worker heard a person say.
@@ -561,6 +572,9 @@ pub struct Call {
     /// How fast prepared answers started.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub latency: Option<CallLatency>,
+    /// Written after the call ended.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub summary: Option<CallSummary>,
 }
 
 impl Call {

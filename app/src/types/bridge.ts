@@ -2646,6 +2646,14 @@ export interface Call {
   usage?: CallUsage | null;
   /** Where the worker's router sends the transcript; absent without a router. */
   router?: string | null;
+  summary?: CallSummary | null;
+}
+
+/** Written by an agent that was in the call, once it has ended. */
+export interface CallSummary {
+  text: string;
+  author: string;
+  created_at: string;
 }
 
 export interface VoiceStatus {
@@ -2674,6 +2682,8 @@ export interface CallLine {
   started_at_ms: number;
   final: boolean;
   interrupted: boolean;
+  /** A screenshot a person shared with this line. */
+  attachment_id?: string | null;
 }
 
 export type ProposalKind = 'task' | 'bug';
@@ -2695,6 +2705,8 @@ export interface CallProposal {
   feedback_by: string | null;
   item_id: string | null;
   decided_by: string | null;
+  /** Attachment IDs of screenshots shared in the call. */
+  screenshots?: string[];
   created_at: string;
   updated_at: string;
 }
@@ -2703,6 +2715,7 @@ export interface CreateCallProposalInput {
   kind: ProposalKind;
   title: string;
   description?: string;
+  screenshots?: string[];
 }
 
 export interface EditCallProposalInput {
@@ -2710,4 +2723,5 @@ export interface EditCallProposalInput {
   kind?: ProposalKind;
   title?: string;
   description?: string;
+  screenshots?: string[];
 }

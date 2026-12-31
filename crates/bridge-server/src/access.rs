@@ -223,6 +223,10 @@ pub const ROUTE_ACCESS: &[(Method, &str, MemberAccess)] = &[
     (Method::POST, "/api/calls/{id}/agents/{agent_id}/call-on", Project(Call, Contributor)),
     (Method::POST, "/api/calls/{id}/agents/{agent_id}/dismiss", Project(Call, Contributor)),
     (Method::POST, "/api/calls/{id}/interrupt", Project(Call, Contributor)),
+    // Sharing also takes a person's sign-in. An agent's runner writes the summary.
+    (Method::POST, "/api/calls/{id}/screenshots", Project(Call, Contributor)),
+    (Method::POST, "/api/calls/{id}/summary/claim", OwnerOnly),
+    (Method::POST, "/api/calls/{id}/summary", OwnerOnly),
     // Proposals. Editing and deciding also take a person's sign-in.
     (Method::GET, "/api/calls/{id}/proposals", Project(Call, Viewer)),
     (Method::POST, "/api/calls/{id}/proposals", Project(Call, Contributor)),

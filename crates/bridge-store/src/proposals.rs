@@ -12,13 +12,14 @@ use bridge_core::{
 use rusqlite::{Connection, OptionalExtension, Row, TransactionBehavior, params};
 use uuid::Uuid;
 
+use crate::call_wrapup::shared_screenshots;
 use crate::calls::{require_active_call, require_call};
 use crate::helpers::{map_sqlite_err, require_non_empty};
 use crate::{floor, items};
 
 const PROPOSAL_COLUMNS: &str = "p.id, p.call_id, c.project_slug, p.kind, p.title, p.description, \
      p.proposed_by, p.proposed_by_kind, p.version, p.state, p.feedback, p.feedback_by, p.item_id, \
-     p.decided_by, p.created_at, p.updated_at";
+     p.decided_by, p.created_at, p.updated_at, p.screenshots_json";
 
 /// What a change did.
 pub(crate) struct Outcome {
@@ -30,6 +31,16 @@ pub(crate) struct Outcome {
     pub filed: Option<WorkItem>,
     /// Whether the change called on the proposing agent.
     pub called: bool,
+}
+
+fn screenshots_from(stored: &str) -> Vec<String> {
+    // Only this module writes the column, as a JSON list of IDs.
+    serde_json::from_str(stored).unwrap_or_default()
+}
+
+fn screenshots_json(screenshots: &[String]) -> BridgeResult<String> {
+    serde_json::to_string(screenshots)
+        .map_err(|err| BridgeError::Storage(format!("encode screenshots: {err}")))
 }
 
 fn row_to_proposal(row: &Row<'_>) -> rusqlite::Result<CallProposal> {
@@ -68,6 +79,7 @@ fn row_to_proposal(row: &Row<'_>) -> rusqlite::Result<CallProposal> {
         decided_by: row.get(13)?,
         created_at: row.get(14)?,
         updated_at: row.get(15)?,
+        screenshots: screenshots_from(&row.get::<_, String>(16)?),
     })
 }
 
@@ -100,7 +112,7 @@ pub(crate) fn list_proposals(conn: &Connection, call_id: &str) -> BridgeResult<V
 }
 
 /// `value` trimmed, within `most` characters and masked.
-fn text(field: &str, value: &str, most: usize) -> BridgeResult<String> {
+pub(crate) fn text(field: &str, value: &str, most: usize) -> BridgeResult<String> {
     let value = value.trim();
     if value.chars().count() > most {
         return Err(BridgeError::InvalidInput(format!(
@@ -110,7 +122,7 @@ fn text(field: &str, value: &str, most: usize) -> BridgeResult<String> {
     Ok(redact_secrets(value))
 }
 
-fn title_text(value: &str) -> BridgeResult<String> {
+pub(crate) fn title_text(value: &str) -> BridgeResult<String> {
     text(
         "title",
         require_non_empty("title", value)?,
@@ -152,6 +164,36 @@ fn refuse_repeat(open: &[CallProposal], title: &str, agent: &str) -> BridgeResul
     }
 }
 
+/// Saves a proposal whose text and screenshots have been checked.
+pub(crate) fn insert_proposal(
+    conn: &Connection,
+    call_id: &str,
+    new: &NewProposal,
+) -> BridgeResult<CallProposal> {
+    let id = Uuid::new_v4().to_string();
+    let now = now_rfc3339();
+    conn.execute(
+        "INSERT INTO call_proposals \
+         (id, call_id, kind, title, description, proposed_by, proposed_by_kind, state, \
+          created_at, updated_at, screenshots_json) \
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?9, ?10)",
+        params![
+            id,
+            call_id,
+            new.kind.as_str(),
+            new.title,
+            new.description,
+            new.proposed_by,
+            new.proposed_by_kind.as_str(),
+            ProposalState::Proposed.as_str(),
+            now,
+            screenshots_json(&new.screenshots)?,
+        ],
+    )
+    .map_err(|err| map_sqlite_err("insert proposal", &err))?;
+    require_proposal(conn, call_id, &id)
+}
+
 /// Adds a proposal from someone in a running call.
 pub(crate) fn add_proposal(
     conn: &mut Connection,
@@ -168,6 +210,7 @@ pub(crate) fn add_proposal(
         .transaction_with_behavior(TransactionBehavior::Immediate)
         .map_err(|err| map_sqlite_err("begin proposal", &err))?;
     let call = require_active_call(&tx, call_id)?;
+    let screenshots = shared_screenshots(&tx, &call.id, &new.screenshots)?;
     let proposer = present(&call, &new.proposed_by, new.proposed_by_kind)
         .ok_or_else(|| BridgeError::Conflict("join the call before proposing in it".to_string()))?;
     let open: Vec<CallProposal> = list_proposals(&tx, &call.id)?
@@ -183,27 +226,18 @@ pub(crate) fn add_proposal(
             "this call already has {MAX_OPEN_PROPOSALS} undecided proposals"
         )));
     }
-    let id = Uuid::new_v4().to_string();
-    let now = now_rfc3339();
-    tx.execute(
-        "INSERT INTO call_proposals \
-         (id, call_id, kind, title, description, proposed_by, proposed_by_kind, state, \
-          created_at, updated_at) \
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?9)",
-        params![
-            id,
-            call.id,
-            new.kind.as_str(),
+    let proposal = insert_proposal(
+        &tx,
+        &call.id,
+        &NewProposal {
+            kind: new.kind,
             title,
             description,
-            proposer,
-            new.proposed_by_kind.as_str(),
-            ProposalState::Proposed.as_str(),
-            now,
-        ],
-    )
-    .map_err(|err| map_sqlite_err("insert proposal", &err))?;
-    let proposal = require_proposal(&tx, &call.id, &id)?;
+            screenshots,
+            proposed_by: proposer.to_string(),
+            proposed_by_kind: new.proposed_by_kind,
+        },
+    )?;
     tx.commit()
         .map_err(|err| map_sqlite_err("commit proposal", &err))?;
     Ok(proposal)
@@ -259,7 +293,7 @@ fn save(conn: &Connection, proposal: &CallProposal) -> BridgeResult<()> {
     conn.execute(
         "UPDATE call_proposals SET kind = ?2, title = ?3, description = ?4, version = ?5, \
          state = ?6, feedback = ?7, feedback_by = ?8, item_id = ?9, decided_by = ?10, \
-         updated_at = ?11 WHERE id = ?1",
+         updated_at = ?11, screenshots_json = ?12 WHERE id = ?1",
         params![
             proposal.id,
             proposal.kind.as_str(),
@@ -272,6 +306,7 @@ fn save(conn: &Connection, proposal: &CallProposal) -> BridgeResult<()> {
             proposal.item_id,
             proposal.decided_by,
             proposal.updated_at,
+            screenshots_json(&proposal.screenshots)?,
         ],
     )
     .map_err(|err| map_sqlite_err("update proposal", &err))?;
@@ -288,11 +323,16 @@ fn file_item(
         "Proposed by {} in voice call {}, approved by {approved_by}.",
         proposal.proposed_by, proposal.call_id
     );
-    let description = if proposal.description.is_empty() {
+    let mut description = if proposal.description.is_empty() {
         provenance
     } else {
         format!("{}\n\n{provenance}", proposal.description)
     };
+    for id in &proposal.screenshots {
+        description.push_str("\n\n![screenshot](/api/attachments/");
+        description.push_str(id);
+        description.push(')');
+    }
     items::insert_item(
         conn,
         CreateItem {
@@ -381,8 +421,23 @@ pub(crate) fn change_proposal(
             kind,
             title,
             description,
+            screenshots,
+        } => {
+            let content = kind.is_some() || title.is_some() || description.is_some();
+            if let Some(wanted) = &screenshots {
+                proposal.screenshots = shared_screenshots(&tx, &call.id, wanted)?;
+            }
+            // Attaching a screenshot alone leaves a request to the agent standing.
+            if content || screenshots.is_none() {
+                rewrite(
+                    &mut proposal,
+                    kind,
+                    title.as_deref(),
+                    description.as_deref(),
+                )?;
+            }
         }
-        | ProposalChange::Revise {
+        ProposalChange::Revise {
             kind,
             title,
             description,

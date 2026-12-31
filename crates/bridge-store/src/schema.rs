@@ -950,6 +950,7 @@ CREATE TABLE IF NOT EXISTS call_lines (
     started_at_ms INTEGER NOT NULL,
     interrupted INTEGER NOT NULL DEFAULT 0,
     created_at TEXT NOT NULL,
+    attachment_id TEXT,
     UNIQUE (call_id, kind, agent_id, utterance_id)
 );
 
@@ -1033,10 +1034,20 @@ CREATE TABLE IF NOT EXISTS call_proposals (
     item_id TEXT,
     decided_by TEXT,
     created_at TEXT NOT NULL,
-    updated_at TEXT NOT NULL
+    updated_at TEXT NOT NULL,
+    screenshots_json TEXT NOT NULL DEFAULT '[]'
 );
 
 CREATE INDEX IF NOT EXISTS idx_call_proposals_call ON call_proposals (call_id, seq);
+
+-- Who is writing an ended call's summary, and the summary once written.
+CREATE TABLE IF NOT EXISTS call_summaries (
+    call_id TEXT PRIMARY KEY NOT NULL REFERENCES calls(id) ON DELETE CASCADE,
+    claimed_by TEXT NOT NULL COLLATE NOCASE,
+    claimed_at TEXT NOT NULL,
+    text TEXT,
+    created_at TEXT
+);
 
 CREATE TABLE IF NOT EXISTS subagents (
     id TEXT PRIMARY KEY NOT NULL,
@@ -1263,6 +1274,7 @@ pub(crate) fn init_schema(conn: &Connection) -> BridgeResult<()> {
     ensure_invite_columns(conn)?;
     ensure_call_participant_columns(conn)?;
     ensure_call_speech_columns(conn)?;
+    ensure_call_wrapup_columns(conn)?;
     ensure_member_columns(conn)?;
     ensure_milestone_columns(conn)?;
     ensure_forum_threads_columns(conn)?;
@@ -1454,6 +1466,22 @@ fn ensure_call_participant_columns(conn: &Connection) -> BridgeResult<()> {
             )
             .map_err(|err| map_sqlite_err("add call_participants column", &err))?;
         }
+    }
+    Ok(())
+}
+
+/// Ensures call tables written before screenshots carry their columns.
+fn ensure_call_wrapup_columns(conn: &Connection) -> BridgeResult<()> {
+    if !table_columns(conn, "call_lines")?.contains("attachment_id") {
+        conn.execute("ALTER TABLE call_lines ADD COLUMN attachment_id TEXT", [])
+            .map_err(|err| map_sqlite_err("add call_lines.attachment_id", &err))?;
+    }
+    if !table_columns(conn, "call_proposals")?.contains("screenshots_json") {
+        conn.execute(
+            "ALTER TABLE call_proposals ADD COLUMN screenshots_json TEXT NOT NULL DEFAULT '[]'",
+            [],
+        )
+        .map_err(|err| map_sqlite_err("add call_proposals.screenshots_json", &err))?;
     }
     Ok(())
 }

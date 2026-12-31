@@ -23,6 +23,9 @@ use tracing::info;
 use uuid::Uuid;
 
 use crate::state::{McpCaller, McpState};
+use crate::tools::dispatched_run::{
+    ResolvedDispatchedRuns, ensure_all_runs_trusted, resolve_active_worktree_runs,
+};
 use crate::tools::{parse_args, require_non_empty};
 
 const DEFAULT_RUNS_LIMIT: usize = 30;
@@ -55,53 +58,86 @@ fn require_owner_non_call(caller: &McpCaller) -> BridgeResult<()> {
     Ok(())
 }
 
+/// Validated orchestrator authority for privileged run-control and subagent mutations.
+#[derive(Debug, Clone, Default)]
+pub(crate) struct OrchestratorAuthority {
+    resolved: Option<ResolvedDispatchedRuns>,
+    direct_run_id: Option<String>,
+}
+
+impl OrchestratorAuthority {
+    /// Returns `true` when `run_id` is one of the caller's own active backing runs.
+    #[must_use]
+    pub fn is_self_run(&self, run_id: &str) -> bool {
+        if self.direct_run_id.as_deref() == Some(run_id) {
+            return true;
+        }
+        self.resolved
+            .as_ref()
+            .is_some_and(|r| r.contains_run_id(run_id))
+    }
+
+    /// Resolves the unambiguous parent dispatch run ID for spawning a subagent on `project_slug`.
+    pub fn parent_run_id_for_project(&self, project_slug: &str) -> BridgeResult<Option<String>> {
+        if let Some(ref resolved) = self.resolved {
+            if let Some(id) = resolved.single_run_id() {
+                return Ok(Some(id.to_string()));
+            }
+            if let Some(id) = resolved.single_run_id_for_project(project_slug) {
+                return Ok(Some(id.to_string()));
+            }
+            return Err(BridgeError::Conflict(format!(
+                "multiple concurrent active runs exist on project '{project_slug}'; cannot \
+                 attribute subagent parent run unambiguously without X-Bridge-Dispatched-Run"
+            )));
+        }
+        Ok(self.direct_run_id.clone())
+    }
+}
+
 /// Verifies provenance and authority for privileged orchestrator control and subagent mutations.
 ///
-/// Returns `Ok(parent_run_id)` when authorized:
 /// - Rejects remote members (`caller.member.is_some()`), voice call sessions
 ///   (`caller.call.is_some()`), held turns (`caller.held_to.is_some()`), and read-only callers.
 /// - Permits owner `Admin` sessions directly.
-/// - For dispatched `Agent` sessions, requires a real `dispatched_run_id` owned by `caller.agent_id`,
-///   enforces the hard subagent depth cap (`scope_key` must not start with `"subagent:"`), and
-///   requires direct human-origin provenance (`trigger_author_role == Some(Admin)` over `Web|Mcp`).
+/// - For dispatched `Agent` sessions, validates active `WorktreeEdit` run(s) (via explicit
+///   `X-Bridge-Dispatched-Run` or fail-closed static-MCP active-run intersection), enforces the
+///   hard subagent depth cap (`scope_key` must not start with `"subagent:"`), rejects untrusted
+///   triggers (`Discord`/`GitHub`), and requires direct human-origin provenance
+///   (`trigger_author_role == Some(Admin)` over `Web|Mcp`).
 /// - Permits interactive owner-trusted local CLI/MCP `Agent` sessions (`!caller.dispatched`).
 pub(crate) async fn require_orchestrator_authority(
     state: &McpState,
     caller: &McpCaller,
-) -> BridgeResult<Option<String>> {
+) -> BridgeResult<OrchestratorAuthority> {
     require_owner_non_call(caller)?;
     if !matches!(caller.role, AgentRole::Admin | AgentRole::Agent) {
         return Err(BridgeError::Forbidden);
     }
     if caller.role == AgentRole::Admin {
-        return Ok(caller.dispatched_run_id.clone());
+        return Ok(OrchestratorAuthority {
+            resolved: None,
+            direct_run_id: caller.dispatched_run_id.clone(),
+        });
     }
     if !caller.dispatched {
-        return Ok(None);
+        return Ok(OrchestratorAuthority::default());
     }
 
-    let Some(ref run_id) = caller.dispatched_run_id else {
-        return Err(BridgeError::Forbidden);
-    };
-    let Some(run) = state.store.get_dispatch_run(run_id).await? else {
-        return Err(BridgeError::Forbidden);
-    };
-    if !run
-        .agent_id
-        .trim()
-        .eq_ignore_ascii_case(caller.agent_id.trim())
-    {
+    let resolved = resolve_active_worktree_runs(state, caller, false).await?;
+    ensure_all_runs_trusted(state, &resolved.runs).await?;
+    let all_human_non_subagent = resolved.runs.iter().all(|run| {
+        !run.scope_key.trim().starts_with(SUBAGENT_CHANNEL_PREFIX)
+            && run.trigger_author_role == Some(AgentRole::Admin)
+            && matches!(run.trigger_source, MessageSource::Web | MessageSource::Mcp)
+    });
+    if !all_human_non_subagent {
         return Err(BridgeError::Forbidden);
     }
-    if run.scope_key.trim().starts_with(SUBAGENT_CHANNEL_PREFIX) {
-        return Err(BridgeError::Forbidden);
-    }
-    let human_origin = run.trigger_author_role == Some(AgentRole::Admin)
-        && matches!(run.trigger_source, MessageSource::Web | MessageSource::Mcp);
-    if !human_origin {
-        return Err(BridgeError::Forbidden);
-    }
-    Ok(Some(run.id))
+    Ok(OrchestratorAuthority {
+        resolved: Some(resolved),
+        direct_run_id: None,
+    })
 }
 
 async fn load_dispatch_run(store: &dyn BridgeStore, run_id: &str) -> BridgeResult<DispatchRun> {
@@ -381,15 +417,11 @@ pub(crate) async fn handle_run_cancel(
     caller: &McpCaller,
     raw: Value,
 ) -> BridgeResult<Value> {
-    let parent_run_id = require_orchestrator_authority(state, caller).await?;
+    let authority = require_orchestrator_authority(state, caller).await?;
     let args: RunCancelArgs = parse_args(raw)?;
     let run_id = require_non_empty("run_id", &args.run_id)?;
     let existing = load_dispatch_run(state.store.as_ref(), &run_id).await?;
-    if !args.allow_self
-        && parent_run_id
-            .as_deref()
-            .is_some_and(|self_id| self_id == existing.id)
-    {
+    if !args.allow_self && authority.is_self_run(&existing.id) {
         return Err(BridgeError::InvalidInput(
             "refusing to cancel the caller's own active dispatch run unless allow_self=true"
                 .to_string(),
@@ -643,9 +675,10 @@ pub(crate) async fn handle_subagent_spawn(
     caller: &McpCaller,
     raw: Value,
 ) -> BridgeResult<Value> {
-    let parent_run_id = require_orchestrator_authority(state, caller).await?;
+    let authority = require_orchestrator_authority(state, caller).await?;
     let args: SubagentSpawnArgs = parse_args(raw)?;
     let project_slug = require_non_empty("project_slug", &args.project_slug)?;
+    let parent_run_id = authority.parent_run_id_for_project(&project_slug)?;
     let target_agent_id = require_non_empty(
         "target_agent_id",
         args.target_agent_id.trim().trim_start_matches('@'),

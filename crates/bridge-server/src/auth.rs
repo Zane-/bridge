@@ -347,7 +347,8 @@ pub async fn auth_middleware(
     }
 }
 
-/// Runs a request made with a call credential: MCP only, and only while its agent is in the call.
+/// Runs a request made with a call credential: MCP only, and only while its agent is in the call,
+/// or for the few minutes it has to summarize the call.
 async fn run_call_session(state: &AppState, token: &str, mut req: Request, next: Next) -> Response {
     let ended = || unauthorized_response("this call credential no longer works");
     let Some(voice) = &state.voice else {
@@ -360,9 +361,13 @@ async fn run_call_session(state: &AppState, token: &str, mut req: Request, next:
         Ok(call) => call,
         Err(err) => return ApiError(err).into_response(),
     };
-    if !call.is_some_and(|call| {
-        call.is_active() && call.has_present(&grant.agent_id, ParticipantKind::Agent)
-    }) {
+    let works = match grant.wrap_up_until {
+        Some(until) => std::time::Instant::now() < until,
+        None => call.is_some_and(|call| {
+            call.is_active() && call.has_present(&grant.agent_id, ParticipantKind::Agent)
+        }),
+    };
+    if !works {
         voice.sessions.discard(token);
         return ended();
     }

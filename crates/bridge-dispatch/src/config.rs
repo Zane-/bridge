@@ -532,7 +532,7 @@ pub const PERMITTED_WORKTREE_EDIT_TOOLS: &[&str] = DEFAULT_CLAUDE_WORKTREE_EDIT_
 const PERMITTED_EFFORT_VALUES: &[&str] = &["low", "medium", "high", "xhigh", "max"];
 
 /// Supported underlying CLI runtimes for routed turns.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum DriverRuntime {
     /// Claude Code CLI (`claude -p --session-id/--resume --strict-mcp-config`).
@@ -544,6 +544,9 @@ pub enum DriverRuntime {
 }
 
 impl DriverRuntime {
+    /// Every defined [`DriverRuntime`] variant in deterministic order.
+    pub const ALL: &'static [Self] = &[Self::Claude, Self::Agy, Self::Mock];
+
     /// Stable lowercase identifier persisted on `SessionRoute::runtime`.
     #[must_use]
     pub const fn as_str(self) -> &'static str {
@@ -553,6 +556,27 @@ impl DriverRuntime {
             Self::Mock => "mock",
         }
     }
+
+    /// Returns the canonical [`bridge_core::HarnessDescriptor`] for live CLI runtimes, or `None`
+    /// for the in-process test [`Self::Mock`] runtime.
+    ///
+    /// Intentionally exhaustive (no wildcard arm) so adding any new [`DriverRuntime`] requires
+    /// registering its MCP transport contract in [`bridge_core::SUPPORTED_DISPATCH_HARNESSES`]
+    /// and covering it in the per-harness E2E memory test suite.
+    #[must_use]
+    pub fn harness_descriptor(self) -> Option<&'static bridge_core::HarnessDescriptor> {
+        match self {
+            Self::Claude => bridge_core::harness_descriptor_for_runtime("claude"),
+            Self::Agy => bridge_core::harness_descriptor_for_runtime("agy"),
+            Self::Mock => None,
+        }
+    }
+}
+
+/// Returns every live CLI harness registered in Bridge dispatch.
+#[must_use]
+pub const fn registered_dispatch_harnesses() -> &'static [bridge_core::HarnessDescriptor] {
+    bridge_core::SUPPORTED_DISPATCH_HARNESSES
 }
 
 impl fmt::Display for DriverRuntime {

@@ -116,11 +116,12 @@ impl CallHost {
                     kind,
                     title,
                     description,
+                    screenshots,
                 } => {
                     if let Err(err) = seat
                         .agent
                         .client
-                        .propose_in_call(call_id, kind, &title, &description)
+                        .propose_in_call(call_id, kind, &title, &description, &screenshots)
                         .await
                     {
                         warn!(agent = %agent_id, call = %call_id, error = %err, "could not submit call proposal");

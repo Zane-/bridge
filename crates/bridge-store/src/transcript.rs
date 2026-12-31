@@ -178,14 +178,24 @@ pub(crate) fn request_speech(
         .transaction_with_behavior(TransactionBehavior::Immediate)
         .map_err(|err| map_sqlite_err("begin speech", &err))?;
     let call = require_active_call(&tx, call_id)?;
-    if !call.has_present(agent_id, ParticipantKind::Agent) {
+    let Some(agent_part) = call.participants.iter().find(|p| {
+        p.kind == ParticipantKind::Agent
+            && p.left_at.is_none()
+            && p.handle.eq_ignore_ascii_case(agent_id)
+    }) else {
         return Err(BridgeError::InvalidInput(format!(
             "agent '{agent_id}' is not in this call"
         )));
+    };
+    if let (Some(used), Some(budget)) = (agent_part.replies_used, agent_part.reply_budget)
+        && budget > 0
+        && used >= budget
+    {
+        return Err(BridgeError::Conflict(format!(
+            "agent '{agent_id}' has reached its reply budget ({used}/{budget}) for this call"
+        )));
     }
-    let agent = participant(&call, agent_id, ParticipantKind::Agent)
-        .unwrap_or(agent_id)
-        .to_string();
+    let agent = agent_part.handle.clone();
     let speech = Speech {
         speech_id: Uuid::new_v4().to_string(),
         call_id: call.id,

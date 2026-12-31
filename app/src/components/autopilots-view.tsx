@@ -16,25 +16,67 @@ import { useBridgeStore } from '@/state/bridge-store';
 import { radius, spacing, typography, useAppTheme } from '@/theme';
 import type {
   AutopilotAction,
+  AutopilotRecipe,
   AutopilotRule,
   AutopilotRun,
   AutopilotRunOutcome,
   AutopilotTrigger,
-  CreateAutopilotRuleInput,
+  ToolchainPreset,
 } from '@/types/bridge';
 
-interface AutopilotRecipe {
-  key: string;
-  label: string;
-  badge: string;
-  spec: Omit<CreateAutopilotRuleInput, 'project_slug'>;
+const TOOLCHAIN_LABELS: Record<ToolchainPreset, string> = {
+  rust: 'Rust',
+  node: 'Node / TS',
+  python: 'Python',
+  swift_ios: 'Swift / iOS',
+  go: 'Go',
+};
+
+const ALL_TOOLCHAINS: readonly ToolchainPreset[] = ['rust', 'node', 'python', 'swift_ios', 'go'];
+
+function parseCacheToolchainFilter(promptTemplate?: string | null): ToolchainPreset | null {
+  if (!promptTemplate) return null;
+  for (const token of promptTemplate.split(/[\s,;]+/)) {
+    const raw = token.startsWith('toolchain=')
+      ? token.slice('toolchain='.length)
+      : token.startsWith('language=')
+        ? token.slice('language='.length)
+        : null;
+    if (raw && (ALL_TOOLCHAINS as readonly string[]).includes(raw.toLowerCase())) {
+      return raw.toLowerCase() as ToolchainPreset;
+    }
+  }
+  return null;
 }
 
-const BUILTIN_RECIPES: AutopilotRecipe[] = [
+const FALLBACK_RECIPES: AutopilotRecipe[] = [
+  {
+    key: 'cleanup-worktrees',
+    label: 'Auto-Clean Stale Worktrees',
+    badge: 'Every 2h → Prune merged & review worktrees',
+    category: 'maintenance',
+    toolchain: null,
+    recommended_for_onboarding: true,
+    spec: {
+      name: 'Auto-Clean Stale Worktrees',
+      description:
+        'Deterministically removes clean, idle merged/squash-merged/closed ephemeral worktrees and detached review/sync checkouts, then prunes git metadata.',
+      enabled: true,
+      trigger: 'schedule',
+      schedule_interval_mins: 120,
+      action: 'cleanup_worktrees',
+      channel: 'general',
+      prompt_template: '',
+      cooldown_secs: 1800,
+    },
+  },
   {
     key: 'auto-verify-prs',
     label: 'Auto-Verify New PR Heads',
     badge: 'PR head → Hub verify',
+    category: 'workflow',
+    toolchain: null,
+    recommended_for_onboarding: false,
     spec: {
       name: 'Auto-Verify New PR Heads',
       description: 'Queue configured hub verification suites automatically whenever an open PR pushes a new commit.',
@@ -49,6 +91,9 @@ const BUILTIN_RECIPES: AutopilotRecipe[] = [
     key: 'wake-author-verify-fail',
     label: 'Wake Author on Verification Failure',
     badge: 'Verify failed → @author',
+    category: 'workflow',
+    toolchain: null,
+    recommended_for_onboarding: false,
     spec: {
       name: 'Wake Author on Verification Failure',
       description: 'Post a read-only system wakeup mentioning the PR author whenever a hub verification suite fails or times out.',
@@ -65,6 +110,9 @@ const BUILTIN_RECIPES: AutopilotRecipe[] = [
     key: 'wake-reviewer-verified',
     label: 'Wake Opposite Reviewer When Verified',
     badge: 'All green → @reviewer',
+    category: 'workflow',
+    toolchain: null,
+    recommended_for_onboarding: false,
     spec: {
       name: 'Wake Opposite Reviewer When Verified',
       description: 'Ping an opposite-model-family reviewer once all required hub verification suites pass at the exact PR head.',
@@ -81,6 +129,9 @@ const BUILTIN_RECIPES: AutopilotRecipe[] = [
     key: 'wake-author-ci-fail',
     label: 'Wake Author on GitHub CI Failure',
     badge: 'CI failed → @author',
+    category: 'workflow',
+    toolchain: null,
+    recommended_for_onboarding: false,
     spec: {
       name: 'Wake Author on GitHub CI Failure',
       description:
@@ -99,6 +150,9 @@ const BUILTIN_RECIPES: AutopilotRecipe[] = [
     key: 'auto-merge-ci-green',
     label: 'Auto-Merge When GitHub CI Passes',
     badge: 'CI green → Auto-Merge',
+    category: 'workflow',
+    toolchain: null,
+    recommended_for_onboarding: false,
     spec: {
       name: 'Auto-Merge When GitHub CI Passes',
       description:
@@ -114,6 +168,9 @@ const BUILTIN_RECIPES: AutopilotRecipe[] = [
     key: 'wake-author-changes',
     label: 'Wake Author on Changes Requested',
     badge: 'Review → @author',
+    category: 'workflow',
+    toolchain: null,
+    recommended_for_onboarding: false,
     spec: {
       name: 'Wake Author on Changes Requested',
       description: 'Notify the PR author in the item thread whenever a reviewer submits changes_requested.',
@@ -130,6 +187,9 @@ const BUILTIN_RECIPES: AutopilotRecipe[] = [
     key: 'daily-health',
     label: 'Daily Stale-PR Health Check',
     badge: 'Every 24h → Deterministic PR & blocker audit',
+    category: 'workflow',
+    toolchain: null,
+    recommended_for_onboarding: false,
     spec: {
       name: 'Daily Stale-PR Health Check',
       description:
@@ -160,6 +220,8 @@ const ACTION_PICKER_LABELS: Record<AutopilotAction, string> = {
   post_wakeup: 'Post System Wakeup',
   health_check: 'Deterministic Health Audit',
   auto_merge: 'Auto-Merge PR',
+  cleanup_worktrees: 'Cleanup Stale Worktrees',
+  cleanup_caches: 'Cleanup Language Caches',
 };
 
 function allowedActionsForTrigger(trigger: AutopilotTrigger): readonly AutopilotAction[] {
@@ -171,7 +233,7 @@ function allowedActionsForTrigger(trigger: AutopilotTrigger): readonly Autopilot
     case 'verification_passed':
       return ['post_wakeup', 'auto_merge'];
     case 'schedule':
-      return ['health_check', 'post_wakeup'];
+      return ['cleanup_worktrees', 'cleanup_caches', 'health_check', 'post_wakeup'];
     case 'checks_failed':
     case 'verification_failed':
     case 'changes_requested':
@@ -226,6 +288,10 @@ function actionLabel(action: AutopilotAction): string {
       return 'Auto-Merge PR';
     case 'health_check':
       return 'Health Audit';
+    case 'cleanup_worktrees':
+      return 'Cleanup Worktrees';
+    case 'cleanup_caches':
+      return 'Cleanup Caches';
     case 'post_wakeup':
       return 'Post System Wakeup';
   }
@@ -239,6 +305,10 @@ function actionBadgeMeta(action: AutopilotAction): { tone: BadgeTone; icon: Icon
       return { tone: 'success', icon: 'code-branch' };
     case 'health_check':
       return { tone: 'accent', icon: 'shield' };
+    case 'cleanup_worktrees':
+      return { tone: 'accent', icon: 'code-branch' };
+    case 'cleanup_caches':
+      return { tone: 'accent', icon: 'trash' };
     case 'post_wakeup':
       return { tone: 'neutral', icon: 'message' };
   }
@@ -279,6 +349,8 @@ export function AutopilotsView({ projectSlug, embedded = false }: AutopilotsView
     caller,
     dispatchControl,
     loadAutopilots,
+    loadAutopilotRecipes,
+    onboardAutopilots,
     createAutopilot,
     updateAutopilot,
     deleteAutopilot,
@@ -292,6 +364,8 @@ export function AutopilotsView({ projectSlug, embedded = false }: AutopilotsView
   const [refreshing, setRefreshing] = useState(false);
   const [busyId, setBusyId] = useState<string | null>(null);
   const [addingCustom, setAddingCustom] = useState(false);
+  const [catalogRecipes, setCatalogRecipes] = useState<AutopilotRecipe[]>(FALLBACK_RECIPES);
+  const [detectedToolchains, setDetectedToolchains] = useState<ToolchainPreset[]>([]);
 
   // Audit history drawer & delete confirmation state
   const [expandedRuleId, setExpandedRuleId] = useState<string | null>(null);
@@ -309,13 +383,28 @@ export function AutopilotsView({ projectSlug, embedded = false }: AutopilotsView
   const [channel, setChannel] = useState('reviews');
   const [cooldownSecs, setCooldownSecs] = useState('300');
   const [promptTemplate, setPromptTemplate] = useState('');
+  const [cacheToolchain, setCacheToolchain] = useState<ToolchainPreset | 'all'>('all');
   const [formError, setFormError] = useState<string | null>(null);
   const [savingCustom, setSavingCustom] = useState(false);
 
   useEffect(() => {
     if (!targetProjectSlug) return;
+    let active = true;
     void loadAutopilots(targetProjectSlug);
-  }, [targetProjectSlug, loadAutopilots]);
+    void loadAutopilotRecipes(targetProjectSlug).then((catalog) => {
+      if (!active) return;
+      if (catalog && catalog.recipes.length > 0) {
+        setCatalogRecipes(catalog.recipes);
+        setDetectedToolchains(catalog.toolchains);
+      } else {
+        setCatalogRecipes(FALLBACK_RECIPES);
+        setDetectedToolchains([]);
+      }
+    });
+    return () => {
+      active = false;
+    };
+  }, [targetProjectSlug, loadAutopilots, loadAutopilotRecipes]);
 
   const projectRules = useMemo(
     () =>
@@ -331,18 +420,30 @@ export function AutopilotsView({ projectSlug, embedded = false }: AutopilotsView
   );
 
   const availableRecipes = useMemo(
-    () => BUILTIN_RECIPES.filter((r) => !existingNames.has(r.spec.name.toLowerCase())),
-    [existingNames],
+    () => catalogRecipes.filter((r) => !existingNames.has(r.spec.name.toLowerCase())),
+    [catalogRecipes, existingNames],
+  );
+
+  const pendingOnboardingCount = useMemo(
+    () => availableRecipes.filter((r) => r.recommended_for_onboarding).length,
+    [availableRecipes],
   );
 
   const handleRefresh = useCallback(async () => {
     setRefreshing(true);
     try {
-      await loadAutopilots(targetProjectSlug);
+      const [, catalog] = await Promise.all([
+        loadAutopilots(targetProjectSlug),
+        targetProjectSlug ? loadAutopilotRecipes(targetProjectSlug) : Promise.resolve(null),
+      ]);
+      if (catalog && catalog.recipes.length > 0) {
+        setCatalogRecipes(catalog.recipes);
+        setDetectedToolchains(catalog.toolchains);
+      }
     } finally {
       setRefreshing(false);
     }
-  }, [targetProjectSlug, loadAutopilots]);
+  }, [targetProjectSlug, loadAutopilots, loadAutopilotRecipes]);
 
   const fetchRunsForRule = useCallback(
     async (ruleId: string) => {
@@ -397,6 +498,18 @@ export function AutopilotsView({ projectSlug, embedded = false }: AutopilotsView
       await createAutopilot({ ...recipe.spec, project_slug: targetProjectSlug || undefined });
     } catch (err) {
       showToast(err instanceof Error ? err.message : 'Failed to add autopilot recipe', 'danger');
+    } finally {
+      setBusyId(null);
+    }
+  };
+
+  const handleOnboardRecommended = async () => {
+    if (!isAdmin || busyId || !targetProjectSlug) return;
+    setBusyId('__onboard__');
+    try {
+      await onboardAutopilots({ project_slug: targetProjectSlug });
+    } catch (err) {
+      showToast(err instanceof Error ? err.message : 'Failed to onboard language autopilots', 'danger');
     } finally {
       setBusyId(null);
     }
@@ -470,13 +583,23 @@ export function AutopilotsView({ projectSlug, embedded = false }: AutopilotsView
       return;
     }
     const cleanTarget = targetAgent.trim().replace(/^@+/, '').toLowerCase();
+    const isMaintenanceOrHealth =
+      resolvedAction === 'health_check' ||
+      resolvedAction === 'cleanup_worktrees' ||
+      resolvedAction === 'cleanup_caches';
     const resolvedChannel =
       resolvedAction === 'auto_merge'
         ? 'merges'
         : resolvedAction === 'run_verify'
           ? 'reviews'
           : channel.trim().replace(/^#+/, '').toLowerCase() ||
-            (resolvedAction === 'health_check' ? 'general' : 'reviews');
+            (isMaintenanceOrHealth ? 'general' : 'reviews');
+    const resolvedPrompt =
+      resolvedAction === 'post_wakeup'
+        ? promptTemplate.trim()
+        : resolvedAction === 'cleanup_caches' && cacheToolchain !== 'all'
+          ? `toolchain=${cacheToolchain}`
+          : '';
     setFormError(null);
     setSavingCustom(true);
     try {
@@ -491,12 +614,13 @@ export function AutopilotsView({ projectSlug, embedded = false }: AutopilotsView
         target_agent:
           resolvedAction === 'post_wakeup' && cleanTarget ? cleanTarget : null,
         channel: resolvedChannel,
-        prompt_template: resolvedAction === 'post_wakeup' ? promptTemplate.trim() : '',
+        prompt_template: resolvedPrompt,
         cooldown_secs: cd,
       });
       setName('');
       setDescription('');
       setPromptTemplate('');
+      setCacheToolchain('all');
       setAddingCustom(false);
     } catch (err) {
       setFormError(err instanceof Error ? err.message : 'Failed to create autopilot rule');
@@ -595,8 +719,17 @@ export function AutopilotsView({ projectSlug, embedded = false }: AutopilotsView
         </View>
 
         <Text style={[typography.caption, { color: colors.textMuted, lineHeight: 17 }]}>
-          Event-driven and scheduled rules executed by the Hub. Autopilots can queue hub verification suites, post system wakeups, run health audits, or trigger policy-gated auto-merge — merges always enforce cross-model auto-merge gates or human approval cards.
+          Deterministic event-driven and scheduled workflows executed by the Hub — verification suites, worktree & language cache hygiene, health audits, wakeups, and policy-gated auto-merge.
         </Text>
+
+        {detectedToolchains.length > 0 ? (
+          <View style={{ flexDirection: 'row', flexWrap: 'wrap', alignItems: 'center', gap: spacing.xs }}>
+            <Text style={[typography.caption, { color: colors.textMuted }]}>Detected languages:</Text>
+            {detectedToolchains.map((tc) => (
+              <Badge key={tc} label={TOOLCHAIN_LABELS[tc] ?? tc} tone="neutral" />
+            ))}
+          </View>
+        ) : null}
 
         {dispatchControl.paused ? (
           <View
@@ -751,7 +884,9 @@ export function AutopilotsView({ projectSlug, embedded = false }: AutopilotsView
                   style={[typography.mono, inputStyle]}
                 />
               </View>
-              {effectiveAction === 'health_check' ? (
+              {effectiveAction === 'health_check' ||
+              effectiveAction === 'cleanup_worktrees' ||
+              effectiveAction === 'cleanup_caches' ? (
                 <View style={{ width: 130, gap: 4 }}>
                   <Text style={[typography.caption, { color: colors.textMuted }]}>
                     Report Channel
@@ -767,6 +902,45 @@ export function AutopilotsView({ projectSlug, embedded = false }: AutopilotsView
                   />
                 </View>
               ) : null}
+            </View>
+          ) : null}
+
+          {effectiveAction === 'cleanup_caches' ? (
+            <View style={{ gap: 6 }}>
+              <Text style={[typography.caption, { color: colors.textMuted }]}>
+                Language Cache Scope
+              </Text>
+              <View style={{ flexDirection: 'row', flexWrap: 'wrap', gap: 6 }}>
+                {(['all', ...ALL_TOOLCHAINS] as const).map((tc) => {
+                  const active = cacheToolchain === tc;
+                  return (
+                    <Pressable
+                      key={tc}
+                      onPress={() => setCacheToolchain(tc)}
+                      style={{
+                        paddingHorizontal: spacing.sm + 2,
+                        paddingVertical: 6,
+                        borderRadius: radius.sm,
+                        borderWidth: 1,
+                        borderColor: active ? colors.accentBorder : colors.border,
+                        backgroundColor: active ? colors.accentSoft : colors.canvas,
+                      }}
+                    >
+                      <Text
+                        style={[
+                          typography.caption,
+                          {
+                            color: active ? colors.accent : colors.textSecondary,
+                            fontWeight: active ? '700' : '500',
+                          },
+                        ]}
+                      >
+                        {tc === 'all' ? 'All detected' : TOOLCHAIN_LABELS[tc]}
+                      </Text>
+                    </Pressable>
+                  );
+                })}
+              </View>
             </View>
           ) : null}
 
@@ -906,9 +1080,45 @@ export function AutopilotsView({ projectSlug, embedded = false }: AutopilotsView
       {/* Admin 1-Tap Quick-Add Recipes */}
       {isAdmin && availableRecipes.length > 0 ? (
         <View style={{ gap: spacing.sm }}>
-          <Text style={[typography.sectionTitle, { color: colors.textMuted }]}>
-            ONE-TAP RECIPES
-          </Text>
+          <View
+            style={{
+              flexDirection: 'row',
+              alignItems: 'center',
+              justifyContent: 'space-between',
+              flexWrap: 'wrap',
+              gap: spacing.xs,
+            }}
+          >
+            <Text style={[typography.sectionTitle, { color: colors.textMuted }]}>
+              ONE-TAP RECIPES
+            </Text>
+            {pendingOnboardingCount > 0 ? (
+              <Pressable
+                accessibilityRole="button"
+                disabled={Boolean(busyId)}
+                onPress={() => void handleOnboardRecommended()}
+                style={({ pressed }) => ({
+                  flexDirection: 'row',
+                  alignItems: 'center',
+                  gap: 5,
+                  minHeight: 28,
+                  paddingHorizontal: spacing.sm + 2,
+                  borderRadius: radius.full,
+                  backgroundColor: colors.accentSoft,
+                  borderWidth: 1,
+                  borderColor: colors.accentBorder,
+                  opacity: busyId === '__onboard__' ? 0.55 : pressed ? 0.8 : 1,
+                })}
+              >
+                <Icon name="sparkles" size={12} color={colors.accent} />
+                <Text style={[typography.caption, { color: colors.accent, fontWeight: '700' }]}>
+                  {busyId === '__onboard__'
+                    ? 'Onboarding…'
+                    : `Onboard ${pendingOnboardingCount} Recommended`}
+                </Text>
+              </Pressable>
+            ) : null}
+          </View>
           <View style={{ flexDirection: 'row', flexWrap: 'wrap', gap: spacing.sm }}>
             {availableRecipes.map((recipe) => {
               const busy = busyId === recipe.key;
@@ -948,7 +1158,17 @@ export function AutopilotsView({ projectSlug, embedded = false }: AutopilotsView
                       <Icon name="plus" size={14} color={colors.accent} />
                     )}
                   </View>
-                  <Badge label={recipe.badge} tone="accent" />
+                  <View style={{ flexDirection: 'row', flexWrap: 'wrap', gap: 6 }}>
+                    <Badge label={recipe.badge} tone="accent" />
+                    {recipe.toolchain ? (
+                      <Badge
+                        label={TOOLCHAIN_LABELS[recipe.toolchain] ?? recipe.toolchain}
+                        tone="neutral"
+                      />
+                    ) : recipe.recommended_for_onboarding ? (
+                      <Badge label="Recommended" tone="success" />
+                    ) : null}
+                  </View>
                   <Text style={[typography.caption, { color: colors.textMuted, lineHeight: 16 }]}>
                     {recipe.spec.description}
                   </Text>
@@ -1056,7 +1276,19 @@ export function AutopilotsView({ projectSlug, embedded = false }: AutopilotsView
                   {rule.action === 'post_wakeup' && rule.target_agent ? (
                     <Badge label={`@${rule.target_agent}`} tone="neutral" mono />
                   ) : null}
-                  {rule.action === 'post_wakeup' || rule.action === 'health_check' ? (
+                  {rule.action === 'cleanup_caches' ? (
+                    <Badge
+                      label={(() => {
+                        const tc = parseCacheToolchainFilter(rule.prompt_template);
+                        return tc ? (TOOLCHAIN_LABELS[tc] ?? tc) : 'All detected languages';
+                      })()}
+                      tone="neutral"
+                    />
+                  ) : null}
+                  {rule.action === 'post_wakeup' ||
+                  rule.action === 'health_check' ||
+                  rule.action === 'cleanup_worktrees' ||
+                  rule.action === 'cleanup_caches' ? (
                     <Badge
                       label={rule.channel === 'item' ? 'item thread' : `#${rule.channel}`}
                       tone="muted"

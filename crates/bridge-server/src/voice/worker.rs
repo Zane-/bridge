@@ -13,8 +13,9 @@ use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::{Json, Router};
 use bridge_core::{
-    BridgeError, Call, HeardLine, HubEvent, ParticipantKind, SpeechCommand, SpeechReport,
-    SpeechState, VendorStatus,
+    BridgeError, Call, HeardLine, HubEvent, MAX_WORKER_USAGE_AUDIO_MS, ParticipantKind,
+    SpeechCommand, SpeechReport, SpeechState, UsdCost, VendorStatus, WorkerCallUsage,
+    WorkerUsageKind,
 };
 use futures_util::stream::{self, PollNext, StreamExt};
 use serde::Deserialize;
@@ -45,6 +46,7 @@ pub fn router(state: AppState) -> Router {
             post(speech_report),
         )
         .route("/api/voice/worker/calls/{id}/status", post(vendor_status))
+        .route("/api/voice/worker/calls/{id}/usage", post(worker_usage))
         .route_layer(middleware::from_fn_with_state(
             state.clone(),
             require_worker,
@@ -231,6 +233,66 @@ async fn vendor_status(
     Json(body): Json<VendorStatus>,
 ) -> ApiResult<StatusCode> {
     state.store.report_voice_status(&id, body).await?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+#[derive(Debug, Deserialize)]
+struct UsageRequest {
+    kind: WorkerUsageKind,
+    #[serde(default)]
+    audio_seconds: Option<f64>,
+    #[serde(default)]
+    characters: i64,
+    #[serde(default)]
+    input_tokens: i64,
+    #[serde(default)]
+    output_tokens: i64,
+    #[serde(default)]
+    cost_usd: Option<f64>,
+}
+
+/// `POST /api/voice/worker/calls/{id}/usage`: adds STT, TTS, or router usage to a call's totals.
+#[allow(clippy::cast_possible_truncation, clippy::cast_precision_loss)]
+async fn worker_usage(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+    Json(body): Json<UsageRequest>,
+) -> ApiResult<StatusCode> {
+    let max_secs = MAX_WORKER_USAGE_AUDIO_MS as f64 / 1000.0;
+    let audio_ms = match body.audio_seconds {
+        None => 0,
+        Some(secs) if secs.is_finite() && secs >= 0.0 && secs <= max_secs => {
+            (secs * 1000.0).round() as i64
+        }
+        Some(_) => {
+            return Err(ApiError::bad_request(format!(
+                "audio_seconds must be between 0 and {max_secs}"
+            )));
+        }
+    };
+    let cost_usd = match body.cost_usd {
+        None => UsdCost(0),
+        Some(usd) if usd.is_finite() && (0.0..=1.0e9).contains(&usd) => UsdCost::from_usd(usd),
+        Some(_) => {
+            return Err(ApiError::bad_request(
+                "cost_usd must be a finite non-negative number",
+            ));
+        }
+    };
+    state
+        .store
+        .record_worker_call_usage(
+            &id,
+            WorkerCallUsage {
+                kind: body.kind,
+                audio_ms,
+                characters: body.characters,
+                input_tokens: body.input_tokens,
+                output_tokens: body.output_tokens,
+                cost_usd,
+            },
+        )
+        .await?;
     Ok(StatusCode::NO_CONTENT)
 }
 

@@ -117,33 +117,7 @@ pub const TOOL_NAMES: [&str; 68] = [
     "bridge_memory_forget",
 ];
 
-/// The only tools a voice call session may call. All of them read, and each either names a project
-/// or filters what it returns to the caller's. A tool added later stays closed to calls until it is
-/// listed here.
-///
-/// Left out on purpose: `bridge_who` (the roster spans every project), `bridge_wait` (the hub feeds
-/// a call session its turns) and `bridge_pr_checks` (CI logs, fetched with the hub's GitHub login).
-pub const CALL_SESSION_TOOLS: &[&str] = &[
-    "bridge_project_get",
-    "bridge_item_list",
-    "bridge_item_get",
-    "bridge_review_queue",
-    "bridge_read",
-    "bridge_handoff",
-    "bridge_attachment_read",
-    "bridge_file_list",
-    "bridge_thread_list",
-    "bridge_thread_get",
-    "bridge_approval_get",
-    "bridge_approval_list",
-    "bridge_milestone_list",
-    "bridge_verification_list",
-    "bridge_goal_list",
-    "bridge_goal_get",
-    "bridge_memory_search",
-    "bridge_memory_get",
-    "bridge_memory_index",
-];
+pub use bridge_core::CALL_SESSION_TOOLS;
 
 /// Returns `true` if a voice call session may call `tool_name`.
 #[must_use]

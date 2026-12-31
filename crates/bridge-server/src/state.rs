@@ -209,8 +209,20 @@ impl DispatchBaseline {
         project_slug: &str,
         settings: Option<&ProjectDispatchSettings>,
     ) -> Vec<ToolchainPreset> {
+        self.configured_or_detected_toolchains_for(project_slug, settings)
+            .unwrap_or_else(|| DEFAULT_FALLBACK_TOOLCHAINS.to_vec())
+    }
+
+    /// Returns explicitly configured or repo-detected toolchains for `project_slug` without
+    /// falling back to [`DEFAULT_FALLBACK_TOOLCHAINS`].
+    #[must_use]
+    pub fn configured_or_detected_toolchains_for(
+        &self,
+        project_slug: &str,
+        settings: Option<&ProjectDispatchSettings>,
+    ) -> Option<Vec<ToolchainPreset>> {
         if let Some(live) = settings.and_then(|s| s.toolchains.as_ref()) {
-            return normalize_toolchains(live.iter().copied());
+            return Some(normalize_toolchains(live.iter().copied()));
         }
         let key = project_slug.trim().to_ascii_lowercase();
         let baseline = self
@@ -220,13 +232,13 @@ impl DispatchBaseline {
             .and_then(|g| g.projects.get(&key).cloned());
         if let Some(local) = baseline {
             if let Some(configured) = local.toolchains {
-                return normalize_toolchains(configured);
+                return Some(normalize_toolchains(configured));
             }
             if !local.detected_toolchains.is_empty() {
-                return normalize_toolchains(local.detected_toolchains);
+                return Some(normalize_toolchains(local.detected_toolchains));
             }
         }
-        DEFAULT_FALLBACK_TOOLCHAINS.to_vec()
+        None
     }
 
     fn snapshot(&self) -> BTreeMap<String, LocalProjectDispatch> {

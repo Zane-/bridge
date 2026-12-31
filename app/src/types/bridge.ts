@@ -775,7 +775,44 @@ export type AutopilotTrigger =
   | 'changes_requested'
   | 'schedule';
 
-export type AutopilotAction = 'run_verify' | 'post_wakeup' | 'health_check' | 'auto_merge';
+export type AutopilotAction =
+  | 'run_verify'
+  | 'post_wakeup'
+  | 'health_check'
+  | 'auto_merge'
+  | 'cleanup_worktrees'
+  | 'cleanup_caches';
+
+export type AutopilotRecipeCategory = 'workflow' | 'maintenance';
+
+export interface AutopilotRecipe {
+  key: string;
+  label: string;
+  badge: string;
+  category: AutopilotRecipeCategory;
+  toolchain?: ToolchainPreset | null;
+  recommended_for_onboarding: boolean;
+  spec: Omit<CreateAutopilotRuleInput, 'project_slug'>;
+}
+
+export interface AutopilotRecipeCatalog {
+  project_slug: string;
+  toolchains: ToolchainPreset[];
+  recipes: AutopilotRecipe[];
+}
+
+export interface OnboardAutopilotsInput {
+  project_slug: string;
+  recipe_keys?: string[];
+  include_workflow_defaults?: boolean;
+}
+
+export interface OnboardAutopilotsResponse {
+  project_slug: string;
+  toolchains: ToolchainPreset[];
+  created: AutopilotRule[];
+  skipped_existing: string[];
+}
 
 export type AutopilotRunOutcome =
   | 'fired'

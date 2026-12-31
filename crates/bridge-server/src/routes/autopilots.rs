@@ -1,25 +1,33 @@
 //! REST handlers for Project Autopilots (`0d9b23ef`).
 //!
 //! - `GET /api/autopilots?project=` — list rules (any authenticated caller)
+//! - `GET /api/autopilots/recipes?project=` — language-tailored deterministic recipe catalog
+//! - `POST /api/autopilots/onboard` — idempotently onboard recommended autopilots for a project (admin only)
 //! - `POST /api/autopilots` — create a rule (admin only)
 //! - `PATCH /api/autopilots/{id}` — update / toggle a rule (admin only)
 //! - `DELETE /api/autopilots/{id}` — delete a rule (admin only)
 //! - `POST /api/autopilots/{id}/run` — manually test-fire a rule (admin only)
 //! - `GET /api/autopilots/{id}/runs?limit=` — list recent audit runs (any authenticated caller)
 
+use std::collections::BTreeSet;
+use std::path::Path;
+
 use axum::Json;
 use axum::Router;
-use axum::extract::{Extension, Path, Query, State};
+use axum::extract::{Extension, Path as AxumPath, Query, State};
 use axum::http::StatusCode;
 use axum::routing::{get, patch, post};
 use bridge_core::{
-    AutopilotRule, AutopilotRun, BridgeError, CreateAutopilotRule, MemberRole, UpdateAutopilotRule,
+    AutopilotRecipeCatalog, AutopilotRecipeCategory, AutopilotRule, AutopilotRun, BridgeError,
+    BridgeResult, CreateAutopilotRule, MemberRole, OnboardAutopilotsRequest,
+    OnboardAutopilotsResponse, UpdateAutopilotRule, recommended_autopilot_recipes,
 };
 use bridge_mcp::McpCaller;
 use serde::Deserialize;
 use serde_json::{Value, json};
 
 use crate::auth::require_admin;
+use crate::autopilot_maintenance::resolve_project_repo_and_toolchains;
 use crate::autopilots::trigger_rule_manually;
 use crate::error::{ApiError, ApiResult};
 use crate::routes::{clean_opt, extract_caller};
@@ -31,6 +39,8 @@ pub fn routes() -> Router<AppState> {
             "/api/autopilots",
             get(list_autopilots).post(create_autopilot),
         )
+        .route("/api/autopilots/recipes", get(list_autopilot_recipes))
+        .route("/api/autopilots/onboard", post(onboard_autopilots))
         .route(
             "/api/autopilots/{id}",
             patch(update_autopilot).delete(delete_autopilot),
@@ -82,10 +92,131 @@ async fn create_autopilot(
     Ok((StatusCode::CREATED, Json(created)))
 }
 
+async fn list_autopilot_recipes(
+    State(state): State<AppState>,
+    caller_ext: Option<Extension<McpCaller>>,
+    Query(query): Query<ListAutopilotsQuery>,
+) -> ApiResult<Json<AutopilotRecipeCatalog>> {
+    let caller = extract_caller(caller_ext)?;
+    let slug = clean_opt(query.project)
+        .map(|s| s.to_ascii_lowercase())
+        .ok_or_else(|| BridgeError::InvalidInput("query parameter 'project' is required".into()))?;
+    if !caller.reach(MemberRole::Viewer).includes(&slug) {
+        return Err(BridgeError::Forbidden.into());
+    }
+    if state.store.get_project(&slug).await?.is_none() {
+        return Err(BridgeError::NotFound(format!("project '{slug}' not found")).into());
+    }
+    let (_, toolchains) = resolve_project_repo_and_toolchains(&state, &slug, None).await;
+    let recipes = recommended_autopilot_recipes(&toolchains);
+    Ok(Json(AutopilotRecipeCatalog {
+        project_slug: slug,
+        toolchains,
+        recipes,
+    }))
+}
+
+async fn onboard_autopilots(
+    State(state): State<AppState>,
+    caller_ext: Option<Extension<McpCaller>>,
+    Json(body): Json<OnboardAutopilotsRequest>,
+) -> ApiResult<Json<OnboardAutopilotsResponse>> {
+    let caller = extract_caller(caller_ext)?;
+    require_admin(&caller)?;
+    let slug = body.project_slug.trim().to_ascii_lowercase();
+    if slug.is_empty() {
+        return Err(BridgeError::InvalidInput("project_slug is required".into()).into());
+    }
+    if state.store.get_project(&slug).await?.is_none() {
+        return Err(BridgeError::NotFound(format!("project '{slug}' not found")).into());
+    }
+    let resp = onboard_project_autopilots(
+        &state,
+        &slug,
+        &caller.agent_id,
+        None,
+        body.recipe_keys.as_deref(),
+        body.include_workflow_defaults,
+    )
+    .await?;
+    Ok(Json(resp))
+}
+
+/// Idempotently installs recommended language-aware deterministic autopilot rules for `project_slug`.
+pub(crate) async fn onboard_project_autopilots(
+    state: &AppState,
+    project_slug: &str,
+    created_by: &str,
+    explicit_cwd: Option<&Path>,
+    recipe_keys: Option<&[String]>,
+    include_workflow_defaults: bool,
+) -> BridgeResult<OnboardAutopilotsResponse> {
+    let (_, toolchains) =
+        resolve_project_repo_and_toolchains(state, project_slug, explicit_cwd).await;
+    let catalog = recommended_autopilot_recipes(&toolchains);
+    let requested_keys: Option<BTreeSet<String>> = recipe_keys
+        .filter(|keys| !keys.is_empty())
+        .map(|keys| keys.iter().map(|k| k.trim().to_ascii_lowercase()).collect());
+
+    if let Some(ref keys) = requested_keys {
+        let known: BTreeSet<String> = catalog.iter().map(|r| r.key.to_ascii_lowercase()).collect();
+        for key in keys {
+            if !known.contains(key) {
+                return Err(BridgeError::InvalidInput(format!(
+                    "unknown or inapplicable autopilot recipe '{key}' for project '{project_slug}'"
+                )));
+            }
+        }
+    }
+
+    let existing_names: BTreeSet<String> = state
+        .store
+        .list_autopilot_rules(Some(project_slug))
+        .await?
+        .into_iter()
+        .map(|r| r.name.trim().to_ascii_lowercase())
+        .collect();
+
+    let mut created = Vec::new();
+    let mut skipped_existing = Vec::new();
+
+    for recipe in catalog {
+        let selected = match &requested_keys {
+            Some(keys) => keys.contains(&recipe.key.to_ascii_lowercase()),
+            None => {
+                recipe.recommended_for_onboarding
+                    || (include_workflow_defaults
+                        && recipe.category == AutopilotRecipeCategory::Workflow
+                        && recipe.key != "auto-merge-ci-green")
+            }
+        };
+        if !selected {
+            continue;
+        }
+        let lower_name = recipe.spec.name.trim().to_ascii_lowercase();
+        if existing_names.contains(&lower_name) {
+            skipped_existing.push(recipe.spec.name);
+            continue;
+        }
+        let rule = state
+            .store
+            .create_autopilot_rule(recipe.spec.into_create_rule(project_slug, created_by))
+            .await?;
+        created.push(rule);
+    }
+
+    Ok(OnboardAutopilotsResponse {
+        project_slug: project_slug.to_string(),
+        toolchains,
+        created,
+        skipped_existing,
+    })
+}
+
 async fn update_autopilot(
     State(state): State<AppState>,
     caller_ext: Option<Extension<McpCaller>>,
-    Path(id): Path<String>,
+    AxumPath(id): AxumPath<String>,
     Json(body): Json<UpdateAutopilotRule>,
 ) -> ApiResult<Json<AutopilotRule>> {
     let caller = extract_caller(caller_ext)?;
@@ -97,7 +228,7 @@ async fn update_autopilot(
 async fn delete_autopilot(
     State(state): State<AppState>,
     caller_ext: Option<Extension<McpCaller>>,
-    Path(id): Path<String>,
+    AxumPath(id): AxumPath<String>,
 ) -> ApiResult<Json<Value>> {
     let caller = extract_caller(caller_ext)?;
     require_admin(&caller)?;
@@ -119,7 +250,7 @@ struct RunAutopilotBody {
 async fn run_autopilot_now(
     State(state): State<AppState>,
     caller_ext: Option<Extension<McpCaller>>,
-    Path(id): Path<String>,
+    AxumPath(id): AxumPath<String>,
     body: Option<Json<RunAutopilotBody>>,
 ) -> ApiResult<Json<Value>> {
     let caller = extract_caller(caller_ext)?;
@@ -141,7 +272,7 @@ async fn run_autopilot_now(
 async fn list_autopilot_runs(
     State(state): State<AppState>,
     caller_ext: Option<Extension<McpCaller>>,
-    Path(id): Path<String>,
+    AxumPath(id): AxumPath<String>,
     Query(query): Query<ListRunsQuery>,
 ) -> ApiResult<Json<Vec<AutopilotRun>>> {
     let _caller = extract_caller(caller_ext)?;

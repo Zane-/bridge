@@ -3,6 +3,7 @@
 pub mod access;
 pub mod auth;
 pub mod autopilot;
+pub mod autopilot_recipes;
 pub mod build_lease;
 pub mod checks;
 pub mod config;
@@ -50,6 +51,11 @@ pub use autopilot::{
     MIN_SCHEDULE_INTERVAL_MINS, RecordAutopilotRun, UpdateAutopilotRule, ValidatedAutopilotSpec,
     all_required_suites_passed_for_sha, classify_checks_status, render_autopilot_prompt,
     validate_autopilot_spec,
+};
+pub use autopilot_recipes::{
+    AutopilotRecipe, AutopilotRecipeCatalog, AutopilotRecipeCategory, AutopilotRecipeSpec,
+    OnboardAutopilotsRequest, OnboardAutopilotsResponse, parse_cache_cleanup_toolchain_filter,
+    recommended_autopilot_recipes,
 };
 pub use build_lease::{
     AcquireBuildLeaseRequest, AcquireBuildLeaseResponse, ActiveBuildLease,
@@ -236,11 +242,13 @@ pub use verify::{
     VerificationState, VerifySuite, is_full_commit_sha, normalize_verify_suites, tail_utf8,
 };
 pub use voice::{
-    Call, CallHealth, CallLine, CallParticipant, CallProposal, HeardLine, LATE_LINE_SECS,
-    MAX_CALL_LINE_CHARS, MAX_CALL_TITLE_CHARS, MAX_OPEN_PROPOSALS, MAX_PROPOSAL_DESCRIPTION_CHARS,
-    MAX_PROPOSAL_FEEDBACK_CHARS, MAX_PROPOSAL_TITLE_CHARS, MAX_UTTERANCE_ID_CHARS, NewProposal,
-    ParticipantKind, ProposalChange, ProposalKind, ProposalState, ServiceHealth, Speech,
-    SpeechCommand, SpeechReport, SpeechState, VendorStatus,
+    AgentCallUsage, CALL_SESSION_TOOLS, Call, CallAgentState, CallHealth, CallLine,
+    CallParticipant, CallProposal, CallUsage, HeardLine, LATE_LINE_SECS, MAX_CALL_AGENT_REPLIES,
+    MAX_CALL_LINE_CHARS, MAX_CALL_STATE_DETAIL_CHARS, MAX_CALL_TITLE_CHARS, MAX_OPEN_PROPOSALS,
+    MAX_PROPOSAL_DESCRIPTION_CHARS, MAX_PROPOSAL_FEEDBACK_CHARS, MAX_PROPOSAL_TITLE_CHARS,
+    MAX_UTTERANCE_ID_CHARS, MAX_WORKER_USAGE_AUDIO_MS, NewProposal, ParticipantKind,
+    ProposalChange, ProposalKind, ProposalState, ServiceHealth, Speech, SpeechCommand,
+    SpeechReport, SpeechState, VendorStatus, WorkerCallUsage, WorkerUsageKind,
 };
 pub use work_queue::{
     CloseHandout, HandOutTask, HandoutState, MILESTONE_AUTO_DRIVE_SHIFT_PREFIX,

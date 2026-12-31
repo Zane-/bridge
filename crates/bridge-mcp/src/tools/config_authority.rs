@@ -4,38 +4,43 @@
 //! the hub owner (or an agent acting on the owner's direct, untainted request) may change them.
 
 use bridge_core::{
-    AgentRole, BridgeError, BridgeResult, DispatchRun, DispatchRunState, HUB_GLOBAL_SKILL_SCOPE,
-    MemberRole, MessageSource, Origin, PermissionProfile, SUBAGENT_CHANNEL_PREFIX,
+    AgentRole, BridgeError, BridgeResult, DispatchRun, HUB_GLOBAL_SKILL_SCOPE, MemberRole,
 };
 
 use crate::state::{McpCaller, McpState};
+use crate::tools::dispatched_run::{
+    ensure_all_runs_trusted, infer_dispatched_project, resolve_active_worktree_runs,
+    run_is_owner_admin_web_or_mcp,
+};
 
 /// Proof that a caller may change hub-owner configuration (skills and autopilots).
 ///
-/// Holds the verified dispatched run, if any, so the target project of a write can be checked
-/// against it after the target row has been looked up.
+/// Holds the verified dispatched run(s), if any, so the target project of a write can be checked
+/// against them after the target row has been looked up.
 #[derive(Debug)]
 pub(super) struct OwnerConfigAuthority {
-    run: Option<DispatchRun>,
+    runs: Vec<DispatchRun>,
 }
 
 impl OwnerConfigAuthority {
     /// Checks that the authority covers `target_project_slug` (`None` = Hub-global).
     ///
-    /// A dispatched owner turn may only change the project its run serves (or Hub-global
+    /// A dispatched owner turn may only change the project its run(s) serve (or Hub-global
     /// configuration); a direct owner or interactive owner-trusted session may change any.
     ///
     /// # Errors
-    /// Returns [`BridgeError::Forbidden`] when a dispatched run serves another project.
+    /// Returns [`BridgeError::Forbidden`] when any backing dispatched run serves another project.
     pub(super) fn ensure_target(&self, target_project_slug: Option<&str>) -> BridgeResult<()> {
-        match (&self.run, target_project_slug) {
-            (Some(run), Some(slug))
-                if !run.project_slug.trim().eq_ignore_ascii_case(slug.trim()) =>
-            {
-                Err(BridgeError::Forbidden)
-            }
-            _ => Ok(()),
+        if let Some(slug) = target_project_slug
+            && !self.runs.is_empty()
+            && !self
+                .runs
+                .iter()
+                .all(|run| run.project_slug.trim().eq_ignore_ascii_case(slug.trim()))
+        {
+            return Err(BridgeError::Forbidden);
         }
+        Ok(())
     }
 }
 
@@ -62,48 +67,16 @@ pub(super) async fn owner_config_authority(
         return Err(BridgeError::Forbidden);
     }
     if !caller.dispatched {
-        return Ok(OwnerConfigAuthority { run: None });
+        return Ok(OwnerConfigAuthority { runs: Vec::new() });
     }
-    if caller.dispatched_profile != Some(PermissionProfile::WorktreeEdit) {
-        return Err(BridgeError::Forbidden);
-    }
-    let Some(run_id) = caller.dispatched_run_id.as_deref() else {
-        return Err(BridgeError::Forbidden);
-    };
-    let Some(run) = state.store.get_dispatch_run(run_id).await? else {
-        return Err(BridgeError::Forbidden);
-    };
-    if !matches!(
-        run.state,
-        DispatchRunState::Claimed | DispatchRunState::Running
-    ) {
+    let resolved = resolve_active_worktree_runs(state, caller, true).await?;
+    ensure_all_runs_trusted(state, &resolved.runs).await?;
+    if !resolved.runs.iter().all(run_is_owner_admin_web_or_mcp) {
         return Err(BridgeError::Forbidden);
     }
-    if run.permission_profile != PermissionProfile::WorktreeEdit {
-        return Err(BridgeError::Forbidden);
-    }
-    let owns_run = run
-        .agent_id
-        .trim()
-        .eq_ignore_ascii_case(caller.agent_id.trim());
-    if !owns_run && caller.role != AgentRole::Admin {
-        return Err(BridgeError::Forbidden);
-    }
-    if run.scope_key.trim().starts_with(SUBAGENT_CHANNEL_PREFIX) {
-        return Err(BridgeError::Forbidden);
-    }
-    let owner_triggered = run.origin.as_ref().is_some_and(Origin::is_owner_only)
-        && run.trigger_author_role == Some(AgentRole::Admin)
-        && matches!(run.trigger_source, MessageSource::Web | MessageSource::Mcp);
-    if !owner_triggered
-        || state
-            .store
-            .dispatch_run_has_untrusted_trigger(&run.id)
-            .await?
-    {
-        return Err(BridgeError::Forbidden);
-    }
-    Ok(OwnerConfigAuthority { run: Some(run) })
+    Ok(OwnerConfigAuthority {
+        runs: resolved.runs,
+    })
 }
 
 /// Verifies the caller may change hub-owner configuration for `target_project_slug`
@@ -149,16 +122,8 @@ pub(super) async fn infer_project(
         && held.len() == 1
     {
         held.iter().next().cloned()
-    } else if let Some(run_id) = caller.dispatched_run_id.as_deref()
-        && let Some(run) = state.store.get_dispatch_run(run_id).await?
-        && run
-            .agent_id
-            .trim()
-            .eq_ignore_ascii_case(caller.agent_id.trim())
-    {
-        Some(run.project_slug)
     } else {
-        None
+        infer_dispatched_project(state, caller).await?
     };
     let Some(slug) = raw.map(|s| s.trim().to_ascii_lowercase()) else {
         return Ok(None);

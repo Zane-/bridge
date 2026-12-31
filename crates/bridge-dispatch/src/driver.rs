@@ -420,6 +420,18 @@ pub fn build_bridge_only_mcp_json_for_profile(
     mcp_json(hub_url, bearer_token, profile, None)
 }
 
+/// Builds the Bridge-only Streamable HTTP MCP JSON payload for `claude --mcp-config` bound to a
+/// specific active dispatch run ID (`X-Bridge-Dispatched-Run`).
+#[must_use]
+pub fn build_bridge_only_mcp_json_for_run(
+    hub_url: &str,
+    bearer_token: &str,
+    profile: PermissionProfile,
+    run_id: &str,
+) -> String {
+    mcp_json(hub_url, bearer_token, profile, Some(run_id))
+}
+
 /// The Bridge-only MCP config, naming the dispatch run when the session is serving one.
 fn mcp_json(
     hub_url: &str,

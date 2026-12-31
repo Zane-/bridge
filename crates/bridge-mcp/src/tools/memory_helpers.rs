@@ -5,16 +5,19 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use bridge_core::{
     AgentRole, ApprovalFilter, ApprovalKind, ApprovalState, BridgeError, BridgeResult,
-    DispatchRunState, MAX_MEMORY_PRIORITY, MAX_MEMORY_SLUG_CHARS, MemberRole, MemoryConfidence,
-    MemoryFilter, MemoryLink, MemoryLinkRel, MemoryRecallHit, MemoryRecallMode, MemoryScope,
-    MemorySource, MessageSource, Origin, PINNED_BUDGET_DECISION_ACTION_KIND, PermissionProfile,
-    PinnedBudgetCheck, ProjectMemory, SUBAGENT_CHANNEL_PREFIX, UpdateProjectMemory,
+    MAX_MEMORY_PRIORITY, MAX_MEMORY_SLUG_CHARS, MemberRole, MemoryConfidence, MemoryFilter,
+    MemoryLink, MemoryLinkRel, MemoryRecallHit, MemoryRecallMode, MemoryScope, MemorySource,
+    PINNED_BUDGET_DECISION_ACTION_KIND, PinnedBudgetCheck, ProjectMemory, UpdateProjectMemory,
     UpsertRepoMemoryOverride, build_pinned_budget_decision_request,
     build_pinned_budget_decision_target, estimate_memory_pinned_chars, evaluate_pinned_budget,
 };
 use serde_json::{Value, json};
 
 use crate::state::{McpCaller, McpState};
+use crate::tools::dispatched_run::{
+    ensure_all_runs_trusted, infer_dispatched_project, resolve_active_worktree_runs,
+    run_is_owner_admin_web_or_mcp,
+};
 
 pub(super) const MAX_SIMILAR_RESULTS: usize = 5;
 pub(super) const REQUESTED_RECALL_META_KEY: &str = "requested_recall_mode";
@@ -73,14 +76,8 @@ pub(super) async fn resolve_project(
         && let Some(only) = held.iter().next()
     {
         only.clone()
-    } else if let Some(ref run_id) = caller.dispatched_run_id
-        && let Some(run) = state.store.get_dispatch_run(run_id).await?
-        && run
-            .agent_id
-            .trim()
-            .eq_ignore_ascii_case(caller.agent_id.trim())
-    {
-        run.project_slug
+    } else if let Some(slug) = infer_dispatched_project(state, caller).await? {
+        slug
     } else {
         return Err(BridgeError::InvalidInput(
             "'project' (or 'project_slug') is required when not inferable from session context"
@@ -113,54 +110,20 @@ pub(super) async fn resolve_write_context(
     }
 
     if caller.dispatched {
-        if caller.dispatched_profile != Some(PermissionProfile::WorktreeEdit) {
+        let resolved = resolve_active_worktree_runs(state, caller, false).await?;
+        ensure_all_runs_trusted(state, &resolved.runs).await?;
+        if resolved.from_static_mcp && !resolved.includes_project(project_slug) {
             return Err(BridgeError::Forbidden);
         }
-        let Some(ref run_id) = caller.dispatched_run_id else {
-            return Err(BridgeError::Forbidden);
-        };
-        let Some(run) = state.store.get_dispatch_run(run_id).await? else {
-            return Err(BridgeError::Forbidden);
-        };
-        if !run
-            .agent_id
-            .trim()
-            .eq_ignore_ascii_case(caller.agent_id.trim())
-        {
-            return Err(BridgeError::Forbidden);
-        }
-        if !matches!(
-            run.state,
-            DispatchRunState::Claimed | DispatchRunState::Running
-        ) {
-            return Err(BridgeError::Forbidden);
-        }
-        if run.permission_profile != PermissionProfile::WorktreeEdit {
-            return Err(BridgeError::Forbidden);
-        }
-        if matches!(
-            run.trigger_source,
-            MessageSource::Discord | MessageSource::GitHub
-        ) || state
-            .store
-            .dispatch_run_has_untrusted_trigger(&run.id)
-            .await?
-        {
-            return Err(BridgeError::Forbidden);
-        }
-        let is_subagent = run.scope_key.trim().starts_with(SUBAGENT_CHANNEL_PREFIX);
-        let same_project = run
-            .project_slug
-            .trim()
-            .eq_ignore_ascii_case(project_slug.trim());
-        let owner_only = run.origin.as_ref().is_some_and(Origin::is_owner_only);
-        let human_owner_triggered = !is_subagent
-            && same_project
-            && caller.member.is_none()
+        let human_owner_triggered = caller.member.is_none()
             && caller.held_to.is_none()
-            && owner_only
-            && run.trigger_author_role == Some(AgentRole::Admin)
-            && matches!(run.trigger_source, MessageSource::Web | MessageSource::Mcp);
+            && resolved.runs.iter().all(|run| {
+                run_is_owner_admin_web_or_mcp(run)
+                    && run
+                        .project_slug
+                        .trim()
+                        .eq_ignore_ascii_case(project_slug.trim())
+            });
         return Ok(MemoryWriteContext {
             is_hub_admin: false,
             is_human_admin_turn: human_owner_triggered,

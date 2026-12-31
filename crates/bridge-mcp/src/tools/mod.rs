@@ -5,6 +5,7 @@ mod attachments;
 mod autopilots;
 mod checks;
 mod config_authority;
+mod dispatched_run;
 mod findings;
 mod forum;
 mod git_ops;

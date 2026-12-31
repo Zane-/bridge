@@ -212,3 +212,56 @@ pub(crate) fn redeem_invite(
         token,
     })
 }
+
+#[cfg(test)]
+mod tests {
+    #![allow(clippy::expect_used, clippy::unwrap_used)]
+
+    use bridge_core::UpsertProject;
+    use jiff::SignedDuration;
+
+    use super::*;
+
+    #[test]
+    fn expired_invite_is_not_active() {
+        let mut conn = Connection::open_in_memory().unwrap();
+        crate::schema::init_schema(&conn).unwrap();
+        let project: UpsertProject =
+            serde_json::from_value(serde_json::json!({ "slug": "alpha", "name": "alpha" }))
+                .unwrap();
+        crate::projects::upsert_project(&mut conn, project).unwrap();
+
+        let created = create_invite(
+            &mut conn,
+            &CreateInvite {
+                project_slug: "alpha".to_string(),
+                role: MemberRole::Contributor,
+                created_by: "owner".to_string(),
+                expires_in_secs: None,
+            },
+        )
+        .unwrap();
+        assert_eq!(
+            find_active_invite(&conn, &created.code).unwrap(),
+            Some(created.invite.clone())
+        );
+
+        let expired_at = format_timestamp(
+            now_utc()
+                .checked_sub(SignedDuration::from_secs(60))
+                .unwrap(),
+        );
+        conn.execute(
+            "UPDATE project_invites SET expires_at = ?1 WHERE id = ?2",
+            params![expired_at, created.invite.id],
+        )
+        .unwrap();
+
+        assert_eq!(find_active_invite(&conn, &created.code).unwrap(), None);
+        let listed = list_invites(&conn, "alpha").unwrap();
+        assert_eq!(listed.len(), 1);
+        assert_eq!(listed[0].expires_at, expired_at);
+        assert_eq!(listed[0].revoked_at, None);
+        assert_eq!(listed[0].redeemed_at, None);
+    }
+}

@@ -1,4 +1,5 @@
-//! `SQLite`-backed persistence implementation of [`bridge_core::BridgeStore`].
+//! `SQLite`-backed persistence implementation of [`bridge_core::BridgeStore`] and
+//! [`bridge_core::CachePersistenceStore`].
 
 #![forbid(unsafe_code)]
 
@@ -6,6 +7,7 @@ mod approvals;
 mod attachments;
 mod autopilots;
 mod backup;
+mod cache;
 mod calls;
 mod claim_guards;
 mod delegation;

@@ -8,7 +8,9 @@ use std::time::Duration;
 
 use anyhow::{Context, Result};
 use bridge_connectors::{DiscordBridge, GitHubBridge};
-use bridge_core::{AgentDispatchSettings, BridgeConfig, BridgeStore};
+use bridge_core::{
+    AgentDispatchSettings, BridgeConfig, BridgeStore, CachePersistenceStore, Clock, SystemClock,
+};
 use bridge_dispatch::{DispatchConfig, DispatcherRunner, RunOptions};
 use bridge_mcp::MemoryThrottler;
 use bridge_store::SqliteStore;
@@ -23,6 +25,7 @@ use crate::build_lease::BuildLeaseService;
 use crate::build_lease_sock::{
     LeaseSocketContext, default_lease_socket_path, spawn_lease_socket_server,
 };
+use crate::cache::{CacheLifecycleRegistry, run_cache_sweeper};
 use crate::cli::{
     CLI_DEFAULT_DISCORD_TOKEN_ENV, CLI_DEFAULT_HOST, CLI_DEFAULT_PORT,
     CLI_FALLBACK_DISCORD_TOKEN_ENV, ENV_BRIDGE_DB, ENV_BRIDGE_MAX_ATTACHMENT_STORAGE_BYTES,
@@ -209,6 +212,9 @@ pub(super) async fn run_serve(args: ServeArgs) -> Result<()> {
     store
         .set_default_repo(cfg.github.default_repo.clone())
         .await?;
+    let cache_persistence: Arc<dyn CachePersistenceStore> =
+        Arc::clone(&store) as Arc<dyn CachePersistenceStore>;
+    let system_clock: Arc<dyn Clock> = Arc::new(SystemClock);
     let store_dyn: Arc<dyn BridgeStore> = store;
 
     if cfg.dev_no_auth {
@@ -272,8 +278,12 @@ pub(super) async fn run_serve(args: ServeArgs) -> Result<()> {
     let baseline_for_memory = dispatch_baseline.clone();
     let memory_engine = Arc::new(
         MemoryEngine::new(Arc::clone(&store_dyn), embedding_cfg, data_dir.clone())
+            .with_cache_persistence(Arc::clone(&system_clock), Arc::clone(&cache_persistence))
             .with_repo_root_resolver(move |slug| baseline_for_memory.repo_path_for(slug)),
     );
+    let cache_registry = Arc::new(CacheLifecycleRegistry::new());
+    let _ = cache_registry.register(memory_engine.query_embedding_cache());
+    let _ = cache_registry.warm_all().await;
     let github_bridge = Arc::new(GitHubBridge::with_system_gh(Arc::clone(&store_dyn)));
     let hooks = Arc::new(
         GitHubBridgeHooks::new(
@@ -325,7 +335,8 @@ pub(super) async fn run_serve(args: ServeArgs) -> Result<()> {
     .with_daily_report_enabled(!args.no_daily_report)
     .with_build_leases(Arc::clone(&build_leases))
     .with_memory_throttler(memory_throttler)
-    .with_memory_engine(Arc::clone(&memory_engine));
+    .with_memory_engine(Arc::clone(&memory_engine))
+    .with_cache_registry(Arc::clone(&cache_registry));
     let state_for_autopilots = state.clone();
     let state_for_goal_checkins = state.clone();
     let state_for_work_queue = state.clone();
@@ -459,6 +470,14 @@ pub(super) async fn run_serve(args: ServeArgs) -> Result<()> {
         }));
     }
 
+    {
+        let sweep_registry = Arc::clone(&cache_registry);
+        let sweep_rx = shutdown_rx.clone();
+        bridge_handles.push(tokio::spawn(async move {
+            run_cache_sweeper(sweep_registry, sweep_rx, CACHE_SWEEP_INTERVAL).await;
+        }));
+    }
+
     bridge_handles.push(build_leases.spawn_reaper(shutdown_rx.clone()));
 
     #[cfg(unix)]
@@ -486,7 +505,7 @@ pub(super) async fn run_serve(args: ServeArgs) -> Result<()> {
         "Bridge hub listening"
     );
 
-    serve_with_ordered_shutdown(
+    let serve_result = serve_with_ordered_shutdown(
         listener,
         router,
         shutdown_tx,
@@ -494,10 +513,15 @@ pub(super) async fn run_serve(args: ServeArgs) -> Result<()> {
         BACKGROUND_DRAIN_GRACE,
         shutdown_signal(),
     )
-    .await?;
+    .await;
+    let _ = cache_registry.flush_all().await;
+    serve_result?;
     info!("Bridge hub shut down cleanly");
     Ok(())
 }
+
+/// Periodic interval for sweeping expired RAM entries from registered persistent TTL caches.
+const CACHE_SWEEP_INTERVAL: Duration = Duration::from_secs(60);
 
 /// How long the HTTP server stays listening after a stop signal so the embedded dispatcher can
 /// finish draining turns, report preserved CLI session IDs, and rewind its dispatch cursor before

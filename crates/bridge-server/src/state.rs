@@ -15,6 +15,7 @@ use tokio::sync::{Notify, watch};
 
 use crate::auth::AuthConfig;
 use crate::build_lease::BuildLeaseService;
+use crate::cache::CacheLifecycleRegistry;
 use crate::hooks::BridgeRuntimeStatus;
 use crate::item_diff::GithubDiffCache;
 use crate::memory::{EmbeddingConfig, MemoryEngine};
@@ -61,6 +62,8 @@ pub struct AppState {
     pub memory_throttler: Arc<MemoryThrottler>,
     /// Project-isolated hybrid memory recall, vector cache, repo loader, and embedding engine.
     pub memory_engine: Arc<MemoryEngine>,
+    /// Lifecycle registry coordinating persistent TTL caches across Hub startup, sweeps, and shutdown.
+    pub cache_registry: Arc<CacheLifecycleRegistry>,
 }
 
 #[derive(Debug, Default)]
@@ -318,6 +321,7 @@ impl AppState {
             build_leases: Arc::new(BuildLeaseService::new()),
             memory_throttler: Arc::new(MemoryThrottler::disabled()),
             memory_engine,
+            cache_registry: Arc::new(CacheLifecycleRegistry::new()),
         }
     }
 
@@ -354,6 +358,14 @@ impl AppState {
     #[must_use]
     pub fn with_memory_engine(mut self, memory_engine: Arc<MemoryEngine>) -> Self {
         self.memory_engine = memory_engine;
+        self
+    }
+
+    /// Attaches a shared [`CacheLifecycleRegistry`] exposing live TTL cache observability and
+    /// lifecycle coordination.
+    #[must_use]
+    pub fn with_cache_registry(mut self, cache_registry: Arc<CacheLifecycleRegistry>) -> Self {
+        self.cache_registry = cache_registry;
         self
     }
 

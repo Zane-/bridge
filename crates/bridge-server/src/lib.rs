@@ -13,6 +13,7 @@ mod autopilot_maintenance_worktrees;
 pub mod autopilots;
 pub mod build_lease;
 pub mod build_lease_sock;
+pub mod cache;
 pub mod cli;
 pub mod daily_report;
 mod default_branch_ci;

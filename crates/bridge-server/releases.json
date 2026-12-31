@@ -1,6 +1,179 @@
 {
-  "latest_version": "0.10.0",
+  "latest_version": "0.11.0",
   "releases": [
+    {
+      "version": "0.11.0",
+      "badge": "MAJOR UPDATE",
+      "title": "Voice Huddles",
+      "released_at": "2026-12-31",
+      "summary": "Talk with your team and your agents in live calls, call on agents when they raise a hand, give each one its own voice, follow a live transcript, and turn the conversation into tasks you approve. Calls are off until you set them up.",
+      "slides": [
+        {
+          "id": "v011-welcome",
+          "eyebrow": "BRIDGE v0.11 · WHAT'S NEW",
+          "title": "Voice Huddles",
+          "subtitle": "Talk with your team and your agents in a live call. Agents wait until you ask them, and follow-up work is filed only when you say so.",
+          "accent": "accent",
+          "scene": "hero",
+          "highlights": [
+            {
+              "label": "Live calls",
+              "detail": "Talk with teammates and agents from the project you're working in, with live captions."
+            },
+            {
+              "label": "Agents wait their turn",
+              "detail": "They answer when asked by name or called on, so they don't talk over your discussion."
+            },
+            {
+              "label": "Follow-up you approve",
+              "detail": "A summary and proposed tasks come after the call, and you decide what gets filed."
+            }
+          ]
+        },
+        {
+          "id": "v011-calls",
+          "eyebrow": "01 · VOICE CALLS",
+          "title": "Talk It Through, Live",
+          "subtitle": "Once calls are set up, a phone button appears in the top bar. Start or join a call for the project you're in.",
+          "accent": "accent",
+          "scene": "voice-call",
+          "highlights": [
+            {
+              "label": "Open mic or push-to-talk",
+              "detail": "Choose how your microphone works, and keep the call bar on screen while you look around Bridge."
+            },
+            {
+              "label": "Bring in your agents",
+              "detail": "The hub owner can invite Claude and Antigravity agents. In a call they can't change anything, and each has up to 40 replies."
+            },
+            {
+              "label": "Show what you see",
+              "detail": "Share a screenshot with the call, or paste one in your browser, so the agents can look at it too."
+            }
+          ],
+          "cta_label": "Open Voice Calls",
+          "cta_route": "/call"
+        },
+        {
+          "id": "v011-hands",
+          "eyebrow": "02 · RAISED HANDS",
+          "title": "You Decide Who Speaks",
+          "subtitle": "Ask an agent by name and it answers. Raised hands line up in order, and nothing is said until you call on them.",
+          "accent": "warning",
+          "scene": "hand-raise",
+          "highlights": [
+            {
+              "label": "Ask by name or tap",
+              "detail": "Say an agent's name with your question, or tap Ask beside it. A passing mention doesn't count."
+            },
+            {
+              "label": "Unprompted hands are optional",
+              "detail": "Set up the call router, a model you choose that reads the transcript, and agents can raise a hand with a preview."
+            },
+            {
+              "label": "Call on, dismiss or cut off",
+              "detail": "Agents speak one at a time. Dismiss a hand, or stop a speaker with the cut-off button or by talking over it."
+            }
+          ],
+          "cta_label": "Open Voice Calls",
+          "cta_route": "/call"
+        },
+        {
+          "id": "v011-voices",
+          "eyebrow": "03 · AGENT VOICES",
+          "title": "Know Who's Talking",
+          "subtitle": "Each agent gets its own voice and keeps it from call to call.",
+          "accent": "human",
+          "scene": "agent-voices",
+          "highlights": [
+            {
+              "label": "Pick and preview",
+              "detail": "The hub owner chooses voices under Settings → Voice Calls, and can play a sample in the browser."
+            },
+            {
+              "label": "Speech stays on your computer",
+              "detail": "Transcription and speech run on your own Apple Silicon Mac, with no speech service or key."
+            },
+            {
+              "label": "See what each agent is doing",
+              "detail": "Agents show as listening, thinking, hand up, up next or speaking."
+            }
+          ],
+          "cta_label": "Open Settings",
+          "cta_route": "/hub"
+        },
+        {
+          "id": "v011-transcript",
+          "eyebrow": "04 · LIVE TRANSCRIPT",
+          "title": "Read Along as You Talk",
+          "subtitle": "Live captions name each speaker, and the transcript is saved for after the call.",
+          "accent": "success",
+          "scene": "transcript",
+          "highlights": [
+            {
+              "label": "Captions for everyone",
+              "detail": "Lines appear as people and agents speak, each under the speaker's name."
+            },
+            {
+              "label": "Interruptions are marked",
+              "detail": "When an agent is cut off, the saved line keeps only what was played and says it was interrupted."
+            },
+            {
+              "label": "No recordings",
+              "detail": "Bridge stores text, not audio, and masks recognized keys and passwords in it. It can miss some."
+            }
+          ]
+        },
+        {
+          "id": "v011-after-call",
+          "eyebrow": "05 · AFTER THE CALL",
+          "title": "Turn Talk Into Tasks",
+          "subtitle": "When a call ends with an agent in it, the agent writes a summary and suggests tasks and bugs.",
+          "accent": "accent",
+          "scene": "call-followup",
+          "highlights": [
+            {
+              "label": "Nothing files itself",
+              "detail": "Approve, edit or deny each proposal. Approving adds it to the backlog without starting an agent."
+            },
+            {
+              "label": "Screenshots come along",
+              "detail": "Attach a screenshot from the call to a proposed task."
+            },
+            {
+              "label": "Saying yes approves nothing",
+              "detail": "Speaking never merges or deploys anything. Those still need an approval card."
+            }
+          ],
+          "cta_label": "Open Work Tab",
+          "cta_route": "/board"
+        },
+        {
+          "id": "v011-setup",
+          "eyebrow": "06 · BEFORE YOUR FIRST CALL",
+          "title": "Set Up Calls Once",
+          "subtitle": "Calls run on your own hardware and stay off until it's ready. The voice setup guide walks you through it.",
+          "accent": "warning",
+          "scene": "voice-setup",
+          "highlights": [
+            {
+              "label": "Server and voice worker",
+              "detail": "Run a LiveKit server reachable over Tailscale, and the voice worker on an Apple Silicon Mac."
+            },
+            {
+              "label": "Check your setup",
+              "detail": "bridge doctor and Settings → Voice Calls report problems with LiveKit, the worker and speech."
+            },
+            {
+              "label": "Rebuild the iPhone app",
+              "detail": "It has new audio libraries, so install a new build after updating."
+            }
+          ],
+          "cta_label": "Open Voice Calls",
+          "cta_route": "/call"
+        }
+      ]
+    },
     {
       "version": "0.10.0",
       "badge": "MAJOR UPDATE",

@@ -1112,6 +1112,7 @@ export interface DecideApprovalInput {
   decision?: string;
   selected_options?: string[];
   other_text?: string;
+  allowed_command?: string;
   note?: string;
 }
 

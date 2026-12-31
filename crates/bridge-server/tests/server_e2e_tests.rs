@@ -1853,14 +1853,16 @@ async fn thread_wake_mode_defaults_to_direct_mentions_and_is_admin_controlled() 
     assert_eq!(back_json["wake_mode"], "direct_mentions");
 }
 
-async fn create_tool_approval_card(
+async fn create_tool_approval_card_in(
     srv: &TestServer,
     token: &str,
+    project_slug: &str,
+    project_name: &str,
     target: &str,
 ) -> anyhow::Result<String> {
     let options = bridge_dispatch::build_tool_command_approval_options(
         target,
-        "iOS App",
+        project_name,
         bridge_core::ToolchainPreset::for_command(target),
     );
     let card = srv
@@ -1868,13 +1870,13 @@ async fn create_tool_approval_card(
             "/api/approvals",
             Some(token),
             json!({
-                "project_slug": "iosapp",
+                "project_slug": project_slug,
                 "channel": "general",
                 "kind": "approval",
                 "action_kind": "tool_command",
-                "title": format!("Allow `{target}` in iOS App?"),
+                "title": format!("Allow `{target}` in {project_name}?"),
                 "target": target,
-                "details": format!("Tried to run `{target}`"),
+                "details": format!("@worker-bot tried to run:\n`{target}`"),
                 "options": options
             }),
             StatusCode::OK,
@@ -1884,6 +1886,14 @@ async fn create_tool_approval_card(
         .as_str()
         .map(ToOwned::to_owned)
         .ok_or_else(|| anyhow::anyhow!("missing approval id"))
+}
+
+async fn create_tool_approval_card(
+    srv: &TestServer,
+    token: &str,
+    target: &str,
+) -> anyhow::Result<String> {
+    create_tool_approval_card_in(srv, token, "iosapp", "iOS App", target).await
 }
 
 #[tokio::test]
@@ -1974,6 +1984,126 @@ async fn tool_command_approval_cards_apply_to_project_settings_and_stay_one_time
         .collect();
     assert!(toolchains.contains(&"swift_ios"), "{toolchains:?}");
     assert_eq!(ios_row["allowed_commands"], json!(["just"]));
+}
+
+async fn decide_tool_card(
+    srv: &TestServer,
+    token: &str,
+    card_id: &str,
+    body: Value,
+    status: StatusCode,
+) -> anyhow::Result<Value> {
+    srv.post_expect_json(
+        &format!("/api/approvals/{card_id}/decide"),
+        Some(token),
+        body,
+        status,
+    )
+    .await
+}
+
+#[tokio::test]
+async fn granular_tool_command_approval_adds_script_without_enabling_python_toolchain()
+-> anyhow::Result<()> {
+    let srv = TestServer::spawn(AuthConfig::fail_closed(), vec![]).await?;
+    let (_, admin_tok) = srv.mint_token("owner-admin", AgentRole::Admin).await?;
+    let (_, agent_tok) = srv.mint_token("worker-bot", AgentRole::Agent).await?;
+
+    let _ = srv
+        .post_expect_json(
+            "/api/projects",
+            Some(&admin_tok),
+            json!({ "slug": "demoapp", "name": "Demo App" }),
+            StatusCode::OK,
+        )
+        .await?;
+    let _ = srv
+        .patch_json(
+            "/api/dispatch/projects/demoapp",
+            Some(&admin_tok),
+            json!({ "toolchains": ["swift_ios"] }),
+        )
+        .await?;
+
+    // 1. Direct granular option adds ONLY the script without enabling Python toolchain.
+    let script_id = create_tool_approval_card_in(
+        &srv,
+        &agent_tok,
+        "demoapp",
+        "Demo App",
+        "python3 scripts/check-filenames.py",
+    )
+    .await?;
+    let decided = decide_tool_card(
+        &srv,
+        &admin_tok,
+        &script_id,
+        json!({ "decision": "Allow always: python3 scripts/check-filenames.py" }),
+        StatusCode::OK,
+    )
+    .await?;
+    assert_eq!(decided["applied_project_settings"], true);
+
+    // 2. Custom `allowed_command` override on a broad `python3` card rejects dangerous binaries
+    //    and records only the narrowed script when valid.
+    let broad_id =
+        create_tool_approval_card_in(&srv, &agent_tok, "demoapp", "Demo App", "python3").await?;
+    let _ = decide_tool_card(
+        &srv,
+        &admin_tok,
+        &broad_id,
+        json!({ "decision": "Allow always (Python)", "allowed_command": "bash" }),
+        StatusCode::BAD_REQUEST,
+    )
+    .await?;
+    let decided_override = decide_tool_card(
+        &srv,
+        &admin_tok,
+        &broad_id,
+        json!({ "decision": "Allow always (Python)", "allowed_command": "python3 scripts/lint.py" }),
+        StatusCode::OK,
+    )
+    .await?;
+    assert_eq!(decided_override["applied_project_settings"], true);
+    assert_eq!(
+        decided_override["approval"]["decision"],
+        "Allow always: python3 scripts/lint.py"
+    );
+
+    // 3. Custom `allowed_command` with "Allow once" leaves settings untouched and card unconsumed.
+    let once_id =
+        create_tool_approval_card_in(&srv, &agent_tok, "demoapp", "Demo App", "python3").await?;
+    let decided_once = decide_tool_card(
+        &srv,
+        &admin_tok,
+        &once_id,
+        json!({ "decision": "Allow once", "allowed_command": "python3 scripts/one-shot.py" }),
+        StatusCode::OK,
+    )
+    .await?;
+    assert_eq!(decided_once["applied_project_settings"], false);
+    assert!(decided_once["approval"]["used_at"].is_null());
+    assert_eq!(
+        decided_once["approval"]["decision"],
+        "Allow once: python3 scripts/one-shot.py"
+    );
+
+    let rows = srv
+        .get_json("/api/dispatch/projects", Some(&admin_tok))
+        .await?;
+    let demo_row = rows
+        .as_array()
+        .and_then(|arr| arr.iter().find(|r| r["project_slug"] == "demoapp"))
+        .expect("demoapp settings row");
+    assert_eq!(demo_row["toolchains"], json!(["swift_ios"]));
+    assert_eq!(
+        demo_row["allowed_commands"],
+        json!([
+            "python3 scripts/check-filenames.py",
+            "python3 scripts/lint.py"
+        ])
+    );
+    Ok(())
 }
 
 #[tokio::test]

@@ -11,6 +11,8 @@ export interface ApprovalDraft {
   readonly otherSelected: boolean;
   readonly otherText: string;
   readonly detailsExpanded: boolean;
+  readonly toolScopeMode?: 'command' | 'toolchain';
+  readonly toolCommandPrefix?: string;
 }
 
 export const EMPTY_APPROVAL_DRAFT: ApprovalDraft = {

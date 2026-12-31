@@ -226,8 +226,8 @@ async fn member_tokens_cannot_be_hub_admin_or_take_another_persons_handle() {
         .expect("owner token");
     store
         .register_agent(RegisterAgent {
-            agent_id: "opus-mac".to_string(),
-            display_name: "Tuppence Beresford".to_string(),
+            agent_id: "claude-dev".to_string(),
+            display_name: "Claude Reviewer".to_string(),
             model: String::new(),
             environment: String::new(),
             capabilities: Vec::new(),
@@ -255,9 +255,15 @@ async fn member_tokens_cannot_be_hub_admin_or_take_another_persons_handle() {
             "{malformed}"
         );
     }
-    // `Tuppence` is free as a handle, but mentioning it reaches `opus-mac`.
+    // `Claude` is free as a handle, but mentioning it reaches `claude-dev`.
     for taken in [
-        "OWNER", "Bridge", "GitHub", "Zane", "all", "opus-mac", "Tuppence",
+        "OWNER",
+        "Bridge",
+        "GitHub",
+        "dev-admin",
+        "all",
+        "claude-dev",
+        "Claude",
     ] {
         assert!(
             matches!(

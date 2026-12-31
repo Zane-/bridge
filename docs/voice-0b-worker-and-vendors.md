@@ -4,7 +4,7 @@
 - **RFC thread:** `thread:ec57b562-8931-4895-a416-7c6a32135fc1`
 - **Sidecar scaffold:** [`voice-worker/`](../voice-worker/) (stdlib-testable fakes + LiveKit Agents 1.x adapter skeleton)
 
-> **Verification boundary:** Pricing, retention, timestamp, and cancel capabilities below come from current vendor documentation checked on 2026-12-30. **No live vendor API calls were run inside the sandbox**, so audio samples and measured real-device latencies remain pending vendor keys and zane's ear.
+> **Verification boundary:** Pricing, retention, timestamp, and cancel capabilities below come from current vendor documentation checked on 2026-12-30. **No live vendor API calls were run inside the sandbox**, so audio samples and measured real-device latencies remain pending vendor keys and live listening verification.
 
 ---
 
@@ -70,12 +70,12 @@ When a human interrupts an agent mid-sentence, **generated audio ≠ played audi
 
 - **Runtime:** Python `livekit-agents` 1.x sidecar (`uv`-managed venv; use Python **3.12+** because `mlx`/`onnxruntime` wheels may lag newest CPython releases).
 - **STT:** Local **`mlx-whisper`** (`mlx-community/whisper-large-v3-turbo` default, 16 kHz mono int16 PCM via `AudioStream.from_track(sample_rate=16000, num_channels=1)` — no sample-rate-less fallback), preloaded & warmed up in `ensure_ready()`, async reader/inference split prioritizing finals over speculative partials, `voiced_samples` gating (rejects short clicks and skips partials during trailing silence), `condition_on_previous_text=False`, silence-hallucination filtering (with empty-final caption clearing in `runtime.py`), `initial_prompt` biasing, and a dedicated `ThreadPoolExecutor(max_workers=1)` serializing MLX/Metal calls even across cancellation.
-- **TTS:** Local **`kokoro-onnx`** (Kokoro-82M, 24 kHz mono int16 PCM, sentence-split `create()` on a dedicated `ThreadPoolExecutor(max_workers=1)` with `create_stream` fallback, sub-chunked to 200 ms frames for crisp mid-sentence barge-in cancellation, untimed -> `PlaybackCutoffTracker` uses `timing_source="estimated"` conservatively). Default distinct voices: `opus-mac` -> `af_heart`, `neon-mac` -> `am_michael` (overridable via `BRIDGE_VOICE_MAP`; default and mapped voices validated at startup).
+- **TTS:** Local **`kokoro-onnx`** (Kokoro-82M, 24 kHz mono int16 PCM, sentence-split `create()` on a dedicated `ThreadPoolExecutor(max_workers=1)` with `create_stream` fallback, sub-chunked to 200 ms frames for crisp mid-sentence barge-in cancellation, untimed -> `PlaybackCutoffTracker` uses `timing_source="estimated"` conservatively). Configure per-agent distinct voices via `BRIDGE_VOICE_MAP` (e.g. `{"claude-dev":"af_heart","gemini-dev":"am_michael"}`; default and mapped voices are validated at startup).
 - **Spend:** **$0/mo**, zero cloud audio egress. Deepgram Nova-3 + Cartesia Sonic stay as future optional cloud fallbacks behind `SttProvider`/`TtsProvider`.
 - **Implementation:** [`voice-worker/bridge_voice_worker/local_vendors.py`](../voice-worker/bridge_voice_worker/local_vendors.py) wired into [`worker.py`](../voice-worker/bridge_voice_worker/worker.py) as the default when `--fake-vendors` is omitted. Fails fast with exit code `2` if `numpy`/`mlx-whisper`/`kokoro-onnx` or the Kokoro model files are missing.
 
 ## 6. Pending Live-Host Verification (Host Venv + Real Ear)
 
 1. On the Mac hub host (outside this sandbox), create a Python 3.12 venv with `uv`, run `uv sync --extra livekit --extra local`, and place `kokoro-v1.0.onnx` + `voices-v1.0.bin` in `~/.local/share/bridge/voice/`.
-2. Run `bridge-voice-worker` without `--fake-vendors` against a LiveKit room to verify live room join, transcription of agent names/code terms (`opus-mac`, `neon-mac`, `bridge-dispatch`, `cargo clippy`), two-voice speech back, and mid-sentence interrupt cutoff accuracy against actually played audio.
-3. Generate and post short voice samples (`af_heart` vs. `am_michael`) and measured real-Mac STT/TTS latencies for zane's ear (completing the remaining live ACs on Task `f96d6462`).
+2. Run `bridge-voice-worker` without `--fake-vendors` against a LiveKit room to verify live room join, transcription of agent names/code terms (`claude-dev`, `gemini-dev`, `bridge-dispatch`, `cargo clippy`), two-voice speech back, and mid-sentence interrupt cutoff accuracy against actually played audio.
+3. Generate and post short voice samples (`af_heart` vs. `am_michael`) and measured real-Mac STT/TTS latencies for live listening verification (completing the remaining live ACs on Task `f96d6462`).

@@ -164,9 +164,9 @@ pub struct HarnessCatalog {
 /// Configured dispatcher agent metadata mapped to its CLI harness runtime.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AgentHarnessInfo {
-    /// Agent handle (e.g. `"opus-mac"`, `"neon-mac"`).
+    /// Agent handle (e.g. `"claude-dev"`, `"gemini-dev"`).
     pub agent_id: String,
-    /// Optional human-friendly display name (e.g. `"Tuppence"`, `"Neon"`).
+    /// Optional human-friendly display name (e.g. `"Claude"`, `"Gemini"`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub display_name: Option<String>,
     /// Underlying CLI runtime (`"claude"`, `"agy"`, `"mock"`).

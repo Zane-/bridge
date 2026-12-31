@@ -2052,7 +2052,7 @@ function ItemDetailContent({ itemId }: { itemId: string }) {
                       borderColor: summary.merge_gate_passed
                         ? colors.successBorder
                         : summary.review_bucket === 'needs_author' ||
-                            summary.review_bucket === 'needs_zane'
+                            summary.review_bucket === 'needs_owner'
                           ? colors.dangerBorder
                           : colors.border,
                       padding: spacing.md,
@@ -2824,7 +2824,7 @@ function ItemDetailContent({ itemId }: { itemId: string }) {
                       borderColor: summary.merge_gate_passed
                         ? colors.successBorder
                         : summary.review_bucket === 'needs_author' ||
-                            summary.review_bucket === 'needs_zane'
+                            summary.review_bucket === 'needs_owner'
                           ? colors.dangerBorder
                           : colors.border,
                       padding: spacing.md,

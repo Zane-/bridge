@@ -173,10 +173,11 @@ async fn tools_list_exposes_all_21_valid_strict_schemas() {
     let tools = resp["result"]["tools"]
         .as_array()
         .expect("tools array missing");
-    assert_eq!(tools.len(), 68);
+    assert_eq!(tools.len(), 69);
 
     let expected = [
         "bridge_register",
+        "bridge_agent_avatar_set",
         "bridge_who",
         "bridge_project_upsert",
         "bridge_project_get",

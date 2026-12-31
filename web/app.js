@@ -128,7 +128,7 @@ export function classifyModel(model, fallbackId = '') {
   if (!raw && !fallbackId) {
     return { label: 'Unknown', family: 'unknown', tone: 'neutral', raw: '' };
   }
-  if (/\b(human|operator|zane)\b/.test(probe)) {
+  if (/\b(human|operator|admin)\b/.test(probe)) {
     return { label: 'Human', family: 'human', tone: 'human', raw: raw || 'human' };
   }
   if (/opus/.test(probe)) {
@@ -143,10 +143,7 @@ export function classifyModel(model, fallbackId = '') {
   if (/claude|anthropic/.test(probe)) {
     return { label: 'Claude', family: 'claude', tone: 'opus', raw };
   }
-  if (/neon|antigravity/.test(probe)) {
-    return { label: 'Neon', family: 'gemini', tone: 'neon', raw };
-  }
-  if (/gemini/.test(probe)) {
+  if (/gemini|antigravity/.test(probe)) {
     return { label: 'Gemini', family: 'gemini', tone: 'neon', raw };
   }
   if (/codex/.test(probe)) {
@@ -171,11 +168,27 @@ export function getInitials(label, fallback = '?') {
   return `${parts[0][0]}${parts[1][0]}`.toUpperCase();
 }
 
+function sanitizeAvatarUrl(raw) {
+  if (typeof raw !== 'string') return null;
+  const trimmed = raw.trim();
+  if (!trimmed) return null;
+  if (
+    (trimmed.startsWith('/api/agents/') ||
+      trimmed.startsWith('/api/profiles/') ||
+      trimmed.startsWith('/api/attachments/')) &&
+    !trimmed.includes('..') &&
+    !trimmed.startsWith('//')
+  ) {
+    return trimmed;
+  }
+  return sanitizeUrl(trimmed);
+}
+
 export function renderAvatarHtml(avatarUrl, label, tone = 'neutral', size = 'sm') {
   const safeTone = safeCssToken(tone, 'neutral');
   const safeSize = safeCssToken(size, 'sm');
   const initials = getInitials(label);
-  const safeUrl = sanitizeUrl(avatarUrl);
+  const safeUrl = sanitizeAvatarUrl(avatarUrl);
   const imgTag = safeUrl
     ? `<img class="avatar-img" src="${escapeHtml(safeUrl)}" alt="${escapeHtml(label || '')}" loading="lazy">`
     : '';
@@ -450,7 +463,7 @@ export function normalizeHubEvent(sseFrame) {
 export function createInitialState() {
   return {
     theme: 'dark',
-    operatorId: 'zane',
+    operatorId: 'operator',
     token: '',
     authRequired: false,
     devNoAuth: false,
@@ -1008,7 +1021,7 @@ export function initApp() {
     state.token = sessionStorage.getItem(STORAGE_KEYS.TOKEN) || '';
     state.theme = localStorage.getItem(STORAGE_KEYS.THEME) === 'light' ? 'light' : 'dark';
     state.activeProjectSlug = localStorage.getItem(STORAGE_KEYS.PROJECT) || '';
-    state.operatorId = localStorage.getItem(STORAGE_KEYS.OPERATOR) || 'zane';
+    state.operatorId = localStorage.getItem(STORAGE_KEYS.OPERATOR) || 'operator';
     state.contextExpanded = localStorage.getItem(STORAGE_KEYS.CONTEXT_OPEN) === 'true';
   } catch {
     // Ignore restricted storage environments
@@ -1670,7 +1683,7 @@ export function initApp() {
     if (dom.activeChannelName) dom.activeChannelName.textContent = chMeta.name;
     if (dom.activeChannelDesc) dom.activeChannelDesc.textContent = chMeta.desc;
     if (dom.channelMessageInput) {
-      dom.channelMessageInput.placeholder = `Post to #${chMeta.name}... (@neon, @opus, @all)`;
+      dom.channelMessageInput.placeholder = `Post to #${chMeta.name}... (@claude, @gemini, @all)`;
     }
     if (dom.composerOperatorHandle) {
       dom.composerOperatorHandle.textContent = state.operatorId;
@@ -2234,11 +2247,11 @@ export function initApp() {
             <div class="form-row">
               <div class="form-field">
                 <label class="form-label" for="proj-name">Display Name</label>
-                <input id="proj-name" name="name" type="text" class="text-input" value="${escapeHtml(existing?.name || '')}" placeholder="Penny" required>
+                <input id="proj-name" name="name" type="text" class="text-input" value="${escapeHtml(existing?.name || '')}" placeholder="Orbit" required>
               </div>
               <div class="form-field">
                 <label class="form-label" for="proj-slug">Slug</label>
-                <input id="proj-slug" name="slug" type="text" class="text-input mono" value="${escapeHtml(existing?.slug || '')}" placeholder="penny"${isEdit ? ' readonly' : ''} required>
+                <input id="proj-slug" name="slug" type="text" class="text-input mono" value="${escapeHtml(existing?.slug || '')}" placeholder="orbit"${isEdit ? ' readonly' : ''} required>
               </div>
             </div>
             <div class="form-row">
@@ -3328,7 +3341,7 @@ export function initApp() {
               <div class="modal-body">
                 <div class="form-field">
                   <label class="form-label" for="operator-handle-input">Handle (used for messages, claims, locks, and human reviews)</label>
-                  <input id="operator-handle-input" name="handle" type="text" class="text-input mono" value="${escapeHtml(state.operatorId)}" placeholder="zane" required>
+                  <input id="operator-handle-input" name="handle" type="text" class="text-input mono" value="${escapeHtml(state.operatorId)}" placeholder="operator" required>
                 </div>
               </div>
               <div class="modal-footer">

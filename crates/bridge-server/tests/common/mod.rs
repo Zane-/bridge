@@ -559,7 +559,7 @@ impl TestServer {
                 Some(token),
                 json!({
                     "slug": "penny", "name": "Penny", "repo": "acme/penny", "default_branch": "main",
-                    "goal": "Rust algorithmic trading platform",
+                    "goal": "Real-time analytics and billing workspace",
                     "codepaths": ["/path/to/my-app", "https://github.com/acme/my-app"],
                     "conventions": "No unsafe; run cargo nextest",
                     "discord_channel_id": "111222333444"

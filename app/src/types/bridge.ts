@@ -22,7 +22,7 @@ export type FindingSeverity = 'critical' | 'high' | 'medium' | 'low';
 export type MessageSource = 'mcp' | 'dispatched' | 'web' | 'discord' | 'github' | 'system';
 
 export type ReviewBucket =
-  | 'needs_zane'
+  | 'needs_owner'
   | 'needs_reviewer'
   | 'needs_author'
   | 'running'
@@ -50,8 +50,8 @@ export interface ReviewMark {
 }
 
 export interface ReviewMarks {
-  neon: ReviewMark;
-  tuppence: ReviewMark;
+  gemini: ReviewMark;
+  claude: ReviewMark;
   checks: ReviewMark;
 }
 
@@ -99,6 +99,12 @@ export interface SetProjectIconInput {
   icon_base64?: string;
   attachment_id?: string;
   remove_icon?: boolean;
+}
+
+export interface SetAgentAvatarInput {
+  avatar_base64?: string;
+  attachment_id?: string;
+  remove_avatar?: boolean;
 }
 
 export interface UpsertProjectInput {

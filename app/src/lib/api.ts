@@ -3,6 +3,7 @@ import { Platform } from 'react-native';
 import type {
   AcceptanceCriterion,
   AgentDispatchSettings,
+  AgentPresence,
   AgentRunStats,
   AgentTelemetryResponse,
   ApprovalKind,
@@ -112,6 +113,7 @@ import type {
   SessionResponse,
   SessionRoute,
   SessionState,
+  SetAgentAvatarInput,
   SetProjectIconInput,
   StalledItem,
   SteerMode,
@@ -771,6 +773,13 @@ export function createBridgeApi(config: ApiClientConfig) {
 
     setProjectIcon: (slug: string, payload: SetProjectIconInput) =>
       request<Project>('PUT', `/api/projects/${encodeURIComponent(slug)}/icon`, payload),
+
+    setAgentAvatar: (agentId: string, payload: SetAgentAvatarInput) =>
+      request<AgentPresence>(
+        'PUT',
+        `/api/agents/${encodeURIComponent(agentId)}/avatar`,
+        payload,
+      ),
 
     getGithubRepoOptions: () =>
       request<GithubRepoOptionsResponse>('GET', '/api/projects/github-repo/options'),

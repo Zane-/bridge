@@ -127,8 +127,8 @@ async fn discord_webhook_auto_provisions_and_uses_agent_persona_and_fallback_ava
     seed_project(&store, "penny", Some("chan-auto"), None)
         .await
         .unwrap();
-    let neon_avatar = "https://raw.githubusercontent.com/Zane-/bridge/main/assets/avatars/neon.png";
-    register_agent(&store, "neon-mac", "Neon", Some(neon_avatar))
+    let agent_avatar = "https://example.com/avatars/agent.png";
+    register_agent(&store, "neon-mac", "Neon", Some(agent_avatar))
         .await
         .unwrap();
     register_agent(&store, "opus-mac", "Opus", None)
@@ -202,7 +202,7 @@ async fn discord_webhook_auto_provisions_and_uses_agent_persona_and_fallback_ava
     let wh_posts = mock.recorded_webhook_posts();
     assert_eq!(wh_posts.len(), 4);
     assert_eq!(wh_posts[0].username.as_deref(), Some("Neon"));
-    assert_eq!(wh_posts[0].avatar_url.as_deref(), Some(neon_avatar));
+    assert_eq!(wh_posts[0].avatar_url.as_deref(), Some(agent_avatar));
     assert_eq!(wh_posts[0].content, "Shipped draft PR fix!");
 
     assert_eq!(wh_posts[1].username.as_deref(), Some("Opus · #reviews"));
@@ -444,4 +444,49 @@ async fn discord_bridge_refuses_non_discord_explicit_webhook_url_without_test_op
         .unwrap_err();
     assert!(!err.to_string().contains("ssrf_tok"));
     assert!(mock.recorded_webhook_posts().is_empty());
+}
+
+#[tokio::test]
+async fn discord_webhook_falls_back_to_default_avatar_for_hub_relative_agent_avatar() {
+    let mock = MockDiscordServer::spawn().await.unwrap();
+    let explicit_url = format!("{}/webhooks/889/local_avatar_tok", mock.base_url());
+    let store = InMemoryStore::new();
+    seed_project(&store, "alpha", None, Some(&explicit_url))
+        .await
+        .unwrap();
+    register_agent(
+        &store,
+        "gemini-dev",
+        "Gemini",
+        Some("/api/agents/gemini-dev/avatar?v=local-v1"),
+    )
+    .await
+    .unwrap();
+
+    let bridge = DiscordBridge::new(
+        store.clone(),
+        String::new(),
+        "bot-tok".to_string(),
+        Some(mock.base_url()),
+        15,
+    )
+    .with_allow_loopback_webhooks(true);
+
+    send_msg(
+        &store,
+        &bridge,
+        "alpha",
+        "general",
+        "gemini-dev",
+        "Hello with local avatar",
+    )
+    .await
+    .unwrap();
+
+    let wh_posts = mock.recorded_webhook_posts();
+    assert_eq!(wh_posts.len(), 1);
+    assert_eq!(
+        wh_posts[0].avatar_url.as_deref(),
+        Some(DEFAULT_BRIDGE_AVATAR_URL)
+    );
 }

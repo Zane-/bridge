@@ -267,7 +267,7 @@ pub fn parse_bridge_branch_agent(branch: &str) -> Option<&str> {
 
 /// Detects the author model family (`"Claude"`, `"Antigravity"`, or `"Unknown"`)
 /// from the PR body (`Author: ...` lines, `claude-projects-attribution` markers)
-/// or branch naming conventions (`bridge/<agent>/*`, `claude/*`, `neon/*`, `opus/*`).
+/// or branch naming conventions (`bridge/<agent>/*`, `claude/*`, `gemini/*`, `opus/*`).
 #[must_use]
 pub fn detect_author_model(body: &str, branch: &str) -> &'static str {
     // 1. Explicit `Author:` metadata line in the PR body takes precedence.
@@ -318,8 +318,8 @@ pub fn detect_author_model(body: &str, branch: &str) -> &'static str {
         || lower_branch.starts_with("chore/")
         || lower_branch.starts_with("antigravity/")
         || lower_branch.starts_with("agy/")
-        || lower_branch.starts_with("neon/")
-        || lower_branch.starts_with("neon-")
+        || lower_branch.starts_with("gemini/")
+        || lower_branch.starts_with("gemini-")
     {
         return "Antigravity";
     }
@@ -338,7 +338,6 @@ fn classify_model_hint(lower_value: &str) -> Option<&'static str> {
     }
     if lower_value.contains("antigravity")
         || lower_value.contains("gemini")
-        || lower_value.contains("neon")
         || lower_value.contains("agy")
     {
         return Some("Antigravity");
@@ -876,8 +875,8 @@ const fn severity_label(severity: FindingSeverity) -> &'static str {
 /// Normalizes a raw reviewer identity (from a `CROSS-REVIEW:` header or GitHub login)
 /// into Bridge's canonical `(reviewer_id, reviewer_model)` pair.
 ///
-/// - `Antigravity` / `Gemini` / `Neon` -> `("neon-mac", Some("Gemini Neon"))`
-/// - `Claude` / `Opus` / `Tuppence` -> `("opus-mac", Some("Claude Opus"))`
+/// - `Antigravity` / `Gemini` -> `("gemini", Some("Gemini"))`
+/// - `Claude` / `Opus` / `Sonnet` / `Haiku` -> `("claude", Some("Claude"))`
 /// - Any other non-empty name is preserved as `(trimmed, None)`.
 #[must_use]
 pub fn normalize_reviewer_identity(raw: &str) -> (String, Option<String>) {
@@ -886,11 +885,15 @@ pub fn normalize_reviewer_identity(raw: &str) -> (String, Option<String>) {
         return ("github-reviewer".to_string(), None);
     }
     let lower = trimmed.to_ascii_lowercase();
-    if lower.contains("antigravity") || lower.contains("gemini") || lower.contains("neon") {
-        return ("neon-mac".to_string(), Some("Gemini Neon".to_string()));
+    if lower.contains("antigravity") || lower.contains("gemini") {
+        return ("gemini".to_string(), Some("Gemini".to_string()));
     }
-    if lower.contains("claude") || lower.contains("opus") || lower.contains("tuppence") {
-        return ("opus-mac".to_string(), Some("Claude Opus".to_string()));
+    if lower.contains("claude")
+        || lower.contains("opus")
+        || lower.contains("sonnet")
+        || lower.contains("haiku")
+    {
+        return ("claude".to_string(), Some("Claude".to_string()));
     }
     (trimmed.to_string(), None)
 }
@@ -1329,7 +1332,7 @@ pub fn extract_task_refs(branch: &str, body: &str) -> Vec<String> {
 }
 
 /// Extracts a single Bridge parent work-item reference from a PR's branch name or body:
-/// 1. Branch segment `item-<uuid-or-8hex>` (e.g. `bridge/neon-mac/item-621755a7`),
+/// 1. Branch segment `item-<uuid-or-8hex>` (e.g. `bridge/gemini-dev/item-621755a7`),
 /// 2. Explicit `Parent:` / `Item:` / `Task:` / `Bridge-Item:` line or `bridge://item/<id>` link,
 /// 3. Unambiguous single closing reference (`Closes <id>` when exactly one ref is listed).
 pub(crate) fn extract_linked_item_ref(branch: &str, body: &str) -> Option<String> {
@@ -1509,32 +1512,32 @@ Fixes **#123** and commit _49c2530f8a1234567890abcdef1234567890abcd_
     #[test]
     fn bridge_branch_agent_and_model_detection() {
         assert_eq!(
-            parse_bridge_branch_agent("bridge/neon-mac/project-skills-v2"),
-            Some("neon-mac")
+            parse_bridge_branch_agent("bridge/gemini-dev/project-skills-v2"),
+            Some("gemini-dev")
         );
         assert_eq!(
-            parse_bridge_branch_agent("bridge/opus-mac/item-diff"),
-            Some("opus-mac")
+            parse_bridge_branch_agent("bridge/claude-dev/item-diff"),
+            Some("claude-dev")
         );
         assert_eq!(parse_bridge_branch_agent("main"), None);
-        assert_eq!(parse_bridge_branch_agent("bridge/neon-mac/"), None);
+        assert_eq!(parse_bridge_branch_agent("bridge/gemini-dev/"), None);
 
         assert_eq!(
             detect_author_model(
                 "Plain PR body without author header",
-                "bridge/neon-mac/skills"
+                "bridge/gemini-dev/skills"
             ),
             "Antigravity"
         );
         assert_eq!(
             detect_author_model(
                 "Plain PR body without author header",
-                "bridge/opus-mac/item-diff"
+                "bridge/claude-dev/item-diff"
             ),
             "Claude"
         );
         assert_eq!(
-            detect_author_model("", "neon/tabbed-item-review"),
+            detect_author_model("", "gemini/tabbed-item-review"),
             "Antigravity"
         );
     }

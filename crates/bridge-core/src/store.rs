@@ -38,7 +38,7 @@ pub const SYSTEM_AUTHOR_ID: &str = "bridge";
 pub const GITHUB_AUTHOR_ID: &str = "github";
 
 /// Default operator handle injected when `--dev-no-auth` is enabled on loopback.
-pub const DEV_NO_AUTH_AGENT_ID: &str = "zane";
+pub const DEV_NO_AUTH_AGENT_ID: &str = "dev-admin";
 
 /// Prefix for `[Unblocked]` wakeup messages: `wakeup:<dependent_item_id>:<closed_blocker_id>`.
 pub const WAKEUP_EXTERNAL_REF_PREFIX: &str = "wakeup:";
@@ -729,7 +729,7 @@ pub const MEMBER_LIMIT_CLAIM_REASON: &str = "member_limit";
 /// Record-first atomic claim input for [`BridgeStore::claim_dispatch`].
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ClaimDispatch {
-    /// Target agent handle (e.g. `"opus-mac"`, `"neon-mac"`).
+    /// Target agent handle (e.g. `"claude-dev"`, `"gemini-dev"`).
     pub agent_id: String,
     /// Owning project slug.
     pub project_slug: String,
@@ -3379,6 +3379,28 @@ pub trait BridgeStore: Send + Sync {
         let _ = (slug, icon);
         Err(crate::BridgeError::Storage(
             "set_project_icon is not implemented for this store".to_string(),
+        ))
+    }
+
+    /// Fetches raw avatar image bytes for a registered agent, if a hub-stored avatar is set.
+    async fn get_agent_avatar(
+        &self,
+        agent_id: &str,
+    ) -> BridgeResult<Option<crate::StoredAgentAvatar>> {
+        let _ = agent_id;
+        Ok(None)
+    }
+
+    /// Sets (`Some(bytes)`) or clears (`None`) a registered agent's hub-stored raster avatar and
+    /// broadcasts [`HubEvent::AgentUpdated`].
+    async fn set_agent_avatar(
+        &self,
+        agent_id: &str,
+        avatar: Option<Vec<u8>>,
+    ) -> BridgeResult<AgentPresence> {
+        let _ = (agent_id, avatar);
+        Err(crate::BridgeError::Storage(
+            "set_agent_avatar is not implemented for this store".to_string(),
         ))
     }
 

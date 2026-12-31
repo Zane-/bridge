@@ -18,7 +18,7 @@ const PROJECT_SNIPPET = `
 enabled = true
 cwd = "~/Projects/my-project"
 allow_agent_worktree_edit = true
-# lead_agent = "opus-mac"
+# lead_agent = "claude-dev"
 `;
 
 const AGENT_SNIPPET = `

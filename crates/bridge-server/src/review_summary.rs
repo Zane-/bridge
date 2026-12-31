@@ -10,12 +10,12 @@ use serde::{Deserialize, Serialize};
 /// Blocking-priority sort bucket for the Reviews queue.
 ///
 /// Ordered from most urgent blocker to ready-to-merge:
-/// `NeedsZane` -> `NeedsReviewer` -> `NeedsAuthor` -> `Running` -> `Ready`.
+/// `NeedsOwner` -> `NeedsReviewer` -> `NeedsAuthor` -> `Running` -> `Ready`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ReviewBucket {
     /// Blocked or explicitly waiting on operator decision.
-    NeedsZane = 0,
+    NeedsOwner = 0,
     /// Needs a cross-model reviewer (fresh PR or new head after prior review).
     NeedsReviewer = 1,
     /// Reviewer requested changes or checks failed; author must respond.
@@ -34,7 +34,7 @@ impl ReviewBucket {
     }
 }
 
-/// Visual state for one fixed mark (`Neon`, `Tuppence`, or `Checks`).
+/// Visual state for one fixed mark (`Gemini`, `Claude`, or `Checks`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum MarkState {
@@ -81,13 +81,13 @@ pub struct ReviewMark {
     pub findings_count: usize,
 }
 
-/// Fixed-order three-mark summary (`Neon`, `Tuppence`, `Checks`).
+/// Fixed-order three-mark summary (`Gemini`, `Claude`, `Checks`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ReviewMarks {
-    /// Neon (Gemini / Antigravity) mark.
-    pub neon: ReviewMark,
-    /// Tuppence (Claude / Opus) mark.
-    pub tuppence: ReviewMark,
+    /// Gemini (Google / Antigravity) mark.
+    pub gemini: ReviewMark,
+    /// Claude (Anthropic) mark.
+    pub claude: ReviewMark,
     /// CI / presubmit checks mark.
     pub checks: ReviewMark,
 }
@@ -95,11 +95,11 @@ pub struct ReviewMarks {
 /// Server-computed review outcome for a [`WorkItem`] at its exact current `head_sha`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ReviewSummary {
-    /// Plain-English status line (e.g. `"Ready to merge"`, `"Waiting for Neon"`, `"New head, review again"`).
+    /// Plain-English status line (e.g. `"Ready to merge"`, `"Waiting for Gemini"`, `"New head, review again"`).
     pub review_status: String,
-    /// Blocking sort bucket (`needs_zane`, `needs_reviewer`, `needs_author`, `running`, `ready`).
+    /// Blocking sort bucket (`needs_owner`, `needs_reviewer`, `needs_author`, `running`, `ready`).
     pub review_bucket: ReviewBucket,
-    /// Fixed-order Neon / Tuppence / Checks marks.
+    /// Fixed-order Gemini / Claude / Checks marks.
     pub review_marks: ReviewMarks,
     /// Exact commit SHA that this summary is bound to.
     #[serde(default)]
@@ -113,7 +113,7 @@ pub struct ReviewSummary {
     /// Explicit plain-English blockers keeping the merge gate closed on `head_sha`.
     #[serde(default)]
     pub gate_blockers: Vec<String>,
-    /// Next responsible actor (`"Neon"`, `"Tuppence"`, `"Author"`, `"Owner"`, `"CI"`, or `"Merge ready"`).
+    /// Next responsible actor (`"Gemini"`, `"Claude"`, `"Author"`, `"Owner"`, `"CI"`, or `"Merge ready"`).
     #[serde(default)]
     pub next_actor: Option<String>,
     /// Most recent eligible cross-model reviewed SHA (helps surface head-drift when `!= head_sha`).
@@ -127,27 +127,24 @@ pub struct ReviewSummary {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum ReviewerSlot {
-    Neon,
-    Tuppence,
+    Gemini,
+    Claude,
     Other,
 }
 
 /// Display slot for the review summary marks. The recorded model decides when it maps to a
 /// known vendor (shared [`known_model_family`] rules, so this never disagrees with the auto-merge
-/// gate); otherwise the handle is used as a display-only hint (`neon`, `tuppence`, ...).
+/// gate); otherwise the handle is used as a display-only hint (`gemini`, `claude`, ...).
 fn classify_slot(model: Option<&str>, id: &str) -> ReviewerSlot {
     let slot_for = |family: ModelFamily| match family {
-        ModelFamily::Google => ReviewerSlot::Neon,
-        ModelFamily::Anthropic => ReviewerSlot::Tuppence,
+        ModelFamily::Google => ReviewerSlot::Gemini,
+        ModelFamily::Anthropic => ReviewerSlot::Claude,
         ModelFamily::OpenAi => ReviewerSlot::Other,
     };
     if let Some(family) = model.and_then(known_model_family) {
         return slot_for(family);
     }
     let handle = id.trim().to_ascii_lowercase();
-    if handle.contains("neon") {
-        return ReviewerSlot::Neon;
-    }
     known_model_family(&handle).map_or(ReviewerSlot::Other, slot_for)
 }
 
@@ -158,8 +155,8 @@ fn is_cross_model_eligible(
 ) -> bool {
     let reviewer_slot = classify_slot(review.reviewer_model.as_deref(), &review.reviewer_id);
     match author_slot {
-        ReviewerSlot::Neon => reviewer_slot != ReviewerSlot::Neon,
-        ReviewerSlot::Tuppence => reviewer_slot != ReviewerSlot::Tuppence,
+        ReviewerSlot::Gemini => reviewer_slot != ReviewerSlot::Gemini,
+        ReviewerSlot::Claude => reviewer_slot != ReviewerSlot::Claude,
         ReviewerSlot::Other => !review
             .reviewer_id
             .trim()
@@ -169,8 +166,8 @@ fn is_cross_model_eligible(
 
 fn reviewer_key(review: &ReviewRecord) -> String {
     match classify_slot(review.reviewer_model.as_deref(), &review.reviewer_id) {
-        ReviewerSlot::Neon => "slot:neon".to_string(),
-        ReviewerSlot::Tuppence => "slot:tuppence".to_string(),
+        ReviewerSlot::Gemini => "slot:gemini".to_string(),
+        ReviewerSlot::Claude => "slot:claude".to_string(),
         ReviewerSlot::Other => format!("id:{}", review.reviewer_id.trim().to_ascii_lowercase()),
     }
 }
@@ -306,15 +303,15 @@ fn compute_slot_mark(
     }
 }
 
-fn expected_reviewer_name(author_slot: ReviewerSlot, neon_mark: &ReviewMark) -> &'static str {
+fn expected_reviewer_name(author_slot: ReviewerSlot, gemini_mark: &ReviewMark) -> &'static str {
     match author_slot {
-        ReviewerSlot::Tuppence => "Neon",
-        ReviewerSlot::Neon => "Tuppence",
+        ReviewerSlot::Claude => "Gemini",
+        ReviewerSlot::Gemini => "Claude",
         ReviewerSlot::Other => {
-            if neon_mark.state == MarkState::Waiting {
-                "Neon"
+            if gemini_mark.state == MarkState::Waiting {
+                "Gemini"
             } else {
-                "Tuppence"
+                "Claude"
             }
         }
     }
@@ -359,7 +356,7 @@ fn classify_review_outcome(ctx: &GateContext<'_>) -> (String, ReviewBucket) {
         if ctx.has_open_dependency {
             return ("Waiting on dependencies".to_string(), ReviewBucket::Running);
         }
-        return ("Needs owner".to_string(), ReviewBucket::NeedsZane);
+        return ("Needs owner".to_string(), ReviewBucket::NeedsOwner);
     }
     if ctx.head_sha.is_none() {
         return ("No head SHA".to_string(), ReviewBucket::NeedsReviewer);
@@ -634,16 +631,11 @@ pub fn compute_review_summary_with_dependency_state(
         .map(str::trim)
         .filter(|s| !s.is_empty());
 
-    let neon_latest = latest_review_for_slot(reviews, ReviewerSlot::Neon, head_sha);
-    let tuppence_latest = latest_review_for_slot(reviews, ReviewerSlot::Tuppence, head_sha);
+    let gemini_latest = latest_review_for_slot(reviews, ReviewerSlot::Gemini, head_sha);
+    let claude_latest = latest_review_for_slot(reviews, ReviewerSlot::Claude, head_sha);
 
-    let neon_mark = compute_slot_mark(ReviewerSlot::Neon, author_slot, head_sha, neon_latest);
-    let tuppence_mark = compute_slot_mark(
-        ReviewerSlot::Tuppence,
-        author_slot,
-        head_sha,
-        tuppence_latest,
-    );
+    let gemini_mark = compute_slot_mark(ReviewerSlot::Gemini, author_slot, head_sha, gemini_latest);
+    let claude_mark = compute_slot_mark(ReviewerSlot::Claude, author_slot, head_sha, claude_latest);
     let checks_mark = compute_checks_mark(item.checks_status.as_deref());
 
     // Only opposite-family / non-self reviews count toward cross-model review status, and of
@@ -661,7 +653,7 @@ pub fn compute_review_summary_with_dependency_state(
 
     let is_pr = item.kind == bridge_core::ItemKind::Pr;
     let is_draft = is_pr && (item.is_draft || item.status == ItemStatus::InProgress);
-    let expected_reviewer = expected_reviewer_name(author_slot, &neon_mark);
+    let expected_reviewer = expected_reviewer_name(author_slot, &gemini_mark);
 
     let ctx = GateContext {
         is_pr,
@@ -682,8 +674,8 @@ pub fn compute_review_summary_with_dependency_state(
         review_status,
         review_bucket,
         review_marks: ReviewMarks {
-            neon: neon_mark,
-            tuppence: tuppence_mark,
+            gemini: gemini_mark,
+            claude: claude_mark,
             checks: checks_mark,
         },
         head_sha: head_sha.map(ToString::to_string),
@@ -707,9 +699,9 @@ mod tests {
     fn sample_pr(author_id: &str, author_model: &str, status: ItemStatus) -> WorkItem {
         WorkItem {
             id: "pr-1".to_string(),
-            project_slug: "penny".to_string(),
+            project_slug: "orbit".to_string(),
             external_id: Some("GH-1524".to_string()),
-            title: "Fix OMS hedge accounting".to_string(),
+            title: "Fix webhook retry accounting".to_string(),
             kind: ItemKind::Pr,
             status,
             priority: Priority::P1,
@@ -722,8 +714,8 @@ mod tests {
             lease_note: None,
             claim_scope: None,
             pr_number: Some(1524),
-            pr_url: Some("https://github.com/Zane-/penny/pull/1524".to_string()),
-            branch: Some("fix/oms".to_string()),
+            pr_url: Some("https://github.com/acme/orbit/pull/1524".to_string()),
+            branch: Some("fix/retry".to_string()),
             head_sha: Some("1234567890abcdef".to_string()),
             checks_status: Some("passing".to_string()),
             is_draft: false,
@@ -766,27 +758,27 @@ mod tests {
 
     #[test]
     fn waiting_for_opposite_cross_model_reviewer() {
-        let tuppence_pr = sample_pr("opus-mac", "claude-opus-4-6", ItemStatus::InReview);
-        let summary = compute_review_summary(&tuppence_pr, &[]);
-        assert_eq!(summary.review_status, "Waiting for Neon");
+        let claude_pr = sample_pr("claude-dev", "claude-opus-4-6", ItemStatus::InReview);
+        let summary = compute_review_summary(&claude_pr, &[]);
+        assert_eq!(summary.review_status, "Waiting for Gemini");
         assert_eq!(summary.review_bucket, ReviewBucket::NeedsReviewer);
-        assert_eq!(summary.review_marks.neon.state, MarkState::Waiting);
-        assert_eq!(summary.review_marks.tuppence.state, MarkState::Author);
+        assert_eq!(summary.review_marks.gemini.state, MarkState::Waiting);
+        assert_eq!(summary.review_marks.claude.state, MarkState::Author);
         assert_eq!(summary.review_marks.checks.label, "Passing");
 
-        let neon_pr = sample_pr("neon-mac", "gemini-3-pro", ItemStatus::InReview);
-        let summary2 = compute_review_summary(&neon_pr, &[]);
-        assert_eq!(summary2.review_status, "Waiting for Tuppence");
-        assert_eq!(summary2.review_marks.neon.state, MarkState::Author);
-        assert_eq!(summary2.review_marks.tuppence.state, MarkState::Waiting);
+        let gemini_pr = sample_pr("gemini-dev", "gemini-3-pro", ItemStatus::InReview);
+        let summary2 = compute_review_summary(&gemini_pr, &[]);
+        assert_eq!(summary2.review_status, "Waiting for Claude");
+        assert_eq!(summary2.review_marks.gemini.state, MarkState::Author);
+        assert_eq!(summary2.review_marks.claude.state, MarkState::Waiting);
     }
 
     #[test]
     fn ready_to_merge_and_checks_running_on_exact_head() {
-        let mut pr = sample_pr("opus-mac", "claude-opus-4-6", ItemStatus::Approved);
+        let mut pr = sample_pr("claude-dev", "claude-opus-4-6", ItemStatus::Approved);
         let rev = sample_review(
             "r1",
-            "neon-mac",
+            "gemini-dev",
             "gemini-3-pro",
             "1234567890abcdef",
             ReviewVerdict::Approved,
@@ -795,8 +787,8 @@ mod tests {
         let ready = compute_review_summary(&pr, std::slice::from_ref(&rev));
         assert_eq!(ready.review_status, "Ready to merge");
         assert_eq!(ready.review_bucket, ReviewBucket::Ready);
-        assert_eq!(ready.review_marks.neon.label, "Approved");
-        assert!(!ready.review_marks.neon.stale);
+        assert_eq!(ready.review_marks.gemini.label, "Approved");
+        assert!(!ready.review_marks.gemini.stale);
 
         pr.checks_status = Some("pending".to_string());
         let running = compute_review_summary(&pr, &[rev]);
@@ -807,11 +799,11 @@ mod tests {
 
     #[test]
     fn approvals_not_submitted_in_bridge_never_make_a_pr_ready() {
-        let pr = sample_pr("opus-mac", "claude-opus-4-6", ItemStatus::Approved);
+        let pr = sample_pr("claude-dev", "claude-opus-4-6", ItemStatus::Approved);
         let bridge = |verdict| {
             sample_review(
                 "r1",
-                "neon-mac",
+                "gemini-dev",
                 "gemini-3-pro",
                 "1234567890abcdef",
                 verdict,
@@ -826,14 +818,14 @@ mod tests {
         };
 
         let only_synced = compute_review_summary(&pr, &[synced(ReviewVerdict::Approved)]);
-        assert_eq!(only_synced.review_status, "Waiting for Neon");
+        assert_eq!(only_synced.review_status, "Waiting for Gemini");
         assert_eq!(only_synced.review_bucket, ReviewBucket::NeedsReviewer);
         assert!(!only_synced.merge_gate_passed);
-        assert_eq!(only_synced.next_actor.as_deref(), Some("Neon"));
-        assert_eq!(only_synced.review_marks.neon.state, MarkState::Waiting);
+        assert_eq!(only_synced.next_actor.as_deref(), Some("Gemini"));
+        assert_eq!(only_synced.review_marks.gemini.state, MarkState::Waiting);
         assert_eq!(
             only_synced.gate_blockers,
-            ["Approval on 12345678 was not submitted in Bridge; awaiting approval from Neon"]
+            ["Approval on 12345678 was not submitted in Bridge; awaiting approval from Gemini"]
         );
 
         // It does not hide an approval submitted in Bridge.
@@ -843,7 +835,7 @@ mod tests {
         ];
         let ready = compute_review_summary(&pr, &both);
         assert_eq!(ready.review_status, "Ready to merge");
-        assert_eq!(ready.review_marks.neon.state, MarkState::Approved);
+        assert_eq!(ready.review_marks.gemini.state, MarkState::Approved);
 
         // Nor does a synced comment.
         let commented = [
@@ -852,7 +844,7 @@ mod tests {
         ];
         let ready = compute_review_summary(&pr, &commented);
         assert_eq!(ready.review_status, "Ready to merge");
-        assert_eq!(ready.review_marks.neon.state, MarkState::Approved);
+        assert_eq!(ready.review_marks.gemini.state, MarkState::Approved);
 
         // A synced change request still blocks.
         let blocked = [
@@ -866,10 +858,10 @@ mod tests {
 
     #[test]
     fn old_head_turns_mark_stale_and_requests_rereview() {
-        let pr = sample_pr("opus-mac", "claude-opus-4-6", ItemStatus::InReview);
+        let pr = sample_pr("claude-dev", "claude-opus-4-6", ItemStatus::InReview);
         let stale_rev = sample_review(
             "r1",
-            "neon-mac",
+            "gemini-dev",
             "gemini-3-pro",
             "00000000oldhead0",
             ReviewVerdict::Approved,
@@ -878,18 +870,18 @@ mod tests {
         let summary = compute_review_summary(&pr, &[stale_rev]);
         assert_eq!(summary.review_status, "New head, review again");
         assert_eq!(summary.review_bucket, ReviewBucket::NeedsReviewer);
-        assert_eq!(summary.review_marks.neon.state, MarkState::Stale);
-        assert_eq!(summary.review_marks.neon.label, "Old head");
-        assert!(summary.review_marks.neon.stale);
+        assert_eq!(summary.review_marks.gemini.state, MarkState::Stale);
+        assert_eq!(summary.review_marks.gemini.label, "Old head");
+        assert!(summary.review_marks.gemini.stale);
     }
 
     #[test]
     fn null_head_sha_never_marks_ready_to_merge_and_marks_prior_reviews_old_head() {
-        let mut pr = sample_pr("opus-mac", "claude-opus-4-6", ItemStatus::Approved);
+        let mut pr = sample_pr("claude-dev", "claude-opus-4-6", ItemStatus::Approved);
         pr.head_sha = None;
         let rev = sample_review(
             "r1",
-            "neon-mac",
+            "gemini-dev",
             "gemini-3-pro",
             "1234567890abcdef",
             ReviewVerdict::Approved,
@@ -899,17 +891,17 @@ mod tests {
         assert_ne!(summary.review_status, "Ready to merge");
         assert_eq!(summary.review_status, "No head SHA");
         assert_eq!(summary.review_bucket, ReviewBucket::NeedsReviewer);
-        assert_eq!(summary.review_marks.neon.state, MarkState::Stale);
-        assert_eq!(summary.review_marks.neon.label, "Old head");
-        assert!(summary.review_marks.neon.stale);
+        assert_eq!(summary.review_marks.gemini.state, MarkState::Stale);
+        assert_eq!(summary.review_marks.gemini.label, "Old head");
+        assert!(summary.review_marks.gemini.stale);
     }
 
     #[test]
     fn conflicting_changes_requested_and_approved_on_same_sha_fails_closed() {
-        let pr = sample_pr("opus-mac", "claude-opus-4-6", ItemStatus::Approved);
+        let pr = sample_pr("claude-dev", "claude-opus-4-6", ItemStatus::Approved);
         let first = sample_review(
             "r1",
-            "neon-mac",
+            "gemini-dev",
             "gemini-3-pro",
             "1234567890abcdef",
             ReviewVerdict::ChangesRequested,
@@ -917,7 +909,7 @@ mod tests {
         );
         let second = sample_review(
             "r2",
-            "neon-mac",
+            "gemini-dev",
             "gemini-3-pro",
             "1234567890abcdef",
             ReviewVerdict::Approved,
@@ -931,7 +923,7 @@ mod tests {
         // Once a new commit is pushed and approved, earlier changes_requested on the old SHA clears.
         let prior_sha = sample_review(
             "r1",
-            "neon-mac",
+            "gemini-dev",
             "gemini-3-pro",
             "0000000000000000",
             ReviewVerdict::ChangesRequested,
@@ -939,7 +931,7 @@ mod tests {
         );
         let new_sha = sample_review(
             "r2",
-            "neon-mac",
+            "gemini-dev",
             "gemini-3-pro",
             "1234567890abcdef",
             ReviewVerdict::Approved,
@@ -953,7 +945,7 @@ mod tests {
 
     #[test]
     fn same_family_self_approval_never_marks_ready_or_overwrites_author() {
-        let pr = sample_pr("opus-mac", "claude-opus-4-6", ItemStatus::InReview);
+        let pr = sample_pr("claude-dev", "claude-opus-4-6", ItemStatus::InReview);
         let self_rev = sample_review(
             "r1",
             "claude-cloud",
@@ -963,19 +955,23 @@ mod tests {
             "2026-12-25T21:10:00Z",
         );
         let summary = compute_review_summary(&pr, &[self_rev]);
-        assert_eq!(summary.review_status, "Waiting for Neon");
+        assert_eq!(summary.review_status, "Waiting for Gemini");
         assert_eq!(summary.review_bucket, ReviewBucket::NeedsReviewer);
-        assert_eq!(summary.review_marks.tuppence.state, MarkState::Author);
-        assert_eq!(summary.review_marks.tuppence.label, "Author");
-        assert_eq!(summary.review_marks.neon.state, MarkState::Waiting);
+        assert_eq!(summary.review_marks.claude.state, MarkState::Author);
+        assert_eq!(summary.review_marks.claude.label, "Author");
+        assert_eq!(summary.review_marks.gemini.state, MarkState::Waiting);
     }
 
     #[test]
     fn changes_requested_and_blocked_bucket_ordering() {
-        let pr = sample_pr("opus-mac", "claude-opus-4-6", ItemStatus::ChangesRequested);
+        let pr = sample_pr(
+            "claude-dev",
+            "claude-opus-4-6",
+            ItemStatus::ChangesRequested,
+        );
         let rev = sample_review(
             "r1",
-            "neon-mac",
+            "gemini-dev",
             "gemini-3-pro",
             "1234567890abcdef",
             ReviewVerdict::ChangesRequested,
@@ -984,32 +980,35 @@ mod tests {
         let summary = compute_review_summary(&pr, &[rev]);
         assert_eq!(summary.review_status, "Changes requested");
         assert_eq!(summary.review_bucket, ReviewBucket::NeedsAuthor);
-        assert_eq!(summary.review_marks.neon.state, MarkState::ChangesRequested);
+        assert_eq!(
+            summary.review_marks.gemini.state,
+            MarkState::ChangesRequested
+        );
 
-        let blocked = sample_pr("opus-mac", "claude-opus-4-6", ItemStatus::Blocked);
+        let blocked = sample_pr("claude-dev", "claude-opus-4-6", ItemStatus::Blocked);
         let blocked_summary = compute_review_summary(&blocked, &[]);
         assert_eq!(blocked_summary.review_status, "Needs owner");
-        assert_eq!(blocked_summary.review_bucket, ReviewBucket::NeedsZane);
+        assert_eq!(blocked_summary.review_bucket, ReviewBucket::NeedsOwner);
         assert!(blocked_summary.review_bucket.rank() < summary.review_bucket.rank());
     }
 
     #[test]
     fn exact_head_review_wins_over_older_head_even_with_same_timestamp() {
-        let pr = sample_pr("opus-mac", "Claude", ItemStatus::Approved);
+        let pr = sample_pr("claude-dev", "Claude", ItemStatus::Approved);
         // Simulate burst GitHub sync importing an older-head review and a current-head review
         // in the same millisecond (with an intentionally lexicographically larger ID on the old review).
         let stale = sample_review(
             "zzzz-old",
-            "neon-mac",
-            "Gemini Neon",
+            "gemini-dev",
+            "Gemini",
             "0000oldhead",
             ReviewVerdict::ChangesRequested,
             "2026-12-26T08:00:00.123Z",
         );
         let current = sample_review(
             "0000-cur",
-            "neon-mac",
-            "Gemini Neon",
+            "gemini-dev",
+            "Gemini",
             "1234567890abcdef",
             ReviewVerdict::Approved,
             "2026-12-26T08:00:00.123Z",
@@ -1018,18 +1017,18 @@ mod tests {
         let summary = compute_review_summary(&pr, &[stale, current]);
         assert_eq!(summary.review_status, "Ready to merge");
         assert_eq!(summary.review_bucket, ReviewBucket::Ready);
-        assert_eq!(summary.review_marks.neon.state, MarkState::Approved);
-        assert_eq!(summary.review_marks.neon.label, "Approved");
-        assert!(!summary.review_marks.neon.stale);
+        assert_eq!(summary.review_marks.gemini.state, MarkState::Approved);
+        assert_eq!(summary.review_marks.gemini.label, "Approved");
+        assert!(!summary.review_marks.gemini.stale);
     }
 
     #[test]
     fn merged_and_closed_items_report_terminal_status() {
-        let mut merged = sample_pr("opus-mac", "Claude", ItemStatus::Merged);
+        let mut merged = sample_pr("claude-dev", "Claude", ItemStatus::Merged);
         let approved = sample_review(
             "r1",
-            "neon-mac",
-            "Gemini Neon",
+            "gemini-dev",
+            "Gemini",
             "1234567890abcdef",
             ReviewVerdict::Approved,
             "2026-12-26T09:00:00Z",
@@ -1037,17 +1036,17 @@ mod tests {
         let summary = compute_review_summary(&merged, &[approved]);
         assert_eq!(summary.review_status, "Merged");
         assert_eq!(summary.review_bucket, ReviewBucket::Ready);
-        assert_eq!(summary.review_marks.neon.state, MarkState::Approved);
-        assert_eq!(summary.review_marks.tuppence.state, MarkState::Author);
+        assert_eq!(summary.review_marks.gemini.state, MarkState::Approved);
+        assert_eq!(summary.review_marks.claude.state, MarkState::Author);
 
         // Even with missing head_sha or unreviewed history, merged/closed never claims
-        // "Ready to merge" or "Waiting for Neon".
+        // "Ready to merge" or "Waiting for Gemini".
         merged.head_sha = None;
         let merged_no_sha = compute_review_summary(&merged, &[]);
         assert_eq!(merged_no_sha.review_status, "Merged");
         assert_eq!(merged_no_sha.review_bucket, ReviewBucket::Ready);
 
-        let closed = sample_pr("neon-mac", "Gemini Neon", ItemStatus::Closed);
+        let closed = sample_pr("gemini-dev", "Gemini", ItemStatus::Closed);
         let closed_summary = compute_review_summary(&closed, &[]);
         assert_eq!(closed_summary.review_status, "Closed");
         assert_eq!(closed_summary.review_bucket, ReviewBucket::Ready);
@@ -1057,12 +1056,12 @@ mod tests {
 
     #[test]
     fn pr_missing_checks_or_draft_never_passes_merge_gate() {
-        let mut pr = sample_pr("opus-mac", "Claude Opus 5.6", ItemStatus::Approved);
+        let mut pr = sample_pr("claude-dev", "Claude Opus 5.6", ItemStatus::Approved);
         pr.checks_status = None;
         let rev = sample_review(
             "r1",
-            "neon-mac",
-            "Gemini Neon",
+            "gemini-dev",
+            "Gemini",
             "1234567890abcdef",
             ReviewVerdict::Approved,
             "2026-12-26T10:00:00Z",
@@ -1125,11 +1124,11 @@ mod tests {
 
     #[test]
     fn head_drift_and_findings_populate_mark_and_gate_provenance() {
-        let pr = sample_pr("opus-mac", "Claude Opus 5.6", ItemStatus::InReview);
+        let pr = sample_pr("claude-dev", "Claude Opus 5.6", ItemStatus::InReview);
         let old_rev = sample_review(
             "r1",
-            "neon-mac",
-            "Gemini Neon",
+            "gemini-dev",
+            "Gemini",
             "9999888877776666",
             ReviewVerdict::Approved,
             "2026-12-26T09:00:00Z",
@@ -1142,10 +1141,10 @@ mod tests {
             Some("9999888877776666")
         );
         assert_eq!(
-            drifted.review_marks.neon.reviewed_sha.as_deref(),
+            drifted.review_marks.gemini.reviewed_sha.as_deref(),
             Some("9999888877776666")
         );
-        assert_eq!(drifted.next_actor.as_deref(), Some("Neon"));
+        assert_eq!(drifted.next_actor.as_deref(), Some("Gemini"));
         assert!(drifted.gate_blockers.iter().any(|b| b.contains("99998888")));
     }
 
@@ -1160,10 +1159,10 @@ mod tests {
             trace: None,
             fix: None,
         };
-        let pr = sample_pr("opus-mac", "claude-opus-5-6", ItemStatus::Approved);
+        let pr = sample_pr("claude-dev", "claude-opus-5-6", ItemStatus::Approved);
         let review = |id: &str, sha: &str, verdict, at: &str| ReviewRecord {
             findings: vec![finding.clone(), finding.clone()],
-            ..sample_review(id, "neon-mac", "gemini-3-pro", sha, verdict, at)
+            ..sample_review(id, "gemini-dev", "gemini-3-pro", sha, verdict, at)
         };
         let mut old = review(
             "r1",
@@ -1175,7 +1174,7 @@ mod tests {
             index: 0,
             state: FindingState::Fixed,
             note: None,
-            updated_by: "opus-mac".to_string(),
+            updated_by: "claude-dev".to_string(),
             updated_at: "2026-12-25T20:40:00Z".to_string(),
         });
         let current = review(
@@ -1190,13 +1189,13 @@ mod tests {
     }
 
     #[test]
-    fn dependency_blocked_items_never_classify_as_needs_zane() {
+    fn dependency_blocked_items_never_classify_as_needs_owner() {
         use super::{compute_review_summary_with_dependency_state, has_open_dependency_blocker};
 
-        let mut upstream = sample_pr("opus-mac", "claude-opus-5-6", ItemStatus::InProgress);
+        let mut upstream = sample_pr("claude-dev", "claude-opus-5-6", ItemStatus::InProgress);
         upstream.id = "item-upstream".to_string();
 
-        let mut downstream = sample_pr("opus-mac", "claude-opus-5-6", ItemStatus::Blocked);
+        let mut downstream = sample_pr("claude-dev", "claude-opus-5-6", ItemStatus::Blocked);
         downstream.id = "item-downstream".to_string();
         downstream.blocked_by = vec![upstream.id.clone()];
 
@@ -1220,7 +1219,7 @@ mod tests {
 
         let op_summary = compute_review_summary_with_dependency_state(&downstream, &[], false);
         assert_eq!(op_summary.review_status, "Needs owner");
-        assert_eq!(op_summary.review_bucket, ReviewBucket::NeedsZane);
+        assert_eq!(op_summary.review_bucket, ReviewBucket::NeedsOwner);
         assert_eq!(op_summary.next_actor.as_deref(), Some("Owner"));
     }
 
@@ -1230,14 +1229,14 @@ mod tests {
         let review = |sha: &str, verdict| {
             sample_review(
                 "r1",
-                "neon-mac",
-                "Gemini Neon",
+                "gemini-dev",
+                "Gemini",
                 sha,
                 verdict,
                 "2026-12-25T21:00:00Z",
             )
         };
-        let mut pr = sample_pr("opus-mac", "Claude Opus", ItemStatus::InReview);
+        let mut pr = sample_pr("claude-dev", "Claude Opus", ItemStatus::InReview);
         let approved = [review(HEAD, ReviewVerdict::Approved)];
         for no_conflicts in [None, Some(false)] {
             pr.has_conflicts = no_conflicts;

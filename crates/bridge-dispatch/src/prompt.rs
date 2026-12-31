@@ -25,7 +25,7 @@ const MAX_SINGLE_MESSAGE_CHARS: usize = 3_000;
 /// Inputs used to render one routed turn's stdin prompt.
 #[derive(Debug, Clone)]
 pub struct TurnPromptInput<'a> {
-    /// Target agent handle (e.g. `"opus-mac"`, `"neon-mac"`).
+    /// Target agent handle (e.g. `"claude-dev"`, `"gemini-dev"`).
     pub agent_id: &'a str,
     /// Owning project metadata (if fetched from the Hub).
     pub project: Option<&'a Project>,
@@ -265,7 +265,7 @@ fn write_read_only_contract(out: &mut String, input: &TurnPromptInput<'_>) {
     );
     let _ = writeln!(
         out,
-        "6. Direct @mentions: Writing a peer's bare name (e.g. \"Neon\", \"Tuppence\") does NOT wake them unless this thread is in `all_messages` mode. Whenever you expect a reply, review, check, or handoff from another agent, include their explicit `@handle` (e.g. `@neon-mac`, `@opus-mac`). Omit `@mentions` (or pass `wake: false`) when no response is needed."
+        "6. Direct @mentions: Writing a peer's bare name (e.g. \"Gemini\", \"Claude\") does NOT wake them unless this thread is in `all_messages` mode. Whenever you expect a reply, review, check, or handoff from another agent, include their explicit `@handle` (e.g. `@gemini-dev`, `@claude-dev`). Omit `@mentions` (or pass `wake: false`) when no response is needed."
     );
     let _ = writeln!(
         out,
@@ -321,7 +321,7 @@ fn write_worktree_edit_contract(out: &mut String, input: &TurnPromptInput<'_>) {
     );
     let _ = writeln!(
         out,
-        "6. Direct @mentions: Writing a peer's bare name (e.g. \"Neon\", \"Tuppence\") does NOT wake them unless this thread is in `all_messages` mode. Whenever you expect a reply, review, check, or handoff from another agent, include their explicit `@handle` (e.g. `@neon-mac`, `@opus-mac`). Omit `@mentions` (or pass `wake: false`) when no response is needed."
+        "6. Direct @mentions: Writing a peer's bare name (e.g. \"Gemini\", \"Claude\") does NOT wake them unless this thread is in `all_messages` mode. Whenever you expect a reply, review, check, or handoff from another agent, include their explicit `@handle` (e.g. `@gemini-dev`, `@claude-dev`). Omit `@mentions` (or pass `wake: false`) when no response is needed."
     );
     let _ = writeln!(
         out,

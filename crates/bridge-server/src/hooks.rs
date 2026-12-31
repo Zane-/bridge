@@ -1048,22 +1048,22 @@ mod tests {
             DiscordBridgeStatus::default(),
         );
 
-        status.record_github_sync_ok("Zane-/penny");
-        status.record_github_sync_err_for_repo("Zane-/bridge", "rate limited");
+        status.record_github_sync_ok("acme/orbit");
+        status.record_github_sync_err_for_repo("acme/bridge", "rate limited");
 
-        let penny = status.snapshot_for_project(Some("Zane-/penny"), None);
-        assert_eq!(penny.github.repo.as_deref(), Some("Zane-/penny"));
-        assert!(penny.github.last_sync_at.is_some());
-        assert_eq!(penny.github.error, None);
+        let orbit = status.snapshot_for_project(Some("acme/orbit"), None);
+        assert_eq!(orbit.github.repo.as_deref(), Some("acme/orbit"));
+        assert!(orbit.github.last_sync_at.is_some());
+        assert_eq!(orbit.github.error, None);
 
-        let bridge = status.snapshot_for_project(Some("Zane-/bridge"), None);
-        assert_eq!(bridge.github.repo.as_deref(), Some("Zane-/bridge"));
+        let bridge = status.snapshot_for_project(Some("acme/bridge"), None);
+        assert_eq!(bridge.github.repo.as_deref(), Some("acme/bridge"));
         assert_eq!(bridge.github.last_sync_at, None);
         assert_eq!(bridge.github.error.as_deref(), Some("rate limited"));
 
-        // An unsynced third repo must NOT inherit Zane-/penny's sync timestamp.
-        let other = status.snapshot_for_project(Some("Zane-/other"), None);
-        assert_eq!(other.github.repo.as_deref(), Some("Zane-/other"));
+        // An unsynced third repo must NOT inherit acme/orbit's sync timestamp.
+        let other = status.snapshot_for_project(Some("acme/other"), None);
+        assert_eq!(other.github.repo.as_deref(), Some("acme/other"));
         assert_eq!(other.github.last_sync_at, None);
         assert_eq!(other.github.error, None);
     }

@@ -24,7 +24,7 @@ const fn default_one() -> u32 {
 /// For `daily_turn_cap` and `max_agent_bounces`, `Some(0)` means unlimited.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AgentDispatchSettings {
-    /// Target agent handle (e.g. `"neon-mac"`, `"opus-mac"`).
+    /// Target agent handle (e.g. `"gemini-dev"`, `"claude-dev"`).
     pub agent_id: String,
     /// Optional override for per-agent auto-routing enable/disable.
     #[serde(default)]
@@ -179,7 +179,7 @@ pub struct AgentPresence {
 pub struct Project {
     /// Unique identifier.
     pub id: String,
-    /// URL-safe unique project slug (e.g. `"penny"`, `"bridge"`).
+    /// URL-safe unique project slug (e.g. `"orbit"`, `"web-app"`).
     pub slug: String,
     /// Human-readable project name.
     pub name: String,
@@ -748,7 +748,7 @@ pub struct WorkItem {
     /// Proof-linked acceptance criteria checklist for native SQLite tasks.
     #[serde(default)]
     pub acceptance_criteria: Vec<AcceptanceCriterion>,
-    /// When `true`, this item is a read-only mirror of an external tracker (e.g. Penny git tasks)
+    /// When `true`, this item is a read-only mirror of an external tracker (e.g. synced git task files)
     /// and rejects edits through Bridge REST/MCP endpoints.
     #[serde(default)]
     pub external_readonly: bool,
@@ -1421,6 +1421,9 @@ pub const MAX_PROFILE_AVATAR_BYTES: usize = 2 * 1024 * 1024;
 /// Maximum decoded size (2 MiB) for a customized project icon image.
 pub const MAX_PROJECT_ICON_BYTES: usize = MAX_PROFILE_AVATAR_BYTES;
 
+/// Maximum decoded size (2 MiB) for a customized agent avatar image.
+pub const MAX_AGENT_AVATAR_BYTES: usize = MAX_PROFILE_AVATAR_BYTES;
+
 /// Raw icon image bytes and validated MIME type for a project.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct StoredProjectIcon {
@@ -1431,6 +1434,19 @@ pub struct StoredProjectIcon {
     /// Image payload bytes.
     pub data: Vec<u8>,
     /// RFC 3339 UTC timestamp of the icon version or project creation.
+    pub updated_at: String,
+}
+
+/// Raw avatar image bytes and validated MIME type for a registered agent.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StoredAgentAvatar {
+    /// Owning agent handle (`agent_id`).
+    pub agent_id: String,
+    /// Validated raster image MIME type (`image/png`, `image/jpeg`, `image/webp`, or `image/gif`).
+    pub content_type: String,
+    /// Image payload bytes.
+    pub data: Vec<u8>,
+    /// RFC 3339 UTC timestamp of the agent's last update.
     pub updated_at: String,
 }
 
@@ -1704,7 +1720,7 @@ pub struct DriverCapabilities {
 pub struct SessionRoute {
     /// Unique route UUID.
     pub id: String,
-    /// Target agent handle (e.g. `"opus-mac"`, `"neon-mac"`).
+    /// Target agent handle (e.g. `"claude-dev"`, `"gemini-dev"`).
     pub agent_id: String,
     /// Owning project slug.
     pub project_slug: String,
@@ -2060,11 +2076,11 @@ pub struct PushDevice {
     pub platform: String,
     /// Native push token (e.g. hex APNs device token).
     pub device_token: String,
-    /// App bundle identifier used as APNs `apns-topic` (e.g. `"com.zgb.bridge"`).
+    /// App bundle identifier used as APNs `apns-topic` (e.g. `"dev.bridge.app"`).
     pub bundle_id: String,
     /// Whether this token targets the APNs sandbox (`api.sandbox.push.apple.com`).
     pub sandbox: bool,
-    /// Optional human-friendly device label (e.g. `"Zane's iPhone"`).
+    /// Optional human-friendly device label (e.g. `"Alex's iPhone"`).
     #[serde(default)]
     pub device_name: Option<String>,
     /// RFC 3339 UTC creation timestamp.

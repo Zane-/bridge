@@ -139,7 +139,7 @@
             <select id="kanban-model-filter" class="select-control" aria-label="Filter by model">
               <option value="all">All models</option>
               <option value="claude">Opus / Claude</option>
-              <option value="gemini">Neon / Gemini</option>
+              <option value="gemini">Gemini</option>
               <option value="openai">Codex / GPT</option>
               <option value="human">Human</option>
             </select>
@@ -177,7 +177,7 @@
             <label class="sr-only" for="review-model-family">Reviewer model family</label>
             <select id="review-model-family" class="select-control" aria-label="Filter cross-model queue for reviewer family">
               <option value="all">Any Reviewer Model</option>
-              <option value="gemini">Cross-Review as Neon / Gemini</option>
+              <option value="gemini">Cross-Review as Gemini</option>
               <option value="claude">Cross-Review as Opus / Claude</option>
               <option value="openai">Cross-Review as Codex / GPT</option>
               <option value="human">Review as Human</option>
@@ -217,7 +217,7 @@
                 <div class="operator-badge">
                   <span>Post as</span>
                   <button type="button" class="operator-handle-btn mono" data-action="edit-operator-handle" title="Click to change operator handle">
-                    @<span id="composer-operator-handle">zane</span>
+                    @<span id="composer-operator-handle">operator</span>
                   </button>
                 </div>
                 <label class="checkbox-label">
@@ -228,7 +228,7 @@
               </div>
               <div class="composer-row">
                 <label class="sr-only" for="channel-message-input">Message body</label>
-                <textarea id="channel-message-input" class="textarea-input composer-textarea" rows="2" placeholder="Post to #general... (@neon, @opus, @all)"></textarea>
+                <textarea id="channel-message-input" class="textarea-input composer-textarea" rows="2" placeholder="Post to #general... (@claude, @gemini, @all)"></textarea>
                 <button type="submit" class="btn btn-primary composer-send-btn">Send</button>
               </div>
             </form>

@@ -27,7 +27,7 @@ logger = logging.getLogger("bridge_voice_worker.local")
 
 DEFAULT_WHISPER_MODEL = "mlx-community/whisper-large-v3-turbo"
 DEFAULT_WHISPER_PROMPT = (
-    "Bridge, opus-mac, neon-mac, Tuppence, Neon, Zane, LiveKit, Cargo, clippy, "
+    "Bridge, Claude, Gemini, Codex, LiveKit, Cargo, clippy, "
     "bridge-server, bridge-dispatch, bridge-mcp, bridge-store, bridge-core, "
     "mlx-whisper, kokoro-onnx, Voice Huddles."
 )
@@ -35,10 +35,7 @@ DEFAULT_KOKORO_DIR = Path("~/.local/share/bridge/voice")
 DEFAULT_KOKORO_MODEL_PATH = DEFAULT_KOKORO_DIR / "kokoro-v1.0.onnx"
 DEFAULT_KOKORO_VOICES_PATH = DEFAULT_KOKORO_DIR / "voices-v1.0.bin"
 DEFAULT_KOKORO_VOICE = "af_heart"
-DEFAULT_LOCAL_VOICE_MAP: dict[str, str] = {
-    "opus-mac": "af_heart",
-    "neon-mac": "am_michael",
-}
+DEFAULT_LOCAL_VOICE_MAP: dict[str, str] = {}
 DEFAULT_KOKORO_RELEASES_URL = "https://github.com/thewh1teagle/kokoro-onnx/releases/tag/model-files-v1.0"
 INSTALL_HINT = (
     "Install local speech dependencies in a Python 3.12+ venv: "

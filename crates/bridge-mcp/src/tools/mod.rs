@@ -45,9 +45,10 @@ pub use work::{
     authorize_project_codepaths, authorize_project_default_branch, authorize_project_repo,
 };
 
-/// All supported MCP tool names in deterministic order (68 tools).
-pub const TOOL_NAMES: [&str; 68] = [
+/// All supported MCP tool names in deterministic order (69 tools).
+pub const TOOL_NAMES: [&str; 69] = [
     "bridge_register",
+    "bridge_agent_avatar_set",
     "bridge_who",
     "bridge_project_upsert",
     "bridge_project_get",
@@ -131,6 +132,7 @@ pub fn is_mutating_tool(tool_name: &str) -> bool {
     matches!(
         tool_name,
         "bridge_register"
+            | "bridge_agent_avatar_set"
             | "bridge_project_upsert"
             | "bridge_project_icon_set"
             | "bridge_item_create"
@@ -178,9 +180,10 @@ pub fn is_mutating_tool(tool_name: &str) -> bool {
 /// - [`PermissionProfile::ReadReviewReply`]: reads and replies only (`bridge_post`, `bridge_ack`,
 ///   `bridge_typing`, plus read-only tools excluding `bridge_subagent_wait`).
 /// - [`PermissionProfile::WorktreeEdit`]: adds coordination, work item, review, lock, attachment,
-///   approval-request, and orchestrator control/subagent tools while keeping project admin
-///   (`bridge_project_upsert`) and identity mutation (`bridge_register`) restricted to interactive
-///   sessions.
+///   approval-request, hub-local project icon / self-avatar, and orchestrator control/subagent
+///   tools while keeping project admin (`bridge_project_upsert`) and identity registration
+///   (`bridge_register`) restricted to interactive sessions (held member turns are blocked from
+///   hub-global mutations such as `bridge_agent_avatar_set`).
 #[must_use]
 pub fn is_dispatched_session_tool_for_profile(tool_name: &str, profile: PermissionProfile) -> bool {
     if tool_name == "bridge_subagent_wait" {
@@ -196,6 +199,7 @@ pub fn is_dispatched_session_tool_for_profile(tool_name: &str, profile: Permissi
         PermissionProfile::WorktreeEdit => matches!(
             tool_name,
             "bridge_item_create"
+                | "bridge_agent_avatar_set"
                 | "bridge_project_icon_set"
                 | "bridge_item_update"
                 | "bridge_claim"
@@ -377,6 +381,7 @@ async fn invoke_json_tool(
 ) -> Result<bridge_core::BridgeResult<Value>, (i32, String)> {
     Ok(match name {
         "bridge_register" => work::handle_register(state, caller, raw_args).await,
+        "bridge_agent_avatar_set" => work::handle_agent_avatar_set(state, caller, raw_args).await,
         "bridge_who" => work::handle_who(state, caller, raw_args).await,
         "bridge_project_upsert" => work::handle_project_upsert(state, caller, raw_args).await,
         "bridge_project_get" => forum::handle_project_get(state, raw_args).await,

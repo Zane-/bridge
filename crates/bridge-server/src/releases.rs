@@ -426,4 +426,49 @@ mod tests {
         check_customer_facing_copy("app/src/components/whats-new-scenes.tsx", &scenes)
             .expect("app/src/components/whats-new-scenes.tsx must pass customer-facing rules");
     }
+
+    #[test]
+    fn shipped_assets_and_clean_install_configs_are_generic() {
+        let repo_root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+
+        // Only Bridge's own brand icon belongs in shipped asset folders.
+        for dir in ["assets/avatars", "app/assets/images"] {
+            let entries: Vec<String> = std::fs::read_dir(repo_root.join(dir))
+                .expect("asset directory must exist")
+                .filter_map(Result::ok)
+                .map(|entry| entry.file_name().to_string_lossy().to_ascii_lowercase())
+                .collect();
+            for forbidden in ["neon.png", "tuppence.png", "penny.png"] {
+                assert!(
+                    !entries.iter().any(|name| name == forbidden),
+                    "{dir} must not ship personal asset '{forbidden}'"
+                );
+            }
+        }
+
+        // Clean-install app config and defaults must not embed personal bundle IDs or handles.
+        for rel in [
+            "app/app.json",
+            "app/src/components/avatar.tsx",
+            "app/src/components/project-icon.tsx",
+            "app/src/state/bridge-store.tsx",
+            "voice-worker/bridge_voice_worker/local_vendors.py",
+        ] {
+            let content = std::fs::read_to_string(repo_root.join(rel))
+                .expect("config file must exist")
+                .to_ascii_lowercase();
+            for forbidden in [
+                "com.zgb.bridge",
+                "tuppence",
+                "opus-mac",
+                "neon-mac",
+                "'penny'",
+            ] {
+                assert!(
+                    !content.contains(forbidden),
+                    "{rel} must stay generic for clean installs (found '{forbidden}')"
+                );
+            }
+        }
+    }
 }

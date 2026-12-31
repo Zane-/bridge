@@ -10,7 +10,7 @@ import type {
   WorkItem,
 } from '@/types/bridge';
 
-/** User-facing name of the `needs_zane` wire bucket. */
+/** User-facing name of the `needs_owner` wire bucket. */
 export const NEEDS_OWNER_LABEL = 'Needs owner';
 
 type StatusById = ReadonlyMap<string, ItemStatus>;
@@ -34,7 +34,7 @@ export function fallbackReviewSummary(item: WorkItem, statusById: StatusById): R
     item.status === 'blocked'
       ? hasOpenDep
         ? 'running'
-        : 'needs_zane'
+        : 'needs_owner'
       : item.status === 'changes_requested'
         ? 'needs_author'
         : isDraft
@@ -44,8 +44,8 @@ export function fallbackReviewSummary(item: WorkItem, statusById: StatusById): R
     review_status: status,
     review_bucket: bucket,
     review_marks: {
-      neon: { state: 'waiting', label: 'Waiting', stale: false },
-      tuppence: { state: 'waiting', label: 'Waiting', stale: false },
+      gemini: { state: 'waiting', label: 'Waiting', stale: false },
+      claude: { state: 'waiting', label: 'Waiting', stale: false },
       checks: { state: 'none', label: 'No checks', stale: false },
     },
     head_sha: item.head_sha ?? null,
@@ -168,7 +168,7 @@ export function countNeedsYou({
     const summary = reviewSummaries[item.id] ?? fallbackReviewSummary(item, statusById);
     if (!isItemInReviewView(item, summary, false)) continue;
     switch (summary.review_bucket) {
-      case 'needs_zane':
+      case 'needs_owner':
         if (isOwner) reviews += 1;
         break;
       case 'needs_author':

@@ -8,10 +8,10 @@ use axum::http::{HeaderMap, HeaderValue, StatusCode, header};
 use axum::response::{IntoResponse, Response};
 use bridge_core::{
     AgentPresence, AgentRole, ApprovalFilter, ApprovalState, BridgeError, CreateToken,
-    CreatedToken, DISPATCHED_SESSION_HEADER, DispatchRunFilter, MAX_PROJECT_ICON_BYTES, MemberRole,
-    Project, ReadMessagesFilter, RegisterAgent, SUBAGENT_CHANNEL_PREFIX, SubagentFilter,
-    ThreadFilter, TokenRecord, UpsertProject, redact_webhook_url, validate_discord_webhook_url,
-    validate_http_url,
+    CreatedToken, DISPATCHED_SESSION_HEADER, DispatchRunFilter, MAX_AGENT_AVATAR_BYTES,
+    MAX_PROJECT_ICON_BYTES, MemberRole, Project, ReadMessagesFilter, RegisterAgent,
+    SUBAGENT_CHANNEL_PREFIX, SubagentFilter, ThreadFilter, TokenRecord, UpsertProject,
+    redact_webhook_url, validate_discord_webhook_url, validate_http_url,
 };
 use bridge_mcp::{
     McpCaller, ProjectReach, authorize_project_codepaths, authorize_project_default_branch,
@@ -31,7 +31,7 @@ use crate::routes::dispatch_config::{enroll_new_project_in_dispatch, resolve_loc
 use crate::routes::telemetry::{
     TelemetrySignals, compute_agent_telemetry_with_loaded, load_signals,
 };
-use crate::routes::{clean_opt, extract_caller, resolve_actor};
+use crate::routes::{clean_opt, extract_caller, resolve_actor, resolve_self_actor};
 use crate::snippets::{ConfigSnippetsResponse, build_config_snippets};
 use crate::state::AppState;
 
@@ -669,20 +669,11 @@ pub struct SetProjectIconRequest {
     remove_icon: Option<bool>,
 }
 
-/// `GET /api/projects/{slug}/icon` streams the stored raster icon for a project.
-pub async fn get_project_icon(
-    State(state): State<AppState>,
-    caller_ext: Option<Extension<McpCaller>>,
-    Path(slug): Path<String>,
-) -> ApiResult<Response> {
-    let _caller = extract_caller(caller_ext)?;
-    let Some(stored) = state.store.get_project_icon(slug.trim()).await? else {
-        return Err(ApiError::not_found(format!("icon for project '{slug}'")));
-    };
-    let mut resp = Response::new(axum::body::Body::from(stored.data));
+fn build_immutable_image_response(content_type: &str, data: Vec<u8>) -> Response {
+    let mut resp = Response::new(axum::body::Body::from(data));
     *resp.status_mut() = StatusCode::OK;
     let headers = resp.headers_mut();
-    let content_type = HeaderValue::from_str(&stored.content_type)
+    let content_type = HeaderValue::from_str(content_type)
         .unwrap_or_else(|_| HeaderValue::from_static("application/octet-stream"));
     headers.insert(header::CONTENT_TYPE, content_type);
     headers.insert(
@@ -697,7 +688,31 @@ pub async fn get_project_icon(
         header::CACHE_CONTROL,
         HeaderValue::from_static("private, max-age=31536000, immutable"),
     );
-    Ok(resp.into_response())
+    resp.into_response()
+}
+
+/// `GET /api/projects/{slug}/icon` streams the stored raster icon for a project.
+pub async fn get_project_icon(
+    State(state): State<AppState>,
+    caller_ext: Option<Extension<McpCaller>>,
+    Path(slug): Path<String>,
+) -> ApiResult<Response> {
+    let _caller = extract_caller(caller_ext)?;
+    let Some(stored) = state.store.get_project_icon(slug.trim()).await? else {
+        return Err(ApiError::not_found(format!("icon for project '{slug}'")));
+    };
+    Ok(build_immutable_image_response(
+        &stored.content_type,
+        stored.data,
+    ))
+}
+
+fn extract_attachment_id(raw: &str) -> &str {
+    let without_query = raw.split(['?', '#']).next().unwrap_or(raw);
+    without_query
+        .rsplit_once("/api/attachments/")
+        .map_or(without_query, |(_, tail)| tail)
+        .trim_matches('/')
 }
 
 /// `PUT /api/projects/{slug}/icon` sets or clears a project's custom icon (owner/hub agents).
@@ -727,13 +742,7 @@ pub async fn set_project_icon(
         .map(str::trim)
         .filter(|s| !s.is_empty())
     {
-        let att_id = att_raw
-            .split(['?', '#'])
-            .next()
-            .unwrap_or(att_raw)
-            .rsplit_once("/api/attachments/")
-            .map_or(att_raw, |(_, tail)| tail)
-            .trim_matches('/');
+        let att_id = extract_attachment_id(att_raw);
         let stored = state.store.get_attachment(att_id).await?;
         if !stored.meta.project_slug.eq_ignore_ascii_case(slug) {
             return Err(ApiError(BridgeError::InvalidInput(format!(
@@ -815,6 +824,77 @@ pub async fn register_agent(
         })
         .await?;
     Ok(Json(agent))
+}
+
+#[derive(Debug, Deserialize)]
+pub struct SetAgentAvatarRequest {
+    #[serde(default)]
+    avatar_base64: Option<String>,
+    #[serde(default)]
+    attachment_id: Option<String>,
+    #[serde(default)]
+    remove_avatar: Option<bool>,
+}
+
+/// `GET /api/agents/{id}/avatar` streams the hub-stored raster avatar for a registered agent.
+pub async fn get_agent_avatar(
+    State(state): State<AppState>,
+    caller_ext: Option<Extension<McpCaller>>,
+    Path(id): Path<String>,
+) -> ApiResult<Response> {
+    let _caller = extract_caller(caller_ext)?;
+    let Some(stored) = state.store.get_agent_avatar(id.trim()).await? else {
+        return Err(ApiError::not_found(format!("avatar for agent '{id}'")));
+    };
+    Ok(build_immutable_image_response(
+        &stored.content_type,
+        stored.data,
+    ))
+}
+
+/// `PUT /api/agents/{id}/avatar` sets or clears a registered agent's hub-stored raster avatar.
+///
+/// Hub admins may update any registered agent; non-admin agents may only update their own avatar.
+pub async fn set_agent_avatar(
+    State(state): State<AppState>,
+    caller_ext: Option<Extension<McpCaller>>,
+    Path(id): Path<String>,
+    Json(body): Json<SetAgentAvatarRequest>,
+) -> ApiResult<Json<AgentPresence>> {
+    let caller = extract_caller(caller_ext)?;
+    require_write(&caller)?;
+    let agent_id = resolve_self_actor(Some(id), &caller)?;
+
+    let avatar_bytes = if body.remove_avatar == Some(true) {
+        None
+    } else if let Some(raw_b64) = body
+        .avatar_base64
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        let (_mime, bytes) = decode_base64_payload(raw_b64, MAX_AGENT_AVATAR_BYTES)?;
+        Some(bytes)
+    } else if let Some(att_raw) = body
+        .attachment_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        let att_id = extract_attachment_id(att_raw);
+        let stored = state.store.get_attachment(att_id).await?;
+        Some(stored.data)
+    } else {
+        return Err(ApiError(BridgeError::InvalidInput(
+            "provide avatar_base64, attachment_id, or remove_avatar=true".to_string(),
+        )));
+    };
+
+    let updated = state
+        .store
+        .set_agent_avatar(&agent_id, avatar_bytes)
+        .await?;
+    Ok(Json(updated))
 }
 
 /// `GET /api/bridges/status`

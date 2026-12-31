@@ -448,7 +448,7 @@ pub fn redact_webhook_url(url: &str) -> String {
 
 /// Resolves `@handle` mentions against registered agents' `agent_id`, full `display_name`,
 /// and first whitespace-delimited handle of `display_name`, replacing matches with the
-/// canonical lowercase `agent_id` while preserving unmatched handles (e.g. `"zane"`, `"all"`).
+/// canonical lowercase `agent_id` while preserving unmatched handles (e.g. `"alex"`, `"all"`).
 #[must_use]
 pub fn resolve_mentions_against_agents(
     raw_mentions: &[String],
@@ -507,7 +507,7 @@ pub fn resolve_mentions_against_agents(
             continue;
         }
 
-        // 4. Preserve unmatched handles intact (e.g. operator handles like "zane").
+        // 4. Preserve unmatched handles intact (e.g. operator handles like "alex").
         resolved.insert(handle);
     }
 

@@ -44,10 +44,10 @@ The worker transcribes `user:*` tracks and no others.
 ```json
 {
   "id": "…", "project_slug": "bridge", "title": "QA pass",
-  "started_by": "zane", "started_at": "2027-01-01T10:00:00Z",
+  "started_by": "alex", "started_at": "2027-01-01T10:00:00Z",
   "ended_at": null, "ended_by": null,
   "participants": [
-    { "handle": "zane", "kind": "human", "joined_at": "…", "left_at": null }
+    { "handle": "alex", "kind": "human", "joined_at": "…", "left_at": null }
   ],
   "health": { "worker": "ok", "stt": "ok", "tts": "ok" }
 }
@@ -114,8 +114,8 @@ call ends (`claude` `stream-json` for Claude; `agy acp --gemini-dir <tmp>
 --include-default-customizations=false --sandbox --stdio --agent bridge-call` from an empty temp
 `cwd` with `tools: []` and no `mcpServers:` in `agent.md` for Antigravity).
 
-- The agent answers when a **person** says its name: its handle, the handle's first part (`opus`
-  for `opus-mac`, if 3 letters or more) or its `display_name` in `dispatch.toml`, or when a person
+- The agent answers when a **person** says its name: its handle, the handle's first part (`claude`
+  for `claude-dev`, if 3 letters or more) or its `display_name` in `dispatch.toml`, or when a person
   requests changes (`revising`) on one of its proposals. Another agent naming it starts nothing, so
   agents can't keep each other talking.
 - Each turn carries everything said since the last one, one JSON object per line with `speaker`,
@@ -166,7 +166,7 @@ A task or bug put forward in a call. Nothing is filed until a person approves it
 ```json
 {
   "id": "…", "call_id": "…", "project_slug": "bridge", "kind": "task | bug",
-  "title": "…", "description": "…", "proposed_by": "opus-mac", "proposed_by_kind": "agent | human",
+  "title": "…", "description": "…", "proposed_by": "claude-dev", "proposed_by_kind": "agent | human",
   "version": 3, "state": "proposed | revising | approved | denied",
   "feedback": null, "feedback_by": null, "item_id": null, "decided_by": null,
   "created_at": "…", "updated_at": "…"
@@ -223,7 +223,7 @@ On reconnect the worker replaces its state with the new `snapshot`.
 `POST /api/voice/worker/calls/{id}/transcript` answers `204`.
 
 ```json
-{ "identity": "user:zane", "utterance_id": "…", "text": "…", "final": false, "started_at_ms": 0 }
+{ "identity": "user:alex", "utterance_id": "…", "text": "…", "final": false, "started_at_ms": 0 }
 ```
 
 - The hub takes the speaker from `identity`, which LiveKit set from the token, never from the
@@ -248,7 +248,7 @@ can view the project. `GET /api/calls/{id}/transcript` (viewer; `?after=<seq>`, 
 ```json
 {
   "seq": 12, "call_id": "…", "project_slug": "bridge", "utterance_id": "…",
-  "speaker": "zane", "kind": "human", "text": "…", "started_at_ms": 4200,
+  "speaker": "alex", "kind": "human", "text": "…", "started_at_ms": 4200,
   "final": true, "interrupted": false
 }
 ```
@@ -292,7 +292,7 @@ only makes the vendor call and answers
 `POST /api/voice/worker/calls/{id}/routes/{route_id}`:
 
 ```json
-{ "wake": ["opus-mac"], "withdraw": [], "reason": "…", "usage": { "input_tokens": 0, "output_tokens": 0 } }
+{ "wake": ["claude-dev"], "withdraw": [], "reason": "…", "usage": { "input_tokens": 0, "output_tokens": 0 } }
 ```
 
 The hub ignores agents it did not offer and applies the limits again before waking anyone.

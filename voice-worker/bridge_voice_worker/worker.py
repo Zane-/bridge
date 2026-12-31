@@ -92,19 +92,19 @@ async def run_self_test() -> dict[str, Any]:
         yield b"\x00" * 320
 
     stt = FakeSttProvider(["Let's ask about the Rust dispatcher driver."])
-    router = FakeRouterProvider({"opus-mac": ("claude",), "neon-mac": ("dispatcher", "driver")})
+    router = FakeRouterProvider({"claude-dev": ("claude",), "gemini-dev": ("dispatcher", "driver")})
     tts = FakeTtsProvider(ms_per_word=250.0)
 
     deltas = []
-    if should_transcribe_track("user:zane", "human", "worker"):
-        async for delta in stt.transcribe("call-1", "user:zane", "human", _one_frame()):
+    if should_transcribe_track("user:alex", "human", "worker"):
+        async for delta in stt.transcribe("call-1", "user:alex", "human", _one_frame()):
             deltas.append(delta)
 
     final_line = deltas[-1].text
     route_req = RouteRequest(
         call_id="call-1",
-        masked_window=f"[user:zane|admin]: {final_line}",
-        allowed_agent_ids=("opus-mac", "neon-mac"),
+        masked_window=f"[user:alex|admin]: {final_line}",
+        allowed_agent_ids=("claude-dev", "gemini-dev"),
     )
     raw_route = await router.route(route_req)
     validated = validate_route_response(raw_route, set(route_req.allowed_agent_ids))
@@ -113,8 +113,8 @@ async def run_self_test() -> dict[str, Any]:
     speak_req = SpeakRequest(
         call_id="call-1",
         utterance_id="utt-1",
-        agent_id="neon-mac",
-        voice_id="fake-neon",
+        agent_id="gemini-dev",
+        voice_id="fake-gemini",
         masked_text="one two three four five six",
     )
     speak_res = await speak_with_cutoff(tts, speak_req, cancel, play_chunks_limit=2)

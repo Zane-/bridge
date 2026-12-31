@@ -39,6 +39,9 @@ CREATE TABLE IF NOT EXISTS agents (
     environment TEXT NOT NULL DEFAULT '',
     capabilities_json TEXT NOT NULL DEFAULT '[]',
     avatar_url TEXT,
+    avatar_content_type TEXT,
+    avatar_data BLOB,
+    avatar_version TEXT,
     last_seen_at TEXT NOT NULL
 );
 
@@ -1720,12 +1723,19 @@ fn ensure_project_context_columns(conn: &Connection) -> BridgeResult<()> {
     Ok(())
 }
 
-/// Ensures legacy `agents` tables gain profile columns (`avatar_url`) idempotently.
+/// Ensures legacy `agents` tables gain profile and local avatar storage columns idempotently.
 fn ensure_agent_profile_columns(conn: &Connection) -> BridgeResult<()> {
     let columns = table_columns(conn, "agents")?;
-    if !columns.contains("avatar_url") {
-        conn.execute("ALTER TABLE agents ADD COLUMN avatar_url TEXT", [])
-            .map_err(|err| map_sqlite_err("migrate agents.avatar_url", &err))?;
+    for (col, ty) in [
+        ("avatar_url", "TEXT"),
+        ("avatar_content_type", "TEXT"),
+        ("avatar_data", "BLOB"),
+        ("avatar_version", "TEXT"),
+    ] {
+        if !columns.contains(col) {
+            conn.execute(&format!("ALTER TABLE agents ADD COLUMN {col} {ty}"), [])
+                .map_err(|err| map_sqlite_err(&format!("migrate agents.{col}"), &err))?;
+        }
     }
     Ok(())
 }
@@ -2539,8 +2549,8 @@ mod tests {
             );
             INSERT INTO milestones (id, project_slug, title, description, status, target_date, sort_order, created_by, created_at, updated_at)
             VALUES
-                ('ms-1', 'alpha', 'Phase 1', 'First phase', 'active', '2026-12-31', 0, 'zane', '2026-12-01T00:00:00Z', '2026-12-01T00:00:00Z'),
-                ('ms-2', 'alpha', 'Phase 2', '', 'planned', NULL, 1, 'opus-mac', '2026-12-02T00:00:00Z', '2026-12-02T00:00:00Z');",
+                ('ms-1', 'alpha', 'Phase 1', 'First phase', 'active', '2026-12-31', 0, 'owner', '2026-12-01T00:00:00Z', '2026-12-01T00:00:00Z'),
+                ('ms-2', 'alpha', 'Phase 2', '', 'planned', NULL, 1, 'claude-dev', '2026-12-02T00:00:00Z', '2026-12-02T00:00:00Z');",
         )
         .unwrap();
 
@@ -2577,7 +2587,7 @@ mod tests {
             .unwrap();
         assert_eq!(title, "Phase 1");
         assert_eq!(category, bridge_core::THREAD_CATEGORY_MILESTONES);
-        assert_eq!(author_id, "zane");
+        assert_eq!(author_id, "owner");
         assert!(body.contains("First phase") && body.contains("2026-12-31"));
         assert_eq!(tags_json, "[\"milestone\"]");
 
@@ -2594,8 +2604,8 @@ mod tests {
         conn.execute_batch(
             "INSERT INTO milestones (id, project_slug, title, description, status, sort_order, thread_id, created_by, created_at, updated_at)
              VALUES
-                ('ms-blank', 'alpha', 'Blank thread', '', 'planned', 2, '   ', 'zane', '2026-12-03T00:00:00Z', '2026-12-03T00:00:00Z'),
-                ('ms-keep', 'alpha', 'Existing thread', '', 'planned', 3, 'keep-thread-id', 'zane', '2026-12-04T00:00:00Z', '2026-12-04T00:00:00Z');",
+                ('ms-blank', 'alpha', 'Blank thread', '', 'planned', 2, '   ', 'owner', '2026-12-03T00:00:00Z', '2026-12-03T00:00:00Z'),
+                ('ms-keep', 'alpha', 'Existing thread', '', 'planned', 3, 'keep-thread-id', 'owner', '2026-12-04T00:00:00Z', '2026-12-04T00:00:00Z');",
         )
         .unwrap();
 

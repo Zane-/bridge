@@ -223,7 +223,8 @@ pub(super) async fn run_serve(args: ServeArgs) -> Result<()> {
         warn!(
             host = %cfg.host,
             port = cfg.port,
-            "running in --dev-no-auth loopback mode; requests authenticate as zane (admin)"
+            agent_id = %bridge_core::DEV_NO_AUTH_AGENT_ID,
+            "running in --dev-no-auth loopback mode; requests authenticate as dev-admin (admin)"
         );
     } else {
         let active_tokens = store_dyn
@@ -236,7 +237,7 @@ pub(super) async fn run_serve(args: ServeArgs) -> Result<()> {
             warn!(
                 db = %cfg.db_path.display(),
                 "zero active bearer tokens exist in DB; all /api/* and /mcp requests will return 401 until you run: \
-                 bridge token create --agent zane --role admin --name local-admin --db {}",
+                 bridge token create --agent admin --role admin --name local-admin --db {}",
                 cfg.db_path.display()
             );
         }
@@ -1217,7 +1218,7 @@ mod tests {
             "bridge",
             "serve",
             "--github-repo",
-            "Zane-/penny",
+            "acme/orbit",
             "--github-sync-secs",
             "0",
         ]);
@@ -1247,13 +1248,13 @@ mod tests {
         let store: Arc<dyn BridgeStore> = Arc::new(SqliteStore::open_in_memory().unwrap());
         seed_project(store.as_ref(), "alpha-err", "Alpha", Some("org/broken")).await;
         seed_project(store.as_ref(), "no-repo", "Local Only", Some("   ")).await;
-        seed_project(store.as_ref(), "penny", "Penny", Some("Zane-/penny")).await;
+        seed_project(store.as_ref(), "orbit", "Orbit", Some("acme/orbit")).await;
 
-        let penny_pr = serde_json::json!([{
+        let orbit_pr = serde_json::json!([{
             "number": 1524,
-            "title": "P6.5 (fix): OMS hedge",
-            "url": "https://github.com/Zane-/penny/pull/1524",
-            "headRefName": "claude/oms-hedge",
+            "title": "Fix webhook retry backoff",
+            "url": "https://github.com/acme/orbit/pull/1524",
+            "headRefName": "claude/retry-backoff",
             "headRefOid": "abcdef1234567890",
             "isDraft": false,
             "body": "Author: Claude Opus",
@@ -1285,7 +1286,7 @@ mod tests {
                 stdout: String::new(),
                 stderr: "HTTP 500 temporary".to_string(),
             },
-            ok(penny_pr),
+            ok(orbit_pr),
             ok(main_commit),
             ok(main_check_runs),
             ok(serde_json::json!({ "statuses": [] }).to_string()),
@@ -1329,10 +1330,10 @@ mod tests {
             .unwrap();
 
         assert_eq!(runner.calls().len(), 5);
-        let synced_item = store.find_item_by_pr("penny", 1524).await.unwrap().unwrap();
+        let synced_item = store.find_item_by_pr("orbit", 1524).await.unwrap().unwrap();
         assert_eq!(synced_item.pr_number, Some(1524));
         let snap = status.snapshot();
-        assert_eq!(snap.github.repo.as_deref(), Some("Zane-/penny"));
+        assert_eq!(snap.github.repo.as_deref(), Some("acme/orbit"));
         assert!(snap.github.last_sync_at.is_some());
         assert_eq!(snap.github.error, None);
         let main_checks = snap.github.main_checks.expect("main_checks populated");

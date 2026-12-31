@@ -108,7 +108,7 @@ export async function fetchNativePushRegistration(
       };
     }
 
-    const bundleId = (Application.applicationId || 'com.zgb.bridge').trim();
+    const bundleId = (Application.applicationId || 'dev.bridge.app').trim();
     const deviceName = Device.deviceName || Device.modelName || undefined;
 
     return {

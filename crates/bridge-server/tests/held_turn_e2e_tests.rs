@@ -1013,3 +1013,42 @@ async fn owners_and_ambiguous_dispatched_rest_calls() -> Result<()> {
     }
     Ok(())
 }
+
+#[tokio::test]
+async fn a_held_edit_turn_cannot_mutate_hub_wide_agent_avatar() -> Result<()> {
+    let hub = hub().await?;
+    let png_bytes = vec![
+        0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A, 0x00, 0x00, 0x00, 0x0D, 0x49, 0x48, 0x44,
+        0x52,
+    ];
+    let attachment = hub
+        .srv
+        .store
+        .create_attachment(bridge_core::CreateAttachment {
+            project_slug: "penny".to_string(),
+            uploader_id: "opus".to_string(),
+            filename: "avatar.png".to_string(),
+            content_type: "image/png".to_string(),
+            data: png_bytes,
+        })
+        .await?;
+    let run = claim(&hub, "sam", "penny", "channel:general", EDIT).await?;
+    let session = (Some(run.as_str()), EDIT);
+
+    for args in [
+        json!({ "attachment_id": attachment.id }),
+        json!({ "avatar_base64": "data:image/png;base64,iVBORw0KGgoAAAANSUhEUg==" }),
+        json!({ "remove": true }),
+    ] {
+        let outcome =
+            call_dispatched(&hub, session, "bridge_agent_avatar_set", args.clone()).await?;
+        assert!(
+            forbidden(&outcome),
+            "held turn mutated agent avatar with {args}: {}",
+            outcome.1
+        );
+    }
+
+    assert!(hub.srv.store.get_agent_avatar("opus").await?.is_none());
+    Ok(())
+}

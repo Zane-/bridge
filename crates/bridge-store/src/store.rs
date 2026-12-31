@@ -686,6 +686,28 @@ impl BridgeStore for SqliteStore {
         Ok(agent)
     }
 
+    async fn get_agent_avatar(
+        &self,
+        agent_id: &str,
+    ) -> BridgeResult<Option<bridge_core::StoredAgentAvatar>> {
+        let agent_id = agent_id.to_string();
+        self.with_conn(move |conn| projects::get_agent_avatar(conn, &agent_id))
+            .await
+    }
+
+    async fn set_agent_avatar(
+        &self,
+        agent_id: &str,
+        avatar: Option<Vec<u8>>,
+    ) -> BridgeResult<AgentPresence> {
+        let agent_id = agent_id.to_string();
+        let agent = self
+            .with_conn(move |conn| projects::set_agent_avatar(conn, &agent_id, avatar))
+            .await?;
+        self.emit(HubEvent::AgentUpdated(agent.clone()));
+        Ok(agent)
+    }
+
     async fn touch_agent(&self, agent_id: &str) -> BridgeResult<Option<AgentPresence>> {
         let agent_id = agent_id.to_string();
         let outcome = self

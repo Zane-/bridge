@@ -7,7 +7,6 @@ import { useOptionalBridgeMedia } from '@/state/bridge-store';
 import { useAppTheme } from '@/theme';
 
 const PROJECT_ICON_BRIDGE = require('@/assets/images/bridge.png');
-const PROJECT_ICON_PENNY = require('@/assets/images/penny.png');
 
 export interface ProjectIconProps {
   slug?: string | null;
@@ -20,7 +19,6 @@ export interface ProjectIconProps {
 function getBundledProjectAsset(slug?: string | null, name?: string | null): number | null {
   const key = (slug || name || '').trim().toLowerCase();
   if (key === 'bridge') return PROJECT_ICON_BRIDGE;
-  if (key === 'penny') return PROJECT_ICON_PENNY;
   return null;
 }
 

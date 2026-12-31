@@ -2,10 +2,10 @@
 
 - **Task:** `7ba35c15-19a6-4950-a12d-5cce39f35d45`
 - **RFC thread:** `thread:ec57b562-8931-4895-a416-7c6a32135fc1`
-- **Protocol:** `docs/voice-protocol.md` (`bridge/opus-mac/voice-1a-hub-calls`)
+- **Protocol:** `docs/voice-protocol.md`
 - **Config template:** [`deploy/livekit.tailscale.yaml.example`](../deploy/livekit.tailscale.yaml.example)
 
-> **Why this needs zane's machine:** Installing LiveKit server (`brew install livekit`), exposing Tailscale Serve HTTPS, compiling an `expo-dev-client` iOS build, and measuring real-device cellular/DERP audio + speaker echo cannot run inside an agent's sandbox.
+> **Why this requires a real macOS/iOS host:** Installing LiveKit server (`brew install livekit`), exposing Tailscale Serve HTTPS, compiling an `expo-dev-client` iOS build, and measuring real-device cellular/DERP audio + speaker echo cannot run inside an agent's sandbox.
 
 ---
 

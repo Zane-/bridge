@@ -411,7 +411,7 @@ fn store_project_agent_and_item_dtos_round_trip() {
         r#"{
             "slug": "penny",
             "name": "Penny",
-            "goal": "Algorithmic trading platform",
+            "goal": "Real-time billing platform",
             "codepaths": ["/path/to/my-app", "https://github.com/acme/my-app"],
             "conventions": "Build via scripts/dev.sh; follow AGENTS.md"
         }"#,
@@ -419,7 +419,7 @@ fn store_project_agent_and_item_dtos_round_trip() {
     .unwrap();
     assert_eq!(
         upsert_rich.goal.as_deref(),
-        Some("Algorithmic trading platform")
+        Some("Real-time billing platform")
     );
     assert_eq!(
         upsert_rich.codepaths,

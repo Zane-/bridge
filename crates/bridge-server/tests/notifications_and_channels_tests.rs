@@ -299,9 +299,9 @@ async fn notification_prefs_push_devices_and_custom_channels_e2e() -> Result<()>
         .json(&json!({
             "platform": "ios",
             "device_token": "0123456789abcdef0123456789abcdef",
-            "bundle_id": "com.zgb.bridge",
+            "bundle_id": "dev.bridge.app",
             "sandbox": true,
-            "device_name": "Zane's iPhone"
+            "device_name": "Alex's iPhone"
         }))
         .send()
         .await?;

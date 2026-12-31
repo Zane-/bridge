@@ -77,7 +77,8 @@ fn sample_msg(
 
 #[test]
 fn starter_config_parses_and_ships_disabled_everywhere() {
-    let cfg = DispatchConfig::from_toml_str(&starter_config_toml()).expect("parse starter toml");
+    let raw = starter_config_toml();
+    let cfg = DispatchConfig::from_toml_str(&raw).expect("parse starter toml");
     assert!(!cfg.enabled);
     assert!(cfg.projects.values().all(|p| !p.enabled));
     assert!(cfg.agents.iter().all(|a| !a.enabled));
@@ -86,6 +87,13 @@ fn starter_config_parses_and_ships_disabled_everywhere() {
     assert!(cfg.agents.iter().all(|a| a.daily_turn_cap == 120));
     assert!(cfg.agents.iter().all(|a| a.max_agent_bounces == 6));
     assert!(cfg.projects.values().all(|p| !p.allow_approval_gated_merge));
+    let lower = raw.to_ascii_lowercase();
+    for forbidden in ["penny", "tuppence", "opus-mac", "neon-mac", "zane"] {
+        assert!(
+            !lower.contains(forbidden),
+            "starter_config_toml() must stay generic (found '{forbidden}')"
+        );
+    }
 }
 
 #[test]
@@ -418,7 +426,7 @@ fn claude_and_agy_drivers_enforce_isolation_and_honest_capabilities() {
         project_slug: "bridge".to_string(),
         scope_key: "thread:abc".to_string(),
         reply_channel: "thread:abc".to_string(),
-        cwd: PathBuf::from("/Users/zane/Projects/bridge"),
+        cwd: PathBuf::from("/workspace/bridge"),
         permission_profile: PermissionProfile::ReadReviewReply,
         allow_approval_gated_merge: false,
         hub_url: "http://127.0.0.1:7777".to_string(),
@@ -507,7 +515,7 @@ fn agy_driver_enforces_sandbox_and_read_only_settings() {
         project_slug: "bridge".to_string(),
         scope_key: "thread:abc".to_string(),
         reply_channel: "thread:abc".to_string(),
-        cwd: PathBuf::from("/Users/zane/Projects/bridge"),
+        cwd: PathBuf::from("/workspace/bridge"),
         permission_profile: PermissionProfile::ReadReviewReply,
         allow_approval_gated_merge: false,
         hub_url: "http://127.0.0.1:7777".to_string(),

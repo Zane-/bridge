@@ -75,9 +75,9 @@ async fn runner_end_to_end_provenance_resume_dedup_waiter_pause_and_bounce_cap()
         .upsert_project(UpsertProject {
             slug: "penny".to_string(),
             name: "Penny".to_string(),
-            repo: Some("Zane-/penny".to_string()),
+            repo: Some("acme/orbit".to_string()),
             default_branch: Some("main".to_string()),
-            goal: Some("Algorithmic trading".to_string()),
+            goal: Some("Real-time billing workspace".to_string()),
             codepaths: None,
             conventions: None,
             discord_channel_id: None,
@@ -846,7 +846,7 @@ async fn phase2_worktree_edit_human_escalation_and_agent_downgrade_e2e() -> Resu
         .upsert_project(UpsertProject {
             slug: "penny".to_string(),
             name: "Penny".to_string(),
-            repo: Some("Zane-/penny".to_string()),
+            repo: Some("acme/orbit".to_string()),
             default_branch: Some("main".to_string()),
             goal: None,
             codepaths: None,
@@ -1152,7 +1152,7 @@ async fn seed_penny(server: &TestServer) -> Result<()> {
         .upsert_project(UpsertProject {
             slug: "penny".to_string(),
             name: "Penny".to_string(),
-            repo: Some("Zane-/penny".to_string()),
+            repo: Some("acme/orbit".to_string()),
             default_branch: Some("main".to_string()),
             goal: None,
             codepaths: None,

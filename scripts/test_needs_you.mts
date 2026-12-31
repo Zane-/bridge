@@ -131,12 +131,12 @@ test('owner Reviews badge counts owner decisions and mergeable PRs, not waits on
     item('elsewhere', { status: 'blocked', project_slug: 'other' }),
   ];
   const reviewSummaries = {
-    decide: summary('needs_zane'),
+    decide: summary('needs_owner'),
     ready: summary('ready'),
     reviewer: summary('needs_reviewer'),
     author: summary('needs_author'),
     checks: summary('running'),
-    draft: summary('needs_zane', { is_draft: true }),
+    draft: summary('needs_owner', { is_draft: true }),
     merged: summary('ready'),
   };
   assert.equal(count({ items, reviewSummaries }).reviews, 2);
@@ -160,8 +160,8 @@ test('the copied SHA is the one the row shows, even when the item disagrees or h
   );
 });
 
-test('blocked items read "Needs owner" while keeping the wire bucket', () => {
+test('blocked items read "Needs owner" with the generic needs_owner bucket', () => {
   const s = fallbackReviewSummary(item('a', { status: 'blocked' }), new Map());
   assert.equal(s.review_status, 'Needs owner');
-  assert.equal(s.review_bucket, 'needs_zane');
+  assert.equal(s.review_bucket, 'needs_owner');
 });

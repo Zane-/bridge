@@ -100,6 +100,12 @@ pub fn api_router() -> Router<AppState> {
             "/api/agents",
             get(workspace::list_agents).post(workspace::register_agent),
         )
+        .route(
+            "/api/agents/{id}/avatar",
+            get(workspace::get_agent_avatar)
+                .put(workspace::set_agent_avatar)
+                .layer(DefaultBodyLimit::max(MAX_PROFILE_AVATAR_BODY_BYTES)),
+        )
         // Admin token management
         .route(
             "/api/tokens",

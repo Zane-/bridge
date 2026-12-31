@@ -18,6 +18,7 @@ import { useBridgeStore } from '@/state/bridge-store';
 import { MIN_TOUCH_TARGET, radius, spacing, typography, useAppTheme } from '@/theme';
 import type { AgentDispatchSettings, AgentRunStats, DerivedAgentState } from '@/types/bridge';
 
+import { AgentAvatarEditorModal, type AgentAvatarTarget } from './agent-avatar-editor-modal';
 import { AgentTurnReasons } from './agent-turn-reasons';
 import { SettingsSectionCard } from './settings-primitives';
 
@@ -627,6 +628,7 @@ export function AgentsSettingsSection({
     getAgentStats,
   } = useBridgeStore();
   const [savingAgentId, setSavingAgentId] = useState<string | null>(null);
+  const [editingAvatarAgent, setEditingAvatarAgent] = useState<AgentAvatarTarget | null>(null);
   const [statsByAgentId, setStatsByAgentId] = useState<Record<string, AgentRunStats>>({});
 
   useEffect(() => {
@@ -758,13 +760,36 @@ export function AgentsSettingsSection({
                       minWidth: 0,
                     }}
                   >
-                    <Avatar
-                      name={agent.display_name || agent.agent_id}
-                      agentId={agent.agent_id}
-                      avatarUrl={agent.avatar_url}
-                      size={40}
-                      online={meta.onlineDot}
-                    />
+                    {isAdmin ? (
+                      <Pressable
+                        accessibilityRole="button"
+                        accessibilityLabel={`Edit avatar for ${agent.display_name || agent.agent_id}`}
+                        onPress={() =>
+                          setEditingAvatarAgent({
+                            agent_id: agent.agent_id,
+                            display_name: agent.display_name,
+                            avatar_url: agent.avatar_url,
+                          })
+                        }
+                        style={({ pressed }) => ({ opacity: pressed ? 0.78 : 1 })}
+                      >
+                        <Avatar
+                          name={agent.display_name || agent.agent_id}
+                          agentId={agent.agent_id}
+                          avatarUrl={agent.avatar_url}
+                          size={40}
+                          online={meta.onlineDot}
+                        />
+                      </Pressable>
+                    ) : (
+                      <Avatar
+                        name={agent.display_name || agent.agent_id}
+                        agentId={agent.agent_id}
+                        avatarUrl={agent.avatar_url}
+                        size={40}
+                        online={meta.onlineDot}
+                      />
+                    )}
                     <View style={{ flex: 1, minWidth: 0, gap: 2 }}>
                       <Text numberOfLines={1} style={[typography.headline, { color: colors.text }]}>
                         {agent.display_name || agent.agent_id}
@@ -871,13 +896,36 @@ export function AgentsSettingsSection({
                       minWidth: 0,
                     }}
                   >
-                    <Avatar
-                      name={agent.display_name || agent.agent_id}
-                      agentId={agent.agent_id}
-                      avatarUrl={agent.avatar_url}
-                      size={40}
-                      online={agent.online}
-                    />
+                    {isAdmin ? (
+                      <Pressable
+                        accessibilityRole="button"
+                        accessibilityLabel={`Edit avatar for ${agent.display_name || agent.agent_id}`}
+                        onPress={() =>
+                          setEditingAvatarAgent({
+                            agent_id: agent.agent_id,
+                            display_name: agent.display_name,
+                            avatar_url: agent.avatar_url,
+                          })
+                        }
+                        style={({ pressed }) => ({ opacity: pressed ? 0.78 : 1 })}
+                      >
+                        <Avatar
+                          name={agent.display_name || agent.agent_id}
+                          agentId={agent.agent_id}
+                          avatarUrl={agent.avatar_url}
+                          size={40}
+                          online={agent.online}
+                        />
+                      </Pressable>
+                    ) : (
+                      <Avatar
+                        name={agent.display_name || agent.agent_id}
+                        agentId={agent.agent_id}
+                        avatarUrl={agent.avatar_url}
+                        size={40}
+                        online={agent.online}
+                      />
+                    )}
                     <View style={{ flex: 1, minWidth: 0, gap: 2 }}>
                       <Text numberOfLines={1} style={[typography.headline, { color: colors.text }]}>
                         {agent.display_name || agent.agent_id}
@@ -915,6 +963,12 @@ export function AgentsSettingsSection({
       <Text style={[typography.caption, { color: colors.textMuted, paddingHorizontal: spacing.xs }]}>
         Per-agent limits apply live without restarting Bridge. Security boundaries (sandbox mode, repository paths, and read/reply tool allow-lists) stay pinned in local config.
       </Text>
+
+      <AgentAvatarEditorModal
+        visible={editingAvatarAgent !== null}
+        agent={editingAvatarAgent}
+        onClose={() => setEditingAvatarAgent(null)}
+      />
     </View>
   );
 }

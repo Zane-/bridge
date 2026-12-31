@@ -48,6 +48,8 @@ pub const ROUTE_ACCESS: &[(Method, &str, MemberAccess)] = &[
     (Method::PATCH, "/api/projects/{slug}/report-settings", OwnerOnly),
     (Method::GET, "/api/agents", MemberProjects(Viewer)),
     (Method::POST, "/api/agents", OwnData),
+    (Method::GET, "/api/agents/{id}/avatar", MemberProjects(Viewer)),
+    (Method::PUT, "/api/agents/{id}/avatar", OwnerOnly),
     (Method::GET, "/api/agents/{id}/stats", OwnerOnly),
     (Method::GET, "/api/tokens", OwnerOnly),
     (Method::POST, "/api/tokens", OwnerOnly),

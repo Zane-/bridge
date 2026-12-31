@@ -47,7 +47,7 @@ pub enum DerivedAgentState {
 /// Complete event-backed telemetry snapshot for one agent.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AgentTelemetry {
-    /// Agent handle (e.g. `"neon-mac"`, `"opus-mac"`).
+    /// Agent handle (e.g. `"gemini-dev"`, `"claude-dev"`).
     pub agent_id: String,
     /// Human-friendly display name.
     pub display_name: String,
@@ -70,7 +70,7 @@ pub struct AgentTelemetry {
     pub last_event_at: Option<String>,
     /// Non-negative elapsed seconds since `last_event_at` at `computed_at`.
     pub last_event_age_secs: Option<i64>,
-    /// Active working scope label when typing or running (e.g. `"penny/#reviews"`).
+    /// Active working scope label when typing or running (e.g. `"orbit/#reviews"`).
     pub active_scope: Option<String>,
     /// Number of non-expired item claims currently held by this agent.
     pub claimed_items: usize,
@@ -181,21 +181,18 @@ fn non_empty_opt(raw: &str) -> Option<String> {
     (!trimmed.is_empty()).then(|| trimmed.to_string())
 }
 
-/// Review-summary slot (`neon` / `tuppence`) for an agent, using the shared model-family rules
+/// Review-summary slot (`gemini` / `claude`) for an agent, using the shared model-family rules
 /// first and the handle only as a display hint when the model is unknown.
 fn agent_family_slot(model: &str, agent_id: &str) -> Option<&'static str> {
     let slot_for = |family: ModelFamily| match family {
-        ModelFamily::Google => Some("neon"),
-        ModelFamily::Anthropic => Some("tuppence"),
+        ModelFamily::Google => Some("gemini"),
+        ModelFamily::Anthropic => Some("claude"),
         ModelFamily::OpenAi => None,
     };
     if let Some(family) = known_model_family(model) {
         return slot_for(family);
     }
     let handle = agent_id.trim().to_ascii_lowercase();
-    if handle.contains("neon") {
-        return Some("neon");
-    }
     known_model_family(&handle).and_then(slot_for)
 }
 
@@ -248,10 +245,10 @@ fn count_pending_reviews_for_agent(
             if !is_item_ready_for_agent_review(agent, item, summary, project_slug) {
                 return false;
             }
-            let mark = if slot == "neon" {
-                &summary.review_marks.neon
+            let mark = if slot == "gemini" {
+                &summary.review_marks.gemini
             } else {
-                &summary.review_marks.tuppence
+                &summary.review_marks.claude
             };
             matches!(mark.state, MarkState::Waiting | MarkState::Stale)
         })

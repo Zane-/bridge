@@ -249,6 +249,62 @@ pub(crate) async fn handle_project_icon_set(state: &McpState, raw: Value) -> Bri
     serde_json::to_value(project).map_err(|err| BridgeError::Storage(err.to_string()))
 }
 
+#[derive(Debug, Deserialize)]
+struct AgentAvatarSetArgs {
+    #[serde(default)]
+    agent_id: Option<String>,
+    #[serde(default)]
+    avatar_base64: Option<String>,
+    #[serde(default)]
+    attachment_id: Option<String>,
+    #[serde(default)]
+    remove: Option<bool>,
+}
+
+pub(crate) async fn handle_agent_avatar_set(
+    state: &McpState,
+    caller: &McpCaller,
+    raw: Value,
+) -> BridgeResult<Value> {
+    if caller.member.is_some() || caller.call.is_some() || caller.held_to.is_some() {
+        return Err(BridgeError::Forbidden);
+    }
+    let args: AgentAvatarSetArgs = parse_args(raw)?;
+    let agent_id = resolve_self_actor(args.agent_id, caller, "agent_id")?;
+    let avatar_bytes = if args.remove == Some(true) {
+        None
+    } else if let Some(raw_b64) = args
+        .avatar_base64
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        Some(crate::tools::attachments::decode_base64(
+            raw_b64,
+            bridge_core::MAX_AGENT_AVATAR_BYTES,
+        )?)
+    } else if let Some(att_raw) = args
+        .attachment_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        let att_id = crate::tools::attachments::normalize_attachment_id(att_raw);
+        let stored = state.store.get_attachment(att_id).await?;
+        Some(stored.data)
+    } else {
+        return Err(BridgeError::InvalidInput(
+            "provide avatar_base64, attachment_id, or remove=true".to_string(),
+        ));
+    };
+
+    let presence = state
+        .store
+        .set_agent_avatar(&agent_id, avatar_bytes)
+        .await?;
+    serde_json::to_value(presence).map_err(|err| BridgeError::Storage(err.to_string()))
+}
+
 /// Checks who may set `project.repo` and returns the value to store (`None` keeps the current one).
 ///
 /// The hub reads and merges PRs in that repo with its own GitHub credentials, so only admins may

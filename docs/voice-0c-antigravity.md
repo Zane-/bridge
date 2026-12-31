@@ -54,7 +54,7 @@ Use **Option D (`agy acp --gemini-dir <tmp> --include-default-customizations=fal
 
 ### 3.3 Latency, Cancel, Resume & Token Usage
 
-| Metric | Option A: `agy` `stream-json` (default agent, ad hoc probe) | Option B: `agy` `--resume` (zane's run, `#2405`) | Option D: `agy acp --with-canary-mcp` (committed harness, exit `0`) |
+| Metric | Option A: `agy` `stream-json` (default agent, ad hoc probe) | Option B: `agy` `--resume` (baseline host run) | Option D: `agy acp --with-canary-mcp` (committed harness, exit `0`) |
 | --- | --- | --- | --- |
 | Cold TTFT (ms) | `15,451.0` (`total 15,610.9`) | `11,202.8` (`total 11,636.2`) | **`2,140.8`** (`total 2,193.0`, `"ACP ready."`) |
 | Warm turn TTFT (ms) | `6,305.1` (turn 2), `4,502.9` (turn 3) | `null` (`total 7,555.5`) | **`2,294.3`** (`total 2,445.1`, `"Two."`) |
@@ -62,7 +62,7 @@ Use **Option D (`agy acp --gemini-dir <tmp> --include-default-customizations=fal
 | Mid-gen cancel latency (ms) | `125.9` (`SIGINT`, `sigint_exit:1`, trailing `status:"ERROR", error:"interrupted"`) | *skipped* | **`4.1`** (`session/cancel`, `stopReason: "cancelled"`, `30.6 s` pre-delta due to `4,186` `thoughtTokens`) |
 | Turn after cancel | `--conversation <id>` resumed cleanly: `6,836.5 ms` TTFT / `7,143.9 ms` total, `"resumed ok"` | *skipped* | Same live process: **`4,544.4 ms` TTFT / `4,551.3 ms` total**, `"Resumed ok."` |
 
-*(Context: Claude Code in zane's run `#2405` hit `566 ms` median warm TTFT and `13.4 ms` interrupt. Default `agy` model thinking tokens add ~2–4 s on short turns and hit `4,186` `thoughtTokens` / `30.6 s` pre-delta delay on the long Rust essay. `agy acp` has no `--model` CLI flag, so this harness rejects `--model` in `--mode acp`; call sessions select the model over ACP instead, see 3.5.)*
+*(Context: Claude Code in the baseline host run hit `566 ms` median warm TTFT and `13.4 ms` interrupt. Default `agy` model thinking tokens add ~2–4 s on short turns and hit `4,186` `thoughtTokens` / `30.6 s` pre-delta delay on the long Rust essay. `agy acp` has no `--model` CLI flag, so this harness rejects `--model` in `--mode acp`; call sessions select the model over ACP instead, see 3.5.)*
 
 ### 3.4 Exact Isolation Probe Results
 

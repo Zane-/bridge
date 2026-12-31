@@ -326,15 +326,15 @@ async fn github_sync_imports_cross_reviews_for_review_summary_and_marks_merged_p
 
     let sum1518 = &boot1["review_summaries"][&id1518];
     // An approval synced from GitHub does not count, so the PR still waits for a review in Bridge.
-    assert_eq!(sum1518["review_status"], "Waiting for Neon");
+    assert_eq!(sum1518["review_status"], "Waiting for Gemini");
     assert_eq!(sum1518["merge_gate_passed"], false);
-    assert_eq!(sum1518["review_marks"]["neon"]["label"], "Waiting");
-    assert_eq!(sum1518["review_marks"]["neon"]["stale"], false);
+    assert_eq!(sum1518["review_marks"]["gemini"]["label"], "Waiting");
+    assert_eq!(sum1518["review_marks"]["gemini"]["stale"], false);
 
     let sum1524 = &boot1["review_summaries"][&id1524];
     assert_eq!(sum1524["review_status"], "New head, review again");
-    assert_eq!(sum1524["review_marks"]["tuppence"]["label"], "Old head");
-    assert_eq!(sum1524["review_marks"]["tuppence"]["stale"], true);
+    assert_eq!(sum1524["review_marks"]["claude"]["label"], "Old head");
+    assert_eq!(sum1524["review_marks"]["claude"]["stale"], true);
 
     // Second sync detects #1518 merged -> status transitions to `merged`, synced count reflects it.
     let s2 = srv

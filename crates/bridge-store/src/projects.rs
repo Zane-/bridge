@@ -2,9 +2,9 @@
 
 use bridge_core::{
     AgentPresence, BridgeError, BridgeResult, DEFAULT_AGENT_ONLINE_TTL_SECS,
-    MAX_PROJECT_ICON_BYTES, Project, RegisterAgent, StoredProjectIcon, UpsertProject,
-    format_timestamp, now_rfc3339, now_utc, parse_timestamp, validate_discord_webhook_url,
-    validate_http_url,
+    MAX_AGENT_AVATAR_BYTES, MAX_PROJECT_ICON_BYTES, Project, RegisterAgent, StoredAgentAvatar,
+    StoredProjectIcon, UpsertProject, format_timestamp, now_rfc3339, now_utc, parse_timestamp,
+    validate_discord_webhook_url, validate_http_url,
 };
 use jiff::{SignedDuration, Timestamp};
 use rusqlite::{Connection, OptionalExtension, Row, TransactionBehavior, params};
@@ -26,8 +26,17 @@ fn format_project_icon_url(slug: &str, version: Option<&str>) -> Option<String> 
     Some(format!("/api/projects/{slug}/icon?v={ver}"))
 }
 
+fn format_agent_avatar_url(agent_id: &str, version: Option<&str>) -> Option<String> {
+    let ver = version?.trim();
+    if ver.is_empty() {
+        return None;
+    }
+    Some(format!("/api/agents/{agent_id}/avatar?v={ver}"))
+}
+
 const AGENT_SELECT: &str = "
-    SELECT agent_id, display_name, model, environment, capabilities_json, avatar_url, last_seen_at
+    SELECT agent_id, display_name, model, environment, capabilities_json,
+           avatar_url, last_seen_at, avatar_version
     FROM agents
 ";
 
@@ -393,23 +402,29 @@ pub(crate) fn get_project(conn: &Connection, slug: &str) -> BridgeResult<Option<
 }
 
 fn row_to_agent(row: &Row<'_>, online_cutoff: Timestamp) -> BridgeResult<AgentPresence> {
+    let agent_id: String = row
+        .get(0)
+        .map_err(|err| map_sqlite_err("read agent.agent_id", &err))?;
     let caps_raw: String = row
         .get(4)
         .map_err(|err| map_sqlite_err("read agent.capabilities_json", &err))?;
     let capabilities = decode_json("agent.capabilities", &caps_raw)?;
-    let avatar_url: Option<String> = row
+    let external_avatar_url: Option<String> = row
         .get(5)
         .map_err(|err| map_sqlite_err("read agent.avatar_url", &err))?;
     let last_seen_at: String = row
         .get(6)
         .map_err(|err| map_sqlite_err("read agent.last_seen_at", &err))?;
+    let avatar_version: Option<String> = row
+        .get(7)
+        .map_err(|err| map_sqlite_err("read agent.avatar_version", &err))?;
+    let avatar_url =
+        format_agent_avatar_url(&agent_id, avatar_version.as_deref()).or(external_avatar_url);
     let last_seen_ts = parse_timestamp(&last_seen_at)
         .map_err(|err| storage_err("parse stored agent.last_seen_at", err))?;
 
     Ok(AgentPresence {
-        agent_id: row
-            .get(0)
-            .map_err(|err| map_sqlite_err("read agent.agent_id", &err))?,
+        agent_id,
         display_name: row
             .get(1)
             .map_err(|err| map_sqlite_err("read agent.display_name", &err))?,
@@ -427,6 +442,9 @@ fn row_to_agent(row: &Row<'_>, online_cutoff: Timestamp) -> BridgeResult<AgentPr
 }
 
 /// Registers or refreshes an agent's presence record.
+///
+/// Preserves any hub-stored raster avatar (`avatar_version`) across heartbeats and re-registrations;
+/// use [`set_agent_avatar`] to replace or clear hub-stored avatars.
 pub(crate) fn register_agent(
     conn: &mut Connection,
     input: RegisterAgent,
@@ -448,16 +466,17 @@ pub(crate) fn register_agent(
         .transaction_with_behavior(TransactionBehavior::Immediate)
         .map_err(|err| map_sqlite_err("begin register_agent tx", &err))?;
 
-    let existing_avatar: Option<String> = tx
+    let existing: Option<(Option<String>, Option<String>)> = tx
         .query_row(
-            "SELECT avatar_url FROM agents WHERE agent_id = ?1",
+            "SELECT avatar_url, avatar_version FROM agents WHERE agent_id = ?1",
             params![&agent_id],
-            |row| row.get(0),
+            |row| Ok((row.get(0)?, row.get(1)?)),
         )
         .optional()
-        .map_err(|err| map_sqlite_err("query existing agent avatar_url", &err))?
-        .flatten();
-    let avatar_url = normalize_optional_http_url("avatar_url", input.avatar_url, existing_avatar)?;
+        .map_err(|err| map_sqlite_err("query existing agent avatar", &err))?;
+    let (existing_avatar, existing_avatar_version) = existing.unwrap_or((None, None));
+    let external_avatar_url =
+        normalize_optional_http_url("avatar_url", input.avatar_url, existing_avatar)?;
 
     tx.execute(
         "INSERT INTO agents (agent_id, display_name, model, environment, capabilities_json, avatar_url, last_seen_at)
@@ -475,7 +494,7 @@ pub(crate) fn register_agent(
             input.model,
             input.environment,
             capabilities_json,
-            avatar_url,
+            external_avatar_url,
             last_seen_at,
         ],
     )
@@ -483,6 +502,9 @@ pub(crate) fn register_agent(
 
     tx.commit()
         .map_err(|err| map_sqlite_err("commit register_agent tx", &err))?;
+
+    let avatar_url = format_agent_avatar_url(&agent_id, existing_avatar_version.as_deref())
+        .or(external_avatar_url);
 
     Ok(AgentPresence {
         agent_id,
@@ -494,6 +516,111 @@ pub(crate) fn register_agent(
         last_seen_at,
         online: true,
     })
+}
+
+/// Fetches raw raster avatar bytes for a registered agent, if stored locally on the hub.
+pub(crate) fn get_agent_avatar(
+    conn: &Connection,
+    agent_id: &str,
+) -> BridgeResult<Option<StoredAgentAvatar>> {
+    let agent_id = require_non_empty("agent_id", agent_id)?;
+    conn.query_row(
+        "SELECT agent_id, avatar_content_type, avatar_data, last_seen_at
+         FROM agents
+         WHERE LOWER(agent_id) = LOWER(?1)
+           AND avatar_data IS NOT NULL
+           AND avatar_content_type IS NOT NULL
+         ORDER BY CASE WHEN agent_id = ?1 THEN 0 ELSE 1 END, agent_id ASC
+         LIMIT 1",
+        params![agent_id],
+        |row| {
+            Ok(StoredAgentAvatar {
+                agent_id: row.get(0)?,
+                content_type: row.get(1)?,
+                data: row.get(2)?,
+                updated_at: row.get(3)?,
+            })
+        },
+    )
+    .optional()
+    .map_err(|err| map_sqlite_err("query agent avatar", &err))
+}
+
+/// Sets (`Some(bytes)`) or clears (`None`) the hub-stored raster avatar for a registered agent.
+pub(crate) fn set_agent_avatar(
+    conn: &mut Connection,
+    agent_id: &str,
+    avatar: Option<Vec<u8>>,
+) -> BridgeResult<AgentPresence> {
+    let agent_id = require_non_empty("agent_id", agent_id)?.to_string();
+    let validated = match avatar {
+        Some(bytes) => {
+            if bytes.is_empty() {
+                return Err(BridgeError::InvalidInput(
+                    "agent avatar image must not be empty".to_string(),
+                ));
+            }
+            if bytes.len() > MAX_AGENT_AVATAR_BYTES {
+                return Err(BridgeError::InvalidInput(format!(
+                    "agent avatar exceeds maximum size of {MAX_AGENT_AVATAR_BYTES} bytes"
+                )));
+            }
+            let mime = crate::profiles::detect_safe_image_mime(&bytes).ok_or_else(|| {
+                BridgeError::InvalidInput(
+                    "agent avatar must be a PNG, JPEG, WebP, or GIF image".to_string(),
+                )
+            })?;
+            Some((mime.to_string(), bytes, Uuid::new_v4().to_string()))
+        }
+        None => None,
+    };
+
+    let tx = conn
+        .transaction_with_behavior(TransactionBehavior::Immediate)
+        .map_err(|err| map_sqlite_err("begin set_agent_avatar tx", &err))?;
+
+    let canonical_id: Option<String> = tx
+        .query_row(
+            "SELECT agent_id FROM agents
+             WHERE LOWER(agent_id) = LOWER(?1)
+             ORDER BY CASE WHEN agent_id = ?1 THEN 0 ELSE 1 END, agent_id ASC
+             LIMIT 1",
+            params![&agent_id],
+            |row| row.get(0),
+        )
+        .optional()
+        .map_err(|err| map_sqlite_err("lookup agent for avatar update", &err))?;
+
+    let Some(canonical_id) = canonical_id else {
+        return Err(BridgeError::NotFound(format!("agent '{agent_id}'")));
+    };
+
+    match validated {
+        Some((mime, bytes, ver)) => {
+            tx.execute(
+                "UPDATE agents
+                 SET avatar_content_type = ?1, avatar_data = ?2, avatar_version = ?3, avatar_url = NULL
+                 WHERE agent_id = ?4",
+                params![mime, bytes, ver, canonical_id],
+            )
+            .map_err(|err| map_sqlite_err("set agent avatar", &err))?;
+        }
+        None => {
+            tx.execute(
+                "UPDATE agents
+                 SET avatar_content_type = NULL, avatar_data = NULL, avatar_version = NULL, avatar_url = NULL
+                 WHERE agent_id = ?1",
+                params![canonical_id],
+            )
+            .map_err(|err| map_sqlite_err("clear agent avatar", &err))?;
+        }
+    }
+
+    let updated = get_agent(&tx, &canonical_id)?
+        .ok_or_else(|| BridgeError::NotFound(format!("agent '{canonical_id}'")))?;
+    tx.commit()
+        .map_err(|err| map_sqlite_err("commit set_agent_avatar tx", &err))?;
+    Ok(updated)
 }
 
 /// Outcome of [`touch_agent`], carrying the refreshed presence and whether the agent

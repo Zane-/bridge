@@ -9,7 +9,7 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use async_trait::async_trait;
 use bridge_core::{
     AcquireLock, ActingSession, ActiveWaiter, AgentActivity, AgentDispatchSettings, AgentPresence,
-    AgentRunStats, ApplyTaskExport, ApprovalFilter, ApprovalRequest, AttachmentMeta,
+    AgentRunStats, ApplyTaskExport, ApprovalFilter, ApprovalKind, ApprovalRequest, AttachmentMeta,
     AttachmentStorageUsage, BridgeError, BridgeResult, BridgeStore, Call, CallLine, CallProposal,
     ChatSearchHit, ChatSearchQuery, ClaimDispatch, ClaimDispatchOutcome, ClaimItem, CloseHandout,
     CompleteDispatchRun, CreateApproval, CreateAttachment, CreateInvite, CreateItem,
@@ -2178,6 +2178,15 @@ impl BridgeStore for SqliteStore {
 
     async fn list_approvals(&self, filter: ApprovalFilter) -> BridgeResult<Vec<ApprovalRequest>> {
         self.with_conn(move |conn| approvals::list_approvals(conn, &filter))
+            .await
+    }
+
+    async fn list_approvals_with_kind(
+        &self,
+        filter: ApprovalFilter,
+        kind: Option<ApprovalKind>,
+    ) -> BridgeResult<Vec<ApprovalRequest>> {
+        self.with_conn(move |conn| approvals::list_approvals_with_kind(conn, &filter, kind))
             .await
     }
 

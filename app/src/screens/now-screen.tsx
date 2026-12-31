@@ -12,9 +12,11 @@ import { ApprovalCard } from '@/components/approval-card';
 import { Avatar } from '@/components/avatar';
 import { Badge, type BadgeTone } from '@/components/badge';
 import {
+  BridgeFilterActiveTags,
   BridgeFilterDropdown,
   type BridgeFilterSection,
 } from '@/components/bridge-filter-dropdown';
+import { BridgeLoader } from '@/components/bridge-loader';
 import { BridgeRefreshScrollView } from '@/components/bridge-refresh-scroll-view';
 import { BuildPoolCard } from '@/components/build-pool-card';
 import { ConflictRadarCard } from '@/components/conflict-radar-card';
@@ -34,11 +36,26 @@ import {
   PRIORITY_ORDER,
   shortSha,
 } from '@/lib/format';
+import {
+  buildProjectApprovalsFingerprint,
+  DEFAULT_NEEDS_YOU_KIND,
+  DEFAULT_NEEDS_YOU_STATUS,
+  emptyNeedsYouFilterMessage,
+  filterNeedsYouView,
+  isNeedsYouFilterActive,
+  NEEDS_YOU_HISTORY_LIMIT,
+  NEEDS_YOU_KIND_OPTIONS,
+  NEEDS_YOU_STATUS_OPTIONS,
+  needsYouStatusIncludesResolved,
+  type NeedsYouKindFilter,
+  type NeedsYouStatusFilter,
+} from '@/lib/needs-you-filters';
 import { findSubagentForScope, resolveAgentDisplayName } from '@/lib/run-lifecycle';
 import { useBridgeStore } from '@/state/bridge-store';
 import { DESKTOP_BREAKPOINT, MIN_TOUCH_TARGET, radius, spacing, typography, useAppTheme } from '@/theme';
 import type {
   AgentTelemetry,
+  ApprovalRequest,
   DerivedAgentState,
   DispatchRun,
   SessionRoute,
@@ -133,6 +150,7 @@ export function NowScreen() {
   const isDesktop = width >= DESKTOP_BREAKPOINT;
   const router = useRouter();
   const {
+    api,
     agents,
     humanMembersById,
     approvals,
@@ -157,6 +175,7 @@ export function NowScreen() {
     lastSyncedAt,
     refreshAll,
     activeProject,
+    activeProjectSlug,
     bridges,
     copyText,
     showToast,
@@ -164,11 +183,126 @@ export function NowScreen() {
 
   const [activeTab, setActiveTab] = useState<ActivityTab>('sessions');
   const [sessionFilters, setSessionFilters] = useState<string[]>(['all']);
+  const [needsYouStatus, setNeedsYouStatus] =
+    useState<NeedsYouStatusFilter>(DEFAULT_NEEDS_YOU_STATUS);
+  const [needsYouKind, setNeedsYouKind] = useState<NeedsYouKindFilter>(DEFAULT_NEEDS_YOU_KIND);
+  const [historyApprovals, setHistoryApprovals] = useState<ApprovalRequest[]>([]);
+  const [historyLoadedProject, setHistoryLoadedProject] = useState<string | null>(null);
+  const [historyLoading, setHistoryLoading] = useState(false);
+  const [historyError, setHistoryError] = useState<string | null>(null);
   const [togglingPause, setTogglingPause] = useState(false);
   const [confirmingPause, setConfirmingPause] = useState(false);
   const [resettingRouteId, setResettingRouteId] = useState<string | null>(null);
   const settledProjectRef = useRef<string | null>(null);
   const userSelectedRef = useRef(false);
+
+  const effectiveProjectSlug = (activeProject?.slug || activeProjectSlug || '').trim();
+  const activeProjectSlugRef = useRef<string>(effectiveProjectSlug);
+  const historyReqSeqRef = useRef<number>(0);
+  const historyAbortRef = useRef<AbortController | null>(null);
+  const historyLoadedProjectRef = useRef<string | null>(null);
+  const statusNeedsHistory = needsYouStatusIncludesResolved(needsYouStatus);
+
+  const fetchHistoryApprovals = useCallback(
+    async (slug: string, opts?: { silent?: boolean }) => {
+      const trimmed = slug.trim();
+      if (!trimmed) {
+        historyReqSeqRef.current += 1;
+        historyAbortRef.current?.abort();
+        historyAbortRef.current = null;
+        historyLoadedProjectRef.current = null;
+        setHistoryApprovals([]);
+        setHistoryLoadedProject(null);
+        setHistoryLoading(false);
+        setHistoryError(null);
+        return;
+      }
+      const seq = ++historyReqSeqRef.current;
+      historyAbortRef.current?.abort();
+      const controller = typeof AbortController !== 'undefined' ? new AbortController() : null;
+      historyAbortRef.current = controller;
+      if (!opts?.silent) {
+        setHistoryLoading(true);
+      }
+      setHistoryError(null);
+      try {
+        const fetched = await api.listApprovals({
+          project_slug: trimmed,
+          limit: NEEDS_YOU_HISTORY_LIMIT,
+          signal: controller?.signal,
+        });
+        if (seq !== historyReqSeqRef.current || activeProjectSlugRef.current !== trimmed) {
+          return;
+        }
+        const scoped = Array.isArray(fetched)
+          ? fetched.filter((a) => a.project_slug === trimmed)
+          : [];
+        historyLoadedProjectRef.current = trimmed;
+        setHistoryApprovals(scoped);
+        setHistoryLoadedProject(trimmed);
+      } catch (err) {
+        if (seq !== historyReqSeqRef.current || activeProjectSlugRef.current !== trimmed) {
+          return;
+        }
+        if (err instanceof Error && err.name === 'AbortError') {
+          return;
+        }
+        setHistoryError(err instanceof Error ? err.message : 'Failed to load recent decisions');
+      } finally {
+        if (seq === historyReqSeqRef.current && activeProjectSlugRef.current === trimmed) {
+          setHistoryLoading(false);
+        }
+      }
+    },
+    [api],
+  );
+
+  // Guard project switches: cancel stale in-flight history fetches and reset history state cleanly.
+  useEffect(() => {
+    activeProjectSlugRef.current = effectiveProjectSlug;
+    historyReqSeqRef.current += 1;
+    historyAbortRef.current?.abort();
+    historyAbortRef.current = null;
+    historyLoadedProjectRef.current = null;
+    setHistoryApprovals([]);
+    setHistoryLoadedProject(null);
+    setHistoryLoading(false);
+    setHistoryError(null);
+  }, [effectiveProjectSlug]);
+
+  useEffect(() => {
+    return () => {
+      historyReqSeqRef.current += 1;
+      historyAbortRef.current?.abort();
+      historyAbortRef.current = null;
+    };
+  }, []);
+
+  const projectApprovalsFingerprint = useMemo(
+    () => buildProjectApprovalsFingerprint(approvals, effectiveProjectSlug),
+    [approvals, effectiveProjectSlug],
+  );
+
+  // Fetch project-scoped approval history whenever a non-pending status filter is active,
+  // and refresh automatically when store approvals update (e.g., right after answering a card).
+  useEffect(() => {
+    if (!statusNeedsHistory) {
+      historyReqSeqRef.current += 1;
+      historyAbortRef.current?.abort();
+      historyAbortRef.current = null;
+      setHistoryLoading(false);
+      setHistoryError(null);
+      return;
+    }
+    if (!effectiveProjectSlug) return;
+    const silent = historyLoadedProjectRef.current === effectiveProjectSlug;
+    void fetchHistoryApprovals(effectiveProjectSlug, { silent });
+  }, [
+    effectiveProjectSlug,
+    fetchHistoryApprovals,
+    projectApprovalsFingerprint,
+    statusNeedsHistory,
+  ]);
 
   useEffect(() => {
     void listRuns({
@@ -190,13 +324,26 @@ export function NowScreen() {
   }, [activeProject?.slug, refreshAgentTelemetry, refreshBuildLeases, refreshSubagents]);
 
   const handleRefresh = useCallback(async () => {
-    await Promise.all([
+    const tasks: Promise<unknown>[] = [
       refreshAll(),
       listRuns({ project: activeProject?.slug, limit: 40 }).catch(() => {}),
       refreshBuildLeases(),
       refreshSubagents({ project: activeProject?.slug }),
-    ]);
-  }, [activeProject?.slug, listRuns, refreshAll, refreshBuildLeases, refreshSubagents]);
+    ];
+    if (statusNeedsHistory && effectiveProjectSlug) {
+      tasks.push(fetchHistoryApprovals(effectiveProjectSlug, { silent: true }));
+    }
+    await Promise.all(tasks);
+  }, [
+    activeProject?.slug,
+    effectiveProjectSlug,
+    fetchHistoryApprovals,
+    listRuns,
+    refreshAll,
+    refreshBuildLeases,
+    refreshSubagents,
+    statusNeedsHistory,
+  ]);
 
   const projectSessions = useMemo(() => {
     return activeRuns.filter(
@@ -300,8 +447,96 @@ export function NowScreen() {
     );
   }, [activeProject?.slug, sessionRoutes]);
 
-  const totalNeedsYou =
-    totalPendingApprovals + needsYouItems.length + needsInputRoutes.length;
+  const filteredNeedsYou = useMemo(
+    () =>
+      filterNeedsYouView({
+        projectSlug: effectiveProjectSlug || null,
+        status: needsYouStatus,
+        kind: needsYouKind,
+        pendingApprovals,
+        historyApprovals,
+        storeApprovals: approvals,
+        needsYouItems,
+        needsInputRoutes,
+      }),
+    [
+      approvals,
+      effectiveProjectSlug,
+      historyApprovals,
+      needsInputRoutes,
+      needsYouItems,
+      needsYouKind,
+      needsYouStatus,
+      pendingApprovals,
+    ],
+  );
+
+  // CRITICAL: Tab badge & hero pending count remain strictly pending items only.
+  const totalNeedsYou = filteredNeedsYou.pendingBadgeCount;
+  const isNeedsYouFiltered = isNeedsYouFilterActive(needsYouStatus, needsYouKind);
+  const historyLoadedForCurrentProject =
+    Boolean(effectiveProjectSlug) && historyLoadedProject === effectiveProjectSlug;
+
+  const handleResetNeedsYouFilters = useCallback(() => {
+    setNeedsYouStatus(DEFAULT_NEEDS_YOU_STATUS);
+    setNeedsYouKind(DEFAULT_NEEDS_YOU_KIND);
+  }, []);
+
+  const needsYouFilterSections = useMemo<BridgeFilterSection[]>(
+    () => [
+      {
+        id: 'status',
+        label: 'Status',
+        multi: false,
+        selected: [needsYouStatus],
+        defaultValue: [DEFAULT_NEEDS_YOU_STATUS],
+        onChange: (next) =>
+          setNeedsYouStatus((next[0] as NeedsYouStatusFilter) ?? DEFAULT_NEEDS_YOU_STATUS),
+        options: NEEDS_YOU_STATUS_OPTIONS.map((opt) => ({
+          id: opt.id,
+          label: opt.label,
+          icon: opt.icon,
+          tone: opt.tone,
+          count:
+            opt.id === 'pending' || historyLoadedForCurrentProject
+              ? filteredNeedsYou.statusCounts[opt.id]
+              : undefined,
+        })),
+      },
+      {
+        id: 'kind',
+        label: 'Kind',
+        multi: false,
+        selected: [needsYouKind],
+        defaultValue: [DEFAULT_NEEDS_YOU_KIND],
+        onChange: (next) =>
+          setNeedsYouKind((next[0] as NeedsYouKindFilter) ?? DEFAULT_NEEDS_YOU_KIND),
+        options: NEEDS_YOU_KIND_OPTIONS.map((opt) => ({
+          id: opt.id,
+          label: opt.label,
+          icon: opt.icon,
+          tone: opt.tone,
+          count:
+            !statusNeedsHistory || historyLoadedForCurrentProject
+              ? filteredNeedsYou.kindCounts[opt.id]
+              : undefined,
+        })),
+      },
+    ],
+    [
+      filteredNeedsYou.kindCounts,
+      filteredNeedsYou.statusCounts,
+      historyLoadedForCurrentProject,
+      needsYouKind,
+      needsYouStatus,
+      statusNeedsHistory,
+    ],
+  );
+
+  const emptyNeedsYou = useMemo(
+    () => emptyNeedsYouFilterMessage(needsYouStatus, needsYouKind),
+    [needsYouKind, needsYouStatus],
+  );
 
   const projectScopeKey = activeProject?.slug ?? '__all__';
 
@@ -454,6 +689,55 @@ export function NowScreen() {
 
   const emptySession = emptySessionMessage(sessionFilters);
   const isDefaultSessionFilter = sessionFilters.length === 1 && sessionFilters[0] === 'all';
+
+  const activeStatusMeta = useMemo(
+    () =>
+      NEEDS_YOU_STATUS_OPTIONS.find((opt) => opt.id === needsYouStatus) ??
+      NEEDS_YOU_STATUS_OPTIONS[0]!,
+    [needsYouStatus],
+  );
+
+  const needsYouHeaderIcon: IconName =
+    needsYouStatus === 'pending'
+      ? totalNeedsYou > 0
+        ? 'alert'
+        : 'check-circle'
+      : activeStatusMeta.icon;
+
+  const needsYouHeaderColor =
+    needsYouStatus === 'pending'
+      ? totalNeedsYou > 0
+        ? colors.warning
+        : colors.success
+      : activeStatusMeta.tone === 'success'
+        ? colors.success
+        : activeStatusMeta.tone === 'danger'
+          ? colors.danger
+          : activeStatusMeta.tone === 'warning'
+            ? colors.warning
+            : activeStatusMeta.tone === 'accent'
+              ? colors.accent
+              : colors.textSecondary;
+
+  const needsYouViewTitle =
+    needsYouStatus === 'pending'
+      ? heroTitle
+      : needsYouStatus === 'all'
+        ? 'All Needs You'
+        : activeStatusMeta.label;
+
+  const needsYouViewSubtitle = !isNeedsYouFiltered
+    ? heroSubtitle
+    : statusNeedsHistory && historyLoading && !historyLoadedForCurrentProject
+      ? `Loading ${activeStatusMeta.label.toLowerCase()}${activeProject ? ` in ${activeProject.name}` : ''}…`
+      : needsYouStatus === 'pending'
+        ? `Showing ${filteredNeedsYou.visibleCount} of ${totalNeedsYou} pending${activeProject ? ` in ${activeProject.name}` : ''}.`
+        : `${filteredNeedsYou.visibleCount} ${filteredNeedsYou.visibleCount === 1 ? 'item' : 'items'}${activeProject ? ` in ${activeProject.name}` : ''} · ${totalNeedsYou} pending`;
+
+  const hasVisiblePendingCards =
+    filteredNeedsYou.pendingApprovals.length > 0 ||
+    filteredNeedsYou.needsYouItems.length > 0 ||
+    filteredNeedsYou.needsInputRoutes.length > 0;
 
   return (
     <View style={{ flex: 1, backgroundColor: colors.canvas }}>
@@ -625,34 +909,66 @@ export function NowScreen() {
 
         {activeTab === 'needs_you' ? (
           <>
-            {/* Hero Answer: Does anything need you? */}
+            {/* Hero Answer: Does anything need you? + Standardized Needs You Filter Dropdown */}
             <View
               style={{
                 backgroundColor: colors.surface,
                 borderRadius: radius.lg,
                 borderCurve: 'continuous',
                 borderWidth: 1,
-                borderColor: totalNeedsYou > 0 ? colors.warningBorder : colors.border,
+                borderColor:
+                  (needsYouStatus === 'pending' || needsYouStatus === 'all') && totalNeedsYou > 0
+                    ? colors.warningBorder
+                    : colors.border,
                 padding: spacing.xl,
                 gap: spacing.sm,
                 boxShadow: colors.shadowCard,
               }}
             >
-              <View style={{ flexDirection: 'row', alignItems: 'center', gap: spacing.sm }}>
-                <Icon
-                  name={totalNeedsYou > 0 ? 'alert' : 'check-circle'}
-                  size={22}
-                  color={totalNeedsYou > 0 ? colors.warning : colors.success}
+              <View
+                style={{
+                  flexDirection: 'row',
+                  alignItems: 'center',
+                  justifyContent: 'space-between',
+                  flexWrap: 'wrap',
+                  gap: spacing.sm,
+                }}
+              >
+                <View
+                  style={{
+                    flexDirection: 'row',
+                    alignItems: 'center',
+                    gap: spacing.sm,
+                    flex: 1,
+                    minWidth: 180,
+                  }}
+                >
+                  <Icon name={needsYouHeaderIcon} size={22} color={needsYouHeaderColor} />
+                  <Text style={[typography.hero, { color: colors.text, flexShrink: 1 }]}>
+                    {needsYouViewTitle}
+                  </Text>
+                </View>
+                <BridgeFilterDropdown
+                  sections={needsYouFilterSections}
+                  align="right"
+                  compact
+                  onResetAll={handleResetNeedsYouFilters}
                 />
-                <Text style={[typography.hero, { color: colors.text, flexShrink: 1 }]}>
-                  {heroTitle}
-                </Text>
               </View>
               <Text style={[typography.body, { color: colors.textSecondary }]}>
-                {heroSubtitle}
+                {needsYouViewSubtitle}
               </Text>
 
-              {totalNeedsYou === 0 ? (
+              {isNeedsYouFiltered ? (
+                <BridgeFilterActiveTags
+                  sections={needsYouFilterSections}
+                  onResetAll={handleResetNeedsYouFilters}
+                  clearAllLabel="Reset to Pending"
+                  showResetWhenSingle
+                />
+              ) : null}
+
+              {!isNeedsYouFiltered && totalNeedsYou === 0 ? (
                 <View style={{ flexDirection: 'row', flexWrap: 'wrap', gap: spacing.sm, marginTop: spacing.xs }}>
                   <Pressable
                     accessibilityRole="button"
@@ -680,17 +996,133 @@ export function NowScreen() {
                 </View>
               ) : null}
 
-              {pendingApprovals.length > 0 ? (
+              {statusNeedsHistory && historyLoading && filteredNeedsYou.visibleCount === 0 ? (
+                <View
+                  style={{
+                    marginTop: spacing.md,
+                    paddingVertical: spacing.xl,
+                    alignItems: 'center',
+                    gap: spacing.sm,
+                  }}
+                >
+                  <BridgeLoader size="sm" accessibilityLabel="Loading recent decisions" />
+                  <Text style={[typography.caption, { color: colors.textMuted }]}>
+                    Loading recent decisions…
+                  </Text>
+                </View>
+              ) : null}
+
+              {statusNeedsHistory && historyError && filteredNeedsYou.visibleCount === 0 ? (
+                <View
+                  style={{
+                    marginTop: spacing.md,
+                    backgroundColor: colors.dangerSoft,
+                    borderRadius: radius.md,
+                    borderCurve: 'continuous',
+                    borderWidth: 1,
+                    borderColor: colors.dangerBorder,
+                    padding: spacing.md,
+                    gap: spacing.sm,
+                  }}
+                >
+                  <Text style={[typography.subhead, { color: colors.danger, fontWeight: '600' }]}>
+                    {historyError}
+                  </Text>
+                  <View style={{ flexDirection: 'row', flexWrap: 'wrap', gap: spacing.sm }}>
+                    <Pressable
+                      accessibilityRole="button"
+                      onPress={() => void fetchHistoryApprovals(effectiveProjectSlug)}
+                      style={({ pressed }) => ({
+                        paddingHorizontal: spacing.md,
+                        paddingVertical: 6,
+                        borderRadius: radius.full,
+                        backgroundColor: colors.surface,
+                        borderWidth: 1,
+                        borderColor: colors.dangerBorder,
+                        opacity: pressed ? 0.78 : 1,
+                      })}
+                    >
+                      <Text style={[typography.caption, { color: colors.danger, fontWeight: '700' }]}>
+                        Retry
+                      </Text>
+                    </Pressable>
+                    <Pressable
+                      accessibilityRole="button"
+                      onPress={handleResetNeedsYouFilters}
+                      style={({ pressed }) => ({
+                        paddingHorizontal: spacing.md,
+                        paddingVertical: 6,
+                        borderRadius: radius.full,
+                        backgroundColor: colors.surface,
+                        borderWidth: 1,
+                        borderColor: colors.border,
+                        opacity: pressed ? 0.78 : 1,
+                      })}
+                    >
+                      <Text style={[typography.caption, { color: colors.textSecondary, fontWeight: '600' }]}>
+                        Reset to Pending
+                      </Text>
+                    </Pressable>
+                  </View>
+                </View>
+              ) : null}
+
+              {isNeedsYouFiltered &&
+              !(statusNeedsHistory && historyLoading) &&
+              !(statusNeedsHistory && historyError) &&
+              filteredNeedsYou.visibleCount === 0 ? (
+                <View
+                  style={{
+                    marginTop: spacing.md,
+                    backgroundColor: colors.surfaceRaised,
+                    borderRadius: radius.md,
+                    borderCurve: 'continuous',
+                    borderWidth: 1,
+                    borderColor: colors.border,
+                    padding: spacing.xl,
+                    alignItems: 'center',
+                    gap: spacing.xs,
+                  }}
+                >
+                  <Icon name={activeStatusMeta.icon} size={22} color={colors.textMuted} />
+                  <Text style={[typography.headline, { color: colors.text }]}>
+                    {emptyNeedsYou.title}
+                  </Text>
+                  <Text style={[typography.caption, { color: colors.textMuted, textAlign: 'center' }]}>
+                    {emptyNeedsYou.subtitle}
+                  </Text>
+                  <Pressable
+                    accessibilityRole="button"
+                    onPress={handleResetNeedsYouFilters}
+                    style={({ pressed }) => ({
+                      marginTop: spacing.xs,
+                      paddingHorizontal: spacing.md,
+                      paddingVertical: 6,
+                      borderRadius: radius.full,
+                      backgroundColor: colors.accentSoft,
+                      borderWidth: 1,
+                      borderColor: colors.accentBorder,
+                      opacity: pressed ? 0.78 : 1,
+                    })}
+                  >
+                    <Text style={[typography.caption, { color: colors.accent, fontWeight: '700' }]}>
+                      Reset to Pending
+                    </Text>
+                  </Pressable>
+                </View>
+              ) : null}
+
+              {filteredNeedsYou.pendingApprovals.length > 0 ? (
                 <View style={{ marginTop: spacing.md, gap: spacing.sm }}>
-                  {pendingApprovals.map((apr) => (
+                  {filteredNeedsYou.pendingApprovals.map((apr) => (
                     <ApprovalCard key={apr.id} approval={apr} />
                   ))}
                 </View>
               ) : null}
 
-              {needsYouItems.length > 0 ? (
+              {filteredNeedsYou.needsYouItems.length > 0 ? (
                 <View style={{ marginTop: spacing.md, gap: spacing.sm }}>
-                  {needsYouItems.map((item) => {
+                  {filteredNeedsYou.needsYouItems.map((item) => {
                     const summary = reviewSummaries[item.id];
                     return (
                       <Pressable
@@ -765,9 +1197,9 @@ export function NowScreen() {
                 </View>
               ) : null}
 
-              {needsInputRoutes.length > 0 ? (
+              {filteredNeedsYou.needsInputRoutes.length > 0 ? (
                 <View style={{ marginTop: spacing.md, gap: spacing.sm }}>
-                  {needsInputRoutes.map((route) => {
+                  {filteredNeedsYou.needsInputRoutes.map((route) => {
                     const agent = findAgent(route.agent_id);
                     const navigable =
                       route.scope_key.startsWith('thread:') || route.scope_key.startsWith('item:');
@@ -846,6 +1278,33 @@ export function NowScreen() {
                       </Pressable>
                     );
                   })}
+                </View>
+              ) : null}
+
+              {filteredNeedsYou.resolvedApprovals.length > 0 ? (
+                <View style={{ marginTop: spacing.md, gap: spacing.sm }}>
+                  {needsYouStatus === 'all' && hasVisiblePendingCards ? (
+                    <View
+                      style={{
+                        flexDirection: 'row',
+                        alignItems: 'center',
+                        justifyContent: 'space-between',
+                        paddingTop: spacing.xs,
+                        borderTopWidth: 1,
+                        borderTopColor: colors.borderSubtle,
+                      }}
+                    >
+                      <Text style={[typography.sectionTitle, { color: colors.textMuted }]}>
+                        Recent Decisions
+                      </Text>
+                      <Text style={[typography.caption, typography.tabular, { color: colors.textMuted }]}>
+                        {filteredNeedsYou.resolvedApprovals.length}
+                      </Text>
+                    </View>
+                  ) : null}
+                  {filteredNeedsYou.resolvedApprovals.map((apr) => (
+                    <ApprovalCard key={apr.id} approval={apr} />
+                  ))}
                 </View>
               ) : null}
             </View>

@@ -5,6 +5,7 @@ import type {
   AgentDispatchSettings,
   AgentRunStats,
   AgentTelemetryResponse,
+  ApprovalKind,
   ApprovalRequest,
   ApprovalState,
   AttachmentMeta,
@@ -531,10 +532,25 @@ export function createBridgeApi(config: ApiClientConfig) {
 
     listApprovals: (params?: {
       project?: string;
+      project_slug?: string;
       channel?: string;
       state?: ApprovalState;
+      kind?: ApprovalKind;
       limit?: number;
-    }) => request<ApprovalRequest[]>('GET', `/api/approvals${buildQuery(params)}`),
+      signal?: AbortSignal;
+    }) =>
+      request<ApprovalRequest[]>(
+        'GET',
+        `/api/approvals${buildQuery({
+          project: params?.project ?? params?.project_slug,
+          channel: params?.channel,
+          state: params?.state,
+          kind: params?.kind,
+          limit: params?.limit,
+        })}`,
+        undefined,
+        { signal: params?.signal },
+      ),
 
     getApproval: (id: string) =>
       request<ApprovalRequest>('GET', `/api/approvals/${encodeURIComponent(id)}`),

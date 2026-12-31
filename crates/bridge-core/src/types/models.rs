@@ -240,6 +240,40 @@ pub const THREAD_CATEGORY_GOALS: &str = "goals";
 /// `action_kind` values accepted as a PR merge approval (normalized lowercase, `-` → `_`).
 pub const MERGE_APPROVAL_ACTION_KINDS: [&str; 3] = ["merge_pr", "pr_merge", "merge"];
 
+/// Scope prefixes that explicitly name a non-PR entity as a card `target`.
+const NON_PR_TARGET_PREFIXES: [&str; 7] = [
+    "item:",
+    "thread:",
+    "goal:",
+    "channel:",
+    "milestone:",
+    "issue:",
+    "rfc:",
+];
+
+/// Conservative PR-lifecycle adjectives allowed between `close`/`merge` and `PR #N` in a
+/// decision card title.
+const PR_LIFECYCLE_QUALIFIERS: [&str; 18] = [
+    "the",
+    "this",
+    "superseded",
+    "stale",
+    "duplicate",
+    "obsolete",
+    "old",
+    "draft",
+    "abandoned",
+    "redundant",
+    "replaced",
+    "open",
+    "ready",
+    "approved",
+    "remaining",
+    "orphan",
+    "orphaned",
+    "outdated",
+];
+
 /// Returns `true` when `action_kind` identifies a PR merge approval card.
 #[must_use]
 pub fn is_merge_approval_action_kind(action_kind: &str) -> bool {
@@ -247,32 +281,264 @@ pub fn is_merge_approval_action_kind(action_kind: &str) -> bool {
     MERGE_APPROVAL_ACTION_KINDS.contains(&normalized.as_str())
 }
 
-fn find_first_pr_number(text: &str) -> Option<u64> {
-    let bytes = text.as_bytes();
-    for prefix in ["/pull/", "#"] {
-        for (start, _) in text.match_indices(prefix) {
-            if prefix == "#" && start > 0 && bytes[start - 1].is_ascii_digit() {
-                continue;
-            }
-            let rest = &text[start + prefix.len()..];
-            let digits_len = rest.bytes().take_while(u8::is_ascii_digit).count();
-            if digits_len == 0 {
-                continue;
-            }
-            if let Ok(num) = rest[..digits_len].parse::<u64>()
-                && num > 0
-            {
-                return Some(num);
-            }
+fn parse_leading_pr_number(rest: &str) -> Option<u64> {
+    let bytes = rest.as_bytes();
+    let digits_len = bytes.iter().take_while(|b| b.is_ascii_digit()).count();
+    if digits_len == 0 {
+        return None;
+    }
+    if bytes.get(digits_len).is_some_and(u8::is_ascii_alphanumeric) {
+        return None;
+    }
+    rest[..digits_len]
+        .parse::<u64>()
+        .ok()
+        .filter(|&num| num > 0)
+}
+
+fn is_github_slug_byte(b: u8) -> bool {
+    b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.')
+}
+
+fn find_pull_path_pr_match(text: &str) -> Option<(usize, u64)> {
+    let lower = text.to_ascii_lowercase();
+    for (start, _) in lower.match_indices("/pull/") {
+        if let Some(num) = parse_leading_pr_number(&lower[start + "/pull/".len()..]) {
+            return Some((start, num));
         }
     }
     None
 }
 
-/// Extracts a GitHub PR number (`#N` or `/pull/N`) from a merge approval card's `target` or `title`.
+fn find_explicit_pr_keyword_match(text: &str) -> Option<(usize, u64)> {
+    let lower = text.to_ascii_lowercase();
+    let bytes = lower.as_bytes();
+    let mut best: Option<(usize, u64)> = None;
+    for kw in ["pull request", "pull-request", "pr"] {
+        for (start, _) in lower.match_indices(kw) {
+            if start > 0 && bytes[start - 1].is_ascii_alphanumeric() {
+                continue;
+            }
+            let after_kw = &lower[start + kw.len()..];
+            let trimmed = after_kw.trim_start_matches([' ', '\t']);
+            let Some(after_hash) = trimmed.strip_prefix('#') else {
+                continue;
+            };
+            if let Some(num) = parse_leading_pr_number(after_hash) {
+                match best {
+                    Some((best_pos, _)) if best_pos <= start => {}
+                    _ => best = Some((start, num)),
+                }
+                break;
+            }
+        }
+    }
+    best
+}
+
+fn find_owner_repo_pr_match(text: &str) -> Option<(usize, u64)> {
+    let bytes = text.as_bytes();
+    for (hash_idx, _) in text.match_indices('#') {
+        let Some(num) = parse_leading_pr_number(&text[hash_idx + 1..]) else {
+            continue;
+        };
+        let mut repo_start = hash_idx;
+        while repo_start > 0 && is_github_slug_byte(bytes[repo_start - 1]) {
+            repo_start -= 1;
+        }
+        if repo_start == hash_idx || repo_start == 0 || bytes[repo_start - 1] != b'/' {
+            continue;
+        }
+        let slash_idx = repo_start - 1;
+        let mut owner_start = slash_idx;
+        while owner_start > 0 && is_github_slug_byte(bytes[owner_start - 1]) {
+            owner_start -= 1;
+        }
+        if owner_start == slash_idx {
+            continue;
+        }
+        if owner_start > 0 {
+            let prev = bytes[owner_start - 1];
+            if prev.is_ascii_alphanumeric() || matches!(prev, b'/' | b':' | b'#' | b'@') {
+                continue;
+            }
+        }
+        return Some((owner_start, num));
+    }
+    None
+}
+
+fn find_hash_pr_match(text: &str) -> Option<(usize, u64)> {
+    let bytes = text.as_bytes();
+    for (start, _) in text.match_indices('#') {
+        if start > 0 && bytes[start - 1].is_ascii_digit() {
+            continue;
+        }
+        if let Some(num) = parse_leading_pr_number(&text[start + 1..]) {
+            return Some((start, num));
+        }
+    }
+    None
+}
+
+fn find_first_pr_number(text: &str) -> Option<u64> {
+    [
+        find_pull_path_pr_match(text),
+        find_owner_repo_pr_match(text),
+        find_hash_pr_match(text),
+    ]
+    .into_iter()
+    .flatten()
+    .min_by_key(|&(pos, _)| pos)
+    .map(|(_, num)| num)
+}
+
+/// Extracts a GitHub PR number when `target` explicitly names a pull request
+/// (`"owner/repo PR #108"`, `"owner/repo#221"`, `"PR #108"`, or `/pull/108`),
+/// rejecting non-PR scopes such as `item:...`, `thread:...`, or `goal:...`.
+#[must_use]
+pub fn extract_pr_number_from_target(target: &str) -> Option<u64> {
+    let trimmed = target.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    if NON_PR_TARGET_PREFIXES
+        .iter()
+        .any(|prefix| lower.starts_with(prefix))
+    {
+        return None;
+    }
+    [
+        find_pull_path_pr_match(trimmed),
+        find_explicit_pr_keyword_match(trimmed),
+        find_owner_repo_pr_match(trimmed),
+    ]
+    .into_iter()
+    .flatten()
+    .min_by_key(|&(pos, _)| pos)
+    .map(|(_, num)| num)
+}
+
+/// Extracts a GitHub PR number (`#N`, `owner/repo#N`, or `/pull/N`) from a merge approval card's
+/// `target` or `title`.
 #[must_use]
 pub fn extract_merge_approval_pr_number(target: &str, title: &str) -> Option<u64> {
-    find_first_pr_number(target).or_else(|| find_first_pr_number(title))
+    extract_pr_number_from_target(target)
+        .or_else(|| find_first_pr_number(target))
+        .or_else(|| find_first_pr_number(title))
+}
+
+fn clause_requests_pr_close_or_merge(clause: &str, target_pr: u64) -> bool {
+    let trimmed = clause.trim_start_matches(|c: char| {
+        c.is_whitespace() || matches!(c, '[' | '(' | '-' | '*' | '•' | '·' | ':')
+    });
+    if trimmed.is_empty() {
+        return false;
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    let mut tokens = lower
+        .split(|c: char| c.is_whitespace() || c == '/')
+        .filter(|tok| !tok.is_empty());
+
+    let Some(mut tok) = tokens.next() else {
+        return false;
+    };
+    if tok.trim_end_matches(',') == "please" {
+        let Some(next) = tokens.next() else {
+            return false;
+        };
+        tok = next;
+    }
+    if !matches!(tok, "close" | "merge") {
+        return false;
+    }
+
+    let mut qualifiers = 0usize;
+    let pr_token = loop {
+        let Some(next) = tokens.next() else {
+            return false;
+        };
+        if next == "pr" || next.starts_with("pr#") {
+            break next;
+        }
+        if next == "pull" {
+            let Some(req) = tokens.next() else {
+                return false;
+            };
+            if req == "request" || req.starts_with("request#") {
+                break req;
+            }
+            return false;
+        }
+        if next == "pull-request" || next.starts_with("pull-request#") {
+            break next;
+        }
+        if qualifiers < 2 && PR_LIFECYCLE_QUALIFIERS.contains(&next) {
+            qualifiers += 1;
+            continue;
+        }
+        return false;
+    };
+
+    let after_hash = if let Some((_, rhs)) = pr_token.split_once('#') {
+        rhs
+    } else {
+        let Some(num_tok) = tokens.next() else {
+            return false;
+        };
+        let Some(rhs) = num_tok.strip_prefix('#') else {
+            return false;
+        };
+        rhs
+    };
+
+    parse_leading_pr_number(after_hash) == Some(target_pr)
+}
+
+fn title_requests_pr_close_or_merge(title: &str, target_pr: u64) -> bool {
+    if clause_requests_pr_close_or_merge(title, target_pr) {
+        return true;
+    }
+    for (idx, ch) in title.char_indices() {
+        if matches!(ch, ':' | '—' | '–' | ']') {
+            let rest = &title[idx + ch.len_utf8()..];
+            if clause_requests_pr_close_or_merge(rest, target_pr) {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+/// Returns `true` when `card` is a [`ApprovalKind::Decision`] card that explicitly targets a
+/// GitHub PR and asks the operator to close or merge that same PR.
+///
+/// Unrelated architecture, design, or scope decisions that merely mention a PR number or target an
+/// item/thread/goal return `false`.
+#[must_use]
+pub fn is_pr_close_or_merge_decision(card: &ApprovalRequest) -> bool {
+    if card.kind != ApprovalKind::Decision {
+        return false;
+    }
+    let Some(target_pr) = extract_pr_number_from_target(&card.target) else {
+        return false;
+    };
+    title_requests_pr_close_or_merge(&card.title, target_pr)
+}
+
+/// Returns the target GitHub PR number when `card` is a PR-lifecycle approval (`merge_pr`) or a
+/// qualifying PR-close/merge decision card that should auto-cancel once that PR is closed or
+/// merged on GitHub.
+#[must_use]
+pub fn reconcilable_pr_number(card: &ApprovalRequest) -> Option<u64> {
+    if card.kind == ApprovalKind::Approval && is_merge_approval_action_kind(&card.action_kind) {
+        return extract_merge_approval_pr_number(&card.target, &card.title);
+    }
+    if is_pr_close_or_merge_decision(card) {
+        return extract_pr_number_from_target(&card.target);
+    }
+    None
 }
 
 fn default_thread_category() -> String {

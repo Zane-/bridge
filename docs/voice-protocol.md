@@ -284,6 +284,39 @@ or `failed` speech of which nothing was played isn't stored. The first
 `finished`, `interrupted` or `failed` report settles a speech; later ones change nothing. Telling
 the agent it was cut off is 2a.
 
+## Voices (2c)
+
+The voices belong to the worker's speech engine, so the worker says which it has and the hub
+decides who uses which.
+
+**Worker to hub**, `POST /api/voice/worker/voices` after each `snapshot` (`204`):
+
+```json
+{ "voices": ["af_heart", "am_adam"], "agent_voices": { "claude-dev": "am_adam" } }
+```
+
+`voices` are those suited to the worker's language, most preferred first. `agent_voices` are the
+ones its own settings (`BRIDGE_VOICE_MAP`) name. A voice ID is 1 to 64 letters, digits, `_`, `-` or
+`.`, and a list holds at most 200. The hub holds this in memory.
+
+An agent speaks with the first of: the hub owner's choice, the worker's setting, the voice it was
+given before, the voice fewest other agents have. The hub keeps what it gives out, so an agent
+sounds the same next time, and adds it to `speak` as `voice_id`. Without a catalog it sends only an
+owner's choice. The worker uses its own settings for a `voice_id` it does not offer.
+
+**Hub to worker**, on the events stream: `preview_voice` `{ preview_id, voice_id, text }`. The worker
+answers `POST /api/voice/worker/previews/{preview_id}` with a WAV, or an empty body when it could not
+make one (`204`; `404` when nobody is waiting any more).
+
+**App routes**, all for the hub owner. Changing a voice or asking for a sample takes a person's
+sign-in.
+
+| Route | Returns |
+|---|---|
+| `GET /api/voice/agents` | `{ worker_connected, voices, agents: [{ agent_id, display_name, voice_id, source, unavailable }] }`. `source` is `chosen`, `worker`, `assigned` or `unknown`; `unavailable` is a chosen voice the worker no longer offers |
+| `PUT /api/voice/agents/{agent_id}` `{voice_id}` | the same; `null` hands the choice back to the hub, and a voice the worker does not offer is `400` |
+| `POST /api/voice/agents/{agent_id}/preview` `{voice_id?}` | `audio/wav` of the voice saying a fixed line; `409` without a worker, `502` if it does not answer in 20 s |
+
 ## Router (2b, not built)
 
 The hub masks, labels and batches the transcript and checks pause, budget and cooldowns. It then

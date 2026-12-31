@@ -3724,6 +3724,23 @@ pub trait BridgeStore: Send + Sync {
         broadcast::channel(1).1
     }
 
+    /// The voice of each of `agents`, in order (`assign_voices`). A voice the hub gives an agent
+    /// is kept, so it sounds the same next time.
+    async fn agent_voices(
+        &self,
+        catalog: crate::VoiceCatalog,
+        agents: Vec<String>,
+    ) -> BridgeResult<Vec<crate::AgentVoice>> {
+        let _ = (catalog, agents);
+        Err(calls_unsupported())
+    }
+
+    /// Keeps the hub owner's choice of an agent's voice, or forgets it when `voice_id` is `None`.
+    async fn choose_agent_voice(&self, agent_id: &str, voice_id: Option<&str>) -> BridgeResult<()> {
+        let _ = (agent_id, voice_id);
+        Err(calls_unsupported())
+    }
+
     /// Records that a voice worker's events stream is open, until the returned guard is dropped.
     /// Running calls show the worker as down while there is none.
     fn connect_voice_worker(&self) -> Box<dyn std::any::Any + Send + Sync> {

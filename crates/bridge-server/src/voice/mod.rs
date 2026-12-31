@@ -5,6 +5,7 @@
 pub mod sessions;
 pub mod setup;
 pub mod token;
+pub mod voices;
 pub mod worker;
 
 use std::sync::Arc;
@@ -18,6 +19,7 @@ use tracing::{info, warn};
 
 use crate::voice::sessions::CallSessions;
 use crate::voice::token::{VideoGrant, mint};
+use crate::voice::voices::VoiceDirectory;
 
 /// How long a LiveKit token can be used to connect.
 pub const JOIN_TOKEN_SECS: i64 = 600;
@@ -34,6 +36,8 @@ pub struct VoiceRuntime {
     worker_digest: [u8; 32],
     /// Credentials of the agents' sessions in calls.
     pub sessions: CallSessions,
+    /// The voices the worker offers.
+    pub voices: VoiceDirectory,
 }
 
 impl std::fmt::Debug for VoiceRuntime {
@@ -135,6 +139,7 @@ impl VoiceRuntime {
             api_secret: secret(&config.api_secret_env)?,
             worker_digest: Sha256::digest(worker_token.as_bytes()).into(),
             sessions: CallSessions::default(),
+            voices: VoiceDirectory::default(),
         }))
     }
 

@@ -3434,3 +3434,460 @@ async fn open_followup_child_pr_suppresses_needs_you_until_merged() -> Result<()
     assert!(cards_after_merge[0].details.contains(&task.title));
     Ok(())
 }
+
+#[tokio::test]
+async fn idle_unassigned_in_progress_items_never_block_needs_you() -> Result<()> {
+    let server = TestServer::spawn(AuthConfig::default(), vec![]).await?;
+    seed_project(&server, "alpha", Some("acme/alpha")).await?;
+    register_agent(&server, "ada", "claude-sonnet-4").await?;
+    let cfg = dispatch_config_for_alpha(true);
+
+    // Milestone 1: one Blocked human check + several non-reclaimable idle unassigned `in_progress`
+    // items (none has an assignee, open handout, active run, or open PR).
+    let m_idle = server
+        .store
+        .create_milestone(CreateMilestone {
+            project_slug: "alpha".to_string(),
+            title: "Idle WIP Checks".to_string(),
+            description: String::new(),
+            status: Some(MilestoneStatus::Active),
+            target_date: None,
+            sort_order: Some(1),
+            auto_drive: true,
+            created_by: "owner".to_string(),
+        })
+        .await?;
+
+    let mut blocked_in = new_item("alpha", "Manual verification step", ItemKind::Task);
+    blocked_in.external_id = Some("qa-1".to_string());
+    blocked_in.status = Some(ItemStatus::Blocked);
+    blocked_in.milestone_id = Some(m_idle.id.clone());
+    let blocked = server.store.create_item(blocked_in).await?;
+
+    // (a) external_readonly idle in_progress task (skipped by reclaim)
+    let mut ro_in = new_item("alpha", "Readonly idle task", ItemKind::Task);
+    ro_in.status = Some(ItemStatus::InProgress);
+    ro_in.external_readonly = true;
+    ro_in.milestone_id = Some(m_idle.id.clone());
+    server.store.create_item(ro_in).await?;
+
+    // (b) Design item idle in_progress (skipped by reclaim)
+    let mut design_in = new_item("alpha", "Idle design doc", ItemKind::Design);
+    design_in.status = Some(ItemStatus::InProgress);
+    design_in.milestone_id = Some(m_idle.id.clone());
+    server.store.create_item(design_in).await?;
+
+    // (c) ac-open-on-merge task whose ACs are now all checked off (left in_progress, unassigned)
+    let mut checked_acs_in = new_item("alpha", "Merged PR with checked ACs", ItemKind::Task);
+    checked_acs_in.status = Some(ItemStatus::InProgress);
+    checked_acs_in.pr_number = Some(264);
+    checked_acs_in.milestone_id = Some(m_idle.id.clone());
+    checked_acs_in.acceptance_criteria = vec![AcceptanceCriterion {
+        id: "ac-done".to_string(),
+        text: "Already verified".to_string(),
+        done: true,
+        proof: None,
+    }];
+    let checked_acs = server.store.create_item(checked_acs_in).await?;
+    server
+        .store
+        .post_message(PostMessage {
+            project_slug: "alpha".to_string(),
+            channel: format!("item:{}", checked_acs.id),
+            author_id: SYSTEM_AUTHOR_ID.to_string(),
+            author_display: Some("Bridge".to_string()),
+            author_role: Some(AgentRole::Agent),
+            body: "[Open ACs Remaining] PR #264 merged.".to_string(),
+            mentions: vec![],
+            source: MessageSource::System,
+            external_ref: Some(ac_open_on_merge_pr_external_ref(&checked_acs.id, 264)),
+        })
+        .await?;
+
+    // (d) Readonly idle task referencing an already-merged PR #98 in pr_task_refs (not reclaimed)
+    let mut merged_pr_in = new_item("alpha", "Merged PR #98", ItemKind::Pr);
+    merged_pr_in.status = Some(ItemStatus::Merged);
+    merged_pr_in.pr_number = Some(98);
+    merged_pr_in.from_github_sync = true;
+    server.store.create_item(merged_pr_in).await?;
+    let mut task_with_merged_pr_in =
+        new_item("alpha", "Task referencing merged PR #98", ItemKind::Task);
+    task_with_merged_pr_in.status = Some(ItemStatus::InProgress);
+    task_with_merged_pr_in.external_readonly = true;
+    task_with_merged_pr_in.milestone_id = Some(m_idle.id.clone());
+    let task_with_merged_pr = server.store.create_item(task_with_merged_pr_in).await?;
+    server
+        .store
+        .record_pr_task_refs("alpha", 98, std::slice::from_ref(&task_with_merged_pr.id))
+        .await?;
+
+    // (e) Non-milestone child subtask left in_progress unassigned with merged PR marker
+    let mut sub_in = new_item("alpha", "Merged child subtask", ItemKind::Task);
+    sub_in.status = Some(ItemStatus::InProgress);
+    sub_in.parent_id = Some(blocked.id.clone());
+    sub_in.milestone_id = None;
+    sub_in.pr_number = Some(265);
+    let sub = server.store.create_item(sub_in).await?;
+    server
+        .store
+        .post_message(PostMessage {
+            project_slug: "alpha".to_string(),
+            channel: format!("item:{}", sub.id),
+            author_id: SYSTEM_AUTHOR_ID.to_string(),
+            author_display: Some("Bridge".to_string()),
+            author_role: Some(AgentRole::Agent),
+            body: "[Open ACs Remaining] PR #265 merged.".to_string(),
+            mentions: vec![],
+            source: MessageSource::System,
+            external_ref: Some(ac_open_on_merge_pr_external_ref(&sub.id, 265)),
+        })
+        .await?;
+
+    assert_eq!(
+        run_queue_pass(server.store.as_ref(), Some(&cfg), Timestamp::now()).await?,
+        0
+    );
+    let cards = server
+        .store
+        .list_approvals_with_kind(
+            ApprovalFilter {
+                project_slug: Some("alpha".to_string()),
+                state: Some(ApprovalState::Pending),
+                ..ApprovalFilter::default()
+            },
+            Some(ApprovalKind::Decision),
+        )
+        .await?;
+    assert_eq!(cards.len(), 1, "expected Needs You card for m_idle");
+    assert_eq!(cards[0].target, format!("milestone:{}", m_idle.id));
+    assert!(cards[0].details.contains("qa-1"));
+
+    // Control 1: assigned in_progress task MUST suppress Needs You.
+    let m_assigned = server
+        .store
+        .create_milestone(CreateMilestone {
+            project_slug: "alpha".to_string(),
+            title: "Assigned Active".to_string(),
+            description: String::new(),
+            status: Some(MilestoneStatus::Active),
+            target_date: None,
+            sort_order: Some(2),
+            auto_drive: true,
+            created_by: "owner".to_string(),
+        })
+        .await?;
+    let mut b_assigned = new_item("alpha", "Blocked behind assigned", ItemKind::Task);
+    b_assigned.status = Some(ItemStatus::Blocked);
+    b_assigned.milestone_id = Some(m_assigned.id.clone());
+    server.store.create_item(b_assigned).await?;
+    let mut active_in = new_item("alpha", "Claimed WIP", ItemKind::Task);
+    active_in.status = Some(ItemStatus::Ready);
+    active_in.milestone_id = Some(m_assigned.id.clone());
+    let active = server.store.create_item(active_in).await?;
+    server
+        .store
+        .claim_item(ClaimItem {
+            item_id: active.id.clone(),
+            agent_id: "ada".to_string(),
+            lease_secs: Some(3600),
+            note: None,
+            force: false,
+            claim_scope: None,
+            claim_session: None,
+            actor: None,
+            stale_claim_session: None,
+        })
+        .await?;
+
+    // Control 2: unassigned in_progress task referenced by an open PR in pr_task_refs MUST suppress
+    // Needs You and must NOT be reclaimed.
+    let m_open_ref = server
+        .store
+        .create_milestone(CreateMilestone {
+            project_slug: "alpha".to_string(),
+            title: "Open PR Ref".to_string(),
+            description: String::new(),
+            status: Some(MilestoneStatus::Active),
+            target_date: None,
+            sort_order: Some(3),
+            auto_drive: true,
+            created_by: "owner".to_string(),
+        })
+        .await?;
+    let mut b_open_ref = new_item("alpha", "Blocked behind open PR ref", ItemKind::Task);
+    b_open_ref.status = Some(ItemStatus::Blocked);
+    b_open_ref.milestone_id = Some(m_open_ref.id.clone());
+    server.store.create_item(b_open_ref).await?;
+    let mut ref_task_in = new_item("alpha", "Task with open PR ref", ItemKind::Task);
+    ref_task_in.status = Some(ItemStatus::InProgress);
+    ref_task_in.milestone_id = Some(m_open_ref.id.clone());
+    let ref_task = server.store.create_item(ref_task_in).await?;
+    let mut open_pr_in = new_item("alpha", "Open PR #310", ItemKind::Pr);
+    open_pr_in.status = Some(ItemStatus::InReview);
+    open_pr_in.pr_number = Some(310);
+    open_pr_in.from_github_sync = true;
+    server.store.create_item(open_pr_in).await?;
+    server
+        .store
+        .record_pr_task_refs("alpha", 310, std::slice::from_ref(&ref_task.id))
+        .await?;
+
+    // Control 3: unassigned in_progress task referenced by an untracked PR in pr_task_refs
+    // (no work_items row) MUST fail closed: suppress Needs You and skip reclaim.
+    let m_untracked_ref = server
+        .store
+        .create_milestone(CreateMilestone {
+            project_slug: "alpha".to_string(),
+            title: "Untracked PR Ref".to_string(),
+            description: String::new(),
+            status: Some(MilestoneStatus::Active),
+            target_date: None,
+            sort_order: Some(4),
+            auto_drive: true,
+            created_by: "owner".to_string(),
+        })
+        .await?;
+    let mut b_untracked = new_item("alpha", "Blocked behind untracked PR ref", ItemKind::Task);
+    b_untracked.status = Some(ItemStatus::Blocked);
+    b_untracked.milestone_id = Some(m_untracked_ref.id.clone());
+    server.store.create_item(b_untracked).await?;
+    let mut untracked_task_in = new_item("alpha", "Task with untracked PR ref", ItemKind::Task);
+    untracked_task_in.status = Some(ItemStatus::InProgress);
+    untracked_task_in.milestone_id = Some(m_untracked_ref.id.clone());
+    let untracked_task = server.store.create_item(untracked_task_in).await?;
+    server
+        .store
+        .record_pr_task_refs("alpha", 501, std::slice::from_ref(&untracked_task.id))
+        .await?;
+
+    assert_eq!(
+        run_queue_pass(server.store.as_ref(), Some(&cfg), Timestamp::now()).await?,
+        0
+    );
+    assert_eq!(
+        server.store.get_item(&ref_task.id).await?.unwrap().status,
+        ItemStatus::InProgress,
+        "task referenced by open PR #310 must not be reclaimed"
+    );
+    assert_eq!(
+        server
+            .store
+            .get_item(&untracked_task.id)
+            .await?
+            .unwrap()
+            .status,
+        ItemStatus::InProgress,
+        "task referenced by untracked PR #501 must not be reclaimed"
+    );
+    let pending_targets: Vec<String> = server
+        .store
+        .list_approvals_with_kind(
+            ApprovalFilter {
+                project_slug: Some("alpha".to_string()),
+                state: Some(ApprovalState::Pending),
+                ..ApprovalFilter::default()
+            },
+            Some(ApprovalKind::Decision),
+        )
+        .await?
+        .into_iter()
+        .map(|c| c.target)
+        .collect();
+    assert_eq!(
+        pending_targets,
+        vec![format!("milestone:{}", m_idle.id)],
+        "assigned task, open PR ref, and untracked PR ref must suppress Needs You"
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn reclaim_unassigned_in_progress_ignores_finished_pr_task_refs_and_keeps_open_refs()
+-> Result<()> {
+    let server = TestServer::spawn(AuthConfig::default(), vec![]).await?;
+    seed_project(&server, "alpha", Some("acme/alpha")).await?;
+    register_agent(&server, "ada", "claude-sonnet-4").await?;
+    let cfg = DispatchConfig::from_toml_str(
+        r#"
+enabled = true
+[projects.alpha]
+enabled = true
+cwd = "/tmp/alpha"
+allow_agent_worktree_edit = true
+[[agents]]
+agent_id = "ada"
+runtime = "claude"
+enabled = true
+allowed_projects = ["alpha"]
+permission_profile = "worktree_edit"
+max_concurrent = 4
+daily_turn_cap = 20
+"#,
+    )
+    .expect("valid config");
+
+    let m = server
+        .store
+        .create_milestone(CreateMilestone {
+            project_slug: "alpha".to_string(),
+            title: "PR Task Ref Reclaim".to_string(),
+            description: String::new(),
+            status: Some(MilestoneStatus::Active),
+            target_date: None,
+            sort_order: Some(1),
+            auto_drive: true,
+            created_by: "owner".to_string(),
+        })
+        .await?;
+
+    // Finished PR rows (#221 closed, #262 merged)
+    let mut pr221 = new_item("alpha", "Closed PR #221", ItemKind::Pr);
+    pr221.status = Some(ItemStatus::Closed);
+    pr221.pr_number = Some(221);
+    pr221.from_github_sync = true;
+    server.store.create_item(pr221).await?;
+
+    let mut pr262 = new_item("alpha", "Merged PR #262", ItemKind::Pr);
+    pr262.status = Some(ItemStatus::Merged);
+    pr262.pr_number = Some(262);
+    pr262.from_github_sync = true;
+    server.store.create_item(pr262).await?;
+
+    // Task C originally held PR #264 (merged via ac-open-on-merge), then moved to open PR #290.
+    let mut followup_owner_in = new_item("alpha", "Task C with follow-up PR #290", ItemKind::Task);
+    followup_owner_in.status = Some(ItemStatus::InProgress);
+    followup_owner_in.pr_number = Some(290);
+    followup_owner_in.milestone_id = Some(m.id.clone());
+    let followup_owner = server.store.create_item(followup_owner_in).await?;
+    server
+        .store
+        .post_message(PostMessage {
+            project_slug: "alpha".to_string(),
+            channel: format!("item:{}", followup_owner.id),
+            author_id: SYSTEM_AUTHOR_ID.to_string(),
+            author_display: Some("Bridge".to_string()),
+            author_role: Some(AgentRole::Agent),
+            body: "[Open ACs Remaining] PR #264 merged.".to_string(),
+            mentions: vec![],
+            source: MessageSource::System,
+            external_ref: Some(ac_open_on_merge_pr_external_ref(&followup_owner.id, 264)),
+        })
+        .await?;
+
+    // (a) Task A: only finished PR refs (#221 closed, #262 merged) -> MUST be reclaimed & handed out.
+    let mut finished_refs_in = new_item("alpha", "Task A finished refs", ItemKind::Task);
+    finished_refs_in.status = Some(ItemStatus::InProgress);
+    finished_refs_in.milestone_id = Some(m.id.clone());
+    let finished_refs = server.store.create_item(finished_refs_in).await?;
+    server
+        .store
+        .record_pr_task_refs("alpha", 221, std::slice::from_ref(&finished_refs.id))
+        .await?;
+    server
+        .store
+        .record_pr_task_refs("alpha", 262, std::slice::from_ref(&finished_refs.id))
+        .await?;
+
+    // (b) Task B: references #264 whose ac-open-on-merge marker lives on Task C (now on #290)
+    //     -> MUST be reclaimed & handed out.
+    let mut moved_ref_in = new_item("alpha", "Task B moved merged ref", ItemKind::Task);
+    moved_ref_in.status = Some(ItemStatus::InProgress);
+    moved_ref_in.milestone_id = Some(m.id.clone());
+    let moved_ref = server.store.create_item(moved_ref_in).await?;
+    server
+        .store
+        .record_pr_task_refs("alpha", 264, std::slice::from_ref(&moved_ref.id))
+        .await?;
+
+    // (d) Task D: merged #262 PLUS open #290 (via Task C) -> MUST NOT be reclaimed.
+    let mut open_ref_in = new_item("alpha", "Task D with open #290 ref", ItemKind::Task);
+    open_ref_in.status = Some(ItemStatus::InProgress);
+    open_ref_in.milestone_id = Some(m.id.clone());
+    let open_ref = server.store.create_item(open_ref_in).await?;
+    server
+        .store
+        .record_pr_task_refs("alpha", 262, std::slice::from_ref(&open_ref.id))
+        .await?;
+    server
+        .store
+        .record_pr_task_refs("alpha", 290, std::slice::from_ref(&open_ref.id))
+        .await?;
+
+    // (e) Task E: untracked PR #500 (no work_items row) -> fail-closed, MUST NOT be reclaimed.
+    let mut untracked_ref_in = new_item("alpha", "Task E untracked #500 ref", ItemKind::Task);
+    untracked_ref_in.status = Some(ItemStatus::InProgress);
+    untracked_ref_in.milestone_id = Some(m.id.clone());
+    let untracked_ref = server.store.create_item(untracked_ref_in).await?;
+    server
+        .store
+        .record_pr_task_refs("alpha", 500, std::slice::from_ref(&untracked_ref.id))
+        .await?;
+
+    assert_eq!(
+        run_queue_pass(server.store.as_ref(), Some(&cfg), Timestamp::now()).await?,
+        2,
+        "only Task A and Task B should be reclaimed and handed out"
+    );
+    let finished_after = server.store.get_item(&finished_refs.id).await?.unwrap();
+    let moved_after = server.store.get_item(&moved_ref.id).await?.unwrap();
+    let open_after = server.store.get_item(&open_ref.id).await?.unwrap();
+    let untracked_after = server.store.get_item(&untracked_ref.id).await?.unwrap();
+    assert_eq!(finished_after.assignee_id.as_deref(), Some("ada"));
+    assert_eq!(moved_after.assignee_id.as_deref(), Some("ada"));
+    assert!(open_after.assignee_id.is_none());
+    assert_eq!(open_after.status, ItemStatus::InProgress);
+    assert!(untracked_after.assignee_id.is_none());
+    assert_eq!(untracked_after.status, ItemStatus::InProgress);
+
+    // Also verify read-only project (`allow_agent_worktree_edit = false`) does not reclaim yet
+    // still raises Needs You when only a Blocked check and an idle unassigned in_progress task exist.
+    let ro_cfg = dispatch_config_for_alpha(false);
+    let m_ro = server
+        .store
+        .create_milestone(CreateMilestone {
+            project_slug: "alpha".to_string(),
+            title: "Read-only Project Milestone".to_string(),
+            description: String::new(),
+            status: Some(MilestoneStatus::Active),
+            target_date: None,
+            sort_order: Some(2),
+            auto_drive: true,
+            created_by: "owner".to_string(),
+        })
+        .await?;
+    let mut ro_blocked = new_item("alpha", "Human check in RO project", ItemKind::Task);
+    ro_blocked.status = Some(ItemStatus::Blocked);
+    ro_blocked.milestone_id = Some(m_ro.id.clone());
+    server.store.create_item(ro_blocked).await?;
+    let mut ro_orphan_in = new_item("alpha", "Idle orphan in RO project", ItemKind::Task);
+    ro_orphan_in.status = Some(ItemStatus::InProgress);
+    ro_orphan_in.milestone_id = Some(m_ro.id.clone());
+    let ro_orphan = server.store.create_item(ro_orphan_in).await?;
+
+    assert_eq!(
+        run_queue_pass(server.store.as_ref(), Some(&ro_cfg), Timestamp::now()).await?,
+        0
+    );
+    assert_eq!(
+        server.store.get_item(&ro_orphan.id).await?.unwrap().status,
+        ItemStatus::InProgress
+    );
+    let ro_cards = server
+        .store
+        .list_approvals_with_kind(
+            ApprovalFilter {
+                project_slug: Some("alpha".to_string()),
+                state: Some(ApprovalState::Pending),
+                ..ApprovalFilter::default()
+            },
+            Some(ApprovalKind::Decision),
+        )
+        .await?;
+    assert!(
+        ro_cards
+            .iter()
+            .any(|c| c.target == format!("milestone:{}", m_ro.id)),
+        "expected Needs You card for m_ro despite idle unassigned in_progress task: {ro_cards:?}"
+    );
+    Ok(())
+}

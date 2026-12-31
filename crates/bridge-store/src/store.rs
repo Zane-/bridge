@@ -1597,6 +1597,15 @@ impl BridgeStore for SqliteStore {
         Ok(reclaimed)
     }
 
+    async fn list_items_with_open_pr_refs(
+        &self,
+        project_slug: &str,
+    ) -> BridgeResult<std::collections::BTreeSet<String>> {
+        let slug = project_slug.to_string();
+        self.with_conn(move |conn| work_queue::list_items_with_open_pr_refs(conn, &slug))
+            .await
+    }
+
     async fn list_work_queue_agent_opt_ins(
         &self,
         project_slug: &str,

@@ -1699,8 +1699,8 @@ pub trait BridgeStore: Send + Sync {
     }
 
     /// Moves stale unassigned `in_progress` tasks/bugs (no assignee, no PR, no open handout, no
-    /// linked PR refs, no open subtasks, and no active dispatch run) back to `ready` so the work
-    /// queue can hand them out again.
+    /// open or unknown linked PR refs, no open subtasks, and no active dispatch run) back to
+    /// `ready` so the work queue can hand them out again.
     ///
     /// When `milestone_ids` is `Some`, only items belonging to one of those milestones are
     /// reclaimed.
@@ -1712,6 +1712,19 @@ pub trait BridgeStore: Send + Sync {
     ) -> BridgeResult<Vec<WorkItem>> {
         let _ = (project_slug, milestone_ids, active_scopes);
         Ok(Vec::new())
+    }
+
+    /// Returns IDs of open (non-archived, non-merged, non-closed) items in `project_slug`
+    /// referenced by at least one `pr_task_refs` entry whose PR is not known to be finished
+    /// (`merged`/`closed`, archived, or recorded merged via `ac-open-on-merge:<id>:pr:<n>`).
+    ///
+    /// Excludes each item's own `pr_number` column, which callers evaluate directly.
+    async fn list_items_with_open_pr_refs(
+        &self,
+        project_slug: &str,
+    ) -> BridgeResult<std::collections::BTreeSet<String>> {
+        let _ = project_slug;
+        Ok(std::collections::BTreeSet::new())
     }
 
     /// Lists per-agent work queue opt-in records for one project.

@@ -634,27 +634,30 @@ export function ChatSearchTriggerButton({
   onPress,
   active = false,
   compact = false,
+  size: explicitSize,
 }: {
   onPress: () => void;
   active?: boolean;
   compact?: boolean;
+  size?: number;
 }) {
   const { colors } = useAppTheme();
-  const size = compact ? 36 : MIN_TOUCH_TARGET;
+  const size = explicitSize ?? (compact ? 36 : MIN_TOUCH_TARGET);
+  const isCompact = size < MIN_TOUCH_TARGET;
 
   return (
     <Pressable
       accessibilityRole="button"
       accessibilityLabel="Search channels and threads"
+      hitSlop={isCompact ? 4 : undefined}
       onPress={() => {
         if (Platform.OS === 'ios') void Haptics.selectionAsync();
         onPress();
       }}
       style={({ pressed }) => ({
-        minWidth: size,
-        minHeight: size,
         width: size,
         height: size,
+        flexShrink: 0,
         alignItems: 'center',
         justifyContent: 'center',
         borderRadius: radius.full,
@@ -666,7 +669,7 @@ export function ChatSearchTriggerButton({
     >
       <Icon
         name="search"
-        size={compact ? 16 : 18}
+        size={isCompact ? 16 : 18}
         color={active ? colors.accent : colors.textSecondary}
       />
     </Pressable>

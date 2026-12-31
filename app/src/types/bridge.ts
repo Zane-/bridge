@@ -544,6 +544,24 @@ export interface VoiceSetupStatus {
   } | null;
 }
 
+/** Why an agent has the voice it has. `unknown`: no voice worker has listed its voices. */
+export type AgentVoiceSource = 'chosen' | 'worker' | 'assigned' | 'unknown';
+
+export interface AgentVoiceRow {
+  agent_id: string;
+  display_name: string;
+  voice_id: string | null;
+  source: AgentVoiceSource;
+  /** The owner's choice, when the worker no longer offers it. */
+  unavailable: string | null;
+}
+
+export interface AgentVoices {
+  worker_connected: boolean;
+  voices: string[];
+  agents: AgentVoiceRow[];
+}
+
 export interface VoiceCheck {
   ok: boolean;
   detail: string;

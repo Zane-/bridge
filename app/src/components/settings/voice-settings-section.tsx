@@ -8,6 +8,7 @@ import { useBridgeStore } from '@/state/bridge-store';
 import { MIN_TOUCH_TARGET, radius, spacing, typography, useAppTheme } from '@/theme';
 import type { VoiceCheck, VoiceCheckReport, VoiceSetupStatus } from '@/types/bridge';
 
+import { AgentVoicesSection } from './agent-voices-section';
 import { SettingsGroup, SettingsRow, SettingsSectionCard } from './settings-primitives';
 
 const CONFIG_SNIPPET = `[voice]
@@ -193,6 +194,8 @@ export function VoiceSettingsSection() {
           ) : null}
         </SettingsGroup>
       ) : null}
+
+      {status?.enabled ? <AgentVoicesSection /> : null}
 
       {status && !status.enabled ? (
         <SettingsSectionCard>

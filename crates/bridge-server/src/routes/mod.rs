@@ -1,5 +1,6 @@
 //! Protected REST and SSE route handlers mounted under `/api/*`.
 
+mod agent_voices;
 mod approvals;
 mod assign;
 mod attachments;
@@ -76,6 +77,7 @@ pub fn api_router() -> Router<AppState> {
         .merge(subagents::routes())
         .merge(milestones::routes())
         .merge(stalled::routes())
+        .merge(agent_voices::routes())
         .merge(calls::routes())
         .merge(floor::routes())
         .merge(proposals::routes())

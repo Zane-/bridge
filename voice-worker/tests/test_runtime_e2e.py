@@ -999,7 +999,8 @@ class Voice1bRuntimeTests(unittest.TestCase):
                     {"call": _make_call_dict("call-new", ended_at="2026-12-30T06:09:00Z")},
                 )
                 await _wait_until(lambda: not runtime.active_call_ids)
-                self.assertTrue(rooms.rooms["call-new"].closed)
+                # The session is dropped before its room has finished closing.
+                await _wait_until(lambda: rooms.rooms["call-new"].closed)
             finally:
                 stop.set()
                 await task

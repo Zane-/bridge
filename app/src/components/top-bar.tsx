@@ -5,7 +5,9 @@ import { useSafeAreaInsets } from 'react-native-safe-area-context';
 
 import { useBridgeStore } from '@/state/bridge-store';
 import { useOptionalVoiceAvailability } from '@/state/voice-store';
-import { MIN_TOUCH_TARGET, radius, spacing, typography, useAppTheme } from '@/theme';
+import { radius, spacing, typography, useAppTheme } from '@/theme';
+
+const TOP_BAR_CONTROL_SIZE = 38;
 
 import { Avatar } from './avatar';
 import { ChatSearchInlineBar, ChatSearchTriggerButton } from './chat-search-bar';
@@ -110,10 +112,9 @@ export function TopBar({
                   flexDirection: 'row',
                   alignItems: 'center',
                   gap: 7,
-                  minHeight: 38,
+                  height: TOP_BAR_CONTROL_SIZE,
                   paddingLeft: 7,
                   paddingRight: spacing.sm + 4,
-                  paddingVertical: 5,
                   borderRadius: radius.full,
                   backgroundColor: colors.surfaceRaised,
                   borderWidth: 1,
@@ -149,8 +150,8 @@ export function TopBar({
                   accessibilityLabel="Project files"
                   onPress={() => setFilesOpen(true)}
                   style={({ pressed }) => ({
-                    width: 38,
-                    height: 38,
+                    width: TOP_BAR_CONTROL_SIZE,
+                    height: TOP_BAR_CONTROL_SIZE,
                     flexShrink: 0,
                     borderRadius: radius.full,
                     backgroundColor:
@@ -186,8 +187,8 @@ export function TopBar({
                     )
                   }
                   style={({ pressed }) => ({
-                    width: 38,
-                    height: 38,
+                    width: TOP_BAR_CONTROL_SIZE,
+                    height: TOP_BAR_CONTROL_SIZE,
                     flexShrink: 0,
                     borderRadius: radius.full,
                     backgroundColor: voice.activeCall
@@ -212,21 +213,23 @@ export function TopBar({
               {chatSearchEnabled ? (
                 <ChatSearchTriggerButton
                   active={searchOpen}
+                  size={TOP_BAR_CONTROL_SIZE}
                   onPress={() => setSearchOpen(true)}
                 />
               ) : null}
-              <NotificationBellButton />
+              <NotificationBellButton size={TOP_BAR_CONTROL_SIZE} />
               <Pressable
                 accessibilityRole="button"
                 accessibilityLabel={`Open Hub and Settings (${connectionStatusLabel})`}
+                hitSlop={4}
                 onPress={() => router.push('/hub')}
                 style={({ pressed }) => ({
                   flexDirection: 'row',
                   alignItems: 'center',
                   gap: spacing.xs,
-                  minHeight: MIN_TOUCH_TARGET,
-                  paddingLeft: spacing.sm,
-                  paddingRight: spacing.xs,
+                  height: TOP_BAR_CONTROL_SIZE,
+                  paddingLeft: spacing.sm + 2,
+                  paddingRight: 5,
                   borderRadius: radius.full,
                   backgroundColor: colors.surfaceRaised,
                   borderWidth: 1,
@@ -247,7 +250,7 @@ export function TopBar({
                   name={caller?.display_name || caller?.agent_id || 'Bridge'}
                   agentId={caller?.agent_id}
                   avatarUrl={caller?.avatar_url}
-                  size={30}
+                  size={26}
                   statusColor={connectionDotColor}
                   isAdmin={caller?.role === 'admin'}
                 />

@@ -1008,6 +1008,14 @@ CREATE TABLE IF NOT EXISTS call_routing (
     unprompted INTEGER NOT NULL DEFAULT 0
 );
 
+-- The voice each agent speaks with in calls. `chosen` marks the hub owner's pick.
+CREATE TABLE IF NOT EXISTS agent_voices (
+    agent_id TEXT PRIMARY KEY NOT NULL COLLATE NOCASE,
+    voice_id TEXT NOT NULL,
+    chosen INTEGER NOT NULL DEFAULT 0,
+    updated_at TEXT NOT NULL
+);
+
 -- Tasks and bugs proposed in a call. Approving one files a work item.
 CREATE TABLE IF NOT EXISTS call_proposals (
     seq INTEGER PRIMARY KEY AUTOINCREMENT,

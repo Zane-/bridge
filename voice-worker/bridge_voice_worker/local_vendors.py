@@ -22,6 +22,7 @@ from typing import Any
 
 from .protocol import TranscriptDelta
 from .vendors import TtsChunk
+from .voices import voices_for_language
 
 logger = logging.getLogger("bridge_voice_worker.local")
 
@@ -612,6 +613,14 @@ class KokoroOnnxTtsProvider:
             raise ValueError(
                 f"Unknown kokoro-onnx voice(s): {', '.join(invalid)}. Available examples: {preview}"
             )
+
+    def list_voices(self) -> list[str]:
+        """Voices suited to the configured language, the default first."""
+        self.ensure_ready()
+        get_voices = getattr(self._kokoro, "get_voices", None)
+        if not callable(get_voices):
+            return [self.config.default_voice]
+        return voices_for_language(list(get_voices()), self.config.lang, self.config.default_voice)
 
     def _resolve_voice(self, voice_id: str) -> str:
         resolved = voice_id.strip() if voice_id else ""

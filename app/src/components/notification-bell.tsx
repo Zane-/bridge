@@ -10,8 +10,10 @@ import { buildItemStatusMap, formatRelativeTime, itemNeedsOperator } from '@/lib
 import { useBridgeStore } from '@/state/bridge-store';
 import { MIN_TOUCH_TARGET, radius, spacing, typography, useAppTheme } from '@/theme';
 
-export function NotificationBellButton() {
+export function NotificationBellButton({ size }: { size?: number } = {}) {
   const { colors } = useAppTheme();
+  const buttonSize = size ?? MIN_TOUCH_TARGET;
+  const isCompact = buttonSize < MIN_TOUCH_TARGET;
   const router = useRouter();
   const insets = useSafeAreaInsets();
   const {
@@ -148,10 +150,12 @@ export function NotificationBellButton() {
         accessibilityLabel={
           needsYouCount > 0 ? `Notifications (${needsYouCount} need you)` : 'Notifications'
         }
+        hitSlop={isCompact ? 4 : undefined}
         onPress={() => setOpen(true)}
         style={({ pressed }) => ({
-          minWidth: MIN_TOUCH_TARGET,
-          minHeight: MIN_TOUCH_TARGET,
+          width: buttonSize,
+          height: buttonSize,
+          flexShrink: 0,
           alignItems: 'center',
           justifyContent: 'center',
           borderRadius: radius.full,
@@ -164,7 +168,7 @@ export function NotificationBellButton() {
       >
         <Icon
           name="bell"
-          size={18}
+          size={isCompact ? 16 : 18}
           color={needsYouCount > 0 ? colors.warning : colors.textSecondary}
           filled={needsYouCount > 0}
         />
@@ -172,11 +176,11 @@ export function NotificationBellButton() {
           <View
             style={{
               position: 'absolute',
-              top: 4,
-              right: 4,
-              minWidth: 17,
-              height: 17,
-              borderRadius: 9,
+              top: isCompact ? 1 : 4,
+              right: isCompact ? 1 : 4,
+              minWidth: isCompact ? 16 : 17,
+              height: isCompact ? 16 : 17,
+              borderRadius: isCompact ? 8 : 9,
               backgroundColor: colors.danger,
               alignItems: 'center',
               justifyContent: 'center',

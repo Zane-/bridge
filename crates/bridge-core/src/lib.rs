@@ -231,8 +231,8 @@ pub use store::{
     SENDTO_EXTERNAL_REF_PREFIX, SYSTEM_AUTHOR_ID, SetTyping, SubmitReview, TALK_ONLY_CLAIM_REASON,
     THREAD_OP_EXTERNAL_REF_PREFIX, ThreadFilter, UpdateDispatchRunWorkspace, UpdateFinding,
     UpdateItem, UpdateMilestone, UpdateNotificationPreferences, UpdateThread, UpsertProject,
-    UpsertUserProfile, WAKEUP_EXTERNAL_REF_PREFIX, thread_channel, thread_op_external_ref,
-    validate_target_date,
+    UpsertUserProfile, WAKEUP_EXTERNAL_REF_PREFIX, ac_open_on_merge_children_external_ref,
+    ac_open_on_merge_pr_external_ref, thread_channel, thread_op_external_ref, validate_target_date,
 };
 pub use store::{GOAL_BUDGET_CLAIM_REASON, MEMBER_LIMIT_CLAIM_REASON, WORK_BUSY_CLAIM_REASON};
 pub use subagent::{

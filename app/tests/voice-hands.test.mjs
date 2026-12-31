@@ -2,7 +2,12 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 
-import { describeHand, getAgentFloorState, getCallHands } from '../src/lib/voice-hands.ts';
+import {
+  describeHand,
+  getAgentFloorState,
+  getCallHands,
+  shouldApplyCallSnapshot,
+} from '../src/lib/voice-hands.ts';
 
 function hand(agent_id, overrides = {}) {
   return {
@@ -68,4 +73,11 @@ test('a queue row shows the preview, and says when it is stale', () => {
   assert.equal(describeHand(hand('one', { state: 'drafting' })).note, 'Preparing an answer');
   assert.match(describeHand(hand('one', { stale: true })).note, /moved on/);
   assert.equal(describeHand(hand('one', { state: 'called' })).canCallOn, false);
+});
+
+test('a REST call snapshot is skipped if a live SSE call_updated arrived in flight', () => {
+  assert.equal(shouldApplyCallSnapshot(0, 0), true);
+  assert.equal(shouldApplyCallSnapshot(3, 3), true);
+  assert.equal(shouldApplyCallSnapshot(3, 4), false);
+  assert.equal(shouldApplyCallSnapshot(0, 2), false);
 });

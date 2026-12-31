@@ -587,6 +587,33 @@ async fn wait_for_agent_state(call: &Call, expected: &str) -> Result<()> {
     Ok(())
 }
 
+async fn wait_for_agent_turns(call: &Call, expected: i64) -> Result<Value> {
+    let path = format!("/api/calls/{}", call.id);
+    timeout(WAIT, async {
+        loop {
+            let (_, body) = send(&call.server, Method::GET, &path, &call.person, json!({})).await?;
+            if body["usage"]["agent_turns"].as_i64() == Some(expected) {
+                return anyhow::Ok(body);
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    })
+    .await?
+}
+
+async fn wait_for_replies_used(call: &Call, expected: i64) -> Result<Value> {
+    timeout(WAIT, async {
+        loop {
+            let entry = agent_entry(call).await?;
+            if entry["replies_used"].as_i64() == Some(expected) {
+                return anyhow::Ok(entry);
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    })
+    .await?
+}
+
 async fn assert_worker_usage_validation(call: &Call, path: &str) -> Result<()> {
     for token in [&call.person, &call.agent] {
         let (status, _) = send(
@@ -823,8 +850,7 @@ done
         ),
         (Some("proposed"), Some("Use 30s timeout"))
     );
-    let path = format!("/api/calls/{}", call.id);
-    let (_, call_json) = send(&call.server, Method::GET, &path, &call.person, json!({})).await?;
+    let call_json = wait_for_agent_turns(&call, 2).await?;
     let cost = call_json["usage"]["agent_cost_usd"].as_f64().unwrap_or(0.0);
     assert!(
         (cost - 0.05).abs() < 1e-6,
@@ -881,7 +907,7 @@ async fn an_interrupted_reply_marks_cut_off_and_limits_show_on_the_call() -> Res
     let cut_json: Value = serde_json::from_str(cut_line)?;
     assert_eq!(cut_json["role"], "you");
     assert_eq!(cut_json["text"], "The ");
-    let agent = agent_entry(&call).await?;
+    let agent = wait_for_replies_used(&call, 2).await?;
     assert_eq!(
         (agent["state"].as_str(), agent["replies_used"].as_i64()),
         (Some("active"), Some(2))

@@ -51,6 +51,12 @@ pub const VALID_RELEASE_SCENES: &[&str] = &[
     "review-findings",
     "post-safety",
     "update-notes",
+    "voice-call",
+    "hand-raise",
+    "agent-voices",
+    "transcript",
+    "call-followup",
+    "voice-setup",
     "generic",
 ];
 
@@ -58,7 +64,15 @@ pub const VALID_RELEASE_SCENES: &[&str] = &[
 pub const VALID_RELEASE_ACCENTS: &[&str] = &["accent", "success", "warning", "human"];
 
 /// Valid in-app Expo Router paths that a release slide CTA may deep-link to.
-pub const VALID_CTA_ROUTES: &[&str] = &["/", "/chat", "/reviews", "/board", "/hub", "/new-thread"];
+pub const VALID_CTA_ROUTES: &[&str] = &[
+    "/",
+    "/chat",
+    "/reviews",
+    "/board",
+    "/call",
+    "/hub",
+    "/new-thread",
+];
 
 /// One scannable highlight bullet inside a release slide.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -260,6 +274,12 @@ mod tests {
             manifest
                 .releases
                 .iter()
+                .any(|r| r.version == "0.11.0" && r.slides.len() >= 6)
+        );
+        assert!(
+            manifest
+                .releases
+                .iter()
                 .any(|r| r.version == "0.10.0" && r.slides.len() >= 6)
         );
         assert!(
@@ -311,6 +331,7 @@ mod tests {
                         "/chat" => Some(repo_root.join("(tabs)/chat.tsx")),
                         "/reviews" => Some(repo_root.join("(tabs)/reviews.tsx")),
                         "/board" => Some(repo_root.join("(tabs)/board.tsx")),
+                        "/call" => Some(repo_root.join("call/index.tsx")),
                         "/hub" => Some(repo_root.join("hub.tsx")),
                         "/new-thread" => Some(repo_root.join("new-thread.tsx")),
                         _ => None,
@@ -420,11 +441,16 @@ mod tests {
             "app/src/data/releases.ts BUNDLED_LATEST_VERSION must match releases.json latest_version '{latest}'"
         );
 
-        let scenes_path = repo_root.join("app/src/components/whats-new-scenes.tsx");
-        let scenes = std::fs::read_to_string(&scenes_path)
-            .expect("app/src/components/whats-new-scenes.tsx must exist");
-        check_customer_facing_copy("app/src/components/whats-new-scenes.tsx", &scenes)
-            .expect("app/src/components/whats-new-scenes.tsx must pass customer-facing rules");
+        for rel in [
+            "app/src/components/whats-new-scenes.tsx",
+            "app/src/components/whats-new/scene-primitives.tsx",
+            "app/src/components/whats-new/voice-scenes.tsx",
+        ] {
+            let scenes =
+                std::fs::read_to_string(repo_root.join(rel)).expect("scene file must exist");
+            check_customer_facing_copy(rel, &scenes)
+                .expect("release scenes must pass customer-facing rules");
+        }
     }
 
     #[test]

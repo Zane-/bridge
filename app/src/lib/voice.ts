@@ -527,7 +527,12 @@ function errorNameAndMessage(err: unknown): { name: string; message: string } {
 export function normalizeMicrophoneError(err: unknown): string {
   const { name, message } = errorNameAndMessage(err);
   const safeMsg = sanitizeVoiceErrorText(message);
-  if (name === 'NotAllowedError' || name === 'PermissionDeniedError') {
+  // React Native WebRTC reports a refused permission as SecurityError.
+  if (
+    name === 'NotAllowedError' ||
+    name === 'PermissionDeniedError' ||
+    (name === 'SecurityError' && /permission denied/i.test(message))
+  ) {
     return 'Microphone permission was denied. You can still listen to the call.';
   }
   if (name === 'NotFoundError' || name === 'DevicesNotFoundError') {
@@ -724,7 +729,7 @@ export function getDisclosureSummary(
     `Unmasked microphone audio goes to the configured LiveKit server and speech-to-text service for transcription. ` +
     `Only masked text goes to the transcript, ${routerLabel}, and text-to-speech service ` +
     `(worker: ${workerStatus}; ${speechStatus}). ` +
-    `Echo cancellation and noise suppression default on when browser audio is available.`;
+    `Echo cancellation and noise suppression default on when call audio is available.`;
 
   const safetyNote =
     `Agents use single-project read-only bcall_ credentials. Speaking never approves tasks, merges, or deploys.` +

@@ -90,7 +90,7 @@ export function CallControlsCapsule({
     : micDisconnectedInCall
       ? 'Connect audio to use microphone'
       : showMicStarting
-        ? 'Starting microphone (waiting for browser permission)'
+        ? 'Starting microphone (waiting for permission)'
         : !inCall
           ? isPtt
             ? 'Push-to-talk mode (join call to talk)'

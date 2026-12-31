@@ -11,8 +11,8 @@ use bridge_core::{
     BridgeError, CreateApproval, DecideApproval, MILESTONE_HUMAN_CHECK_ACTION_KIND,
     MILESTONE_HUMAN_CHECK_PAUSE_OPTION, MemberRole, MessageSource,
     PINNED_BUDGET_DECISION_ACTION_KIND, ProjectDispatchSettingsPatch, SYSTEM_AUTHOR_ID,
-    TOOL_APPROVAL_ALLOW_ALWAYS_PREFIX, TOOL_COMMAND_APPROVAL_ACTION_KIND, ThreadFollow,
-    ToolchainPreset, UpdateMilestone, normalize_toolchains, validate_allowed_command,
+    TOOL_COMMAND_APPROVAL_ACTION_KIND, ThreadFollow, ToolCommandApprovalEffect, UpdateMilestone,
+    normalize_toolchains, resolve_tool_command_approval_effect,
 };
 use bridge_mcp::McpCaller;
 use serde::Deserialize;
@@ -222,6 +222,10 @@ pub struct DecideApprovalBody {
     /// name) is accepted as an alias so clients can echo the stored shape.
     #[serde(default, alias = "decision_text")]
     pub other_text: Option<String>,
+    /// Tool-command approval cards: optional validated granular command prefix override
+    /// (e.g. `"python3 scripts/check-filenames.py"` instead of blanket `"python3"`).
+    #[serde(default)]
+    pub allowed_command: Option<String>,
     #[serde(default)]
     pub note: Option<String>,
 }
@@ -252,6 +256,7 @@ pub async fn decide_approval(
             decision: body.decision,
             selected_options: body.selected_options,
             other_text: body.other_text,
+            allowed_command: body.allowed_command,
             note: body.note,
             decided_by: caller.agent_id.clone(),
             decided_by_role: Some(caller.role),
@@ -265,12 +270,15 @@ pub async fn decide_approval(
     if is_owner_web_admin
         && decided.action_kind == TOOL_COMMAND_APPROVAL_ACTION_KIND
         && decided.decision_approved == Some(true)
-        && decided
-            .decision
-            .as_deref()
-            .is_some_and(|d| d.starts_with(TOOL_APPROVAL_ALLOW_ALWAYS_PREFIX))
+        && let Some(decision) = decided.decision.as_deref()
+        && let Some(effect) = resolve_tool_command_approval_effect(&decided.target, decision)?
+        && matches!(
+            effect,
+            ToolCommandApprovalEffect::EnableToolchain(_)
+                | ToolCommandApprovalEffect::AllowCommandAlways(_)
+        )
     {
-        apply_permanent_tool_command_approval(&state, &decided, &caller.agent_id).await?;
+        apply_permanent_tool_command_approval(&state, &decided, effect, &caller.agent_id).await?;
         applied_project_settings = true;
     }
 
@@ -332,16 +340,15 @@ async fn apply_milestone_human_check_decision(
     Ok(())
 }
 
-/// Applies an "Allow always" tool-command approval card to the project's live dispatch settings
-/// (enabling the matching toolchain preset when chosen, or appending the validated command prefix to
-/// `allowed_commands`) and marks the card consumed so it is not reused as a one-time grant.
+/// Applies a permanent "Allow always" tool-command approval card to the project's live dispatch
+/// settings (enabling the matching toolchain preset when chosen, or appending the validated command
+/// prefix to `allowed_commands`) and marks the card consumed so it is not reused as a one-time grant.
 async fn apply_permanent_tool_command_approval(
     state: &AppState,
     card: &ApprovalRequest,
+    effect: ToolCommandApprovalEffect,
     actor_id: &str,
 ) -> ApiResult<()> {
-    let command = validate_allowed_command(&card.target)?;
-    let decision = card.decision.as_deref().unwrap_or("");
     let current = state
         .store
         .list_project_dispatch_settings()
@@ -349,33 +356,30 @@ async fn apply_permanent_tool_command_approval(
         .into_iter()
         .find(|row| row.project_slug.eq_ignore_ascii_case(&card.project_slug));
 
-    let matched_preset = ToolchainPreset::for_command(&command).filter(|preset| {
-        decision.eq_ignore_ascii_case(&format!(
-            "{TOOL_APPROVAL_ALLOW_ALWAYS_PREFIX} ({})",
-            preset.label()
-        ))
-    });
-
-    let patch = if let Some(preset) = matched_preset {
-        let mut next = state
-            .dispatch_baseline
-            .effective_toolchains_for(&card.project_slug, current.as_ref());
-        next.push(preset);
-        ProjectDispatchSettingsPatch {
-            toolchains: Some(Some(normalize_toolchains(next))),
-            ..Default::default()
+    let patch = match effect {
+        ToolCommandApprovalEffect::EnableToolchain(preset) => {
+            let mut next = state
+                .dispatch_baseline
+                .effective_toolchains_for(&card.project_slug, current.as_ref());
+            next.push(preset);
+            ProjectDispatchSettingsPatch {
+                toolchains: Some(Some(normalize_toolchains(next))),
+                ..Default::default()
+            }
         }
-    } else {
-        let mut next = current
-            .and_then(|row| row.allowed_commands)
-            .unwrap_or_default();
-        if !next.iter().any(|existing| existing == &command) {
-            next.push(command);
+        ToolCommandApprovalEffect::AllowCommandAlways(command) => {
+            let mut next = current
+                .and_then(|row| row.allowed_commands)
+                .unwrap_or_default();
+            if !next.iter().any(|existing| existing == &command) {
+                next.push(command);
+            }
+            ProjectDispatchSettingsPatch {
+                allowed_commands: Some(Some(next)),
+                ..Default::default()
+            }
         }
-        ProjectDispatchSettingsPatch {
-            allowed_commands: Some(Some(next)),
-            ..Default::default()
-        }
+        ToolCommandApprovalEffect::AllowCommandOnce(_) => return Ok(()),
     };
 
     state

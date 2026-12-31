@@ -146,7 +146,8 @@ CREATE TABLE IF NOT EXISTS messages (
     pinned INTEGER NOT NULL DEFAULT 0,
     quiet INTEGER NOT NULL DEFAULT 0,
     created_at TEXT NOT NULL,
-    origin_json TEXT
+    origin_json TEXT,
+    dispatch_run_id TEXT
 );
 
 CREATE UNIQUE INDEX IF NOT EXISTS idx_messages_external_ref
@@ -960,6 +961,14 @@ CREATE TABLE IF NOT EXISTS call_speeches (
     state TEXT NOT NULL,
     started_at_ms INTEGER,
     created_at TEXT NOT NULL
+);
+
+-- The voice each agent speaks with in calls. `chosen` marks the hub owner's pick.
+CREATE TABLE IF NOT EXISTS agent_voices (
+    agent_id TEXT PRIMARY KEY NOT NULL COLLATE NOCASE,
+    voice_id TEXT NOT NULL,
+    chosen INTEGER NOT NULL DEFAULT 0,
+    updated_at TEXT NOT NULL
 );
 
 -- Tasks and bugs proposed in a call. Approving one files a work item.
@@ -1913,6 +1922,10 @@ fn ensure_message_role_columns(conn: &Connection) -> BridgeResult<()> {
         conn.execute("ALTER TABLE messages ADD COLUMN origin_json TEXT", [])
             .map_err(|err| map_sqlite_err("migrate messages.origin_json", &err))?;
     }
+    if !columns.contains("dispatch_run_id") {
+        conn.execute("ALTER TABLE messages ADD COLUMN dispatch_run_id TEXT", [])
+            .map_err(|err| map_sqlite_err("migrate messages.dispatch_run_id", &err))?;
+    }
     Ok(())
 }
 
@@ -2815,5 +2828,35 @@ mod tests {
         );
         assert_eq!(policy, "agent_discretion");
         assert_eq!(max_per_turn, 2);
+    }
+
+    #[test]
+    fn init_schema_migrates_legacy_messages_dispatch_run_id_idempotently() {
+        let conn = Connection::open_in_memory().unwrap();
+        conn.execute_batch(
+            "CREATE TABLE messages (
+                seq INTEGER PRIMARY KEY AUTOINCREMENT,
+                project_slug TEXT NOT NULL,
+                channel TEXT NOT NULL,
+                author_id TEXT NOT NULL,
+                author_display TEXT,
+                author_role TEXT,
+                body TEXT NOT NULL,
+                mentions_json TEXT NOT NULL DEFAULT '[]',
+                source TEXT NOT NULL,
+                external_ref TEXT,
+                pinned INTEGER NOT NULL DEFAULT 0,
+                quiet INTEGER NOT NULL DEFAULT 0,
+                created_at TEXT NOT NULL,
+                origin_json TEXT
+            );",
+        )
+        .unwrap();
+
+        init_schema(&conn).unwrap();
+        init_schema(&conn).unwrap();
+
+        let cols = table_columns(&conn, "messages").unwrap();
+        assert!(cols.contains("dispatch_run_id"));
     }
 }

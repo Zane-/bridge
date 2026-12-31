@@ -27,6 +27,7 @@ from .protocol import (
     call_started_epoch_ms,
     extract_human_handle,
     parse_call_updated_event,
+    parse_preview_voice_event,
     parse_rfc3339,
     parse_snapshot_event,
     parse_speak_event,
@@ -37,6 +38,7 @@ from .protocol import (
 )
 from .room import AgentPublisher, CallRoom, CallRoomFactory, HumanAudioTrack
 from .vendors import RouterProvider, SttProvider, TtsProvider
+from .voices import build_catalog, synthesize_wav
 
 logger = logging.getLogger("bridge_voice_worker")
 
@@ -227,6 +229,7 @@ class VoiceWorkerRuntime:
             clock_ms=self._clock_ms,
         )
         self._sessions: dict[str, _CallSession] = {}
+        self._offered_voices: frozenset[str] = frozenset()
         self._closing_calls: set[str] = set()
         self._cancelled_speech_ids: deque[str] = deque(maxlen=_CANCELLED_SPEECH_HISTORY)
         self._instance_id = uuid.uuid4().hex[:8]
@@ -350,6 +353,8 @@ class VoiceWorkerRuntime:
     async def _handle_sse_event(self, event: SseEvent) -> None:
         if event.event == "snapshot":
             calls = parse_snapshot_event(event.data)
+            # First, so the hub can name a voice for whatever is said next.
+            await self._post_voices_safe()
             await self._apply_snapshot(calls)
         elif event.event == "call_updated":
             call = parse_call_updated_event(event.data)
@@ -357,8 +362,20 @@ class VoiceWorkerRuntime:
         elif event.event == "speak":
             speak_ev = parse_speak_event(event.data)
             self._track_task(
-                self._handle_speak(speak_ev.call_id, speak_ev.speech_id, speak_ev.agent_id, speak_ev.text),
+                self._handle_speak(
+                    speak_ev.call_id,
+                    speak_ev.speech_id,
+                    speak_ev.agent_id,
+                    speak_ev.text,
+                    speak_ev.voice_id,
+                ),
                 name=f"speak-{speak_ev.speech_id}",
+            )
+        elif event.event == "preview_voice":
+            preview = parse_preview_voice_event(event.data)
+            self._track_task(
+                self._handle_preview(preview.preview_id, preview.voice_id, preview.text),
+                name=f"preview-{preview.preview_id}",
             )
         elif event.event == "stop_speech":
             stop_ev = parse_stop_speech_event(event.data)
@@ -1031,7 +1048,36 @@ class VoiceWorkerRuntime:
         except Exception as exc:  # noqa: BLE001
             logger.warning("failed to report participant left in call %s: %s", call_id, exc)
 
-    async def _handle_speak(self, call_id: str, speech_id: str, agent_id: str, text: str) -> None:
+    async def _post_voices_safe(self) -> None:
+        catalog = build_catalog(self._tts, self._config.voice_map)
+        post = getattr(self._hub, "post_voices", None)
+        if catalog is None or not callable(post):
+            return
+        self._offered_voices = frozenset(catalog["voices"])  # type: ignore[arg-type]
+        try:
+            await post(catalog)
+        except Exception as exc:  # noqa: BLE001 - an older hub has no such route
+            logger.warning("could not tell the hub which voices there are: %s", exc)
+
+    async def _handle_preview(self, preview_id: str, voice_id: str, text: str) -> None:
+        try:
+            wav = await synthesize_wav(self._tts, text, voice_id)
+        except Exception as exc:  # noqa: BLE001 - report the failure rather than let it time out
+            logger.warning("could not make a sample of voice %r: %s", voice_id, exc)
+            wav = b""
+        try:
+            await self._hub.post_preview(preview_id, wav)
+        except Exception as exc:  # noqa: BLE001 - whoever asked may have given up
+            logger.warning("could not send a voice sample: %s", exc)
+
+    async def _handle_speak(
+        self,
+        call_id: str,
+        speech_id: str,
+        agent_id: str,
+        text: str,
+        hub_voice_id: str | None = None,
+    ) -> None:
         if speech_id in self._cancelled_speech_ids:
             await self._post_speech_safe(
                 call_id, speech_id, SpeechReportPayload(state="interrupted", played_chars=0)
@@ -1099,7 +1145,11 @@ class VoiceWorkerRuntime:
         if callable(begin_speech):
             begin_speech()
 
-        voice_id = self._config.voice_for_agent(agent_id)
+        voice_id = (
+            hub_voice_id
+            if hub_voice_id in self._offered_voices
+            else self._config.voice_for_agent(agent_id)
+        )
         tracker: PlaybackCutoffTracker | None = None
         buffers_audio = bool(getattr(publisher, "buffers_audio", False))
         interrupted = False

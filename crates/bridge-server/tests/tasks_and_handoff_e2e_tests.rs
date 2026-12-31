@@ -768,3 +768,262 @@ async fn send_message_to_adds_mentions_posts_wakeup_and_excludes_from_search() -
     assert_eq!(hits[0]["seq"].as_i64(), Some(orig_seq));
     Ok(())
 }
+
+const TINY_PNG: &[u8] = &[
+    0x89, b'P', b'N', b'G', 0x0d, 0x0a, 0x1a, 0x0a, 0x00, 0x00, 0x00, 0x0d, b'I', b'H', b'D', b'R',
+    0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x01, 0x08, 0x02, 0x00, 0x00, 0x00, 0x90, 0x77, 0x53,
+    0xde, 0x00, 0x00, 0x00, 0x0c, b'I', b'D', b'A', b'T', 0x08, 0xd7, 0x63, 0xf8, 0xcf, 0xc0, 0x00,
+    0x00, 0x03, 0x01, 0x01, 0x00, 0x18, 0xdd, 0x8d, 0xb0, 0x00, 0x00, 0x00, 0x00, b'I', b'E', b'N',
+    b'D', 0xae, 0x42, 0x60, 0x82,
+];
+
+struct DispatchedMcpCtx<'a> {
+    server: &'a TestServer,
+    token: &'a str,
+    sid: &'a str,
+}
+
+impl DispatchedMcpCtx<'_> {
+    async fn call(
+        &self,
+        profile: &str,
+        run_id: Option<&str>,
+        tool_name: &str,
+        arguments: Value,
+        rpc_id: u64,
+    ) -> Result<Value> {
+        let mut req = self
+            .server
+            .client
+            .post(format!("{}/mcp", self.server.base_url))
+            .bearer_auth(self.token)
+            .header("mcp-session-id", self.sid)
+            .header("accept", "application/json, text/event-stream")
+            .header(bridge_core::DISPATCHED_SESSION_HEADER, "1")
+            .header(bridge_core::DISPATCHED_PROFILE_HEADER, profile);
+        if let Some(id) = run_id {
+            req = req.header(bridge_core::DISPATCHED_RUN_HEADER, id);
+        }
+        let resp = req
+            .json(&json!({
+                "jsonrpc": "2.0",
+                "id": rpc_id,
+                "method": "tools/call",
+                "params": { "name": tool_name, "arguments": arguments }
+            }))
+            .send()
+            .await?;
+        assert_eq!(resp.status(), StatusCode::OK);
+        Ok(resp.json().await?)
+    }
+}
+
+async fn setup_neon_worktree_session(
+    server: &TestServer,
+    wt_dir: &std::path::Path,
+) -> Result<(String, String, String)> {
+    server
+        .store
+        .upsert_project(bridge_core::UpsertProject {
+            slug: "bridge".to_string(),
+            name: "Bridge".to_string(),
+            repo: None,
+            default_branch: Some("main".to_string()),
+            goal: None,
+            codepaths: None,
+            conventions: None,
+            discord_channel_id: None,
+            discord_webhook_url: None,
+        })
+        .await?;
+    let (_, neon_tok) = server.mint_token("neon-mac", AgentRole::Agent).await?;
+    let sid = server.mcp_initialize(&neon_tok).await?;
+    server
+        .store
+        .register_agent(bridge_core::RegisterAgent {
+            agent_id: "neon-mac".to_string(),
+            display_name: "Neon".to_string(),
+            model: "gemini-neon".to_string(),
+            environment: "mac".to_string(),
+            capabilities: vec!["rust".to_string()],
+            avatar_url: None,
+        })
+        .await?;
+    let claimed = server
+        .store
+        .claim_dispatch(bridge_core::ClaimDispatch {
+            agent_id: "neon-mac".to_string(),
+            project_slug: "bridge".to_string(),
+            scope_key: "channel:general".to_string(),
+            reply_channel: "general".to_string(),
+            runtime: "agy".to_string(),
+            cwd: wt_dir.to_string_lossy().to_string(),
+            worktree_branch: Some("bridge/neon-mac/icon-test".to_string()),
+            permission_profile: bridge_core::PermissionProfile::WorktreeEdit,
+            preassigned_session_id: None,
+            trigger_seq: 1,
+            trigger_source: bridge_core::MessageSource::Web,
+            trigger_author_id: "zane".to_string(),
+            trigger_author_role: Some(AgentRole::Admin),
+            coalesced_seqs: Vec::new(),
+            worker_id: "worker-test".to_string(),
+            force_rotate: false,
+            streams_events: false,
+        })
+        .await?;
+    assert!(claimed.claimed);
+    Ok((neon_tok, sid, claimed.run.expect("run").id))
+}
+
+#[tokio::test]
+async fn mcp_file_path_uploads_attachment_icon_and_avatar() -> Result<()> {
+    let server = TestServer::spawn(AuthConfig::default(), vec![]).await?;
+    let wt_dir = std::env::temp_dir().join(format!("bridge-file-upload-{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir_all(wt_dir.join("assets"))?;
+    let icon_path = wt_dir.join("assets/app-icon.png");
+    std::fs::write(&icon_path, TINY_PNG)?;
+    let (neon_tok, sid, run_id) = setup_neon_worktree_session(&server, &wt_dir).await?;
+    let ctx = DispatchedMcpCtx {
+        server: &server,
+        token: &neon_tok,
+        sid: &sid,
+    };
+
+    // 1. bridge_attachment_upload with relative file_path infers filename when omitted.
+    let up_rpc = ctx
+        .call(
+            "worktree_edit",
+            Some(&run_id),
+            "bridge_attachment_upload",
+            json!({ "project_slug": "bridge", "file_path": "assets/app-icon.png" }),
+            40,
+        )
+        .await?;
+    assert_eq!(up_rpc["result"]["isError"], false, "up_rpc={up_rpc}");
+    let up_payload: Value =
+        serde_json::from_str(up_rpc["result"]["content"][0]["text"].as_str().unwrap())?;
+    assert_eq!(up_payload["attachment"]["filename"], "app-icon.png");
+    let stored_att = server
+        .store
+        .get_attachment(up_payload["attachment"]["id"].as_str().unwrap())
+        .await?;
+    assert_eq!(stored_att.data, TINY_PNG);
+
+    // 2. bridge_project_icon_set with relative file_path stores project icon directly.
+    let icon_rpc = ctx
+        .call(
+            "worktree_edit",
+            Some(&run_id),
+            "bridge_project_icon_set",
+            json!({ "project_slug": "bridge", "file_path": "assets/app-icon.png" }),
+            41,
+        )
+        .await?;
+    assert_eq!(icon_rpc["result"]["isError"], false, "icon_rpc={icon_rpc}");
+    assert_eq!(
+        server
+            .store
+            .get_project_icon("bridge")
+            .await?
+            .expect("project icon stored")
+            .data,
+        TINY_PNG
+    );
+
+    // 3. bridge_agent_avatar_set with absolute file_path inside worktree stores avatar.
+    let av_rpc = ctx
+        .call(
+            "worktree_edit",
+            Some(&run_id),
+            "bridge_agent_avatar_set",
+            json!({ "file_path": icon_path.to_string_lossy() }),
+            42,
+        )
+        .await?;
+    assert_eq!(av_rpc["result"]["isError"], false, "av_rpc={av_rpc}");
+    assert_eq!(
+        server
+            .store
+            .get_agent_avatar("neon-mac")
+            .await?
+            .expect("agent avatar stored")
+            .data,
+        TINY_PNG
+    );
+
+    let _ = std::fs::remove_dir_all(&wt_dir);
+    Ok(())
+}
+
+#[tokio::test]
+async fn mcp_file_path_enforces_security_boundaries() -> Result<()> {
+    let server = TestServer::spawn(AuthConfig::default(), vec![]).await?;
+    let wt_dir = std::env::temp_dir().join(format!("bridge-file-sec-{}", uuid::Uuid::new_v4()));
+    let outside_dir =
+        std::env::temp_dir().join(format!("bridge-file-outside-{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir_all(wt_dir.join("assets"))?;
+    std::fs::create_dir_all(&outside_dir)?;
+    std::fs::write(wt_dir.join("assets/app-icon.png"), TINY_PNG)?;
+    std::fs::write(wt_dir.join(".env"), b"SECRET=1")?;
+    let outside_path = outside_dir.join("leak.png");
+    std::fs::write(&outside_path, TINY_PNG)?;
+
+    let (neon_tok, sid, run_id) = setup_neon_worktree_session(&server, &wt_dir).await?;
+    let ctx = DispatchedMcpCtx {
+        server: &server,
+        token: &neon_tok,
+        sid: &sid,
+    };
+
+    let ro_rpc = ctx
+        .call(
+            "read_review_reply",
+            Some(&run_id),
+            "bridge_attachment_upload",
+            json!({ "project_slug": "bridge", "file_path": "assets/app-icon.png" }),
+            43,
+        )
+        .await?;
+    assert_eq!(ro_rpc["result"]["isError"], true);
+
+    let secret_rpc = ctx
+        .call(
+            "worktree_edit",
+            Some(&run_id),
+            "bridge_attachment_upload",
+            json!({ "project_slug": "bridge", "file_path": ".env" }),
+            44,
+        )
+        .await?;
+    assert_eq!(secret_rpc["result"]["isError"], true);
+
+    let outside_rpc = ctx
+        .call(
+            "worktree_edit",
+            Some(&run_id),
+            "bridge_project_icon_set",
+            json!({ "project_slug": "bridge", "file_path": outside_path.to_string_lossy() }),
+            45,
+        )
+        .await?;
+    assert_eq!(outside_rpc["result"]["isError"], true);
+
+    let conflict_rpc = ctx
+        .call(
+            "worktree_edit",
+            Some(&run_id),
+            "bridge_project_icon_set",
+            json!({
+                "project_slug": "bridge",
+                "file_path": "assets/app-icon.png",
+                "icon_base64": "AAAA",
+            }),
+            46,
+        )
+        .await?;
+    assert_eq!(conflict_rpc["result"]["isError"], true);
+
+    let _ = std::fs::remove_dir_all(&wt_dir);
+    let _ = std::fs::remove_dir_all(&outside_dir);
+    Ok(())
+}

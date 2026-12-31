@@ -366,7 +366,7 @@ export function ProjectToolchainsCard({
                   setCommandInput(next);
                   if (commandError) setCommandError(null);
                 }}
-                placeholder="e.g. just, cmake, swiftformat"
+                placeholder="e.g. just, python3 scripts/check.py"
                 placeholderTextColor={colors.textMuted}
                 autoCapitalize="none"
                 autoCorrect={false}

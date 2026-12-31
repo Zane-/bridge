@@ -6,6 +6,7 @@ import type {
   AgentPresence,
   AgentRunStats,
   AgentTelemetryResponse,
+  AgentVoices,
   ApprovalKind,
   ApprovalRequest,
   ApprovalState,
@@ -201,9 +202,11 @@ export function createBridgeApi(config: ApiClientConfig) {
       tokenOverride?: string;
       timeoutMs?: number;
       signal?: AbortSignal;
+      /** Give back a successful response's bytes rather than parsing them. */
+      binary?: boolean;
     },
   ): Promise<T> {
-    const base = (opts?.serverUrlOverride ?? config.getServerUrl()).trim().replace(/\/+$/, '');
+    const base =(opts?.serverUrlOverride ?? config.getServerUrl()).trim().replace(/\/+$/, '');
     const url = `${base}${path}`;
     const headers: Record<string, string> = {
       Accept: 'application/json',
@@ -266,6 +269,8 @@ export function createBridgeApi(config: ApiClientConfig) {
       }
       throw new ApiError(401, 'Authentication required');
     }
+
+    if (opts?.binary && res.ok) return (await res.arrayBuffer()) as T;
 
     const contentType = res.headers.get('content-type') ?? '';
     let parsed: unknown = null;
@@ -817,6 +822,20 @@ export function createBridgeApi(config: ApiClientConfig) {
     checkVoiceSetup: () => request<VoiceCheckReport>('POST', '/api/voice/setup/check'),
 
     getVoiceStatus: () => request<VoiceStatus>('GET', '/api/voice'),
+
+    getAgentVoices: () => request<AgentVoices>('GET', '/api/voice/agents'),
+    chooseAgentVoice: (agentId: string, voiceId: string | null) =>
+      request<AgentVoices>('PUT', `/api/voice/agents/${encodeURIComponent(agentId)}`, {
+        voice_id: voiceId,
+      }),
+    /** A WAV of the voice saying a fixed line. The hub waits up to 20 s for the worker. */
+    previewAgentVoice: (agentId: string, voiceId?: string) =>
+      request<ArrayBuffer>(
+        'POST',
+        `/api/voice/agents/${encodeURIComponent(agentId)}/preview`,
+        voiceId ? { voice_id: voiceId } : {},
+        { binary: true, timeoutMs: 30_000 },
+      ),
 
     listCalls: (projectSlug: string, limit?: number) =>
       request<Call[]>(

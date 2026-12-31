@@ -9,10 +9,10 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use async_trait::async_trait;
 use bridge_core::{
     AcquireLock, ActingSession, ActiveWaiter, AgentActivity, AgentDispatchSettings, AgentPresence,
-    AgentRunStats, ApplyTaskExport, ApprovalFilter, ApprovalKind, ApprovalRequest, AttachmentMeta,
-    AttachmentStorageUsage, BridgeError, BridgeResult, BridgeStore, Call, CallLine, CallProposal,
-    ChatSearchHit, ChatSearchQuery, ClaimDispatch, ClaimDispatchOutcome, ClaimItem, CloseHandout,
-    CompleteDispatchRun, CreateApproval, CreateAttachment, CreateInvite, CreateItem,
+    AgentRunStats, AgentVoice, ApplyTaskExport, ApprovalFilter, ApprovalKind, ApprovalRequest,
+    AttachmentMeta, AttachmentStorageUsage, BridgeError, BridgeResult, BridgeStore, Call, CallLine,
+    CallProposal, ChatSearchHit, ChatSearchQuery, ClaimDispatch, ClaimDispatchOutcome, ClaimItem,
+    CloseHandout, CompleteDispatchRun, CreateApproval, CreateAttachment, CreateInvite, CreateItem,
     CreateMilestone, CreateSubagentTask, CreateThread, CreateToken, CreatedInvite, CreatedToken,
     DEFAULT_MAX_ATTACHMENT_STORAGE_BYTES, DEFAULT_TYPING_TTL_SECS, DEFAULT_WAITER_GRACE_SECS,
     DailyReport, DecideApproval, DelegationGrant, DispatchControl, DispatchRouteFilter,
@@ -30,7 +30,7 @@ use bridge_core::{
     ThreadFollow, TokenRecord, TypingIndicator, UpdateDispatchRunWorkspace, UpdateFinding,
     UpdateItem, UpdateMilestone, UpdateNotificationPreferences, UpdateReportSettings,
     UpdateSubagentTask, UpdateThread, UpsertProject, UpsertUserProfile, UserProfile, VendorStatus,
-    WorkItem, WorkQueueAgentOptIn, WorkQueueHandout, WorkQueueShift, is_expired,
+    VoiceCatalog, WorkItem, WorkQueueAgentOptIn, WorkQueueHandout, WorkQueueShift, is_expired,
     is_typed_by_person, mask_agent_text, masked, now_rfc3339, now_utc, rfc3339_after_secs_from,
 };
 use rusqlite::Connection;
@@ -42,11 +42,11 @@ use crate::helpers::{map_sqlite_err, storage_err};
 use crate::messages::Mentions;
 use crate::voice_health::VoiceHealth;
 use crate::{
-    approvals, attachments, autopilots, call_wrapup, calls, claim_guards, context_hooks,
-    delegation, dispatch, files, findings, goal_checkins, goals, invites, items, locks, members,
-    memories, messages, milestones, not_started, notifications, origin, profiles, projects,
-    proposals, releases, reports, reviews, runs, schema, search, skills, subagents, task_sync,
-    threads, tokens, transcript, verifications, work_queue,
+    agent_voices, approvals, attachments, autopilots, call_wrapup, calls, claim_guards,
+    context_hooks, delegation, dispatch, files, findings, goal_checkins, goals, invites, items,
+    locks, members, memories, messages, milestones, not_started, notifications, origin, profiles,
+    projects, proposals, releases, reports, reviews, runs, schema, search, skills, subagents,
+    task_sync, threads, tokens, transcript, verifications, work_queue,
 };
 
 /// Broadcast channel capacity for live [`HubEvent`] notifications.
@@ -519,6 +519,21 @@ impl BridgeStore for SqliteStore {
 
     fn subscribe_speech(&self) -> broadcast::Receiver<SpeechCommand> {
         self.speech.subscribe()
+    }
+
+    async fn agent_voices(
+        &self,
+        catalog: VoiceCatalog,
+        agents: Vec<String>,
+    ) -> BridgeResult<Vec<AgentVoice>> {
+        self.with_conn(move |conn| agent_voices::resolve(conn, &catalog, &agents))
+            .await
+    }
+
+    async fn choose_agent_voice(&self, agent_id: &str, voice_id: Option<&str>) -> BridgeResult<()> {
+        let (agent, voice) = (agent_id.to_string(), voice_id.map(str::to_string));
+        self.with_conn(move |conn| agent_voices::choose(conn, &agent, voice.as_deref()))
+            .await
     }
 
     fn connect_voice_worker(
@@ -1634,6 +1649,24 @@ impl BridgeStore for SqliteStore {
             self.emit_milestone_rollups(milestones).await;
         }
         Ok(reclaimed)
+    }
+
+    async fn list_items_with_open_pr_refs(
+        &self,
+        project_slug: &str,
+    ) -> BridgeResult<std::collections::BTreeSet<String>> {
+        let slug = project_slug.to_string();
+        self.with_conn(move |conn| work_queue::list_items_with_open_pr_refs(conn, &slug))
+            .await
+    }
+
+    async fn list_items_with_ac_open_on_merge_pr_ref(
+        &self,
+        project_slug: &str,
+    ) -> BridgeResult<std::collections::BTreeSet<String>> {
+        let slug = project_slug.to_string();
+        self.with_conn(move |conn| work_queue::list_items_with_ac_open_on_merge_pr_ref(conn, &slug))
+            .await
     }
 
     async fn list_work_queue_agent_opt_ins(

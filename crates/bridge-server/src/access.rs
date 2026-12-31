@@ -208,6 +208,10 @@ pub const ROUTE_ACCESS: &[(Method, &str, MemberAccess)] = &[
     // Names the hub's environment variables and LiveKit address, and makes it call LiveKit.
     (Method::GET, "/api/voice/setup", OwnerOnly),
     (Method::POST, "/api/voice/setup/check", OwnerOnly),
+    // Lists the owner's agents, and a sample makes the worker's machine do speech work.
+    (Method::GET, "/api/voice/agents", OwnerOnly),
+    (Method::PUT, "/api/voice/agents/{agent_id}", OwnerOnly),
+    (Method::POST, "/api/voice/agents/{agent_id}/preview", OwnerOnly),
     (Method::GET, "/api/projects/{slug}/calls", Project(Named, Viewer)),
     (Method::POST, "/api/projects/{slug}/calls", Project(Named, Contributor)),
     (Method::GET, "/api/calls/{id}", Project(Call, Viewer)),

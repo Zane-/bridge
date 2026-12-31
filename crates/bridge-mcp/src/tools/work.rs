@@ -202,43 +202,64 @@ struct ProjectIconSetArgs {
     #[serde(default)]
     attachment_id: Option<String>,
     #[serde(default)]
+    file_path: Option<String>,
+    #[serde(default)]
+    branch: Option<String>,
+    #[serde(default)]
     remove: Option<bool>,
 }
 
-pub(crate) async fn handle_project_icon_set(state: &McpState, raw: Value) -> BridgeResult<Value> {
+pub(crate) async fn handle_project_icon_set(
+    state: &McpState,
+    caller: &McpCaller,
+    raw: Value,
+) -> BridgeResult<Value> {
     let args: ProjectIconSetArgs = parse_args(raw)?;
     let slug = require_non_empty("project_slug", &args.project_slug)?;
-    let icon_bytes = if args.remove == Some(true) {
-        None
-    } else if let Some(raw_b64) = args
-        .icon_base64
-        .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-    {
-        Some(crate::tools::attachments::decode_base64(
-            raw_b64,
+    let b64 = crate::tools::attachments::clean_opt(args.icon_base64);
+    let att_raw = crate::tools::attachments::clean_opt(args.attachment_id);
+    let file_path = crate::tools::attachments::clean_opt(args.file_path);
+    let remove = args.remove == Some(true);
+    let icon_bytes = match (remove, b64, att_raw, file_path) {
+        (true, None, None, None) => None,
+        (false, Some(raw_b64), None, None) => Some(crate::tools::attachments::decode_base64(
+            &raw_b64,
             bridge_core::MAX_PROJECT_ICON_BYTES,
-        )?)
-    } else if let Some(att_raw) = args
-        .attachment_id
-        .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-    {
-        let att_id = crate::tools::attachments::normalize_attachment_id(att_raw);
-        let stored = state.store.get_attachment(att_id).await?;
-        if !stored.meta.project_slug.eq_ignore_ascii_case(&slug) {
-            return Err(BridgeError::InvalidInput(format!(
-                "attachment '{att_id}' belongs to project '{}', not '{slug}'",
-                stored.meta.project_slug
-            )));
+        )?),
+        (false, None, Some(att_raw), None) => {
+            let att_id = crate::tools::attachments::normalize_attachment_id(&att_raw);
+            let stored = state.store.get_attachment(att_id).await?;
+            if !stored.meta.project_slug.eq_ignore_ascii_case(&slug) {
+                return Err(BridgeError::InvalidInput(format!(
+                    "attachment '{att_id}' belongs to project '{}', not '{slug}'",
+                    stored.meta.project_slug
+                )));
+            }
+            Some(stored.data)
         }
-        Some(stored.data)
-    } else {
-        return Err(BridgeError::InvalidInput(
-            "provide icon_base64, attachment_id, or remove=true".to_string(),
-        ));
+        (false, None, None, Some(path)) => {
+            let (bytes, _) = crate::tools::local_files::read_local_upload_file(
+                state,
+                caller,
+                Some(&slug),
+                args.branch.as_deref(),
+                &path,
+                bridge_core::MAX_PROJECT_ICON_BYTES,
+            )
+            .await?;
+            Some(bytes)
+        }
+        (false, None, None, None) => {
+            return Err(BridgeError::InvalidInput(
+                "provide file_path, icon_base64, attachment_id, or remove=true".to_string(),
+            ));
+        }
+        _ => {
+            return Err(BridgeError::InvalidInput(
+                "provide only one of file_path, icon_base64, attachment_id, or remove=true"
+                    .to_string(),
+            ));
+        }
     };
 
     let mut project = state.store.set_project_icon(&slug, icon_bytes).await?;
@@ -258,6 +279,10 @@ struct AgentAvatarSetArgs {
     #[serde(default)]
     attachment_id: Option<String>,
     #[serde(default)]
+    file_path: Option<String>,
+    #[serde(default)]
+    branch: Option<String>,
+    #[serde(default)]
     remove: Option<bool>,
 }
 
@@ -271,31 +296,44 @@ pub(crate) async fn handle_agent_avatar_set(
     }
     let args: AgentAvatarSetArgs = parse_args(raw)?;
     let agent_id = resolve_self_actor(args.agent_id, caller, "agent_id")?;
-    let avatar_bytes = if args.remove == Some(true) {
-        None
-    } else if let Some(raw_b64) = args
-        .avatar_base64
-        .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-    {
-        Some(crate::tools::attachments::decode_base64(
-            raw_b64,
+    let b64 = crate::tools::attachments::clean_opt(args.avatar_base64);
+    let att_raw = crate::tools::attachments::clean_opt(args.attachment_id);
+    let file_path = crate::tools::attachments::clean_opt(args.file_path);
+    let remove = args.remove == Some(true);
+    let avatar_bytes = match (remove, b64, att_raw, file_path) {
+        (true, None, None, None) => None,
+        (false, Some(raw_b64), None, None) => Some(crate::tools::attachments::decode_base64(
+            &raw_b64,
             bridge_core::MAX_AGENT_AVATAR_BYTES,
-        )?)
-    } else if let Some(att_raw) = args
-        .attachment_id
-        .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-    {
-        let att_id = crate::tools::attachments::normalize_attachment_id(att_raw);
-        let stored = state.store.get_attachment(att_id).await?;
-        Some(stored.data)
-    } else {
-        return Err(BridgeError::InvalidInput(
-            "provide avatar_base64, attachment_id, or remove=true".to_string(),
-        ));
+        )?),
+        (false, None, Some(att_raw), None) => {
+            let att_id = crate::tools::attachments::normalize_attachment_id(&att_raw);
+            let stored = state.store.get_attachment(att_id).await?;
+            Some(stored.data)
+        }
+        (false, None, None, Some(path)) => {
+            let (bytes, _) = crate::tools::local_files::read_local_upload_file(
+                state,
+                caller,
+                None,
+                args.branch.as_deref(),
+                &path,
+                bridge_core::MAX_AGENT_AVATAR_BYTES,
+            )
+            .await?;
+            Some(bytes)
+        }
+        (false, None, None, None) => {
+            return Err(BridgeError::InvalidInput(
+                "provide file_path, avatar_base64, attachment_id, or remove=true".to_string(),
+            ));
+        }
+        _ => {
+            return Err(BridgeError::InvalidInput(
+                "provide only one of file_path, avatar_base64, attachment_id, or remove=true"
+                    .to_string(),
+            ));
+        }
     };
 
     let presence = state

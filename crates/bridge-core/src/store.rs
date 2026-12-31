@@ -1067,6 +1067,10 @@ pub struct DecideApproval {
     /// Decision cards: free-form "Other" answer (requires `allow_other`).
     #[serde(default, alias = "decision_text")]
     pub other_text: Option<String>,
+    /// Tool-command approval cards: optional validated granular command prefix override
+    /// (e.g. `"python3 scripts/check-filenames.py"` instead of blanket `"python3"`).
+    #[serde(default)]
+    pub allowed_command: Option<String>,
     /// Optional operator note.
     #[serde(default)]
     pub note: Option<String>,
@@ -1695,8 +1699,8 @@ pub trait BridgeStore: Send + Sync {
     }
 
     /// Moves stale unassigned `in_progress` tasks/bugs (no assignee, no PR, no open handout, no
-    /// linked PR refs, no open subtasks, and no active dispatch run) back to `ready` so the work
-    /// queue can hand them out again.
+    /// open or unknown linked PR refs, no open subtasks, and no active dispatch run) back to
+    /// `ready` so the work queue can hand them out again.
     ///
     /// When `milestone_ids` is `Some`, only items belonging to one of those milestones are
     /// reclaimed.
@@ -1708,6 +1712,29 @@ pub trait BridgeStore: Send + Sync {
     ) -> BridgeResult<Vec<WorkItem>> {
         let _ = (project_slug, milestone_ids, active_scopes);
         Ok(Vec::new())
+    }
+
+    /// Returns IDs of open (non-archived, non-merged, non-closed) items in `project_slug`
+    /// referenced by at least one `pr_task_refs` entry whose PR is not known to be finished
+    /// (`merged`/`closed`, archived, or recorded merged via `ac-open-on-merge:<id>:pr:<n>`).
+    ///
+    /// Excludes each item's own `pr_number` column, which callers evaluate directly.
+    async fn list_items_with_open_pr_refs(
+        &self,
+        project_slug: &str,
+    ) -> BridgeResult<std::collections::BTreeSet<String>> {
+        let _ = project_slug;
+        Ok(std::collections::BTreeSet::new())
+    }
+
+    /// Returns IDs of open (non-archived, non-merged, non-closed) non-PR items in `project_slug`
+    /// that have an `ac-open-on-merge:<id>:pr:<n>` marker for any PR number in `pr_task_refs`.
+    async fn list_items_with_ac_open_on_merge_pr_ref(
+        &self,
+        project_slug: &str,
+    ) -> BridgeResult<std::collections::BTreeSet<String>> {
+        let _ = project_slug;
+        Ok(std::collections::BTreeSet::new())
     }
 
     /// Lists per-agent work queue opt-in records for one project.
@@ -3769,6 +3796,23 @@ pub trait BridgeStore: Send + Sync {
     /// [`Self::subscribe_captions`] so that captions cannot push one of these out.
     fn subscribe_speech(&self) -> broadcast::Receiver<crate::SpeechCommand> {
         broadcast::channel(1).1
+    }
+
+    /// The voice of each of `agents`, in order (`assign_voices`). A voice the hub gives an agent
+    /// is kept, so it sounds the same next time.
+    async fn agent_voices(
+        &self,
+        catalog: crate::VoiceCatalog,
+        agents: Vec<String>,
+    ) -> BridgeResult<Vec<crate::AgentVoice>> {
+        let _ = (catalog, agents);
+        Err(calls_unsupported())
+    }
+
+    /// Keeps the hub owner's choice of an agent's voice, or forgets it when `voice_id` is `None`.
+    async fn choose_agent_voice(&self, agent_id: &str, voice_id: Option<&str>) -> BridgeResult<()> {
+        let _ = (agent_id, voice_id);
+        Err(calls_unsupported())
     }
 
     /// Records that a voice worker's events stream is open, until the returned guard is dropped.

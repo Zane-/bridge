@@ -15,7 +15,7 @@ use crate::protocol::ToolCallResult;
 use crate::state::{McpCaller, McpState};
 use crate::tools::{parse_args, require_non_empty};
 
-fn clean_opt(value: Option<String>) -> Option<String> {
+pub(super) fn clean_opt(value: Option<String>) -> Option<String> {
     value
         .map(|s| s.trim().to_string())
         .filter(|s| !s.is_empty())
@@ -95,13 +95,18 @@ fn is_text_content_type(content_type: &str) -> bool {
 struct AttachmentUploadArgs {
     #[serde(alias = "project")]
     project_slug: String,
-    filename: String,
+    #[serde(default)]
+    filename: Option<String>,
     #[serde(default)]
     content_type: Option<String>,
     #[serde(default)]
     text_content: Option<String>,
     #[serde(default)]
     data_base64: Option<String>,
+    #[serde(default)]
+    file_path: Option<String>,
+    #[serde(default)]
+    branch: Option<String>,
 }
 
 fn decode_b64_char(b: u8) -> Option<u8> {
@@ -209,10 +214,11 @@ pub(super) async fn handle_attachment_upload(
 ) -> BridgeResult<Value> {
     let args: AttachmentUploadArgs = parse_args(raw_args)?;
     let project_slug = require_non_empty("project_slug", &args.project_slug)?;
-    let filename = require_non_empty("filename", &args.filename)?;
+    let explicit_filename = clean_opt(args.filename);
+    let file_path = clean_opt(args.file_path);
 
-    let data = match (args.text_content, args.data_base64) {
-        (Some(text), None) => {
+    let (data, inferred_filename) = match (args.text_content, args.data_base64, file_path) {
+        (Some(text), None, None) => {
             if text.is_empty() {
                 return Err(BridgeError::InvalidInput(
                     "text_content must not be empty".to_string(),
@@ -224,20 +230,35 @@ pub(super) async fn handle_attachment_upload(
                     "attachment exceeds maximum size of {MAX_ATTACHMENT_BYTES} bytes"
                 )));
             }
-            bytes
+            (bytes, None)
         }
-        (None, Some(b64)) => decode_base64(&b64, MAX_ATTACHMENT_BYTES)?,
-        (Some(_), Some(_)) => {
+        (None, Some(b64), None) => (decode_base64(&b64, MAX_ATTACHMENT_BYTES)?, None),
+        (None, None, Some(path)) => {
+            crate::tools::local_files::read_local_upload_file(
+                state,
+                caller,
+                Some(&project_slug),
+                args.branch.as_deref(),
+                &path,
+                MAX_ATTACHMENT_BYTES,
+            )
+            .await?
+        }
+        (None, None, None) => {
             return Err(BridgeError::InvalidInput(
-                "provide either 'text_content' or 'data_base64', not both".to_string(),
+                "provide one of 'text_content' (UTF-8), 'data_base64' (binary), or 'file_path' (local workspace file)".to_string(),
             ));
         }
-        (None, None) => {
+        _ => {
             return Err(BridgeError::InvalidInput(
-                "provide either 'text_content' (UTF-8) or 'data_base64' (binary)".to_string(),
+                "provide only one of 'text_content', 'data_base64', or 'file_path'".to_string(),
             ));
         }
     };
+
+    let filename = explicit_filename
+        .or(inferred_filename)
+        .ok_or_else(|| BridgeError::InvalidInput("'filename' must not be empty".to_string()))?;
 
     let meta = state
         .store
@@ -356,10 +377,10 @@ fn is_active_run_state(state: DispatchRunState) -> bool {
     matches!(state, DispatchRunState::Claimed | DispatchRunState::Running)
 }
 
-async fn resolve_active_worktree_run(
+pub(super) async fn resolve_active_worktree_run(
     state: &McpState,
     caller: &McpCaller,
-    project_slug: &str,
+    project_slug: Option<&str>,
     branch_hint: Option<&str>,
 ) -> BridgeResult<DispatchRun> {
     if let Some(run_id) = caller.dispatched_run_id.as_deref() {
@@ -369,6 +390,9 @@ async fn resolve_active_worktree_run(
             .await?
             .ok_or_else(|| BridgeError::NotFound(format!("dispatch run {run_id}")))?;
         if !run.agent_id.eq_ignore_ascii_case(&caller.agent_id) {
+            return Err(BridgeError::Forbidden);
+        }
+        if run.permission_profile != PermissionProfile::WorktreeEdit {
             return Err(BridgeError::Forbidden);
         }
         if !is_active_run_state(run.state) {
@@ -381,20 +405,25 @@ async fn resolve_active_worktree_run(
 
     // Drivers with static MCP server configs (without per-run headers) resolve their active
     // worktree_edit run by agent + project, optionally disambiguated by current git branch.
-    let mut active: Vec<DispatchRun> = state
-        .store
-        .query_dispatch_runs(DispatchRunFilter {
-            agent_id: Some(caller.agent_id.clone()),
-            project_slug: Some(project_slug.to_string()),
-            limit: Some(20),
-            ..DispatchRunFilter::default()
-        })
-        .await?
-        .into_iter()
-        .filter(|r| {
-            is_active_run_state(r.state) && r.permission_profile == PermissionProfile::WorktreeEdit
-        })
-        .collect();
+    let mut active: Vec<DispatchRun> = if let Some(slug) = project_slug {
+        state
+            .store
+            .query_dispatch_runs(DispatchRunFilter {
+                agent_id: Some(caller.agent_id.clone()),
+                project_slug: Some(slug.to_string()),
+                limit: Some(20),
+                ..DispatchRunFilter::default()
+            })
+            .await?
+            .into_iter()
+            .filter(|r| {
+                is_active_run_state(r.state)
+                    && r.permission_profile == PermissionProfile::WorktreeEdit
+            })
+            .collect()
+    } else {
+        Vec::new()
+    };
 
     if active.is_empty() && caller.held_to.is_none() {
         active = state
@@ -453,7 +482,8 @@ async fn resolve_stage_dir(
                     .to_string(),
             ));
         }
-        let run = resolve_active_worktree_run(state, caller, project_slug, branch_hint).await?;
+        let run =
+            resolve_active_worktree_run(state, caller, Some(project_slug), branch_hint).await?;
         let route = state
             .store
             .get_session_route(&run.route_id)

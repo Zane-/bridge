@@ -3,6 +3,7 @@
 
 #![forbid(unsafe_code)]
 
+mod agent_voices;
 mod approvals;
 mod attachments;
 mod autopilots;

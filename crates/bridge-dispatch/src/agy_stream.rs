@@ -109,7 +109,7 @@ impl AgyUsageAccumulator {
 #[derive(Debug, Default)]
 pub struct AgyTranscriptParser {
     cwd: Option<PathBuf>,
-    pending_calls: VecDeque<String>,
+    pending_calls: VecDeque<(String, bool)>,
     skip_results_until_next_planner: bool,
     usage: AgyUsageAccumulator,
     synthetic_step: u64,
@@ -193,7 +193,8 @@ impl AgyTranscriptParser {
                 let (display_tool, summary, files) =
                     summarize_agy_tool(tool_name, args, self.cwd.as_deref());
                 let call_id = format!("agy-s{step_index}-t{idx}");
-                self.pending_calls.push_back(call_id.clone());
+                self.pending_calls
+                    .push_back((call_id.clone(), tool_name == "run_command"));
                 out.push(RunEventData::ToolCall {
                     call_id,
                     tool: display_tool,
@@ -221,7 +222,7 @@ impl AgyTranscriptParser {
         if self.skip_results_until_next_planner {
             return Vec::new();
         }
-        let Some(call_id) = self.pending_calls.pop_front() else {
+        let Some((call_id, is_run_command)) = self.pending_calls.pop_front() else {
             return Vec::new();
         };
         let status = val.get("status").and_then(Value::as_str).unwrap_or("");
@@ -230,11 +231,25 @@ impl AgyTranscriptParser {
             .get("error")
             .and_then(Value::as_str)
             .and_then(first_meaningful_line);
-        if let Some(raw_err) = val.get("error").and_then(Value::as_str)
-            && let Some(cmd) = extract_agy_denied_command(raw_err)
-            && !self.denied_commands.contains(&cmd)
-        {
-            self.denied_commands.push(cmd);
+        let is_error_step =
+            status.eq_ignore_ascii_case("ERROR") || status.eq_ignore_ascii_case("FAILED");
+        // Only record permission-denied shell commands for actual `run_command` steps that were
+        // blocked before execution (`exit_code.is_none()`), preventing non-command tools or
+        // command stdout/stderr from spoofing `denied_commands`.
+        if is_run_command && exit_code.is_none() {
+            let err_sources = [
+                val.get("error").and_then(Value::as_str),
+                is_error_step
+                    .then(|| val.get("content").and_then(Value::as_str))
+                    .flatten(),
+            ];
+            for raw_err in err_sources.into_iter().flatten() {
+                if let Some(cmd) = extract_agy_denied_command(raw_err)
+                    && !self.denied_commands.contains(&cmd)
+                {
+                    self.denied_commands.push(cmd);
+                }
+            }
         }
         let ok = status.eq_ignore_ascii_case("DONE")
             && error_line.is_none()
@@ -300,12 +315,44 @@ fn first_meaningful_line(text: &str) -> Option<&str> {
 
 /// Extracts the raw command string from Agy's permission-denial error format:
 /// `permission check failed for command "<cmd>": user denied permission to run command...`
+///
+/// Handles Go `%q`-style escaped quotes and backslashes inside `<cmd>` (for example,
+/// `python3 -c \"import base64; ...\"`) and ignores non-command denials such as
+/// `permission check failed for unsandboxed "..."`.
 fn extract_agy_denied_command(error_text: &str) -> Option<String> {
     const MARKER: &str = "permission check failed for command \"";
     let start = error_text.find(MARKER)? + MARKER.len();
     let rest = &error_text[start..];
-    let end = rest.find("\":").or_else(|| rest.find('"'))?;
-    let cmd = rest[..end].trim();
+    let mut out = String::new();
+    let mut escaped = false;
+    let mut closed = false;
+    for ch in rest.chars() {
+        if escaped {
+            match ch {
+                '"' => out.push('"'),
+                '\\' => out.push('\\'),
+                'n' => out.push('\n'),
+                't' => out.push('\t'),
+                'r' => out.push('\r'),
+                other => {
+                    out.push('\\');
+                    out.push(other);
+                }
+            }
+            escaped = false;
+        } else if ch == '\\' {
+            escaped = true;
+        } else if ch == '"' {
+            closed = true;
+            break;
+        } else {
+            out.push(ch);
+        }
+    }
+    if !closed {
+        return None;
+    }
+    let cmd = out.trim();
     (!cmd.is_empty()).then(|| cmd.to_string())
 }
 
@@ -1199,5 +1246,243 @@ mod tests {
             }
         );
         assert!(!format!("{events:?}").contains("SECRET"));
+    }
+
+    #[test]
+    fn extracts_escaped_denied_command_from_error_content_and_ignores_done_and_unsandboxed() {
+        let mut parser = AgyTranscriptParser::new(None);
+        // 1. Real Agy `status: ERROR` puts the permission error in `content` with escaped quotes.
+        let p1 = r#"{"step_index":50,"source":"MODEL","type":"PLANNER_RESPONSE","status":"DONE","tool_calls":[{"name":"run_command","args":{"CommandLine":"\"python3 -c \\\"import base64; print(1)\\\"\""}}]}"#;
+        let r1 = r#"{"step_index":51,"source":"MODEL","type":"GENERIC","status":"ERROR","content":"Created At: now\nCompleted At: now\nEncountered error in step execution: permission check failed for command \"python3 -c \\\"import base64; print(1)\\\"\": user denied permission to run command:\npython3 -c \"import base64; print(1)\""}"#;
+        let _ = parser.parse_line(p1);
+        let evs1 = parser.parse_line(r1);
+        assert_eq!(evs1.len(), 1);
+        assert!(matches!(
+            evs1[0],
+            RunEventData::ToolResult { ok: false, .. }
+        ));
+        assert_eq!(
+            parser.denied_commands(),
+            vec![r#"python3 -c "import base64; print(1)""#.to_string()]
+        );
+
+        // 2. Non-command `unsandboxed` denials (e.g. run_workflow) are NOT added as shell commands.
+        let p2 = r#"{"step_index":52,"source":"MODEL","type":"PLANNER_RESPONSE","status":"DONE","tool_calls":[{"name":"run_workflow","args":{}}]}"#;
+        let r2 = r#"{"step_index":53,"source":"MODEL","type":"GENERIC","status":"ERROR","content":"permission check failed for unsandboxed \"print(1)\": user denied permission"}"#;
+        let _ = parser.parse_line(p2);
+        let _ = parser.parse_line(r2);
+        assert_eq!(parser.denied_commands().len(), 1);
+
+        // 3. A `DONE` step whose `content` mentions the marker (e.g. reading test source) must NOT spoof denied_commands.
+        let p3 = r#"{"step_index":54,"source":"MODEL","type":"PLANNER_RESPONSE","status":"DONE","tool_calls":[{"name":"read_file","args":{"Path":"\"/wt/test.rs\""}}]}"#;
+        let r3 = r#"{"step_index":55,"source":"MODEL","type":"GENERIC","status":"DONE","content":"permission check failed for command \"sips -z 512 512 a.png\": user denied"}"#;
+        let _ = parser.parse_line(p3);
+        let _ = parser.parse_line(r3);
+        assert_eq!(parser.denied_commands().len(), 1);
+
+        // 4. A failing non-command tool (e.g. `edit_file`) or a `run_command` that actually ran
+        // (`exit_code: 1`) must NOT spoof `denied_commands` via echoed error text.
+        let p4 = r#"{"step_index":56,"source":"MODEL","type":"PLANNER_RESPONSE","status":"DONE","tool_calls":[{"name":"edit_file","args":{"Path":"\"/wt/a.rs\""}},{"name":"run_command","args":{"CommandLine":"\"cargo test\""}}]}"#;
+        let r4a = r#"{"step_index":57,"source":"MODEL","type":"GENERIC","status":"ERROR","content":"permission check failed for command \"sips -z 512 512 spoof.png\": user denied"}"#;
+        let r4b = r#"{"step_index":58,"source":"MODEL","type":"GENERIC","status":"ERROR","exit_code":1,"content":"permission check failed for command \"sips -z 512 512 exit1.png\": user denied"}"#;
+        let _ = parser.parse_line(p4);
+        let _ = parser.parse_line(r4a);
+        let _ = parser.parse_line(r4b);
+        assert_eq!(parser.denied_commands().len(), 1);
+    }
+
+    #[cfg(unix)]
+    fn recovery_test_req(
+        workdir: PathBuf,
+        run_id: &str,
+        prompt: &str,
+        ev_tx: mpsc::UnboundedSender<RunEventData>,
+    ) -> crate::driver::DriverTurnRequest {
+        use bridge_core::PermissionProfile;
+
+        use crate::driver::{DriverTurnRequest, TurnHooks};
+
+        DriverTurnRequest {
+            agent_id: "neon-mac".to_string(),
+            run_id: run_id.to_string(),
+            project_slug: "bridge".to_string(),
+            scope_key: "channel:general".to_string(),
+            reply_channel: "general".to_string(),
+            cwd: workdir,
+            permission_profile: PermissionProfile::WorktreeEdit,
+            allow_approval_gated_merge: false,
+            hub_url: "http://127.0.0.1:7777".to_string(),
+            bridge_token: "test-token".to_string(),
+            session_id: String::new(),
+            resume_existing: false,
+            prompt: prompt.to_string(),
+            timeout_secs: 15,
+            model: None,
+            effort: None,
+            allowed_tools: Vec::new(),
+            toolchains: Vec::new(),
+            extra_allowed_commands: Vec::new(),
+            extra_args: Vec::new(),
+            cargo_target_dir: None,
+            nice_level: None,
+            lease_env: None,
+            hooks: TurnHooks {
+                cancel: None,
+                stdout_lines: None,
+                run_events: Some(ev_tx),
+                worktree_lock: None,
+            },
+        }
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn agy_recovery_turn_tails_live_events_and_pauses_on_approvable_command() {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        use crate::driver::{AgentDriver as _, AgyDriver};
+
+        let tmp = TempDirGuard::new("recovery-pause");
+        let brain = tmp.path().join("brain");
+        let workdir = tmp.path().join("repo");
+        fs::create_dir_all(&brain).unwrap();
+        fs::create_dir_all(&workdir).unwrap();
+
+        let fake_agy = tmp.path().join("fake-agy.sh");
+        let counter = tmp.path().join("calls.txt");
+        let transcript = transcript_path_for_session(&brain, "sid-rec-1");
+        let script = format!(
+            "#!/bin/sh\n\
+             mkdir -p \"{}\"\n\
+             if [ ! -f \"{}\" ]; then\n\
+               echo 1 > \"{}\"\n\
+               printf '%s\\n' '{{\"step_index\":0,\"type\":\"USER_INPUT\",\"content\":\"Scope: channel:general\"}}' > \"{}\"\n\
+               printf '%s\\n' '{{\"step_index\":1,\"source\":\"MODEL\",\"type\":\"PLANNER_RESPONSE\",\"status\":\"DONE\",\"input_tokens\":100,\"output_tokens\":20,\"tool_calls\":[{{\"name\":\"run_workflow\",\"args\":{{}}}}]}}' >> \"{}\"\n\
+               printf '%s\\n' '{{\"step_index\":2,\"source\":\"MODEL\",\"type\":\"GENERIC\",\"status\":\"ERROR\",\"content\":\"permission check failed for unsandboxed \\\"print(1)\\\": user denied\"}}' >> \"{}\"\n\
+               printf '%s\\n' '{{\"session_id\":\"sid-rec-1\",\"response\":\"\",\"denied_actions\":[{{\"action\":\"command\",\"display_name\":\"RunWorkflow\"}}]}}'\n\
+             else\n\
+               printf '%s\\n' '{{\"step_index\":3,\"source\":\"MODEL\",\"type\":\"PLANNER_RESPONSE\",\"status\":\"DONE\",\"input_tokens\":250,\"output_tokens\":45,\"tool_calls\":[{{\"name\":\"run_command\",\"args\":{{\"CommandLine\":\"\\\"sips -z 512 512 icon.png\\\"\",\"toolSummary\":\"\\\"Resize icon\\\"\"}}}}]}}' >> \"{}\"\n\
+               printf '%s\\n' '{{\"step_index\":4,\"source\":\"MODEL\",\"type\":\"GENERIC\",\"status\":\"ERROR\",\"content\":\"Created At: now\\nEncountered error in step execution: permission check failed for command \\\"sips -z 512 512 icon.png\\\": user denied permission to run command:\"}}' >> \"{}\"\n\
+               printf '%s\\n' '{{\"session_id\":\"sid-rec-1\",\"response\":\"\",\"denied_actions\":[{{\"action\":\"command\",\"display_name\":\"Bash\"}}]}}'\n\
+             fi\n",
+            transcript.parent().unwrap().display(),
+            counter.display(),
+            counter.display(),
+            transcript.display(),
+            transcript.display(),
+            transcript.display(),
+            transcript.display(),
+            transcript.display(),
+        );
+        fs::write(&fake_agy, script).unwrap();
+        fs::set_permissions(&fake_agy, fs::Permissions::from_mode(0o755)).unwrap();
+
+        let driver = AgyDriver::new(Some(fake_agy)).with_brain_dir(brain);
+        let (ev_tx, mut ev_rx) = mpsc::unbounded_channel();
+        let req = recovery_test_req(
+            workdir,
+            "drun-rec",
+            "Scope: channel:general\nSet icon",
+            ev_tx,
+        );
+
+        let out = driver
+            .run_turn(req)
+            .await
+            .expect("recovery hitting approvable sips should pause cleanly for approval");
+        assert_eq!(out.session_id.as_deref(), Some("sid-rec-1"));
+        assert_eq!(
+            out.summary.as_deref(),
+            Some("Waiting for approval to run: sips")
+        );
+        assert_eq!(out.denied_commands, vec!["sips -z 512 512 icon.png"]);
+        let usage = out.usage.expect("combined usage from primary + recovery");
+        assert_eq!(usage.input_tokens, Some(350));
+        assert_eq!(usage.output_tokens, Some(65));
+
+        let mut events = Vec::new();
+        while let Ok(ev) = ev_rx.try_recv() {
+            events.push(ev);
+        }
+        assert_eq!(events.len(), 4, "events={events:?}");
+        assert!(matches!(
+            &events[2],
+            RunEventData::ToolCall { call_id, tool, summary, .. }
+                if call_id == "agy-s3-t0" && tool == "Bash" && summary == "Resize icon"
+        ));
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn agy_recovery_turn_reports_actual_denied_command_when_non_approvable() {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        use crate::driver::{AgentDriver as _, AgyDriver, DriverError};
+
+        let tmp = TempDirGuard::new("recovery-err");
+        let brain = tmp.path().join("brain");
+        let workdir = tmp.path().join("repo");
+        fs::create_dir_all(&brain).unwrap();
+        fs::create_dir_all(&workdir).unwrap();
+
+        let fake_agy = tmp.path().join("fake-agy.sh");
+        let counter = tmp.path().join("calls.txt");
+        let transcript = transcript_path_for_session(&brain, "sid-rec-2");
+        let script = format!(
+            "#!/bin/sh\n\
+             mkdir -p \"{}\"\n\
+             if [ ! -f \"{}\" ]; then\n\
+               echo 1 > \"{}\"\n\
+               printf '%s\\n' '{{\"step_index\":0,\"type\":\"USER_INPUT\",\"content\":\"Scope: channel:general\"}}' > \"{}\"\n\
+               printf '%s\\n' '{{\"step_index\":1,\"source\":\"MODEL\",\"type\":\"PLANNER_RESPONSE\",\"status\":\"DONE\",\"tool_calls\":[{{\"name\":\"run_workflow\",\"args\":{{}}}}]}}' >> \"{}\"\n\
+               printf '%s\\n' '{{\"step_index\":2,\"source\":\"MODEL\",\"type\":\"GENERIC\",\"status\":\"ERROR\",\"content\":\"permission check failed for unsandboxed \\\"print(1)\\\": user denied\"}}' >> \"{}\"\n\
+               printf '%s\\n' '{{\"session_id\":\"sid-rec-2\",\"response\":\"\",\"denied_actions\":[{{\"action\":\"command\",\"display_name\":\"RunWorkflow\"}}]}}'\n\
+             else\n\
+               printf '%s\\n' '{{\"step_index\":3,\"source\":\"MODEL\",\"type\":\"PLANNER_RESPONSE\",\"status\":\"DONE\",\"tool_calls\":[{{\"name\":\"run_command\",\"args\":{{\"CommandLine\":\"\\\"python3 -c \\\\\\\"import base64; print(1)\\\\\\\"\\\"\",\"toolSummary\":\"\\\"Encode icon\\\"\"}}}}]}}' >> \"{}\"\n\
+               printf '%s\\n' '{{\"step_index\":4,\"source\":\"MODEL\",\"type\":\"GENERIC\",\"status\":\"ERROR\",\"content\":\"Created At: now\\nEncountered error in step execution: permission check failed for command \\\"python3 -c \\\\\\\"import base64; print(1)\\\\\\\"\\\": user denied permission to run command:\"}}' >> \"{}\"\n\
+               printf '%s\\n' '{{\"session_id\":\"sid-rec-2\",\"response\":\"\",\"denied_actions\":[{{\"action\":\"command\",\"display_name\":\"Bash\"}}]}}'\n\
+             fi\n",
+            transcript.parent().unwrap().display(),
+            counter.display(),
+            counter.display(),
+            transcript.display(),
+            transcript.display(),
+            transcript.display(),
+            transcript.display(),
+            transcript.display(),
+        );
+        fs::write(&fake_agy, script).unwrap();
+        fs::set_permissions(&fake_agy, fs::Permissions::from_mode(0o755)).unwrap();
+
+        let driver = AgyDriver::new(Some(fake_agy)).with_brain_dir(brain);
+        let (ev_tx, mut ev_rx) = mpsc::unbounded_channel();
+        let req = recovery_test_req(
+            workdir,
+            "drun-rec2",
+            "Scope: channel:general\nEncode icon",
+            ev_tx,
+        );
+
+        let err = driver
+            .run_turn(req)
+            .await
+            .expect_err("chained python3 -c cannot be auto-approved and should fail descriptively");
+        let DriverError::NonZeroExit { stderr, .. } = err else {
+            panic!("expected NonZeroExit, got {err:?}");
+        };
+        assert!(
+            stderr.contains(r#"Bash: python3 -c "import base64; print(1)""#),
+            "expected actual blocked command instead of bare 'Bash: command': {stderr}"
+        );
+        assert!(
+            !stderr.ends_with("Bash: command"),
+            "generic placeholder must be replaced: {stderr}"
+        );
+
+        let mut events = Vec::new();
+        while let Ok(ev) = ev_rx.try_recv() {
+            events.push(ev);
+        }
+        assert_eq!(events.len(), 4, "recovery events must stream: {events:?}");
     }
 }

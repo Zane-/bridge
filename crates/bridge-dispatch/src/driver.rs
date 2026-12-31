@@ -1269,19 +1269,18 @@ impl AgentDriver for AgyDriver {
             };
             let denied_commands =
                 merge_denied_commands(tailer_outcome.denied_commands, parsed.denied_commands);
+            let prior_usage = parsed.usage.clone().or(tailer_outcome.usage);
             if let Some(paused) = try_pause_for_tool_approval(
                 req.permission_profile,
                 confirmed_sid.clone(),
                 raw.clone(),
-                parsed
-                    .usage
-                    .clone()
-                    .or_else(|| tailer_outcome.usage.clone()),
-                denied_commands,
+                prior_usage.clone(),
+                denied_commands.clone(),
             ) {
                 return Ok(paused);
             }
-            let denied_summary = parsed.denied_actions.join("; ");
+            let denied_summary =
+                format_denied_actions_summary(&parsed.denied_actions, &denied_commands);
             return self
                 .run_sandbox_recovery_turn(
                     &req,
@@ -1291,7 +1290,7 @@ impl AgentDriver for AgyDriver {
                     confirmed_sid,
                     known_sid,
                     &cmd_hooks,
-                    tailer_outcome.usage,
+                    prior_usage,
                 )
                 .await;
         }
@@ -1457,6 +1456,100 @@ fn try_pause_for_tool_approval(
     })
 }
 
+fn combine_opt_i64(a: Option<i64>, b: Option<i64>) -> Option<i64> {
+    match (a, b) {
+        (Some(x), Some(y)) => Some(x.saturating_add(y)),
+        (Some(x), None) | (None, Some(x)) => Some(x),
+        (None, None) => None,
+    }
+}
+
+fn combine_run_usage(prior: Option<RunUsage>, next: Option<RunUsage>) -> Option<RunUsage> {
+    match (prior, next) {
+        (None, None) => None,
+        // Recovery ran without reporting usage: preserve observed primary tokens, but never emit
+        // an under-counted per-turn cost or a stale pre-recovery session total.
+        (Some(a), None) => Some(RunUsage {
+            input_tokens: a.input_tokens,
+            output_tokens: a.output_tokens,
+            cache_read_tokens: a.cache_read_tokens,
+            cost_usd: None,
+            cost_is_per_turn: false,
+            session_cost: None,
+        }),
+        // Primary reported no usage: keep recovery tokens and latest post-recovery session total,
+        // but omit per-turn cost because the primary turn's spend is unknown.
+        (None, Some(b)) => Some(RunUsage {
+            input_tokens: b.input_tokens,
+            output_tokens: b.output_tokens,
+            cache_read_tokens: b.cache_read_tokens,
+            cost_usd: None,
+            cost_is_per_turn: false,
+            session_cost: b.session_cost,
+        }),
+        (Some(a), Some(b)) => {
+            let (cost_usd, cost_is_per_turn) = match (
+                a.cost_is_per_turn,
+                b.cost_is_per_turn,
+                a.cost_usd,
+                b.cost_usd,
+            ) {
+                (true, true, Some(ca), Some(cb)) => {
+                    (Some(bridge_core::UsdCost(ca.0.saturating_add(cb.0))), true)
+                }
+                _ => (None, false),
+            };
+            Some(RunUsage {
+                input_tokens: combine_opt_i64(a.input_tokens, b.input_tokens),
+                output_tokens: combine_opt_i64(a.output_tokens, b.output_tokens),
+                cache_read_tokens: combine_opt_i64(a.cache_read_tokens, b.cache_read_tokens),
+                cost_usd,
+                cost_is_per_turn,
+                session_cost: b.session_cost,
+            })
+        }
+    }
+}
+
+fn is_generic_bash_denied_action(entry: &str) -> bool {
+    let trimmed = entry.trim();
+    trimmed.eq_ignore_ascii_case("Bash: command")
+        || trimmed.eq_ignore_ascii_case("Bash")
+        || trimmed.eq_ignore_ascii_case("run_command: command")
+        || trimmed.eq_ignore_ascii_case("run_command")
+}
+
+fn compact_command_preview(cmd: &str, max_chars: usize) -> String {
+    // Redact secrets BEFORE clipping so credential prefixes are never sliced before matching.
+    let redacted = bridge_core::redact_secrets(cmd);
+    let single_line: String = redacted.split_whitespace().collect::<Vec<_>>().join(" ");
+    if single_line.chars().count() <= max_chars {
+        return single_line;
+    }
+    let mut clipped: String = single_line
+        .chars()
+        .take(max_chars.saturating_sub(1))
+        .collect();
+    clipped.push('…');
+    clipped
+}
+
+fn format_denied_actions_summary(denied_actions: &[String], denied_commands: &[String]) -> String {
+    let mut parts: Vec<String> = denied_actions
+        .iter()
+        .filter(|entry| denied_commands.is_empty() || !is_generic_bash_denied_action(entry))
+        .map(|entry| compact_command_preview(entry, 160))
+        .filter(|s| !s.is_empty())
+        .collect();
+    for cmd in denied_commands {
+        let formatted = format!("Bash: {}", compact_command_preview(cmd, 140));
+        if !parts.iter().any(|existing| existing == &formatted) {
+            parts.push(formatted);
+        }
+    }
+    compact_command_preview(&parts.join("; "), MAX_FAILURE_CHARS)
+}
+
 impl AgyDriver {
     /// Used only for `ReadReviewReply` and `WorktreeEdit` turns. Voice call sessions run via
     /// [`crate::call_session_agy::AgyCallSession`] (`agy acp`) and never ask the model to call
@@ -1491,30 +1584,59 @@ impl AgyDriver {
             req.permission_profile, req.project_slug, req.reply_channel
         );
         let rec_spec = self.build_command_spec(&recovery_req, settings_path)?;
+        // Tail the resumed transcript from its current EOF so Run Inspector streams recovery
+        // steps live and denied shell commands are captured for approval pause or diagnostics.
+        let tailer = self.start_tailer(&recovery_req, Some(sid));
         let rec_raw =
-            execute_command_spec_with_hooks(&rec_spec, req.timeout_secs, cmd_hooks).await?;
+            match execute_command_spec_with_hooks(&rec_spec, req.timeout_secs, cmd_hooks).await {
+                Ok(raw) => raw,
+                Err(err) => {
+                    if let Some(t) = tailer {
+                        let _ = t.finish(Some(sid)).await;
+                    }
+                    return Err(err);
+                }
+            };
         let rec_parsed = parse_cli_json_output(&rec_raw);
         let rec_sid = rec_parsed.session_id.or(confirmed_sid);
+        let rec_tailer_outcome = match tailer {
+            Some(t) => t.finish(rec_sid.as_deref()).await,
+            None => crate::agy_stream::AgyTailerOutcome::default(),
+        };
+        let rec_denied_commands = merge_denied_commands(
+            rec_tailer_outcome.denied_commands,
+            rec_parsed.denied_commands,
+        );
+        let combined_usage =
+            combine_run_usage(prior_usage, rec_parsed.usage.or(rec_tailer_outcome.usage));
         let still_aborted = !rec_parsed.denied_actions.is_empty()
             && rec_parsed
                 .summary
                 .as_deref()
                 .is_none_or(|s| s.trim().is_empty());
         if still_aborted {
+            if let Some(paused) = try_pause_for_tool_approval(
+                req.permission_profile,
+                rec_sid,
+                rec_raw,
+                combined_usage,
+                rec_denied_commands.clone(),
+            ) {
+                return Ok(paused);
+            }
+            let detail =
+                format_denied_actions_summary(&rec_parsed.denied_actions, &rec_denied_commands);
             return Err(DriverError::NonZeroExit {
                 code: Some(0),
-                stderr: format!(
-                    "agy turn aborted on denied_actions even after recovery: {}",
-                    rec_parsed.denied_actions.join("; ")
-                ),
+                stderr: format!("agy turn aborted on denied_actions even after recovery: {detail}"),
             });
         }
         Ok(DriverTurnOutput {
             session_id: rec_sid,
             summary: rec_parsed.summary,
             raw_stdout: rec_raw,
-            usage: rec_parsed.usage.or(prior_usage),
-            denied_commands: rec_parsed.denied_commands,
+            usage: combined_usage,
+            denied_commands: rec_denied_commands,
         })
     }
 }
@@ -2896,5 +3018,95 @@ mod usage_limit_tests {
         let out = format!("{long}\n{EVENT}\n{{\"type\":\"assistant\"}}\n{RESULT}\n");
         let captured = read_bounded_streaming(out.as_bytes(), lines).await;
         assert!(limit_in(&captured, 60).is_some());
+    }
+
+    #[test]
+    fn format_denied_actions_summary_redacts_secrets_and_caps_total_length() {
+        let secret_gh = format!("ghp_{}", "A".repeat(36));
+        let secret_brg = format!("brg_{}", "B".repeat(32));
+        let summary = format_denied_actions_summary(
+            &[
+                "RunWorkflow: command".to_string(),
+                "Bash: command".to_string(),
+            ],
+            &[format!(
+                "curl -H 'Authorization: Bearer {secret_gh}' -H 'X-Tok: {secret_brg}' https://example.com"
+            )],
+        );
+        assert!(summary.contains("RunWorkflow: command"));
+        assert!(!summary.contains("Bash: command"));
+        assert!(!summary.contains(&secret_gh), "gh token leaked: {summary}");
+        assert!(
+            !summary.contains(&secret_brg),
+            "brg token leaked: {summary}"
+        );
+
+        let many: Vec<String> = (0..12)
+            .map(|i| format!("python3 script_{i}.py {}", "x".repeat(120)))
+            .collect();
+        let capped = format_denied_actions_summary(&["Bash: command".to_string()], &many);
+        assert!(capped.chars().count() <= MAX_FAILURE_CHARS);
+    }
+
+    #[test]
+    fn combine_run_usage_handles_per_turn_and_session_costs_accurately() {
+        use bridge_core::{SessionCost, UsdCost};
+
+        let per_turn_a = RunUsage {
+            input_tokens: Some(100),
+            output_tokens: Some(20),
+            cache_read_tokens: None,
+            cost_usd: Some(UsdCost(1_500)),
+            cost_is_per_turn: true,
+            session_cost: Some(SessionCost {
+                session_id: "s1".to_string(),
+                total_usd: UsdCost(5_000),
+            }),
+        };
+        let per_turn_b = RunUsage {
+            input_tokens: Some(200),
+            output_tokens: Some(30),
+            cache_read_tokens: Some(50),
+            cost_usd: Some(UsdCost(2_500)),
+            cost_is_per_turn: true,
+            session_cost: Some(SessionCost {
+                session_id: "s1".to_string(),
+                total_usd: UsdCost(7_500),
+            }),
+        };
+
+        // 1. Both per-turn verified -> sums costs and keeps latest post-recovery session_cost.
+        let both = combine_run_usage(Some(per_turn_a.clone()), Some(per_turn_b.clone())).unwrap();
+        assert_eq!(both.input_tokens, Some(300));
+        assert_eq!(both.output_tokens, Some(50));
+        assert_eq!(both.cache_read_tokens, Some(50));
+        assert_eq!(both.cost_usd, Some(UsdCost(4_000)));
+        assert!(both.cost_is_per_turn);
+        assert_eq!(both.session_cost.unwrap().total_usd, UsdCost(7_500));
+
+        // 2. Unverified next cost -> drops cost_usd, cost_is_per_turn=false, never falls back to stale session_cost.
+        let unverified_b = RunUsage {
+            cost_is_per_turn: false,
+            session_cost: None,
+            ..per_turn_b.clone()
+        };
+        let mixed = combine_run_usage(Some(per_turn_a.clone()), Some(unverified_b)).unwrap();
+        assert_eq!(mixed.cost_usd, None);
+        assert!(!mixed.cost_is_per_turn);
+        assert!(mixed.session_cost.is_none());
+
+        // 3. Recovery returned None -> keeps primary tokens, drops under-counted cost and stale session_cost.
+        let prior_only = combine_run_usage(Some(per_turn_a), None).unwrap();
+        assert_eq!(prior_only.input_tokens, Some(100));
+        assert_eq!(prior_only.cost_usd, None);
+        assert!(!prior_only.cost_is_per_turn);
+        assert!(prior_only.session_cost.is_none());
+
+        // 4. Primary returned None -> keeps recovery tokens and post-recovery session_cost, omits partial per-turn cost.
+        let next_only = combine_run_usage(None, Some(per_turn_b)).unwrap();
+        assert_eq!(next_only.input_tokens, Some(200));
+        assert_eq!(next_only.cost_usd, None);
+        assert!(!next_only.cost_is_per_turn);
+        assert_eq!(next_only.session_cost.unwrap().total_usd, UsdCost(7_500));
     }
 }

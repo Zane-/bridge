@@ -81,7 +81,9 @@ class LocalSttConfig:
     sample_rate_hz: int = 16_000
     initial_prompt: str | None = DEFAULT_WHISPER_PROMPT
     vad_rms_threshold: float = 0.012
-    min_utterance_secs: float = 0.25
+    # Voiced audio needed before an utterance reaches Whisper: low enough for a quick
+    # "no" or "stop", high enough to ignore a single click.
+    min_utterance_secs: float = 0.12
     partial_interval_secs: float = 0.6
     silence_finalize_secs: float = 0.75
     max_utterance_secs: float = 15.0
@@ -114,6 +116,7 @@ class LocalSttConfig:
             sample_rate_hz=_env_int("BRIDGE_STT_SAMPLE_RATE_HZ", 16_000),
             initial_prompt=_env_optional_str("BRIDGE_MLX_WHISPER_PROMPT", DEFAULT_WHISPER_PROMPT),
             vad_rms_threshold=_env_float("BRIDGE_STT_VAD_RMS_THRESHOLD", 0.012),
+            min_utterance_secs=_env_float("BRIDGE_STT_MIN_UTTERANCE_SECS", 0.12),
             partial_interval_secs=_env_float("BRIDGE_STT_PARTIAL_INTERVAL_SECS", 0.6),
             silence_finalize_secs=_env_float("BRIDGE_STT_SILENCE_FINALIZE_SECS", 0.75),
             max_utterance_secs=_env_float("BRIDGE_STT_MAX_UTTERANCE_SECS", 15.0),
@@ -394,26 +397,46 @@ class MlxWhisperSttProvider:
             voiced_samples = 0
             silence_samples = 0
             last_partial_samples = 0
+            continuation = False  # this segment follows a max-length split
 
             def _reset_and_advance() -> None:
                 nonlocal in_speech, voiced_samples, silence_samples, last_partial_samples
-                nonlocal current_gen_id, pending_partial
+                nonlocal current_gen_id, pending_partial, continuation
                 utterance.clear()
                 in_speech = False
+                continuation = False
                 voiced_samples = 0
                 silence_samples = 0
                 last_partial_samples = 0
                 current_gen_id += 1
                 pending_partial = None
 
-            def _finalize_current() -> None:
+            def _finalize_current(*, split: bool = False) -> None:
+                nonlocal in_speech, silence_samples, continuation
                 gen = current_gen_id
                 pcm = bytes(utterance)
-                enough_voice = voiced_samples >= min_voiced_samples
+                # The tail of speech that already passed the minimum is kept however short it is.
+                enough_voice = voiced_samples >= min_voiced_samples or (
+                    continuation and voiced_samples > 0
+                )
+                if not enough_voice and voiced_samples > 0:
+                    logger.debug(
+                        "discarding utterance from %s in call %s: %.3fs voiced is under the %.3fs minimum",
+                        speaker_id,
+                        call_id,
+                        voiced_samples / rate,
+                        self.config.min_utterance_secs,
+                    )
+                carried_silence = silence_samples
                 _reset_and_advance()
                 if enough_voice:
                     final_queue.put_nowait((pcm, gen))
                     wake.set()
+                    if split:
+                        # Stay in speech; a pause that straddles the split still counts in full.
+                        in_speech = True
+                        continuation = True
+                        silence_samples = carried_silence
 
             try:
                 async for raw_frame in audio_frames:
@@ -453,8 +476,11 @@ class MlxWhisperSttProvider:
                     else:
                         silence_samples += frame_samples
 
-                    if silence_samples >= silence_finalize_samples or utterance_samples >= max_utterance_samples:
+                    if silence_samples >= silence_finalize_samples:
                         _finalize_current()
+                        continue
+                    if utterance_samples >= max_utterance_samples:
+                        _finalize_current(split=True)
                         continue
 
                     if (

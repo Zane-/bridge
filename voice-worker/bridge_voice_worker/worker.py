@@ -32,6 +32,8 @@ from .room import LiveKitCallRoomFactory
 from .runtime import VoiceWorkerConfig, VoiceWorkerRuntime
 from .vendors import FakeRouterProvider, FakeSttProvider, FakeTtsProvider, RouterProvider, SttProvider, TtsProvider
 
+logger = logging.getLogger("bridge_voice_worker")
+
 
 async def speak_with_cutoff(
     tts: TtsProvider,
@@ -189,6 +191,16 @@ def _run_livekit_worker() -> int:
     return 0
 
 
+def _model_load_errors() -> tuple[type[Exception], ...]:
+    """Errors a failed model download or load raises besides ``RuntimeError``/``ValueError``."""
+    try:
+        import httpx  # type: ignore[import-not-found]
+    except ImportError:
+        return (OSError,)
+    # huggingface_hub downloads over httpx, whose errors are not OSError subclasses.
+    return (OSError, httpx.HTTPError)
+
+
 def _load_voice_map(env_name: str) -> dict[str, str]:
     raw = os.environ.get(env_name, "").strip()
     if not raw:
@@ -251,6 +263,15 @@ async def _run_hub_worker(
                         raise
         except (RuntimeError, ValueError) as exc:
             print(str(exc), file=sys.stderr)
+            return 2
+        except _model_load_errors() as exc:
+            logger.debug("local speech model load failed", exc_info=True)
+            print(
+                f"Failed to load the local speech models ({type(exc).__name__}: {exc}). "
+                f"The first run downloads the Whisper model {resolved_stt_cfg.model}; "
+                "check network access and free disk space, then start the worker again.",
+                file=sys.stderr,
+            )
             return 2
         router = None
 

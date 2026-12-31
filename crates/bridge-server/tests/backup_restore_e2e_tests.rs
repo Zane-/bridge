@@ -558,3 +558,155 @@ async fn restore_rejects_tampered_backups_before_touching_existing_data()
 
     Ok(())
 }
+
+#[tokio::test]
+#[allow(clippy::too_many_lines)]
+async fn restore_force_refuses_while_store_is_open_and_allows_corrupt_target()
+-> Result<(), Box<dyn Error>> {
+    let root = TempDir::new("live-hub-guard")?;
+    let source_dir = root.0.join("source");
+    fs::create_dir_all(&source_dir)?;
+    let (source_db, _, _, _, _) = seed_hub(&source_dir).await?;
+
+    let backup_dir = root.0.join("backup");
+    assert_ok(
+        &run_bridge(&[
+            "backup",
+            backup_dir.to_str().unwrap(),
+            "--db",
+            source_db.to_str().unwrap(),
+        ])?,
+        "create backup",
+    );
+
+    // Hold a live SqliteStore open on the target DB (simulating a running `bridge serve`).
+    let live_dir = root.0.join("live-target");
+    fs::create_dir_all(live_dir.join("attachments"))?;
+    let live_db = live_dir.join("bridge.db");
+    let live_att = live_dir.join("attachments").join("live-blob");
+    fs::write(&live_att, b"live-attachment-data")?;
+    let live_store = SqliteStore::open(&live_db)?;
+    live_store
+        .upsert_project(UpsertProject {
+            slug: "live-before".to_string(),
+            name: "Live Before".to_string(),
+            repo: None,
+            default_branch: None,
+            goal: None,
+            codepaths: None,
+            conventions: None,
+            discord_channel_id: None,
+            discord_webhook_url: None,
+        })
+        .await?;
+
+    // --verify-only must still succeed while the hub has the target DB open.
+    assert_ok(
+        &run_bridge(&[
+            "restore",
+            backup_dir.to_str().unwrap(),
+            "--db",
+            live_db.to_str().unwrap(),
+            "--verify-only",
+        ])?,
+        "verify-only while store is open",
+    );
+
+    // Even with --force, restore must refuse while the store holds the target DB open.
+    let blocked = run_bridge(&[
+        "restore",
+        backup_dir.to_str().unwrap(),
+        "--db",
+        live_db.to_str().unwrap(),
+        "--force",
+    ])?;
+    assert_err_contains(&blocked, "currently in use", "restore --force while open");
+
+    // No rollback or staging directory was left behind, and live attachments are untouched.
+    let temp_dirs: Vec<_> = fs::read_dir(&live_dir)?
+        .filter_map(Result::ok)
+        .filter(|e| {
+            let name = e.file_name();
+            let s = name.to_string_lossy();
+            s.starts_with(".bridge-pre-restore-") || s.starts_with(".bridge-restore-staging-")
+        })
+        .collect();
+    assert!(
+        temp_dirs.is_empty(),
+        "no rollback/staging dir should exist after refused restore: {temp_dirs:?}"
+    );
+    assert_eq!(fs::read(&live_att)?, b"live-attachment-data");
+
+    // Subsequent writes through the open store remain in the live DB, not an orphaned file.
+    live_store
+        .upsert_project(UpsertProject {
+            slug: "written-while-open".to_string(),
+            name: "Written While Open".to_string(),
+            repo: None,
+            default_branch: None,
+            goal: None,
+            codepaths: None,
+            conventions: None,
+            discord_channel_id: None,
+            discord_webhook_url: None,
+        })
+        .await?;
+    drop(live_store);
+
+    let reopened = SqliteStore::open(&live_db)?;
+    assert!(reopened.get_project("live-before").await?.is_some());
+    assert!(reopened.get_project("written-while-open").await?.is_some());
+    assert!(reopened.get_project("orbit").await?.is_none());
+    drop(reopened);
+
+    // Once the store is closed, `restore --force` succeeds cleanly.
+    assert_ok(
+        &run_bridge(&[
+            "restore",
+            backup_dir.to_str().unwrap(),
+            "--db",
+            live_db.to_str().unwrap(),
+            "--force",
+        ])?,
+        "restore --force after store closes",
+    );
+    let restored = SqliteStore::open(&live_db)?;
+    assert!(restored.get_project("orbit").await?.is_some());
+    assert!(restored.get_project("written-while-open").await?.is_none());
+    drop(restored);
+
+    // A corrupt non-SQLite target file must still be replaceable with `--force`.
+    let corrupt_dir = root.0.join("corrupt-target");
+    fs::create_dir_all(&corrupt_dir)?;
+    let corrupt_db = corrupt_dir.join("bridge.db");
+    fs::write(&corrupt_db, b"corrupt-non-sqlite-bytes")?;
+    assert_ok(
+        &run_bridge(&[
+            "restore",
+            backup_dir.to_str().unwrap(),
+            "--db",
+            corrupt_db.to_str().unwrap(),
+            "--force",
+        ])?,
+        "restore --force over corrupt target",
+    );
+    let recovered = SqliteStore::open(&corrupt_db)?;
+    assert!(recovered.get_project("orbit").await?.is_some());
+    drop(recovered);
+
+    let rollback_dir = fs::read_dir(&corrupt_dir)?
+        .filter_map(Result::ok)
+        .map(|e| e.path())
+        .find(|p| {
+            p.file_name()
+                .and_then(|n| n.to_str())
+                .is_some_and(|n| n.starts_with(".bridge-pre-restore-"))
+        })
+        .expect("corrupt target moved to rollback directory");
+    assert_eq!(
+        fs::read(rollback_dir.join("bridge.db"))?,
+        b"corrupt-non-sqlite-bytes"
+    );
+
+    Ok(())
+}

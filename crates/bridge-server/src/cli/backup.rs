@@ -15,8 +15,8 @@ use std::path::{Path, PathBuf};
 use anyhow::{Context, Result, bail};
 use bridge_core::now_rfc3339;
 use bridge_store::{
-    BackupDbSummary, BackupTableCounts, is_valid_attachment_id, snapshot_database,
-    sqlite_sidecar_path,
+    BackupDbSummary, BackupTableCounts, ensure_database_not_in_use, is_valid_attachment_id,
+    snapshot_database, sqlite_sidecar_path,
 };
 use serde::{Deserialize, Serialize};
 
@@ -345,6 +345,8 @@ pub fn restore_backup(
         );
     }
 
+    ensure_database_not_in_use(db_path)?;
+
     fs::create_dir_all(&target_parent).with_context(|| {
         format!(
             "create target database directory '{}'",
@@ -382,6 +384,17 @@ pub fn restore_backup(
         sync_dir(dst_att_dir);
     }
     sync_dir(&staging_dir);
+
+    // Re-check immediately before swapping in case a hub started during staging, then re-scan
+    // target paths because closing an idle WAL database checkpoints and deletes its sidecars.
+    ensure_database_not_in_use(db_path)?;
+    let existing = existing_target_paths(db_path, &target_attachments);
+    if !existing.is_empty() && !force {
+        bail!(
+            "target data appeared at '{}' during restore staging; stop `bridge serve` and re-run with --force",
+            db_path.display()
+        );
+    }
 
     let pre_restore_dir = swap_into_place(
         &target_parent,

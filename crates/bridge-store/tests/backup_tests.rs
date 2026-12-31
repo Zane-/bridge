@@ -5,10 +5,14 @@ use std::fs;
 use std::path::PathBuf;
 
 use bridge_core::{
-    AgentRole, BridgeStore, CreateAttachment, CreateItem, CreateToken, ItemKind, MessageSource,
-    PostMessage, Priority, UpsertProject,
+    AgentRole, BridgeError, BridgeStore, ChatSearchQuery, CreateAttachment, CreateItem,
+    CreateThread, CreateToken, ItemKind, MessageSource, PostMessage, Priority, SearchScope,
+    UpsertProject,
 };
-use bridge_store::{SqliteStore, snapshot_database, sqlite_sidecar_path, verify_backup_database};
+use bridge_store::{
+    SqliteStore, ensure_database_not_in_use, snapshot_database, sqlite_sidecar_path,
+    verify_backup_database,
+};
 use rusqlite::Connection;
 use uuid::Uuid;
 
@@ -311,6 +315,133 @@ fn snapshot_and_verify_reject_invalid_databases() -> Result<(), Box<dyn Error>> 
         std::os::unix::fs::symlink(&snap, &link)?;
         assert!(verify_backup_database(&link).is_err());
     }
+
+    Ok(())
+}
+
+#[tokio::test]
+async fn ensure_database_not_in_use_blocks_open_store_and_allows_closed_or_corrupt()
+-> Result<(), Box<dyn Error>> {
+    let dir = TempDir::new("in-use")?;
+    let db_path = dir.0.join("bridge.db");
+
+    // Missing target DB is not in use and must not be created.
+    ensure_database_not_in_use(&db_path)?;
+    assert!(!db_path.exists());
+
+    // An idle open SqliteStore holds WAL locks and must be refused with Conflict.
+    let store = SqliteStore::open(&db_path)?;
+    let err = ensure_database_not_in_use(&db_path).expect_err("open store must be detected");
+    assert!(
+        matches!(err, BridgeError::Conflict(_)),
+        "expected Conflict when store is open, got: {err:?}"
+    );
+
+    // Once the store is closed, the guard succeeds and releases its own lock on return.
+    drop(store);
+    ensure_database_not_in_use(&db_path)?;
+    ensure_database_not_in_use(&db_path)?;
+
+    // A corrupt/non-SQLite target file must still be replaceable during disaster recovery.
+    let corrupt = dir.0.join("corrupt.db");
+    fs::write(&corrupt, b"not a valid sqlite header")?;
+    ensure_database_not_in_use(&corrupt)?;
+
+    // A corrupt file with a SQLite magic header (triggering NotADatabase/DatabaseCorrupt) is also allowed.
+    let corrupt_sqlite = dir.0.join("corrupt-sqlite.db");
+    let mut bad_header = b"SQLite format 3\0".to_vec();
+    bad_header.extend_from_slice(&[0xff_u8; 200]);
+    fs::write(&corrupt_sqlite, &bad_header)?;
+    ensure_database_not_in_use(&corrupt_sqlite)?;
+
+    Ok(())
+}
+
+#[tokio::test]
+async fn snapshot_preserves_thread_search_after_thread_deletion() -> Result<(), Box<dyn Error>> {
+    let dir = TempDir::new("threads-fts")?;
+    let db_path = dir.0.join("bridge.db");
+    let store = SqliteStore::open(&db_path)?;
+
+    store
+        .upsert_project(UpsertProject {
+            slug: "alpha".to_string(),
+            name: "Alpha".to_string(),
+            repo: None,
+            default_branch: None,
+            goal: None,
+            codepaths: None,
+            conventions: None,
+            discord_channel_id: None,
+            // Include a webhook URL so snapshot_database runs both VACUUM INTO and the scrub VACUUM.
+            discord_webhook_url: Some(
+                "https://discord.com/api/webhooks/111/secret-to-scrub".to_string(),
+            ),
+        })
+        .await?;
+
+    let deleted = store
+        .create_thread(CreateThread {
+            project_slug: "alpha".to_string(),
+            title: "Ephemeral thread alpha".to_string(),
+            body: "ephemeral-deleted-keyword".to_string(),
+            category: Some("general".to_string()),
+            author_id: "bot".to_string(),
+            author_model: None,
+            tags: vec![],
+            pinned: false,
+        })
+        .await?;
+
+    let kept = store
+        .create_thread(CreateThread {
+            project_slug: "alpha".to_string(),
+            title: "Surviving thread beta".to_string(),
+            body: "surviving-fts-keyword".to_string(),
+            category: Some("general".to_string()),
+            author_id: "bot".to_string(),
+            author_model: None,
+            tags: vec!["ops".to_string()],
+            pinned: false,
+        })
+        .await?;
+
+    // Delete the first thread to create a rowid gap before VACUUM INTO + post-scrub VACUUM.
+    store.delete_thread(&deleted.id).await?;
+
+    let snap_path = dir.0.join("snapshot.db");
+    let summary = snapshot_database(&db_path, &snap_path)?;
+    assert_eq!(summary.counts.forum_threads, 1);
+    assert_eq!(summary.cleared_discord_webhooks, vec!["alpha".to_string()]);
+    drop(store);
+
+    // Check FTS5 external-content consistency directly on the snapshot.
+    let fts_conn = Connection::open(&snap_path)?;
+    fts_conn.execute_batch("INSERT INTO threads_fts(threads_fts) VALUES('integrity-check');")?;
+    drop(fts_conn);
+
+    // Reopen as SqliteStore and confirm thread search returns the surviving thread only.
+    let restored = SqliteStore::open(&snap_path)?;
+    let kept_hits = restored
+        .search_chat(ChatSearchQuery {
+            project_slug: Some("alpha".to_string()),
+            query: "surviving-fts-keyword".to_string(),
+            scope: SearchScope::Threads,
+            limit: 10,
+        })
+        .await?;
+    assert_eq!(kept_hits.len(), 1);
+    assert_eq!(kept_hits[0].thread_id.as_deref(), Some(kept.id.as_str()));
+
+    let deleted_hits = restored
+        .search_chat(ChatSearchQuery {
+            project_slug: Some("alpha".to_string()),
+            query: "ephemeral-deleted-keyword".to_string(),
+            scope: SearchScope::Threads,
+            limit: 10,
+        })
+        .await?;
+    assert_eq!(deleted_hits, Vec::new());
 
     Ok(())
 }

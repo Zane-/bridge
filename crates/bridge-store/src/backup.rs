@@ -7,7 +7,7 @@ use std::io::Read;
 use std::path::{Path, PathBuf};
 
 use bridge_core::{BridgeError, BridgeResult};
-use rusqlite::{Connection, OpenFlags};
+use rusqlite::{Connection, ErrorCode, OpenFlags};
 use serde::{Deserialize, Serialize};
 
 use crate::attachments::validate_attachment_id;
@@ -147,6 +147,7 @@ pub fn snapshot_database(source_db: &Path, dest_db: &Path) -> BridgeResult<Backu
         .map_err(|err| map_sqlite_err("configure snapshot pragmas", &err))?;
 
     let cleared_discord_webhooks = scrub_discord_webhook_urls(&mut dest_conn)?;
+    rebuild_threads_fts_if_present(&dest_conn)?;
     verify_integrity_and_fks(&dest_conn)?;
     let (counts, inline_attachment_count, disk_attachments) = inspect_db_contents(&dest_conn)?;
     drop(dest_conn);
@@ -205,6 +206,114 @@ pub fn verify_backup_database(db_path: &Path) -> BridgeResult<BackupDbSummary> {
         disk_attachments,
         cleared_discord_webhooks: Vec::new(),
     })
+}
+
+/// Checks that no other process (such as a running `bridge serve` hub) holds `db_path` open.
+///
+/// Opens an existing file read-write without creating it and attempts to acquire an exclusive
+/// `SQLite` lock (`PRAGMA locking_mode = EXCLUSIVE; BEGIN EXCLUSIVE; ROLLBACK;`) with a short
+/// busy timeout, then immediately closes the connection so the caller can replace the file.
+///
+/// Missing paths and corrupt/non-`SQLite` files return `Ok(())` so fresh restores and recovery
+/// over a damaged database remain possible.
+///
+/// # Errors
+/// Returns [`BridgeError::Conflict`] if another connection holds `db_path` open (`SQLITE_BUSY` or
+/// `SQLITE_LOCKED`), or [`BridgeError::Storage`] on unexpected `SQLite`/I/O failures.
+pub fn ensure_database_not_in_use(db_path: &Path) -> BridgeResult<()> {
+    match fs::metadata(db_path) {
+        Ok(meta) if meta.is_file() => {}
+        Ok(_) => return Ok(()),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(err) => {
+            return Err(storage_err(
+                &format!("inspect target database '{}'", db_path.display()),
+                err,
+            ));
+        }
+    }
+
+    // Only open files with a SQLite 3 magic header; non-SQLite or truncated target files cannot
+    // be held by a live hub and must not be opened by SQLite (which could unlink sibling sidecars
+    // before restore moves them into the rollback directory).
+    if !has_sqlite_header(db_path)? {
+        return Ok(());
+    }
+
+    let flags = OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_NO_MUTEX;
+    let conn = match Connection::open_with_flags(db_path, flags) {
+        Ok(conn) => conn,
+        Err(err) => return classify_target_lock_error(db_path, &err),
+    };
+
+    let result = conn.execute_batch(
+        "PRAGMA busy_timeout = 200;
+         PRAGMA locking_mode = EXCLUSIVE;
+         BEGIN EXCLUSIVE;
+         ROLLBACK;",
+    );
+    drop(conn);
+
+    match result {
+        Ok(()) => Ok(()),
+        Err(err) => classify_target_lock_error(db_path, &err),
+    }
+}
+
+fn has_sqlite_header(db_path: &Path) -> BridgeResult<bool> {
+    let mut file = File::open(db_path).map_err(|err| {
+        storage_err(
+            &format!("open target database header '{}'", db_path.display()),
+            err,
+        )
+    })?;
+    let mut magic = [0_u8; 16];
+    let mut read_total = 0;
+    while read_total < magic.len() {
+        let n = file.read(&mut magic[read_total..]).map_err(|err| {
+            storage_err(
+                &format!("read target database header '{}'", db_path.display()),
+                err,
+            )
+        })?;
+        if n == 0 {
+            return Ok(false);
+        }
+        read_total += n;
+    }
+    Ok(&magic == SQLITE_HEADER_MAGIC)
+}
+
+fn classify_target_lock_error(db_path: &Path, err: &rusqlite::Error) -> BridgeResult<()> {
+    if let rusqlite::Error::SqliteFailure(sqlite_err, _) = err {
+        match sqlite_err.code {
+            ErrorCode::DatabaseBusy | ErrorCode::DatabaseLocked => {
+                return Err(BridgeError::Conflict(format!(
+                    "target database '{}' is currently in use (stop `bridge serve` before restoring)",
+                    db_path.display()
+                )));
+            }
+            ErrorCode::NotADatabase | ErrorCode::DatabaseCorrupt => return Ok(()),
+            _ => {}
+        }
+    }
+    Err(map_sqlite_err(
+        &format!(
+            "check exclusive lock on target database '{}'",
+            db_path.display()
+        ),
+        err,
+    ))
+}
+
+fn rebuild_threads_fts_if_present(conn: &Connection) -> BridgeResult<()> {
+    if table_exists(conn, "threads_fts")? {
+        // `forum_threads` uses an implicit rowid, which SQLite is not required to preserve
+        // across `VACUUM` when deleted rows leave gaps; rebuild keeps external-content FTS5 in sync.
+        conn.execute_batch("INSERT INTO threads_fts(threads_fts) VALUES('rebuild');")
+            .map_err(|err| map_sqlite_err("rebuild threads_fts in snapshot", &err))?;
+    }
+    Ok(())
 }
 
 fn set_owner_only_file(path: &Path) -> BridgeResult<()> {

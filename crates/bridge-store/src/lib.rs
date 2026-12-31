@@ -45,7 +45,7 @@ mod wakeups;
 mod work_queue;
 
 pub use backup::{
-    BackupDbSummary, BackupTableCounts, DiskAttachmentRef, is_valid_attachment_id,
-    snapshot_database, sqlite_sidecar_path, verify_backup_database,
+    BackupDbSummary, BackupTableCounts, DiskAttachmentRef, ensure_database_not_in_use,
+    is_valid_attachment_id, snapshot_database, sqlite_sidecar_path, verify_backup_database,
 };
 pub use store::{EVENT_CHANNEL_CAPACITY, SqliteStore};

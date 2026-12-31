@@ -251,11 +251,13 @@ pub use time::{
     rfc3339_after_secs_from, start_of_utc_day, utc_date_key,
 };
 pub use toolchains::{
-    CORE_READ_ONLY_COMMANDS, DEFAULT_FALLBACK_TOOLCHAINS, MAX_ALLOWED_COMMAND_CHARS,
-    MAX_PROJECT_ALLOWED_COMMANDS, TOOL_APPROVAL_ALLOW_ALWAYS_PREFIX, TOOL_APPROVAL_ALLOW_ONCE,
-    TOOL_APPROVAL_DENY, TOOL_COMMAND_APPROVAL_ACTION_KIND, ToolchainPreset,
-    detect_toolchains_in_dir, extract_approvable_command, is_core_read_only_command,
-    normalize_allowed_commands, normalize_toolchains, validate_allowed_command,
+    ApprovableCommandScopes, CORE_READ_ONLY_COMMANDS, DEFAULT_FALLBACK_TOOLCHAINS,
+    MAX_ALLOWED_COMMAND_CHARS, MAX_ALLOWED_COMMAND_TOKENS, MAX_PROJECT_ALLOWED_COMMANDS,
+    TOOL_APPROVAL_ALLOW_ALWAYS_PREFIX, TOOL_APPROVAL_ALLOW_ONCE, TOOL_APPROVAL_DENY,
+    TOOL_COMMAND_APPROVAL_ACTION_KIND, ToolCommandApprovalEffect, ToolchainPreset,
+    detect_toolchains_in_dir, extract_approvable_command, extract_approvable_command_scopes,
+    is_core_read_only_command, normalize_allowed_commands, normalize_toolchains,
+    resolve_tool_command_approval_effect, validate_allowed_command,
 };
 pub use turn_reason::{TurnReason, TurnReasonStats, TurnTrigger};
 pub use types::{

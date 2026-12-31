@@ -1067,6 +1067,10 @@ pub struct DecideApproval {
     /// Decision cards: free-form "Other" answer (requires `allow_other`).
     #[serde(default, alias = "decision_text")]
     pub other_text: Option<String>,
+    /// Tool-command approval cards: optional validated granular command prefix override
+    /// (e.g. `"python3 scripts/check-filenames.py"` instead of blanket `"python3"`).
+    #[serde(default)]
+    pub allowed_command: Option<String>,
     /// Optional operator note.
     #[serde(default)]
     pub note: Option<String>,

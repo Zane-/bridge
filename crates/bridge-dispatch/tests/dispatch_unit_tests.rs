@@ -3711,14 +3711,29 @@ fn tool_command_approval_options_include_description_for_recommended_choice() {
     use bridge_core::{ApprovalOptionInput, ToolchainPreset};
     use bridge_dispatch::build_tool_command_approval_options;
 
-    for (prefix, preset) in [("swift", Some(ToolchainPreset::SwiftIos)), ("just", None)] {
+    for (prefix, preset, expected_len, expected_first_label) in [
+        (
+            "python3 scripts/check-filenames.py",
+            Some(ToolchainPreset::Python),
+            4,
+            "Allow always: python3 scripts/check-filenames.py",
+        ),
+        (
+            "swift",
+            Some(ToolchainPreset::SwiftIos),
+            4,
+            "Allow always: swift",
+        ),
+        ("just", None, 3, "Allow always"),
+    ] {
         let options = build_tool_command_approval_options(prefix, "DemoApp", preset);
-        assert_eq!(options.len(), 3);
+        assert_eq!(options.len(), expected_len);
         let first = match &options[0] {
             ApprovalOptionInput::Structured(spec) => Some(spec),
             ApprovalOptionInput::Label(_) => None,
         }
         .expect("expected structured option");
+        assert_eq!(first.label, expected_first_label);
         assert!(first.recommended);
         assert!(
             first

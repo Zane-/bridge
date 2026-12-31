@@ -166,7 +166,7 @@ mask_fields! {
     }
     DecideApproval by decided_by {
         mask: [other_text, note],
-        keep: [approval_id, decision, selected_options, decided_by, decided_by_role, source]
+        keep: [approval_id, decision, selected_options, allowed_command, decided_by, decided_by_role, source]
     }
     GoalChecklistItem { mask: [text, proof], keep: [id, done] }
     CreateGoal by created_by {

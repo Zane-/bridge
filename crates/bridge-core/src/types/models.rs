@@ -1897,7 +1897,7 @@ pub struct ClaimDispatchOutcome {
 /// constitutes approval; on `decision` cards it is always `false` and carries no meaning.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ApprovalOption {
-    /// Human-readable choice label (single-line, no control characters, at most 80 chars).
+    /// Human-readable choice label (single-line, no control characters, at most 160 chars).
     pub label: String,
     /// Explicitly declares whether choosing this option approves (`true`) or denies (`false`).
     #[serde(default)]

@@ -25,7 +25,7 @@ const APPROVAL_COLUMNS: &str = "
 ";
 
 const MAX_APPROVAL_OPTIONS: usize = 6;
-const MAX_OPTION_LABEL_CHARS: usize = 80;
+const MAX_OPTION_LABEL_CHARS: usize = 160;
 const MAX_OPTION_DESCRIPTION_CHARS: usize = 500;
 const MAX_ACTION_KIND_CHARS: usize = 80;
 const MAX_TITLE_CHARS: usize = 200;
@@ -925,6 +925,50 @@ fn non_empty_trimmed(raw: Option<&str>) -> Option<&str> {
     raw.map(str::trim).filter(|s| !s.is_empty())
 }
 
+fn starts_with_ascii_ci(value: &str, prefix: &str) -> bool {
+    value.len() >= prefix.len()
+        && value.is_char_boundary(prefix.len())
+        && value[..prefix.len()].eq_ignore_ascii_case(prefix)
+}
+
+fn resolve_tool_command_override_summary(
+    matched: &ApprovalOption,
+    raw_cmd: &str,
+) -> BridgeResult<String> {
+    if !matched.approves {
+        return Err(BridgeError::InvalidInput(
+            "'allowed_command' cannot be used when denying a tool_command card".to_string(),
+        ));
+    }
+    let valid_cmd = bridge_core::validate_allowed_command(raw_cmd)?;
+    if matched
+        .label
+        .eq_ignore_ascii_case(bridge_core::TOOL_APPROVAL_ALLOW_ONCE)
+        || starts_with_ascii_ci(
+            &matched.label,
+            &format!("{}:", bridge_core::TOOL_APPROVAL_ALLOW_ONCE),
+        )
+    {
+        Ok(format!(
+            "{}: {valid_cmd}",
+            bridge_core::TOOL_APPROVAL_ALLOW_ONCE
+        ))
+    } else if starts_with_ascii_ci(
+        &matched.label,
+        bridge_core::TOOL_APPROVAL_ALLOW_ALWAYS_PREFIX,
+    ) {
+        Ok(format!(
+            "{}: {valid_cmd}",
+            bridge_core::TOOL_APPROVAL_ALLOW_ALWAYS_PREFIX
+        ))
+    } else {
+        Err(BridgeError::InvalidInput(format!(
+            "option '{}' does not accept a custom 'allowed_command'",
+            matched.label
+        )))
+    }
+}
+
 /// Approval cards: exactly one option, which approves or denies.
 fn resolve_approval_choice(
     existing: &ApprovalRequest,
@@ -933,6 +977,14 @@ fn resolve_approval_choice(
     if non_empty_trimmed(input.other_text.as_deref()).is_some() {
         return Err(BridgeError::InvalidInput(
             "'other_text' is only valid on decision cards".to_string(),
+        ));
+    }
+    let custom_command = non_empty_trimmed(input.allowed_command.as_deref());
+    if custom_command.is_some()
+        && existing.action_kind != bridge_core::TOOL_COMMAND_APPROVAL_ACTION_KIND
+    {
+        return Err(BridgeError::InvalidInput(
+            "'allowed_command' is only valid on tool_command approval cards".to_string(),
         ));
     }
     let picks: Vec<&str> = input
@@ -960,21 +1012,40 @@ fn resolve_approval_choice(
         .option_specs
         .iter()
         .find(|spec| spec.label.eq_ignore_ascii_case(raw))
+        .or_else(|| {
+            if custom_command.is_some()
+                && raw.eq_ignore_ascii_case(bridge_core::TOOL_APPROVAL_ALLOW_ALWAYS_PREFIX)
+            {
+                existing.option_specs.iter().find(|spec| {
+                    spec.approves
+                        && starts_with_ascii_ci(
+                            &spec.label,
+                            bridge_core::TOOL_APPROVAL_ALLOW_ALWAYS_PREFIX,
+                        )
+                })
+            } else {
+                None
+            }
+        })
         .ok_or_else(|| {
             BridgeError::InvalidInput(format!(
                 "decision '{raw}' is not one of the allowed options: {:?}",
                 existing.options
             ))
         })?;
+    let summary = match custom_command {
+        Some(raw_cmd) => resolve_tool_command_override_summary(matched, raw_cmd)?,
+        None => matched.label.clone(),
+    };
     Ok(ResolvedDecision {
         state: if matched.approves {
             ApprovalState::Approved
         } else {
             ApprovalState::Rejected
         },
-        summary: matched.label.clone(),
+        summary: summary.clone(),
         approved: Some(matched.approves),
-        selected: vec![matched.label.clone()],
+        selected: vec![summary],
         other_text: None,
     })
 }
@@ -985,6 +1056,11 @@ fn resolve_decision_picks(
     existing: &ApprovalRequest,
     input: &DecideApproval,
 ) -> BridgeResult<ResolvedDecision> {
+    if non_empty_trimmed(input.allowed_command.as_deref()).is_some() {
+        return Err(BridgeError::InvalidInput(
+            "'allowed_command' is only valid on tool_command approval cards".to_string(),
+        ));
+    }
     let mut raw_picks: Vec<&str> = input
         .selected_options
         .iter()
@@ -1641,6 +1717,7 @@ mod tests {
                 decision: "Approve".to_string(),
                 selected_options: Vec::new(),
                 other_text: None,
+                allowed_command: None,
                 note: None,
                 decided_by: "zane".to_string(),
                 decided_by_role: Some(AgentRole::Admin),
@@ -1712,6 +1789,7 @@ mod tests {
                 decision: String::new(),
                 selected_options: picks.iter().map(ToString::to_string).collect(),
                 other_text: other.map(ToString::to_string),
+                allowed_command: None,
                 note: None,
                 decided_by: "zane".to_string(),
                 decided_by_role: Some(AgentRole::Admin),
@@ -1822,6 +1900,7 @@ mod tests {
                 decision: "no".to_string(),
                 selected_options: Vec::new(),
                 other_text: None,
+                allowed_command: None,
                 note: Some("not now".to_string()),
                 decided_by: "zane".to_string(),
                 decided_by_role: Some(AgentRole::Admin),
@@ -1908,6 +1987,7 @@ mod tests {
                 decision: "Other: foo".to_string(),
                 selected_options: Vec::new(),
                 other_text: Some("foo".to_string()),
+                allowed_command: None,
                 note: None,
                 decided_by: "zane".to_string(),
                 decided_by_role: Some(AgentRole::Admin),
@@ -2020,6 +2100,7 @@ mod tests {
                 decision: String::new(),
                 selected_options: Vec::new(),
                 other_text: Some("ask @neon-mac first".to_string()),
+                allowed_command: None,
                 note: Some("cc @argon-mac".to_string()),
                 decided_by: "zane".to_string(),
                 decided_by_role: Some(AgentRole::Admin),

@@ -64,6 +64,7 @@ async fn reports(server: &TestServer, slug: &str) -> Result<Vec<String>> {
         .store
         .list_project_files(ProjectFilesQuery {
             project_slug: slug.to_string(),
+            include_private_activity: true,
             ..ProjectFilesQuery::default()
         })
         .await?
@@ -1384,4 +1385,339 @@ async fn verification_failure_is_attributed_by_finished_at() -> Result<()> {
     )?;
     assert!(md.contains("rust at `333333333333`: failed"), "{md}");
     Ok(())
+}
+
+struct PrivacyFixture {
+    owner: String,
+    viewer: String,
+    contributor: String,
+    r1_id: String,
+    r2_id: String,
+    safe_hist_id: String,
+    archived_priv_id: String,
+    other_priv_id: String,
+    notes_id: String,
+}
+
+async fn seed_privacy_fixture(server: &TestServer) -> Result<PrivacyFixture> {
+    server.store.upsert_project(project("penny")).await?;
+    server.store.upsert_project(project("other")).await?;
+    let (_, owner) = server.mint_token("zane", AgentRole::Admin).await?;
+
+    // Before any Viewer exists, generate r1 containing Agents and Goals sections.
+    link_active_goal(server, &owner, "penny", "Fix flaky", "Cut flakes", 4).await?;
+    failed_turn(server, "penny").await?;
+    let r1 = server
+        .post_expect_json(
+            "/api/projects/penny/reports",
+            Some(&owner),
+            json!({}),
+            StatusCode::CREATED,
+        )
+        .await?;
+    assert_eq!(r1["includes_private_activity"], true);
+    let r1_id = r1["attachment_id"].as_str().context("r1 id")?.to_string();
+
+    let safe_hist = seed_report(server, "penny", "2026-12-01", "# Safe report\n", false).await?;
+    let archived_priv =
+        seed_report(server, "penny", "2026-11-20", "# Archived private\n", true).await?;
+    server
+        .store
+        .set_attachment_archived(&archived_priv, true)
+        .await?;
+    let other_priv = seed_report(server, "other", "2026-12-02", "# Other private\n", true).await?;
+    let notes = server
+        .store
+        .create_attachment(bridge_core::CreateAttachment {
+            project_slug: "penny".to_string(),
+            uploader_id: "opus-mac".to_string(),
+            filename: "daily-report-notes.md".to_string(),
+            content_type: "text/markdown".to_string(),
+            data: b"# Shared notes\n".to_vec(),
+        })
+        .await?;
+
+    // Add a Viewer (`sam`) on penny, and `kim` as Contributor on penny & Viewer on other.
+    let viewer = mint_member_token(server, "penny", "sam", MemberRole::Viewer).await?;
+    let kim = server.store.create_member("kim").await?;
+    server
+        .store
+        .set_project_membership(&kim.id, "penny", MemberRole::Contributor)
+        .await?;
+    server
+        .store
+        .set_project_membership(&kim.id, "other", MemberRole::Viewer)
+        .await?;
+    let contributor = server
+        .store
+        .create_member_token(
+            &kim.id,
+            CreateToken {
+                name: "kim".to_string(),
+                agent_id: "kim".to_string(),
+                role: AgentRole::Agent,
+                model: None,
+            },
+        )
+        .await?
+        .plaintext;
+
+    // Regenerate after `sam` joined: r2 is Viewer-safe, while superseded r1 stays private.
+    let r2 = server
+        .post_expect_json(
+            "/api/projects/penny/reports",
+            Some(&owner),
+            json!({ "regenerate": true }),
+            StatusCode::CREATED,
+        )
+        .await?;
+    assert_eq!(r2["includes_private_activity"], false);
+    let r2_id = r2["attachment_id"].as_str().context("r2 id")?.to_string();
+
+    Ok(PrivacyFixture {
+        owner,
+        viewer,
+        contributor,
+        r1_id,
+        r2_id,
+        safe_hist_id: safe_hist,
+        archived_priv_id: archived_priv,
+        other_priv_id: other_priv,
+        notes_id: notes.id,
+    })
+}
+
+async fn seed_report(
+    server: &TestServer,
+    slug: &str,
+    date: &str,
+    markdown: &str,
+    includes_private_activity: bool,
+) -> Result<String> {
+    let (saved, _) = server
+        .store
+        .save_daily_report(SaveDailyReport {
+            project_slug: slug.to_string(),
+            report_date: date.to_string(),
+            window_start: format!("{date}T00:00:00.000Z"),
+            window_end: format!("{date}T07:00:00.000Z"),
+            summary: "seeded".to_string(),
+            markdown: markdown.to_string(),
+            channel: "general".to_string(),
+            generated_by: "bridge".to_string(),
+            includes_private_activity,
+            regenerate: false,
+        })
+        .await?;
+    Ok(saved.attachment_id)
+}
+
+async fn assert_mcp_read_forbidden(
+    server: &TestServer,
+    token: &str,
+    session_id: &str,
+    req_id: i64,
+    args: Value,
+) -> Result<()> {
+    let resp = server
+        .mcp_raw(
+            Some(token),
+            Some(session_id),
+            json!({
+                "jsonrpc": "2.0", "id": req_id, "method": "tools/call",
+                "params": { "name": "bridge_attachment_read", "arguments": args }
+            }),
+        )
+        .await?;
+    assert_eq!(resp.status(), StatusCode::OK);
+    let body: Value = resp.json().await?;
+    assert_eq!(body["result"]["isError"], true, "{body}");
+    let msg = body["result"]["content"][0]["text"]
+        .as_str()
+        .unwrap_or_default()
+        .to_ascii_lowercase();
+    assert!(msg.contains("forbidden"), "{body}");
+    Ok(())
+}
+
+async fn assert_mcp_viewer_privacy(server: &TestServer, fx: &PrivacyFixture) -> Result<()> {
+    let viewer_sid = server.mcp_initialize(&fx.viewer).await?;
+    let viewer_mcp_files = server
+        .mcp_tool_call(
+            &fx.viewer,
+            &viewer_sid,
+            1,
+            "bridge_file_list",
+            json!({ "project_slug": "penny" }),
+        )
+        .await?;
+    let mcp_ids: Vec<&str> = viewer_mcp_files["files"]
+        .as_array()
+        .context("mcp files")?
+        .iter()
+        .filter_map(|f| f["id"].as_str())
+        .collect();
+    assert!(!mcp_ids.contains(&fx.r1_id.as_str()), "{mcp_ids:?}");
+    assert!(mcp_ids.contains(&fx.r2_id.as_str()), "{mcp_ids:?}");
+    assert_eq!(viewer_mcp_files["archived_total"], 0);
+
+    for (req_id, args) in [
+        (2, json!({ "attachment_id": fx.r1_id })),
+        (
+            3,
+            json!({ "attachment_id": format!("/api/attachments/{}", fx.r1_id), "stage_to_workspace": true }),
+        ),
+    ] {
+        assert_mcp_read_forbidden(server, &fx.viewer, &viewer_sid, req_id, args).await?;
+    }
+    let viewer_r2 = server
+        .mcp_tool_call(
+            &fx.viewer,
+            &viewer_sid,
+            4,
+            "bridge_attachment_read",
+            json!({ "attachment_id": fx.r2_id }),
+        )
+        .await?;
+    assert!(
+        !viewer_r2["content"]
+            .as_str()
+            .unwrap_or_default()
+            .contains("## Agents")
+    );
+
+    let kim_sid = server.mcp_initialize(&fx.contributor).await?;
+    let kim_r1 = server
+        .mcp_tool_call(
+            &fx.contributor,
+            &kim_sid,
+            1,
+            "bridge_attachment_read",
+            json!({ "attachment_id": fx.r1_id }),
+        )
+        .await?;
+    assert!(
+        kim_r1["content"]
+            .as_str()
+            .unwrap_or_default()
+            .contains("## Agents")
+    );
+    assert_mcp_read_forbidden(
+        server,
+        &fx.contributor,
+        &kim_sid,
+        2,
+        json!({ "attachment_id": fx.other_priv_id }),
+    )
+    .await
+}
+
+#[tokio::test]
+async fn viewer_cannot_read_private_or_superseded_reports_in_files_attachments_or_mcp() -> Result<()>
+{
+    let server = TestServer::spawn(AuthConfig::default(), vec![]).await?;
+    let fx = seed_privacy_fixture(&server).await?;
+
+    // REST Files: Viewer sees only r2, safe_hist, and notes (not superseded r1 or archived private).
+    let viewer_files = server
+        .get_json("/api/projects/penny/files", Some(&fx.viewer))
+        .await?;
+    let mut viewer_ids: Vec<&str> = viewer_files["files"]
+        .as_array()
+        .context("files array")?
+        .iter()
+        .filter_map(|f| f["id"].as_str())
+        .collect();
+    viewer_ids.sort_unstable();
+    let mut expected = vec![
+        fx.notes_id.as_str(),
+        fx.r2_id.as_str(),
+        fx.safe_hist_id.as_str(),
+    ];
+    expected.sort_unstable();
+    assert_eq!(viewer_ids, expected);
+    assert_eq!(viewer_files["total"], 3);
+    assert_eq!(viewer_files["counts"]["document"], 3);
+    assert_eq!(viewer_files["archived_total"], 0);
+
+    for path in [
+        "/api/projects/penny/files?channel=general",
+        "/api/projects/penny/files?q=daily-report",
+        "/api/projects/penny/files?archived=true",
+    ] {
+        let body = server.get_json(path, Some(&fx.viewer)).await?;
+        let ids: Vec<&str> = body["files"]
+            .as_array()
+            .context("files array")?
+            .iter()
+            .filter_map(|f| f["id"].as_str())
+            .collect();
+        assert!(!ids.contains(&fx.r1_id.as_str()), "{path}: {ids:?}");
+        assert!(
+            !ids.contains(&fx.archived_priv_id.as_str()),
+            "{path}: {ids:?}"
+        );
+        assert_eq!(body["archived_total"], 0, "{path}: {body}");
+    }
+
+    for denied in [fx.r1_id.as_str(), fx.archived_priv_id.as_str()] {
+        assert_eq!(
+            server
+                .get_status(&format!("/api/attachments/{denied}"), Some(&fx.viewer))
+                .await?,
+            StatusCode::FORBIDDEN
+        );
+    }
+    let r2_body = server
+        .get(&format!("/api/attachments/{}", fx.r2_id), Some(&fx.viewer))
+        .await?;
+    assert_eq!(r2_body.status(), StatusCode::OK);
+    let r2_text = r2_body.text().await?;
+    assert!(
+        !r2_text.contains("## Agents") && !r2_text.contains("## Goals"),
+        "{r2_text}"
+    );
+    assert_eq!(
+        server
+            .get_status(
+                &format!("/api/attachments/{}", fx.notes_id),
+                Some(&fx.viewer)
+            )
+            .await?,
+        StatusCode::OK
+    );
+
+    for allowed in [&fx.owner, &fx.contributor] {
+        let listed = server
+            .get_json("/api/projects/penny/files", Some(allowed))
+            .await?;
+        let ids: Vec<&str> = listed["files"]
+            .as_array()
+            .context("files array")?
+            .iter()
+            .filter_map(|f| f["id"].as_str())
+            .collect();
+        assert!(ids.contains(&fx.r1_id.as_str()), "{ids:?}");
+        assert_eq!(listed["archived_total"], 1);
+        let r1_resp = server
+            .get(&format!("/api/attachments/{}", fx.r1_id), Some(allowed))
+            .await?;
+        assert_eq!(r1_resp.status(), StatusCode::OK);
+        let r1_text = r1_resp.text().await?;
+        assert!(
+            r1_text.contains("## Agents") && r1_text.contains("## Goals"),
+            "{r1_text}"
+        );
+    }
+    assert_eq!(
+        server
+            .get_status(
+                &format!("/api/attachments/{}", fx.other_priv_id),
+                Some(&fx.contributor)
+            )
+            .await?,
+        StatusCode::FORBIDDEN
+    );
+
+    assert_mcp_viewer_privacy(&server, &fx).await
 }

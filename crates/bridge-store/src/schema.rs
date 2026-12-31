@@ -299,7 +299,8 @@ CREATE TABLE IF NOT EXISTS attachments (
     data BLOB NOT NULL,
     created_at TEXT NOT NULL,
     archived_at TEXT,
-    blob_path TEXT
+    blob_path TEXT,
+    includes_private_activity INTEGER NOT NULL DEFAULT 0
 );
 
 CREATE INDEX IF NOT EXISTS idx_attachments_project_created
@@ -1300,7 +1301,10 @@ fn ensure_goal_checkin_columns(conn: &Connection) -> BridgeResult<()> {
     Ok(())
 }
 
-/// Ensures `attachments` gains the soft-archive `archived_at` and disk-backed `blob_path` columns.
+/// Ensures `attachments` gains the soft-archive `archived_at`, disk-backed `blob_path`, and
+/// `includes_private_activity` columns. When adding `includes_private_activity` to an existing
+/// database, fail-closed backfill marks every attachment referenced by a private `daily_reports`
+/// row plus every unindexed or superseded `bridge`-uploaded `daily-report-*.md` file.
 fn ensure_attachments_columns(conn: &Connection) -> BridgeResult<()> {
     let columns = table_columns(conn, "attachments")?;
     if !columns.contains("archived_at") {
@@ -1310,6 +1314,38 @@ fn ensure_attachments_columns(conn: &Connection) -> BridgeResult<()> {
     if !columns.contains("blob_path") {
         conn.execute("ALTER TABLE attachments ADD COLUMN blob_path TEXT", [])
             .map_err(|err| map_sqlite_err("migrate attachments.blob_path", &err))?;
+    }
+    if !columns.contains("includes_private_activity") {
+        let tx = conn
+            .unchecked_transaction()
+            .map_err(|err| map_sqlite_err("begin attachments privacy migration tx", &err))?;
+        tx.execute(
+            "ALTER TABLE attachments ADD COLUMN includes_private_activity INTEGER NOT NULL DEFAULT 0",
+            [],
+        )
+        .map_err(|err| map_sqlite_err("migrate attachments.includes_private_activity", &err))?;
+        tx.execute(
+            "UPDATE attachments
+             SET includes_private_activity = 1
+             WHERE EXISTS (
+                 SELECT 1 FROM daily_reports r
+                 WHERE r.attachment_id = attachments.id
+                   AND r.includes_private_activity != 0
+             )
+             OR (
+                 LOWER(uploader_id) = LOWER(?1)
+                 AND LOWER(filename) LIKE 'daily-report-%.md'
+                 AND NOT EXISTS (
+                     SELECT 1 FROM daily_reports r
+                     WHERE r.attachment_id = attachments.id
+                       AND r.includes_private_activity = 0
+                 )
+             )",
+            [bridge_core::SYSTEM_AUTHOR_ID],
+        )
+        .map_err(|err| map_sqlite_err("backfill attachments.includes_private_activity", &err))?;
+        tx.commit()
+            .map_err(|err| map_sqlite_err("commit attachments privacy migration tx", &err))?;
     }
     Ok(())
 }
@@ -1842,6 +1878,13 @@ fn ensure_daily_report_columns(conn: &Connection) -> BridgeResult<()> {
         )
         .map_err(|err| map_sqlite_err("migrate daily_reports.includes_private_activity", &err))?;
     }
+    conn.execute(
+        "CREATE INDEX IF NOT EXISTS idx_daily_reports_private_attachment
+         ON daily_reports (attachment_id)
+         WHERE includes_private_activity != 0",
+        [],
+    )
+    .map_err(|err| map_sqlite_err("index private daily report attachments", &err))?;
     Ok(())
 }
 

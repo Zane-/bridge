@@ -4,9 +4,9 @@
 
 use bridge_core::{
     AgentRole, BridgeStore, ClaimDispatch, CompleteDispatchRun, CreateItem, CreateVerificationRun,
-    DispatchRunState, ItemKind, ItemStatus, MessageSource, PermissionProfile, Priority,
-    SaveDailyReport, SessionState, UpdateItem, UpdateReportSettings, UpsertProject,
-    VerificationState,
+    DispatchRunState, FileKind, ItemKind, ItemStatus, MessageSource, PermissionProfile,
+    PostMessage, Priority, ProjectFilesQuery, SaveDailyReport, SessionState, UpdateItem,
+    UpdateReportSettings, UpsertProject, VerificationState,
 };
 use bridge_store::SqliteStore;
 use rusqlite::Connection;
@@ -537,4 +537,289 @@ async fn count_goal_turns_between_bounds_window_and_excludes_queued_and_retired(
         .await
         .unwrap();
     assert_eq!(counted, 1);
+}
+
+fn seed_pre_migration_attachments_db(db_path: &std::path::Path) {
+    let conn = Connection::open(db_path).unwrap();
+    conn.execute_batch(
+        "CREATE TABLE attachments (
+            id TEXT PRIMARY KEY NOT NULL,
+            project_slug TEXT NOT NULL,
+            uploader_id TEXT NOT NULL,
+            filename TEXT NOT NULL,
+            content_type TEXT NOT NULL,
+            size_bytes INTEGER NOT NULL,
+            data BLOB NOT NULL,
+            created_at TEXT NOT NULL,
+            archived_at TEXT,
+            blob_path TEXT
+        );
+        CREATE TABLE daily_reports (
+            project_slug TEXT NOT NULL,
+            report_date TEXT NOT NULL,
+            revision INTEGER NOT NULL DEFAULT 1,
+            attachment_id TEXT NOT NULL,
+            summary TEXT NOT NULL,
+            window_start TEXT NOT NULL,
+            window_end TEXT NOT NULL,
+            channel TEXT NOT NULL DEFAULT 'general',
+            message_seq INTEGER,
+            generated_by TEXT NOT NULL,
+            includes_private_activity INTEGER NOT NULL DEFAULT 1,
+            created_at TEXT NOT NULL,
+            PRIMARY KEY (project_slug, report_date)
+        );
+        -- Pre-upgrade PR #106 report not indexed in daily_reports.
+        INSERT INTO attachments VALUES (
+            'att-pr106', 'alpha', 'bridge', 'daily-report-2026-12-20.md',
+            'text/markdown', 10, X'23207072313036', '2026-12-20T07:00:00Z', NULL, NULL
+        );
+        -- Case-variant pre-upgrade report uploaded by Bridge.
+        INSERT INTO attachments VALUES (
+            'att-pr106-case', 'alpha', 'Bridge', 'Daily-Report-2026-12-19.md',
+            'text/markdown', 10, X'232063617365', '2026-12-19T07:00:00Z', NULL, NULL
+        );
+        -- Archived pre-upgrade report.
+        INSERT INTO attachments VALUES (
+            'att-pr106-archived', 'alpha', 'bridge', 'daily-report-2026-12-18.md',
+            'text/markdown', 10, X'232061726368', '2026-12-18T07:00:00Z',
+            '2026-12-19T00:00:00Z', NULL
+        );
+        -- Superseded r1 no longer pointed to by daily_reports.
+        INSERT INTO attachments VALUES (
+            'att-superseded-r1', 'alpha', 'bridge', 'daily-report-2026-12-28.md',
+            'text/markdown', 10, X'23207231', '2026-12-28T07:00:00Z', NULL, NULL
+        );
+        -- Current r2 indexed as Viewer-safe.
+        INSERT INTO attachments VALUES (
+            'att-safe-r2', 'alpha', 'bridge', 'daily-report-2026-12-28-r2.md',
+            'text/markdown', 10, X'23207232', '2026-12-28T08:00:00Z', NULL, NULL
+        );
+        INSERT INTO daily_reports VALUES (
+            'alpha', '2026-12-28', 2, 'att-safe-r2', '1 PR merged',
+            '2026-12-27T07:00:00Z', '2026-12-28T08:00:00Z', 'general', 2,
+            'zane', 0, '2026-12-28T08:00:00Z'
+        );
+        -- Indexed private report with non-report filename.
+        INSERT INTO attachments VALUES (
+            'att-indexed-private', 'alpha', 'opus-mac', 'custom.md',
+            'text/markdown', 10, X'232070726976', '2026-12-27T07:00:00Z', NULL, NULL
+        );
+        INSERT INTO daily_reports VALUES (
+            'alpha', '2026-12-27', 1, 'att-indexed-private', '2 agent turns',
+            '2026-12-26T07:00:00Z', '2026-12-27T07:00:00Z', 'general', 1,
+            'bridge', 1, '2026-12-27T07:00:00Z'
+        );
+        -- Ordinary contributor file sharing the daily-report- prefix.
+        INSERT INTO attachments VALUES (
+            'att-notes', 'alpha', 'opus-mac', 'daily-report-notes.md',
+            'text/markdown', 10, X'23206e6f746573', '2026-12-26T07:00:00Z', NULL, NULL
+        );",
+    )
+    .unwrap();
+}
+
+async fn assert_backfill_flags_and_listings(store: &SqliteStore) {
+    for private_id in [
+        "att-pr106",
+        "att-pr106-case",
+        "att-pr106-archived",
+        "att-superseded-r1",
+        "att-indexed-private",
+    ] {
+        assert!(
+            store
+                .get_attachment(private_id)
+                .await
+                .unwrap()
+                .meta
+                .includes_private_activity,
+            "{private_id}"
+        );
+    }
+    for safe_id in ["att-safe-r2", "att-notes"] {
+        assert!(
+            !store
+                .get_attachment(safe_id)
+                .await
+                .unwrap()
+                .meta
+                .includes_private_activity,
+            "{safe_id}"
+        );
+    }
+
+    // Viewer-scoped listing (default `include_private_activity: false`) hides every private file.
+    let viewer_files = store
+        .list_project_files(ProjectFilesQuery {
+            project_slug: "alpha".to_string(),
+            same_project_only: true,
+            ..ProjectFilesQuery::default()
+        })
+        .await
+        .unwrap();
+    let mut viewer_ids: Vec<&str> = viewer_files.files.iter().map(|f| f.id.as_str()).collect();
+    viewer_ids.sort_unstable();
+    assert_eq!(viewer_ids, ["att-notes", "att-safe-r2"]);
+    assert_eq!(viewer_files.total, 2);
+    assert_eq!(viewer_files.counts.get(&FileKind::Document), Some(&2));
+    assert_eq!(viewer_files.archived_total, 0);
+
+    let viewer_channel_files = store
+        .list_project_files(ProjectFilesQuery {
+            project_slug: "alpha".to_string(),
+            channel: Some("general".to_string()),
+            same_project_only: true,
+            ..ProjectFilesQuery::default()
+        })
+        .await
+        .unwrap();
+    let channel_ids: Vec<&str> = viewer_channel_files
+        .files
+        .iter()
+        .map(|f| f.id.as_str())
+        .collect();
+    assert_eq!(channel_ids, ["att-notes"]);
+
+    // Full listing (`include_private_activity: true`) keeps every file including archived ones.
+    let owner_files = store
+        .list_project_files(ProjectFilesQuery {
+            project_slug: "alpha".to_string(),
+            same_project_only: true,
+            include_private_activity: true,
+            ..ProjectFilesQuery::default()
+        })
+        .await
+        .unwrap();
+    assert_eq!(owner_files.total, 6);
+    assert_eq!(owner_files.archived_total, 1);
+
+    // Archiving / restoring keeps `includes_private_activity` intact.
+    let restored = store
+        .set_attachment_archived("att-pr106-archived", false)
+        .await
+        .unwrap();
+    assert!(restored.includes_private_activity);
+}
+
+async fn assert_regeneration_preserves_per_revision_privacy(store: &SqliteStore) {
+    let (r1, created) = store
+        .save_daily_report(SaveDailyReport {
+            includes_private_activity: true,
+            ..save_input("alpha", "2026-12-30", "# private r1\n", false)
+        })
+        .await
+        .unwrap();
+    assert!(created);
+    let (r2, created) = store
+        .save_daily_report(SaveDailyReport {
+            includes_private_activity: false,
+            ..save_input("alpha", "2026-12-30", "# safe r2\n", true)
+        })
+        .await
+        .unwrap();
+    assert!(created);
+    let (r3, created) = store
+        .save_daily_report(SaveDailyReport {
+            includes_private_activity: true,
+            ..save_input("alpha", "2026-12-30", "# private r3\n", true)
+        })
+        .await
+        .unwrap();
+    assert!(created);
+    for (att_id, expected) in [
+        (&r1.attachment_id, true),
+        (&r2.attachment_id, false),
+        (&r3.attachment_id, true),
+    ] {
+        assert_eq!(
+            store
+                .get_attachment(att_id)
+                .await
+                .unwrap()
+                .meta
+                .includes_private_activity,
+            expected,
+            "{att_id}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn pre_migration_attachments_backfill_private_daily_reports() {
+    let dir = TempDir::new("attachments-privacy-migrate");
+    let db_path = dir.path().join("bridge.db");
+    seed_pre_migration_attachments_db(&db_path);
+
+    let store = SqliteStore::open(&db_path).unwrap();
+    store.upsert_project(project("alpha")).await.unwrap();
+    // Link a private pre-upgrade report from #general to exercise the channel-scoped query too.
+    store
+        .post_message(PostMessage {
+            project_slug: "alpha".to_string(),
+            channel: "general".to_string(),
+            author_id: "zane".to_string(),
+            author_display: None,
+            author_role: Some(AgentRole::Admin),
+            body: "Old report [daily-report-2026-12-20.md](/api/attachments/att-pr106) and [daily-report-notes.md](/api/attachments/att-notes)".to_string(),
+            mentions: vec![],
+            source: MessageSource::Web,
+            external_ref: None,
+        })
+        .await
+        .unwrap();
+
+    assert_backfill_flags_and_listings(&store).await;
+
+    // Reopening an already-migrated database is idempotent and leaves safe r2 readable.
+    drop(store);
+    let reopened = SqliteStore::open(&db_path).unwrap();
+    assert!(
+        !reopened
+            .get_attachment("att-safe-r2")
+            .await
+            .unwrap()
+            .meta
+            .includes_private_activity
+    );
+    assert!(
+        reopened
+            .get_attachment("att-superseded-r1")
+            .await
+            .unwrap()
+            .meta
+            .includes_private_activity
+    );
+
+    assert_regeneration_preserves_per_revision_privacy(&reopened).await;
+
+    // Defense in depth: if `daily_reports.includes_private_activity` flips to 1 independently,
+    // both `get_attachment` and `list_project_files` still withhold that attachment.
+    let conn = Connection::open(&db_path).unwrap();
+    conn.execute(
+        "UPDATE daily_reports SET includes_private_activity = 1 WHERE attachment_id = 'att-safe-r2'",
+        [],
+    )
+    .unwrap();
+    drop(conn);
+    assert!(
+        reopened
+            .get_attachment("att-safe-r2")
+            .await
+            .unwrap()
+            .meta
+            .includes_private_activity
+    );
+    let after_flip = reopened
+        .list_project_files(ProjectFilesQuery {
+            project_slug: "alpha".to_string(),
+            same_project_only: true,
+            ..ProjectFilesQuery::default()
+        })
+        .await
+        .unwrap();
+    assert!(
+        after_flip.files.iter().all(|f| f.id != "att-safe-r2"),
+        "{after_flip:?}"
+    );
 }

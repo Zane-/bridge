@@ -167,6 +167,7 @@ pub(crate) fn prepare_attachment(input: &CreateAttachment) -> BridgeResult<Prepa
             url,
             created_at,
             archived_at: None,
+            includes_private_activity: false,
         },
         size_i64,
     })
@@ -296,8 +297,8 @@ pub(crate) fn insert_prepared_attachment_in_tx(
 
     tx.execute(
         "INSERT INTO attachments
-            (id, project_slug, uploader_id, filename, content_type, size_bytes, data, created_at, blob_path)
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
+            (id, project_slug, uploader_id, filename, content_type, size_bytes, data, created_at, blob_path, includes_private_activity)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
         params![
             prepared.meta.id,
             prepared.meta.project_slug,
@@ -307,7 +308,8 @@ pub(crate) fn insert_prepared_attachment_in_tx(
             prepared.size_i64,
             stored_inline,
             prepared.meta.created_at,
-            blob_key
+            blob_key,
+            i64::from(prepared.meta.includes_private_activity),
         ],
     )
     .map_err(|err| map_sqlite_err("insert attachment", &err))?;
@@ -379,8 +381,14 @@ pub(crate) fn load_attachment_record(
 
     let found = conn
         .query_row(
-            "SELECT id, project_slug, uploader_id, filename, content_type, size_bytes, data, created_at, archived_at, blob_path
-             FROM attachments WHERE id = ?1",
+            "SELECT a.id, a.project_slug, a.uploader_id, a.filename, a.content_type, a.size_bytes,
+                    a.data, a.created_at, a.archived_at, a.blob_path,
+                    (a.includes_private_activity != 0 OR EXISTS (
+                        SELECT 1 FROM daily_reports r
+                        WHERE r.attachment_id = a.id
+                          AND r.includes_private_activity != 0
+                    ))
+             FROM attachments a WHERE a.id = ?1",
             params![trimmed],
             |row| {
                 Ok((
@@ -394,6 +402,7 @@ pub(crate) fn load_attachment_record(
                     row.get::<_, String>(7)?,
                     row.get::<_, Option<String>>(8)?,
                     row.get::<_, Option<String>>(9)?,
+                    row.get::<_, i64>(10)? != 0,
                 ))
             },
         )
@@ -411,6 +420,7 @@ pub(crate) fn load_attachment_record(
         created_at,
         archived_at,
         blob_path,
+        includes_private_activity,
     )) = found
     else {
         return Err(BridgeError::NotFound(format!("attachment {trimmed}")));
@@ -432,6 +442,7 @@ pub(crate) fn load_attachment_record(
             url,
             created_at,
             archived_at,
+            includes_private_activity,
         },
         inline_data,
         blob_path,
@@ -470,8 +481,14 @@ pub(crate) fn set_attachment_archived(
 
     let found = tx
         .query_row(
-            "SELECT id, project_slug, uploader_id, filename, content_type, size_bytes, created_at, archived_at
-             FROM attachments WHERE id = ?1",
+            "SELECT a.id, a.project_slug, a.uploader_id, a.filename, a.content_type, a.size_bytes,
+                    a.created_at, a.archived_at,
+                    (a.includes_private_activity != 0 OR EXISTS (
+                        SELECT 1 FROM daily_reports r
+                        WHERE r.attachment_id = a.id
+                          AND r.includes_private_activity != 0
+                    ))
+             FROM attachments a WHERE a.id = ?1",
             params![trimmed],
             |row| {
                 Ok((
@@ -483,6 +500,7 @@ pub(crate) fn set_attachment_archived(
                     row.get::<_, i64>(5)?,
                     row.get::<_, String>(6)?,
                     row.get::<_, Option<String>>(7)?,
+                    row.get::<_, i64>(8)? != 0,
                 ))
             },
         )
@@ -491,8 +509,17 @@ pub(crate) fn set_attachment_archived(
     tx.commit()
         .map_err(|err| map_sqlite_err("commit set_attachment_archived tx", &err))?;
 
-    let (id, project_slug, uploader_id, filename, content_type, size_i64, created_at, archived_at) =
-        found;
+    let (
+        id,
+        project_slug,
+        uploader_id,
+        filename,
+        content_type,
+        size_i64,
+        created_at,
+        archived_at,
+        includes_private_activity,
+    ) = found;
     let size_bytes = u64::try_from(size_i64).unwrap_or(0);
     let is_image = is_safe_inline_image(&content_type);
     let url = format!("/api/attachments/{id}");
@@ -508,6 +535,7 @@ pub(crate) fn set_attachment_archived(
         url,
         created_at,
         archived_at,
+        includes_private_activity,
     })
 }
 

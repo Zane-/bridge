@@ -1,5 +1,6 @@
 //! REST handlers for first-class approval/decision cards and forum thread following.
 
+use std::cmp::{Ordering, Reverse};
 use std::str::FromStr;
 
 use axum::Json;
@@ -12,7 +13,7 @@ use bridge_core::{
     TOOL_COMMAND_APPROVAL_ACTION_KIND, ThreadFollow, ToolchainPreset, normalize_toolchains,
     validate_allowed_command,
 };
-use bridge_mcp::{McpCaller, reach};
+use bridge_mcp::McpCaller;
 use serde::Deserialize;
 use serde_json::{Value, json};
 
@@ -21,6 +22,9 @@ use crate::error::ApiResult;
 use crate::routes::me::require_signed_in;
 use crate::routes::{clean_opt, extract_caller};
 use crate::state::AppState;
+
+const DEFAULT_APPROVAL_LIST_LIMIT: usize = 50;
+const MAX_APPROVAL_LIST_LIMIT: usize = 200;
 
 #[derive(Debug, Default, Deserialize)]
 pub struct ListApprovalsQuery {
@@ -32,7 +36,28 @@ pub struct ListApprovalsQuery {
     #[serde(default)]
     pub state: Option<String>,
     #[serde(default)]
+    pub kind: Option<String>,
+    #[serde(default)]
     pub limit: Option<usize>,
+}
+
+fn approval_activity_ts(card: &ApprovalRequest) -> &str {
+    card.decided_at
+        .as_deref()
+        .filter(|s| !s.is_empty())
+        .or_else(|| (!card.updated_at.is_empty()).then_some(card.updated_at.as_str()))
+        .unwrap_or(card.created_at.as_str())
+}
+
+/// Pending cards first, then newest activity (`decided_at`, else `updated_at`, else `created_at`),
+/// matching `bridge_store::approvals::list_approvals_with_kind`.
+fn approval_activity_order(a: &ApprovalRequest, b: &ApprovalRequest) -> Ordering {
+    let pending_rank = |card: &ApprovalRequest| card.state != ApprovalState::Pending;
+    pending_rank(a)
+        .cmp(&pending_rank(b))
+        .then_with(|| Reverse(approval_activity_ts(a)).cmp(&Reverse(approval_activity_ts(b))))
+        .then_with(|| Reverse(a.created_at.as_str()).cmp(&Reverse(b.created_at.as_str())))
+        .then_with(|| Reverse(a.id.as_str()).cmp(&Reverse(b.id.as_str())))
 }
 
 /// `GET /api/approvals`
@@ -45,6 +70,9 @@ pub async fn list_approvals(
     let parsed_state = clean_opt(query.state)
         .map(|s| ApprovalState::from_str(&s))
         .transpose()?;
+    let parsed_kind = clean_opt(query.kind)
+        .map(|k| ApprovalKind::from_str(&k))
+        .transpose()?;
     let filter = ApprovalFilter {
         project_slug: clean_opt(query.project),
         channel: clean_opt(query.channel),
@@ -52,7 +80,32 @@ pub async fn list_approvals(
         limit: query.limit,
     };
     let reach = caller.reach(MemberRole::Viewer);
-    let approvals = reach::list_approvals(state.store.as_ref(), &reach, filter).await?;
+    let approvals = if reach.is_all() {
+        state
+            .store
+            .list_approvals_with_kind(filter, parsed_kind)
+            .await?
+    } else {
+        let mut cards = reach
+            .gather(filter.project_slug.clone(), |project_slug| {
+                state.store.list_approvals_with_kind(
+                    ApprovalFilter {
+                        project_slug,
+                        ..filter.clone()
+                    },
+                    parsed_kind,
+                )
+            })
+            .await?;
+        reach.retain(&mut cards, |card| &card.project_slug);
+        cards.sort_by(approval_activity_order);
+        let effective_limit = filter
+            .limit
+            .unwrap_or(DEFAULT_APPROVAL_LIST_LIMIT)
+            .clamp(1, MAX_APPROVAL_LIST_LIMIT);
+        cards.truncate(effective_limit);
+        cards
+    };
     Ok(Json(approvals))
 }
 

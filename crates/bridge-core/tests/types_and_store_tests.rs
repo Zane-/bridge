@@ -896,3 +896,317 @@ fn is_fork_read_messages_filter_and_milestone_shift_id_round_trip() {
         "milestone:ms-123"
     );
 }
+
+fn sample_approval_card(
+    kind: bridge_core::ApprovalKind,
+    action_kind: &str,
+    target: &str,
+    title: &str,
+) -> bridge_core::ApprovalRequest {
+    bridge_core::ApprovalRequest {
+        id: "apr-test".to_string(),
+        project_slug: "demo".to_string(),
+        channel: "reviews".to_string(),
+        message_seq: None,
+        requester_id: "worker-bot".to_string(),
+        kind,
+        action_kind: action_kind.to_string(),
+        title: title.to_string(),
+        target: target.to_string(),
+        details: String::new(),
+        options: vec!["Close on GitHub".to_string(), "Keep open".to_string()],
+        option_specs: Vec::new(),
+        multi_select: false,
+        min_selections: 1,
+        max_selections: 1,
+        allow_other: false,
+        state: bridge_core::ApprovalState::Pending,
+        decision: None,
+        selected_options: Vec::new(),
+        decision_text: None,
+        decision_approved: None,
+        decision_note: None,
+        decided_by: None,
+        decided_at: None,
+        used_at: None,
+        used_by: None,
+        expires_at: None,
+        created_at: "2026-01-01T00:00:00.000Z".to_string(),
+        updated_at: "2026-01-01T00:00:00.000Z".to_string(),
+    }
+}
+
+#[test]
+fn pr_target_and_merge_approval_pr_number_extraction_handles_all_formats() {
+    use bridge_core::{extract_merge_approval_pr_number, extract_pr_number_from_target};
+
+    assert_eq!(extract_pr_number_from_target("org/repo PR #108"), Some(108));
+    assert_eq!(
+        extract_pr_number_from_target("org/repo PR #108 @ a1b2c3d4e5f6"),
+        Some(108)
+    );
+    assert_eq!(extract_pr_number_from_target("org/repo#221"), Some(221));
+    assert_eq!(extract_pr_number_from_target("org/repo2#221"), Some(221));
+    assert_eq!(
+        extract_pr_number_from_target("my-org/my.repo_v2#456 @ deadbeef"),
+        Some(456)
+    );
+    assert_eq!(extract_pr_number_from_target("PR #108"), Some(108));
+    assert_eq!(extract_pr_number_from_target("pr#108"), Some(108));
+    assert_eq!(
+        extract_pr_number_from_target("Pull Request #303"),
+        Some(303)
+    );
+    assert_eq!(
+        extract_pr_number_from_target("https://github.com/org/repo/pull/108"),
+        Some(108)
+    );
+    // Earliest PR wins when a target mentions a replacement PR later in the string.
+    assert_eq!(
+        extract_pr_number_from_target(
+            "org/repo#221 (replaced by https://github.com/org/repo/pull/227)"
+        ),
+        Some(221)
+    );
+
+    // Non-PR targets must be rejected even if they contain `#N` or `PR #N`.
+    for non_pr in [
+        "",
+        "general",
+        "reviews",
+        "item:abc-123",
+        "item:abc-123 PR #108",
+        "item:org/repo#108",
+        "thread:thr-456",
+        "thread:thr-456 #108",
+        "goal:goal-789",
+        "goal:goal-789 PR #108",
+        "issue:108",
+        "RFC #108",
+        "issue #108",
+        "org/repo#0",
+        "org/repo#108abc",
+        "https://example.com/a/b#123",
+    ] {
+        assert_eq!(
+            extract_pr_number_from_target(non_pr),
+            None,
+            "expected None for non-PR target {non_pr:?}"
+        );
+    }
+
+    // `extract_merge_approval_pr_number` supports both target formats and title fallback.
+    assert_eq!(
+        extract_merge_approval_pr_number("org/repo PR #108", "Merge PR #108"),
+        Some(108)
+    );
+    assert_eq!(
+        extract_merge_approval_pr_number("org/repo#221", "Merge PR #221"),
+        Some(221)
+    );
+    assert_eq!(
+        extract_merge_approval_pr_number("org/repo2#221", "Merge PR #221"),
+        Some(221)
+    );
+    assert_eq!(
+        extract_merge_approval_pr_number("#42", "Merge PR #42"),
+        Some(42)
+    );
+    assert_eq!(
+        extract_merge_approval_pr_number("org/repo", "Merge PR #42 (replaces /pull/40)"),
+        Some(42)
+    );
+}
+
+#[test]
+fn pr_close_or_merge_decision_matcher_accepts_explicit_pr_close_and_merge_decisions() {
+    use bridge_core::{ApprovalKind, is_pr_close_or_merge_decision, reconcilable_pr_number};
+
+    let positive_cases = [
+        (
+            "org/repo PR #108",
+            "Please close PR #108 on GitHub (replaced by merged #111)",
+            108,
+        ),
+        (
+            "org/repo#221",
+            "Close superseded PR #221 on GitHub (landed via PR #227)",
+            221,
+        ),
+        ("org/repo2#221", "Close PR #221", 221),
+        (
+            "org/repo PR #55",
+            "Please close stale/superseded PR #55",
+            55,
+        ),
+        ("org/repo PR #77", "Merge PR #77 into main", 77),
+        ("org/repo#78", "Please merge PR #78", 78),
+        ("org/repo#88", "[Cleanup] Close duplicate PR #88", 88),
+        ("org/repo PR #89", "Action needed: please close PR #89", 89),
+        (
+            "org/repo#90",
+            "Superseded PR #90 — close PR #90 on GitHub",
+            90,
+        ),
+        (
+            "https://github.com/org/repo/pull/99",
+            "Please close pull request #99",
+            99,
+        ),
+    ];
+    for (target, title, expected_pr) in positive_cases {
+        let card = sample_approval_card(ApprovalKind::Decision, "decision", target, title);
+        assert!(
+            is_pr_close_or_merge_decision(&card),
+            "expected positive match for target={target:?}, title={title:?}"
+        );
+        assert_eq!(reconcilable_pr_number(&card), Some(expected_pr));
+    }
+
+    // `merge_pr` Approval cards still reconcile via `reconcilable_pr_number`.
+    let merge_card = sample_approval_card(
+        ApprovalKind::Approval,
+        "merge_pr",
+        "org/repo#221",
+        "Merge PR #221",
+    );
+    assert!(!is_pr_close_or_merge_decision(&merge_card));
+    assert_eq!(reconcilable_pr_number(&merge_card), Some(221));
+}
+
+#[test]
+fn pr_close_or_merge_decision_matcher_rejects_unrelated_and_non_pr_decisions() {
+    use bridge_core::{ApprovalKind, is_pr_close_or_merge_decision, reconcilable_pr_number};
+
+    let negative_cases = [
+        // Unrelated architecture/design/scope questions referencing a PR number.
+        (
+            ApprovalKind::Decision,
+            "decision",
+            "org/repo PR #108",
+            "Architecture decision for PR #108: SQLite vs Postgres",
+        ),
+        (
+            ApprovalKind::Decision,
+            "decision",
+            "org/repo#108",
+            "Scope question on PR #108: split into two phases?",
+        ),
+        (
+            ApprovalKind::Decision,
+            "decision",
+            "org/repo PR #108",
+            "After we merge PR #108, which milestone should we pick next?",
+        ),
+        (
+            ApprovalKind::Decision,
+            "decision",
+            "org/repo PR #108",
+            "Should we refactor auth before we close PR #108?",
+        ),
+        (
+            ApprovalKind::Decision,
+            "decision",
+            "org/repo PR #108",
+            "Re-review PR #108 after rebase",
+        ),
+        (
+            ApprovalKind::Decision,
+            "decision",
+            "org/repo#108",
+            "Close issue #108",
+        ),
+        // Non-PR targets must never match even with a close title.
+        (
+            ApprovalKind::Decision,
+            "decision",
+            "item:abc-123",
+            "Please close PR #108 on GitHub",
+        ),
+        (
+            ApprovalKind::Decision,
+            "decision",
+            "item:abc-123 PR #108",
+            "Please close PR #108 on GitHub",
+        ),
+        (
+            ApprovalKind::Decision,
+            "decision",
+            "thread:thr-456",
+            "Close superseded PR #221 on GitHub",
+        ),
+        (
+            ApprovalKind::Decision,
+            "decision",
+            "goal:goal-789",
+            "Close superseded PR #221 on GitHub",
+        ),
+        (
+            ApprovalKind::Decision,
+            "decision",
+            "general",
+            "Close PR #108",
+        ),
+        // Mismatched PR numbers between target and title.
+        (
+            ApprovalKind::Decision,
+            "decision",
+            "org/repo PR #108",
+            "Close PR #221 on GitHub",
+        ),
+        // Non-merge Approval cards must not match `is_pr_close_or_merge_decision`.
+        (
+            ApprovalKind::Approval,
+            "deploy",
+            "org/repo PR #108",
+            "Close PR #108 on GitHub",
+        ),
+    ];
+    for (kind, action_kind, target, title) in negative_cases {
+        let card = sample_approval_card(kind, action_kind, target, title);
+        assert!(
+            !is_pr_close_or_merge_decision(&card),
+            "expected negative match for kind={kind:?}, target={target:?}, title={title:?}"
+        );
+        assert_eq!(reconcilable_pr_number(&card), None);
+    }
+}
+
+#[test]
+fn approval_state_from_str_accepts_canonical_and_alias_names() {
+    use bridge_core::ApprovalState;
+
+    assert_eq!(
+        ApprovalState::from_str("pending").unwrap(),
+        ApprovalState::Pending
+    );
+    assert_eq!(
+        ApprovalState::from_str("approved").unwrap(),
+        ApprovalState::Approved
+    );
+    assert_eq!(
+        ApprovalState::from_str("rejected").unwrap(),
+        ApprovalState::Rejected
+    );
+    assert_eq!(
+        ApprovalState::from_str("denied").unwrap(),
+        ApprovalState::Rejected
+    );
+    assert_eq!(
+        ApprovalState::from_str("decided").unwrap(),
+        ApprovalState::Decided
+    );
+    assert_eq!(
+        ApprovalState::from_str("cancelled").unwrap(),
+        ApprovalState::Cancelled
+    );
+    assert_eq!(
+        ApprovalState::from_str("canceled").unwrap(),
+        ApprovalState::Cancelled
+    );
+    assert_eq!(
+        ApprovalState::from_str("expired").unwrap(),
+        ApprovalState::Expired
+    );
+    assert!(ApprovalState::from_str("bogus").is_err());
+}

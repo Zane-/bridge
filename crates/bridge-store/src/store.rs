@@ -1566,6 +1566,34 @@ impl BridgeStore for SqliteStore {
         Ok(())
     }
 
+    async fn reclaim_unassigned_in_progress_tasks(
+        &self,
+        project_slug: &str,
+        milestone_ids: Option<std::collections::BTreeSet<String>>,
+        active_scopes: std::collections::BTreeSet<String>,
+    ) -> BridgeResult<Vec<WorkItem>> {
+        let slug = project_slug.to_string();
+        let reclaimed = self
+            .with_conn(move |conn| {
+                work_queue::reclaim_unassigned_in_progress_tasks(
+                    conn,
+                    &slug,
+                    milestone_ids.as_ref(),
+                    &active_scopes,
+                )
+            })
+            .await?;
+        if !reclaimed.is_empty() {
+            let mut milestones = Vec::with_capacity(reclaimed.len());
+            for item in &reclaimed {
+                milestones.push(item.milestone_id.clone());
+                self.emit(HubEvent::ItemUpdated(item.clone()));
+            }
+            self.emit_milestone_rollups(milestones).await;
+        }
+        Ok(reclaimed)
+    }
+
     async fn list_work_queue_agent_opt_ins(
         &self,
         project_slug: &str,

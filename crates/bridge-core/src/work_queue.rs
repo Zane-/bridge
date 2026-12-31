@@ -10,10 +10,82 @@ pub const WORK_QUEUE_EXTERNAL_REF_PREFIX: &str = "work-queue:";
 /// Prefix for synthetic `work_queue_handouts.shift_id` values created by milestone `auto_drive`.
 pub const MILESTONE_AUTO_DRIVE_SHIFT_PREFIX: &str = "milestone:";
 
+/// A task whose turn never happened is offered again up to this many returned attempts in a shift.
+pub const MAX_WORK_QUEUE_RETURNS: i64 = 2;
+
+/// Maximum finished attempts for a single task inside one long-lived `milestone:` auto-drive shift
+/// before auto-drive stops re-handing it out (prevents unbounded retry loops).
+pub const MAX_AUTO_DRIVE_FINISHED_ATTEMPTS: i64 = 4;
+
+/// `ApprovalRequest.action_kind` for Needs You decision cards raised when an active `auto_drive`
+/// milestone has only human-blocked checks remaining.
+pub const MILESTONE_HUMAN_CHECK_ACTION_KIND: &str = "milestone_human_check";
+
+/// Recommended option label on [`MILESTONE_HUMAN_CHECK_ACTION_KIND`] decision cards.
+pub const MILESTONE_HUMAN_CHECK_RESUME_OPTION: &str = "Checked — resume auto-drive";
+
+/// Pause option label on [`MILESTONE_HUMAN_CHECK_ACTION_KIND`] decision cards.
+pub const MILESTONE_HUMAN_CHECK_PAUSE_OPTION: &str = "Pause auto-drive";
+
 /// Returns the canonical `work_queue_handouts.shift_id` for an `auto_drive` milestone.
 #[must_use]
 pub fn milestone_auto_drive_shift_id(milestone_id: &str) -> String {
     format!("{MILESTONE_AUTO_DRIVE_SHIFT_PREFIX}{}", milestone_id.trim())
+}
+
+/// Whether prior handouts in `shift_id` block handing `item_id` out again right now.
+///
+/// - Any `open` handout blocks immediately.
+/// - More than [`MAX_WORK_QUEUE_RETURNS`] `returned` handouts block immediately.
+/// - In normal human project shifts, any `finished` handout blocks re-handout for the rest of the
+///   shift.
+/// - In long-lived `milestone:` auto-drive shifts, a task with fewer than
+///   [`MAX_AUTO_DRIVE_FINISHED_ATTEMPTS`] `finished` handouts may be handed out again once its
+///   `updated_at` timestamp moves strictly past the newest `finished` handout's `closed_at` (for
+///   example after an operator moves it back to `ready` or the queue reclaims an unassigned
+///   `in_progress` task).
+#[must_use]
+pub fn is_work_queue_item_blocked(
+    shift_id: &str,
+    item_id: &str,
+    item_updated_at: &str,
+    handouts: &[WorkQueueHandout],
+) -> bool {
+    let mut returned: i64 = 0;
+    let mut finished: i64 = 0;
+    let mut latest_finished_closed_at: Option<&str> = None;
+
+    for handout in handouts {
+        if handout.shift_id != shift_id || handout.item_id != item_id {
+            continue;
+        }
+        match handout.state {
+            HandoutState::Open => return true,
+            HandoutState::Returned => returned += 1,
+            HandoutState::Finished => {
+                finished += 1;
+                if let Some(closed_at) = handout.closed_at.as_deref()
+                    && latest_finished_closed_at.is_none_or(|prev| closed_at > prev)
+                {
+                    latest_finished_closed_at = Some(closed_at);
+                }
+            }
+        }
+    }
+
+    if returned > MAX_WORK_QUEUE_RETURNS {
+        return true;
+    }
+    if finished == 0 {
+        return false;
+    }
+    if !shift_id.starts_with(MILESTONE_AUTO_DRIVE_SHIFT_PREFIX) {
+        return true;
+    }
+    if finished >= MAX_AUTO_DRIVE_FINISHED_ATTEMPTS {
+        return true;
+    }
+    latest_finished_closed_at.is_none_or(|closed_at| item_updated_at <= closed_at)
 }
 
 /// The time during which the hub hands out tasks for one project.

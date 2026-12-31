@@ -2316,17 +2316,36 @@ mod tests {
             .await
             .unwrap();
         handle_hub_event(&state, HubEvent::ReviewSubmitted(gh_rev)).await;
+        // Green CI on an unreviewed PR asks the opposite-family owner agent to review, while
+        // GitHub-synced approval still must NOT trigger Ready to Merge.
+        let before_real_approval = state
+            .store
+            .read_messages(ReadMessagesFilter {
+                project_slug: Some("bridge".to_string()),
+                channel: Some(format!("item:{}", pr_b.id)),
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        assert_eq!(before_real_approval.len(), 1);
+        assert!(
+            before_real_approval[0]
+                .body
+                .contains("[Review Requested] PR #202")
+        );
         assert_eq!(
-            state
-                .store
-                .read_messages(ReadMessagesFilter {
-                    project_slug: Some("bridge".to_string()),
-                    channel: Some(format!("item:{}", pr_b.id)),
-                    ..Default::default()
-                })
-                .await
-                .unwrap(),
-            Vec::new()
+            before_real_approval[0].mentions,
+            vec!["opus-mac".to_string()]
+        );
+        assert_eq!(
+            before_real_approval[0].external_ref.as_deref(),
+            Some(
+                format!(
+                    "{AUTOPILOT_WORK_EXTERNAL_REF_PREFIX}builtin:needs-review:{}:{sha_b}",
+                    pr_b.id
+                )
+                .as_str()
+            )
         );
 
         // Real Bridge cross-model approval triggers Ready to Merge ONCE.
@@ -2368,8 +2387,9 @@ mod tests {
             })
             .await
             .unwrap();
-        assert_eq!(msgs_b.len(), 1);
-        assert!(msgs_b[0].body.contains("[Ready to Merge] PR #202"));
+        assert_eq!(msgs_b.len(), 2);
+        assert!(msgs_b[0].body.contains("[Review Requested] PR #202"));
+        assert!(msgs_b[1].body.contains("[Ready to Merge] PR #202"));
 
         // Conflicting PR or PR with changes_requested at head must NOT post Ready to Merge.
         let pr_c = create_test_pr(&state, 203, "Conflicting PR", sha_c.clone()).await;
@@ -2412,6 +2432,177 @@ mod tests {
                 .await
                 .unwrap(),
             Vec::new()
+        );
+    }
+
+    #[tokio::test]
+    async fn green_ci_skips_draft_prs_for_review_request() {
+        let state = test_state().await;
+        let sha_d = "5".repeat(40);
+        let pr_draft = create_test_pr(&state, 204, "Draft PR", sha_d.clone()).await;
+        state
+            .store
+            .update_item(
+                &pr_draft.id,
+                UpdateItem {
+                    is_draft: Some(true),
+                    checks_status: Some("passing".to_string()),
+                    ..UpdateItem::default()
+                },
+            )
+            .await
+            .unwrap();
+        handle_hub_event(
+            &state,
+            HubEvent::PrChecksChanged {
+                project_slug: "bridge".to_string(),
+                item_id: pr_draft.id.clone(),
+                pr_number: 204,
+                head_sha: sha_d,
+                previous_status: None,
+                new_status: "passing".to_string(),
+            },
+        )
+        .await;
+        assert_eq!(
+            state
+                .store
+                .read_messages(ReadMessagesFilter {
+                    project_slug: Some("bridge".to_string()),
+                    channel: Some(format!("item:{}", pr_draft.id)),
+                    ..Default::default()
+                })
+                .await
+                .unwrap(),
+            Vec::new()
+        );
+    }
+
+    async fn submit_opus_approval(state: &AppState, item_id: &str, sha: &str) -> ReviewRecord {
+        state
+            .store
+            .submit_review(SubmitReview {
+                item_id: item_id.to_string(),
+                reviewer_id: "opus-mac".to_string(),
+                reviewer_model: Some("claude-opus-5-5".to_string()),
+                head_sha: sha.to_string(),
+                verdict: ReviewVerdict::Approved,
+                summary: "LGTM".to_string(),
+                findings: vec![],
+                github_comment_url: None,
+                from_github_sync: false,
+            })
+            .await
+            .unwrap()
+    }
+
+    #[tokio::test]
+    async fn opposite_reviewer_checks_rule_keeps_ready_to_merge_in_both_orderings() {
+        let state = test_state().await;
+        let sha_e = "6".repeat(40);
+        let sha_f = "7".repeat(40);
+
+        state
+            .store
+            .create_autopilot_rule(CreateAutopilotRule {
+                project_slug: "bridge".to_string(),
+                name: "Ask opposite reviewer on green CI".to_string(),
+                description: String::new(),
+                enabled: true,
+                trigger: AutopilotTrigger::ChecksPassed,
+                schedule_interval_mins: None,
+                action: AutopilotAction::PostWakeup,
+                target_agent: Some("opposite_reviewer".to_string()),
+                channel: Some("item".to_string()),
+                prompt_template: "Please review PR {pr}.".to_string(),
+                cooldown_secs: Some(60),
+                created_by: "owner".to_string(),
+            })
+            .await
+            .unwrap();
+
+        // Ordering 1: checks pass first (rule asks reviewer), then approval lands -> Ready to Merge.
+        let pr_e = create_test_pr(&state, 205, "Custom review rule PR", sha_e.clone()).await;
+        state
+            .store
+            .update_item(
+                &pr_e.id,
+                UpdateItem {
+                    checks_status: Some("passing".to_string()),
+                    ..UpdateItem::default()
+                },
+            )
+            .await
+            .unwrap();
+        handle_hub_event(
+            &state,
+            HubEvent::PrChecksChanged {
+                project_slug: "bridge".to_string(),
+                item_id: pr_e.id.clone(),
+                pr_number: 205,
+                head_sha: sha_e.clone(),
+                previous_status: None,
+                new_status: "passing".to_string(),
+            },
+        )
+        .await;
+        let rev_e = submit_opus_approval(&state, &pr_e.id, &sha_e).await;
+        handle_hub_event(&state, HubEvent::ReviewSubmitted(rev_e)).await;
+
+        let msgs_e = state
+            .store
+            .read_messages(ReadMessagesFilter {
+                project_slug: Some("bridge".to_string()),
+                channel: Some(format!("item:{}", pr_e.id)),
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        assert_eq!(msgs_e.len(), 2);
+        assert!(msgs_e[0].body.contains("Please review PR #205"));
+        assert!(msgs_e[1].body.contains("[Ready to Merge] PR #205"));
+
+        // Ordering 2: approval lands first, then checks pass -> Ready to Merge still posts!
+        let pr_f =
+            create_test_pr(&state, 206, "Approve before green with rule", sha_f.clone()).await;
+        let _ = submit_opus_approval(&state, &pr_f.id, &sha_f).await;
+        state
+            .store
+            .update_item(
+                &pr_f.id,
+                UpdateItem {
+                    checks_status: Some("passing".to_string()),
+                    ..UpdateItem::default()
+                },
+            )
+            .await
+            .unwrap();
+        handle_hub_event(
+            &state,
+            HubEvent::PrChecksChanged {
+                project_slug: "bridge".to_string(),
+                item_id: pr_f.id.clone(),
+                pr_number: 206,
+                head_sha: sha_f,
+                previous_status: None,
+                new_status: "passing".to_string(),
+            },
+        )
+        .await;
+        let msgs_f = state
+            .store
+            .read_messages(ReadMessagesFilter {
+                project_slug: Some("bridge".to_string()),
+                channel: Some(format!("item:{}", pr_f.id)),
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        assert!(
+            msgs_f
+                .iter()
+                .any(|m| m.body.contains("[Ready to Merge] PR #206")),
+            "expected Ready to Merge on approve-then-green even with opposite_reviewer rule: {msgs_f:?}"
         );
     }
 }

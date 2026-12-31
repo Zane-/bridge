@@ -192,8 +192,14 @@ pub fn resolve_turn_phase(
     // (`:cfail:`), `checks_passed` (`:cpass:`), `:ready-merge:`, conflict and blocker-unblocked
     // wakeups) executing in `worktree_edit` are always implementation turns even when posted in
     // `#reviews`, scoped to `pr:<num>`, or when an untrusted PR title/body mentions "review".
-    // Verified-PR wakeups (`:vpass:`) keep `TurnPhase::Review` so opposite-model reviewers use the
-    // review phase while still having `worktree_edit` access to call `bridge_review_submit`.
+    // Verified-PR (`:vpass:`), green-CI review (`:needs-review:`), and awaiting-review stall
+    // wakeups keep `TurnPhase::Review` so opposite-model reviewers use the review phase while
+    // still having `worktree_edit` access to call `bridge_review_submit`.
+    if is_autopilot_work_event(trigger_message, "needs-review")
+        || is_stall_review_wakeup(trigger_message)
+    {
+        return TurnPhase::Review;
+    }
     if is_bridge_system_work_wakeup(trigger_message)
         && !is_autopilot_work_event(trigger_message, "vpass")
         && matches!(turn_profile, PermissionProfile::WorktreeEdit)
@@ -493,6 +499,27 @@ fn is_autopilot_work_event(msg: &Message, event: &str) -> bool {
             .and_then(|raw| raw.strip_prefix(AUTOPILOT_WORK_EXTERNAL_REF_PREFIX))
             .and_then(|rest| rest.split(':').nth(1))
             == Some(event)
+}
+
+/// Returns `true` when `msg` is a hub-generated `autopilot-work:stall:<item>:awaiting_review:...`
+/// watchdog review nudge.
+fn is_stall_review_wakeup(msg: &Message) -> bool {
+    if !is_bridge_system_message(msg) {
+        return false;
+    }
+    let Some(rest) = msg
+        .external_ref
+        .as_deref()
+        .map(str::trim_start)
+        .and_then(|raw| raw.strip_prefix(AUTOPILOT_WORK_EXTERNAL_REF_PREFIX))
+        .and_then(|raw| raw.strip_prefix("stall:"))
+    else {
+        return false;
+    };
+    let mut parts = rest.rsplitn(4, ':');
+    let _attempt = parts.next();
+    let _day = parts.next();
+    parts.next() == Some("awaiting_review") && parts.next().is_some_and(|id| !id.is_empty())
 }
 
 /// How an `@all` message reaches `agent` when its project has a triage lead.

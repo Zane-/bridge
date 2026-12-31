@@ -11,9 +11,9 @@ use std::time::Duration;
 use bridge_core::{
     BridgeResult, BridgeStore, CloseHandout, DispatchControl, DispatchRun, DispatchRunFilter,
     DispatchRunState, HandOutTask, HandoutState, ItemFilter, ItemKind, ItemStatus, MemberRole,
-    MilestoneStatus, PermissionProfile, ReadMessagesFilter, SYSTEM_AUTHOR_ID, UsageLimit, WorkItem,
-    WorkQueueAgentOptIn, WorkQueueHandout, WorkQueueShift, format_timestamp,
-    milestone_auto_drive_shift_id, parse_timestamp, start_of_utc_day,
+    Milestone, MilestoneStatus, PermissionProfile, ReadMessagesFilter, SYSTEM_AUTHOR_ID,
+    UsageLimit, WorkItem, WorkQueueAgentOptIn, WorkQueueHandout, WorkQueueShift, format_timestamp,
+    is_work_queue_item_blocked, milestone_auto_drive_shift_id, parse_timestamp, start_of_utc_day,
 };
 use bridge_dispatch::{DispatchConfig, EffectiveProjectPolicy, effective_agent_config};
 use jiff::{Timestamp, ToSpan};
@@ -21,6 +21,7 @@ use tokio::sync::watch;
 use tracing::{info, warn};
 
 use crate::health_watchdog::{Failure, classify_failure};
+use crate::milestone_human_check::maybe_raise_milestone_human_check_cards;
 use crate::state::AppState;
 
 const CHECK_INTERVAL: Duration = Duration::from_secs(30);
@@ -111,15 +112,20 @@ pub async fn run_queue_pass(
         .collect();
 
     let mut auto_drive_by_project: BTreeMap<String, (String, BTreeSet<String>)> = BTreeMap::new();
+    let mut all_auto_drive_milestones: BTreeMap<String, (String, Vec<Milestone>)> = BTreeMap::new();
     for milestone in store.list_all_milestones().await? {
         if milestone.status == MilestoneStatus::Active && milestone.auto_drive {
             let key = milestone.project_slug.to_ascii_lowercase();
             if !active_shift_projects.contains(&key) {
                 let entry = auto_drive_by_project
-                    .entry(key)
+                    .entry(key.clone())
                     .or_insert_with(|| (milestone.project_slug.clone(), BTreeSet::new()));
-                entry.1.insert(milestone.id);
+                entry.1.insert(milestone.id.clone());
             }
+            let all_entry = all_auto_drive_milestones
+                .entry(key)
+                .or_insert_with(|| (milestone.project_slug.clone(), Vec::new()));
+            all_entry.1.push(milestone);
         }
     }
 
@@ -141,6 +147,19 @@ pub async fn run_queue_pass(
     for (project_slug, milestones) in auto_drive_by_project.into_values() {
         handed +=
             hand_out_auto_drive_milestones(store, config, &project_slug, &milestones, now).await?;
+    }
+    if !all_auto_drive_milestones.is_empty() {
+        let project_settings = store.list_project_dispatch_settings().await?;
+        for (project_slug, milestones) in all_auto_drive_milestones.into_values() {
+            let Some(project) = lookup_project_config(config, &project_slug) else {
+                continue;
+            };
+            let policy = EffectiveProjectPolicy::resolve(project, &project_slug, &project_settings);
+            if !policy.enabled {
+                continue;
+            }
+            maybe_raise_milestone_human_check_cards(store, &project_slug, &milestones).await?;
+        }
     }
     Ok(handed)
 }
@@ -637,6 +656,19 @@ async fn hand_out(
         return Ok(0);
     }
 
+    // Someone already working in a task's channel, woken there but not yet holding the claim.
+    let busy = active_project_scopes(store, &shift.project_slug).await?;
+    let reclaimed = store
+        .reclaim_unassigned_in_progress_tasks(&shift.project_slug, None, busy.clone())
+        .await?;
+    if !reclaimed.is_empty() {
+        info!(
+            project = %shift.project_slug,
+            count = reclaimed.len(),
+            "reclaimed unassigned in_progress tasks back to ready"
+        );
+    }
+
     let handouts = store
         .list_work_queue_handouts(Some(&shift.project_slug), Some(&shift.id))
         .await?;
@@ -660,8 +692,6 @@ async fn hand_out(
         .filter(|h| h.shift_id == shift.id && h.state != HandoutState::Returned)
         .map(|h| h.item_id.as_str())
         .collect();
-    // Someone already working in a task's channel, woken there but not yet holding the claim.
-    let busy = active_project_scopes(store, &shift.project_slug).await?;
     // Handed out but not started yet: each will take a turn from its goal's budget.
     let mut waiting: Vec<String> = handouts
         .iter()
@@ -848,6 +878,18 @@ async fn hand_out_auto_drive_milestones(
         return Ok(0);
     }
 
+    let busy = active_project_scopes(store, project_slug).await?;
+    let reclaimed = store
+        .reclaim_unassigned_in_progress_tasks(project_slug, Some(milestones.clone()), busy.clone())
+        .await?;
+    if !reclaimed.is_empty() {
+        info!(
+            project = project_slug,
+            count = reclaimed.len(),
+            "reclaimed unassigned in_progress auto-drive tasks back to ready"
+        );
+    }
+
     let (milestone_shift_ids, project_handouts) =
         load_milestone_handouts(store, project_slug, milestones).await?;
     let all_open_handouts = store.list_work_queue_handouts(None, None).await?;
@@ -866,12 +908,6 @@ async fn hand_out_auto_drive_milestones(
         return Ok(0);
     }
 
-    let done: BTreeSet<(String, String)> = project_handouts
-        .iter()
-        .filter(|h| milestone_shift_ids.contains(&h.shift_id) && h.state != HandoutState::Returned)
-        .map(|h| (h.shift_id.clone(), h.item_id.clone()))
-        .collect();
-    let busy = active_project_scopes(store, project_slug).await?;
     let mut waiting: Vec<String> = all_open_handouts
         .iter()
         .filter(|h| {
@@ -906,7 +942,9 @@ async fn hand_out_auto_drive_milestones(
         };
         let shift_id = milestone_auto_drive_shift_id(milestone_id);
         let scope = item_scope(&item.id);
-        if done.contains(&(shift_id.clone(), item.id.clone())) || busy.contains(&scope) {
+        if is_work_queue_item_blocked(&shift_id, &item.id, &item.updated_at, &project_handouts)
+            || busy.contains(&scope)
+        {
             continue;
         }
         if try_hand_out_item(

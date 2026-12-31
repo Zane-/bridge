@@ -58,6 +58,12 @@ pub struct AgentDispatchSettings {
     pub updated_by: Option<String>,
 }
 
+/// Default daily stall watchdog wakeup cap per project (and per active `auto_drive` milestone).
+pub const DEFAULT_DAILY_STALL_WAKEUP_CAP: u32 = 12;
+
+/// Maximum configurable daily stall watchdog wakeup cap (`0` means unlimited).
+pub const MAX_DAILY_STALL_WAKEUP_CAP: u32 = 200;
+
 /// Runtime-tunable per-project auto-routing overrides stored in SQLite and editable from
 /// Settings → Projects.
 ///
@@ -115,6 +121,10 @@ pub struct ProjectDispatchSettings {
     /// or default to [`crate::build_lease::BuildPriority::Normal`]).
     #[serde(default)]
     pub build_priority: Option<crate::build_lease::BuildPriority>,
+    /// Daily stall watchdog wakeup cap per UTC day for general project nudges and each active
+    /// `auto_drive` milestone (`None` = default 12/day, `Some(0)` = unlimited, `1..=200`).
+    #[serde(default)]
+    pub daily_stall_wakeup_cap: Option<u32>,
     /// RFC 3339 UTC timestamp of the last update.
     #[serde(default)]
     pub updated_at: Option<String>,
@@ -782,6 +792,8 @@ pub enum StallKind {
     ApprovedUnmerged,
     /// Pull request with unresolved review findings or base-branch merge conflicts.
     UnaddressedReviewOrConflict,
+    /// Pull request with green checks waiting on an opposite-model review.
+    AwaitingReview,
     /// Open item whose `blocked_by` list references already-resolved or missing blockers.
     StaleBlockerRef,
 }
@@ -795,6 +807,7 @@ impl StallKind {
             Self::QuietInProgress => "quiet_in_progress",
             Self::ApprovedUnmerged => "approved_unmerged",
             Self::UnaddressedReviewOrConflict => "unaddressed_review_or_conflict",
+            Self::AwaitingReview => "awaiting_review",
             Self::StaleBlockerRef => "stale_blocker_ref",
         }
     }
@@ -815,6 +828,7 @@ impl std::str::FromStr for StallKind {
             "quiet_in_progress" => Ok(Self::QuietInProgress),
             "approved_unmerged" => Ok(Self::ApprovedUnmerged),
             "unaddressed_review_or_conflict" => Ok(Self::UnaddressedReviewOrConflict),
+            "awaiting_review" => Ok(Self::AwaitingReview),
             "stale_blocker_ref" => Ok(Self::StaleBlockerRef),
             other => Err(crate::BridgeError::InvalidInput(format!(
                 "invalid stall kind '{other}'"

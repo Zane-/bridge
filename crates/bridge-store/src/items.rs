@@ -771,41 +771,7 @@ fn detect_pr_checks_transition(
     })
 }
 
-/// Applies a partial update patch to an existing work item. When the update resolves the item
-/// (merged/closed), also auto-completes its parent if all sibling work finished and returns any
-/// `[Auto-Completed]` / `[Unblocked]` system messages committed in the same transaction.
-pub(crate) fn update_item(
-    conn: &mut Connection,
-    item_id: &str,
-    patch: UpdateItem,
-) -> BridgeResult<ItemMutationOutcome> {
-    let id = require_non_empty("item_id", item_id)?;
-    let tx = conn
-        .transaction_with_behavior(TransactionBehavior::Immediate)
-        .map_err(|err| map_sqlite_err("begin update_item tx", &err))?;
-
-    let mut item = fetch_item_by_id(&tx, id)?
-        .ok_or_else(|| BridgeError::NotFound(format!("work item '{id}'")))?;
-
-    if item.external_readonly && !patch.from_github_sync && !is_archive_only_patch(&patch) {
-        return Err(BridgeError::Conflict(format!(
-            "work item '{id}' is external_readonly (mirrored from git) and cannot be edited in Bridge"
-        )));
-    }
-
-    let effective_pr = patch.pr_number.or(item.pr_number);
-    reject_forged_pr_merge(effective_pr, patch.status, patch.from_github_sync)?;
-
-    let previous_status = item.status;
-    let previous_parent_id = item.parent_id.clone();
-    let previous_checks_status = item.checks_status.clone();
-    let previous_head_sha = item.head_sha.clone();
-    let had_conflicts = item.has_conflicts == Some(true);
-    let wake_author_on_conflicts = patch.wake_author_on_conflicts;
-    let emit_checks = !patch.from_github_sync || patch.allow_checks_event;
-    let actor = actor_origin(&tx, patch.actor.as_ref())?;
-    apply_update_fields(&tx, &mut item, patch)?;
-
+fn persist_updated_item(tx: &Connection, item: &WorkItem) -> BridgeResult<()> {
     let pr_number_i64 = item
         .pr_number
         .map(|num| u64_to_i64("pr_number", num))
@@ -815,7 +781,6 @@ pub(crate) fn update_item(
         "work_items.acceptance_criteria_json",
         &item.acceptance_criteria,
     )?;
-    item.updated_at = now_rfc3339();
 
     let update_res = tx.execute(
         "UPDATE work_items
@@ -862,6 +827,52 @@ pub(crate) fn update_item(
         }
         return Err(map_sqlite_err("update work item", &err));
     }
+    Ok(())
+}
+
+/// Applies a partial update patch to an existing work item. When the update resolves the item
+/// (merged/closed), also auto-completes its parent if all sibling work finished and returns any
+/// `[Auto-Completed]` / `[Unblocked]` system messages committed in the same transaction.
+pub(crate) fn update_item(
+    conn: &mut Connection,
+    item_id: &str,
+    patch: UpdateItem,
+) -> BridgeResult<ItemMutationOutcome> {
+    let id = require_non_empty("item_id", item_id)?;
+    let tx = conn
+        .transaction_with_behavior(TransactionBehavior::Immediate)
+        .map_err(|err| map_sqlite_err("begin update_item tx", &err))?;
+
+    let mut item = fetch_item_by_id(&tx, id)?
+        .ok_or_else(|| BridgeError::NotFound(format!("work item '{id}'")))?;
+
+    if item.external_readonly && !patch.from_github_sync && !is_archive_only_patch(&patch) {
+        return Err(BridgeError::Conflict(format!(
+            "work item '{id}' is external_readonly (mirrored from git) and cannot be edited in Bridge"
+        )));
+    }
+
+    let effective_pr = patch.pr_number.or(item.pr_number);
+    reject_forged_pr_merge(effective_pr, patch.status, patch.from_github_sync)?;
+
+    let previous_status = item.status;
+    let previous_parent_id = item.parent_id.clone();
+    let previous_checks_status = item.checks_status.clone();
+    let previous_head_sha = item.head_sha.clone();
+    let had_conflicts = item.has_conflicts == Some(true);
+    let wake_author_on_conflicts = patch.wake_author_on_conflicts;
+    let emit_checks = !patch.from_github_sync || patch.allow_checks_event;
+    let set_to_ready = patch.status == Some(ItemStatus::Ready);
+    let actor = actor_origin(&tx, patch.actor.as_ref())?;
+    apply_update_fields(&tx, &mut item, patch)?;
+
+    let base_now = now_rfc3339();
+    item.updated_at = if set_to_ready {
+        crate::work_queue::bump_past_closed_handouts(&tx, &item.id, base_now)?
+    } else {
+        base_now
+    };
+    persist_updated_item(&tx, &item)?;
 
     let (auto_completed, mut wakeups) = finalize_item_transitions(
         &tx,
@@ -1532,7 +1543,12 @@ pub(crate) fn release_item(
     if let Some(next_status) = input.next_status {
         item.status = next_status;
     }
-    item.updated_at = format_timestamp(now);
+    let base_now = format_timestamp(now);
+    item.updated_at = if item.status == ItemStatus::Ready {
+        crate::work_queue::bump_past_closed_handouts(&tx, &item.id, base_now)?
+    } else {
+        base_now
+    };
 
     tx.execute(
         "UPDATE work_items

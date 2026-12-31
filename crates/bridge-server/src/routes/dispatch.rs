@@ -90,6 +90,7 @@ fn member_project_settings(
         toolchains: settings.toolchains,
         allowed_commands: settings.allowed_commands,
         build_priority: settings.build_priority,
+        daily_stall_wakeup_cap: None,
         updated_at: None,
         updated_by: None,
         local: None,

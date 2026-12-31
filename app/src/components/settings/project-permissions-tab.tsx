@@ -365,6 +365,45 @@ export function ProjectPermissionsTab({
         ) : null}
       </View>
 
+      {/* Daily Stall Watchdog Nudge Limit */}
+      <View style={dividerStyle}>
+        <Text style={[typography.subhead, { color: colors.text, fontWeight: '600' }]}>
+          Daily stall nudge limit
+        </Text>
+        <Text style={[typography.caption, { color: colors.textMuted }]}>
+          Max automatic stall watchdog wakeups per UTC day for general nudges; each active auto-drive milestone gets its own separate budget
+        </Text>
+        <View style={{ flexDirection: 'row', flexWrap: 'wrap', gap: spacing.xs, paddingTop: 2 }}>
+          {(
+            [
+              { label: 'Default (12/day)', value: null },
+              { label: '24/day', value: 24 },
+              { label: '48/day', value: 48 },
+              { label: 'Unlimited', value: 0 },
+            ] as const
+          ).map((opt) => (
+            <OptionPill
+              key={opt.label}
+              label={opt.label}
+              selected={(settings?.daily_stall_wakeup_cap ?? null) === opt.value}
+              disabled={!isAdmin || savingPerms}
+              onPress={() => void onPatchPerms({ daily_stall_wakeup_cap: opt.value })}
+            />
+          ))}
+          {settings?.daily_stall_wakeup_cap != null &&
+          settings.daily_stall_wakeup_cap !== 0 &&
+          settings.daily_stall_wakeup_cap !== 24 &&
+          settings.daily_stall_wakeup_cap !== 48 ? (
+            <OptionPill
+              label={`Custom (${settings.daily_stall_wakeup_cap}/day)`}
+              selected
+              disabled={!isAdmin || savingPerms}
+              onPress={() => void onPatchPerms({ daily_stall_wakeup_cap: settings.daily_stall_wakeup_cap })}
+            />
+          ) : null}
+        </View>
+      </View>
+
       {/* Permission Profile Cap */}
       <View style={dividerStyle}>
         <Text style={[typography.subhead, { color: colors.text, fontWeight: '600' }]}>

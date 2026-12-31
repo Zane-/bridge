@@ -8,10 +8,10 @@ use axum::extract::{Extension, Path, Query, State};
 use axum::http::HeaderMap;
 use bridge_core::{
     AgentRole, ApprovalFilter, ApprovalKind, ApprovalOptionInput, ApprovalRequest, ApprovalState,
-    BridgeError, CreateApproval, DecideApproval, MemberRole, MessageSource,
-    ProjectDispatchSettingsPatch, TOOL_APPROVAL_ALLOW_ALWAYS_PREFIX,
-    TOOL_COMMAND_APPROVAL_ACTION_KIND, ThreadFollow, ToolchainPreset, normalize_toolchains,
-    validate_allowed_command,
+    BridgeError, CreateApproval, DecideApproval, MILESTONE_HUMAN_CHECK_ACTION_KIND,
+    MILESTONE_HUMAN_CHECK_PAUSE_OPTION, MemberRole, MessageSource, ProjectDispatchSettingsPatch,
+    SYSTEM_AUTHOR_ID, TOOL_APPROVAL_ALLOW_ALWAYS_PREFIX, TOOL_COMMAND_APPROVAL_ACTION_KIND,
+    ThreadFollow, ToolchainPreset, UpdateMilestone, normalize_toolchains, validate_allowed_command,
 };
 use bridge_mcp::McpCaller;
 use serde::Deserialize;
@@ -251,8 +251,10 @@ pub async fn decide_approval(
         })
         .await?;
 
+    let is_owner_web_admin =
+        caller.member.is_none() && caller.held_to.is_none() && !caller.dispatched;
     let mut applied_project_settings = false;
-    if caller.member.is_none()
+    if is_owner_web_admin
         && decided.action_kind == TOOL_COMMAND_APPROVAL_ACTION_KIND
         && decided.decision_approved == Some(true)
         && decided
@@ -264,11 +266,58 @@ pub async fn decide_approval(
         applied_project_settings = true;
     }
 
+    if is_owner_web_admin
+        && decided.action_kind == MILESTONE_HUMAN_CHECK_ACTION_KIND
+        && decided.requester_id == SYSTEM_AUTHOR_ID
+    {
+        apply_milestone_human_check_decision(&state, &decided).await?;
+    }
+
     Ok(Json(json!({
         "approval": decided,
         "audit_message_seq": audit_msg.seq,
         "applied_project_settings": applied_project_settings,
     })))
+}
+
+async fn apply_milestone_human_check_decision(
+    state: &AppState,
+    card: &ApprovalRequest,
+) -> ApiResult<()> {
+    let pause_chosen = card
+        .decision
+        .as_deref()
+        .is_some_and(|d| d.eq_ignore_ascii_case(MILESTONE_HUMAN_CHECK_PAUSE_OPTION))
+        || card
+            .selected_options
+            .iter()
+            .any(|s| s.eq_ignore_ascii_case(MILESTONE_HUMAN_CHECK_PAUSE_OPTION));
+    if pause_chosen {
+        if let Some(milestone_id) = card
+            .target
+            .strip_prefix("milestone:")
+            .map(str::trim)
+            .filter(|id| !id.is_empty())
+            && let Some(milestone) = state.store.get_milestone(milestone_id).await?
+            && milestone
+                .project_slug
+                .eq_ignore_ascii_case(&card.project_slug)
+        {
+            state
+                .store
+                .update_milestone(
+                    milestone_id,
+                    UpdateMilestone {
+                        auto_drive: Some(false),
+                        ..Default::default()
+                    },
+                )
+                .await?;
+        }
+    } else {
+        state.work_queue_wake.notify_one();
+    }
+    Ok(())
 }
 
 /// Applies an "Allow always" tool-command approval card to the project's live dispatch settings

@@ -395,7 +395,8 @@ export function ProjectDetailView({
     settings?.verify_suites != null ||
     settings?.toolchains != null ||
     settings?.allowed_commands != null ||
-    settings?.build_priority != null;
+    settings?.build_priority != null ||
+    settings?.daily_stall_wakeup_cap != null;
 
   const tabDots = useMemo(
     () =>

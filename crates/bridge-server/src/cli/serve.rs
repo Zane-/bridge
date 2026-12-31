@@ -17,6 +17,11 @@ use tokio::time::MissedTickBehavior;
 use tracing::{debug, info, warn};
 
 use crate::auth::{AuthConfig, validate_startup_security};
+use crate::build_lease::BuildLeaseService;
+#[cfg(unix)]
+use crate::build_lease_sock::{
+    LeaseSocketContext, default_lease_socket_path, spawn_lease_socket_server,
+};
 use crate::cli::{
     CLI_DEFAULT_DISCORD_TOKEN_ENV, CLI_DEFAULT_HOST, CLI_DEFAULT_PORT,
     CLI_FALLBACK_DISCORD_TOKEN_ENV, ENV_BRIDGE_DB, ENV_BRIDGE_MAX_ATTACHMENT_STORAGE_BYTES,
@@ -145,6 +150,7 @@ pub(super) async fn run_serve(args: ServeArgs) -> Result<()> {
         repo: cfg.github.default_repo.clone(),
         last_sync_at: None,
         error: None,
+        main_checks: None,
     };
 
     let resolved_default_project = resolve_project_slug(args.default_project.as_deref());
@@ -156,6 +162,7 @@ pub(super) async fn run_serve(args: ServeArgs) -> Result<()> {
 
     let bridges = BridgeRuntimeStatus::new(github_status, discord_status);
     let dispatch_baseline = DispatchBaseline::default();
+    let build_leases = Arc::new(BuildLeaseService::new());
     let github_bridge = Arc::new(GitHubBridge::with_system_gh(Arc::clone(&store_dyn)));
     let hooks = Arc::new(
         GitHubBridgeHooks::new(
@@ -164,7 +171,8 @@ pub(super) async fn run_serve(args: ServeArgs) -> Result<()> {
             cfg.github.default_repo.clone(),
             bridges.clone(),
         )
-        .with_dispatch_baseline(dispatch_baseline.clone()),
+        .with_dispatch_baseline(dispatch_baseline.clone())
+        .with_build_leases(Arc::clone(&build_leases)),
     );
 
     let bind_addr = cfg.bind_addr();
@@ -188,9 +196,12 @@ pub(super) async fn run_serve(args: ServeArgs) -> Result<()> {
         hub_public_url,
     )
     .with_push(Arc::clone(&push_service))
+    .with_voice(crate::voice::load(&cfg.voice))
+    .with_voice_config(cfg.voice.clone())
     .with_shutdown(shutdown_rx.clone())
     .with_dispatch_baseline(dispatch_baseline.clone())
-    .with_daily_report_hour(args.daily_report_hour);
+    .with_daily_report_hour(args.daily_report_hour)
+    .with_build_leases(Arc::clone(&build_leases));
     let state_for_autopilots = state.clone();
     let state_for_goal_checkins = state.clone();
     let state_for_work_queue = state.clone();
@@ -288,6 +299,14 @@ pub(super) async fn run_serve(args: ServeArgs) -> Result<()> {
     }
 
     {
+        let stall_store = Arc::clone(&store_dyn);
+        let stall_rx = shutdown_rx.clone();
+        bridge_handles.push(tokio::spawn(async move {
+            crate::stall_watchdog::run_stall_watchdog(stall_store, stall_rx).await;
+        }));
+    }
+
+    {
         let queue_rx = shutdown_rx.clone();
         bridge_handles.push(tokio::spawn(async move {
             crate::work_queue::run_work_queue(state_for_work_queue, queue_rx).await;
@@ -308,6 +327,26 @@ pub(super) async fn run_serve(args: ServeArgs) -> Result<()> {
         }));
     }
 
+    bridge_handles.push(build_leases.spawn_reaper(shutdown_rx.clone()));
+
+    #[cfg(unix)]
+    {
+        let sock_path = default_lease_socket_path(&cfg.db_path);
+        let sock_ctx = LeaseSocketContext {
+            build_leases: Arc::clone(&build_leases),
+            store: Arc::clone(&store_dyn),
+            dispatch_baseline: dispatch_baseline.clone(),
+        };
+        match spawn_lease_socket_server(sock_path.clone(), sock_ctx, shutdown_rx.clone()) {
+            Ok(handle) => bridge_handles.push(handle),
+            Err(err) => warn!(
+                path = %sock_path.display(),
+                error = %err,
+                "failed to bind build-lease Unix socket; falling back to HTTP only"
+            ),
+        }
+    }
+
     info!(
         addr = %local_addr,
         db = %cfg.db_path.display(),
@@ -315,24 +354,70 @@ pub(super) async fn run_serve(args: ServeArgs) -> Result<()> {
         "Bridge hub listening"
     );
 
-    let shutdown_tx_for_signal = shutdown_tx.clone();
+    serve_with_ordered_shutdown(
+        listener,
+        router,
+        shutdown_tx,
+        bridge_handles,
+        BACKGROUND_DRAIN_GRACE,
+        shutdown_signal(),
+    )
+    .await?;
+    info!("Bridge hub shut down cleanly");
+    Ok(())
+}
+
+/// How long the HTTP server stays listening after a stop signal so the embedded dispatcher can
+/// finish draining turns, report preserved CLI session IDs, and rewind its dispatch cursor before
+/// the listener closes. Fits inside launchd's default 20-second `ExitTimeOut`.
+const BACKGROUND_DRAIN_GRACE: Duration = Duration::from_secs(18);
+
+async fn serve_with_ordered_shutdown<F>(
+    listener: TcpListener,
+    router: axum::Router,
+    shutdown_tx: watch::Sender<bool>,
+    bridge_handles: Vec<tokio::task::JoinHandle<()>>,
+    drain_grace: Duration,
+    stop_signal: F,
+) -> Result<()>
+where
+    F: Future<Output = ()> + Send + 'static,
+{
+    // Cancel open SSE streams and signal background workers (including the embedded dispatcher)
+    // first while keeping the HTTP listener alive so the embedded dispatcher can report finished
+    // or cut-off turns, preserved session IDs, and its rewound dispatch cursor over loopback.
+    let (http_shutdown_tx, mut http_shutdown_rx) = watch::channel(false);
+    let shutdown_tx_for_drain = shutdown_tx.clone();
+    let drain_handle = tokio::spawn(async move {
+        stop_signal.await;
+        let _ = shutdown_tx_for_drain.send(true);
+        if tokio::time::timeout(drain_grace, async {
+            for handle in bridge_handles {
+                let _ = handle.await;
+            }
+        })
+        .await
+        .is_err()
+        {
+            warn!("background workers did not finish draining before HTTP shutdown");
+        }
+        let _ = http_shutdown_tx.send(true);
+    });
+
     let serve_result = axum::serve(listener, router)
         .with_graceful_shutdown(async move {
-            shutdown_signal().await;
-            // Cancel open SSE streams and background loops immediately so graceful shutdown
-            // completes promptly instead of hanging on long-lived EventSource connections.
-            let _ = shutdown_tx_for_signal.send(true);
+            let _ = http_shutdown_rx.wait_for(|stop| *stop).await;
         })
         .await
         .context("HTTP server failed");
 
     let _ = shutdown_tx.send(true);
-    for handle in bridge_handles {
-        let _ = handle.await;
+    if serve_result.is_ok() {
+        let _ = drain_handle.await;
+    } else {
+        drain_handle.abort();
     }
-    serve_result?;
-    info!("Bridge hub shut down cleanly");
-    Ok(())
+    serve_result
 }
 
 fn setup_discord_bridge(
@@ -465,6 +550,15 @@ async fn run_github_sync_once(
             Ok(report) => {
                 synced_projects += 1;
                 status.record_github_sync_ok(repo);
+                let _ = crate::hooks::sync_default_branch_checks(
+                    store,
+                    bridge,
+                    status,
+                    &project.slug,
+                    repo,
+                    &project.default_branch,
+                )
+                .await;
                 let changes = report.created
                     + report.updated
                     + report.reviews_imported
@@ -490,6 +584,7 @@ async fn run_github_sync_once(
                         "periodic GitHub sync complete with no changes"
                     );
                 }
+                reconcile_project_merge_approvals(store, bridge, &project.slug, repo).await;
             }
             Err(err) => {
                 status.record_github_sync_err_for_repo(repo, &err.to_string());
@@ -503,7 +598,100 @@ async fn run_github_sync_once(
         }
     }
 
+    if let Ok(reconciled) = store.reconcile_stale_merge_approvals(None).await
+        && !reconciled.is_empty()
+    {
+        info!(
+            cancelled = reconciled.len(),
+            "reconciled stale pending merge approval cards"
+        );
+    }
+
     synced_projects
+}
+
+/// Reconciles pending `merge_pr` approval cards for `project_slug`: first against Bridge's
+/// synced work items, then live-checking up to 10 remaining PR numbers against GitHub so cards
+/// for externally merged/closed PRs never linger in Needs You.
+async fn reconcile_project_merge_approvals(
+    store: &dyn BridgeStore,
+    bridge: &GitHubBridge,
+    project_slug: &str,
+    repo: &str,
+) {
+    match store
+        .reconcile_stale_merge_approvals(Some(project_slug))
+        .await
+    {
+        Ok(cancelled) if !cancelled.is_empty() => {
+            info!(
+                project = project_slug,
+                cancelled = cancelled.len(),
+                "auto-closed stale pending merge approval cards after GitHub sync"
+            );
+        }
+        Ok(_) => {}
+        Err(err) => {
+            warn!(
+                project = project_slug,
+                error = %err,
+                "failed to reconcile stale merge approvals from store"
+            );
+        }
+    }
+
+    let Ok(pending) = store
+        .list_approvals(bridge_core::ApprovalFilter {
+            project_slug: Some(project_slug.to_string()),
+            state: Some(bridge_core::ApprovalState::Pending),
+            limit: Some(50),
+            ..Default::default()
+        })
+        .await
+    else {
+        return;
+    };
+
+    let mut probed_prs: std::collections::BTreeMap<u64, Option<&'static str>> =
+        std::collections::BTreeMap::new();
+    for card in pending {
+        if card.kind != bridge_core::ApprovalKind::Approval
+            || !bridge_core::is_merge_approval_action_kind(&card.action_kind)
+        {
+            continue;
+        }
+        let Some(pr_number) =
+            bridge_core::extract_merge_approval_pr_number(&card.target, &card.title)
+        else {
+            continue;
+        };
+        let terminal = if let Some(cached) = probed_prs.get(&pr_number) {
+            *cached
+        } else {
+            if probed_prs.len() >= 10 {
+                continue;
+            }
+            let state = match bridge.pr_state(repo, pr_number).await {
+                Ok(pr) if pr.merged => Some("merged"),
+                Ok(pr) if !pr.open => Some("closed"),
+                _ => None,
+            };
+            probed_prs.insert(pr_number, state);
+            state
+        };
+        if let Some(status_word) = terminal {
+            let note = format!("Auto-closed: PR #{pr_number} is already {status_word} on GitHub.");
+            if let Ok(Some(_)) = store.auto_cancel_approval(&card.id, &note).await {
+                info!(
+                    project = project_slug,
+                    approval_id = %card.id,
+                    pr = pr_number,
+                    status = status_word,
+                    "auto-closed stale merge approval card via live GitHub state"
+                );
+            }
+        }
+    }
 }
 
 fn dispatch_hub_matches_port(hub_url: &str, bound_port: u16) -> bool {
@@ -896,17 +1084,32 @@ mod tests {
         }])
         .to_string();
 
+        let main_sha = "1111222233334444555566667777888899990000";
+        let ok = |stdout: String| CommandOutput {
+            status_code: 0,
+            stdout,
+            stderr: String::new(),
+        };
+        let main_commit = serde_json::json!({
+            "sha": main_sha,
+            "commit": { "message": "Ship default branch fix (#1520)" }
+        })
+        .to_string();
+        let main_check_runs = serde_json::json!({
+            "check_runs": [{ "name": "ci", "status": "completed", "conclusion": "success" }]
+        })
+        .to_string();
+
         let runner = QueuedGhRunner::new(vec![
             CommandOutput {
                 status_code: 1,
                 stdout: String::new(),
                 stderr: "HTTP 500 temporary".to_string(),
             },
-            CommandOutput {
-                status_code: 0,
-                stdout: penny_pr,
-                stderr: String::new(),
-            },
+            ok(penny_pr),
+            ok(main_commit),
+            ok(main_check_runs),
+            ok(serde_json::json!({ "statuses": [] }).to_string()),
         ]);
         let bridge = Arc::new(GitHubBridge::new(
             Arc::clone(&store),
@@ -919,6 +1122,7 @@ mod tests {
                 repo: None,
                 last_sync_at: None,
                 error: None,
+                main_checks: None,
             },
             DiscordBridgeStatus::default(),
         );
@@ -933,11 +1137,7 @@ mod tests {
         ));
 
         let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
-        while store
-            .find_item_by_pr("penny", 1524)
-            .await
-            .unwrap()
-            .is_none()
+        while status.snapshot().github.main_checks.is_none()
             && tokio::time::Instant::now() < deadline
         {
             tokio::time::sleep(Duration::from_millis(10)).await;
@@ -949,13 +1149,17 @@ mod tests {
             .unwrap()
             .unwrap();
 
-        assert_eq!(runner.calls().len(), 2);
+        assert_eq!(runner.calls().len(), 5);
         let synced_item = store.find_item_by_pr("penny", 1524).await.unwrap().unwrap();
         assert_eq!(synced_item.pr_number, Some(1524));
         let snap = status.snapshot();
         assert_eq!(snap.github.repo.as_deref(), Some("Zane-/penny"));
         assert!(snap.github.last_sync_at.is_some());
         assert_eq!(snap.github.error, None);
+        let main_checks = snap.github.main_checks.expect("main_checks populated");
+        assert_eq!(main_checks.branch, "main");
+        assert_eq!(main_checks.sha, main_sha);
+        assert_eq!(main_checks.status, "green");
     }
 
     #[tokio::test]
@@ -1083,5 +1287,61 @@ mod tests {
                     && args.dispatch_config.as_deref()
                         == Some(std::path::Path::new("/tmp/custom-dispatch.toml"))
         ));
+    }
+
+    #[tokio::test]
+    async fn http_stays_reachable_while_embedded_workers_drain_on_shutdown() {
+        use axum::routing::get;
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let router = axum::Router::new().route("/ping", get(|| async { "pong" }));
+
+        let (shutdown_tx, mut shutdown_rx) = watch::channel(false);
+        let (trigger_tx, trigger_rx) = tokio::sync::oneshot::channel::<()>();
+        let (saw_200_tx, saw_200_rx) = tokio::sync::oneshot::channel::<bool>();
+
+        // Simulates the embedded dispatcher reporting cut-off runs and rewound cursors to the
+        // local HTTP server AFTER SIGTERM has arrived.
+        let worker = tokio::spawn(async move {
+            let _ = shutdown_rx.wait_for(|stop| *stop).await;
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            let mut stream = tokio::net::TcpStream::connect(addr).await.unwrap();
+            stream
+                .write_all(b"GET /ping HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n")
+                .await
+                .unwrap();
+            let mut response = String::new();
+            stream.read_to_string(&mut response).await.unwrap();
+            let _ =
+                saw_200_tx.send(response.starts_with("HTTP/1.1 200") && response.ends_with("pong"));
+        });
+
+        let server = tokio::spawn(super::serve_with_ordered_shutdown(
+            listener,
+            router,
+            shutdown_tx,
+            vec![worker],
+            Duration::from_secs(5),
+            async move {
+                let _ = trigger_rx.await;
+            },
+        ));
+
+        let _ = trigger_tx.send(());
+        let saw_200 = tokio::time::timeout(Duration::from_secs(3), saw_200_rx)
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(
+            saw_200,
+            "HTTP server must stay reachable while background workers finish draining"
+        );
+        tokio::time::timeout(Duration::from_secs(3), server)
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
     }
 }

@@ -416,8 +416,10 @@ def render_run_hub_sh(
     db_path = data_dir / "bridge.db"
     env_path = data_dir / ".env"
 
+    hub_config = data_dir / "hub.toml"
     args = [
         f'exec "{bridge_bin}" serve \\',
+        *([f'  --config "{hub_config}" \\'] if hub_config.is_file() else []),
         "  --host 127.0.0.1 \\",
         f"  --port {port} \\",
         f'  --db "{db_path}" \\',

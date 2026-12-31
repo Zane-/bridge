@@ -337,6 +337,54 @@ function renderPaths(name: IconName, filled: boolean): React.ReactNode {
           />
         </>
       );
+    case 'mic':
+      return (
+        <>
+          <rect x="9" y="3" width="6" height="11" rx="3" fill={filled ? 'currentColor' : 'none'} />
+          <path d="M5 10.5a7 7 0 0 0 14 0M12 17.5V21M8.5 21h7" />
+        </>
+      );
+    case 'mic-off':
+      return (
+        <>
+          <path d="M9 5.5A3 3 0 0 1 15 6v4.5M15 14a3 3 0 0 1-5.2 2M5 10.5a7 7 0 0 0 11.4 5.4M18.9 10.5a7 7 0 0 1-.8 3.2M12 17.5V21M8.5 21h7M3.5 3.5l17 17" />
+        </>
+      );
+    case 'phone':
+      return (
+        <path
+          d="M22 16.92v3a2 2 0 0 1-2.18 2 19.79 19.79 0 0 1-8.63-3.07 19.5 19.5 0 0 1-6-6 19.79 19.79 0 0 1-3.07-8.67A2 2 0 0 1 4.11 2h3a2 2 0 0 1 2 1.72 12.84 12.84 0 0 0 .7 2.81 2 2 0 0 1-.45 2.11L8.09 9.91a16 16 0 0 0 6 6l1.27-1.27a2 2 0 0 1 2.11-.45 12.84 12.84 0 0 0 2.81.7A2 2 0 0 1 22 16.92Z"
+          fill={filled ? 'currentColor' : 'none'}
+        />
+      );
+    case 'phone-down':
+      return (
+        <>
+          <path d="M4.5 14.5c4.5-3.8 10.5-3.8 15 0" />
+          <path d="M4.5 14.5l-.8 3a1.5 1.5 0 0 0 1.4 1.9l2.4-.2a1.5 1.5 0 0 0 1.4-1.5v-1.6" />
+          <path d="M19.5 14.5l.8 3a1.5 1.5 0 0 1-1.4 1.9l-2.4-.2a1.5 1.5 0 0 1-1.4-1.5v-1.6" />
+        </>
+      );
+    case 'waveform':
+      return <path d="M4 12h2M8.5 8v8M12 5v14M15.5 8v8M20 12h-2" />;
+    case 'ptt':
+      return (
+        <>
+          <rect x="3" y="9" width="18" height="7" rx="2.5" fill={filled ? 'currentColor' : 'none'} />
+          <path d="M7.5 12.5h9M12 4.5v2.5" />
+        </>
+      );
+    case 'stop-square':
+      return <rect x="6.5" y="6.5" width="11" height="11" rx="2.2" fill="currentColor" stroke="none" />;
+    case 'info':
+      return (
+        <>
+          <circle cx="12" cy="12" r="9" />
+          <path d="M12 11v5M12 8h.01" />
+        </>
+      );
+    case 'expand':
+      return <path d="M15 3h6v6M9 21H3v-6M21 3l-7 7M3 21l7-7" />;
   }
 }
 

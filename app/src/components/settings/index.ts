@@ -7,6 +7,7 @@ export { NotificationsSettingsSection } from './notifications-settings-section';
 export { ProfileEditorModal } from './profile-editor-modal';
 export { ProjectSettingsSection } from './project-settings-section';
 export { SessionSettingsSection } from './session-settings-section';
+export { VoiceSettingsSection } from './voice-settings-section';
 export {
   SETTINGS_CATEGORIES,
   SETTINGS_MODULES,

@@ -7,7 +7,10 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 use std::path::{Path, PathBuf};
 
-use bridge_core::{PermissionProfile, ProjectDispatchSettings};
+use bridge_core::{
+    BuildPriority, DEFAULT_FALLBACK_TOOLCHAINS, PermissionProfile, ProjectDispatchSettings,
+    ToolchainPreset, detect_toolchains_in_dir, normalize_toolchains, validate_allowed_command,
+};
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
@@ -60,6 +63,11 @@ pub const DEFAULT_CLAUDE_READ_REVIEW_TOOLS: &[&str] = &[
     "mcp__bridge__bridge_handoff",
     "mcp__bridge__bridge_attachment_read",
     "mcp__bridge__bridge_file_list",
+    "mcp__bridge__bridge_runs_list",
+    "mcp__bridge__bridge_run_inspect",
+    "mcp__bridge__bridge_sessions_list",
+    "mcp__bridge__bridge_leases_status",
+    "mcp__bridge__bridge_subagent_status",
     "Bash(git status:*)",
     "Bash(git log:*)",
     "Bash(git show:*)",
@@ -79,10 +87,228 @@ pub const DEFAULT_CLAUDE_READ_REVIEW_TOOLS: &[&str] = &[
     "Bash(gh pr diff:*)",
     "Bash(gh pr checks:*)",
     "Bash(gh pr list:*)",
+    // Core read-only utilities (kept in sync with `bridge_core::CORE_READ_ONLY_COMMANDS`)
+    "Bash(ls:*)",
+    "Bash(pwd:*)",
+    "Bash(stat:*)",
+    "Bash(file:*)",
+    "Bash(tree:*)",
+    "Bash(du:*)",
+    "Bash(df:*)",
+    "Bash(realpath:*)",
+    "Bash(readlink:*)",
+    "Bash(dirname:*)",
+    "Bash(basename:*)",
+    "Bash(which:*)",
+    "Bash(rg:*)",
+    "Bash(grep:*)",
+    "Bash(egrep:*)",
+    "Bash(fgrep:*)",
+    "Bash(wc:*)",
+    "Bash(head:*)",
+    "Bash(tail:*)",
+    "Bash(sort:*)",
+    "Bash(uniq:*)",
+    "Bash(cut:*)",
+    "Bash(tr:*)",
+    "Bash(nl:*)",
+    "Bash(comm:*)",
+    "Bash(paste:*)",
+    "Bash(fold:*)",
+    "Bash(column:*)",
+    "Bash(diff:*)",
+    "Bash(cmp:*)",
+    "Bash(jq:*)",
+    "Bash(echo:*)",
+    "Bash(printf:*)",
+    "Bash(true:*)",
+    "Bash(false:*)",
+    "Bash(test:*)",
+    "Bash(shasum:*)",
+    "Bash(sha256sum:*)",
+    "Bash(md5:*)",
+    "Bash(cksum:*)",
+    "Bash(date:*)",
+    "Bash(uname:*)",
+    "Bash(sw_vers:*)",
+    "Bash(arch:*)",
+    "Bash(whoami:*)",
+    "Bash(id:*)",
+    "Bash(hostname:*)",
 ];
 
 /// Strict allow-list of tool entries permitted in `allowed_tools` during `read_review_reply`.
 pub const PERMITTED_READ_REVIEW_TOOLS: &[&str] = DEFAULT_CLAUDE_READ_REVIEW_TOOLS;
+
+/// Core tool allow-list for `ClaudeDriver` in `worktree_edit` mode (always included regardless of
+/// project toolchain presets). Language-specific compiler/test commands are layered on top from the
+/// project's active [`ToolchainPreset`]s and validated `allowed_commands`.
+pub const CLAUDE_WORKTREE_EDIT_CORE_TOOLS: &[&str] = &[
+    "Read",
+    "Grep",
+    "Glob",
+    "Write",
+    "Edit",
+    "MultiEdit",
+    "NotebookEdit",
+    "Agent",
+    "SendMessage",
+    "TaskStop",
+    "mcp__bridge__bridge_read",
+    "mcp__bridge__bridge_post",
+    "mcp__bridge__bridge_ack",
+    "mcp__bridge__bridge_typing",
+    "mcp__bridge__bridge_who",
+    "mcp__bridge__bridge_project_get",
+    "mcp__bridge__bridge_project_icon_set",
+    "mcp__bridge__bridge_thread_get",
+    "mcp__bridge__bridge_thread_list",
+    "mcp__bridge__bridge_thread_create",
+    "mcp__bridge__bridge_thread_update",
+    "mcp__bridge__bridge_item_get",
+    "mcp__bridge__bridge_item_list",
+    "mcp__bridge__bridge_item_create",
+    "mcp__bridge__bridge_item_update",
+    "mcp__bridge__bridge_claim",
+    "mcp__bridge__bridge_release",
+    "mcp__bridge__bridge_review_queue",
+    "mcp__bridge__bridge_review_submit",
+    "mcp__bridge__bridge_finding_update",
+    "mcp__bridge__bridge_lock_acquire",
+    "mcp__bridge__bridge_lock_release",
+    "mcp__bridge__bridge_attachment_upload",
+    "mcp__bridge__bridge_attachment_read",
+    "mcp__bridge__bridge_file_list",
+    "mcp__bridge__bridge_approval_request",
+    "mcp__bridge__bridge_approval_get",
+    "mcp__bridge__bridge_approval_list",
+    "mcp__bridge__bridge_approval_consume",
+    "mcp__bridge__bridge_pr_merge",
+    "mcp__bridge__bridge_git_push",
+    "mcp__bridge__bridge_git_branch",
+    "mcp__bridge__bridge_pr_create",
+    "mcp__bridge__bridge_approval_cancel",
+    "mcp__bridge__bridge_milestone_list",
+    "mcp__bridge__bridge_milestone_upsert",
+    "mcp__bridge__bridge_goal_list",
+    "mcp__bridge__bridge_goal_get",
+    "mcp__bridge__bridge_goal_upsert",
+    "mcp__bridge__bridge_goal_link",
+    "mcp__bridge__bridge_goal_evidence_record",
+    "mcp__bridge__bridge_github_sync",
+    "mcp__bridge__bridge_verify",
+    "mcp__bridge__bridge_verification_list",
+    "mcp__bridge__bridge_pr_checks",
+    "mcp__bridge__bridge_handoff",
+    "mcp__bridge__bridge_runs_list",
+    "mcp__bridge__bridge_run_inspect",
+    "mcp__bridge__bridge_sessions_list",
+    "mcp__bridge__bridge_leases_status",
+    "mcp__bridge__bridge_subagent_status",
+    "mcp__bridge__bridge_run_cancel",
+    "mcp__bridge__bridge_run_steer",
+    "mcp__bridge__bridge_lease_cancel",
+    "mcp__bridge__bridge_dispatch_pause",
+    "mcp__bridge__bridge_subagent_spawn",
+    "mcp__bridge__bridge_subagent_wait",
+    "mcp__bridge__bridge_subagent_cancel",
+    "Bash(git status:*)",
+    "Bash(git log:*)",
+    "Bash(git show:*)",
+    "Bash(git diff:*)",
+    "Bash(git add:*)",
+    "Bash(git commit:*)",
+    // Glob, not `bridge/:*`: Claude's `:*` prefix form only matches at a word boundary, so
+    // `bridge/:*` never matched a real `bridge/<agent>/<scope>` branch and blocked every push.
+    // Refspecs that target main/master or `refs/` are hard-denied in the disallowed list.
+    "Bash(git push -u origin bridge/*)",
+    "Bash(git push origin bridge/*)",
+    "Bash(git branch:*)",
+    "Bash(git worktree list:*)",
+    "Bash(git grep:*)",
+    "Bash(git ls-files:*)",
+    "Bash(git ls-tree:*)",
+    "Bash(git rev-list:*)",
+    "Bash(git describe:*)",
+    "Bash(git checkout:*)",
+    "Bash(git switch:*)",
+    "Bash(git restore:*)",
+    "Bash(git stash:*)",
+    "Bash(git rebase:*)",
+    "Bash(git merge:*)",
+    "Bash(git cherry-pick:*)",
+    "Bash(git mv:*)",
+    "Bash(git rm:*)",
+    "Bash(git rev-parse:*)",
+    "Bash(git merge-base:*)",
+    "Bash(git merge-tree:*)",
+    "Bash(git fetch:*)",
+    "Bash(gh pr view:*)",
+    "Bash(gh pr diff:*)",
+    "Bash(gh pr checks:*)",
+    "Bash(gh pr list:*)",
+    "Bash(gh pr create:*)",
+    "Bash(gh pr edit:*)",
+    "Bash(gh pr ready:*)",
+    // Core read-only utilities (kept in sync with `bridge_core::CORE_READ_ONLY_COMMANDS`)
+    "Bash(ls:*)",
+    "Bash(pwd:*)",
+    "Bash(stat:*)",
+    "Bash(file:*)",
+    "Bash(tree:*)",
+    "Bash(du:*)",
+    "Bash(df:*)",
+    "Bash(realpath:*)",
+    "Bash(readlink:*)",
+    "Bash(dirname:*)",
+    "Bash(basename:*)",
+    "Bash(which:*)",
+    "Bash(rg:*)",
+    "Bash(grep:*)",
+    "Bash(egrep:*)",
+    "Bash(fgrep:*)",
+    "Bash(wc:*)",
+    "Bash(head:*)",
+    "Bash(tail:*)",
+    "Bash(sort:*)",
+    "Bash(uniq:*)",
+    "Bash(cut:*)",
+    "Bash(tr:*)",
+    "Bash(nl:*)",
+    "Bash(comm:*)",
+    "Bash(paste:*)",
+    "Bash(fold:*)",
+    "Bash(column:*)",
+    "Bash(diff:*)",
+    "Bash(cmp:*)",
+    "Bash(jq:*)",
+    "Bash(echo:*)",
+    "Bash(printf:*)",
+    "Bash(true:*)",
+    "Bash(false:*)",
+    "Bash(test:*)",
+    "Bash(shasum:*)",
+    "Bash(sha256sum:*)",
+    "Bash(md5:*)",
+    "Bash(cksum:*)",
+    "Bash(date:*)",
+    "Bash(uname:*)",
+    "Bash(sw_vers:*)",
+    "Bash(arch:*)",
+    "Bash(whoami:*)",
+    "Bash(id:*)",
+    "Bash(hostname:*)",
+    // Safe worktree file discovery & manipulation (`find -exec`/`-delete` hard-denied in driver)
+    "Bash(find:*)",
+    "Bash(mkdir:*)",
+    "Bash(cp:*)",
+    "Bash(mv:*)",
+    "Bash(touch:*)",
+    "Bash(scripts/dev.sh:*)",
+    "Bash(scripts/presubmit.py:*)",
+    "Bash(scripts/tasks.py:*)",
+    "Bash(scripts/cross_review.py:*)",
+];
 
 /// Default tool allow-list for `ClaudeDriver` in `worktree_edit` mode (isolated git worktree).
 pub const DEFAULT_CLAUDE_WORKTREE_EDIT_TOOLS: &[&str] = &[
@@ -142,6 +368,18 @@ pub const DEFAULT_CLAUDE_WORKTREE_EDIT_TOOLS: &[&str] = &[
     "mcp__bridge__bridge_verification_list",
     "mcp__bridge__bridge_pr_checks",
     "mcp__bridge__bridge_handoff",
+    "mcp__bridge__bridge_runs_list",
+    "mcp__bridge__bridge_run_inspect",
+    "mcp__bridge__bridge_sessions_list",
+    "mcp__bridge__bridge_leases_status",
+    "mcp__bridge__bridge_subagent_status",
+    "mcp__bridge__bridge_run_cancel",
+    "mcp__bridge__bridge_run_steer",
+    "mcp__bridge__bridge_lease_cancel",
+    "mcp__bridge__bridge_dispatch_pause",
+    "mcp__bridge__bridge_subagent_spawn",
+    "mcp__bridge__bridge_subagent_wait",
+    "mcp__bridge__bridge_subagent_cancel",
     "Bash(git status:*)",
     "Bash(git log:*)",
     "Bash(git show:*)",
@@ -171,6 +409,7 @@ pub const DEFAULT_CLAUDE_WORKTREE_EDIT_TOOLS: &[&str] = &[
     "Bash(git rm:*)",
     "Bash(git rev-parse:*)",
     "Bash(git merge-base:*)",
+    "Bash(git merge-tree:*)",
     "Bash(git fetch:*)",
     "Bash(gh pr view:*)",
     "Bash(gh pr diff:*)",
@@ -178,6 +417,7 @@ pub const DEFAULT_CLAUDE_WORKTREE_EDIT_TOOLS: &[&str] = &[
     "Bash(gh pr list:*)",
     "Bash(gh pr create:*)",
     "Bash(gh pr edit:*)",
+    "Bash(gh pr ready:*)",
     "Bash(cargo:*)",
     "Bash(rustfmt:*)",
     "Bash(node:*)",
@@ -187,12 +427,56 @@ pub const DEFAULT_CLAUDE_WORKTREE_EDIT_TOOLS: &[&str] = &[
     "Bash(yarn:*)",
     "Bash(tsc:*)",
     "Bash(python3:*)",
+    // Core read-only utilities (kept in sync with `bridge_core::CORE_READ_ONLY_COMMANDS`)
     "Bash(ls:*)",
+    "Bash(pwd:*)",
+    "Bash(stat:*)",
+    "Bash(file:*)",
+    "Bash(tree:*)",
+    "Bash(du:*)",
+    "Bash(df:*)",
+    "Bash(realpath:*)",
+    "Bash(readlink:*)",
+    "Bash(dirname:*)",
+    "Bash(basename:*)",
+    "Bash(which:*)",
     "Bash(rg:*)",
+    "Bash(grep:*)",
+    "Bash(egrep:*)",
+    "Bash(fgrep:*)",
     "Bash(wc:*)",
     "Bash(head:*)",
     "Bash(tail:*)",
-    "Bash(stat:*)",
+    "Bash(sort:*)",
+    "Bash(uniq:*)",
+    "Bash(cut:*)",
+    "Bash(tr:*)",
+    "Bash(nl:*)",
+    "Bash(comm:*)",
+    "Bash(paste:*)",
+    "Bash(fold:*)",
+    "Bash(column:*)",
+    "Bash(diff:*)",
+    "Bash(cmp:*)",
+    "Bash(jq:*)",
+    "Bash(echo:*)",
+    "Bash(printf:*)",
+    "Bash(true:*)",
+    "Bash(false:*)",
+    "Bash(test:*)",
+    "Bash(shasum:*)",
+    "Bash(sha256sum:*)",
+    "Bash(md5:*)",
+    "Bash(cksum:*)",
+    "Bash(date:*)",
+    "Bash(uname:*)",
+    "Bash(sw_vers:*)",
+    "Bash(arch:*)",
+    "Bash(whoami:*)",
+    "Bash(id:*)",
+    "Bash(hostname:*)",
+    // Safe worktree file discovery & manipulation (`find -exec`/`-delete` hard-denied in driver)
+    "Bash(find:*)",
     "Bash(mkdir:*)",
     "Bash(cp:*)",
     "Bash(mv:*)",
@@ -258,7 +542,7 @@ pub enum ConfigError {
 }
 
 /// Per-project dispatch routing configuration (opt-in via `enabled = true`).
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ProjectDispatchConfig {
     /// Explicit per-project opt-in (defaults to `false`).
     #[serde(default)]
@@ -283,6 +567,25 @@ pub struct ProjectDispatchConfig {
     /// mentions still route directly, and an `@all` posted by the lead itself fans out normally.
     #[serde(default)]
     pub lead_agent: Option<String>,
+    /// Optional explicit toolchain presets for this project (`None` = auto-detect from `cwd`).
+    #[serde(default)]
+    pub toolchains: Option<Vec<ToolchainPreset>>,
+    /// Optional additional validated command prefixes allowed in `worktree_edit` mode.
+    #[serde(default)]
+    pub allowed_commands: Vec<String>,
+    /// Optional default build queue and OS CPU (`nice`) priority for this project.
+    #[serde(default)]
+    pub build_priority: Option<bridge_core::BuildPriority>,
+}
+
+/// Effective PR merge policy for a project (controlled by Settings → Projects → Auto-merge).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum ProjectMergePolicy {
+    /// Human approval card (`merge_pr`) required before calling `bridge_pr_merge`.
+    #[default]
+    ApprovalCardRequired,
+    /// Hub-enforced cross-model PR auto-merge is enabled in project settings.
+    AutoMergeEnabled,
 }
 
 /// Effective per-project dispatch policy: the local `dispatch.toml` project block narrowed by
@@ -307,6 +610,14 @@ pub struct EffectiveProjectPolicy {
     pub allowed_agents: Option<Vec<String>>,
     /// Optional triage lead for `@all`-only messages.
     pub lead_agent: Option<String>,
+    /// Effective toolchain presets active for `worktree_edit` turns on this project.
+    pub toolchains: Vec<ToolchainPreset>,
+    /// Effective extra validated command prefixes active for `worktree_edit` turns on this project.
+    pub allowed_commands: Vec<String>,
+    /// Whether hub-enforced cross-model PR auto-merge is currently enabled in project settings.
+    pub merge_policy: ProjectMergePolicy,
+    /// Effective build-lease queue priority and OS CPU (`nice`) tier for this project.
+    pub build_priority: BuildPriority,
 }
 
 impl EffectiveProjectPolicy {
@@ -326,6 +637,28 @@ impl EffectiveProjectPolicy {
             .map(str::trim)
             .filter(|s| !s.is_empty())
             .map(str::to_string);
+        let toolchains = if let Some(live_tc) = live.and_then(|s| s.toolchains.as_ref()) {
+            normalize_toolchains(live_tc.iter().copied())
+        } else if let Some(base_tc) = base.toolchains.as_ref() {
+            normalize_toolchains(base_tc.iter().copied())
+        } else {
+            let detected = detect_toolchains_in_dir(&base.cwd);
+            if detected.is_empty() {
+                DEFAULT_FALLBACK_TOOLCHAINS.to_vec()
+            } else {
+                detected
+            }
+        };
+        let mut command_set = BTreeSet::new();
+        for raw in base.allowed_commands.iter().chain(
+            live.and_then(|s| s.allowed_commands.as_ref())
+                .into_iter()
+                .flatten(),
+        ) {
+            if let Ok(valid) = validate_allowed_command(raw) {
+                command_set.insert(valid);
+            }
+        }
         Self {
             enabled: base.enabled && live.and_then(|s| s.enabled).unwrap_or(true),
             allow_agent_worktree_edit: base.allow_agent_worktree_edit
@@ -341,6 +674,17 @@ impl EffectiveProjectPolicy {
                     .collect()
             }),
             lead_agent,
+            toolchains,
+            allowed_commands: command_set.into_iter().collect(),
+            merge_policy: if live.and_then(|s| s.auto_merge).unwrap_or(false) {
+                ProjectMergePolicy::AutoMergeEnabled
+            } else {
+                ProjectMergePolicy::ApprovalCardRequired
+            },
+            build_priority: live
+                .and_then(|s| s.build_priority)
+                .or(base.build_priority)
+                .unwrap_or_default(),
         }
     }
 
@@ -460,6 +804,47 @@ impl AgentDispatchConfig {
         }
     }
 
+    /// Effective tool allow-list for `ClaudeDriver` under a specific runtime [`PermissionProfile`],
+    /// layering the project's active [`ToolchainPreset`]s and validated extra commands in
+    /// `WorktreeEdit` mode while keeping `ReadReviewReply` strictly read-only.
+    #[must_use]
+    pub fn effective_allowed_tools_for_project(
+        &self,
+        profile: PermissionProfile,
+        toolchains: &[ToolchainPreset],
+        extra_commands: &[String],
+    ) -> Vec<String> {
+        if profile == PermissionProfile::ReadReviewReply {
+            return self.effective_allowed_tools_for_profile(profile);
+        }
+        let mut tools: Vec<String> = if self.allowed_tools.is_empty() {
+            let mut base: Vec<String> = CLAUDE_WORKTREE_EDIT_CORE_TOOLS
+                .iter()
+                .map(|s| (*s).to_string())
+                .collect();
+            for preset in toolchains {
+                for cmd in preset.commands() {
+                    let rule = format!("Bash({cmd}:*)");
+                    if !base.contains(&rule) {
+                        base.push(rule);
+                    }
+                }
+            }
+            base
+        } else {
+            self.allowed_tools.clone()
+        };
+        for raw in extra_commands {
+            if let Ok(valid) = validate_allowed_command(raw) {
+                let rule = format!("Bash({valid}:*)");
+                if !tools.contains(&rule) {
+                    tools.push(rule);
+                }
+            }
+        }
+        tools
+    }
+
     /// Effective tool allow-list for `ClaudeDriver` under the agent's configured profile.
     #[must_use]
     pub fn effective_allowed_tools(&self) -> Vec<String> {
@@ -551,6 +936,15 @@ impl DispatchConfig {
     /// # Errors
     /// Returns [`ConfigError::Validation`] if any invariant is violated.
     pub fn validate(&self) -> Result<(), ConfigError> {
+        for (slug, project) in &self.projects {
+            for raw in &project.allowed_commands {
+                validate_allowed_command(raw).map_err(|err| {
+                    ConfigError::Validation(format!(
+                        "project '{slug}' allowed_commands entry {raw:?}: {err}"
+                    ))
+                })?;
+            }
+        }
         let mut seen_agents = BTreeSet::new();
         for agent in &self.agents {
             let trimmed = agent.agent_id.trim();

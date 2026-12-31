@@ -2,7 +2,10 @@
 
 use std::fmt::Write as _;
 
-use bridge_core::{FailedCheck, FindingSeverity, ReviewRecord, ReviewVerdict};
+use bridge_core::{
+    FailedCheck, FindingSeverity, ReviewRecord, ReviewVerdict, checks::MAX_CHECK_LOG_BYTES,
+    redact_secrets,
+};
 use serde::{Deserialize, Deserializer};
 
 /// Maximum length of the abbreviated commit SHA shown in cross-review headers.
@@ -119,6 +122,12 @@ pub(super) struct GhPrLifecycle {
     pub(super) head_ref_name: String,
     #[serde(default, deserialize_with = "deserialize_null_default")]
     pub(super) body: String,
+    #[serde(
+        default,
+        rename = "statusCheckRollup",
+        deserialize_with = "deserialize_null_default"
+    )]
+    pub(super) status_check_rollup: Vec<GhStatusCheck>,
 }
 
 impl GhPrLifecycle {
@@ -352,10 +361,23 @@ fn classify_check(check: &GhStatusCheck) -> CheckOutcome {
     {
         return match state.to_ascii_uppercase().as_str() {
             "SUCCESS" => CheckOutcome::Success,
-            "PENDING" | "EXPECTED" | "QUEUED" | "IN_PROGRESS" => CheckOutcome::Pending,
             "FAILURE" | "ERROR" | "TIMED_OUT" | "CANCELLED" => CheckOutcome::Failed,
-            _ => CheckOutcome::Neutral,
+            // Pending states (`PENDING`, `EXPECTED`, `QUEUED`, `IN_PROGRESS`) and any
+            // unrecognized/malformed `StatusContext` states fail closed as `Pending`.
+            _ => CheckOutcome::Pending,
         };
+    }
+
+    // For CheckRun entries, any non-COMPLETED status must fail closed as Pending BEFORE inspecting
+    // `conclusion` so a stale `conclusion: "SUCCESS"` on a re-running check never looks green.
+    if let Some(status) = check
+        .status
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        && !status.eq_ignore_ascii_case("COMPLETED")
+    {
+        return CheckOutcome::Pending;
     }
 
     if let Some(conclusion) = check
@@ -373,15 +395,8 @@ fn classify_check(check: &GhStatusCheck) -> CheckOutcome {
         };
     }
 
-    match check
-        .status
-        .as_deref()
-        .map(|s| s.trim().to_ascii_uppercase())
-        .as_deref()
-    {
-        Some("COMPLETED") => CheckOutcome::Neutral,
-        _ => CheckOutcome::Pending,
-    }
+    // A CheckRun with missing/blank conclusion (even when status == "COMPLETED") must fail closed.
+    CheckOutcome::Pending
 }
 
 /// The failed entries of a `statusCheckRollup`, without logs, each with the ID of its GitHub
@@ -464,6 +479,333 @@ pub fn summarize_checks_status(checks: &[GhStatusCheck]) -> Option<String> {
     } else {
         Some("green".to_string())
     }
+}
+
+/// Maximum number of failing check names included in [`bridge_core::DefaultBranchChecks`].
+pub(super) const MAX_DEFAULT_BRANCH_FAILED_CHECKS: usize = 12;
+const MAX_COMMIT_SUMMARY_CHARS: usize = 140;
+const MAX_FALLBACK_STEPS: usize = 20;
+const MAX_FALLBACK_ANNOTATIONS: usize = 30;
+const MAX_ANNOTATION_MESSAGE_CHARS: usize = 300;
+
+/// Tip commit metadata returned by `GET /repos/{owner}/{repo}/commits/{branch}`.
+#[derive(Debug, Clone, Default, Deserialize)]
+pub(super) struct GhRestCommit {
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    pub(super) sha: String,
+    #[serde(default)]
+    pub(super) commit: Option<GhRestCommitDetails>,
+}
+
+/// Nested `commit` object inside [`GhRestCommit`].
+#[derive(Debug, Clone, Default, Deserialize)]
+pub(super) struct GhRestCommitDetails {
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    pub(super) message: String,
+}
+
+/// Response from `GET /repos/{owner}/{repo}/commits/{sha}/check-runs`.
+#[derive(Debug, Clone, Default, Deserialize)]
+pub(super) struct GhRestCheckRunsResponse {
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    pub(super) check_runs: Vec<GhRestCheckRun>,
+}
+
+/// Single REST API check run entry.
+#[derive(Debug, Clone, Default, Deserialize)]
+pub(super) struct GhRestCheckRun {
+    #[serde(default)]
+    pub(super) name: Option<String>,
+    #[serde(default)]
+    pub(super) status: Option<String>,
+    #[serde(default)]
+    pub(super) conclusion: Option<String>,
+    #[serde(default)]
+    pub(super) html_url: Option<String>,
+    #[serde(default)]
+    pub(super) details_url: Option<String>,
+}
+
+/// Response from `GET /repos/{owner}/{repo}/commits/{sha}/status`.
+#[derive(Debug, Clone, Default, Deserialize)]
+pub(super) struct GhRestCombinedStatus {
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    pub(super) statuses: Vec<GhRestCommitStatus>,
+}
+
+/// Single REST API commit status entry.
+#[derive(Debug, Clone, Default, Deserialize)]
+pub(super) struct GhRestCommitStatus {
+    #[serde(default)]
+    pub(super) context: Option<String>,
+    #[serde(default)]
+    pub(super) state: Option<String>,
+    #[serde(default)]
+    pub(super) target_url: Option<String>,
+}
+
+/// Single annotation returned by `GET /repos/{owner}/{repo}/check-runs/{job}/annotations`.
+#[derive(Debug, Clone, Default, Deserialize)]
+pub(super) struct GhCheckAnnotation {
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    pub(super) path: String,
+    #[serde(default)]
+    pub(super) start_line: Option<u64>,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    pub(super) annotation_level: String,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    pub(super) title: String,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    pub(super) message: String,
+}
+
+/// Job details returned by `GET /repos/{owner}/{repo}/actions/jobs/{job}`.
+#[derive(Debug, Clone, Default, Deserialize)]
+pub(super) struct GhJobDetails {
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    pub(super) steps: Vec<GhJobStep>,
+}
+
+/// Single step inside [`GhJobDetails`].
+#[derive(Debug, Clone, Default, Deserialize)]
+pub(super) struct GhJobStep {
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    pub(super) name: String,
+    #[serde(default)]
+    pub(super) conclusion: Option<String>,
+}
+
+fn non_empty_trimmed(value: Option<String>) -> Option<String> {
+    value
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+}
+
+fn non_empty_upper(value: Option<String>) -> Option<String> {
+    value
+        .map(|s| s.trim().to_ascii_uppercase())
+        .filter(|s| !s.is_empty())
+}
+
+impl From<GhRestCheckRun> for GhStatusCheck {
+    fn from(run: GhRestCheckRun) -> Self {
+        Self {
+            typename: Some("CheckRun".to_string()),
+            name: non_empty_trimmed(run.name),
+            context: None,
+            state: None,
+            status: non_empty_upper(run.status),
+            conclusion: non_empty_upper(run.conclusion),
+            details_url: non_empty_trimmed(run.html_url)
+                .or_else(|| non_empty_trimmed(run.details_url)),
+            target_url: None,
+        }
+    }
+}
+
+impl From<GhRestCommitStatus> for GhStatusCheck {
+    fn from(status: GhRestCommitStatus) -> Self {
+        Self {
+            typename: Some("StatusContext".to_string()),
+            name: None,
+            context: non_empty_trimmed(status.context),
+            state: non_empty_upper(status.state),
+            status: None,
+            conclusion: None,
+            details_url: None,
+            target_url: non_empty_trimmed(status.target_url),
+        }
+    }
+}
+
+fn strip_control_and_collapse_spaces(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
+    let mut chars = raw.chars();
+    let mut prev_space = true;
+    while let Some(c) = chars.next() {
+        if c == '\u{1b}' {
+            match chars.next() {
+                Some('[') => {
+                    let _ = chars.find(|ch| ('@'..='~').contains(ch));
+                }
+                Some(']') => {
+                    let end = chars.find(|ch| matches!(ch, '\u{7}' | '\u{1b}'));
+                    if end == Some('\u{1b}') {
+                        let _ = chars.next();
+                    }
+                }
+                _ => {}
+            }
+            continue;
+        }
+        if c.is_whitespace() {
+            if !prev_space {
+                out.push(' ');
+                prev_space = true;
+            }
+        } else if !c.is_control() {
+            out.push(c);
+            prev_space = false;
+        }
+    }
+    if out.ends_with(' ') {
+        out.pop();
+    }
+    out
+}
+
+fn sanitize_single_line(raw: &str, max_chars: usize) -> Option<String> {
+    if max_chars == 0 {
+        return None;
+    }
+    let cleaned = strip_control_and_collapse_spaces(raw);
+    if cleaned.is_empty() {
+        return None;
+    }
+    let redacted = redact_secrets(&cleaned);
+    let trimmed = redacted.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let mut chars = trimmed.chars();
+    let bounded: String = chars.by_ref().take(max_chars).collect();
+    if chars.next().is_some() {
+        let keep: String = bounded.chars().take(max_chars.saturating_sub(1)).collect();
+        Some(format!("{}…", keep.trim_end()))
+    } else {
+        Some(bounded)
+    }
+}
+
+/// Extracts and sanitizes the first non-empty line of a commit message, bounded to 140 chars.
+pub(super) fn sanitize_commit_summary(message: &str) -> Option<String> {
+    let first_line = message
+        .lines()
+        .map(str::trim)
+        .find(|line| !line.is_empty())?;
+    sanitize_single_line(first_line, MAX_COMMIT_SUMMARY_CHARS)
+}
+
+/// Collects failing check names in stable order, deduplicated and capped at `limit`.
+pub(super) fn collect_failed_check_names(checks: &[GhStatusCheck], limit: usize) -> Vec<String> {
+    let mut out = Vec::new();
+    for check in checks {
+        if !matches!(classify_check(check), CheckOutcome::Failed) {
+            continue;
+        }
+        let raw_name = check
+            .name
+            .as_deref()
+            .or(check.context.as_deref())
+            .unwrap_or("unnamed check");
+        let name = sanitize_single_line(raw_name, MAX_COMMIT_SUMMARY_CHARS)
+            .unwrap_or_else(|| "unnamed check".to_string());
+        if !out.iter().any(|existing: &String| existing == &name) {
+            out.push(name);
+            if out.len() >= limit {
+                break;
+            }
+        }
+    }
+    out
+}
+
+fn is_failed_step_conclusion(conclusion: Option<&str>) -> bool {
+    let Some(c) = conclusion.map(str::trim).filter(|s| !s.is_empty()) else {
+        return false;
+    };
+    matches!(
+        c.to_ascii_lowercase().as_str(),
+        "failure" | "cancelled" | "timed_out" | "action_required" | "startup_failure" | "error"
+    )
+}
+
+fn truncate_head_utf8(text: &str, max_bytes: usize) -> String {
+    if text.len() <= max_bytes {
+        return text.to_string();
+    }
+    let marker = "\n…[truncated]";
+    let budget = max_bytes.saturating_sub(marker.len());
+    let mut cut = budget.min(text.len());
+    while cut > 0 && !text.is_char_boundary(cut) {
+        cut -= 1;
+    }
+    let slice = &text[..cut];
+    let clean = slice
+        .rfind('\n')
+        .filter(|&idx| idx > 0)
+        .map_or(slice, |idx| &slice[..idx]);
+    format!("{clean}{marker}")
+}
+
+/// Assembles a bounded, redacted summary of failed Actions steps and check-run annotations
+/// for when raw job logs cannot be retrieved.
+pub(super) fn format_job_fallback_summary(
+    steps: &[GhJobStep],
+    annotations: &[GhCheckAnnotation],
+) -> Option<String> {
+    let failed_steps: Vec<String> = steps
+        .iter()
+        .filter(|step| is_failed_step_conclusion(step.conclusion.as_deref()))
+        .take(MAX_FALLBACK_STEPS)
+        .map(|step| {
+            let name =
+                sanitize_single_line(&step.name, 160).unwrap_or_else(|| "unnamed step".to_string());
+            let conclusion = step
+                .conclusion
+                .as_deref()
+                .and_then(|c| sanitize_single_line(&c.to_ascii_lowercase(), 32))
+                .unwrap_or_else(|| "failure".to_string());
+            format!("- {name} ({conclusion})")
+        })
+        .collect();
+
+    let formatted_annotations: Vec<String> = annotations
+        .iter()
+        .filter_map(|ann| {
+            let raw_msg = if ann.message.trim().is_empty() {
+                ann.title.as_str()
+            } else {
+                ann.message.as_str()
+            };
+            let msg = sanitize_single_line(raw_msg, MAX_ANNOTATION_MESSAGE_CHARS)?;
+            let path = sanitize_single_line(&ann.path, 200);
+            let level = sanitize_single_line(&ann.annotation_level.to_ascii_lowercase(), 32);
+            let loc = match (path, ann.start_line.filter(|&line| line > 0)) {
+                (Some(p), Some(line)) => format!("{p}:{line}"),
+                (Some(p), None) => p,
+                (None, _) => String::new(),
+            };
+            let line = match (loc.is_empty(), level) {
+                (false, Some(lvl)) => format!("- {loc} [{lvl}] {msg}"),
+                (false, None) => format!("- {loc} {msg}"),
+                (true, Some(lvl)) => format!("- [{lvl}] {msg}"),
+                (true, None) => format!("- {msg}"),
+            };
+            Some(line)
+        })
+        .take(MAX_FALLBACK_ANNOTATIONS)
+        .collect();
+
+    if failed_steps.is_empty() && formatted_annotations.is_empty() {
+        return None;
+    }
+
+    let mut out = String::new();
+    if !failed_steps.is_empty() {
+        out.push_str("Failed steps:\n");
+        out.push_str(&failed_steps.join("\n"));
+    }
+    if !formatted_annotations.is_empty() {
+        if !out.is_empty() {
+            out.push_str("\n\n");
+        }
+        out.push_str("Annotations:\n");
+        out.push_str(&formatted_annotations.join("\n"));
+    }
+
+    let redacted = redact_secrets(&out);
+    Some(truncate_head_utf8(&redacted, MAX_CHECK_LOG_BYTES))
 }
 
 /// Formats a [`ReviewRecord`] into the canonical `CROSS-REVIEW:` GitHub comment body.
@@ -1022,9 +1364,82 @@ pub(crate) fn extract_linked_item_ref(branch: &str, body: &str) -> Option<String
 #[cfg(test)]
 mod tests {
     use super::{
-        detect_author_model, extract_closing_item_refs, extract_linked_item_ref, extract_task_refs,
-        parse_bridge_branch_agent,
+        GhStatusCheck, detect_author_model, extract_closing_item_refs, extract_linked_item_ref,
+        extract_task_refs, parse_bridge_branch_agent, summarize_checks_status,
     };
+
+    #[test]
+    fn summarize_checks_status_fails_closed_on_malformed_or_running_checks() {
+        // Unrecognized StatusContext.state must fail closed as pending, never green.
+        for bad_state in ["ACTION_REQUIRED", "UNKNOWN", "MALFORMED"] {
+            let check = GhStatusCheck {
+                typename: Some("StatusContext".to_string()),
+                context: Some("external/check".to_string()),
+                state: Some(bad_state.to_string()),
+                ..GhStatusCheck::default()
+            };
+            assert_eq!(
+                summarize_checks_status(&[check]).as_deref(),
+                Some("pending"),
+                "expected unrecognized StatusContext.state {bad_state:?} to be pending"
+            );
+        }
+
+        // Re-running CheckRun with non-COMPLETED status + stale conclusion: "SUCCESS" -> pending.
+        for status in [
+            "IN_PROGRESS",
+            "QUEUED",
+            "WAITING",
+            "PENDING",
+            "REQUESTED",
+            "UNRECOGNIZED",
+        ] {
+            let check = GhStatusCheck {
+                typename: Some("CheckRun".to_string()),
+                name: Some("ci / test".to_string()),
+                status: Some(status.to_string()),
+                conclusion: Some("SUCCESS".to_string()),
+                ..GhStatusCheck::default()
+            };
+            assert_eq!(
+                summarize_checks_status(&[check]).as_deref(),
+                Some("pending"),
+                "expected non-completed CheckRun status {status:?} with stale SUCCESS to be pending"
+            );
+        }
+
+        // COMPLETED CheckRun with missing, blank, or unknown conclusion -> pending (fail closed).
+        for conclusion in [None, Some(""), Some("   "), Some("UNKNOWN_CONCLUSION")] {
+            let check = GhStatusCheck {
+                typename: Some("CheckRun".to_string()),
+                name: Some("ci / test".to_string()),
+                status: Some("COMPLETED".to_string()),
+                conclusion: conclusion.map(str::to_string),
+                ..GhStatusCheck::default()
+            };
+            assert_eq!(
+                summarize_checks_status(&[check]).as_deref(),
+                Some("pending"),
+                "expected COMPLETED CheckRun with conclusion {conclusion:?} to be pending"
+            );
+        }
+
+        // COMPLETED CheckRun with explicit SKIPPED / NEUTRAL remains green.
+        for neutral in ["SKIPPED", "NEUTRAL"] {
+            let check = GhStatusCheck {
+                typename: Some("CheckRun".to_string()),
+                name: Some("ci / docs-only".to_string()),
+                status: Some("COMPLETED".to_string()),
+                conclusion: Some(neutral.to_string()),
+                ..GhStatusCheck::default()
+            };
+            assert_eq!(
+                summarize_checks_status(&[check]).as_deref(),
+                Some("green"),
+                "expected COMPLETED CheckRun with conclusion {neutral:?} to be green"
+            );
+        }
+    }
 
     #[test]
     fn task_refs_include_every_named_item_and_survive_multibyte_text() {
@@ -1165,6 +1580,35 @@ Fixed commit 49c2530f8a1234567890abcdef1234567890abcd
         assert_eq!(
             extract_linked_item_ref("bridge/neon-mac/stack", "Closes b29202c7, 1a78a2a5"),
             None
+        );
+    }
+
+    #[test]
+    fn closing_item_refs_ignore_bare_ids_and_non_closing_references() {
+        let non_closing = "\
+b29202c7
+Task: 1a78a2a5
+Parent: 09b04de0
+Item: 77d682cd-d9af-47a9-89b0-f0aa5f1f0b78
+Part of item 11111111 and related to 22222222.
+See bridge://item/33333333 for context.
+Ref: 44444444
+";
+        assert_eq!(extract_closing_item_refs(non_closing), Vec::<String>::new());
+
+        let explicit = "\
+Closes a1b2c3d4
+Fixes e5f60718
+Resolves 77d682cd-d9af-47a9-89b0-f0aa5f1f0b78
+Also mentions 99999999 in prose.
+";
+        assert_eq!(
+            extract_closing_item_refs(explicit),
+            vec![
+                "a1b2c3d4".to_string(),
+                "e5f60718".to_string(),
+                "77d682cd-d9af-47a9-89b0-f0aa5f1f0b78".to_string(),
+            ]
         );
     }
 }

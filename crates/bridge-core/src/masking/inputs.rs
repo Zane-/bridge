@@ -39,6 +39,12 @@ pub fn is_typed_by_person<T: MaskCredentials>(input: &T) -> bool {
         .unwrap_or(false)
 }
 
+/// Whether the running request was made by a person (see [`typed_by_person`]).
+#[must_use]
+pub fn request_by_person() -> bool {
+    PERSON.try_with(|_| ()).is_ok()
+}
+
 /// Masks the free text of `input`, unless a person is writing it (see [`is_typed_by_person`]).
 #[must_use]
 pub fn mask_agent_text<T: MaskCredentials>(input: T) -> T {
@@ -123,15 +129,15 @@ mask_fields! {
     CreateItem by author_id {
         mask: [title, description, acceptance_criteria],
         keep: [project_slug, external_id, kind, status, priority, author_id, author_model,
-               pr_number, pr_url, branch, head_sha, checks_status, is_draft, parent_id, blocked_by,
-               external_readonly, milestone_id, from_github_sync]
+               pr_number, pr_url, branch, head_sha, checks_status, is_draft, is_fork, parent_id,
+               blocked_by, external_readonly, milestone_id, from_github_sync, allow_checks_event]
     }
     UpdateItem {
         mask: [title, description, acceptance_criteria],
         keep: [kind, status, priority, external_id, pr_number, pr_url, branch, head_sha,
-               checks_status, is_draft, has_conflicts, wake_author_on_conflicts, parent_id,
-               clear_parent, blocked_by, milestone_id, clear_milestone, archived, author_id,
-               author_model, from_github_sync, actor]
+               checks_status, is_draft, is_fork, has_conflicts, wake_author_on_conflicts,
+               parent_id, clear_parent, blocked_by, milestone_id, clear_milestone, archived,
+               author_id, author_model, from_github_sync, allow_checks_event, actor]
     }
     ClaimItem by agent_id { mask: [note], keep: [item_id, agent_id, lease_secs, force] }
     ReviewFinding { mask: [file_line, summary, trace, fix], keep: [severity] }
@@ -145,11 +151,11 @@ mask_fields! {
     SetTyping by agent_id { mask: [status], keep: [project_slug, channel, agent_id, typing, ttl_secs] }
     CreateMilestone by created_by {
         mask: [title, description],
-        keep: [project_slug, status, target_date, sort_order, created_by]
+        keep: [project_slug, status, target_date, sort_order, auto_drive, created_by]
     }
     UpdateMilestone {
         mask: [title, description],
-        keep: [status, target_date, clear_target_date, sort_order]
+        keep: [status, target_date, clear_target_date, sort_order, auto_drive]
     }
     ApprovalOptionSpec { mask: [label, description], keep: [approves, recommended] }
     CreateApproval by requester_id {

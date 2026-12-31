@@ -6,7 +6,8 @@
 use bridge_core::{
     AUTOCLOSE_EXTERNAL_REF_PREFIX, AUTOPILOT_EXTERNAL_REF_PREFIX,
     AUTOPILOT_HEALTH_EXTERNAL_REF_PREFIX, AUTOPILOT_WORK_EXTERNAL_REF_PREFIX, ActingSession,
-    BridgeResult, GOAL_CHECKIN_EXTERNAL_REF_PREFIX, MessageSource, Origin, SYSTEM_AUTHOR_ID,
+    BridgeResult, GOAL_CHECKIN_EXTERNAL_REF_PREFIX, MessageSource, ORCH_STEER_EXTERNAL_REF_PREFIX,
+    Origin, SUBAGENT_READ_EXTERNAL_REF_PREFIX, SUBAGENT_WORK_EXTERNAL_REF_PREFIX, SYSTEM_AUTHOR_ID,
     WAKEUP_EXTERNAL_REF_PREFIX, WORK_QUEUE_EXTERNAL_REF_PREFIX,
 };
 use rusqlite::{Connection, OptionalExtension, params};
@@ -110,6 +111,15 @@ fn of_active_runs(conn: &Connection, agent_id: &str) -> BridgeResult<Option<Orig
     Ok(least)
 }
 
+/// Hub-authored messages triggered by an already-authorized hub-owner orchestrator. These prefixes
+/// are reserved strictly for `MessageSource::System` + `SYSTEM_AUTHOR_ID`, so they always stamp
+/// [`Origin::owner`] even when the hub has members or the project is in `shared_projects`.
+const ORCHESTRATOR_OWNER_REFS: [&str; 3] = [
+    SUBAGENT_WORK_EXTERNAL_REF_PREFIX,
+    SUBAGENT_READ_EXTERNAL_REF_PREFIX,
+    ORCH_STEER_EXTERNAL_REF_PREFIX,
+];
+
 /// Hub messages about one project's own work. Health alerts and daily reports aren't listed,
 /// because they can quote other projects.
 const OWN_WORK_REFS: [&str; 7] = [
@@ -177,6 +187,16 @@ pub(crate) fn for_hub_message(
     author_id: &str,
     external_ref: Option<&str>,
 ) -> BridgeResult<Option<Origin>> {
+    if author_id == SYSTEM_AUTHOR_ID
+        && external_ref.is_some_and(|r| {
+            let trimmed = r.trim();
+            ORCHESTRATOR_OWNER_REFS
+                .iter()
+                .any(|prefix| trimmed.starts_with(prefix))
+        })
+    {
+        return Ok(Some(Origin::owner()));
+    }
     let own_work = author_id == SYSTEM_AUTHOR_ID
         && external_ref.is_some_and(|r| OWN_WORK_REFS.iter().any(|prefix| r.starts_with(prefix)));
     if !own_work {

@@ -13,12 +13,14 @@ import { Badge } from '@/components/badge';
 import { BridgeLoader } from '@/components/bridge-loader';
 import { Icon } from '@/components/icon';
 import { ProjectIcon } from '@/components/project-icon';
+import { formatDefaultBranchChecksBadge } from '@/lib/default-branch-checks';
 import { formatRelativeTime } from '@/lib/format';
 import { summarizeEffectiveSkills } from '@/lib/project-skills';
 import { useBridgeStore } from '@/state/bridge-store';
 import { MIN_TOUCH_TARGET, radius, spacing, typography, useAppTheme } from '@/theme';
 import type {
   AgentDispatchSettings,
+  BuildPriority,
   Project,
   ProjectDispatchSettings,
   ProjectDispatchSettingsPatch,
@@ -26,9 +28,20 @@ import type {
 } from '@/types/bridge';
 
 import { ProjectIconEditorModal } from './project-icon-editor-modal';
+import { ProjectToolchainsCard, resolveEffectiveToolchains } from './project-toolchains-card';
 import { SettingsGroup, SettingsRow, SettingsSectionCard } from './settings-primitives';
 import { TaskSyncCard } from './task-sync-card';
 import { VerifySuitesEditor } from './verify-suites-editor';
+
+const BUILD_PRIORITY_OPTIONS: {
+  id: BuildPriority;
+  label: string;
+  niceLabel: string;
+}[] = [
+  { id: 'high', label: 'High', niceLabel: 'nice +4' },
+  { id: 'normal', label: 'Normal', niceLabel: 'nice +10' },
+  { id: 'low', label: 'Low', niceLabel: 'nice +15' },
+];
 
 function OptionPill({
   label,
@@ -148,6 +161,10 @@ export function ProjectDetailView({
       ).length,
     [autopilots, project.slug],
   );
+  const mainChecksBadge = useMemo(
+    () => formatDefaultBranchChecksBadge(bridges.github.main_checks),
+    [bridges.github.main_checks],
+  );
   const totalAutopilotsCount = useMemo(
     () =>
       autopilots.filter((r) => r.project_slug.toLowerCase() === project.slug.toLowerCase()).length,
@@ -182,6 +199,9 @@ export function ProjectDetailView({
 
   const [savingMeta, setSavingMeta] = useState(false);
   const [savingPerms, setSavingPerms] = useState(false);
+  const [optimisticBuildPriority, setOptimisticBuildPriority] = useState<BuildPriority | null>(
+    null,
+  );
   const [confirmAutoMergeOpen, setConfirmAutoMergeOpen] = useState(false);
   const [iconEditorOpen, setIconEditorOpen] = useState(false);
 
@@ -194,6 +214,7 @@ export function ProjectDetailView({
     setConventions(project.conventions ?? '');
     setCodepathsText((project.codepaths ?? []).join('\n'));
     setDiscordChannelId(project.discord_channel_id ?? '');
+    setOptimisticBuildPriority(null);
     setConfirmAutoMergeOpen(false);
   }, [
     project.slug,
@@ -205,6 +226,10 @@ export function ProjectDetailView({
     project.codepaths,
     project.discord_channel_id,
   ]);
+
+  useEffect(() => {
+    setOptimisticBuildPriority(null);
+  }, [settings?.build_priority, settings?.local?.build_priority]);
 
   const parsedCodepaths = useMemo(
     () =>
@@ -374,6 +399,21 @@ export function ProjectDetailView({
   const localEnabled = settings?.local?.enabled ?? false;
   const localAutonomous = settings?.local?.allow_agent_worktree_edit ?? false;
   const localLead = settings?.local?.lead_agent ?? null;
+  const localBuildPriority = settings?.local?.build_priority ?? null;
+  const serverBuildPriority: BuildPriority =
+    settings?.build_priority ?? localBuildPriority ?? 'normal';
+  const activeBuildPriority: BuildPriority = optimisticBuildPriority ?? serverBuildPriority;
+
+  const handleSelectBuildPriority = (next: BuildPriority | null) => {
+    if (!isAdmin || savingPerms) return;
+    if (next !== null && next === activeBuildPriority && settings?.build_priority === next) {
+      return;
+    }
+    setOptimisticBuildPriority(next ?? localBuildPriority ?? 'normal');
+    void patchPerms({ build_priority: next }).then(() => {
+      setOptimisticBuildPriority(null);
+    });
+  };
 
   const effectiveEnabled = hasLocalBlock
     ? localEnabled && (settings?.enabled ?? true)
@@ -386,6 +426,11 @@ export function ProjectDetailView({
     isAdmin && !savingPerms && (!hasLocalBlock ? !localKnownMissing : localAutonomous);
   const effectiveAutoMerge = settings?.auto_merge === true;
 
+  const effectiveToolchains = useMemo(
+    () => resolveEffectiveToolchains(settings).active,
+    [settings],
+  );
+
   const hasAnyOverride =
     settings?.enabled != null ||
     settings?.allow_agent_worktree_edit != null ||
@@ -393,7 +438,10 @@ export function ProjectDetailView({
     settings?.allowed_agents != null ||
     Boolean(settings?.lead_agent) ||
     settings?.auto_merge != null ||
-    settings?.verify_suites != null;
+    settings?.verify_suites != null ||
+    settings?.toolchains != null ||
+    settings?.allowed_commands != null ||
+    settings?.build_priority != null;
 
   return (
     <View style={{ gap: spacing.md }}>
@@ -580,6 +628,13 @@ export function ProjectDetailView({
             tone={project.repo || (isActive && bridges.github.connected) ? 'success' : 'muted'}
             icon="code-branch"
           />
+          {isActive && mainChecksBadge ? (
+            <Badge
+              label={mainChecksBadge.badgeLabel}
+              tone={mainChecksBadge.tone}
+              icon={mainChecksBadge.icon}
+            />
+          ) : null}
           {project.discord_channel_id ? (
             <Badge
               label={`Discord · ${project.discord_channel_id}`}
@@ -909,6 +964,131 @@ export function ProjectDetailView({
           </View>
         </View>
 
+        {/* Build Priority & CPU */}
+        <View
+          style={{
+            gap: spacing.xs,
+            paddingTop: spacing.sm,
+            borderTopWidth: 1,
+            borderTopColor: colors.borderSubtle,
+          }}
+        >
+          <View
+            style={{
+              flexDirection: 'row',
+              alignItems: 'center',
+              justifyContent: 'space-between',
+              flexWrap: 'wrap',
+              gap: spacing.xs,
+            }}
+          >
+            <View
+              style={{
+                flexDirection: 'row',
+                alignItems: 'center',
+                gap: spacing.xs,
+                flexWrap: 'wrap',
+                flex: 1,
+                minWidth: 0,
+              }}
+            >
+              <Text style={[typography.subhead, { color: colors.text, fontWeight: '600' }]}>
+                Build Priority &amp; CPU
+              </Text>
+              {settings?.build_priority != null ? (
+                <Badge label="Override" tone="accent" />
+              ) : localBuildPriority ? (
+                <Badge label="toml default" tone="muted" />
+              ) : (
+                <Badge label="Default" tone="muted" />
+              )}
+            </View>
+            {isAdmin && settings?.build_priority != null ? (
+              <Pressable
+                accessibilityRole="button"
+                accessibilityLabel="Reset build priority to default"
+                disabled={savingPerms}
+                onPress={() => handleSelectBuildPriority(null)}
+                style={{ paddingHorizontal: 6, paddingVertical: 4 }}
+              >
+                <Text style={[typography.caption, { color: colors.textMuted }]}>Reset</Text>
+              </Pressable>
+            ) : null}
+          </View>
+          <Text style={[typography.caption, { color: colors.textMuted }]}>
+            Controls build queue ordering and OS CPU priority so builds never starve the Bridge Hub.
+          </Text>
+          <View
+            accessibilityRole="radiogroup"
+            accessibilityLabel="Build Priority and CPU"
+            style={{
+              flexDirection: 'row',
+              backgroundColor: colors.canvas,
+              borderRadius: radius.md,
+              borderCurve: 'continuous',
+              padding: 3,
+              gap: 3,
+              borderWidth: 1,
+              borderColor: colors.border,
+              marginTop: 2,
+            }}
+          >
+            {BUILD_PRIORITY_OPTIONS.map((option) => {
+              const active = activeBuildPriority === option.id;
+              return (
+                <Pressable
+                  key={option.id}
+                  accessibilityRole="radio"
+                  accessibilityState={{ selected: active, disabled: !isAdmin || savingPerms }}
+                  disabled={!isAdmin || savingPerms}
+                  onPress={() => handleSelectBuildPriority(option.id)}
+                  style={({ pressed }) => ({
+                    flex: 1,
+                    alignItems: 'center',
+                    justifyContent: 'center',
+                    gap: 1,
+                    minHeight: 42,
+                    paddingHorizontal: spacing.xs,
+                    paddingVertical: 5,
+                    borderRadius: radius.sm,
+                    borderCurve: 'continuous',
+                    backgroundColor: active ? colors.accentSoft : 'transparent',
+                    borderWidth: 1,
+                    borderColor: active ? colors.accentBorder : 'transparent',
+                    opacity: !isAdmin ? 0.72 : savingPerms && !active ? 0.6 : pressed && !active ? 0.72 : 1,
+                  })}
+                >
+                  <Text
+                    numberOfLines={1}
+                    style={[
+                      typography.caption,
+                      {
+                        color: active ? colors.accent : colors.textSecondary,
+                        fontWeight: active ? '700' : '600',
+                      },
+                    ]}
+                  >
+                    {option.label}
+                  </Text>
+                  <Text
+                    numberOfLines={1}
+                    style={[
+                      typography.mono,
+                      {
+                        fontSize: 10,
+                        lineHeight: 13,
+                        color: active ? colors.accent : colors.textMuted,
+                      },
+                    ]}
+                  >
+                    {option.niceLabel}
+                  </Text>
+                </Pressable>
+              );
+            })}
+          </View>
+        </View>
+
         {/* Allowed Agents */}
         {agentIds.length > 0 ? (
           <View
@@ -1012,6 +1192,16 @@ export function ProjectDetailView({
         ) : null}
       </SettingsSectionCard>
 
+      {/* Per-Project Toolchains & Allowed Commands */}
+      <ProjectToolchainsCard
+        projectName={project.name}
+        settings={settings}
+        isAdmin={isAdmin}
+        saving={savingPerms}
+        hasVerifySuites={(settings?.verify_suites?.length ?? 0) > 0}
+        onPatch={patchPerms}
+      />
+
       {/* Project Model Routing & Autopilots Submenu Entries */}
       <SettingsGroup
         title="Automation & Models"
@@ -1077,6 +1267,8 @@ export function ProjectDetailView({
       {/* Admin-Defined Hub Verification Suites */}
       <VerifySuitesEditor
         suites={settings?.verify_suites ?? []}
+        projectName={project.name}
+        activeToolchains={effectiveToolchains}
         isAdmin={isAdmin}
         saving={savingPerms}
         onSaveSuites={(next) => patchPerms({ verify_suites: next })}

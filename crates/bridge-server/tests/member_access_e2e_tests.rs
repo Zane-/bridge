@@ -25,6 +25,7 @@ struct Rows {
     approval: String,
     milestone: String,
     goal: String,
+    call: String,
 }
 
 impl Rows {
@@ -36,6 +37,7 @@ impl Rows {
             ProjectFrom::Approval => self.approval.clone(),
             ProjectFrom::Milestone => self.milestone.clone(),
             ProjectFrom::Goal => self.goal.clone(),
+            ProjectFrom::Call => self.call.clone(),
             _ => "missing".to_string(),
         }
     }
@@ -134,8 +136,11 @@ async fn seed(server: &TestServer, owner: &str, slug: &'static str) -> Result<Ro
         json!({ "title": "g1", "kind": "checklist" }),
     )
     .await?;
+    // Voice is off in this hub, so the row comes from the store.
+    let call = server.store.start_call(slug, "", "owner-bot").await?.0.id;
     Ok(Rows {
         slug,
+        call,
         item,
         thread,
         seq: seq.as_i64().context("seq is not a number")?,

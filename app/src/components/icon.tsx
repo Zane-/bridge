@@ -61,6 +61,15 @@ const FALLBACK_GLYPH: Record<IconName, string> = {
   bug: '◈',
   layers: '⧉',
   paperplane: '➤',
+  mic: '🎙',
+  'mic-off': '🔇',
+  phone: '📞',
+  'phone-down': '☎',
+  waveform: '∿',
+  ptt: '⎵',
+  'stop-square': '■',
+  info: 'ⓘ',
+  expand: '⤢',
 };
 
 export function Icon({ name, size = 18, color }: IconProps) {

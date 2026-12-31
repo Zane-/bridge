@@ -11,6 +11,7 @@ import {
 import { BridgeTextInput } from '@/components/bridge-text-input';
 
 import { BridgeLoader } from '@/components/bridge-loader';
+import { BridgeSwitch } from '@/components/bridge-switch';
 import { Icon } from '@/components/icon';
 import { useBridgeStore } from '@/state/bridge-store';
 import { MIN_TOUCH_TARGET, radius, spacing, typography, useAppTheme } from '@/theme';
@@ -56,6 +57,7 @@ export function MilestoneEditorModal({
   const [description, setDescription] = useState('');
   const [status, setStatus] = useState<MilestoneStatus>('planned');
   const [targetDate, setTargetDate] = useState('');
+  const [autoDrive, setAutoDrive] = useState(false);
   const [submitting, setSubmitting] = useState(false);
   const [confirmDelete, setConfirmDelete] = useState(false);
   const [deleting, setDeleting] = useState(false);
@@ -66,6 +68,7 @@ export function MilestoneEditorModal({
     setDescription(milestone?.description ?? '');
     setStatus(milestone?.status ?? 'active');
     setTargetDate(milestone?.target_date ?? '');
+    setAutoDrive(Boolean(milestone?.auto_drive));
     setConfirmDelete(false);
     setSubmitting(false);
     setDeleting(false);
@@ -88,6 +91,7 @@ export function MilestoneEditorModal({
           status,
           target_date: trimmedDate.length > 0 ? trimmedDate : undefined,
           clear_target_date: clearTargetDate || undefined,
+          ...(isAdmin ? { auto_drive: autoDrive } : {}),
         });
       } else {
         await createMilestone({
@@ -95,6 +99,7 @@ export function MilestoneEditorModal({
           description: description.trim(),
           status,
           target_date: trimmedDate.length > 0 ? trimmedDate : undefined,
+          ...(isAdmin ? { auto_drive: autoDrive } : {}),
         });
       }
       onClose();
@@ -322,6 +327,57 @@ export function MilestoneEditorModal({
                 }}
               />
             </View>
+
+            {/* Autonomous drive (hub owner/admin only) */}
+            {isAdmin ? (
+              <View
+                style={{
+                  flexDirection: 'row',
+                  alignItems: 'center',
+                  justifyContent: 'space-between',
+                  gap: spacing.md,
+                  paddingHorizontal: spacing.md,
+                  paddingVertical: spacing.sm + 2,
+                  borderRadius: radius.md,
+                  borderCurve: 'continuous',
+                  backgroundColor: autoDrive ? colors.accentSoft : colors.canvas,
+                  borderWidth: 1,
+                  borderColor: autoDrive ? colors.accentBorder : colors.border,
+                }}
+              >
+                <View style={{ flex: 1, minWidth: 0, gap: 3 }}>
+                  <View style={{ flexDirection: 'row', alignItems: 'center', gap: 6 }}>
+                    <Icon
+                      name="now"
+                      size={14}
+                      color={autoDrive ? colors.accent : colors.textMuted}
+                    />
+                    <Text
+                      style={[
+                        typography.subhead,
+                        { color: colors.text, fontWeight: '600' },
+                      ]}
+                    >
+                      Autonomous drive
+                    </Text>
+                  </View>
+                  <Text
+                    style={[
+                      typography.caption,
+                      { color: colors.textSecondary, lineHeight: 17 },
+                    ]}
+                  >
+                    Automatically hand out ready tasks and nudge stalled work under work-queue guardrails.
+                  </Text>
+                </View>
+                <BridgeSwitch
+                  accessibilityLabel="Autonomous drive"
+                  value={autoDrive}
+                  onValueChange={setAutoDrive}
+                  disabled={submitting || deleting}
+                />
+              </View>
+            ) : null}
 
             {/* Admin delete zone when editing */}
             {isEdit && isAdmin ? (

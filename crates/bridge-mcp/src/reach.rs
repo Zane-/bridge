@@ -11,8 +11,8 @@ use bridge_core::{
     ApprovalFilter, ApprovalRequest, ApprovalState, BridgeError, BridgeResult, BridgeStore,
     ChatSearchHit, ChatSearchQuery, DEFAULT_MESSAGE_LIMIT, DEFAULT_SEARCH_LIMIT, DispatchRun,
     DispatchRunFilter, ForumThread, HubEvent, ItemFilter, MAX_MESSAGE_LIMIT, MAX_SEARCH_LIMIT,
-    MemberRole, Message, MessageReadEvent, ReadMessagesFilter, ReviewQueueFilter, ThreadFilter,
-    VerificationFilter, VerificationRun, WorkItem,
+    MemberRole, Message, MessageReadEvent, ReadMessagesFilter, ReviewQueueFilter,
+    SUBAGENT_CHANNEL_PREFIX, ThreadFilter, VerificationFilter, VerificationRun, WorkItem,
 };
 use tracing::warn;
 
@@ -22,6 +22,10 @@ use crate::member::MemberScope;
 const APPROVAL_LIMITS: (usize, usize) = (50, 200);
 const VERIFICATION_LIMITS: (usize, usize) = (50, 200);
 const RUN_LIMITS: (usize, usize) = (50, 200);
+
+fn is_subagent_channel(channel_or_scope: &str) -> bool {
+    channel_or_scope.trim().starts_with(SUBAGENT_CHANNEL_PREFIX)
+}
 
 /// The projects one list, search or stream may draw from.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -103,11 +107,15 @@ impl ProjectReach {
 pub async fn read_messages(
     store: &dyn BridgeStore,
     reach: &ProjectReach,
-    filter: ReadMessagesFilter,
+    mut filter: ReadMessagesFilter,
 ) -> BridgeResult<Vec<Message>> {
     if reach.is_all() {
         return store.read_messages(filter).await;
     }
+    if filter.channel.as_deref().is_some_and(is_subagent_channel) {
+        return Ok(Vec::new());
+    }
+    filter.exclude_subagent_channels = true;
     let mut messages = reach
         .gather(filter.project_slug.clone(), |project_slug| {
             store.read_messages(ReadMessagesFilter {
@@ -117,6 +125,7 @@ pub async fn read_messages(
         })
         .await?;
     reach.retain(&mut messages, |message| &message.project_slug);
+    messages.retain(|message| !is_subagent_channel(&message.channel));
     messages.sort_by_key(|message| message.seq);
     let limit = filter
         .limit
@@ -273,6 +282,11 @@ pub async fn search_chat(
         })
         .await?;
     reach.retain(&mut hits, |hit| &hit.project_slug);
+    hits.retain(|hit| {
+        hit.channel
+            .as_deref()
+            .is_none_or(|ch| !is_subagent_channel(ch))
+    });
     // Best match first, as the store ranks them.
     hits.sort_by(|a, b| {
         b.score
@@ -356,6 +370,9 @@ pub async fn query_dispatch_runs(
     if reach.is_all() {
         return store.query_dispatch_runs(filter).await;
     }
+    if filter.scope_key.as_deref().is_some_and(is_subagent_channel) {
+        return Ok(Vec::new());
+    }
     let mut runs = reach
         .gather(filter.project_slug.clone(), |project_slug| {
             store.query_dispatch_runs(DispatchRunFilter {
@@ -365,6 +382,7 @@ pub async fn query_dispatch_runs(
         })
         .await?;
     reach.retain(&mut runs, |run| &run.project_slug);
+    runs.retain(|run| !is_subagent_channel(&run.scope_key));
     runs.sort_by(|a, b| (&b.started_at, &b.id).cmp(&(&a.started_at, &a.id)));
     let (default, max) = RUN_LIMITS;
     runs.truncate(filter.limit.unwrap_or(default).clamp(1, max));
@@ -392,6 +410,22 @@ pub async fn member_receives(
     }
 }
 
+/// [`member_receives`] for something from `project_slug` that any of its viewers may see.
+pub async fn member_views(
+    store: &dyn BridgeStore,
+    member_id: &str,
+    project_slug: &str,
+) -> Option<bool> {
+    match MemberScope::load(store, member_id).await {
+        Ok(scope) => Some(scope.reach(MemberRole::Viewer).includes(project_slug)),
+        Err(BridgeError::Forbidden) => None,
+        Err(err) => {
+            warn!(error = %err, "dropped an event that could not be checked");
+            Some(false)
+        }
+    }
+}
+
 impl MemberScope {
     /// Whether a live stream may send this member `event`.
     ///
@@ -406,8 +440,24 @@ impl MemberScope {
             HubEvent::UserProfileUpdated(profile) => {
                 return self.sees_handle(store, &profile.handle).await;
             }
-            // The dispatcher is the owner's.
-            HubEvent::SessionUpdated(_) | HubEvent::DispatchControlUpdated(_) => return Ok(false),
+            // The dispatcher and host build pool belong to the hub owner.
+            HubEvent::SessionUpdated(_)
+            | HubEvent::DispatchControlUpdated(_)
+            | HubEvent::BuildLeasesUpdated(_)
+            | HubEvent::SubagentUpdated(_) => return Ok(false),
+            // Internal subagent channels, typing, and child runs are strictly owner-only.
+            HubEvent::MessagePosted(msg) | HubEvent::MessageUpdated(msg)
+                if is_subagent_channel(&msg.channel) =>
+            {
+                return Ok(false);
+            }
+            HubEvent::TypingUpdated { channel, .. } if is_subagent_channel(channel) => {
+                return Ok(false);
+            }
+            HubEvent::RunUpdated(run) if is_subagent_channel(&run.scope_key) => return Ok(false),
+            HubEvent::RunEvent { scope_key, .. } if is_subagent_channel(scope_key) => {
+                return Ok(false);
+            }
             // Transcripts can quote files from the owner's machine.
             HubEvent::RunUpdated(_) | HubEvent::RunEvent { .. } => MemberRole::Contributor,
             _ => MemberRole::Viewer,

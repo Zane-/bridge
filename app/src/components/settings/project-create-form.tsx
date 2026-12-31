@@ -14,8 +14,14 @@ import { BridgeLoader } from '@/components/bridge-loader';
 import { Icon } from '@/components/icon';
 import { useBridgeStore } from '@/state/bridge-store';
 import { MIN_TOUCH_TARGET, radius, spacing, typography, useAppTheme } from '@/theme';
-import type { GithubLicenseOption, Project, UpsertProjectInput } from '@/types/bridge';
+import type {
+  GithubLicenseOption,
+  Project,
+  ToolchainPreset,
+  UpsertProjectInput,
+} from '@/types/bridge';
 
+import { TOOLCHAIN_PRESETS } from './project-toolchains-card';
 import { SettingsSectionCard } from './settings-primitives';
 
 const FALLBACK_GITIGNORE_TEMPLATES = [
@@ -111,6 +117,7 @@ export function ProjectCreateForm({
     projects,
     caller,
     upsertProject,
+    updateProjectDispatchSettings,
     getGithubRepoOptions,
     createProjectWithGithubRepo,
     selectProject,
@@ -144,6 +151,8 @@ export function ProjectCreateForm({
   const [gitignoreOptions, setGitignoreOptions] = useState<string[]>(FALLBACK_GITIGNORE_TEMPLATES);
   const [licenseOptions, setLicenseOptions] = useState<GithubLicenseOption[]>(FALLBACK_LICENSES);
   const [loadingOptions, setLoadingOptions] = useState(false);
+  const [selectedToolchains, setSelectedToolchains] = useState<ToolchainPreset[]>([]);
+  const [toolchainsTouched, setToolchainsTouched] = useState(false);
 
   const [submitting, setSubmitting] = useState(false);
   const [error, setError] = useState<string | null>(null);
@@ -172,6 +181,37 @@ export function ProjectCreateForm({
       active = false;
     };
   }, [createGithubRepo, getGithubRepoOptions]);
+
+  useEffect(() => {
+    if (toolchainsTouched || !gitignore) return;
+    const lower = gitignore.toLowerCase();
+    const mapped: ToolchainPreset | null =
+      lower === 'rust'
+        ? 'rust'
+        : lower === 'node'
+          ? 'node'
+          : lower === 'python'
+            ? 'python'
+            : lower === 'swift'
+              ? 'swift_ios'
+              : lower === 'go'
+                ? 'go'
+                : null;
+    if (mapped) {
+      setSelectedToolchains([mapped]);
+    }
+  }, [gitignore, toolchainsTouched]);
+
+  const toggleCreateToolchain = (preset: ToolchainPreset) => {
+    setToolchainsTouched(true);
+    setSelectedToolchains((prev) =>
+      prev.includes(preset)
+        ? prev.filter((item) => item !== preset)
+        : TOOLCHAIN_PRESETS.map((t) => t.id).filter(
+            (id) => id === preset || prev.includes(id),
+          ),
+    );
+  };
 
   const handleNameChange = (next: string) => {
     setName(next);
@@ -219,6 +259,11 @@ export function ProjectCreateForm({
           goal: goal.trim() || undefined,
           default_branch: defaultBranch.trim() || 'main',
         });
+        if (isAdmin && selectedToolchains.length > 0) {
+          await updateProjectDispatchSettings(res.project.slug, {
+            toolchains: selectedToolchains,
+          }).catch(() => {});
+        }
         if (Platform.OS === 'ios') {
           void Haptics.notificationAsync(Haptics.NotificationFeedbackType.Success);
         }
@@ -248,6 +293,11 @@ export function ProjectCreateForm({
           }
         }
         const created = await upsertProject(payload);
+        if (isAdmin && selectedToolchains.length > 0) {
+          await updateProjectDispatchSettings(created.slug, {
+            toolchains: selectedToolchains,
+          }).catch(() => {});
+        }
         if (Platform.OS === 'ios') {
           void Haptics.notificationAsync(Haptics.NotificationFeedbackType.Success);
         }
@@ -714,6 +764,48 @@ export function ProjectCreateForm({
               />
             </View>
           </>
+        ) : null}
+
+        {isAdmin ? (
+          <View style={{ gap: 6 }}>
+            <View
+              style={{
+                flexDirection: 'row',
+                alignItems: 'center',
+                justifyContent: 'space-between',
+                gap: spacing.xs,
+              }}
+            >
+              <Text style={[typography.caption, { color: colors.textMuted, fontWeight: '600' }]}>
+                Toolchains (optional · defaults to Auto-detect)
+              </Text>
+              {selectedToolchains.length > 0 ? (
+                <Pressable
+                  accessibilityRole="button"
+                  disabled={submitting}
+                  onPress={() => {
+                    setToolchainsTouched(true);
+                    setSelectedToolchains([]);
+                  }}
+                >
+                  <Text style={[typography.caption, { color: colors.accent, fontWeight: '600' }]}>
+                    Auto-detect
+                  </Text>
+                </Pressable>
+              ) : null}
+            </View>
+            <View style={{ flexDirection: 'row', flexWrap: 'wrap', gap: spacing.xs }}>
+              {TOOLCHAIN_PRESETS.map((preset) => (
+                <SelectPill
+                  key={preset.id}
+                  label={preset.label}
+                  selected={selectedToolchains.includes(preset.id)}
+                  disabled={submitting}
+                  onPress={() => toggleCreateToolchain(preset.id)}
+                />
+              ))}
+            </View>
+          </View>
         ) : null}
 
         {error ? (

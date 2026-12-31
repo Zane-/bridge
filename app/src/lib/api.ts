@@ -11,11 +11,17 @@ import type {
   AutopilotRule,
   AutopilotRun,
   BootstrapResponse,
+  BuildLeaseSnapshot,
+  Call,
+  CallLine,
+  CallProposal,
   ChatSearchResponse,
   ConfigSnippetsResponse,
   CreateAutopilotRuleInput,
+  CreateCallProposalInput,
   CreateGithubRepoProjectInput,
   CreateGithubRepoProjectResponse,
+  CreateMilestoneInput,
   CreateProjectSkillInput,
   CreatedAgentToken,
   CreatedInvite,
@@ -23,7 +29,9 @@ import type {
   CreateTokenInput,
   DecideApprovalInput,
   DelegationGrant,
+  EditCallProposalInput,
   InvitePreview,
+  JoinCallResponse,
   MemberRole,
   MemberSummary,
   MyAccount,
@@ -61,7 +69,6 @@ import type {
   Message,
   MessageReadEvent,
   Milestone,
-  MilestoneStatus,
   NotificationPreferences,
   NotificationsSettingsResponse,
   Priority,
@@ -86,7 +93,9 @@ import type {
   SessionRoute,
   SessionState,
   SetProjectIconInput,
+  StalledItem,
   SteerMode,
+  SubagentTask,
   TestPushReport,
   ThreadWakeMode,
   UpdateProjectSkillInput,
@@ -97,10 +106,14 @@ import type {
   TriggerVerificationsResponse,
   TypingIndicator,
   UpdateAutopilotRuleInput,
+  UpdateMilestoneInput,
   UpdateMyProfileInput,
   UpsertProjectInput,
   UserProfile,
   VerificationRun,
+  VoiceCheckReport,
+  VoiceSetupStatus,
+  VoiceStatus,
   WorkItem,
   WorkQueueStatus,
 } from '@/types/bridge';
@@ -519,7 +532,11 @@ export function createBridgeApi(config: ApiClientConfig) {
         typeof decisionOrInput === 'string'
           ? { decision: decisionOrInput, note }
           : decisionOrInput;
-      return request<{ approval: ApprovalRequest; audit_message_seq: number }>(
+      return request<{
+        approval: ApprovalRequest;
+        audit_message_seq: number;
+        applied_project_settings?: boolean;
+      }>(
         'POST',
         `/api/approvals/${encodeURIComponent(id)}/decide`,
         payload,
@@ -582,39 +599,26 @@ export function createBridgeApi(config: ApiClientConfig) {
     getMilestone: (id: string) =>
       request<Milestone>('GET', `/api/milestones/${encodeURIComponent(id)}`),
 
-    createMilestone: (
-      projectSlug: string,
-      payload: {
-        title: string;
-        description?: string;
-        status?: MilestoneStatus;
-        target_date?: string;
-        sort_order?: number;
-      },
-    ) =>
+    createMilestone: (projectSlug: string, payload: CreateMilestoneInput) =>
       request<Milestone>(
         'POST',
         `/api/projects/${encodeURIComponent(projectSlug)}/milestones`,
         payload,
       ),
 
-    updateMilestone: (
-      id: string,
-      patch: {
-        title?: string;
-        description?: string;
-        status?: MilestoneStatus;
-        target_date?: string;
-        clear_target_date?: boolean;
-        sort_order?: number;
-      },
-    ) =>
+    updateMilestone: (id: string, patch: UpdateMilestoneInput) =>
       request<Milestone>('PATCH', `/api/milestones/${encodeURIComponent(id)}`, patch),
 
     deleteMilestone: (id: string) =>
       request<{ deleted: boolean; milestone_id: string; unscheduled_items: number }>(
         'DELETE',
         `/api/milestones/${encodeURIComponent(id)}`,
+      ),
+
+    listStalledItems: (projectSlug?: string, milestoneId?: string) =>
+      request<StalledItem[]>(
+        'GET',
+        `/api/stalled${buildQuery({ project: projectSlug, milestone_id: milestoneId })}`,
       ),
 
     listGoals: (projectSlug: string, status?: GoalStatus) =>
@@ -739,6 +743,98 @@ export function createBridgeApi(config: ApiClientConfig) {
     getDispatchConfig: () =>
       request<DispatchConfigDocumentResponse>('GET', '/api/dispatch/config'),
 
+    getVoiceSetup: () => request<VoiceSetupStatus>('GET', '/api/voice/setup'),
+    checkVoiceSetup: () => request<VoiceCheckReport>('POST', '/api/voice/setup/check'),
+
+    getVoiceStatus: () => request<VoiceStatus>('GET', '/api/voice'),
+
+    listCalls: (projectSlug: string, limit?: number) =>
+      request<Call[]>(
+        'GET',
+        `/api/projects/${encodeURIComponent(projectSlug)}/calls${buildQuery({ limit })}`,
+      ),
+
+    startCall: (projectSlug: string, title = '') =>
+      request<Call>(
+        'POST',
+        `/api/projects/${encodeURIComponent(projectSlug)}/calls`,
+        { title },
+      ),
+
+    getCall: (id: string) =>
+      request<Call>('GET', `/api/calls/${encodeURIComponent(id)}`),
+
+    joinCall: (id: string) =>
+      request<JoinCallResponse>('POST', `/api/calls/${encodeURIComponent(id)}/join`, {}),
+
+    leaveCall: (id: string) =>
+      request<Call>('POST', `/api/calls/${encodeURIComponent(id)}/leave`, {}),
+
+    endCall: (id: string) =>
+      request<Call>('POST', `/api/calls/${encodeURIComponent(id)}/end`, {}),
+
+    getCallTranscript: (id: string, params?: { after?: number; limit?: number }) =>
+      request<CallLine[]>(
+        'GET',
+        `/api/calls/${encodeURIComponent(id)}/transcript${buildQuery({
+          after: params?.after,
+          limit: params?.limit,
+        })}`,
+      ),
+
+    inviteCallAgent: (id: string, agentId: string) =>
+      request<Call>('POST', `/api/calls/${encodeURIComponent(id)}/agents`, {
+        agent_id: agentId,
+      }),
+
+    removeCallAgent: (id: string, agentId: string) =>
+      request<Call>(
+        'DELETE',
+        `/api/calls/${encodeURIComponent(id)}/agents/${encodeURIComponent(agentId)}`,
+      ),
+
+    listCallProposals: (id: string) =>
+      request<CallProposal[]>('GET', `/api/calls/${encodeURIComponent(id)}/proposals`),
+
+    createCallProposal: (id: string, payload: CreateCallProposalInput) =>
+      request<CallProposal>(
+        'POST',
+        `/api/calls/${encodeURIComponent(id)}/proposals`,
+        payload,
+      ),
+
+    editCallProposal: (id: string, proposalId: string, payload: EditCallProposalInput) =>
+      request<CallProposal>(
+        'PATCH',
+        `/api/calls/${encodeURIComponent(id)}/proposals/${encodeURIComponent(proposalId)}`,
+        payload,
+      ),
+
+    sendCallProposalFeedback: (
+      id: string,
+      proposalId: string,
+      payload: { version: number; feedback: string },
+    ) =>
+      request<CallProposal>(
+        'POST',
+        `/api/calls/${encodeURIComponent(id)}/proposals/${encodeURIComponent(proposalId)}/feedback`,
+        payload,
+      ),
+
+    approveCallProposal: (id: string, proposalId: string, version: number) =>
+      request<CallProposal>(
+        'POST',
+        `/api/calls/${encodeURIComponent(id)}/proposals/${encodeURIComponent(proposalId)}/approve`,
+        { version },
+      ),
+
+    denyCallProposal: (id: string, proposalId: string, version: number) =>
+      request<CallProposal>(
+        'POST',
+        `/api/calls/${encodeURIComponent(id)}/proposals/${encodeURIComponent(proposalId)}/deny`,
+        { version },
+      ),
+
     validateDispatchConfig: (content: string) =>
       request<DispatchConfigValidation>('POST', '/api/dispatch/config/validate', { content }),
 
@@ -839,6 +935,14 @@ export function createBridgeApi(config: ApiClientConfig) {
     getAgentTelemetry: (project?: string) =>
       request<AgentTelemetryResponse>('GET', `/api/telemetry/agents${buildQuery({ project })}`),
 
+    getBuildLeases: () => request<BuildLeaseSnapshot>('GET', '/api/leases'),
+
+    releaseBuildLease: (id: string) =>
+      request<{ released: boolean; snapshot: BuildLeaseSnapshot }>(
+        'DELETE',
+        `/api/leases/${encodeURIComponent(id)}`,
+      ),
+
     listRuns: (params?: {
       project?: string;
       scope_key?: string;
@@ -862,6 +966,16 @@ export function createBridgeApi(config: ApiClientConfig) {
         'POST',
         `/api/runs/${encodeURIComponent(id)}/steer`,
         payload,
+      ),
+
+    listSubagents: (params?: { project?: string; active_only?: boolean; limit?: number }) =>
+      request<{ subagents: SubagentTask[] }>('GET', `/api/subagents${buildQuery(params)}`),
+
+    cancelSubagent: (id: string, reason?: string) =>
+      request<{ subagent: SubagentTask }>(
+        'POST',
+        `/api/subagents/${encodeURIComponent(id)}/cancel`,
+        reason !== undefined ? { reason } : {},
       ),
 
     getAgentStats: (agentId: string, days = 7) =>

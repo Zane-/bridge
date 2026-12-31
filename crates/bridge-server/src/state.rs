@@ -5,17 +5,21 @@ use std::path::PathBuf;
 use std::sync::{Arc, RwLock};
 
 use bridge_core::{
-    BridgeStore, DispatchModelCatalogResponse, LocalProjectDispatch, ProjectDispatchSettings,
+    BridgeStore, BuildPriority, DEFAULT_FALLBACK_TOOLCHAINS, DispatchModelCatalogResponse,
+    LocalProjectDispatch, ProjectDispatchSettings, ToolchainPreset, VoiceConfig,
+    detect_toolchains_in_dir, normalize_toolchains,
 };
 use bridge_dispatch::{DispatchConfig, DispatchReloader};
 use bridge_mcp::{BridgeHooks, McpState};
 use tokio::sync::{Notify, watch};
 
 use crate::auth::AuthConfig;
+use crate::build_lease::BuildLeaseService;
 use crate::hooks::BridgeRuntimeStatus;
 use crate::item_diff::GithubDiffCache;
 use crate::push::PushService;
 use crate::task_sync::TaskSyncRunner;
+use crate::voice::VoiceRuntime;
 
 /// Shared state cloned across all REST, SSE, and auth middleware handlers.
 #[derive(Clone)]
@@ -44,6 +48,12 @@ pub struct AppState {
     pub task_sync: Arc<TaskSyncRunner>,
     /// Hub-wide default daily report hour (in hub local time) for projects without `time_utc`.
     pub daily_report_hour: i8,
+    /// Voice call settings and secrets; `None` when calls are off.
+    pub voice: Option<Arc<VoiceRuntime>>,
+    /// The `[voice]` config as written, to explain why calls are off.
+    pub voice_config: Arc<VoiceConfig>,
+    /// Hub build-lease priority queue service coordinating concurrent builds across projects.
+    pub build_leases: Arc<BuildLeaseService>,
 }
 
 #[derive(Debug, Default)]
@@ -125,6 +135,9 @@ impl DispatchBaseline {
                             .map(str::trim)
                             .filter(|l| !l.is_empty())
                             .map(str::to_ascii_lowercase),
+                        toolchains: p.toolchains.clone().map(normalize_toolchains),
+                        detected_toolchains: detect_toolchains_in_dir(&p.cwd),
+                        build_priority: p.build_priority,
                     },
                 )
             })
@@ -169,6 +182,44 @@ impl DispatchBaseline {
             .read()
             .ok()
             .and_then(|g| g.repo_paths.get(&key).cloned())
+    }
+
+    /// Returns the `dispatch.toml` `build_priority` baseline for `project_slug`, if configured.
+    #[must_use]
+    pub fn build_priority_for(&self, project_slug: &str) -> Option<BuildPriority> {
+        let key = project_slug.trim().to_ascii_lowercase();
+        self.0
+            .read()
+            .ok()
+            .and_then(|g| g.projects.get(&key).and_then(|local| local.build_priority))
+    }
+
+    /// Returns the effective toolchains currently active for `project_slug` given an optional
+    /// stored settings row (live override → `dispatch.toml` → repo auto-detect → fallback).
+    #[must_use]
+    pub fn effective_toolchains_for(
+        &self,
+        project_slug: &str,
+        settings: Option<&ProjectDispatchSettings>,
+    ) -> Vec<ToolchainPreset> {
+        if let Some(live) = settings.and_then(|s| s.toolchains.as_ref()) {
+            return normalize_toolchains(live.iter().copied());
+        }
+        let key = project_slug.trim().to_ascii_lowercase();
+        let baseline = self
+            .0
+            .read()
+            .ok()
+            .and_then(|g| g.projects.get(&key).cloned());
+        if let Some(local) = baseline {
+            if let Some(configured) = local.toolchains {
+                return normalize_toolchains(configured);
+            }
+            if !local.detected_toolchains.is_empty() {
+                return normalize_toolchains(local.detected_toolchains);
+            }
+        }
+        DEFAULT_FALLBACK_TOOLCHAINS.to_vec()
     }
 
     fn snapshot(&self) -> BTreeMap<String, LocalProjectDispatch> {
@@ -232,6 +283,9 @@ impl AppState {
             work_queue_wake: Arc::default(),
             task_sync: Arc::default(),
             daily_report_hour: crate::daily_report::DEFAULT_DAILY_REPORT_HOUR,
+            voice: None,
+            voice_config: Arc::default(),
+            build_leases: Arc::new(BuildLeaseService::new()),
         }
     }
 
@@ -239,6 +293,34 @@ impl AppState {
     #[must_use]
     pub const fn with_daily_report_hour(mut self, hour: i8) -> Self {
         self.daily_report_hour = hour;
+        self
+    }
+
+    /// Attaches a shared or test-configured [`BuildLeaseService`].
+    #[must_use]
+    pub fn with_build_leases(mut self, build_leases: Arc<BuildLeaseService>) -> Self {
+        self.build_leases = build_leases;
+        self
+    }
+
+    /// Resolves a project's effective [`BuildPriority`]: live `dispatch_project_settings`
+    /// override -> `dispatch.toml` baseline -> [`BuildPriority::Normal`].
+    pub async fn effective_project_build_priority(&self, project_slug: &str) -> BuildPriority {
+        resolve_effective_build_priority(self.store.as_ref(), &self.dispatch_baseline, project_slug)
+            .await
+    }
+
+    /// Turns voice calls on.
+    #[must_use]
+    pub fn with_voice(mut self, voice: Option<Arc<VoiceRuntime>>) -> Self {
+        self.voice = voice;
+        self
+    }
+
+    /// Keeps the `[voice]` config so the owner can be told what is missing.
+    #[must_use]
+    pub fn with_voice_config(mut self, config: VoiceConfig) -> Self {
+        self.voice_config = Arc::new(config);
         self
     }
 
@@ -273,6 +355,28 @@ impl AppState {
     }
 }
 
+/// Resolves a project's effective [`BuildPriority`]: live `dispatch_project_settings` override,
+/// falling back to the `dispatch.toml` baseline, defaulting to [`BuildPriority::Normal`].
+pub(crate) async fn resolve_effective_build_priority(
+    store: &dyn BridgeStore,
+    baseline: &DispatchBaseline,
+    project_slug: &str,
+) -> BuildPriority {
+    let key = project_slug.trim().to_ascii_lowercase();
+    if !key.is_empty()
+        && let Ok(rows) = store.list_project_dispatch_settings().await
+        && let Some(priority) = rows
+            .into_iter()
+            .find(|row| row.project_slug.eq_ignore_ascii_case(&key))
+            .and_then(|row| row.build_priority)
+    {
+        return priority;
+    }
+    baseline
+        .build_priority_for(&key)
+        .unwrap_or(BuildPriority::Normal)
+}
+
 impl std::fmt::Debug for AppState {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("AppState")
@@ -293,6 +397,9 @@ mod tests {
             enabled: true,
             allow_agent_worktree_edit: edit,
             lead_agent: None,
+            toolchains: None,
+            detected_toolchains: Vec::new(),
+            build_priority: None,
         };
         baseline.set(BTreeMap::from([
             ("bridge".to_string(), local(true)),

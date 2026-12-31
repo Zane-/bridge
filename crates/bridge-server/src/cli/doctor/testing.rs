@@ -39,6 +39,11 @@ impl Drop for Night {
 
 impl Night {
     pub(super) async fn ready() -> Self {
+        Self::ready_with(|state| state).await
+    }
+
+    /// A ready hub whose state `adjust` has changed before it starts serving.
+    pub(super) async fn ready_with(adjust: impl FnOnce(AppState) -> AppState) -> Self {
         static NEXT: AtomicU64 = AtomicU64::new(0);
         let dir = std::env::temp_dir().join(format!(
             "bridge-doctor-{}-{}-{}",
@@ -72,6 +77,7 @@ impl Night {
                 repo: None,
                 last_sync_at: None,
                 error: None,
+                main_checks: None,
             },
             DiscordBridgeStatus::default(),
         );
@@ -83,13 +89,13 @@ impl Night {
         ));
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let url = format!("http://{}", listener.local_addr().unwrap());
-        let state = AppState::new(
+        let state = adjust(AppState::new(
             dyn_store,
             hooks,
             AuthConfig::default(),
             bridges,
             url.clone(),
-        );
+        ));
         let router = crate::http::build_router(state.clone());
         let server = tokio::spawn(async move {
             let _ = axum::serve(listener, router).await;

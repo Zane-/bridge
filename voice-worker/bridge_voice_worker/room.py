@@ -179,6 +179,24 @@ class LiveKitAgentPublisher:
             await self._room.disconnect()
 
 
+def _open_audio_stream(
+    rtc_module: Any,
+    track: Any,
+    *,
+    sample_rate_hz: int = 16_000,
+    num_channels: int = 1,
+) -> Any:
+    """Open a mono int16 PCM ``AudioStream`` resampled to 16 kHz for local STT when supported."""
+    audio_stream_cls = rtc_module.AudioStream
+    from_track = getattr(audio_stream_cls, "from_track", None)
+    if callable(from_track):
+        return from_track(track=track, sample_rate=sample_rate_hz, num_channels=num_channels)
+    try:
+        return audio_stream_cls(track, sample_rate=sample_rate_hz, num_channels=num_channels)
+    except TypeError:
+        return audio_stream_cls(track)
+
+
 def _is_duplicate_identity_reason(reason: Any, rtc_module: Any) -> bool:
     if reason is None:
         return False
@@ -253,7 +271,7 @@ class LiveKitCallRoom:
                 return
 
             async def _frames() -> AsyncIterator[bytes]:
-                stream = self._rtc.AudioStream(track)
+                stream = _open_audio_stream(self._rtc, track, sample_rate_hz=16_000, num_channels=1)
                 try:
                     async for event in stream:
                         frame = event.frame

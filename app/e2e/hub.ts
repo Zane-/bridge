@@ -25,6 +25,9 @@ export interface Hub {
   stop: () => Promise<void>;
 }
 
+/** What a test signs in with when it stands in for the voice worker. */
+export const E2E_VOICE_SECRET = 'e2e-only-not-a-secret-'.padEnd(48, 'x');
+
 /**
  * Turns calls on against a LiveKit address nothing listens on: everything about a call but its
  * audio works.
@@ -32,13 +35,12 @@ export interface Hub {
 function voiceSetup(dir: string): { args: string[]; env: Record<string, string> } {
   const config = path.join(dir, 'bridge.toml');
   writeFileSync(config, '[voice]\nenabled = true\nlivekit_url = "ws://127.0.0.1:1"\n');
-  const secret = 'e2e-only-not-a-secret-'.padEnd(48, 'x');
   return {
     args: ['--config', config],
     env: {
-      BRIDGE_LIVEKIT_API_KEY: secret,
-      BRIDGE_LIVEKIT_API_SECRET: secret,
-      BRIDGE_VOICE_WORKER_TOKEN: secret,
+      BRIDGE_LIVEKIT_API_KEY: E2E_VOICE_SECRET,
+      BRIDGE_LIVEKIT_API_SECRET: E2E_VOICE_SECRET,
+      BRIDGE_VOICE_WORKER_TOKEN: E2E_VOICE_SECRET,
     },
   };
 }

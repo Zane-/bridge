@@ -753,8 +753,11 @@ impl HubClient {
     /// Emits a best-effort session lifecycle event to the Hub via
     /// `POST /api/projects/{slug}/context/session-event` with a 2-second timeout.
     ///
-    /// Ignores unknown response fields and always fails open (`Ok(false)` on 404, timeout, error,
-    /// or malformed JSON).
+    /// When `dispatched` is `Some(...)`, attaches `X-Bridge-Dispatched`,
+    /// `X-Bridge-Dispatched-Profile`, and `X-Bridge-Dispatched-Run` so the Hub can verify the
+    /// active dispatch run and derive `trusted_origin` server-side. Always forces
+    /// `trusted_origin: false` on the wire, ignores unknown response fields, and always fails open
+    /// (`Ok(false)` on 404, timeout, error, or malformed JSON).
     ///
     /// # Errors
     /// Currently infallible (always degrades to `Ok(false)` on failure).
@@ -762,10 +765,12 @@ impl HubClient {
         &self,
         project_slug: &str,
         event: &SessionLifecycleEvent,
+        dispatched: Option<DispatchedHeaders<'_>>,
     ) -> Result<bool> {
         self.emit_session_lifecycle_event_with_timeout(
             project_slug,
             event,
+            dispatched,
             SESSION_LIFECYCLE_EVENT_TIMEOUT,
         )
         .await
@@ -775,6 +780,7 @@ impl HubClient {
         &self,
         project_slug: &str,
         event: &SessionLifecycleEvent,
+        dispatched: Option<DispatchedHeaders<'_>>,
         timeout: Duration,
     ) -> Result<bool> {
         let slug = project_slug.trim();
@@ -787,18 +793,31 @@ impl HubClient {
             return Ok(false);
         }
 
-        let resp = match self
+        let mut sanitized = event.clone();
+        if sanitized.project_slug.trim().is_empty() {
+            sanitized.project_slug = slug.to_string();
+        }
+        // Client must never assert trusted_origin; the Hub derives trust strictly server-side.
+        sanitized.trusted_origin = false;
+
+        let mut req_builder = self
             .http
             .post(format!(
                 "{}/api/projects/{slug}/context/session-event",
                 self.base_url
             ))
-            .bearer_auth(&self.token)
-            .json(event)
-            .timeout(timeout)
-            .send()
-            .await
-        {
+            .bearer_auth(&self.token);
+        if let Some(meta) = dispatched {
+            req_builder = req_builder
+                .header(DISPATCHED_SESSION_HEADER, "1")
+                .header(DISPATCHED_PROFILE_HEADER, meta.profile.as_str());
+            let run_id = meta.run_id.trim();
+            if !run_id.is_empty() {
+                req_builder = req_builder.header(DISPATCHED_RUN_HEADER, run_id);
+            }
+        }
+
+        let resp = match req_builder.json(&sanitized).timeout(timeout).send().await {
             Ok(resp) => resp,
             Err(err) => {
                 warn!(
@@ -2018,12 +2037,14 @@ mod tests {
             agent_id: Some("agent-1".to_string()),
             run_id: Some("run-1".to_string()),
             reason: None,
+            trusted_origin: true,
         };
         assert!(
             !client
                 .emit_session_lifecycle_event_with_timeout(
                     "demo",
                     &sess_event,
+                    None,
                     Duration::from_millis(40),
                 )
                 .await
@@ -2031,7 +2052,7 @@ mod tests {
         );
         assert!(
             !client
-                .emit_session_lifecycle_event("../escape", &sess_event)
+                .emit_session_lifecycle_event("../escape", &sess_event, None)
                 .await
                 .expect("session event invalid slug must fail open")
         );

@@ -34,6 +34,17 @@ pub const MAX_TOUCHED_PATHS: usize = 32;
 /// Maximum number of recent prior-context messages considered for recall query enrichment.
 const MAX_PRIOR_CONTEXT_MESSAGES: usize = 3;
 
+/// Maximum Unicode character length accepted for an individual workstream identifier.
+const MAX_WORKSTREAM_ID_CHARS: usize = 80;
+
+/// Maximum number of deduplicated identifiers retained per workstream kind (`milestone`, `item`,
+/// `thread`).
+const MAX_WORKSTREAM_IDS_PER_KIND: usize = 4;
+
+/// Maximum Unicode character budget reserved for the `Workstream:` enrichment header inside
+/// [`build_memory_recall_query`] so workstream identifiers never starve the triggering message.
+const MAX_WORKSTREAM_QUERY_CHARS: usize = 240;
+
 /// Well-known root repository filenames recognized as path hints even without a `/` separator.
 const ROOT_PATH_FILENAMES: &[&str] = &[
     "AGENTS.md",
@@ -191,11 +202,225 @@ fn push_truncated_part(out: &mut String, used_chars: &mut usize, text: &str, max
     *used_chars += added;
 }
 
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+struct WorkstreamIdentifiers {
+    milestones: Vec<String>,
+    items: Vec<String>,
+    threads: Vec<String>,
+}
+
+fn strip_prefix_ascii_ci<'a>(text: &'a str, prefix: &str) -> Option<&'a str> {
+    let head = text.get(..prefix.len())?;
+    head.eq_ignore_ascii_case(prefix)
+        .then(|| text.get(prefix.len()..))
+        .flatten()
+}
+
+fn sanitize_workstream_id(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.chars().count() > MAX_WORKSTREAM_ID_CHARS {
+        return None;
+    }
+    if !trimmed
+        .bytes()
+        .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
+    {
+        return None;
+    }
+    if !trimmed.bytes().any(|b| b.is_ascii_alphanumeric()) {
+        return None;
+    }
+    Some(trimmed.to_string())
+}
+
+fn push_unique_id(list: &mut Vec<String>, seen: &mut BTreeSet<String>, raw: &str) {
+    if list.len() >= MAX_WORKSTREAM_IDS_PER_KIND {
+        return;
+    }
+    let Some(clean) = sanitize_workstream_id(raw) else {
+        return;
+    };
+    if seen.insert(clean.to_ascii_lowercase()) {
+        list.push(clean);
+    }
+}
+
+fn collect_scope_or_channel_ids(
+    raw: &str,
+    ids: &mut WorkstreamIdentifiers,
+    seen_milestones: &mut BTreeSet<String>,
+    seen_items: &mut BTreeSet<String>,
+    seen_threads: &mut BTreeSet<String>,
+) {
+    let trimmed = raw.trim();
+    if let Some(rest) = strip_prefix_ascii_ci(trimmed, "milestone:") {
+        push_unique_id(&mut ids.milestones, seen_milestones, rest);
+    } else if let Some(rest) = strip_prefix_ascii_ci(trimmed, "item:") {
+        push_unique_id(&mut ids.items, seen_items, rest);
+    } else if let Some(rest) = strip_prefix_ascii_ci(trimmed, "thread:") {
+        push_unique_id(&mut ids.threads, seen_threads, rest);
+    }
+}
+
+fn collect_tag_ids(
+    raw_tag: &str,
+    ids: &mut WorkstreamIdentifiers,
+    seen_milestones: &mut BTreeSet<String>,
+    seen_items: &mut BTreeSet<String>,
+    seen_threads: &mut BTreeSet<String>,
+) {
+    let trimmed = raw_tag.trim();
+    if let Some(rest) = strip_prefix_ascii_ci(trimmed, "milestone:")
+        .or_else(|| strip_prefix_ascii_ci(trimmed, "milestone-"))
+    {
+        push_unique_id(&mut ids.milestones, seen_milestones, rest);
+    } else if let Some(rest) =
+        strip_prefix_ascii_ci(trimmed, "item:").or_else(|| strip_prefix_ascii_ci(trimmed, "item-"))
+    {
+        push_unique_id(&mut ids.items, seen_items, rest);
+    } else if let Some(rest) = strip_prefix_ascii_ci(trimmed, "thread:") {
+        push_unique_id(&mut ids.threads, seen_threads, rest);
+    }
+}
+
+fn extract_workstream_identifiers(
+    thread: Option<&ForumThread>,
+    scope_key: &str,
+    subagent: Option<&SubagentTask>,
+    new_messages: &[Message],
+) -> WorkstreamIdentifiers {
+    let mut ids = WorkstreamIdentifiers::default();
+    let mut seen_milestones = BTreeSet::new();
+    let mut seen_items = BTreeSet::new();
+    let mut seen_threads = BTreeSet::new();
+
+    collect_scope_or_channel_ids(
+        scope_key,
+        &mut ids,
+        &mut seen_milestones,
+        &mut seen_items,
+        &mut seen_threads,
+    );
+
+    if let Some(t) = thread {
+        let tid = strip_prefix_ascii_ci(t.id.trim(), "thread:").unwrap_or(t.id.trim());
+        push_unique_id(&mut ids.threads, &mut seen_threads, tid);
+        for tag in &t.tags {
+            collect_tag_ids(
+                tag,
+                &mut ids,
+                &mut seen_milestones,
+                &mut seen_items,
+                &mut seen_threads,
+            );
+        }
+    }
+
+    if let Some(sub) = subagent
+        && let Some(parent_item) = sub.parent_item_id.as_deref()
+    {
+        let clean = strip_prefix_ascii_ci(parent_item.trim(), "item:").unwrap_or(parent_item);
+        push_unique_id(&mut ids.items, &mut seen_items, clean);
+    }
+
+    for msg in new_messages.iter().rev() {
+        collect_scope_or_channel_ids(
+            &msg.channel,
+            &mut ids,
+            &mut seen_milestones,
+            &mut seen_items,
+            &mut seen_threads,
+        );
+    }
+
+    ids
+}
+
+fn format_dash_workstream_token(kind: &str, id: &str) -> String {
+    let dash_prefix = format!("{kind}-");
+    if strip_prefix_ascii_ci(id, &dash_prefix).is_some() {
+        id.to_string()
+    } else {
+        format!("{dash_prefix}{id}")
+    }
+}
+
+fn format_workstream_query_line(
+    thread: Option<&ForumThread>,
+    scope_key: &str,
+    subagent: Option<&SubagentTask>,
+    new_messages: &[Message],
+) -> Option<String> {
+    let ids = extract_workstream_identifiers(thread, scope_key, subagent, new_messages);
+    let mut tokens: Vec<String> = Vec::new();
+    let mut seen_tokens = BTreeSet::new();
+
+    for (kind, list) in [
+        ("milestone", &ids.milestones),
+        ("item", &ids.items),
+        ("thread", &ids.threads),
+    ] {
+        for id in list {
+            let colon_tok = format!("{kind}:{id}");
+            if seen_tokens.insert(colon_tok.to_ascii_lowercase()) {
+                tokens.push(colon_tok);
+            }
+            let dash_tok = format_dash_workstream_token(kind, id);
+            if seen_tokens.insert(dash_tok.to_ascii_lowercase()) {
+                tokens.push(dash_tok);
+            }
+        }
+    }
+
+    if tokens.is_empty() {
+        return None;
+    }
+
+    let mut line = String::from("Workstream:");
+    let mut line_chars = line.chars().count();
+    let mut added = false;
+    for token in tokens {
+        let tok_chars = token.chars().count();
+        if line_chars + 1 + tok_chars > MAX_WORKSTREAM_QUERY_CHARS {
+            break;
+        }
+        line.push(' ');
+        line.push_str(&token);
+        line_chars += 1 + tok_chars;
+        added = true;
+    }
+    added.then_some(line)
+}
+
+/// Resolves the primary canonical workstream key (`milestone-<id>`, `item-<id>`, or `thread-<id>`)
+/// linked to a turn's metadata or scope, returning `None` for routine unscoped channels.
+#[must_use]
+pub(crate) fn primary_workstream_key(
+    thread: Option<&ForumThread>,
+    scope_key: &str,
+    subagent: Option<&SubagentTask>,
+    new_messages: &[Message],
+) -> Option<String> {
+    let ids = extract_workstream_identifiers(thread, scope_key, subagent, new_messages);
+    if let Some(id) = ids.milestones.first() {
+        return Some(format_dash_workstream_token("milestone", id));
+    }
+    if let Some(id) = ids.items.first() {
+        return Some(format_dash_workstream_token("item", id));
+    }
+    if let Some(id) = ids.threads.first() {
+        return Some(format_dash_workstream_token("thread", id));
+    }
+    None
+}
+
 /// Builds a bounded, UTF-8-safe recall query from the turn's triggering message(s), optional forum
-/// thread title, subagent assignment prompt, and recent prior context.
+/// thread title, linked workstream identifiers (`milestone`, `item`, `thread`), subagent
+/// assignment prompt, and recent prior context.
 ///
-/// Prioritizes the thread title and newest triggering message(s) so truncation at
-/// [`MAX_MEMORY_RECALL_QUERY_CHARS`] never drops the user's immediate request.
+/// Prioritizes the thread title, linked workstream identifiers, and newest triggering message(s)
+/// so truncation at [`MAX_MEMORY_RECALL_QUERY_CHARS`] never drops the user's immediate request or
+/// checkpoint/playbook triggers.
 #[must_use]
 pub fn build_memory_recall_query(
     thread: Option<&ForumThread>,
@@ -214,6 +439,13 @@ pub fn build_memory_recall_query(
             let _ = write!(header, "Thread: {title}");
             push_truncated_part(&mut out, &mut used, &header, MAX_MEMORY_RECALL_QUERY_CHARS);
         }
+    }
+
+    if let Some(ws_line) = format_workstream_query_line(thread, scope_key, subagent, new_messages) {
+        let ws_cap = used
+            .saturating_add(MAX_WORKSTREAM_QUERY_CHARS)
+            .min(MAX_MEMORY_RECALL_QUERY_CHARS);
+        push_truncated_part(&mut out, &mut used, &ws_line, ws_cap);
     }
 
     // Prioritize the newest triggering message(s) first so long coalesced bursts never push the
@@ -658,11 +890,50 @@ pub(crate) fn non_empty_trimmed(raw: &str) -> Option<String> {
     (!trimmed.is_empty()).then(|| trimmed.to_string())
 }
 
+/// Formats a structured single-line `reason` string for [`SessionLifecycleEvent`] (`Rotated` /
+/// `Handoff`) combining the transition cause with scope, workstream, target agent, and previous
+/// session continuity metadata for `CheckpointHook`.
+#[must_use]
+pub fn format_session_lifecycle_reason(
+    cause: &str,
+    scope_key: &str,
+    workstream: Option<&str>,
+    previous_session_id: Option<&str>,
+    target_agent: Option<&str>,
+) -> String {
+    let clean_cause = cause.trim();
+    let base = if clean_cause.is_empty() {
+        "session_event"
+    } else {
+        clean_cause
+    };
+    let mut parts: Vec<String> = Vec::new();
+    if let Some(scope) = non_empty_trimmed(scope_key) {
+        parts.push(format!("scope={scope}"));
+    }
+    if let Some(ws) = workstream.and_then(non_empty_trimmed) {
+        parts.push(format!("workstream={ws}"));
+    }
+    if let Some(target) = target_agent.and_then(non_empty_trimmed) {
+        parts.push(format!("target_agent={target}"));
+    }
+    if let Some(prev) = previous_session_id.and_then(non_empty_trimmed) {
+        parts.push(format!("previous_session={prev}"));
+    }
+    if parts.is_empty() {
+        base.to_string()
+    } else {
+        format!("{base} ({})", parts.join("; "))
+    }
+}
+
 /// Inputs describing a route's session transition at the start of a claimed turn.
 pub(crate) struct TurnStartSessionTransition<'a> {
     pub project_slug: &'a str,
     pub agent_id: &'a str,
     pub run_id: &'a str,
+    pub scope_key: &'a str,
+    pub workstream: Option<&'a str>,
     pub resume_existing: bool,
     pub current_session_id: &'a str,
     pub prior_session_id: Option<&'a str>,
@@ -690,6 +961,7 @@ pub(crate) fn build_turn_start_session_event(
             agent_id: Some(info.agent_id.to_string()),
             run_id: Some(info.run_id.to_string()),
             reason: None,
+            trusted_origin: false,
         };
     }
 
@@ -701,13 +973,21 @@ pub(crate) fn build_turn_start_session_event(
         } else {
             "session_rotated"
         };
+        let reason = format_session_lifecycle_reason(
+            base_reason,
+            info.scope_key,
+            info.workstream,
+            Some(&old_sid),
+            None,
+        );
         return SessionLifecycleEvent {
             kind: SessionLifecycleKind::Rotated,
             project_slug: info.project_slug.to_string(),
-            session_id: current_sid.or_else(|| Some(old_sid.clone())),
+            session_id: current_sid.or(Some(old_sid)),
             agent_id: Some(info.agent_id.to_string()),
             run_id: Some(info.run_id.to_string()),
-            reason: Some(format!("{base_reason} (previous_session={old_sid})")),
+            reason: Some(reason),
+            trusted_origin: false,
         };
     }
 
@@ -718,6 +998,43 @@ pub(crate) fn build_turn_start_session_event(
         agent_id: Some(info.agent_id.to_string()),
         run_id: Some(info.run_id.to_string()),
         reason: None,
+        trusted_origin: false,
+    }
+}
+
+/// Inputs describing a structured [`SessionLifecycleKind::Handoff`] transition.
+pub(crate) struct HandoffSessionTransition<'a> {
+    pub project_slug: &'a str,
+    pub agent_id: &'a str,
+    pub run_id: &'a str,
+    pub session_id: Option<String>,
+    pub cause: &'a str,
+    pub scope_key: &'a str,
+    pub workstream: Option<&'a str>,
+    pub target_agent: Option<&'a str>,
+}
+
+/// Builds a structured [`SessionLifecycleKind::Handoff`] event carrying scope, workstream, and
+/// target-agent continuity metadata for `CheckpointHook`.
+#[must_use]
+pub(crate) fn build_handoff_session_event(
+    info: &HandoffSessionTransition<'_>,
+) -> SessionLifecycleEvent {
+    let reason = format_session_lifecycle_reason(
+        info.cause,
+        info.scope_key,
+        info.workstream,
+        info.session_id.as_deref(),
+        info.target_agent,
+    );
+    SessionLifecycleEvent {
+        kind: SessionLifecycleKind::Handoff,
+        project_slug: info.project_slug.to_string(),
+        session_id: info.session_id.clone(),
+        agent_id: Some(info.agent_id.to_string()),
+        run_id: Some(info.run_id.to_string()),
+        reason: Some(reason),
+        trusted_origin: false,
     }
 }
 
@@ -740,17 +1057,44 @@ pub(crate) async fn notify_post_turn_context(
         .await;
 }
 
-/// Spawns a best-effort, non-blocking `POST /api/projects/{slug}/context/session-event` call.
+/// Awaits a fast, fail-open `POST /api/projects/{slug}/context/session-event` call using
+/// [`HubClient::emit_session_lifecycle_event`]'s bounded timeout.
+///
+/// Invoked for completion-time session transitions (`Rotated`, `Handoff`) **before**
+/// `report_completion` transitions the run out of `Claimed | Running` so the Hub validates the
+/// active run and derives `trusted_origin` server-side using the attached [`DispatchedHeaders`].
+/// Always forces `trusted_origin = false` on the wire and fails open so a slow, 404, or
+/// unavailable Hub never stalls or breaks completion.
+pub(crate) async fn notify_session_lifecycle_event(
+    client: &HubClient,
+    project_slug: &str,
+    mut event: SessionLifecycleEvent,
+    dispatched: Option<DispatchedHeaders<'_>>,
+) {
+    event.project_slug = project_slug.to_string();
+    event.trusted_origin = false;
+    let _ = client
+        .emit_session_lifecycle_event(project_slug, &event, dispatched)
+        .await;
+}
+
+/// Spawns a best-effort, non-blocking `POST /api/projects/{slug}/context/session-event` call,
+/// always forcing `trusted_origin = false` on the wire and attaching [`DispatchedHeaders`] when
+/// dispatched on an active run.
 pub(crate) fn spawn_session_lifecycle_event(
     client: HubClient,
     project_slug: String,
-    mut event: SessionLifecycleEvent,
+    event: SessionLifecycleEvent,
+    dispatched: Option<(bridge_core::PermissionProfile, String)>,
 ) {
-    event.project_slug.clone_from(&project_slug);
     tokio::spawn(async move {
-        let _ = client
-            .emit_session_lifecycle_event(&project_slug, &event)
-            .await;
+        let headers = dispatched
+            .as_ref()
+            .map(|(profile, run_id)| DispatchedHeaders {
+                profile: *profile,
+                run_id,
+            });
+        notify_session_lifecycle_event(&client, &project_slug, event, headers).await;
     });
 }
 
@@ -869,8 +1213,88 @@ mod tests {
         let trigger = msg(2, &"🚀日本語test ".repeat(200));
         let prior = msg(1, "Older background context");
         let query = build_memory_recall_query(Some(&t), "thread:t1", None, &[trigger], &[prior]);
-        assert!(query.starts_with("Thread: Release build hygiene\n\n🚀日本語test"));
+        assert!(query.starts_with(
+            "Thread: Release build hygiene\n\nWorkstream: thread:t1 thread-t1\n\n🚀日本語test"
+        ));
         assert_eq!(query.chars().count(), MAX_MEMORY_RECALL_QUERY_CHARS);
+    }
+
+    #[test]
+    fn recall_query_enriches_item_milestone_and_thread_workstream_ids_within_cap() {
+        use bridge_core::{SubagentStatus, SubagentWorktreeMode};
+
+        // 1. Thread with milestone tag + item-linked subagent + item scope deduplication.
+        let mut t = thread("Milestone M3 Checkpoint Rollout", "Opening body");
+        t.id = "thr-42".to_string();
+        t.tags = vec![
+            "milestone".to_string(), // bare tag ignored
+            "milestone:v0.12".to_string(),
+            "milestone-v0.12".to_string(), // duplicate ignored
+            "item-itm-7".to_string(),
+        ];
+        let sub = SubagentTask {
+            id: "sub-abcd1234".to_string(),
+            project_slug: "demo".to_string(),
+            parent_run_id: None,
+            parent_agent_id: "lead-1".to_string(),
+            parent_item_id: Some("itm-7".to_string()),
+            target_agent_id: "worker-2".to_string(),
+            role: Some("builder".to_string()),
+            prompt: "Implement checkpoint handoff".to_string(),
+            worktree_mode: SubagentWorktreeMode::Isolated,
+            model_override: None,
+            effort: None,
+            depth: 1,
+            channel: "subagent:sub-abcd1234".to_string(),
+            branch: None,
+            child_run_id: None,
+            status: SubagentStatus::Running,
+            result_summary: None,
+            error: None,
+            created_at: "2026-12-30T17:00:00Z".to_string(),
+            updated_at: "2026-12-30T17:00:00Z".to_string(),
+            finished_at: None,
+        };
+        let trigger = msg(5, "Pick up from where the earlier session stopped");
+        let query = build_memory_recall_query(Some(&t), "item:itm-7", Some(&sub), &[trigger], &[]);
+        assert!(query.contains("milestone:v0.12"));
+        assert!(query.contains("milestone-v0.12"));
+        assert!(query.contains("item:itm-7"));
+        assert!(query.contains("item-itm-7"));
+        assert!(query.contains("thread:thr-42"));
+        assert!(query.contains("thread-thr-42"));
+        // Deduplicated: `item:itm-7` must appear once even though scope, tag, and subagent all link it.
+        assert_eq!(query.matches("item:itm-7").count(), 1);
+        assert_eq!(query.matches("milestone:v0.12").count(), 1);
+        assert!(query.chars().count() <= MAX_MEMORY_RECALL_QUERY_CHARS);
+
+        // 2. Routine unscoped channel omits Workstream line cleanly.
+        let mut general_msg = msg(6, "Quick status check");
+        general_msg.channel = "general".to_string();
+        let general_query =
+            build_memory_recall_query(None, "channel:general", None, &[general_msg], &[]);
+        assert!(!general_query.contains("Workstream:"));
+        assert_eq!(general_query, "Quick status check");
+
+        // 3. Long UTF-8 trigger with milestone + item IDs stays strictly bounded to 1,500 chars
+        //    and preserves workstream tokens for cold-start checkpoint trigger matching.
+        let mut long_t = thread("Long 🚀日本語 thread", "");
+        long_t.id = "t-utf8".to_string();
+        long_t.tags = vec!["milestone:m3".to_string()];
+        let long_msg = msg(7, &"🔥テストデータ ".repeat(300));
+        let bounded = build_memory_recall_query(Some(&long_t), "item:p3-9", None, &[long_msg], &[]);
+        assert_eq!(bounded.chars().count(), MAX_MEMORY_RECALL_QUERY_CHARS);
+        assert!(bounded.contains("milestone:m3 milestone-m3"));
+        assert!(bounded.contains("item:p3-9 item-p3-9"));
+        assert!(bounded.contains("thread:t-utf8 thread-t-utf8"));
+
+        // 4. IDs that already start with `<kind>-` avoid doubling prefixes (`item-42`, not `item-item-42`).
+        let mut prefixed_msg = msg(8, "Resume work item");
+        prefixed_msg.channel = "item:item-42".to_string();
+        let prefixed_query =
+            build_memory_recall_query(None, "item:item-42", None, &[prefixed_msg], &[]);
+        assert!(prefixed_query.contains("item:item-42 item-42"));
+        assert!(!prefixed_query.contains("item-item-42"));
     }
 
     #[test]
@@ -969,6 +1393,8 @@ mod tests {
             project_slug: "demo",
             agent_id: "worker-1",
             run_id: "run-1",
+            scope_key: "channel:general",
+            workstream: None,
             resume_existing: false,
             current_session_id: "sid-1",
             prior_session_id: None,
@@ -982,6 +1408,8 @@ mod tests {
             project_slug: "demo",
             agent_id: "worker-1",
             run_id: "run-2",
+            scope_key: "channel:general",
+            workstream: None,
             resume_existing: true,
             current_session_id: "sid-1",
             prior_session_id: Some("sid-1"),
@@ -995,6 +1423,8 @@ mod tests {
             project_slug: "demo",
             agent_id: "worker-1",
             run_id: "run-3",
+            scope_key: "item:itm-9",
+            workstream: Some("item-itm-9"),
             resume_existing: false,
             current_session_id: "sid-2",
             prior_session_id: Some("sid-1"),
@@ -1003,11 +1433,29 @@ mod tests {
         });
         assert_eq!(rotated.kind, SessionLifecycleKind::Rotated);
         assert_eq!(rotated.session_id.as_deref(), Some("sid-2"));
-        assert!(
-            rotated
-                .reason
-                .as_deref()
-                .is_some_and(|r| r.contains("idle_or_turn_rotation") && r.contains("sid-1"))
+        assert_eq!(
+            rotated.reason.as_deref(),
+            Some(
+                "idle_or_turn_rotation (scope=item:itm-9; workstream=item-itm-9; previous_session=sid-1)"
+            )
+        );
+
+        let handoff = build_handoff_session_event(&HandoffSessionTransition {
+            project_slug: "demo",
+            agent_id: "worker-2",
+            run_id: "run-4",
+            session_id: Some("sid-sub-1".to_string()),
+            cause: "subagent_handoff",
+            scope_key: "subagent:sub-abcd1234",
+            workstream: Some("item-itm-9"),
+            target_agent: Some("lead-1"),
+        });
+        assert_eq!(handoff.kind, SessionLifecycleKind::Handoff);
+        assert_eq!(
+            handoff.reason.as_deref(),
+            Some(
+                "subagent_handoff (scope=subagent:sub-abcd1234; workstream=item-itm-9; target_agent=lead-1; previous_session=sid-sub-1)"
+            )
         );
     }
 }

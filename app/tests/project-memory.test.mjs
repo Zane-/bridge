@@ -5,8 +5,10 @@ import test from 'node:test';
 
 import {
   allowedRecallModesForRole,
+  applyMemoryKindTemplate,
   buildMemoryDraftFromMessage,
   buildQuickRecallSwitchPatch,
+  BUILTIN_MEMORY_KINDS,
   canApprovePinnedMemory,
   canDeleteMemory,
   canEditMemory,
@@ -16,22 +18,41 @@ import {
   canSwitchMemoryRecall,
   canWriteMemories,
   classifyMemoryImportOutcome,
+  classifyNeedsReviewReason,
   collectMemoryFacets,
   computePinnedBudgetMetrics,
   createEmptyMemoryDraft,
+  DEFAULT_AUTO_CAPTURE_MAX_PER_TURN,
+  DEFAULT_AUTO_CAPTURE_POLICY,
+  DEFAULT_PINNED_CHAR_BUDGET,
+  DEFAULT_PINNED_TOKEN_BUDGET,
+  estimateMemoryItemTokens,
+  estimateMemoryTokens,
+  extractStagedBudgetDecision,
   filterAndSortMemories,
+  formatAutoCapturePolicyMeta,
   formatEmbeddingStatusDisplay,
   formatMemoryConfidenceMeta,
   formatMemoryKindLabel,
+  formatMemoryKindMeta,
   formatMemorySourceMeta,
   formatMemorySummaryLine,
+  formatNeedsReviewReasonMeta,
   formatRecallModeMeta,
   formatRecallTelemetry,
   formatSimilarityPercent,
+  formatTokenCount,
+  getMemoryKindTemplate,
+  isMemoryKindTemplateBody,
   isRepoManagedMemory,
   isUnsupportedMemoriesError,
+  MEMORY_AUTO_CAPTURE_POLICIES,
+  MEMORY_KIND_TEMPLATES,
+  MEMORY_LIMITS,
   MEMORY_RECALL_MODES,
   memoryToDraft,
+  normalizeAutoCaptureMaxPerTurn,
+  normalizeAutoCapturePolicy,
   normalizeConceptList,
   normalizeExportFiles,
   normalizeMemoryKindInput,
@@ -40,6 +61,7 @@ import {
   normalizeRunMemoriesResponse,
   normalizeTriggerList,
   parseMemoryMarkdown,
+  rankPinnedEvictionCandidates,
   renderMemoryMarkdown,
   resolveMemoryProjectSlug,
   slugifyMemoryText,
@@ -628,14 +650,51 @@ test('resolveMemoryProjectSlug picks the first non-empty trimmed slug and reject
 test('normalizers and 404/older-hub guards handle partial, null, and nested payloads safely', () => {
   const empty = normalizeProjectMemoriesResponse(null, 'alpha');
   assert.equal(empty.project_slug, 'alpha');
-  assert.equal(empty.settings.pinned_char_budget, 4000);
+  assert.equal(empty.settings.pinned_char_budget, DEFAULT_PINNED_CHAR_BUDGET);
+  assert.equal(empty.settings.pinned_char_budget, 40_000);
+  assert.equal(empty.settings.auto_capture_policy, DEFAULT_AUTO_CAPTURE_POLICY);
+  assert.equal(empty.settings.auto_capture_max_per_turn, DEFAULT_AUTO_CAPTURE_MAX_PER_TURN);
+  assert.equal(empty.pinned_token_count, 0);
+  assert.equal(empty.pinned_token_budget, DEFAULT_PINNED_TOKEN_BUDGET);
   assert.equal(empty.settings.require_pin_approval, true);
   assert.equal(empty.settings.mirror_to_disk, false);
   assert.deepEqual(empty.memories, []);
 
+  // Fallback token computation when older hub omits pinned_token_count / pinned_token_budget.
+  const legacyPayload = normalizeProjectMemoriesResponse(
+    {
+      settings: { pinned_char_budget: 12_000, auto_capture_policy: 'require_approval', auto_capture_max_per_turn: 4 },
+      pinned_chars_used: 4_001,
+      memories: [],
+    },
+    'alpha',
+  );
+  assert.equal(legacyPayload.pinned_token_count, 1001);
+  assert.equal(legacyPayload.pinned_token_budget, 3000);
+  assert.equal(legacyPayload.settings.auto_capture_policy, 'require_approval');
+  assert.equal(legacyPayload.settings.auto_capture_max_per_turn, 4);
+
+  // Explicit token counts from newer M3 hub are preserved.
+  const m3Payload = normalizeProjectMemoriesResponse(
+    {
+      settings: { pinned_char_budget: 40_000, auto_capture_policy: 'disabled', auto_capture_max_per_turn: 1 },
+      pinned_chars_used: 9_600,
+      pinned_token_count: 2_350,
+      pinned_token_budget: 10_000,
+      memories: [],
+    },
+    'alpha',
+  );
+  assert.equal(m3Payload.pinned_token_count, 2350);
+  assert.equal(m3Payload.pinned_token_budget, 10000);
+  assert.equal(m3Payload.settings.auto_capture_policy, 'disabled');
+  assert.equal(m3Payload.settings.auto_capture_max_per_turn, 1);
+
   const recall = normalizeMemoryRecallResponse(
     {
       pinned: [makeMemory({ id: 'p1', recall: 'pinned' })],
+      pinned_chars: 1_205,
+      pinned_budget: 40_000,
       ambient: [
         {
           memory: makeMemory({ id: 'a1', recall: 'ambient' }),
@@ -652,6 +711,8 @@ test('normalizers and 404/older-hub guards handle partial, null, and nested payl
     'alpha',
   );
   assert.equal(recall.pinned.length, 1);
+  assert.equal(recall.pinned_token_count, 302);
+  assert.equal(recall.pinned_token_budget, 10_000);
   assert.equal(recall.ambient.length, 1);
   assert.equal(recall.ambient[0]?.vector_score, 0.81);
 
@@ -708,6 +769,219 @@ test('normalizers and 404/older-hub guards handle partial, null, and nested payl
   assert.equal(isUnsupportedMemoriesError({ status: 500 }), false);
 });
 
+test('M3 checkpoint and playbook built-in kinds, metadata, and starter templates behave safely', () => {
+  assert.ok(BUILTIN_MEMORY_KINDS.includes('checkpoint'));
+  assert.ok(BUILTIN_MEMORY_KINDS.includes('playbook'));
+  assert.equal(normalizeMemoryKindInput('Checkpoint'), 'checkpoint');
+  assert.equal(normalizeMemoryKindInput('PLAYBOOK'), 'playbook');
+
+  const cpMeta = formatMemoryKindMeta('checkpoint');
+  assert.equal(cpMeta.label, 'Checkpoint');
+  assert.equal(cpMeta.tone, 'accent');
+  assert.equal(cpMeta.icon, 'clock');
+
+  const pbMeta = formatMemoryKindMeta('playbook');
+  assert.equal(pbMeta.label, 'Playbook');
+  assert.equal(pbMeta.tone, 'success');
+  assert.equal(pbMeta.icon, 'terminal');
+
+  const cpTpl = MEMORY_KIND_TEMPLATES.checkpoint;
+  const pbTpl = MEMORY_KIND_TEMPLATES.playbook;
+  assert.ok(cpTpl && cpTpl.includes('## Goal') && cpTpl.includes('## Next Steps'));
+  assert.ok(pbTpl && pbTpl.includes('## Symptom & Error Signatures') && pbTpl.includes('## Fix Pattern'));
+  assert.equal(getMemoryKindTemplate('checkpoint'), cpTpl);
+  assert.equal(getMemoryKindTemplate('playbook'), pbTpl);
+  assert.equal(getMemoryKindTemplate('decision'), null);
+
+  // Prefilling fills empty body and swaps untouched starter templates, but never clobbers user text.
+  const filled = applyMemoryKindTemplate('', 'checkpoint', 'prefill');
+  assert.equal(filled, cpTpl);
+  assert.equal(isMemoryKindTemplateBody(filled), true);
+
+  const swapped = applyMemoryKindTemplate(filled, 'playbook', 'prefill');
+  assert.equal(swapped, pbTpl);
+
+  const userNotes = 'Custom architecture notes already typed by user.';
+  assert.equal(applyMemoryKindTemplate(userNotes, 'checkpoint', 'prefill'), userNotes);
+
+  // Explicit Insert template appends cleanly without clobbering existing user text.
+  const inserted = applyMemoryKindTemplate(userNotes, 'playbook', 'insert');
+  assert.ok(inserted.startsWith(userNotes));
+  assert.ok(inserted.includes('## Symptom & Error Signatures'));
+  assert.equal(applyMemoryKindTemplate(pbTpl, 'playbook', 'insert'), pbTpl);
+});
+
+test('M3 estimateMemoryTokens, formatTokenCount, and token-aware pinned budget metrics', () => {
+  assert.equal(estimateMemoryTokens(0), 0);
+  assert.equal(estimateMemoryTokens(-10), 0);
+  assert.equal(estimateMemoryTokens(1), 1);
+  assert.equal(estimateMemoryTokens(4), 1);
+  assert.equal(estimateMemoryTokens(5), 2);
+  assert.equal(estimateMemoryTokens(40_000), 10_000);
+  assert.equal(estimateMemoryTokens(60_000), 15_000);
+  assert.equal(MEMORY_LIMITS.pinnedBudgetMax, 60_000);
+
+  assert.equal(formatTokenCount(0), '~0 tokens');
+  assert.equal(formatTokenCount(450), '~450 tokens');
+  assert.equal(formatTokenCount(2_400), '~2.4k tokens');
+  assert.equal(formatTokenCount(2_400, 10_000), '~2.4k / 10k tokens');
+  assert.equal(formatTokenCount(10_000, 10_000), '~10k / 10k tokens');
+
+  const ok = computePinnedBudgetMetrics(9_600, 40_000);
+  assert.equal(ok.tokensUsed, 2_400);
+  assert.equal(ok.tokenBudget, 10_000);
+  assert.equal(ok.overflowTokens, 0);
+  assert.equal(ok.level, 'ok');
+  assert.equal(ok.compactTokenLabel, '~2.4k / 10k tokens');
+  assert.match(ok.tokenLabel, /~2,400 \/ 10,000 tokens \(24%\)/);
+
+  const near = computePinnedBudgetMetrics(34_000, 40_000);
+  assert.equal(near.tokensUsed, 8_500);
+  assert.equal(near.level, 'warning');
+  assert.equal(near.percent, 85);
+
+  const over = computePinnedBudgetMetrics(44_800, 40_000);
+  assert.equal(over.tokensUsed, 11_200);
+  assert.equal(over.overflowTokens, 1_200);
+  assert.equal(over.level, 'overflow');
+  assert.match(over.tokenLabel, /\+1,200 over/);
+
+  // Server-provided token counts override the char/4 heuristic cleanly.
+  const explicit = computePinnedBudgetMetrics(12_000, 40_000, {
+    pinnedTokenCount: 10_400,
+    pinnedTokenBudget: 10_000,
+  });
+  assert.equal(explicit.tokensUsed, 10_400);
+  assert.equal(explicit.tokenBudget, 10_000);
+  assert.equal(explicit.overflowTokens, 400);
+  assert.equal(explicit.level, 'overflow');
+
+  // Eviction candidate ranking puts non-repo lowest-priority pinned items first and excludes repo/target.
+  const repoPinned = makeMemory({ id: 'repo:p:1', source: 'repo', recall: 'pinned', priority: 10 });
+  const lowPinned = makeMemory({ id: 'p-low', recall: 'pinned', priority: 30, updated_at: '2026-12-28T00:00:00Z' });
+  const highPinned = makeMemory({ id: 'p-high', recall: 'pinned', priority: 90, updated_at: '2026-12-30T00:00:00Z' });
+  const staged = makeMemory({ id: 'p-staged', recall: 'pinned', confidence: 'needs_review', priority: 10 });
+  const ambient = makeMemory({ id: 'a-1', recall: 'ambient', priority: 10 });
+  const ranked = rankPinnedEvictionCandidates([highPinned, repoPinned, staged, ambient, lowPinned]);
+  assert.deepEqual(
+    ranked.map((m) => m.id),
+    ['p-low', 'p-high', 'repo:p:1'],
+  );
+  assert.ok(estimateMemoryItemTokens(lowPinned) > 0);
+});
+
+test('M3 NeedsReviewReason classification distinguishes pinned_budget_blocked, auto_captured, and pin_proposal', () => {
+  const budgetBlocked = makeMemory({
+    id: 'nr-budget',
+    confidence: 'needs_review',
+    meta: {
+      pinned_budget_blocked: true,
+      auto_captured: true,
+      requested_recall_mode: 'pinned',
+      pinned_budget_approval_id: 'apr-budget-42',
+    },
+  });
+  assert.equal(classifyNeedsReviewReason(budgetBlocked), 'pinned_budget_blocked');
+  const budgetMeta = formatNeedsReviewReasonMeta(budgetBlocked);
+  assert.equal(budgetMeta.label, 'Pinned budget full');
+  assert.equal(budgetMeta.badgeLabel, 'Budget Full');
+  assert.equal(budgetMeta.tone, 'danger');
+  assert.equal(budgetMeta.approvalId, 'apr-budget-42');
+
+  const autoCaptured = makeMemory({
+    id: 'nr-auto',
+    confidence: 'needs_review',
+    meta: {
+      auto_captured: true,
+      requested_recall_mode: 'ambient',
+    },
+  });
+  assert.equal(classifyNeedsReviewReason(autoCaptured), 'auto_captured');
+  const autoMeta = formatNeedsReviewReasonMeta(autoCaptured);
+  assert.equal(autoMeta.label, 'Auto-captured · Needs Approval');
+  assert.equal(autoMeta.badgeLabel, 'Auto-Captured');
+  assert.equal(autoMeta.tone, 'accent');
+  assert.equal(autoMeta.requestedRecallMode, 'ambient');
+
+  const pinProposal = makeMemory({
+    id: 'nr-pin',
+    confidence: 'needs_review',
+    meta: { requested_recall_mode: 'pinned' },
+  });
+  assert.equal(classifyNeedsReviewReason(pinProposal), 'pin_proposal');
+  const pinMeta = formatNeedsReviewReasonMeta(pinProposal);
+  assert.equal(pinMeta.label, 'Pin requested');
+  assert.equal(pinMeta.badgeLabel, 'Pin Request');
+  assert.equal(pinMeta.tone, 'warning');
+
+  // Legacy staged memories without metadata default to pin_proposal.
+  assert.equal(classifyNeedsReviewReason(makeMemory({ meta: {} })), 'pin_proposal');
+});
+
+test('M3 auto_capture_policy normalization, max_per_turn clamping, and staged budget decision extraction', () => {
+  assert.deepEqual(MEMORY_AUTO_CAPTURE_POLICIES, [
+    'agent_discretion',
+    'require_approval',
+    'disabled',
+  ]);
+  assert.equal(normalizeAutoCapturePolicy('agent_discretion'), 'agent_discretion');
+  assert.equal(normalizeAutoCapturePolicy('REQUIRE_APPROVAL'), 'require_approval');
+  assert.equal(normalizeAutoCapturePolicy(' disabled '), 'disabled');
+  assert.equal(normalizeAutoCapturePolicy('unknown_mode'), 'agent_discretion');
+  assert.equal(normalizeAutoCapturePolicy(null), 'agent_discretion');
+  assert.equal(normalizeAutoCapturePolicy(undefined), 'agent_discretion');
+
+  assert.equal(normalizeAutoCaptureMaxPerTurn(undefined), 2);
+  assert.equal(normalizeAutoCaptureMaxPerTurn(0), 1);
+  assert.equal(normalizeAutoCaptureMaxPerTurn(3), 3);
+  assert.equal(normalizeAutoCaptureMaxPerTurn(99), 5);
+  assert.equal(normalizeAutoCaptureMaxPerTurn(Number.NaN), 2);
+
+  assert.equal(formatAutoCapturePolicyMeta('agent_discretion').label, 'Agent Discretion');
+  assert.equal(formatAutoCapturePolicyMeta('require_approval').label, 'Require Approval');
+  assert.equal(formatAutoCapturePolicyMeta('disabled').label, 'Disabled');
+
+  // HTTP 409 ApiError with staged_for_budget_decision payload
+  const from409 = extractStagedBudgetDecision({
+    status: 409,
+    message: 'Pinned budget exceeded',
+    body: {
+      status: 'staged_for_budget_decision',
+      approval_id: 'apr-99',
+      message: 'Pinned budget full; raised Decision Card.',
+    },
+  });
+  assert.ok(from409);
+  assert.equal(from409.approvalId, 'apr-99');
+  assert.match(from409.message, /Decision Card/);
+
+  // 2xx payload with status === 'staged_for_budget_decision'
+  const from2xx = extractStagedBudgetDecision({
+    status: 'staged_for_budget_decision',
+    approval_id: 'apr-100',
+    memory: makeMemory({ id: 'm-staged', confidence: 'needs_review', meta: { pinned_budget_blocked: true } }),
+  });
+  assert.ok(from2xx);
+  assert.equal(from2xx.approvalId, 'apr-100');
+  assert.equal(from2xx.memory?.id, 'm-staged');
+
+  // Directly returned staged ProjectMemory
+  const fromStagedMem = extractStagedBudgetDecision(
+    makeMemory({
+      id: 'm-direct',
+      confidence: 'needs_review',
+      meta: { pinned_budget_blocked: true, pinned_budget_approval_id: 'apr-101' },
+    }),
+  );
+  assert.ok(fromStagedMem);
+  assert.equal(fromStagedMem.approvalId, 'apr-101');
+
+  // Normal memories or unrelated HTTP errors return null.
+  assert.equal(extractStagedBudgetDecision(makeMemory()), null);
+  assert.equal(extractStagedBudgetDecision({ status: 500, message: 'Server error' }), null);
+  assert.equal(extractStagedBudgetDecision({ status: 409, message: 'Slug already exists' }), null);
+});
+
 test('API client, store SSE, Settings views, Chat overflow, and LiveRunCard wire Project Memory cleanly', () => {
   const apiSrc = readFileSync(new URL('../src/lib/api.ts', import.meta.url), 'utf8');
   for (const method of [
@@ -716,6 +990,7 @@ test('API client, store SSE, Settings views, Chat overflow, and LiveRunCard wire
     'updateProjectMemory:',
     'deleteProjectMemory:',
     'updateProjectMemorySettings:',
+    'resolvePinnedBudgetOverflow:',
     'testProjectMemoryRecall:',
     'reindexProjectMemories:',
     'exportProjectMemories:',
@@ -724,6 +999,32 @@ test('API client, store SSE, Settings views, Chat overflow, and LiveRunCard wire
   ]) {
     assert.ok(apiSrc.includes(method), `api.ts missing ${method}`);
   }
+  assert.match(apiSrc, /\/memories\/pinned-budget\/resolve/);
+
+  const viewSrc = readFileSync(
+    new URL('../src/components/settings/project-memory-view.tsx', import.meta.url),
+    'utf8',
+  );
+  assert.match(viewSrc, /Pinned token budget/);
+  assert.match(viewSrc, /Resolve Overflow…/);
+  assert.match(viewSrc, /MemoryPinnedOverflowModal/);
+
+  const modalsSrc = readFileSync(
+    new URL('../src/components/settings/project-memory-modals.tsx', import.meta.url),
+    'utf8',
+  );
+  assert.match(modalsSrc, /AUTO-CAPTURE POLICY/);
+  assert.match(modalsSrc, /MAX AUTO-CAPTURES \/ TURN/);
+  assert.match(modalsSrc, /export function MemoryPinnedOverflowModal/);
+  assert.match(modalsSrc, /resolvePinnedBudgetOverflow/);
+
+  const editorSrc = readFileSync(
+    new URL('../src/components/settings/memory-editor-modal.tsx', import.meta.url),
+    'utf8',
+  );
+  assert.match(editorSrc, /Insert template/);
+  assert.match(editorSrc, /extractStagedBudgetDecision/);
+  assert.match(editorSrc, /Needs You Decision Card raised/);
 
   const storeSrc = readFileSync(new URL('../src/state/bridge-store.tsx', import.meta.url), 'utf8');
   assert.match(storeSrc, /case 'memory_updated':/);

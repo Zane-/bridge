@@ -101,6 +101,8 @@ import type {
   ProjectSkillsResponse,
   RedactedPushDevice,
   ReleasesResponse,
+  ResolvePinnedBudgetOverflowInput,
+  ResolvePinnedBudgetOverflowResponse,
   ReviewFinding,
   ReviewQueueEntry,
   ReviewRecord,
@@ -1097,6 +1099,16 @@ export function createBridgeApi(config: ApiClientConfig) {
         'PATCH',
         `/api/projects/${encodeURIComponent(projectSlug)}/memories/settings`,
         patch,
+      ),
+
+    resolvePinnedBudgetOverflow: (
+      projectSlug: string,
+      body: ResolvePinnedBudgetOverflowInput,
+    ) =>
+      request<ResolvePinnedBudgetOverflowResponse>(
+        'POST',
+        `/api/projects/${encodeURIComponent(projectSlug)}/memories/pinned-budget/resolve`,
+        body,
       ),
 
     testProjectMemoryRecall: (projectSlug: string, payload: MemoryRecallRequest) =>

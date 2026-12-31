@@ -1,4 +1,5 @@
-//! Integration tests for the 6 Project Memory MCP tools, governance, RBAC, isolation, and hooks.
+//! Integration tests for the 7 Project Memory MCP tools, governance, RBAC, isolation,
+//! checkpoints/playbooks, ~10K-token pinned budget enforcement, and hooks.
 
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::too_many_lines)]
 
@@ -9,12 +10,16 @@ use std::sync::{Arc, Mutex};
 
 use async_trait::async_trait;
 use bridge_core::{
-    AgentRole, BridgeResult, BridgeStore, ClaimDispatch, CompleteDispatchRun, CreateProjectMemory,
-    DISPATCHED_PROFILE_HEADER, DISPATCHED_RUN_HEADER, DISPATCHED_SESSION_HEADER, DispatchRunState,
-    MemberRole, MemoryConfidence, MemoryFilter, MemoryIndexResponse, MemoryLink, MemoryLinkRel,
-    MemoryRecallHit, MemoryRecallMode, MemoryScope, MemorySource, MessageSource, PermissionProfile,
-    PostMessage, ProjectMemory, SessionState, SkillMode, UpdateProjectMemory,
-    UpdateProjectMemorySettings, UpsertProject, parse_memory_markdown,
+    AgentRole, ApprovalFilter, ApprovalKind, ApprovalState, BridgeResult, BridgeStore,
+    ClaimDispatch, CompleteDispatchRun, CreateMilestone, CreateProjectMemory,
+    DEFAULT_PINNED_CHAR_BUDGET, DEFAULT_PINNED_TOKEN_BUDGET, DISPATCHED_PROFILE_HEADER,
+    DISPATCHED_RUN_HEADER, DISPATCHED_SESSION_HEADER, DispatchRunState, MemberRole,
+    MemoryConfidence, MemoryFilter, MemoryIndexResponse, MemoryLink, MemoryLinkRel,
+    MemoryRecallHit, MemoryRecallMode, MemoryScope, MemorySource, MessageSource,
+    PINNED_BUDGET_DECISION_ACTION_KIND, PermissionProfile, PostMessage, ProjectMemory,
+    SessionState, SkillMode, UpdateProjectMemory, UpdateProjectMemorySettings, UpsertProject,
+    build_pinned_budget_decision_target, parse_checkpoint_sections, parse_memory_markdown,
+    parse_playbook_sections,
 };
 use bridge_mcp::{BridgeHooks, CallScope, McpCaller, McpState, MemberScope};
 use bridge_store::SqliteStore;
@@ -2342,4 +2347,1313 @@ async fn sec3_preplanted_supersedes_link_cannot_demote_pinned_via_update_or_merg
             .any(|(_, id, del)| id == &allowed_target.id && !del),
         "demoted superseded id must be notified even when links omitted: {mutated:?}"
     );
+}
+
+#[tokio::test]
+async fn checkpoint_compact_supersede_playbook_triggers_and_secret_scrubbing() {
+    let store = sqlite_store_with_projects(&["alpha"]).await;
+    let hooks = Arc::new(MemoryTestHooks::default());
+    let state = Arc::new(McpState::with_hooks(
+        Arc::clone(&store) as Arc<dyn BridgeStore>,
+        Arc::clone(&hooks) as Arc<dyn BridgeHooks>,
+    ));
+    let (addr, _handle) = spawn_mcp_server(state, Some(make_caller("hub-owner", AgentRole::Admin)))
+        .await
+        .unwrap();
+    let client = reqwest::Client::new();
+    let base = format!("http://{addr}");
+
+    // 1. Initial living checkpoint creation (`mode` defaults to `compact`, `kind` to `checkpoint`,
+    //    `priority` to 65, `recall_mode` to `ambient`).
+    let (is_err, v1) = call_tool(
+        &client,
+        &base,
+        "bridge_memory_checkpoint",
+        json!({
+            "project": "alpha",
+            "workstream": "arch-context-hooks",
+            "title": "Context Hooks Milestone M3 Progress",
+            "goal": "Ship workstream checkpointing and ~10K-token pinned budget enforcement.",
+            "current_state": "Core types and SQLite migration landed; MCP tool wiring complete.",
+            "key_decisions": ["Use deterministic checkpoint-<workstream> slugs"],
+            "touched_files": ["crates/bridge-mcp/src/tools/memory.rs", "crates/bridge-core/src/memory/checkpoint.rs"],
+            "open_risks": ["Ensure supersede chains always demote the latest active snapshot"],
+            "next_steps": ["Wire server AutoCaptureHook and E2E Gate M3"],
+            "milestone_id": "ms-m3",
+            "item_id": "item-42",
+            "thread_id": "thr-9",
+            "concepts": ["context-hooks", "checkpoints"],
+            "extra_triggers": ["pinned_budget"]
+        }),
+    )
+    .await
+    .unwrap();
+    assert!(!is_err, "checkpoint create failed: {v1}");
+    assert_eq!(v1["status"], "created");
+    assert_eq!(v1["mode"], "compact");
+    let v1_id = v1["memory"]["id"].as_str().unwrap().to_string();
+    assert_eq!(v1["memory"]["slug"], "checkpoint-arch-context-hooks");
+    assert_eq!(v1["memory"]["kind"], "checkpoint");
+    assert_eq!(v1["memory"]["recall"], "ambient");
+    assert_eq!(v1["memory"]["priority"], 65);
+    assert_eq!(v1["memory"]["meta"]["workstream"], "arch-context-hooks");
+    assert_eq!(v1["memory"]["meta"]["milestone_id"], "ms-m3");
+    assert_eq!(v1["memory"]["meta"]["item_id"], "item-42");
+    assert_eq!(v1["memory"]["meta"]["thread_id"], "thr-9");
+    assert_eq!(v1["memory"]["meta"]["checkpoint_mode"], "compact");
+
+    let parsed_v1 = parse_checkpoint_sections(v1["memory"]["body"].as_str().unwrap());
+    assert!(parsed_v1.goal.contains("workstream checkpointing"));
+    assert_eq!(parsed_v1.touched_files.len(), 2);
+    assert_eq!(parsed_v1.next_steps.len(), 1);
+
+    let triggers: Vec<String> = serde_json::from_value(v1["memory"]["triggers"].clone()).unwrap();
+    for expected in [
+        "arch-context-hooks",
+        "checkpoint-arch-context-hooks",
+        "milestone:ms-m3",
+        "item:item-42",
+        "thread:thr-9",
+        "pinned_budget",
+        "crates/bridge-mcp/src/tools/memory.rs",
+    ] {
+        assert!(
+            triggers.iter().any(|t| t == expected),
+            "missing auto-extracted trigger '{expected}' in {triggers:?}"
+        );
+    }
+
+    // 2. Compact in place: updates same ID/slug, preserves omitted provenance (milestone/item/thread).
+    let (is_err, compacted) = call_tool(
+        &client,
+        &base,
+        "bridge_memory_checkpoint",
+        json!({
+            "project": "alpha",
+            "workstream": "arch-context-hooks",
+            "title": "Context Hooks Milestone M3 Ready for E2E",
+            "goal": "Ship workstream checkpointing and ~10K-token pinned budget enforcement.",
+            "current_state": "MCP tools, schemas, RBAC, and unit tests are green.",
+            "touched_files": ["crates/bridge-mcp/src/tools/memory_checkpoint.rs"],
+            "next_steps": ["Run full workspace clippy and E2E gate"]
+        }),
+    )
+    .await
+    .unwrap();
+    assert!(!is_err, "checkpoint compact failed: {compacted}");
+    assert_eq!(compacted["status"], "compacted");
+    assert_eq!(compacted["memory"]["id"], v1_id);
+    assert_eq!(compacted["memory"]["slug"], "checkpoint-arch-context-hooks");
+    assert_eq!(compacted["memory"]["meta"]["milestone_id"], "ms-m3");
+    assert_eq!(compacted["memory"]["meta"]["item_id"], "item-42");
+    let compacted_triggers: Vec<String> =
+        serde_json::from_value(compacted["memory"]["triggers"].clone()).unwrap();
+    assert!(
+        compacted_triggers
+            .iter()
+            .any(|t| t == "crates/bridge-mcp/src/tools/memory_checkpoint.rs")
+    );
+    assert!(compacted_triggers.iter().any(|t| t == "milestone:ms-m3"));
+
+    // 3. Supersede v1 -> v2: creates suffixed revision, auto-demotes v1 to Hidden, notifies hooks for both!
+    hooks.mutated_calls.lock().unwrap().clear();
+    let (is_err, v2) = call_tool(
+        &client,
+        &base,
+        "bridge_memory_checkpoint",
+        json!({
+            "project": "alpha",
+            "workstream": "arch-context-hooks",
+            "mode": "supersede",
+            "title": "Context Hooks M3 Revision 2",
+            "goal": "Ship M3 checkpointing cleanly.",
+            "current_state": "Revision 2 cut after architecture review.",
+            "touched_files": ["crates/bridge-mcp/src/tools/memory_helpers.rs"]
+        }),
+    )
+    .await
+    .unwrap();
+    assert!(!is_err, "checkpoint supersede v2 failed: {v2}");
+    assert_eq!(v2["status"], "superseded");
+    assert_eq!(v2["mode"], "supersede");
+    assert_eq!(v2["superseded_id"], v1_id);
+    let v2_id = v2["memory"]["id"].as_str().unwrap().to_string();
+    assert_ne!(v2_id, v1_id);
+    assert_eq!(v2["memory"]["slug"], "checkpoint-arch-context-hooks-2");
+    assert_eq!(v2["memory"]["meta"]["checkpoint_mode"], "supersede");
+    assert_eq!(v2["memory"]["meta"]["milestone_id"], "ms-m3");
+
+    let v1_after = store.get_memory(&v1_id).await.unwrap().unwrap();
+    assert_eq!(v1_after.recall, MemoryRecallMode::Hidden);
+
+    let mutations = hooks.mutated_calls.lock().unwrap().clone();
+    assert!(mutations.iter().any(|(_, id, del)| id == &v2_id && !del));
+    assert!(mutations.iter().any(|(_, id, del)| id == &v1_id && !del));
+
+    // 4. Supersede AGAIN (v2 -> v3): must supersede active v2 (not already-hidden v1), then compact v3 in place!
+    let (is_err, v3) = call_tool(
+        &client,
+        &base,
+        "bridge_memory_checkpoint",
+        json!({
+            "project": "alpha",
+            "workstream": "arch-context-hooks",
+            "mode": "supersede",
+            "title": "Context Hooks M3 Revision 3",
+            "body": "## Goal\nRevision 3.\n\n## Touched Files\n- crates/bridge-mcp/src/access.rs"
+        }),
+    )
+    .await
+    .unwrap();
+    assert!(!is_err, "checkpoint supersede v3 failed: {v3}");
+    assert_eq!(v3["status"], "superseded");
+    assert_eq!(v3["superseded_id"], v2_id);
+    let v3_id = v3["memory"]["id"].as_str().unwrap().to_string();
+    assert_eq!(v3["memory"]["slug"], "checkpoint-arch-context-hooks-3");
+    assert_eq!(
+        store.get_memory(&v2_id).await.unwrap().unwrap().recall,
+        MemoryRecallMode::Hidden
+    );
+    let v3_triggers: Vec<String> =
+        serde_json::from_value(v3["memory"]["triggers"].clone()).unwrap();
+    assert!(
+        v3_triggers
+            .iter()
+            .any(|t| t == "crates/bridge-mcp/src/access.rs"),
+        "raw body Touched Files should feed triggers: {v3_triggers:?}"
+    );
+
+    let (is_err, v3_compacted) = call_tool(
+        &client,
+        &base,
+        "bridge_memory_checkpoint",
+        json!({
+            "project": "alpha",
+            "workstream": "arch-context-hooks",
+            "mode": "compact",
+            "title": "Context Hooks M3 Revision 3 Compacted",
+            "current_state": "Compacted living v3 in place."
+        }),
+    )
+    .await
+    .unwrap();
+    assert!(!is_err, "compact after supersede failed: {v3_compacted}");
+    assert_eq!(v3_compacted["status"], "compacted");
+    assert_eq!(v3_compacted["memory"]["id"], v3_id);
+    assert_eq!(
+        store.get_memory(&v1_id).await.unwrap().unwrap().recall,
+        MemoryRecallMode::Hidden
+    );
+
+    // 5. Playbook structured sections + indexed recall_mode + secret scrubbing.
+    let secret = "brg_0123456789abcdef0123456789abcdef0123456789abcdef";
+    let (is_err, pb) = call_tool(
+        &client,
+        &base,
+        "bridge_memory_checkpoint",
+        json!({
+            "project": "alpha",
+            "workstream": "sqlite-wal-busy",
+            "kind": "playbook",
+            "recall_mode": "indexed",
+            "title": format!("SQLite WAL Lock Recovery {secret}"),
+            "symptom": format!("SQLITE_BUSY during burst writes with bearer {secret}"),
+            "root_cause": "Long read transaction held snapshot lock across write checkpoint.",
+            "diagnostic_steps": ["Check busy_timeout PRAGMA", "Inspect active WAL frames"],
+            "fix_pattern": "Use BEGIN IMMEDIATE for mutating transactions and keep read scopes short.",
+            "regression_tests": ["cargo test -p bridge-store memories_tests"],
+            "touched_files": ["crates/bridge-store/src/memories.rs"],
+            "extra_triggers": ["SQLITE_BUSY", format!("leak-{secret}")]
+        }),
+    )
+    .await
+    .unwrap();
+    assert!(!is_err, "playbook create failed: {pb}");
+    assert_eq!(pb["status"], "created");
+    assert_eq!(pb["memory"]["slug"], "playbook-sqlite-wal-busy");
+    assert_eq!(pb["memory"]["kind"], "playbook");
+    assert_eq!(pb["memory"]["recall"], "indexed");
+    assert!(
+        !pb.to_string().contains(secret),
+        "secret leaked in playbook"
+    );
+
+    let parsed_pb = parse_playbook_sections(pb["memory"]["body"].as_str().unwrap());
+    assert!(parsed_pb.symptom.contains("SQLITE_BUSY"));
+    assert!(parsed_pb.root_cause.contains("snapshot lock"));
+    assert_eq!(parsed_pb.diagnostic_steps.len(), 2);
+    assert!(parsed_pb.fix_pattern.contains("BEGIN IMMEDIATE"));
+    assert_eq!(parsed_pb.regression_tests.len(), 1);
+
+    let pb_triggers: Vec<String> =
+        serde_json::from_value(pb["memory"]["triggers"].clone()).unwrap();
+    assert!(pb_triggers.iter().any(|t| t == "SQLITE_BUSY"));
+    assert!(pb_triggers.iter().any(|t| t == "playbook-sqlite-wal-busy"));
+    assert!(
+        pb_triggers
+            .iter()
+            .any(|t| t == "crates/bridge-store/src/memories.rs")
+    );
+
+    // 6. Validation errors: bad kind, bad mode, disallowed recall_mode ('pinned' / 'hidden'), empty body.
+    for (label, args) in [
+        (
+            "invalid kind",
+            json!({ "project": "alpha", "workstream": "w1", "title": "T", "kind": "decision", "body": "B" }),
+        ),
+        (
+            "invalid mode",
+            json!({ "project": "alpha", "workstream": "w1", "title": "T", "mode": "overwrite", "body": "B" }),
+        ),
+        (
+            "disallowed pinned recall_mode",
+            json!({ "project": "alpha", "workstream": "w1", "title": "T", "recall_mode": "pinned", "body": "B" }),
+        ),
+        (
+            "disallowed hidden recall_mode",
+            json!({ "project": "alpha", "workstream": "w1", "title": "T", "recall_mode": "hidden", "body": "B" }),
+        ),
+        (
+            "missing body and structured sections",
+            json!({ "project": "alpha", "workstream": "w1", "title": "T" }),
+        ),
+    ] {
+        let (is_err, err) = call_tool(&client, &base, "bridge_memory_checkpoint", args)
+            .await
+            .unwrap();
+        assert!(is_err, "{label} must fail: {err}");
+        assert_eq!(err["code"], "invalid_input", "{label}: {err}");
+    }
+}
+
+#[tokio::test]
+async fn checkpoint_rbac_viewer_contributor_cross_author_read_review_and_untrusted_trigger() {
+    let store = sqlite_store_with_projects(&["alpha", "beta"]).await;
+    let state = Arc::new(McpState::new(Arc::clone(&store) as Arc<dyn BridgeStore>));
+
+    let alpha_ms = store
+        .create_milestone(CreateMilestone {
+            project_slug: "alpha".to_string(),
+            title: "Alpha M3".to_string(),
+            description: String::new(),
+            status: None,
+            target_date: None,
+            sort_order: None,
+            auto_drive: false,
+            created_by: "hub-owner".to_string(),
+        })
+        .await
+        .unwrap();
+    let beta_ms = store
+        .create_milestone(CreateMilestone {
+            project_slug: "beta".to_string(),
+            title: "Beta M1".to_string(),
+            description: String::new(),
+            status: None,
+            target_date: None,
+            sort_order: None,
+            auto_drive: false,
+            created_by: "hub-owner".to_string(),
+        })
+        .await
+        .unwrap();
+
+    // Seed an owner-authored living checkpoint on alpha.
+    let owner_cp = store
+        .create_memory(CreateProjectMemory {
+            project_slug: "alpha".to_string(),
+            slug: Some("checkpoint-owner-arc".to_string()),
+            title: "Owner Architecture Arc".to_string(),
+            body: "## Goal\nOwner workstream.".to_string(),
+            recall: MemoryRecallMode::Ambient,
+            kind: "checkpoint".to_string(),
+            author_id: "hub-owner".to_string(),
+            meta: BTreeMap::from([("workstream".to_string(), json!("owner-arc"))]),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+
+    let client = reqwest::Client::new();
+
+    // 1. Invited Viewer is refused.
+    let viewer_caller = make_caller("viewer-sam", AgentRole::Agent).with_member(MemberScope {
+        member_id: "mem-viewer".to_string(),
+        display_name: "Sam Viewer".to_string(),
+        roles: BTreeMap::from([("alpha".to_string(), MemberRole::Viewer)]),
+    });
+    let (v_addr, _vh) = spawn_mcp_server(Arc::clone(&state), Some(viewer_caller))
+        .await
+        .unwrap();
+    let (is_err, v_res) = call_tool(
+        &client,
+        &format!("http://{v_addr}"),
+        "bridge_memory_checkpoint",
+        json!({ "project": "alpha", "workstream": "viewer-ws", "title": "Nope", "body": "Denied" }),
+    )
+    .await
+    .unwrap();
+    assert!(is_err);
+    assert_eq!(v_res["code"], "forbidden");
+
+    // 2. Invited Contributor: cannot compact/supersede owner's checkpoint or link beta milestone,
+    //    CAN create & compact/supersede own checkpoint with alpha milestone.
+    let contrib_caller = make_caller("contrib-alex", AgentRole::Agent).with_member(MemberScope {
+        member_id: "mem-contrib".to_string(),
+        display_name: "Alex Contributor".to_string(),
+        roles: BTreeMap::from([("alpha".to_string(), MemberRole::Contributor)]),
+    });
+    let (c_addr, _ch) = spawn_mcp_server(Arc::clone(&state), Some(contrib_caller))
+        .await
+        .unwrap();
+    let c_base = format!("http://{c_addr}");
+
+    for mode in ["compact", "supersede"] {
+        let (is_err, deny_cross) = call_tool(
+            &client,
+            &c_base,
+            "bridge_memory_checkpoint",
+            json!({
+                "project": "alpha",
+                "workstream": "owner-arc",
+                "mode": mode,
+                "title": "Hijacked Owner Checkpoint",
+                "body": "Attempted cross-author overwrite"
+            }),
+        )
+        .await
+        .unwrap();
+        assert!(
+            is_err,
+            "contributor must not {mode} owner's checkpoint: {deny_cross}"
+        );
+        assert_eq!(deny_cross["code"], "forbidden");
+    }
+    assert_eq!(
+        store
+            .get_memory(&owner_cp.id)
+            .await
+            .unwrap()
+            .unwrap()
+            .recall,
+        MemoryRecallMode::Ambient
+    );
+
+    // Cross-project milestone reference blocked by member scope.
+    let (is_err, deny_ms) = call_tool(
+        &client,
+        &c_base,
+        "bridge_memory_checkpoint",
+        json!({
+            "project": "alpha",
+            "workstream": "contrib-own",
+            "title": "Cross-Project Milestone Probe",
+            "milestone_id": beta_ms.id,
+            "body": "Should be denied"
+        }),
+    )
+    .await
+    .unwrap();
+    assert!(is_err);
+    assert_eq!(deny_ms["code"], "forbidden");
+
+    // Own checkpoint with same-project milestone succeeds for both compact and supersede.
+    let (is_err, own_cp) = call_tool(
+        &client,
+        &c_base,
+        "bridge_memory_checkpoint",
+        json!({
+            "project": "alpha",
+            "workstream": "contrib-own",
+            "title": "Contributor Feature Workstream",
+            "milestone_id": alpha_ms.id,
+            "goal": "Implement contributor feature cleanly."
+        }),
+    )
+    .await
+    .unwrap();
+    assert!(!is_err, "contributor own checkpoint failed: {own_cp}");
+    assert_eq!(own_cp["status"], "created");
+    let own_cp_id = own_cp["memory"]["id"].as_str().unwrap().to_string();
+
+    let (is_err, own_sup) = call_tool(
+        &client,
+        &c_base,
+        "bridge_memory_checkpoint",
+        json!({
+            "project": "alpha",
+            "workstream": "contrib-own",
+            "mode": "supersede",
+            "title": "Contributor Feature Revision 2",
+            "current_state": "Superseded own checkpoint cleanly."
+        }),
+    )
+    .await
+    .unwrap();
+    assert!(!is_err, "contributor own supersede failed: {own_sup}");
+    assert_eq!(own_sup["status"], "superseded");
+    assert_eq!(
+        store.get_memory(&own_cp_id).await.unwrap().unwrap().recall,
+        MemoryRecallMode::Hidden
+    );
+
+    // 3. Dispatched sessions: ReadReviewReply refused, Discord WorktreeEdit refused,
+    //    Web Admin WorktreeEdit succeeds & infers project from run_id!
+    let web_run_id = seed_run(
+        &store,
+        "alpha",
+        "neon-mac",
+        "channel:general",
+        MessageSource::Web,
+        "hub-owner",
+        Some(AgentRole::Admin),
+    )
+    .await;
+    let discord_run_id = seed_run(
+        &store,
+        "alpha",
+        "neon-mac",
+        "channel:alerts",
+        MessageSource::Discord,
+        "discord-user",
+        None,
+    )
+    .await;
+    let (d_addr, _dh) = spawn_mcp_server(
+        Arc::clone(&state),
+        Some(make_caller("neon-mac", AgentRole::Agent)),
+    )
+    .await
+    .unwrap();
+    let d_base = format!("http://{d_addr}");
+
+    let rrr_client = dispatched_client("read_review_reply", Some(&web_run_id));
+    let (is_err, deny_rrr) = call_tool(
+        &rrr_client,
+        &d_base,
+        "bridge_memory_checkpoint",
+        json!({ "project": "alpha", "workstream": "rrr", "title": "Denied", "body": "ReadReviewReply" }),
+    )
+    .await
+    .unwrap();
+    assert!(is_err);
+    assert_eq!(deny_rrr["code"], "forbidden");
+
+    let discord_client = dispatched_client("worktree_edit", Some(&discord_run_id));
+    let (is_err, deny_discord) = call_tool(
+        &discord_client,
+        &d_base,
+        "bridge_memory_checkpoint",
+        json!({ "project": "alpha", "workstream": "disc", "title": "Denied", "body": "Untrusted trigger" }),
+    )
+    .await
+    .unwrap();
+    assert!(is_err);
+    assert_eq!(deny_discord["code"], "forbidden");
+
+    let web_client = dispatched_client("worktree_edit", Some(&web_run_id));
+    let (is_err, ok_dispatched) = call_tool(
+        &web_client,
+        &d_base,
+        "bridge_memory_checkpoint",
+        json!({
+            "workstream": "dispatched-m3",
+            "title": "Dispatched WorktreeEdit Checkpoint",
+            "goal": "Verify inferred project slug on trusted WorktreeEdit run."
+        }),
+    )
+    .await
+    .unwrap();
+    assert!(
+        !is_err,
+        "trusted WorktreeEdit checkpoint failed: {ok_dispatched}"
+    );
+    assert_eq!(ok_dispatched["memory"]["project_slug"], "alpha");
+    assert_eq!(ok_dispatched["memory"]["slug"], "checkpoint-dispatched-m3");
+}
+
+#[tokio::test]
+async fn strict_pinned_budget_enforcement_remember_update_merge_and_card_dedup() {
+    let store = sqlite_store_with_projects(&["alpha"]).await;
+    let hooks = Arc::new(MemoryTestHooks::default());
+    let state = Arc::new(McpState::with_hooks(
+        Arc::clone(&store) as Arc<dyn BridgeStore>,
+        Arc::clone(&hooks) as Arc<dyn BridgeHooks>,
+    ));
+
+    // Verify default ~10K-token pinned budget settings first.
+    let defaults = store.get_memory_settings("alpha").await.unwrap();
+    assert_eq!(defaults.pinned_char_budget, DEFAULT_PINNED_CHAR_BUDGET);
+    assert_eq!(defaults.pinned_token_budget(), DEFAULT_PINNED_TOKEN_BUDGET);
+
+    // Lower pinned_char_budget to 500 chars (~125 tokens) for deterministic overflow testing.
+    store
+        .upsert_memory_settings(
+            "alpha",
+            UpdateProjectMemorySettings {
+                pinned_char_budget: Some(500),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+
+    let (addr, _handle) = spawn_mcp_server(
+        Arc::clone(&state),
+        Some(make_caller("hub-owner", AgentRole::Admin)),
+    )
+    .await
+    .unwrap();
+    let client = reqwest::Client::new();
+    let base = format!("http://{addr}");
+
+    // 1. First pinned memory (~260 chars) fits under 500 chars.
+    let (is_err, p1) = call_tool(
+        &client,
+        &base,
+        "bridge_memory_remember",
+        json!({
+            "project": "alpha",
+            "title": "Pinned Rule One",
+            "body": "A".repeat(220),
+            "recall_mode": "pinned",
+            "priority": 40
+        }),
+    )
+    .await
+    .unwrap();
+    assert!(!is_err, "first pinned memory should fit: {p1}");
+    assert_eq!(p1["status"], "created");
+    assert_eq!(p1["memory"]["recall"], "pinned");
+    let p1_id = p1["memory"]["id"].as_str().unwrap().to_string();
+
+    // 2. Second pinned memory (~330 chars) overflows 500-char budget via bridge_memory_remember:
+    //    staged as Hidden + NeedsReview + pinned_budget_blocked=true + ONE Decision Card!
+    hooks.mutated_calls.lock().unwrap().clear();
+    let (is_err, p2_staged) = call_tool(
+        &client,
+        &base,
+        "bridge_memory_remember",
+        json!({
+            "project": "alpha",
+            "title": "Pinned Rule Two Overflow",
+            "body": "B".repeat(290),
+            "recall_mode": "pinned",
+            "priority": 90
+        }),
+    )
+    .await
+    .unwrap();
+    assert!(
+        !is_err,
+        "overflow remember should stage cleanly: {p2_staged}"
+    );
+    assert_eq!(p2_staged["status"], "staged_for_budget_decision");
+    let p2_id = p2_staged["memory"]["id"].as_str().unwrap().to_string();
+    let p2_approval_id = p2_staged["approval_id"].as_str().unwrap().to_string();
+    assert_eq!(p2_staged["memory"]["recall"], "hidden");
+    assert_eq!(p2_staged["memory"]["confidence"], "needs_review");
+    assert_eq!(
+        p2_staged["memory"]["meta"]["requested_recall_mode"],
+        "pinned"
+    );
+    assert_eq!(p2_staged["memory"]["meta"]["pinned_budget_blocked"], true);
+    assert_eq!(
+        p2_staged["memory"]["meta"]["pinned_budget_approval_id"],
+        p2_approval_id
+    );
+    assert_eq!(p2_staged["budget"]["exceeds_budget"], true);
+    assert_eq!(p2_staged["budget"]["budget_chars"], 500);
+    assert_eq!(
+        p2_staged["budget"]["recommended_eviction_ids"],
+        json!([p1_id])
+    );
+    assert!(
+        p2_staged["note"]
+            .as_str()
+            .unwrap()
+            .contains("Pinned memory budget (~10K tokens) exceeded")
+    );
+    assert!(
+        hooks
+            .mutated_calls
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|(_, id, del)| id == &p2_id && !del)
+    );
+
+    let pending_cards = store
+        .list_approvals_with_kind(
+            ApprovalFilter {
+                project_slug: Some("alpha".to_string()),
+                state: Some(ApprovalState::Pending),
+                ..Default::default()
+            },
+            Some(ApprovalKind::Decision),
+        )
+        .await
+        .unwrap();
+    assert_eq!(pending_cards.len(), 1);
+    assert_eq!(pending_cards[0].id, p2_approval_id);
+    assert_eq!(
+        pending_cards[0].action_kind,
+        PINNED_BUDGET_DECISION_ACTION_KIND
+    );
+    assert_eq!(
+        pending_cards[0].target,
+        build_pinned_budget_decision_target("alpha", &p2_id)
+    );
+
+    // 3. Retrying promotion of P2 via bridge_memory_update while card is pending MUST deduplicate
+    //    (reusing the exact same approval_id without creating a second Decision Card)!
+    let (is_err, p2_retry) = call_tool(
+        &client,
+        &base,
+        "bridge_memory_update",
+        json!({
+            "project": "alpha",
+            "id": p2_id,
+            "recall_mode": "pinned"
+        }),
+    )
+    .await
+    .unwrap();
+    assert!(!is_err, "retry promote should stage cleanly: {p2_retry}");
+    assert_eq!(p2_retry["status"], "staged_for_budget_decision");
+    assert_eq!(p2_retry["approval_id"], p2_approval_id);
+    assert_eq!(
+        p2_retry["memory"]["meta"]["pinned_budget_approval_id"],
+        p2_approval_id
+    );
+    let pending_after_retry = store
+        .list_approvals_with_kind(
+            ApprovalFilter {
+                project_slug: Some("alpha".to_string()),
+                state: Some(ApprovalState::Pending),
+                ..Default::default()
+            },
+            Some(ApprovalKind::Decision),
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        pending_after_retry.len(),
+        1,
+        "decision card must be deduplicated"
+    );
+
+    // 4. Promoting an existing Ambient memory via bridge_memory_update overflows -> stages & creates card!
+    let (is_err, amb) = call_tool(
+        &client,
+        &base,
+        "bridge_memory_remember",
+        json!({
+            "project": "alpha",
+            "title": "Ambient Candidate To Pin",
+            "body": "C".repeat(280),
+            "recall_mode": "ambient"
+        }),
+    )
+    .await
+    .unwrap();
+    assert!(!is_err);
+    let amb_id = amb["memory"]["id"].as_str().unwrap().to_string();
+
+    let (is_err, amb_promo) = call_tool(
+        &client,
+        &base,
+        "bridge_memory_update",
+        json!({
+            "project": "alpha",
+            "id": amb_id,
+            "recall_mode": "pinned"
+        }),
+    )
+    .await
+    .unwrap();
+    assert!(!is_err, "ambient promote overflow failed: {amb_promo}");
+    assert_eq!(amb_promo["status"], "staged_for_budget_decision");
+    let amb_approval_id = amb_promo["approval_id"].as_str().unwrap().to_string();
+    assert_ne!(amb_approval_id, p2_approval_id);
+    assert_eq!(amb_promo["memory"]["recall"], "hidden");
+    assert_eq!(amb_promo["memory"]["confidence"], "needs_review");
+    assert_eq!(amb_promo["memory"]["meta"]["pinned_budget_blocked"], true);
+    assert_eq!(
+        amb_promo["memory"]["meta"]["pinned_budget_approval_id"],
+        amb_approval_id
+    );
+
+    // 5. Expanding an ALREADY pinned memory via merge=true so it overflows budget also stages!
+    let (is_err, p1_merge_overflow) = call_tool(
+        &client,
+        &base,
+        "bridge_memory_remember",
+        json!({
+            "project": "alpha",
+            "title": "Pinned Rule One Expanded",
+            "body": "D".repeat(520),
+            "merge": true,
+            "target_id": p1_id
+        }),
+    )
+    .await
+    .unwrap();
+    assert!(!is_err, "merge overflow failed: {p1_merge_overflow}");
+    assert_eq!(p1_merge_overflow["status"], "staged_for_budget_decision");
+    assert_eq!(p1_merge_overflow["merged_into"], p1_id);
+    assert_eq!(p1_merge_overflow["memory"]["recall"], "hidden");
+    assert_eq!(p1_merge_overflow["memory"]["confidence"], "needs_review");
+
+    // 6. Now that P1 is Hidden, P2 fits under the 500-char budget -> promoting P2 succeeds and
+    //    clears staged budget metadata!
+    let (is_err, p2_promoted) = call_tool(
+        &client,
+        &base,
+        "bridge_memory_update",
+        json!({
+            "project": "alpha",
+            "id": p2_id,
+            "recall_mode": "pinned"
+        }),
+    )
+    .await
+    .unwrap();
+    assert!(!is_err, "p2 promote after room freed failed: {p2_promoted}");
+    assert_eq!(p2_promoted["status"], "updated");
+    assert_eq!(p2_promoted["memory"]["recall"], "pinned");
+    assert_eq!(p2_promoted["memory"]["confidence"], "confirmed");
+    assert!(
+        p2_promoted["memory"]["meta"]
+            .get("requested_recall_mode")
+            .is_none()
+    );
+    assert!(
+        p2_promoted["memory"]["meta"]
+            .get("pinned_budget_blocked")
+            .is_none()
+    );
+    assert!(
+        p2_promoted["memory"]["meta"]
+            .get("pinned_budget_approval_id")
+            .is_none()
+    );
+    assert_eq!(
+        store
+            .get_approval(&p2_approval_id)
+            .await
+            .unwrap()
+            .unwrap()
+            .state,
+        ApprovalState::Cancelled,
+        "promoting a budget-blocked memory via bridge_memory_update must auto-cancel its pending Decision Card"
+    );
+
+    // 7. Autonomous agent with require_pin_approval=true stages for pin approval FIRST (not budget card);
+    //    when require_pin_approval=false, autonomous direct pin hits budget enforcement!
+    let (ag_addr, _agh) = spawn_mcp_server(
+        Arc::clone(&state),
+        Some(make_caller("dev-agent", AgentRole::Agent)),
+    )
+    .await
+    .unwrap();
+    let ag_base = format!("http://{ag_addr}");
+
+    let (is_err, ag_pin_stage) = call_tool(
+        &client,
+        &ag_base,
+        "bridge_memory_remember",
+        json!({
+            "project": "alpha",
+            "title": "Agent Proposed Large Pin",
+            "body": "E".repeat(300),
+            "recall_mode": "pinned"
+        }),
+    )
+    .await
+    .unwrap();
+    assert!(!is_err);
+    assert_eq!(ag_pin_stage["status"], "staged_for_pin_approval");
+    assert!(ag_pin_stage.get("approval_id").is_none());
+
+    store
+        .upsert_memory_settings(
+            "alpha",
+            UpdateProjectMemorySettings {
+                require_pin_approval: Some(false),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+
+    let (is_err, ag_budget_stage) = call_tool(
+        &client,
+        &ag_base,
+        "bridge_memory_remember",
+        json!({
+            "project": "alpha",
+            "title": "Agent Direct Pin Budget Overflow",
+            "body": "F".repeat(300),
+            "recall_mode": "pinned"
+        }),
+    )
+    .await
+    .unwrap();
+    assert!(!is_err);
+    assert_eq!(ag_budget_stage["status"], "staged_for_budget_decision");
+    assert!(ag_budget_stage["approval_id"].as_str().is_some());
+
+    // 8. Effective repo pinned memories returned by hooks count toward budget (and are non-evictable).
+    *hooks.effective_memories.lock().unwrap() = Some(vec![ProjectMemory {
+        id: "repo:alpha:fixed-rules".to_string(),
+        project_slug: "alpha".to_string(),
+        slug: "fixed-rules".to_string(),
+        title: "Repo Fixed Pinned Rules".to_string(),
+        body: "R".repeat(420),
+        recall: MemoryRecallMode::Pinned,
+        kind: "architecture".to_string(),
+        concepts: vec![],
+        triggers: vec![],
+        scope: MemoryScope::default(),
+        priority: 100,
+        source: MemorySource::Repo,
+        repo_path: Some(".bridge/memories/fixed-rules.md".to_string()),
+        author_id: "repo".to_string(),
+        confidence: MemoryConfidence::Confirmed,
+        links: vec![],
+        meta: BTreeMap::new(),
+        content_hash: "repo-hash".to_string(),
+        recall_count: 0,
+        last_recalled_at: None,
+        embedded: true,
+        created_at: "2026-12-30T00:00:00Z".to_string(),
+        updated_at: "2026-12-30T00:00:00Z".to_string(),
+    }]);
+
+    let (is_err, repo_budget_stage) = call_tool(
+        &client,
+        &base,
+        "bridge_memory_remember",
+        json!({
+            "project": "alpha",
+            "title": "Overflows Against Repo Pinned",
+            "body": "G".repeat(120),
+            "recall_mode": "pinned"
+        }),
+    )
+    .await
+    .unwrap();
+    assert!(!is_err);
+    assert_eq!(repo_budget_stage["status"], "staged_for_budget_decision");
+    assert_eq!(
+        repo_budget_stage["budget"]["existing_pinned"][0]["is_repo"],
+        true
+    );
+    assert_eq!(
+        repo_budget_stage["budget"]["recommended_eviction_ids"],
+        json!([])
+    );
+}
+
+#[tokio::test]
+#[allow(clippy::too_many_lines)]
+async fn audit_regressions_mcp_forged_approval_repo_override_shrinking_edits_autocancel_and_compact_fallback()
+ {
+    let store = sqlite_store_with_projects(&["alpha"]).await;
+    let hooks = Arc::new(MemoryTestHooks::default());
+    let state = Arc::new(McpState::with_hooks(
+        Arc::clone(&store) as Arc<dyn BridgeStore>,
+        Arc::clone(&hooks) as Arc<dyn BridgeHooks>,
+    ));
+
+    let (addr, _handle) = spawn_mcp_server(
+        Arc::clone(&state),
+        Some(make_caller("hub-owner", AgentRole::Admin)),
+    )
+    .await
+    .unwrap();
+    let client = reqwest::Client::new();
+    let base = format!("http://{addr}");
+
+    // 1. Finding #2: Forged `bridge_approval_request` with action_kind="memory_pinned_budget" -> Forbidden!
+    for kind in ["decision", "approval"] {
+        let (is_err, forged) = call_tool(
+            &client,
+            &base,
+            "bridge_approval_request",
+            json!({
+                "project": "alpha",
+                "kind": kind,
+                "action_kind": "memory_pinned_budget",
+                "title": "Forged budget card",
+                "target": "memory:alpha:any-id",
+            }),
+        )
+        .await
+        .unwrap();
+        assert!(is_err, "forged {kind} card must be rejected: {forged}");
+        assert_eq!(forged["code"], "forbidden");
+    }
+
+    // 2. Finding #4: Shrinking edits on over-budget active Pinned memories MUST succeed across
+    //    `bridge_memory_update`, `bridge_memory_remember(merge=true)`, and
+    //    `bridge_memory_checkpoint(mode="compact")`, while growing still stages!
+    let p1 = store
+        .create_memory(CreateProjectMemory {
+            project_slug: "alpha".to_string(),
+            slug: Some("overbudget-pin-1".to_string()),
+            title: "Overbudget Pin One".to_string(),
+            body: "A".repeat(320),
+            recall: MemoryRecallMode::Pinned,
+            kind: "workflow".to_string(),
+            author_id: "hub-owner".to_string(),
+            confidence: MemoryConfidence::Confirmed,
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    let p2 = store
+        .create_memory(CreateProjectMemory {
+            project_slug: "alpha".to_string(),
+            slug: Some("overbudget-pin-2".to_string()),
+            title: "Overbudget Pin Two".to_string(),
+            body: "B".repeat(320),
+            recall: MemoryRecallMode::Pinned,
+            kind: "workflow".to_string(),
+            author_id: "hub-owner".to_string(),
+            confidence: MemoryConfidence::Confirmed,
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    let p_cp = store
+        .create_memory(CreateProjectMemory {
+            project_slug: "alpha".to_string(),
+            slug: Some("checkpoint-pinned-ws".to_string()),
+            title: "Pinned Checkpoint".to_string(),
+            body: format!("## Current State\n{}", "C".repeat(260)),
+            recall: MemoryRecallMode::Pinned,
+            kind: "checkpoint".to_string(),
+            author_id: "hub-owner".to_string(),
+            confidence: MemoryConfidence::Confirmed,
+            meta: BTreeMap::from([("workstream".to_string(), json!("pinned-ws"))]),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+
+    // Lower budget to 500 chars so total (~1050 chars) is heavily over budget!
+    store
+        .upsert_memory_settings(
+            "alpha",
+            UpdateProjectMemorySettings {
+                pinned_char_budget: Some(500),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+
+    // Shrinking update on p1 succeeds directly while project is still > 500 chars!
+    let (is_err, shrink_upd) = call_tool(
+        &client,
+        &base,
+        "bridge_memory_update",
+        json!({
+            "project": "alpha",
+            "id": p1.id,
+            "body": "A".repeat(200),
+        }),
+    )
+    .await
+    .unwrap();
+    assert!(!is_err, "shrinking update failed: {shrink_upd}");
+    assert_eq!(shrink_upd["status"], "updated");
+    assert_eq!(shrink_upd["memory"]["recall"], "pinned");
+
+    // Shrinking merge on p2 succeeds directly while project is still > 500 chars!
+    let (is_err, shrink_merge) = call_tool(
+        &client,
+        &base,
+        "bridge_memory_remember",
+        json!({
+            "project": "alpha",
+            "title": "Overbudget Pin Two",
+            "body": "B".repeat(180),
+            "merge": true,
+            "target_id": p2.id,
+        }),
+    )
+    .await
+    .unwrap();
+    assert!(!is_err, "shrinking merge failed: {shrink_merge}");
+    assert_eq!(shrink_merge["status"], "merged");
+    assert_eq!(shrink_merge["memory"]["recall"], "pinned");
+
+    // Shrinking checkpoint compact on active Pinned checkpoint succeeds directly!
+    let (is_err, shrink_cp) = call_tool(
+        &client,
+        &base,
+        "bridge_memory_checkpoint",
+        json!({
+            "project": "alpha",
+            "workstream": "pinned-ws",
+            "mode": "compact",
+            "title": "Pinned Checkpoint",
+            "current_state": "Condensed active state.",
+        }),
+    )
+    .await
+    .unwrap();
+    assert!(!is_err, "shrinking checkpoint compact failed: {shrink_cp}");
+    assert_eq!(shrink_cp["status"], "compacted");
+    assert_eq!(shrink_cp["memory"]["id"], p_cp.id);
+    assert_eq!(shrink_cp["memory"]["recall"], "pinned");
+
+    // 3. Finding #1 (MCP): Overriding an ambient repo memory to Pinned past budget -> Conflict!
+    let repo_ambient = ProjectMemory {
+        id: "repo:alpha:ambient-repo-rule".to_string(),
+        project_slug: "alpha".to_string(),
+        slug: "ambient-repo-rule".to_string(),
+        title: "Ambient Repo Rule".to_string(),
+        body: "R".repeat(320),
+        recall: MemoryRecallMode::Ambient,
+        kind: "architecture".to_string(),
+        concepts: vec![],
+        triggers: vec![],
+        scope: MemoryScope::default(),
+        priority: 70,
+        source: MemorySource::Repo,
+        repo_path: Some(".bridge/memory/ambient-repo-rule.md".to_string()),
+        author_id: "repo".to_string(),
+        confidence: MemoryConfidence::Confirmed,
+        links: vec![],
+        meta: BTreeMap::new(),
+        content_hash: "repo-ambient-hash".to_string(),
+        recall_count: 0,
+        last_recalled_at: None,
+        embedded: true,
+        created_at: "2026-12-30T00:00:00Z".to_string(),
+        updated_at: "2026-12-30T00:00:00Z".to_string(),
+    };
+    *hooks.effective_memories.lock().unwrap() = Some(vec![
+        repo_ambient,
+        store.get_memory(&p1.id).await.unwrap().unwrap(),
+        store.get_memory(&p2.id).await.unwrap().unwrap(),
+    ]);
+    let (is_err, repo_conflict) = call_tool(
+        &client,
+        &base,
+        "bridge_memory_update",
+        json!({
+            "project": "alpha",
+            "id": "repo:alpha:ambient-repo-rule",
+            "recall_mode": "pinned",
+        }),
+    )
+    .await
+    .unwrap();
+    assert!(is_err, "repo pinned override overflow must fail");
+    assert_eq!(repo_conflict["code"], "conflict");
+    assert_eq!(
+        store
+            .list_repo_memory_overrides("alpha")
+            .await
+            .unwrap()
+            .len(),
+        0
+    );
+    *hooks.effective_memories.lock().unwrap() = None;
+
+    // 4. Finding #2 (MCP auto-cancel): merge, soft-forget, and hard-forget cancel pending cards!
+    let (is_err, staged_merge) = call_tool(
+        &client,
+        &base,
+        "bridge_memory_remember",
+        json!({
+            "project": "alpha",
+            "title": "Staged For Merge Cancel",
+            "body": "M".repeat(260),
+            "recall_mode": "pinned",
+        }),
+    )
+    .await
+    .unwrap();
+    assert!(!is_err);
+    assert_eq!(staged_merge["status"], "staged_for_budget_decision");
+    let sm_id = staged_merge["memory"]["id"].as_str().unwrap().to_string();
+    let sm_apr = staged_merge["approval_id"].as_str().unwrap().to_string();
+
+    let (is_err, merged_amb) = call_tool(
+        &client,
+        &base,
+        "bridge_memory_remember",
+        json!({
+            "project": "alpha",
+            "title": "Staged For Merge Cancel",
+            "body": "Now saved as ambient.",
+            "recall_mode": "ambient",
+            "merge": true,
+            "target_id": sm_id,
+        }),
+    )
+    .await
+    .unwrap();
+    assert!(!is_err, "merge to ambient failed: {merged_amb}");
+    assert_eq!(
+        store.get_approval(&sm_apr).await.unwrap().unwrap().state,
+        ApprovalState::Cancelled
+    );
+
+    // Soft-forget & hard-forget auto-cancel!
+    for (title, hard_delete) in [
+        ("Staged For Soft Forget", false),
+        ("Staged For Hard Forget", true),
+    ] {
+        let (is_err, st) = call_tool(
+            &client,
+            &base,
+            "bridge_memory_remember",
+            json!({
+                "project": "alpha",
+                "title": title,
+                "body": "F".repeat(260),
+                "recall_mode": "pinned",
+            }),
+        )
+        .await
+        .unwrap();
+        assert!(!is_err);
+        let mem_id = st["memory"]["id"].as_str().unwrap().to_string();
+        let apr_id = st["approval_id"].as_str().unwrap().to_string();
+
+        let (is_err, forgot) = call_tool(
+            &client,
+            &base,
+            "bridge_memory_forget",
+            json!({
+                "project": "alpha",
+                "id": mem_id,
+                "hard_delete": hard_delete,
+            }),
+        )
+        .await
+        .unwrap();
+        assert!(!is_err, "forget failed: {forgot}");
+        assert_eq!(
+            store.get_approval(&apr_id).await.unwrap().unwrap().state,
+            ApprovalState::Cancelled,
+            "bridge_memory_forget(hard_delete={hard_delete}) must auto-cancel pending budget card"
+        );
+    }
+
+    // 5. Finding #5: `bridge_memory_checkpoint(mode="compact")` slug fallback MUST NOT revive
+    //    a Hidden + NeedsReview staged memory or mutate a mismatched-kind memory!
+    let (is_err, staged_cp) = call_tool(
+        &client,
+        &base,
+        "bridge_memory_remember",
+        json!({
+            "project": "alpha",
+            "slug": "checkpoint-staged-ws",
+            "title": "Staged Budget Checkpoint",
+            "body": "S".repeat(260),
+            "kind": "checkpoint",
+            "recall_mode": "pinned",
+            "meta": { "workstream": "staged-ws" },
+        }),
+    )
+    .await
+    .unwrap();
+    assert!(!is_err);
+    assert_eq!(staged_cp["status"], "staged_for_budget_decision");
+    let staged_cp_id = staged_cp["memory"]["id"].as_str().unwrap().to_string();
+    let staged_cp_apr = staged_cp["approval_id"].as_str().unwrap().to_string();
+
+    let (is_err, fresh_cp) = call_tool(
+        &client,
+        &base,
+        "bridge_memory_checkpoint",
+        json!({
+            "project": "alpha",
+            "workstream": "staged-ws",
+            "mode": "compact",
+            "title": "Fresh Active Checkpoint",
+            "current_state": "Clean active snapshot without reviving staged memory.",
+        }),
+    )
+    .await
+    .unwrap();
+    assert!(!is_err, "compact with staged slug failed: {fresh_cp}");
+    assert_eq!(fresh_cp["status"], "created");
+    assert_ne!(fresh_cp["memory"]["id"], staged_cp_id);
+    assert_eq!(fresh_cp["memory"]["slug"], "checkpoint-staged-ws-2");
+    assert!(
+        fresh_cp["memory"]["meta"]
+            .get("pinned_budget_blocked")
+            .is_none()
+    );
+    assert!(
+        fresh_cp["memory"]["meta"]
+            .get("pinned_budget_approval_id")
+            .is_none()
+    );
+    let staged_after = store.get_memory(&staged_cp_id).await.unwrap().unwrap();
+    assert_eq!(staged_after.recall, MemoryRecallMode::Hidden);
+    assert_eq!(staged_after.confidence, MemoryConfidence::NeedsReview);
+    assert_eq!(
+        store
+            .get_approval(&staged_cp_apr)
+            .await
+            .unwrap()
+            .unwrap()
+            .state,
+        ApprovalState::Pending
+    );
+
+    // Mismatched kind at `checkpoint-mismatch-ws`: must NOT mutate the Hidden decision!
+    let hidden_decision = store
+        .create_memory(CreateProjectMemory {
+            project_slug: "alpha".to_string(),
+            slug: Some("checkpoint-mismatch-ws".to_string()),
+            title: "Hidden Decision With Checkpoint Prefix".to_string(),
+            body: "Not a checkpoint.".to_string(),
+            recall: MemoryRecallMode::Hidden,
+            kind: "decision".to_string(),
+            author_id: "hub-owner".to_string(),
+            confidence: MemoryConfidence::Confirmed,
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+
+    let (is_err, fresh_mismatch) = call_tool(
+        &client,
+        &base,
+        "bridge_memory_checkpoint",
+        json!({
+            "project": "alpha",
+            "workstream": "mismatch-ws",
+            "mode": "compact",
+            "title": "Real Checkpoint",
+            "current_state": "Does not clobber hidden decision.",
+        }),
+    )
+    .await
+    .unwrap();
+    assert!(
+        !is_err,
+        "compact with mismatched kind failed: {fresh_mismatch}"
+    );
+    assert_eq!(fresh_mismatch["status"], "created");
+    assert_ne!(fresh_mismatch["memory"]["id"], hidden_decision.id);
+    assert_eq!(fresh_mismatch["memory"]["slug"], "checkpoint-mismatch-ws-2");
+    let dec_after = store
+        .get_memory(&hidden_decision.id)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(dec_after.kind, "decision");
+    assert_eq!(dec_after.recall, MemoryRecallMode::Hidden);
 }

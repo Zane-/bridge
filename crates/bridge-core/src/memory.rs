@@ -10,6 +10,7 @@
 //!   and fetched on demand.
 //! - [`MemoryRecallMode::Hidden`]: archived or superseded; excluded from recall and index prompts.
 
+mod checkpoint;
 mod prompt;
 mod yaml;
 
@@ -28,6 +29,13 @@ use crate::error::{BridgeError, BridgeResult};
 use crate::masking::redact_secrets;
 use crate::skill::SkillMode;
 
+pub use checkpoint::{
+    CheckpointSections, PinnedBudgetCheck, PinnedBudgetEntry, PlaybookSections,
+    build_checkpoint_triggers, build_pinned_budget_decision_request,
+    build_pinned_budget_decision_target, evaluate_pinned_budget, format_checkpoint_body,
+    format_playbook_body, normalize_checkpoint_slug, normalize_playbook_slug,
+    parse_checkpoint_sections, parse_pinned_budget_decision_target, parse_playbook_sections,
+};
 pub use prompt::{
     FormattedMemoryPrompt, MemoryPromptInput, compute_pinned_revision, format_memory_prompt_section,
 };
@@ -62,7 +70,7 @@ pub const MAX_MEMORY_PRIORITY: u8 = 100;
 /// Default kind used when omitted in inputs or frontmatter.
 pub const DEFAULT_MEMORY_KIND: &str = "decision";
 /// Built-in canonical memory kinds.
-pub const BUILTIN_MEMORY_KINDS: [&str; 7] = [
+pub const BUILTIN_MEMORY_KINDS: [&str; 9] = [
     "preference",
     "decision",
     "architecture",
@@ -70,14 +78,41 @@ pub const BUILTIN_MEMORY_KINDS: [&str; 7] = [
     "gotcha",
     "glossary",
     "person",
+    "checkpoint",
+    "playbook",
 ];
 
-/// Default character budget for `[PINNED MEMORIES]`.
-pub const DEFAULT_PINNED_CHAR_BUDGET: usize = 4_000;
+/// Approximate characters per estimated LLM token used across memory budgets and meters.
+pub const CHARS_PER_ESTIMATED_TOKEN: usize = 4;
+/// Default estimated token budget for `[PINNED MEMORIES]` (`~10,000` tokens).
+pub const DEFAULT_PINNED_TOKEN_BUDGET: usize = 10_000;
+/// Default character budget for `[PINNED MEMORIES]` (`~10,000` estimated tokens).
+pub const DEFAULT_PINNED_CHAR_BUDGET: usize = 40_000;
 /// Minimum allowed `pinned_char_budget`.
 pub const MIN_PINNED_CHAR_BUDGET: usize = 500;
-/// Maximum allowed `pinned_char_budget`.
-pub const MAX_PINNED_CHAR_BUDGET: usize = 12_000;
+/// Maximum allowed `pinned_char_budget` (`~15,000` estimated tokens).
+pub const MAX_PINNED_CHAR_BUDGET: usize = 60_000;
+
+/// Default maximum number of memories auto-captured per completed agent turn.
+pub const DEFAULT_AUTO_CAPTURE_MAX_PER_TURN: u8 = 2;
+/// Minimum allowed `auto_capture_max_per_turn`.
+pub const MIN_AUTO_CAPTURE_MAX_PER_TURN: u8 = 1;
+/// Maximum allowed `auto_capture_max_per_turn`.
+pub const MAX_AUTO_CAPTURE_MAX_PER_TURN: u8 = 5;
+
+/// `action_kind` for pinned memory budget overflow decision cards.
+pub const PINNED_BUDGET_DECISION_ACTION_KIND: &str = "memory_pinned_budget";
+/// Decision card option: evict lowest-priority pinned memories to Ambient and pin the candidate.
+pub const PINNED_BUDGET_OPT_EVICT: &str = "Evict lowest-priority pinned & pin this";
+/// Decision card option: compact existing pinned memories to fit under the budget.
+pub const PINNED_BUDGET_OPT_COMPACT: &str = "Compact pinned memories to fit";
+/// Decision card option: keep the proposed memory as Ambient instead of Pinned.
+pub const PINNED_BUDGET_OPT_KEEP_AMBIENT: &str = "Keep as Ambient instead";
+/// Decision card option: discard the proposed pinned memory.
+pub const PINNED_BUDGET_OPT_DISCARD: &str = "Discard proposed memory";
+
+/// Fixed per-item Markdown framing chars in `[PINNED MEMORIES]` (`### <title> [<kind> · slug:<slug>]\n<body>\n\n`).
+const PINNED_ITEM_FRAMING_CHARS: usize = 26;
 
 /// Default character budget for `[RECALLED MEMORIES]`.
 pub const DEFAULT_AMBIENT_CHAR_BUDGET: usize = 4_000;
@@ -270,6 +305,88 @@ impl FromStr for MemoryConfidence {
     }
 }
 
+/// Per-project policy controlling automatic post-turn memory capture (`ambient` tier).
+///
+/// `pinned` memories are governed independently by `require_pin_approval` and are never
+/// auto-pinned without explicit human approval.
+#[derive(
+    Debug, Clone, Copy, Default, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize,
+)]
+#[serde(rename_all = "snake_case")]
+pub enum MemoryAutoCapturePolicy {
+    /// Agents may auto-capture `ambient` memories at their discretion within per-turn caps.
+    #[default]
+    AgentDiscretion,
+    /// Auto-captured `ambient` memories are staged as `needs_review` for human approval.
+    RequireApproval,
+    /// Automatic post-turn memory capture is disabled for this project.
+    Disabled,
+}
+
+impl MemoryAutoCapturePolicy {
+    /// All auto-capture policies in canonical display order.
+    pub const ALL: [Self; 3] = [Self::AgentDiscretion, Self::RequireApproval, Self::Disabled];
+
+    /// Canonical `snake_case` identifier.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::AgentDiscretion => "agent_discretion",
+            Self::RequireApproval => "require_approval",
+            Self::Disabled => "disabled",
+        }
+    }
+}
+
+impl fmt::Display for MemoryAutoCapturePolicy {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+impl FromStr for MemoryAutoCapturePolicy {
+    type Err = BridgeError;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "agent_discretion" | "agent-discretion" => Ok(Self::AgentDiscretion),
+            "require_approval" | "require-approval" => Ok(Self::RequireApproval),
+            "disabled" => Ok(Self::Disabled),
+            other => Err(BridgeError::InvalidInput(format!(
+                "invalid memory auto_capture_policy '{other}' (expected agent_discretion, require_approval, or disabled)"
+            ))),
+        }
+    }
+}
+
+/// Estimates LLM token count from character length (`ceil(chars / 4)`).
+#[must_use]
+pub const fn estimate_tokens(chars: usize) -> usize {
+    chars.div_ceil(CHARS_PER_ESTIMATED_TOKEN)
+}
+
+/// Estimates the rendered character footprint of a single memory inside `[PINNED MEMORIES]`,
+/// consistent with [`format_memory_prompt_section`].
+#[must_use]
+pub fn estimate_memory_pinned_chars(title: &str, body: &str) -> usize {
+    let title_chars = title.trim().chars().count();
+    let body_chars = body.trim().chars().count();
+    if title_chars == 0 && body_chars == 0 {
+        return 0;
+    }
+    let estimated_slug_chars = title_chars.min(MAX_MEMORY_SLUG_CHARS);
+    PINNED_ITEM_FRAMING_CHARS
+        .saturating_add(title_chars)
+        .saturating_add(estimated_slug_chars)
+        .saturating_add(body_chars)
+}
+
+/// Estimates the rendered token footprint of a single memory inside `[PINNED MEMORIES]`.
+#[must_use]
+pub fn estimate_memory_pinned_tokens(title: &str, body: &str) -> usize {
+    estimate_tokens(estimate_memory_pinned_chars(title, body))
+}
+
 /// Directed relationship between two memories or between a memory and external evidence.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -394,7 +511,7 @@ pub struct ProjectMemory {
     pub body: String,
     /// Recall tier (`pinned`, `ambient`, `indexed`, `hidden`).
     pub recall: MemoryRecallMode,
-    /// Built-in kind (`preference|decision|architecture|workflow|gotcha|glossary|person`) or `custom:<slug>`.
+    /// Built-in kind (`preference|decision|architecture|workflow|gotcha|glossary|person|checkpoint|playbook`) or `custom:<slug>`.
     pub kind: String,
     /// Normalized lowercase concept tags (max 24, max 48 chars each).
     #[serde(default)]
@@ -626,7 +743,7 @@ pub struct MemoryFilter {
 pub struct ProjectMemorySettings {
     /// Owning project slug (normalized lowercase).
     pub project_slug: String,
-    /// Character budget for `[PINNED MEMORIES]` (`500..=12000`, default `4000`).
+    /// Character budget for `[PINNED MEMORIES]` (`500..=60000`, default `40000` / `~10,000` tokens).
     #[serde(default = "default_pinned_char_budget")]
     pub pinned_char_budget: usize,
     /// Character budget for `[RECALLED MEMORIES]` (`500..=12000`, default `4000`).
@@ -641,6 +758,12 @@ pub struct ProjectMemorySettings {
     /// When `true` (default), agent-proposed `pinned` memories enter as `ambient` + `needs_review`.
     #[serde(default = "default_true")]
     pub require_pin_approval: bool,
+    /// Policy governing automatic post-turn capture of `ambient` memories.
+    #[serde(default)]
+    pub auto_capture_policy: MemoryAutoCapturePolicy,
+    /// Maximum number of memories auto-captured per completed agent turn (`1..=5`, default `2`).
+    #[serde(default = "default_auto_capture_max_per_turn")]
+    pub auto_capture_max_per_turn: u8,
     /// When `true`, mirror Hub memories as `.bridge/memories/*.md` on disk (default `false`).
     #[serde(default)]
     pub mirror_to_disk: bool,
@@ -666,11 +789,19 @@ impl ProjectMemorySettings {
             ambient_top_k: DEFAULT_AMBIENT_TOP_K,
             min_similarity_bps: DEFAULT_MIN_SIMILARITY_BPS,
             require_pin_approval: true,
+            auto_capture_policy: MemoryAutoCapturePolicy::default(),
+            auto_capture_max_per_turn: DEFAULT_AUTO_CAPTURE_MAX_PER_TURN,
             mirror_to_disk: false,
             embedding_provider: None,
             embedding_model: None,
             updated_at: String::new(),
         }
+    }
+
+    /// Returns the estimated token budget corresponding to `pinned_char_budget`.
+    #[must_use]
+    pub const fn pinned_token_budget(&self) -> usize {
+        estimate_tokens(self.pinned_char_budget)
     }
 }
 
@@ -678,7 +809,7 @@ impl ProjectMemorySettings {
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[allow(clippy::option_option)]
 pub struct UpdateProjectMemorySettings {
-    /// Updated `pinned_char_budget` (`500..=12000`).
+    /// Updated `pinned_char_budget` (`500..=60000`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pinned_char_budget: Option<usize>,
     /// Updated `ambient_char_budget` (`500..=12000`).
@@ -693,6 +824,12 @@ pub struct UpdateProjectMemorySettings {
     /// Updated `require_pin_approval` toggle.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub require_pin_approval: Option<bool>,
+    /// Updated `auto_capture_policy`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub auto_capture_policy: Option<MemoryAutoCapturePolicy>,
+    /// Updated `auto_capture_max_per_turn` (`1..=5`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub auto_capture_max_per_turn: Option<u8>,
     /// Updated `mirror_to_disk` toggle.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub mirror_to_disk: Option<bool>,
@@ -798,6 +935,12 @@ pub struct ProjectMemoriesResponse {
     pub counts: MemoryRecallCounts,
     /// Total character length of active `pinned` memories.
     pub pinned_chars_used: usize,
+    /// Estimated token count of active `pinned` memories.
+    #[serde(default)]
+    pub pinned_token_count: usize,
+    /// Estimated token budget corresponding to `settings.pinned_char_budget`.
+    #[serde(default)]
+    pub pinned_token_budget: usize,
     /// Embedding backend health and index coverage.
     pub embedding_status: MemoryEmbeddingStatus,
     /// Trusted git ref read for repo memories, when inspected.
@@ -829,6 +972,12 @@ pub struct MemoryRecallResponse {
     pub pinned_chars: usize,
     /// Configured character budget for pinned memories.
     pub pinned_budget: usize,
+    /// Estimated token count of rendered pinned memories.
+    #[serde(default)]
+    pub pinned_token_count: usize,
+    /// Estimated token budget for pinned memories.
+    #[serde(default)]
+    pub pinned_token_budget: usize,
     /// Number of matching pinned memories dropped due to budget overflow.
     pub pinned_dropped: usize,
     /// Deterministic SHA-256 revision hash of the pinned set (for resume skip optimization).
@@ -1074,6 +1223,10 @@ const fn default_true() -> bool {
     true
 }
 
+const fn default_auto_capture_max_per_turn() -> u8 {
+    DEFAULT_AUTO_CAPTURE_MAX_PER_TURN
+}
+
 /// Converts arbitrary text (typically a title) into a valid lowercase `[a-z0-9-]` memory slug
 /// capped at [`MAX_MEMORY_SLUG_CHARS`].
 #[must_use]
@@ -1133,7 +1286,7 @@ pub fn validate_memory_slug(raw: &str) -> BridgeResult<String> {
     Ok(slug)
 }
 
-/// Validates a memory kind (`preference|decision|architecture|workflow|gotcha|glossary|person` or `custom:<slug>`).
+/// Validates a memory kind (`preference|decision|architecture|workflow|gotcha|glossary|person|checkpoint|playbook` or `custom:<slug>`).
 ///
 /// # Errors
 /// Returns [`BridgeError::InvalidInput`] if `raw` is not a recognized built-in kind or valid `custom:<slug>`.
@@ -1500,6 +1653,18 @@ pub fn apply_memory_settings_patch(
     }
     if let Some(require_pin) = patch.require_pin_approval {
         current.require_pin_approval = require_pin;
+    }
+    if let Some(policy) = patch.auto_capture_policy {
+        current.auto_capture_policy = policy;
+    }
+    if let Some(max_per_turn) = patch.auto_capture_max_per_turn {
+        if !(MIN_AUTO_CAPTURE_MAX_PER_TURN..=MAX_AUTO_CAPTURE_MAX_PER_TURN).contains(&max_per_turn)
+        {
+            return Err(BridgeError::InvalidInput(format!(
+                "auto_capture_max_per_turn must be between {MIN_AUTO_CAPTURE_MAX_PER_TURN} and {MAX_AUTO_CAPTURE_MAX_PER_TURN}"
+            )));
+        }
+        current.auto_capture_max_per_turn = max_per_turn;
     }
     if let Some(mirror) = patch.mirror_to_disk {
         current.mirror_to_disk = mirror;

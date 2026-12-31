@@ -22,21 +22,35 @@ import {
   canImportMemories,
   canManageMemorySettings,
   classifyMemoryImportOutcome,
+  DEFAULT_AUTO_CAPTURE_MAX_PER_TURN,
+  DEFAULT_AUTO_CAPTURE_POLICY,
   DEFAULT_MEMORY_SETTINGS,
-  formatMemoryKindLabel,
+  estimateMemoryItemTokens,
+  estimateMemoryTokens,
+  formatAutoCapturePolicyMeta,
+  formatMemoryKindMeta,
   formatSimilarityPercent,
+  formatTokenCount,
+  isRepoManagedMemory,
+  MEMORY_AUTO_CAPTURE_POLICIES,
   MEMORY_LIMITS,
   MEMORY_SKILL_MODES,
+  normalizeAutoCaptureMaxPerTurn,
+  normalizeAutoCapturePolicy,
   normalizeExportFiles,
   normalizeMemoryRecallResponse,
+  rankPinnedEvictionCandidates,
   slugifyMemoryText,
 } from '@/lib/project-memory';
 import { useBridgeStore } from '@/state/bridge-store';
 import { MIN_TOUCH_TARGET, radius, spacing, typography, useAppTheme } from '@/theme';
 import type {
+  MemoryAutoCapturePolicy,
   MemoryExportFile,
   MemoryImportFileInput,
   MemoryRecallResponse,
+  PinnedBudgetResolutionAction,
+  ProjectMemory,
   ProjectMemorySettings,
   SkillMode,
 } from '@/types/bridge';
@@ -403,7 +417,10 @@ export function MemoryRecallTestModal({
                     icon={result.retrieval_mode === 'hybrid' ? 'check' : 'alert'}
                   />
                   <Badge
-                    label={`Pinned ${result.pinned_chars.toLocaleString()}/${result.pinned_budget.toLocaleString()} ch`}
+                    label={`Pinned ${formatTokenCount(
+                      result.pinned_token_count ?? estimateMemoryTokens(result.pinned_chars),
+                      result.pinned_token_budget ?? estimateMemoryTokens(result.pinned_budget),
+                    )} (${result.pinned_chars.toLocaleString()} ch)`}
                     tone={result.pinned_dropped > 0 ? 'warning' : 'accent'}
                     icon="pin"
                   />
@@ -440,28 +457,31 @@ export function MemoryRecallTestModal({
                       No pinned memories matched this agent/mode scope.
                     </Text>
                   ) : (
-                    result.pinned.map((mem) => (
-                      <View
-                        key={mem.id}
-                        style={{
-                          paddingTop: spacing.xs,
-                          borderTopWidth: 1,
-                          borderTopColor: colors.borderSubtle,
-                          gap: 3,
-                        }}
-                      >
-                        <View style={{ flexDirection: 'row', alignItems: 'center', flexWrap: 'wrap', gap: 6 }}>
-                          <Text style={[typography.subhead, { color: colors.text, fontWeight: '600' }]}>
-                            {mem.title}
+                    result.pinned.map((mem) => {
+                      const kindMeta = formatMemoryKindMeta(mem.kind);
+                      return (
+                        <View
+                          key={mem.id}
+                          style={{
+                            paddingTop: spacing.xs,
+                            borderTopWidth: 1,
+                            borderTopColor: colors.borderSubtle,
+                            gap: 3,
+                          }}
+                        >
+                          <View style={{ flexDirection: 'row', alignItems: 'center', flexWrap: 'wrap', gap: 6 }}>
+                            <Text style={[typography.subhead, { color: colors.text, fontWeight: '600' }]}>
+                              {mem.title}
+                            </Text>
+                            <Badge label={kindMeta.label} tone={kindMeta.tone} icon={kindMeta.icon} />
+                            <Badge label={`P${mem.priority}`} tone="muted" mono />
+                          </View>
+                          <Text numberOfLines={2} style={[typography.caption, { color: colors.textSecondary }]}>
+                            {mem.body}
                           </Text>
-                          <Badge label={formatMemoryKindLabel(mem.kind)} tone="neutral" />
-                          <Badge label={`P${mem.priority}`} tone="muted" mono />
                         </View>
-                        <Text numberOfLines={2} style={[typography.caption, { color: colors.textSecondary }]}>
-                          {mem.body}
-                        </Text>
-                      </View>
-                    ))
+                      );
+                    })
                   )}
                 </View>
 
@@ -661,7 +681,13 @@ export function MemorySettingsModal({
 
   const [requirePinApproval, setRequirePinApproval] = useState(true);
   const [mirrorToDisk, setMirrorToDisk] = useState(false);
-  const [pinnedBudget, setPinnedBudget] = useState('4000');
+  const [autoCapturePolicy, setAutoCapturePolicy] = useState<MemoryAutoCapturePolicy>(
+    DEFAULT_AUTO_CAPTURE_POLICY,
+  );
+  const [autoCaptureMaxPerTurn, setAutoCaptureMaxPerTurn] = useState<number>(
+    DEFAULT_AUTO_CAPTURE_MAX_PER_TURN,
+  );
+  const [pinnedBudget, setPinnedBudget] = useState(String(DEFAULT_MEMORY_SETTINGS.pinned_char_budget));
   const [ambientBudget, setAmbientBudget] = useState('4000');
   const [ambientTopK, setAmbientTopK] = useState('5');
   const [minSimPct, setMinSimPct] = useState('35');
@@ -679,6 +705,8 @@ export function MemorySettingsModal({
     };
     setRequirePinApproval(s.require_pin_approval);
     setMirrorToDisk(s.mirror_to_disk);
+    setAutoCapturePolicy(normalizeAutoCapturePolicy(s.auto_capture_policy));
+    setAutoCaptureMaxPerTurn(normalizeAutoCaptureMaxPerTurn(s.auto_capture_max_per_turn));
     setPinnedBudget(String(s.pinned_char_budget));
     setAmbientBudget(String(s.ambient_char_budget));
     setAmbientTopK(String(s.ambient_top_k));
@@ -702,6 +730,7 @@ export function MemorySettingsModal({
     const topK = Math.round(Number(ambientTopK.trim()));
     const simPct = Number(minSimPct.trim());
     const simBps = Math.round(simPct * 100);
+    const maxCaptures = Math.round(autoCaptureMaxPerTurn);
 
     if (
       !Number.isFinite(pBudget) ||
@@ -709,7 +738,7 @@ export function MemorySettingsModal({
       pBudget > MEMORY_LIMITS.pinnedBudgetMax
     ) {
       setError(
-        `Pinned budget must be between ${MEMORY_LIMITS.pinnedBudgetMin} and ${MEMORY_LIMITS.pinnedBudgetMax.toLocaleString()} chars.`,
+        `Pinned budget must be between ${MEMORY_LIMITS.pinnedBudgetMin.toLocaleString()} and ${MEMORY_LIMITS.pinnedBudgetMax.toLocaleString()} chars (≈ ${estimateMemoryTokens(MEMORY_LIMITS.pinnedBudgetMax).toLocaleString()} tokens).`,
       );
       return;
     }
@@ -719,7 +748,7 @@ export function MemorySettingsModal({
       aBudget > MEMORY_LIMITS.ambientBudgetMax
     ) {
       setError(
-        `Ambient budget must be between ${MEMORY_LIMITS.ambientBudgetMin} and ${MEMORY_LIMITS.ambientBudgetMax.toLocaleString()} chars.`,
+        `Ambient budget must be between ${MEMORY_LIMITS.ambientBudgetMin.toLocaleString()} and ${MEMORY_LIMITS.ambientBudgetMax.toLocaleString()} chars.`,
       );
       return;
     }
@@ -739,12 +768,24 @@ export function MemorySettingsModal({
       setError('Minimum similarity must be between 10% and 95%.');
       return;
     }
+    if (
+      !Number.isFinite(maxCaptures) ||
+      maxCaptures < MEMORY_LIMITS.autoCaptureMaxPerTurnMin ||
+      maxCaptures > MEMORY_LIMITS.autoCaptureMaxPerTurnMax
+    ) {
+      setError(
+        `Max auto-captures per turn must be between ${MEMORY_LIMITS.autoCaptureMaxPerTurnMin} and ${MEMORY_LIMITS.autoCaptureMaxPerTurnMax}.`,
+      );
+      return;
+    }
 
     setSaving(true);
     try {
       const updated = await api.updateProjectMemorySettings(projectSlug, {
         require_pin_approval: requirePinApproval,
         mirror_to_disk: mirrorToDisk,
+        auto_capture_policy: autoCapturePolicy,
+        auto_capture_max_per_turn: maxCaptures,
         pinned_char_budget: pBudget,
         ambient_char_budget: aBudget,
         ambient_top_k: topK,
@@ -762,6 +803,16 @@ export function MemorySettingsModal({
       setSaving(false);
     }
   };
+
+  const parsedPinnedChars = Math.round(Number(pinnedBudget.trim()));
+  const hasValidPinnedChars =
+    pinnedBudget.trim().length > 0 &&
+    Number.isFinite(parsedPinnedChars) &&
+    parsedPinnedChars >= MEMORY_LIMITS.pinnedBudgetMin &&
+    parsedPinnedChars <= MEMORY_LIMITS.pinnedBudgetMax;
+  const pinnedBudgetHint = hasValidPinnedChars
+    ? `${parsedPinnedChars.toLocaleString()} chars ≈ ${estimateMemoryTokens(parsedPinnedChars).toLocaleString()} tokens (max ${MEMORY_LIMITS.pinnedBudgetMax.toLocaleString()} chars ≈ ${estimateMemoryTokens(MEMORY_LIMITS.pinnedBudgetMax).toLocaleString()} tokens)`
+    : `${MEMORY_LIMITS.pinnedBudgetMin.toLocaleString()} – ${MEMORY_LIMITS.pinnedBudgetMax.toLocaleString()} chars (max ≈ ${estimateMemoryTokens(MEMORY_LIMITS.pinnedBudgetMax).toLocaleString()} tokens)`;
 
   const inputStyle = {
     minHeight: 40,
@@ -929,6 +980,171 @@ export function MemorySettingsModal({
               />
             </View>
 
+            {/* Auto-Capture Policy Selector */}
+            <View style={{ gap: 6 }}>
+              <View
+                style={{
+                  flexDirection: 'row',
+                  alignItems: 'center',
+                  justifyContent: 'space-between',
+                  flexWrap: 'wrap',
+                  gap: spacing.xs,
+                }}
+              >
+                <Text style={[typography.caption, { color: colors.textMuted, fontWeight: '700' }]}>
+                  AUTO-CAPTURE POLICY
+                </Text>
+                <Badge label="Pinned always requires approval" tone="neutral" icon="shield" />
+              </View>
+              <View style={{ gap: 6 }}>
+                {MEMORY_AUTO_CAPTURE_POLICIES.map((policyOption) => {
+                  const meta = formatAutoCapturePolicyMeta(policyOption);
+                  const selected = autoCapturePolicy === policyOption;
+                  return (
+                    <Pressable
+                      key={policyOption}
+                      accessibilityRole="radio"
+                      accessibilityState={{ selected, disabled: !isAdmin || saving }}
+                      disabled={!isAdmin || saving}
+                      onPress={() => {
+                        if (Platform.OS !== 'web') {
+                          void Haptics.selectionAsync().catch(() => {});
+                        }
+                        setAutoCapturePolicy(policyOption);
+                      }}
+                      style={({ pressed }) => ({
+                        flexDirection: 'row',
+                        alignItems: 'center',
+                        gap: spacing.sm,
+                        paddingHorizontal: spacing.md,
+                        paddingVertical: spacing.sm + 1,
+                        borderRadius: radius.md,
+                        borderCurve: 'continuous',
+                        borderWidth: 1,
+                        borderColor: selected ? colors.accentBorder : colors.border,
+                        backgroundColor: selected
+                          ? colors.accentSoft
+                          : pressed
+                            ? colors.surfaceRaised
+                            : colors.canvas,
+                        opacity: !isAdmin ? 0.55 : 1,
+                      })}
+                    >
+                      <Icon
+                        name={meta.icon}
+                        size={15}
+                        color={selected ? colors.accent : colors.textSecondary}
+                      />
+                      <View style={{ flex: 1, minWidth: 0, gap: 1 }}>
+                        <Text
+                          style={[
+                            typography.subhead,
+                            {
+                              color: selected ? colors.accent : colors.text,
+                              fontWeight: selected ? '700' : '600',
+                            },
+                          ]}
+                        >
+                          {meta.label}
+                        </Text>
+                        <Text style={[typography.caption, { color: colors.textMuted, lineHeight: 16 }]}>
+                          {meta.description}
+                        </Text>
+                      </View>
+                      <View
+                        style={{
+                          width: 18,
+                          height: 18,
+                          borderRadius: 9,
+                          borderWidth: 1.5,
+                          borderColor: selected ? colors.accent : colors.border,
+                          alignItems: 'center',
+                          justifyContent: 'center',
+                        }}
+                      >
+                        {selected ? (
+                          <View
+                            style={{
+                              width: 8,
+                              height: 8,
+                              borderRadius: 4,
+                              backgroundColor: colors.accent,
+                            }}
+                          />
+                        ) : null}
+                      </View>
+                    </Pressable>
+                  );
+                })}
+              </View>
+              <Text style={[typography.caption, { color: colors.textMuted, lineHeight: 16 }]}>
+                Auto-capture only targets ambient memories — pinned memories always require human approval and obey the pinned token budget.
+              </Text>
+            </View>
+
+            {/* Max Auto-Captures Per Turn (1..5) */}
+            <View style={{ gap: 6, opacity: autoCapturePolicy === 'disabled' ? 0.55 : 1 }}>
+              <View
+                style={{
+                  flexDirection: 'row',
+                  alignItems: 'center',
+                  justifyContent: 'space-between',
+                  flexWrap: 'wrap',
+                  gap: spacing.xs,
+                }}
+              >
+                <Text style={[typography.caption, { color: colors.textMuted, fontWeight: '700' }]}>
+                  MAX AUTO-CAPTURES / TURN
+                </Text>
+                <Text style={[typography.caption, typography.tabular, { color: colors.textSecondary }]}>
+                  {`${autoCaptureMaxPerTurn} per turn (1–5)`}
+                </Text>
+              </View>
+              <View style={{ flexDirection: 'row', flexWrap: 'wrap', gap: 6 }}>
+                {[1, 2, 3, 4, 5].map((count) => {
+                  const active = autoCaptureMaxPerTurn === count;
+                  return (
+                    <Pressable
+                      key={count}
+                      accessibilityRole="button"
+                      accessibilityLabel={`Max ${count} auto-captures per turn`}
+                      accessibilityState={{ selected: active }}
+                      disabled={!isAdmin || saving || autoCapturePolicy === 'disabled'}
+                      onPress={() => {
+                        if (Platform.OS !== 'web') {
+                          void Haptics.selectionAsync().catch(() => {});
+                        }
+                        setAutoCaptureMaxPerTurn(count);
+                      }}
+                      style={{
+                        minWidth: 44,
+                        minHeight: 36,
+                        paddingHorizontal: spacing.sm + 4,
+                        borderRadius: radius.sm,
+                        alignItems: 'center',
+                        justifyContent: 'center',
+                        borderWidth: 1,
+                        borderColor: active ? colors.accentBorder : colors.border,
+                        backgroundColor: active ? colors.accentSoft : colors.canvas,
+                      }}
+                    >
+                      <Text
+                        style={[
+                          typography.mono,
+                          {
+                            color: active ? colors.accent : colors.textSecondary,
+                            fontWeight: active ? '700' : '600',
+                          },
+                        ]}
+                      >
+                        {String(count)}
+                      </Text>
+                    </Pressable>
+                  );
+                })}
+              </View>
+            </View>
+
             {/* Budgets & Thresholds */}
             <View style={{ flexDirection: 'row', flexWrap: 'wrap', gap: spacing.sm }}>
               <View style={{ flex: 1, minWidth: 150, gap: 5 }}>
@@ -942,8 +1158,8 @@ export function MemorySettingsModal({
                   keyboardType="number-pad"
                   style={[typography.mono, inputStyle]}
                 />
-                <Text style={[typography.caption, { color: colors.textMuted, fontSize: 11 }]}>
-                  500 – 12,000 chars
+                <Text style={[typography.caption, typography.tabular, { color: colors.textMuted, fontSize: 11, lineHeight: 15 }]}>
+                  {pinnedBudgetHint}
                 </Text>
               </View>
               <View style={{ flex: 1, minWidth: 150, gap: 5 }}>
@@ -1655,6 +1871,543 @@ export function MemoryTransferModal({
                 )}
               </>
             )}
+          </ScrollView>
+        </View>
+      </KeyboardAvoidingView>
+    </Modal>
+  );
+}
+
+// ---------------------------------------------------------------------------
+// 4. Admin-Only Pinned Budget Overflow Resolution Modal
+// ---------------------------------------------------------------------------
+
+export function MemoryPinnedOverflowModal({
+  visible,
+  projectSlug,
+  stagedMemory,
+  pinnedMemories,
+  pinnedTokensUsed,
+  pinnedTokenBudget,
+  onClose,
+  onResolved,
+}: {
+  visible: boolean;
+  projectSlug: string;
+  stagedMemory: ProjectMemory | null;
+  pinnedMemories: ProjectMemory[];
+  pinnedTokensUsed: number;
+  pinnedTokenBudget: number;
+  onClose: () => void;
+  onResolved?: () => void;
+}) {
+  const { colors } = useAppTheme();
+  const { api, caller, bumpMemoryRevision, showToast } = useBridgeStore();
+  const isAdmin = canManageMemorySettings(caller?.role);
+  const shell = modalShellStyles(colors);
+
+  const [selectedEvictIds, setSelectedEvictIds] = useState<string[]>([]);
+  const [submittingAction, setSubmittingAction] = useState<PinnedBudgetResolutionAction | null>(null);
+  const [error, setError] = useState<string | null>(null);
+  const reqSeqRef = useRef(0);
+  const activeProjectSlugRef = useRef(projectSlug);
+  activeProjectSlugRef.current = projectSlug;
+
+  useEffect(() => {
+    reqSeqRef.current += 1;
+    if (!visible) return;
+    setSelectedEvictIds([]);
+    setSubmittingAction(null);
+    setError(null);
+  }, [visible, stagedMemory?.id, projectSlug]);
+
+  const candidates = useMemo(
+    () => rankPinnedEvictionCandidates(pinnedMemories, stagedMemory?.id),
+    [pinnedMemories, stagedMemory?.id],
+  );
+
+  const proposedTokens = useMemo(
+    () => estimateMemoryItemTokens(stagedMemory),
+    [stagedMemory],
+  );
+
+  const freedTokens = useMemo(() => {
+    const selectedSet = new Set(selectedEvictIds);
+    return candidates
+      .filter((m) => selectedSet.has(m.id))
+      .reduce((sum, m) => sum + estimateMemoryItemTokens(m), 0);
+  }, [candidates, selectedEvictIds]);
+
+  const projectedTokens = Math.max(0, pinnedTokensUsed - freedTokens) + proposedTokens;
+  const projectedOverflow = Math.max(0, projectedTokens - pinnedTokenBudget);
+  const projectedFits = projectedOverflow === 0;
+
+  const approvalId =
+    typeof stagedMemory?.meta?.pinned_budget_approval_id === 'string' &&
+    stagedMemory.meta.pinned_budget_approval_id.trim()
+      ? stagedMemory.meta.pinned_budget_approval_id.trim()
+      : null;
+
+  const toggleEvictCandidate = (id: string) => {
+    if (submittingAction) return;
+    if (Platform.OS !== 'web') {
+      void Haptics.selectionAsync().catch(() => {});
+    }
+    setSelectedEvictIds((prev) =>
+      prev.includes(id) ? prev.filter((item) => item !== id) : [...prev, id],
+    );
+  };
+
+  const handleResolve = async (action: PinnedBudgetResolutionAction) => {
+    if (!isAdmin || !stagedMemory || submittingAction) return;
+    const requestSlug = projectSlug;
+    if (!requestSlug.trim()) {
+      setError('Select a project before resolving pinned budget overflow.');
+      return;
+    }
+    if (action === 'evict' && selectedEvictIds.length === 0) {
+      setError('Select at least one pinned memory to evict before pinning.');
+      return;
+    }
+    if (Platform.OS !== 'web') {
+      void Haptics.selectionAsync().catch(() => {});
+    }
+    const seq = reqSeqRef.current + 1;
+    reqSeqRef.current = seq;
+    setError(null);
+    setSubmittingAction(action);
+    try {
+      const res = await api.resolvePinnedBudgetOverflow(requestSlug, {
+        memory_id: stagedMemory.id,
+        action,
+        ...(action === 'evict' ? { evict_memory_ids: selectedEvictIds } : {}),
+      });
+      bumpMemoryRevision();
+      if (reqSeqRef.current !== seq || activeProjectSlugRef.current !== requestSlug) return;
+      const fallbackToast =
+        action === 'evict'
+          ? `Evicted ${selectedEvictIds.length} & pinned "${stagedMemory.title}"`
+          : action === 'compact'
+            ? `Compacted pinned memories & resolved "${stagedMemory.title}"`
+            : action === 'keep_ambient'
+              ? `Kept "${stagedMemory.title}" as Ambient`
+              : `Discarded "${stagedMemory.title}"`;
+      showToast(res?.note?.trim() || fallbackToast, action === 'discard' ? 'info' : 'success');
+      onResolved?.();
+      onClose();
+    } catch (err) {
+      if (reqSeqRef.current !== seq || activeProjectSlugRef.current !== requestSlug) return;
+      setError(err instanceof Error ? err.message : 'Failed to resolve pinned budget overflow');
+    } finally {
+      if (reqSeqRef.current === seq && activeProjectSlugRef.current === requestSlug) {
+        setSubmittingAction(null);
+      }
+    }
+  };
+
+  const stagedKindMeta = formatMemoryKindMeta(stagedMemory?.kind);
+
+  return (
+    <Modal
+      visible={visible}
+      animationType="slide"
+      presentationStyle={Platform.OS === 'ios' ? 'pageSheet' : 'overFullScreen'}
+      transparent={Platform.OS !== 'ios'}
+      allowSwipeDismissal={Platform.OS === 'ios'}
+      onRequestClose={onClose}
+    >
+      <KeyboardAvoidingView
+        behavior={Platform.OS === 'ios' ? 'padding' : undefined}
+        style={shell.container}
+      >
+        <View style={shell.card}>
+          <ModalHeader
+            title="Resolve Pinned Budget"
+            centerClearance={84}
+            right={
+              <Pressable
+                accessibilityRole="button"
+                accessibilityLabel="Close overflow resolver"
+                disabled={submittingAction !== null}
+                onPress={onClose}
+                style={{
+                  minHeight: MIN_TOUCH_TARGET,
+                  justifyContent: 'center',
+                  paddingLeft: spacing.sm,
+                  opacity: submittingAction !== null ? 0.5 : 1,
+                }}
+              >
+                <Text style={[typography.subhead, { color: colors.accent, fontWeight: '600' }]}>
+                  Done
+                </Text>
+              </Pressable>
+            }
+          />
+
+          <ScrollView
+            contentContainerStyle={{ padding: spacing.lg, gap: spacing.md }}
+            keyboardShouldPersistTaps="handled"
+          >
+            {!isAdmin ? (
+              <View
+                style={{
+                  padding: spacing.md,
+                  borderRadius: radius.md,
+                  backgroundColor: colors.warningSoft,
+                  borderWidth: 1,
+                  borderColor: colors.warningBorder,
+                }}
+              >
+                <Text style={[typography.caption, { color: colors.warning }]}>
+                  Only hub admins can resolve pinned budget overflows.
+                </Text>
+              </View>
+            ) : null}
+
+            {error ? (
+              <View
+                style={{
+                  flexDirection: 'row',
+                  alignItems: 'flex-start',
+                  gap: spacing.xs,
+                  padding: spacing.md,
+                  borderRadius: radius.md,
+                  backgroundColor: colors.dangerSoft,
+                  borderWidth: 1,
+                  borderColor: colors.dangerBorder,
+                }}
+              >
+                <Icon name="alert" size={15} color={colors.danger} />
+                <Text style={[typography.caption, { color: colors.danger, flex: 1, lineHeight: 17 }]}>
+                  {error}
+                </Text>
+              </View>
+            ) : null}
+
+            {stagedMemory ? (
+              <>
+                {/* Proposed Memory Summary */}
+                <View
+                  style={{
+                    padding: spacing.md,
+                    borderRadius: radius.md,
+                    backgroundColor: colors.canvas,
+                    borderWidth: 1,
+                    borderColor: colors.dangerBorder,
+                    gap: spacing.xs,
+                  }}
+                >
+                  <View style={{ flexDirection: 'row', alignItems: 'center', flexWrap: 'wrap', gap: 6 }}>
+                    <Badge label="Budget Full" tone="danger" icon="alert" />
+                    <Badge
+                      label={stagedKindMeta.label}
+                      tone={stagedKindMeta.tone}
+                      icon={stagedKindMeta.icon}
+                    />
+                    <Badge label={formatTokenCount(proposedTokens)} tone="accent" mono />
+                    {approvalId ? (
+                      <Badge label={`Card ${approvalId.slice(0, 8)}`} tone="muted" mono />
+                    ) : null}
+                  </View>
+                  <Text style={[typography.headline, { color: colors.text, fontSize: 15 }]}>
+                    {stagedMemory.title}
+                  </Text>
+                  <Text
+                    numberOfLines={3}
+                    style={[typography.caption, { color: colors.textSecondary, lineHeight: 17 }]}
+                  >
+                    {stagedMemory.body}
+                  </Text>
+                </View>
+
+                {/* Live Projected Budget Preview */}
+                <View
+                  style={{
+                    padding: spacing.md,
+                    borderRadius: radius.md,
+                    backgroundColor: projectedFits ? colors.successSoft : colors.warningSoft,
+                    borderWidth: 1,
+                    borderColor: projectedFits ? colors.successBorder : colors.warningBorder,
+                    gap: 4,
+                  }}
+                >
+                  <View
+                    style={{
+                      flexDirection: 'row',
+                      alignItems: 'center',
+                      justifyContent: 'space-between',
+                      flexWrap: 'wrap',
+                      gap: spacing.xs,
+                    }}
+                  >
+                    <Text
+                      style={[
+                        typography.caption,
+                        {
+                          color: projectedFits ? colors.success : colors.warning,
+                          fontWeight: '700',
+                        },
+                      ]}
+                    >
+                      {projectedFits ? 'Projected budget fits' : 'Over pinned token budget'}
+                    </Text>
+                    <Text
+                      style={[
+                        typography.caption,
+                        typography.tabular,
+                        {
+                          color: projectedFits ? colors.success : colors.warning,
+                          fontWeight: '700',
+                        },
+                      ]}
+                    >
+                      {`~${projectedTokens.toLocaleString()} / ${pinnedTokenBudget.toLocaleString()} tokens`}
+                    </Text>
+                  </View>
+                  <Text style={[typography.caption, { color: colors.textSecondary, lineHeight: 16 }]}>
+                    {projectedFits
+                      ? `Freeing ${formatTokenCount(freedTokens)} makes room to pin this memory cleanly.`
+                      : `Exceeds budget by ~${projectedOverflow.toLocaleString()} tokens. Select pinned memories below to evict, compact pinned rules, keep ambient, or discard.`}
+                  </Text>
+                </View>
+
+                {/* Current Pinned Memories Eviction Picker */}
+                <View style={{ gap: 6 }}>
+                  <View
+                    style={{
+                      flexDirection: 'row',
+                      alignItems: 'center',
+                      justifyContent: 'space-between',
+                      flexWrap: 'wrap',
+                      gap: spacing.xs,
+                    }}
+                  >
+                    <Text style={[typography.caption, { color: colors.textMuted, fontWeight: '700' }]}>
+                      {`CURRENT PINNED MEMORIES (${candidates.length})`}
+                    </Text>
+                    {selectedEvictIds.length > 0 ? (
+                      <Text style={[typography.caption, typography.tabular, { color: colors.accent, fontWeight: '700' }]}>
+                        {`${selectedEvictIds.length} selected · frees ${formatTokenCount(freedTokens)}`}
+                      </Text>
+                    ) : null}
+                  </View>
+
+                  {candidates.length === 0 ? (
+                    <Text style={[typography.caption, { color: colors.textMuted }]}>
+                      No active pinned memories available to evict. Choose Compact, Keep Ambient, or Discard below.
+                    </Text>
+                  ) : (
+                    <View style={{ gap: 6 }}>
+                      {candidates.map((item) => {
+                        const isRepo = isRepoManagedMemory(item);
+                        const checked = selectedEvictIds.includes(item.id);
+                        const itemTokens = estimateMemoryItemTokens(item);
+                        const itemKindMeta = formatMemoryKindMeta(item.kind);
+                        return (
+                          <Pressable
+                            key={item.id}
+                            accessibilityRole="checkbox"
+                            accessibilityState={{ checked, disabled: isRepo || !isAdmin || submittingAction !== null }}
+                            disabled={isRepo || !isAdmin || submittingAction !== null}
+                            onPress={() => toggleEvictCandidate(item.id)}
+                            style={({ pressed }) => ({
+                              flexDirection: 'row',
+                              alignItems: 'flex-start',
+                              gap: spacing.sm,
+                              padding: spacing.sm + 2,
+                              borderRadius: radius.md,
+                              borderCurve: 'continuous',
+                              borderWidth: 1,
+                              borderColor: checked ? colors.accentBorder : colors.border,
+                              backgroundColor: checked
+                                ? colors.accentSoft
+                                : pressed
+                                  ? colors.surfaceRaised
+                                  : colors.canvas,
+                              opacity: isRepo ? 0.55 : 1,
+                            })}
+                          >
+                            <View
+                              style={{
+                                width: 20,
+                                height: 20,
+                                borderRadius: 5,
+                                marginTop: 1,
+                                borderWidth: 1.5,
+                                borderColor: checked ? colors.accent : colors.border,
+                                backgroundColor: checked ? colors.accent : colors.surface,
+                                alignItems: 'center',
+                                justifyContent: 'center',
+                              }}
+                            >
+                              {isRepo ? (
+                                <Icon name="lock" size={11} color={colors.textMuted} />
+                              ) : checked ? (
+                                <Icon name="check" size={12} color={colors.onAccent} />
+                              ) : null}
+                            </View>
+                            <View style={{ flex: 1, minWidth: 0, gap: 4 }}>
+                              <View style={{ flexDirection: 'row', alignItems: 'center', flexWrap: 'wrap', gap: 5 }}>
+                                <Text
+                                  style={[
+                                    typography.subhead,
+                                    { color: colors.text, fontWeight: '600', flexShrink: 1 },
+                                  ]}
+                                >
+                                  {item.title}
+                                </Text>
+                                <Badge label={formatTokenCount(itemTokens)} tone="neutral" mono />
+                                <Badge label={`P${item.priority}`} tone="muted" mono />
+                                <Badge label={itemKindMeta.label} tone={itemKindMeta.tone} icon={itemKindMeta.icon} />
+                                {isRepo ? <Badge label="Repo · Locked" tone="muted" icon="lock" /> : null}
+                              </View>
+                              <Text
+                                numberOfLines={2}
+                                style={[typography.caption, { color: colors.textSecondary, lineHeight: 16 }]}
+                              >
+                                {item.body}
+                              </Text>
+                            </View>
+                          </Pressable>
+                        );
+                      })}
+                    </View>
+                  )}
+                </View>
+
+                {/* Resolution Action Buttons */}
+                <View style={{ gap: spacing.xs + 2, paddingTop: spacing.xs }}>
+                  <Pressable
+                    accessibilityRole="button"
+                    accessibilityLabel="Evict selected memories and pin proposed memory"
+                    disabled={!isAdmin || submittingAction !== null || selectedEvictIds.length === 0}
+                    onPress={() => void handleResolve('evict')}
+                    style={({ pressed }) => ({
+                      minHeight: 42,
+                      paddingHorizontal: spacing.md,
+                      borderRadius: radius.md,
+                      flexDirection: 'row',
+                      alignItems: 'center',
+                      justifyContent: 'center',
+                      gap: 6,
+                      backgroundColor: colors.accent,
+                      opacity:
+                        !isAdmin || submittingAction !== null || selectedEvictIds.length === 0
+                          ? 0.45
+                          : pressed
+                            ? 0.82
+                            : 1,
+                    })}
+                  >
+                    {submittingAction === 'evict' ? (
+                      <BridgeLoader size="xs" color={colors.onAccent} accessibilityLabel="Evicting and pinning" />
+                    ) : (
+                      <Icon name="pin" size={14} color={colors.onAccent} />
+                    )}
+                    <Text style={[typography.subhead, { color: colors.onAccent, fontWeight: '700' }]}>
+                      {selectedEvictIds.length > 0
+                        ? `Evict ${selectedEvictIds.length} & Pin`
+                        : 'Evict Selected & Pin'}
+                    </Text>
+                  </Pressable>
+
+                  <View style={{ flexDirection: 'row', flexWrap: 'wrap', gap: spacing.xs }}>
+                    <Pressable
+                      accessibilityRole="button"
+                      accessibilityLabel="Compact pinned memories to fit"
+                      disabled={!isAdmin || submittingAction !== null}
+                      onPress={() => void handleResolve('compact')}
+                      style={({ pressed }) => ({
+                        flex: 1,
+                        minWidth: 110,
+                        minHeight: 38,
+                        paddingHorizontal: spacing.sm + 4,
+                        borderRadius: radius.md,
+                        flexDirection: 'row',
+                        alignItems: 'center',
+                        justifyContent: 'center',
+                        gap: 5,
+                        borderWidth: 1,
+                        borderColor: colors.accentBorder,
+                        backgroundColor: colors.accentSoft,
+                        opacity: !isAdmin || submittingAction !== null ? 0.5 : pressed ? 0.8 : 1,
+                      })}
+                    >
+                      {submittingAction === 'compact' ? (
+                        <BridgeLoader size="xs" color={colors.accent} accessibilityLabel="Compacting pinned memories" />
+                      ) : (
+                        <Icon name="layers" size={13} color={colors.accent} />
+                      )}
+                      <Text style={[typography.caption, { color: colors.accent, fontWeight: '700' }]}>
+                        Compact
+                      </Text>
+                    </Pressable>
+
+                    <Pressable
+                      accessibilityRole="button"
+                      accessibilityLabel="Keep proposed memory as Ambient"
+                      disabled={!isAdmin || submittingAction !== null}
+                      onPress={() => void handleResolve('keep_ambient')}
+                      style={({ pressed }) => ({
+                        flex: 1,
+                        minWidth: 110,
+                        minHeight: 38,
+                        paddingHorizontal: spacing.sm + 4,
+                        borderRadius: radius.md,
+                        flexDirection: 'row',
+                        alignItems: 'center',
+                        justifyContent: 'center',
+                        gap: 5,
+                        borderWidth: 1,
+                        borderColor: colors.successBorder,
+                        backgroundColor: colors.successSoft,
+                        opacity: !isAdmin || submittingAction !== null ? 0.5 : pressed ? 0.8 : 1,
+                      })}
+                    >
+                      {submittingAction === 'keep_ambient' ? (
+                        <BridgeLoader size="xs" color={colors.success} accessibilityLabel="Keeping as ambient" />
+                      ) : (
+                        <Icon name="sparkles" size={13} color={colors.success} />
+                      )}
+                      <Text style={[typography.caption, { color: colors.success, fontWeight: '700' }]}>
+                        Keep Ambient
+                      </Text>
+                    </Pressable>
+
+                    <Pressable
+                      accessibilityRole="button"
+                      accessibilityLabel="Discard proposed memory"
+                      disabled={!isAdmin || submittingAction !== null}
+                      onPress={() => void handleResolve('discard')}
+                      style={({ pressed }) => ({
+                        flex: 1,
+                        minWidth: 100,
+                        minHeight: 38,
+                        paddingHorizontal: spacing.sm + 4,
+                        borderRadius: radius.md,
+                        flexDirection: 'row',
+                        alignItems: 'center',
+                        justifyContent: 'center',
+                        gap: 5,
+                        borderWidth: 1,
+                        borderColor: colors.dangerBorder,
+                        backgroundColor: colors.dangerSoft,
+                        opacity: !isAdmin || submittingAction !== null ? 0.5 : pressed ? 0.8 : 1,
+                      })}
+                    >
+                      {submittingAction === 'discard' ? (
+                        <BridgeLoader size="xs" color={colors.danger} accessibilityLabel="Discarding memory" />
+                      ) : (
+                        <Icon name="trash" size={13} color={colors.danger} />
+                      )}
+                      <Text style={[typography.caption, { color: colors.danger, fontWeight: '700' }]}>
+                        Discard
+                      </Text>
+                    </Pressable>
+                  </View>
+                </View>
+              </>
+            ) : null}
           </ScrollView>
         </View>
       </KeyboardAvoidingView>

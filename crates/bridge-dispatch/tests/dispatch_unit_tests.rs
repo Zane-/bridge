@@ -6421,6 +6421,19 @@ Concepts: builds, caching, release";
     assert!(edit_prompt.contains("staged for admin review"));
     assert!(edit_prompt.contains("bridge_memory_search"));
     assert!(edit_prompt.contains("bridge_memory_index"));
+    assert!(edit_prompt.contains("bridge_memory_checkpoint"));
+    assert!(edit_prompt.contains("`checkpoint`"));
+    assert!(edit_prompt.contains("`touched_files`"));
+    assert!(edit_prompt.contains("`key_decisions`"));
+    assert!(edit_prompt.contains("`open_risks`"));
+    assert!(edit_prompt.contains("`next_steps`"));
+    assert!(edit_prompt.contains("`milestone_id`/`item_id`/`thread_id`"));
+    assert!(edit_prompt.contains("bridge_memory_checkpoint(kind=\"playbook\", ...)"));
+    assert!(edit_prompt.contains("`symptom`"));
+    assert!(edit_prompt.contains("`root_cause`"));
+    assert!(edit_prompt.contains("`diagnostic_steps`"));
+    assert!(edit_prompt.contains("`fix_pattern`"));
+    assert!(edit_prompt.contains("`regression_tests`"));
     assert!(edit_prompt.contains("NEVER store secrets"));
 
     // Memory section sits strictly after [PROJECT SKILLS] and before [NEW MESSAGES REQUIRING RESPONSE].
@@ -6474,6 +6487,9 @@ Concepts: builds, caching, release";
     assert!(ro_prompt.contains("bridge_memory_get"));
     assert!(ro_prompt.contains("NEVER store secrets"));
     assert!(!ro_prompt.contains("bridge_memory_remember"));
+    assert!(!ro_prompt.contains("bridge_memory_checkpoint"));
+    assert!(!ro_prompt.contains("bridge_memory_update"));
+    assert!(!ro_prompt.contains("bridge_memory_forget"));
 }
 
 #[test]
@@ -6493,6 +6509,7 @@ fn project_memory_mcp_tool_allowlists_separate_read_from_write() {
         "mcp__bridge__bridge_memory_remember",
         "mcp__bridge__bridge_memory_update",
         "mcp__bridge__bridge_memory_forget",
+        "mcp__bridge__bridge_memory_checkpoint",
     ];
 
     for tool in READ_ONLY_MEMORY_TOOLS {
@@ -6540,7 +6557,10 @@ fn project_memory_mcp_tool_allowlists_separate_read_from_write() {
             "expected {tool} in PERMITTED_WORKTREE_EDIT_TOOLS"
         );
     }
+}
 
+#[test]
+fn project_memory_tool_config_validation_enforces_profile_separation() {
     // Config validation rejects write memory tools in read_review_reply and accepts them in worktree_edit.
     let bad_ro = r#"
 enabled = true
@@ -6551,6 +6571,16 @@ permission_profile = "read_review_reply"
 allowed_tools = ["Read", "mcp__bridge__bridge_memory_remember"]
 "#;
     assert!(DispatchConfig::from_toml_str(bad_ro).is_err());
+
+    let bad_ro_checkpoint = r#"
+enabled = true
+[[agents]]
+agent_id = "worker-ro"
+runtime = "claude"
+permission_profile = "read_review_reply"
+allowed_tools = ["Read", "mcp__bridge__bridge_memory_checkpoint"]
+"#;
+    assert!(DispatchConfig::from_toml_str(bad_ro_checkpoint).is_err());
 
     let ok_ro = r#"
 enabled = true
@@ -6576,9 +6606,17 @@ allowed_tools = [
   "mcp__bridge__bridge_memory_index",
   "mcp__bridge__bridge_memory_update",
   "mcp__bridge__bridge_memory_forget",
+  "mcp__bridge__bridge_memory_checkpoint",
 ]
 "#;
-    assert!(DispatchConfig::from_toml_str(ok_edit).is_ok());
+    let parsed_edit = DispatchConfig::from_toml_str(ok_edit).expect("worktree_edit config valid");
+    let edit_tools =
+        parsed_edit.agents[0].effective_allowed_tools_for_profile(PermissionProfile::WorktreeEdit);
+    assert!(edit_tools.contains(&"mcp__bridge__bridge_memory_checkpoint".to_string()));
+    let downgraded_tools = parsed_edit.agents[0]
+        .effective_allowed_tools_for_profile(PermissionProfile::ReadReviewReply);
+    assert!(!downgraded_tools.contains(&"mcp__bridge__bridge_memory_checkpoint".to_string()));
+    assert!(!downgraded_tools.contains(&"mcp__bridge__bridge_memory_remember".to_string()));
 }
 
 async fn read_http_request(sock: &mut tokio::net::TcpStream) -> String {
@@ -6648,7 +6686,9 @@ async fn hub_client_recall_project_memories_serializes_contract_and_handles_fall
             "project_slug": "demo",
             "pinned": [],
             "pinned_chars": 0,
-            "pinned_budget": 4000,
+            "pinned_budget": 40000,
+            "pinned_token_count": 0,
+            "pinned_token_budget": 10000,
             "pinned_dropped": 0,
             "pinned_revision": "sha256-rev-abc",
             "ambient": [],
@@ -6698,6 +6738,8 @@ async fn hub_client_recall_project_memories_serializes_contract_and_handles_fall
         .expect("expected Some(MemoryRecallResponse)");
     assert_eq!(recalled.project_slug, "demo");
     assert_eq!(recalled.pinned_revision, "sha256-rev-abc");
+    assert_eq!(recalled.pinned_token_count, 0);
+    assert_eq!(recalled.pinned_token_budget, 10_000);
     assert_eq!(recalled.indexed_concepts, vec!["builds", "testing"]);
     assert!(recalled.prompt_section.contains("[MEMORY INDEX]"));
 
@@ -6863,7 +6905,9 @@ fn memory_mock_recall_body(has_known_revision: bool) -> String {
             "project_slug": "demo",
             "pinned": [],
             "pinned_chars": 0,
-            "pinned_budget": 4000,
+            "pinned_budget": 40000,
+            "pinned_token_count": 0,
+            "pinned_token_budget": 10000,
             "pinned_dropped": 0,
             "pinned_revision": "sha256-pin-rev-1",
             "ambient": [],

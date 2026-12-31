@@ -13,12 +13,15 @@ use serde_json::{Value, json};
 
 use crate::state::{McpCaller, McpState};
 use crate::tools::memory_helpers::{
-    MemoryWriteContext, REQUESTED_RECALL_META_KEY, SupersedesCheck, apply_pin_governance,
-    can_mutate_hub_memory, check_supersedes_links, clean_opt, ensure_supersedes_link,
+    MemoryWriteContext, SupersedesCheck, apply_pin_governance, can_mutate_hub_memory,
+    cancel_pending_pinned_budget_approvals, check_pinned_budget_for_existing_update,
+    check_pinned_budget_for_write, check_supersedes_links, clean_opt, clear_staging_meta,
+    ensure_supersedes_link, extract_pinned_budget_staging_info, finalize_staged_budget_decision,
     find_effective_memory_in_project, find_hub_memory_in_project, find_similar_memories,
     handle_repo_memory_override, is_hub_owner_admin, list_effective_or_store,
-    memory_matches_facets, notify_memory_mutations, resolve_auto_unique_slug, resolve_project,
-    resolve_write_context, union_links, union_strings,
+    mark_pinned_budget_staged_meta, maybe_cancel_resolved_pinned_budget_approvals,
+    memory_matches_facets, merge_memory_scope, notify_memory_mutations, resolve_auto_unique_slug,
+    resolve_project, resolve_write_context, union_links, union_strings,
 };
 pub(crate) use crate::tools::memory_schemas::memory_tool_definitions;
 use crate::tools::{parse_args, require_non_empty};
@@ -75,9 +78,62 @@ struct MergeTargetParams<'a> {
     caller: &'a McpCaller,
     target: ProjectMemory,
     args: RememberMemoryArgs,
+    spec: ValidatedMemorySpec,
     links: Vec<MemoryLink>,
     ctx: MemoryWriteContext,
     require_pin_approval: bool,
+    pinned_char_budget: usize,
+}
+
+fn validate_merge_target(
+    project_slug: &str,
+    caller: &McpCaller,
+    target: &ProjectMemory,
+    ctx: MemoryWriteContext,
+    require_pin_approval: bool,
+) -> BridgeResult<()> {
+    if target.source == MemorySource::Repo {
+        return Err(BridgeError::InvalidInput(REPO_CONTENT_EDIT_ERR.to_string()));
+    }
+    if target.project_slug != project_slug {
+        return Err(BridgeError::NotFound(format!(
+            "project memory '{}'",
+            target.id
+        )));
+    }
+    if !can_mutate_hub_memory(target, caller, ctx, require_pin_approval) {
+        return Err(BridgeError::Forbidden);
+    }
+    Ok(())
+}
+
+fn build_merge_patch(
+    target: &ProjectMemory,
+    args: RememberMemoryArgs,
+    recall: MemoryRecallMode,
+    confidence: MemoryConfidence,
+    links: Vec<MemoryLink>,
+    meta: BTreeMap<String, Value>,
+) -> UpdateProjectMemory {
+    UpdateProjectMemory {
+        slug: clean_opt(args.slug.as_deref()),
+        title: Some(args.title),
+        body: Some(args.body),
+        recall: Some(recall),
+        kind: clean_opt(args.kind.as_deref()),
+        concepts: Some(union_strings(&target.concepts, &args.concepts)),
+        triggers: Some(union_strings(&target.triggers, &args.triggers)),
+        scope: Some(merge_memory_scope(
+            &target.scope,
+            args.scope_agents,
+            args.scope_modes,
+        )),
+        priority: args.priority,
+        confidence: Some(confidence),
+        links: Some(links),
+        meta: Some(meta),
+        ..Default::default()
+    }
 }
 
 async fn execute_merge_remember(
@@ -89,32 +145,23 @@ async fn execute_merge_remember(
         caller,
         target,
         args,
+        spec,
         links,
         ctx,
         require_pin_approval,
+        pinned_char_budget,
     } = params;
 
-    if target.source == MemorySource::Repo {
-        return Err(BridgeError::InvalidInput(REPO_CONTENT_EDIT_ERR.to_string()));
-    }
-    if target.project_slug != project_slug {
-        return Err(BridgeError::NotFound(format!(
-            "project memory '{}'",
-            target.id
-        )));
-    }
-    if !can_mutate_hub_memory(&target, caller, ctx, require_pin_approval) {
-        return Err(BridgeError::Forbidden);
-    }
+    validate_merge_target(project_slug, caller, &target, ctx, require_pin_approval)?;
 
     let requested_recall = args.recall_mode.unwrap_or(target.recall);
     let mut merged_meta = target.meta.clone();
-    merged_meta.extend(args.meta);
-    let (effective_recall, effective_confidence, staged, final_meta) =
+    merged_meta.extend(args.meta.clone());
+    let (mut effective_recall, mut effective_confidence, staged, mut final_meta) =
         apply_pin_governance(requested_recall, ctx, require_pin_approval, merged_meta)?;
 
     let merged_links = union_links(&target.links, &links);
-    let demoted_ids = if effective_recall == MemoryRecallMode::Hidden {
+    let mut demoted_ids = if effective_recall == MemoryRecallMode::Hidden {
         Vec::new()
     } else {
         check_supersedes_links(
@@ -131,52 +178,69 @@ async fn execute_merge_remember(
         .await?
     };
 
-    let merged_scope = MemoryScope {
-        agents: if args.scope_agents.is_empty() {
-            target.scope.agents.clone()
-        } else {
-            args.scope_agents
-        },
-        modes: if args.scope_modes.is_empty() {
-            target.scope.modes.clone()
-        } else {
-            args.scope_modes
-        },
-    };
-
-    let patch = UpdateProjectMemory {
-        slug: clean_opt(args.slug.as_deref()),
-        title: Some(args.title),
-        body: Some(args.body),
-        recall: Some(effective_recall),
-        kind: clean_opt(args.kind.as_deref()),
-        concepts: Some(union_strings(&target.concepts, &args.concepts)),
-        triggers: Some(union_strings(&target.triggers, &args.triggers)),
-        scope: Some(merged_scope),
-        priority: args.priority,
-        confidence: Some(effective_confidence),
-        links: Some(merged_links),
-        meta: Some(final_meta),
-        ..Default::default()
-    };
-
-    let updated = state.store.update_memory(&target.id, patch).await?;
-    notify_memory_mutations(state, project_slug, &updated.id, &demoted_ids).await;
-
-    if staged {
-        Ok(json!({
-            "status": "staged_for_pin_approval",
-            "merged_into": target.id,
-            "memory": updated,
-            "note": STAGED_PIN_NOTE,
-        }))
+    let budget_overflow = if !staged && effective_recall == MemoryRecallMode::Pinned {
+        check_pinned_budget_for_existing_update(
+            state,
+            &target,
+            &spec.title,
+            &spec.body,
+            &demoted_ids,
+            pinned_char_budget,
+        )
+        .await?
     } else {
-        Ok(json!({
-            "status": "merged",
-            "merged_into": target.id,
-            "memory": updated,
-        }))
+        None
+    };
+    if budget_overflow.is_some() {
+        effective_recall = MemoryRecallMode::Hidden;
+        effective_confidence = MemoryConfidence::NeedsReview;
+        mark_pinned_budget_staged_meta(&mut final_meta);
+        demoted_ids.clear();
     }
+
+    let patch = build_merge_patch(
+        &target,
+        args,
+        effective_recall,
+        effective_confidence,
+        merged_links,
+        final_meta,
+    );
+    let updated = state.store.update_memory(&target.id, patch).await?;
+    if let Some(check) = budget_overflow {
+        return finalize_staged_budget_decision(
+            state,
+            project_slug,
+            &caller.agent_id,
+            updated,
+            &check,
+            Some(&target.id),
+        )
+        .await;
+    }
+
+    maybe_cancel_resolved_pinned_budget_approvals(
+        state,
+        project_slug,
+        &target.meta,
+        &updated,
+        "Resolved via bridge_memory_remember (merge)",
+    )
+    .await;
+    notify_memory_mutations(state, project_slug, &updated.id, &demoted_ids).await;
+    let status = if staged {
+        "staged_for_pin_approval"
+    } else {
+        "merged"
+    };
+    let mut out = json!({ "status": status, "merged_into": target.id, "memory": updated });
+    if staged && let Some(obj) = out.as_object_mut() {
+        obj.insert(
+            "note".to_string(),
+            Value::String(STAGED_PIN_NOTE.to_string()),
+        );
+    }
+    Ok(out)
 }
 
 struct CreateRememberParams<'a> {
@@ -190,6 +254,7 @@ struct CreateRememberParams<'a> {
     links: Vec<MemoryLink>,
     ctx: MemoryWriteContext,
     require_pin_approval: bool,
+    pinned_char_budget: usize,
     demoted_ids: Vec<String>,
 }
 
@@ -208,12 +273,33 @@ async fn execute_create_remember(
         links,
         ctx,
         require_pin_approval,
+        pinned_char_budget,
         demoted_ids,
     } = params;
 
     let requested_recall = args.recall_mode.unwrap_or(MemoryRecallMode::Ambient);
-    let (effective_recall, effective_confidence, staged, final_meta) =
+    let (mut effective_recall, mut effective_confidence, staged, mut final_meta) =
         apply_pin_governance(requested_recall, ctx, require_pin_approval, args.meta)?;
+
+    let budget_overflow = if !staged && effective_recall == MemoryRecallMode::Pinned {
+        check_pinned_budget_for_write(
+            state,
+            project_slug,
+            None,
+            &spec.title,
+            &spec.body,
+            &demoted_ids,
+            pinned_char_budget,
+        )
+        .await?
+    } else {
+        None
+    };
+    if budget_overflow.is_some() {
+        effective_recall = MemoryRecallMode::Hidden;
+        effective_confidence = MemoryConfidence::NeedsReview;
+        mark_pinned_budget_staged_meta(&mut final_meta);
+    }
 
     let slug = if let Some(explicit) = clean_opt(args.slug.as_deref()) {
         Some(explicit)
@@ -242,6 +328,18 @@ async fn execute_create_remember(
     };
 
     let saved = state.store.create_memory(input).await?;
+    if let Some(check) = budget_overflow {
+        return finalize_staged_budget_decision(
+            state,
+            project_slug,
+            caller_agent_id,
+            saved,
+            &check,
+            None,
+        )
+        .await;
+    }
+
     let active_demotions = if effective_recall == MemoryRecallMode::Hidden {
         &[]
     } else {
@@ -437,9 +535,11 @@ pub(crate) async fn handle_memory_remember(
                 caller,
                 target: *target,
                 args,
+                spec,
                 links,
                 ctx,
                 require_pin_approval,
+                pinned_char_budget: settings.pinned_char_budget,
             };
             execute_merge_remember(state, params).await
         }
@@ -455,6 +555,7 @@ pub(crate) async fn handle_memory_remember(
                 links,
                 ctx,
                 require_pin_approval,
+                pinned_char_budget: settings.pinned_char_budget,
                 demoted_ids,
             };
             execute_create_remember(state, params).await
@@ -942,7 +1043,7 @@ fn build_memory_update_patch(
         } else if ctx.is_human_admin_turn && existing.confidence == MemoryConfidence::NeedsReview {
             next_confidence = Some(MemoryConfidence::Confirmed);
             let mut m = next_meta.unwrap_or_else(|| existing.meta.clone());
-            m.remove(REQUESTED_RECALL_META_KEY);
+            clear_staging_meta(&mut m);
             next_meta = Some(m);
         }
     }
@@ -976,6 +1077,94 @@ fn build_memory_update_patch(
         ..Default::default()
     };
     Ok((patch, staged))
+}
+
+fn validate_candidate_update(
+    existing: &ProjectMemory,
+    patch: &UpdateProjectMemory,
+) -> BridgeResult<ValidatedMemorySpec> {
+    validate_memory_spec(
+        Some(patch.slug.as_deref().unwrap_or(&existing.slug)),
+        patch.title.as_deref().unwrap_or(&existing.title),
+        patch.body.as_deref().unwrap_or(&existing.body),
+        patch.kind.as_deref().unwrap_or(&existing.kind),
+        patch.concepts.as_deref().unwrap_or(&existing.concepts),
+        patch.triggers.as_deref().unwrap_or(&existing.triggers),
+        patch.scope.as_ref().unwrap_or(&existing.scope),
+        patch.priority.unwrap_or(existing.priority),
+        patch.links.as_deref().unwrap_or(&existing.links),
+        patch.meta.as_ref().unwrap_or(&existing.meta),
+    )
+}
+
+async fn resolve_update_demotions(
+    state: &McpState,
+    project_slug: &str,
+    existing: &ProjectMemory,
+    patch: &UpdateProjectMemory,
+    caller: &McpCaller,
+    ctx: MemoryWriteContext,
+    require_pin_approval: bool,
+) -> BridgeResult<Vec<String>> {
+    let effective_recall = patch.recall.unwrap_or(existing.recall);
+    let effective_links = patch.links.as_deref().unwrap_or(&existing.links);
+    if effective_recall != MemoryRecallMode::Hidden {
+        return check_supersedes_links(
+            state,
+            &SupersedesCheck {
+                project_slug,
+                links: effective_links,
+                caller,
+                ctx,
+                require_pin_approval,
+                source_id: Some(&existing.id),
+            },
+        )
+        .await;
+    }
+    if let Some(ref incoming_links) = patch.links {
+        let _ = check_supersedes_links(
+            state,
+            &SupersedesCheck {
+                project_slug,
+                links: incoming_links,
+                caller,
+                ctx,
+                require_pin_approval,
+                source_id: Some(&existing.id),
+            },
+        )
+        .await?;
+    }
+    Ok(Vec::new())
+}
+
+fn stage_update_patch_for_budget_overflow(
+    existing: &ProjectMemory,
+    patch: &mut UpdateProjectMemory,
+    demoted_ids: &mut Vec<String>,
+) {
+    patch.recall = Some(MemoryRecallMode::Hidden);
+    patch.confidence = Some(MemoryConfidence::NeedsReview);
+    let mut staged_meta = patch.meta.take().unwrap_or_else(|| existing.meta.clone());
+    mark_pinned_budget_staged_meta(&mut staged_meta);
+    patch.meta = Some(staged_meta);
+    demoted_ids.clear();
+}
+
+fn format_memory_update_response(updated: &ProjectMemory, staged: bool) -> Value {
+    if staged {
+        json!({
+            "status": "staged_for_pin_approval",
+            "memory": updated,
+            "note": STAGED_PIN_NOTE,
+        })
+    } else {
+        json!({
+            "status": "updated",
+            "memory": updated,
+        })
+    }
 }
 
 pub(crate) async fn handle_memory_update(
@@ -1022,56 +1211,61 @@ pub(crate) async fn handle_memory_update(
         return Err(BridgeError::Forbidden);
     }
 
-    let (patch, staged) =
+    let (mut patch, staged) =
         build_memory_update_patch(&existing, args, ctx, settings.require_pin_approval)?;
+    let validated = validate_candidate_update(&existing, &patch)?;
+    let mut demoted_ids = resolve_update_demotions(
+        state,
+        &project_slug,
+        &existing,
+        &patch,
+        caller,
+        ctx,
+        settings.require_pin_approval,
+    )
+    .await?;
+
     let effective_recall = patch.recall.unwrap_or(existing.recall);
-    let effective_links = patch.links.as_deref().unwrap_or(&existing.links);
-    let demoted_ids = if effective_recall != MemoryRecallMode::Hidden {
-        check_supersedes_links(
+    let budget_overflow = if !staged && effective_recall == MemoryRecallMode::Pinned {
+        check_pinned_budget_for_existing_update(
             state,
-            &SupersedesCheck {
-                project_slug: &project_slug,
-                links: effective_links,
-                caller,
-                ctx,
-                require_pin_approval: settings.require_pin_approval,
-                source_id: Some(&existing.id),
-            },
+            &existing,
+            &validated.title,
+            &validated.body,
+            &demoted_ids,
+            settings.pinned_char_budget,
         )
         .await?
-    } else if let Some(ref incoming_links) = patch.links {
-        let _ = check_supersedes_links(
-            state,
-            &SupersedesCheck {
-                project_slug: &project_slug,
-                links: incoming_links,
-                caller,
-                ctx,
-                require_pin_approval: settings.require_pin_approval,
-                source_id: Some(&existing.id),
-            },
-        )
-        .await?;
-        Vec::new()
     } else {
-        Vec::new()
+        None
     };
+    if budget_overflow.is_some() {
+        stage_update_patch_for_budget_overflow(&existing, &mut patch, &mut demoted_ids);
+    }
 
     let updated = state.store.update_memory(&existing.id, patch).await?;
-    notify_memory_mutations(state, &project_slug, &updated.id, &demoted_ids).await;
-
-    if staged {
-        Ok(json!({
-            "status": "staged_for_pin_approval",
-            "memory": updated,
-            "note": STAGED_PIN_NOTE,
-        }))
-    } else {
-        Ok(json!({
-            "status": "updated",
-            "memory": updated,
-        }))
+    if let Some(check) = budget_overflow {
+        return finalize_staged_budget_decision(
+            state,
+            &project_slug,
+            &caller.agent_id,
+            updated,
+            &check,
+            None,
+        )
+        .await;
     }
+
+    maybe_cancel_resolved_pinned_budget_approvals(
+        state,
+        &project_slug,
+        &existing.meta,
+        &updated,
+        "Resolved via bridge_memory_update",
+    )
+    .await;
+    notify_memory_mutations(state, &project_slug, &updated.id, &demoted_ids).await;
+    Ok(format_memory_update_response(&updated, staged))
 }
 
 // ---------------------------------------------------------------------------
@@ -1087,6 +1281,87 @@ struct ForgetMemoryArgs {
     id: String,
     #[serde(default, alias = "permanent")]
     hard_delete: bool,
+}
+
+async fn forget_hub_memory(
+    state: &McpState,
+    caller: &McpCaller,
+    ctx: MemoryWriteContext,
+    project_slug: &str,
+    existing: &ProjectMemory,
+    hard_delete: bool,
+) -> BridgeResult<Value> {
+    let (existing_approval_id, was_budget_blocked) =
+        extract_pinned_budget_staging_info(&existing.meta);
+
+    if hard_delete {
+        let _deleted_project = state.store.delete_memory(&existing.id).await?;
+        state
+            .hooks
+            .on_memory_mutated(project_slug, &existing.id, true)
+            .await;
+        cancel_pending_pinned_budget_approvals(
+            state,
+            project_slug,
+            &existing.id,
+            existing_approval_id.as_deref(),
+            "Staged memory was deleted via bridge_memory_forget",
+        )
+        .await;
+        return Ok(json!({
+            "status": "deleted",
+            "id": existing.id,
+            "project_slug": project_slug,
+            "hard_deleted": true,
+        }));
+    }
+
+    let settings = state.store.get_memory_settings(project_slug).await?;
+    if !can_mutate_hub_memory(existing, caller, ctx, settings.require_pin_approval) {
+        return Err(BridgeError::Forbidden);
+    }
+
+    let next_meta = if existing_approval_id.is_some() || was_budget_blocked {
+        let mut cleaned = existing.meta.clone();
+        clear_staging_meta(&mut cleaned);
+        Some(cleaned)
+    } else {
+        None
+    };
+
+    let updated = state
+        .store
+        .update_memory(
+            &existing.id,
+            UpdateProjectMemory {
+                recall: Some(MemoryRecallMode::Hidden),
+                meta: next_meta,
+                ..Default::default()
+            },
+        )
+        .await?;
+    if existing_approval_id.is_some() || was_budget_blocked {
+        cancel_pending_pinned_budget_approvals(
+            state,
+            project_slug,
+            &updated.id,
+            existing_approval_id.as_deref(),
+            "Staged memory was hidden via bridge_memory_forget",
+        )
+        .await;
+    }
+    state
+        .hooks
+        .on_memory_mutated(project_slug, &updated.id, false)
+        .await;
+
+    Ok(json!({
+        "status": "hidden",
+        "id": updated.id,
+        "project_slug": project_slug,
+        "hard_deleted": false,
+        "memory": updated,
+    }))
 }
 
 pub(crate) async fn handle_memory_forget(
@@ -1134,45 +1409,13 @@ pub(crate) async fn handle_memory_forget(
         }));
     }
 
-    if args.hard_delete {
-        let _deleted_project = state.store.delete_memory(&existing.id).await?;
-        state
-            .hooks
-            .on_memory_mutated(&project_slug, &existing.id, true)
-            .await;
-        return Ok(json!({
-            "status": "deleted",
-            "id": existing.id,
-            "project_slug": project_slug,
-            "hard_deleted": true,
-        }));
-    }
-
-    let settings = state.store.get_memory_settings(&project_slug).await?;
-    if !can_mutate_hub_memory(&existing, caller, ctx, settings.require_pin_approval) {
-        return Err(BridgeError::Forbidden);
-    }
-
-    let updated = state
-        .store
-        .update_memory(
-            &existing.id,
-            UpdateProjectMemory {
-                recall: Some(MemoryRecallMode::Hidden),
-                ..Default::default()
-            },
-        )
-        .await?;
-    state
-        .hooks
-        .on_memory_mutated(&project_slug, &updated.id, false)
-        .await;
-
-    Ok(json!({
-        "status": "hidden",
-        "id": updated.id,
-        "project_slug": project_slug,
-        "hard_deleted": false,
-        "memory": updated,
-    }))
+    forget_hub_memory(
+        state,
+        caller,
+        ctx,
+        &project_slug,
+        &existing,
+        args.hard_delete,
+    )
+    .await
 }

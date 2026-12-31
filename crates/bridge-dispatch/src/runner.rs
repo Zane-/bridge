@@ -63,16 +63,18 @@ mod shutdown;
 mod usage_limit;
 
 use completion::{Start, record_start, report_completion};
+use memory::{
+    HandoffSessionTransition, TurnStartSessionTransition, build_handoff_session_event,
+    build_turn_start_session_event, collect_worktree_changed_paths, fetch_pre_turn_context,
+    merge_touched_paths, non_empty_trimmed, notify_post_turn_context,
+    notify_session_lifecycle_event, primary_workstream_key, spawn_session_lifecycle_event,
+};
 pub use memory::{
     MAX_MEMORY_RECALL_QUERY_CHARS, MAX_POST_TURN_SUMMARY_CHARS, MAX_RECENTLY_INJECTED_MEMORY_IDS,
     MEMORY_RECALL_HOOK_ID, MemoryInjectionMeta, SessionMemoryState, TurnContextOutcome,
     build_memory_recall_query, build_post_turn_trigger_summary, extract_memory_injection_meta,
-    extract_touched_paths_from_turn, legacy_recall_request_from_pre_turn, truncate_utf8_summary,
-};
-use memory::{
-    TurnStartSessionTransition, build_turn_start_session_event, collect_worktree_changed_paths,
-    fetch_pre_turn_context, merge_touched_paths, non_empty_trimmed, notify_post_turn_context,
-    spawn_session_lifecycle_event,
+    extract_touched_paths_from_turn, format_session_lifecycle_reason,
+    legacy_recall_request_from_pre_turn, truncate_utf8_summary,
 };
 use notes::{note, note_dropped, note_trigger, note_trigger_until};
 use retry::{DEFAULT_RETRY_DELAYS, RetryWait, is_retryable, session_missing, wait_to_retry};
@@ -2966,6 +2968,13 @@ async fn execute_single_trigger(
     let skills_section = (!selected_skills.prompt_section.is_empty())
         .then_some(selected_skills.prompt_section.as_str());
 
+    let workstream_key = primary_workstream_key(
+        thread_meta.as_ref(),
+        &scope.scope_key,
+        subagent_context.as_ref(),
+        &new_messages,
+    );
+
     // Emit best-effort session lifecycle transition (Started / Resumed / Rotated).
     spawn_session_lifecycle_event(
         agent.client.clone(),
@@ -2974,12 +2983,15 @@ async fn execute_single_trigger(
             project_slug,
             agent_id,
             run_id: &run.id,
+            scope_key: &scope.scope_key,
+            workstream: workstream_key.as_deref(),
             resume_existing,
             current_session_id: &route.session_id,
             prior_session_id: prior_session_id.as_deref(),
             policy_force_rotate,
             workspace_changed: cwd_changed || cwd_diverged,
         }),
+        Some((turn_profile, run.id.clone())),
     );
 
     // Run M2 pre-turn context hooks (`POST /api/projects/{slug}/context/pre-turn`) with
@@ -3267,7 +3279,13 @@ async fn execute_single_trigger(
             }
             if was_resuming || had_lost_session {
                 emitted_retry_rotation = true;
-                let rotated_sid = non_empty_trimmed(&turn_req.session_id).or(prev_attempt_sid);
+                let rotated_sid =
+                    non_empty_trimmed(&turn_req.session_id).or_else(|| prev_attempt_sid.clone());
+                let cause = if had_lost_session {
+                    "lost_session"
+                } else {
+                    "retry_cold_session"
+                };
                 spawn_session_lifecycle_event(
                     agent.client.clone(),
                     project_slug.clone(),
@@ -3277,15 +3295,16 @@ async fn execute_single_trigger(
                         session_id: rotated_sid,
                         agent_id: Some(agent_id.clone()),
                         run_id: Some(run.id.clone()),
-                        reason: Some(
-                            if had_lost_session {
-                                "lost_session"
-                            } else {
-                                "retry_cold_session"
-                            }
-                            .to_string(),
-                        ),
+                        reason: Some(format_session_lifecycle_reason(
+                            cause,
+                            &scope.scope_key,
+                            workstream_key.as_deref(),
+                            prev_attempt_sid.as_deref(),
+                            None,
+                        )),
+                        trusted_origin: false,
                     },
+                    Some((turn_profile, run.id.clone())),
                 );
             }
             if used_resume_memory_dedup {
@@ -3522,33 +3541,54 @@ async fn execute_single_trigger(
         }
     }
 
-    if (completion.clear_session_id || lost_session)
+    let completion_rotated_event = if (completion.clear_session_id || lost_session)
         && !emitted_retry_rotation
         && (lost_session
             || context_missing
             || prior_session_id.is_some()
             || confirmed_sid.is_some())
     {
-        spawn_session_lifecycle_event(
-            agent.client.clone(),
-            project_slug.clone(),
-            SessionLifecycleEvent {
-                kind: SessionLifecycleKind::Rotated,
-                project_slug: project_slug.clone(),
-                session_id: confirmed_sid.clone().or_else(|| prior_session_id.clone()),
-                agent_id: Some(agent_id.clone()),
-                run_id: Some(completion.run_id.clone()),
-                reason: Some(
-                    if lost_session {
-                        "lost_session"
-                    } else {
-                        "session_cleared"
-                    }
-                    .to_string(),
-                ),
-            },
-        );
-    }
+        let cause = if lost_session {
+            "lost_session"
+        } else {
+            "session_cleared"
+        };
+        let prev_sid = prior_session_id.as_deref().or(confirmed_sid.as_deref());
+        Some(SessionLifecycleEvent {
+            kind: SessionLifecycleKind::Rotated,
+            project_slug: project_slug.clone(),
+            session_id: confirmed_sid.clone().or_else(|| prior_session_id.clone()),
+            agent_id: Some(agent_id.clone()),
+            run_id: Some(completion.run_id.clone()),
+            reason: Some(format_session_lifecycle_reason(
+                cause,
+                &scope.scope_key,
+                workstream_key.as_deref(),
+                prev_sid,
+                None,
+            )),
+            trusted_origin: false,
+        })
+    } else {
+        None
+    };
+
+    let completion_handoff_event = if completion.run_state == DispatchRunState::Succeeded
+        && let Some(ref sub) = subagent_context
+    {
+        Some(build_handoff_session_event(&HandoffSessionTransition {
+            project_slug,
+            agent_id,
+            run_id: &completion.run_id,
+            session_id: confirmed_sid.clone(),
+            cause: "subagent_handoff",
+            scope_key: &scope.scope_key,
+            workstream: workstream_key.as_deref(),
+            target_agent: Some(&sub.parent_agent_id),
+        }))
+    } else {
+        None
+    };
 
     let mut post_turn_paths = pre_turn_req.touched_paths.clone();
     if completion.worktree_branch.is_some() && completion.run_state == DispatchRunState::Succeeded {
@@ -3578,9 +3618,15 @@ async fn execute_single_trigger(
             .unwrap_or_default()
     };
     let response_summary = truncate_utf8_summary(raw_response_summary, MAX_POST_TURN_SUMMARY_CHARS);
-    // Await the fast fail-open async-accept POST /context/post-turn BEFORE `report_completion` so
-    // the Hub validates `trusted_origin` while `run.state` is still `Claimed | Running`.
-    notify_post_turn_context(
+    let completion_dispatched = Some(DispatchedHeaders {
+        profile: turn_profile,
+        run_id: &completion.run_id,
+    });
+    // Await the fast fail-open async-accept POST /context/post-turn and any completion-time
+    // POST /context/session-event calls (`Rotated` / `Handoff`) concurrently BEFORE
+    // `report_completion` so the Hub validates `trusted_origin` while `run.state` is still
+    // `Claimed | Running`.
+    let post_turn_fut = notify_post_turn_context(
         &agent.client,
         project_slug,
         PostTurnContext {
@@ -3595,12 +3641,31 @@ async fn execute_single_trigger(
             success: completion.run_state == DispatchRunState::Succeeded,
             trusted_origin: false,
         },
-        Some(DispatchedHeaders {
-            profile: turn_profile,
-            run_id: &completion.run_id,
-        }),
-    )
-    .await;
+        completion_dispatched,
+    );
+    let rotated_fut = async {
+        if let Some(event) = completion_rotated_event {
+            notify_session_lifecycle_event(
+                &agent.client,
+                project_slug,
+                event,
+                completion_dispatched,
+            )
+            .await;
+        }
+    };
+    let handoff_fut = async {
+        if let Some(event) = completion_handoff_event {
+            notify_session_lifecycle_event(
+                &agent.client,
+                project_slug,
+                event,
+                completion_dispatched,
+            )
+            .await;
+        }
+    };
+    tokio::join!(post_turn_fut, rotated_fut, handoff_fut);
 
     let recorded = report_completion(&agent.client, &completion, worker_id, hold).await;
     // Release the OS worktree lock only after the CLI process group has exited and completion has

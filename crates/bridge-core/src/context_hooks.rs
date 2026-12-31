@@ -321,6 +321,9 @@ pub struct SessionLifecycleEvent {
     /// Optional human-readable reason or transition detail.
     #[serde(default)]
     pub reason: Option<String>,
+    /// Whether the lifecycle event originated from a trusted principal/channel (fail-closed default `false`).
+    #[serde(default)]
+    pub trusted_origin: bool,
 }
 
 /// Single traceable item emitted by a hook (e.g. a recalled memory or triggered skill).
@@ -920,6 +923,12 @@ mod tests {
         assert!(!ctx.trusted_origin);
         assert!(!ctx.success);
         assert_eq!(ctx.touched_paths, Vec::<String>::new());
+
+        let event: SessionLifecycleEvent =
+            serde_json::from_str(r#"{"kind":"handoff","project_slug":"alpha"}"#).unwrap();
+        assert_eq!(event.kind, SessionLifecycleKind::Handoff);
+        assert_eq!(event.project_slug, "alpha");
+        assert!(!event.trusted_origin);
     }
 
     #[test]

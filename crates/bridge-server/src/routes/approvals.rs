@@ -9,9 +9,10 @@ use axum::http::HeaderMap;
 use bridge_core::{
     AgentRole, ApprovalFilter, ApprovalKind, ApprovalOptionInput, ApprovalRequest, ApprovalState,
     BridgeError, CreateApproval, DecideApproval, MILESTONE_HUMAN_CHECK_ACTION_KIND,
-    MILESTONE_HUMAN_CHECK_PAUSE_OPTION, MemberRole, MessageSource, ProjectDispatchSettingsPatch,
-    SYSTEM_AUTHOR_ID, TOOL_APPROVAL_ALLOW_ALWAYS_PREFIX, TOOL_COMMAND_APPROVAL_ACTION_KIND,
-    ThreadFollow, ToolchainPreset, UpdateMilestone, normalize_toolchains, validate_allowed_command,
+    MILESTONE_HUMAN_CHECK_PAUSE_OPTION, MemberRole, MessageSource,
+    PINNED_BUDGET_DECISION_ACTION_KIND, ProjectDispatchSettingsPatch, SYSTEM_AUTHOR_ID,
+    TOOL_APPROVAL_ALLOW_ALWAYS_PREFIX, TOOL_COMMAND_APPROVAL_ACTION_KIND, ThreadFollow,
+    ToolchainPreset, UpdateMilestone, normalize_toolchains, validate_allowed_command,
 };
 use bridge_mcp::McpCaller;
 use serde::Deserialize;
@@ -171,6 +172,13 @@ pub async fn create_approval(
 ) -> ApiResult<Json<ApprovalRequest>> {
     let caller = extract_caller(caller_ext)?;
     require_write(&caller)?;
+    if body
+        .action_kind
+        .trim()
+        .eq_ignore_ascii_case(PINNED_BUDGET_DECISION_ACTION_KIND)
+    {
+        return Err(BridgeError::Forbidden.into());
+    }
 
     let created = state
         .store
@@ -271,6 +279,10 @@ pub async fn decide_approval(
         && decided.requester_id == SYSTEM_AUTHOR_ID
     {
         apply_milestone_human_check_decision(&state, &decided).await?;
+    }
+
+    if is_owner_web_admin && decided.action_kind == PINNED_BUDGET_DECISION_ACTION_KIND {
+        crate::memory::reconcile_pinned_budget_decision(&state, &decided).await;
     }
 
     Ok(Json(json!({

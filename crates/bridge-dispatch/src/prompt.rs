@@ -372,6 +372,21 @@ fn write_project_memory_directive(out: &mut String, input: &TurnPromptInput<'_>)
                  full entries); use `bridge_memory_update` / `bridge_memory_forget` to revise or \
                  retire stale entries."
             );
+            let _ = writeln!(
+                out,
+                "- When finishing a substantial milestone, architecture change, or multi-PR handoff, \
+                 compact a living `checkpoint` via `bridge_memory_checkpoint` (with `touched_files`, \
+                 `key_decisions`, `open_risks`, `next_steps`, and linked \
+                 `milestone_id`/`item_id`/`thread_id`) so future disjoint sessions and cross-model \
+                 teammates start warm."
+            );
+            let _ = writeln!(
+                out,
+                "- Whenever you diagnose and fix a non-trivial bug root cause, record or update a \
+                 `playbook` via `bridge_memory_checkpoint(kind=\"playbook\", ...)` (`symptom`, \
+                 `root_cause`, `diagnostic_steps`, `fix_pattern`, `regression_tests`) so the team \
+                 never re-investigates the same bug twice."
+            );
         }
         PermissionProfile::ReadReviewReply => {
             let _ = writeln!(

@@ -29,6 +29,7 @@ use axum::Json;
 use axum::Router;
 use axum::extract::{Extension, Path, Query, State};
 use axum::http::StatusCode;
+use axum::response::{IntoResponse, Response};
 use axum::routing::{get, patch, post};
 use bridge_core::{
     AgentRole, BridgeError, CreateProjectMemory, DEFAULT_MEMORY_KIND, DEFAULT_MEMORY_PRIORITY,
@@ -37,7 +38,9 @@ use bridge_core::{
     MemoryRecallLogEntry, MemoryRecallMode, MemoryRecallResponse, MemoryScope, MemorySource,
     ProjectMemoriesResponse, ProjectMemory, ProjectMemorySettings, SUBAGENT_CHANNEL_PREFIX,
     SkillMode, UpdateProjectMemory, UpdateProjectMemorySettings, UpsertRepoMemoryOverride,
-    count_memory_concepts, count_memory_modes, slugify_memory_title, validate_memory_spec,
+    apply_memory_settings_patch, count_memory_concepts, count_memory_modes,
+    estimate_memory_pinned_chars, estimate_tokens, evaluate_pinned_budget, slugify_memory_title,
+    validate_memory_spec,
 };
 use bridge_mcp::McpCaller;
 use serde::{Deserialize, Serialize};
@@ -47,13 +50,15 @@ use tracing::warn;
 use crate::auth::require_write;
 use crate::error::{ApiError, ApiResult};
 use crate::memory::{
-    MAX_REPO_MEMORY_FILES, RecallRequest, export_project_memories, import_project_memories,
-    sync_project_mirror,
+    MAX_REPO_MEMORY_FILES, PINNED_BUDGET_APPROVAL_ID_META_KEY, PINNED_BUDGET_BLOCKED_META_KEY,
+    PinnedBudgetAction, REQUESTED_RECALL_META_KEY, RecallRequest, ResolvePinnedBudgetResponse,
+    auto_cancel_pinned_budget_approvals, clear_pinned_staging_meta, evaluate_project_pinned_budget,
+    export_project_memories, import_project_memories_with_budget, mark_pinned_budget_staged_meta,
+    resolve_pinned_budget_overflow, stage_memory_for_budget_decision, sync_project_mirror,
 };
 use crate::routes::{clean_opt, extract_caller};
 use crate::state::AppState;
 
-const REQUESTED_RECALL_META_KEY: &str = "requested_recall_mode";
 const PINNED_SECTION_HEADER: &str = "[PINNED MEMORIES]\nAlways follow these project rules:\n\n";
 const REPO_ID_PREFIX: &str = "repo:";
 
@@ -71,6 +76,10 @@ pub fn routes() -> Router<AppState> {
         .route(
             "/api/projects/{slug}/memories/settings",
             get(get_memory_settings).patch(update_memory_settings),
+        )
+        .route(
+            "/api/projects/{slug}/memories/pinned-budget/resolve",
+            post(resolve_pinned_budget),
         )
         .route(
             "/api/projects/{slug}/memories/recall",
@@ -430,11 +439,15 @@ async fn list_project_memories(
     }
 
     let embedding_status = state.memory_engine.embedding_status(&clean_slug).await?;
+    let pinned_token_count = estimate_tokens(pinned_chars_used);
+    let pinned_token_budget = settings.pinned_token_budget();
     let response = ProjectMemoriesResponse {
         project_slug: clean_slug,
         settings,
         counts,
         pinned_chars_used,
+        pinned_token_count,
+        pinned_token_budget,
         embedding_status,
         repo_ref: effective.repo_ref,
         repo_commit_sha: effective.repo_commit_sha,
@@ -541,7 +554,7 @@ async fn create_project_memory(
     caller_ext: Option<Extension<McpCaller>>,
     Path(slug): Path<String>,
     Json(body): Json<CreateMemoryRequest>,
-) -> ApiResult<(StatusCode, Json<ProjectMemory>)> {
+) -> ApiResult<Response> {
     let caller = extract_caller(caller_ext)?;
     require_write(&caller)?;
     let clean_slug = require_project_exists(&state, &slug).await?;
@@ -553,14 +566,15 @@ async fn create_project_memory(
     let settings = state.store.get_memory_settings(&clean_slug).await?;
 
     let mut meta = body.meta;
-    let (effective_recall, effective_confidence, effective_source) = resolve_create_governance(
-        &caller,
-        is_admin,
-        body.recall,
-        body.confidence,
-        settings.require_pin_approval,
-        &mut meta,
-    )?;
+    let (mut effective_recall, mut effective_confidence, effective_source) =
+        resolve_create_governance(
+            &caller,
+            is_admin,
+            body.recall,
+            body.confidence,
+            settings.require_pin_approval,
+            &mut meta,
+        )?;
 
     let kind = clean_opt(Some(body.kind)).unwrap_or_else(default_kind);
     let explicit_slug = clean_opt(body.slug);
@@ -577,8 +591,29 @@ async fn create_project_memory(
         &meta,
     )?;
 
-    let demoted_ids =
-        check_supersedes_links(&state, &clean_slug, &spec.links, &caller, is_admin, None).await?;
+    let overflow_check = if effective_recall == MemoryRecallMode::Pinned
+        && effective_confidence != MemoryConfidence::NeedsReview
+    {
+        let (_, check) =
+            evaluate_project_pinned_budget(&state, &clean_slug, None, &spec.title, &spec.body)
+                .await?;
+        if check.exceeds_budget {
+            effective_recall = MemoryRecallMode::Hidden;
+            effective_confidence = MemoryConfidence::NeedsReview;
+            mark_pinned_budget_staged_meta(&mut meta);
+            Some(check)
+        } else {
+            None
+        }
+    } else {
+        None
+    };
+
+    let demoted_ids = if effective_recall == MemoryRecallMode::Hidden {
+        Vec::new()
+    } else {
+        check_supersedes_links(&state, &clean_slug, &spec.links, &caller, is_admin, None).await?
+    };
 
     let final_slug = if explicit_slug.is_some() {
         explicit_slug
@@ -587,6 +622,7 @@ async fn create_project_memory(
         Some(resolve_auto_unique_slug(&state, &clean_slug, &base).await?)
     };
 
+    let requester_id = caller.agent_id;
     let input = CreateProjectMemory {
         project_slug: clean_slug.clone(),
         slug: final_slug,
@@ -600,13 +636,20 @@ async fn create_project_memory(
         priority: body.priority,
         source: effective_source,
         repo_path: None,
-        author_id: caller.agent_id,
+        author_id: requester_id.clone(),
         confidence: effective_confidence,
         links: body.links,
         meta,
     };
 
     let saved = state.store.create_memory(input).await?;
+    if let Some(check) = overflow_check {
+        let decision =
+            stage_memory_for_budget_decision(&state, &clean_slug, &requester_id, saved, check)
+                .await?;
+        return Ok((StatusCode::CONFLICT, Json(decision.to_json())).into_response());
+    }
+
     state
         .memory_engine
         .on_memory_mutated(&clean_slug, &saved.id, false)
@@ -618,7 +661,7 @@ async fn create_project_memory(
             .await;
     }
 
-    Ok((StatusCode::CREATED, Json(saved)))
+    Ok((StatusCode::CREATED, Json(saved)).into_response())
 }
 
 // ---------------------------------------------------------------------------
@@ -671,6 +714,35 @@ impl UpdateMemoryRequest {
     }
 }
 
+async fn ensure_repo_pinned_override_within_budget(
+    state: &AppState,
+    project_slug: &str,
+    effective_memories: &[ProjectMemory],
+    target: &ProjectMemory,
+    next_recall: Option<MemoryRecallMode>,
+) -> ApiResult<()> {
+    let was_active_pinned = target.recall == MemoryRecallMode::Pinned
+        && target.confidence != MemoryConfidence::NeedsReview;
+    if next_recall != Some(MemoryRecallMode::Pinned) || was_active_pinned {
+        return Ok(());
+    }
+    let settings = state.store.get_memory_settings(project_slug).await?;
+    let check = evaluate_pinned_budget(
+        effective_memories,
+        Some(&target.id),
+        &target.title,
+        &target.body,
+        settings.pinned_char_budget,
+    );
+    if check.exceeds_budget {
+        return Err(ApiError(BridgeError::Conflict(format!(
+            "pinning repository memory '{}' would exceed the pinned memory budget (~{} / {} tokens); demote or compact existing pinned memories first",
+            target.slug, check.projected_tokens, check.budget_tokens
+        ))));
+    }
+    Ok(())
+}
+
 async fn patch_repo_memory_override(
     state: &AppState,
     caller: &McpCaller,
@@ -716,8 +788,9 @@ async fn patch_repo_memory_override(
         .await?;
     let mut target = effective
         .memories
-        .into_iter()
+        .iter()
         .find(|m| m.id == clean_id && m.source == MemorySource::Repo)
+        .cloned()
         .ok_or_else(|| ApiError::not_found(format!("repository memory '{clean_id}'")))?;
     let repo_path = target
         .repo_path
@@ -740,6 +813,15 @@ async fn patch_repo_memory_override(
     let next_priority = body
         .priority
         .or_else(|| existing_override.as_ref().and_then(|ov| ov.priority));
+
+    ensure_repo_pinned_override_within_budget(
+        state,
+        &project_slug,
+        &effective.memories,
+        &target,
+        next_recall,
+    )
+    .await?;
 
     state
         .store
@@ -800,7 +882,7 @@ fn resolve_update_governance(
     let (recall, confidence) = match body.approve_pin {
         Some(true) => {
             let mut merged = next_meta.unwrap_or_else(|| existing.meta.clone());
-            merged.remove(REQUESTED_RECALL_META_KEY);
+            clear_pinned_staging_meta(&mut merged);
             next_meta = Some(merged);
             (
                 Some(MemoryRecallMode::Pinned),
@@ -809,7 +891,7 @@ fn resolve_update_governance(
         }
         Some(false) => {
             let mut merged = next_meta.unwrap_or_else(|| existing.meta.clone());
-            merged.remove(REQUESTED_RECALL_META_KEY);
+            clear_pinned_staging_meta(&mut merged);
             next_meta = Some(merged);
             (
                 Some(body.recall.unwrap_or(MemoryRecallMode::Ambient)),
@@ -819,10 +901,14 @@ fn resolve_update_governance(
         None => {
             if is_admin
                 && body.recall.is_some()
-                && existing.meta.contains_key(REQUESTED_RECALL_META_KEY)
+                && (existing.meta.contains_key(REQUESTED_RECALL_META_KEY)
+                    || existing.meta.contains_key(PINNED_BUDGET_BLOCKED_META_KEY)
+                    || existing
+                        .meta
+                        .contains_key(PINNED_BUDGET_APPROVAL_ID_META_KEY))
             {
                 let mut merged = next_meta.unwrap_or_else(|| existing.meta.clone());
-                merged.remove(REQUESTED_RECALL_META_KEY);
+                clear_pinned_staging_meta(&mut merged);
                 next_meta = Some(merged);
             }
             let next_confidence = if is_admin
@@ -843,13 +929,133 @@ fn resolve_update_governance(
     })
 }
 
+struct UpdateBudgetStagingContext<'a> {
+    existing: &'a ProjectMemory,
+    requester_id: &'a str,
+    existing_approval_id: Option<&'a str>,
+    effective_recall: MemoryRecallMode,
+    effective_confidence: MemoryConfidence,
+}
+
+async fn maybe_stage_update_for_pinned_budget(
+    state: &AppState,
+    ctx: &UpdateBudgetStagingContext<'_>,
+    next_meta: Option<&BTreeMap<String, Value>>,
+    body: &UpdateMemoryRequest,
+) -> ApiResult<Option<Response>> {
+    let next_title = body.title.as_deref().unwrap_or(&ctx.existing.title);
+    let next_body = body.body.as_deref().unwrap_or(&ctx.existing.body);
+    let was_active_pinned = ctx.existing.recall == MemoryRecallMode::Pinned
+        && ctx.existing.confidence != MemoryConfidence::NeedsReview;
+    let needs_budget_check = ctx.effective_recall == MemoryRecallMode::Pinned
+        && ctx.effective_confidence != MemoryConfidence::NeedsReview
+        && (!was_active_pinned
+            || body.approve_pin == Some(true)
+            || estimate_memory_pinned_chars(next_title, next_body)
+                > estimate_memory_pinned_chars(&ctx.existing.title, &ctx.existing.body));
+    if !needs_budget_check {
+        return Ok(None);
+    }
+
+    let (_, check) = evaluate_project_pinned_budget(
+        state,
+        &ctx.existing.project_slug,
+        Some(&ctx.existing.id),
+        next_title,
+        next_body,
+    )
+    .await?;
+    if !check.exceeds_budget {
+        return Ok(None);
+    }
+
+    let mut staged_meta = next_meta
+        .cloned()
+        .unwrap_or_else(|| ctx.existing.meta.clone());
+    mark_pinned_budget_staged_meta(&mut staged_meta);
+    if let Some(existing_apr) = ctx.existing_approval_id {
+        staged_meta.insert(
+            PINNED_BUDGET_APPROVAL_ID_META_KEY.to_string(),
+            Value::String(existing_apr.to_string()),
+        );
+    }
+    let staged = state
+        .store
+        .update_memory(
+            &ctx.existing.id,
+            UpdateProjectMemory {
+                slug: clean_opt(body.slug.clone()),
+                title: body.title.clone(),
+                body: body.body.clone(),
+                recall: Some(MemoryRecallMode::Hidden),
+                kind: clean_opt(body.kind.clone()),
+                concepts: body.concepts.clone(),
+                triggers: body.triggers.clone(),
+                scope: body.scope.clone(),
+                priority: body.priority,
+                source: None,
+                repo_path: None,
+                confidence: Some(MemoryConfidence::NeedsReview),
+                links: body.links.clone(),
+                meta: Some(staged_meta),
+                approve_pin: None,
+            },
+        )
+        .await?;
+    let decision = stage_memory_for_budget_decision(
+        state,
+        &ctx.existing.project_slug,
+        ctx.requester_id,
+        staged,
+        check,
+    )
+    .await?;
+    Ok(Some(
+        (StatusCode::CONFLICT, Json(decision.to_json())).into_response(),
+    ))
+}
+
+async fn apply_memory_update_and_notify(
+    state: &AppState,
+    existing: &ProjectMemory,
+    patch: UpdateProjectMemory,
+    demoted_ids: Vec<String>,
+    existing_approval_id: Option<&str>,
+) -> ApiResult<ProjectMemory> {
+    let updated = state.store.update_memory(&existing.id, patch).await?;
+    state
+        .memory_engine
+        .on_memory_mutated(&existing.project_slug, &updated.id, false)
+        .await;
+    for demoted_id in demoted_ids {
+        state
+            .memory_engine
+            .on_memory_mutated(&existing.project_slug, &demoted_id, false)
+            .await;
+    }
+    if (existing_approval_id.is_some()
+        || existing.meta.contains_key(PINNED_BUDGET_BLOCKED_META_KEY))
+        && updated.confidence != MemoryConfidence::NeedsReview
+    {
+        auto_cancel_pinned_budget_approvals(
+            state,
+            &existing.project_slug,
+            &updated.id,
+            existing_approval_id,
+            "Resolved directly via PATCH /api/memories/{id}",
+        )
+        .await;
+    }
+    Ok(updated)
+}
+
 /// `PATCH /api/memories/{id}`
 async fn update_project_memory(
     State(state): State<AppState>,
     caller_ext: Option<Extension<McpCaller>>,
     Path(id): Path<String>,
     Json(body): Json<UpdateMemoryRequest>,
-) -> ApiResult<Json<ProjectMemory>> {
+) -> ApiResult<Response> {
     let caller = extract_caller(caller_ext)?;
     require_write(&caller)?;
 
@@ -858,7 +1064,9 @@ async fn update_project_memory(
         return Err(ApiError::bad_request("memory id must not be empty"));
     }
     if clean_id.starts_with(REPO_ID_PREFIX) {
-        return patch_repo_memory_override(&state, &caller, &clean_id, body).await;
+        return Ok(patch_repo_memory_override(&state, &caller, &clean_id, body)
+            .await?
+            .into_response());
     }
 
     let Some(existing) = state.store.get_memory(&clean_id).await? else {
@@ -877,12 +1085,36 @@ async fn update_project_memory(
     }
 
     let is_admin = is_hub_owner_admin(&caller);
+    let existing_approval_id = existing
+        .meta
+        .get(PINNED_BUDGET_APPROVAL_ID_META_KEY)
+        .and_then(Value::as_str)
+        .map(ToString::to_string);
     let ResolvedUpdateGovernance {
         recall,
         confidence,
         meta: next_meta,
     } = resolve_update_governance(&caller, is_admin, &existing, &body)?;
     let effective_recall = recall.unwrap_or(existing.recall);
+    let effective_confidence = confidence.unwrap_or(existing.confidence);
+
+    if let Some(staged_resp) = maybe_stage_update_for_pinned_budget(
+        &state,
+        &UpdateBudgetStagingContext {
+            existing: &existing,
+            requester_id: &caller.agent_id,
+            existing_approval_id: existing_approval_id.as_deref(),
+            effective_recall,
+            effective_confidence,
+        },
+        next_meta.as_ref(),
+        &body,
+    )
+    .await?
+    {
+        return Ok(staged_resp);
+    }
+
     let effective_links = body.links.as_deref().unwrap_or(&existing.links);
     let demoted_ids = if effective_recall == MemoryRecallMode::Hidden {
         Vec::new()
@@ -916,19 +1148,15 @@ async fn update_project_memory(
         approve_pin: body.approve_pin,
     };
 
-    let updated = state.store.update_memory(&existing.id, patch).await?;
-    state
-        .memory_engine
-        .on_memory_mutated(&existing.project_slug, &updated.id, false)
-        .await;
-    for demoted_id in demoted_ids {
-        state
-            .memory_engine
-            .on_memory_mutated(&existing.project_slug, &demoted_id, false)
-            .await;
-    }
-
-    Ok(Json(updated))
+    let updated = apply_memory_update_and_notify(
+        &state,
+        &existing,
+        patch,
+        demoted_ids,
+        existing_approval_id.as_deref(),
+    )
+    .await?;
+    Ok(Json(updated).into_response())
 }
 
 // ---------------------------------------------------------------------------
@@ -959,6 +1187,14 @@ async fn delete_project_memory(
         .memory_engine
         .on_memory_mutated(&project_slug, &clean_id, true)
         .await;
+    auto_cancel_pinned_budget_approvals(
+        &state,
+        &project_slug,
+        &clean_id,
+        None,
+        "Staged memory was deleted",
+    )
+    .await;
 
     Ok(Json(json!({
         "deleted": true,
@@ -998,6 +1234,7 @@ async fn update_memory_settings(
     let clean_slug = require_project_exists(&state, &slug).await?;
 
     let before = state.store.get_memory_settings(&clean_slug).await?;
+    let _ = apply_memory_settings_patch(before.clone(), &patch)?;
     let saved = state
         .store
         .upsert_memory_settings(&clean_slug, patch)
@@ -1044,6 +1281,42 @@ async fn update_memory_settings(
     }
 
     Ok(Json(saved))
+}
+
+// ---------------------------------------------------------------------------
+// 6b. POST /api/projects/{slug}/memories/pinned-budget/resolve
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Deserialize)]
+struct ResolvePinnedBudgetBody {
+    memory_id: String,
+    action: String,
+    #[serde(default)]
+    evict_memory_ids: Vec<String>,
+}
+
+/// `POST /api/projects/{slug}/memories/pinned-budget/resolve` (Hub owner/admin only).
+async fn resolve_pinned_budget(
+    State(state): State<AppState>,
+    caller_ext: Option<Extension<McpCaller>>,
+    Path(slug): Path<String>,
+    Json(body): Json<ResolvePinnedBudgetBody>,
+) -> ApiResult<Json<ResolvePinnedBudgetResponse>> {
+    let caller = extract_caller(caller_ext)?;
+    require_hub_owner_admin(&caller)?;
+    let clean_slug = require_project_exists(&state, &slug).await?;
+
+    let action = PinnedBudgetAction::from_str(&body.action)?;
+    let response = resolve_pinned_budget_overflow(
+        &state,
+        &clean_slug,
+        &body.memory_id,
+        action,
+        &body.evict_memory_ids,
+        true,
+    )
+    .await?;
+    Ok(Json(response))
 }
 
 // ---------------------------------------------------------------------------
@@ -1253,7 +1526,9 @@ struct ImportMemoriesResponse {
     created: usize,
     updated: usize,
     skipped: usize,
+    staged: usize,
     skipped_slugs: Vec<String>,
+    staged_approval_ids: Vec<String>,
     errors: Vec<String>,
     memories: Vec<ProjectMemory>,
 }
@@ -1278,8 +1553,8 @@ async fn import_memories(
         )));
     }
 
-    let outcome = import_project_memories(
-        state.store.as_ref(),
+    let outcome = import_project_memories_with_budget(
+        &state,
         &clean_slug,
         &body.files,
         &caller.agent_id,
@@ -1290,16 +1565,10 @@ async fn import_memories(
     let created = outcome.created.len();
     let updated = outcome.updated.len();
     let skipped = outcome.skipped.len();
+    let staged = outcome.staged_approval_ids.len();
     let mut memories = Vec::with_capacity(created + updated);
     memories.extend(outcome.created);
     memories.extend(outcome.updated);
-
-    for memory in &memories {
-        state
-            .memory_engine
-            .on_memory_mutated(&clean_slug, &memory.id, false)
-            .await;
-    }
 
     Ok(Json(ImportMemoriesResponse {
         project_slug: clean_slug,
@@ -1307,7 +1576,9 @@ async fn import_memories(
         created,
         updated,
         skipped,
+        staged,
         skipped_slugs: outcome.skipped,
+        staged_approval_ids: outcome.staged_approval_ids,
         errors: outcome.errors,
         memories,
     }))

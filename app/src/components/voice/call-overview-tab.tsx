@@ -3,6 +3,7 @@ import { Pressable, Text, useWindowDimensions, View } from 'react-native';
 
 import { Avatar } from '@/components/avatar';
 import { Badge } from '@/components/badge';
+import type { VoiceIdentity } from '@/lib/voice';
 import { radius, spacing, typography, useAppTheme } from '@/theme';
 import type { Call, CallLine } from '@/types/bridge';
 
@@ -12,8 +13,10 @@ export function CallOverviewTab({
   call,
   lines,
   activeSpeaker,
+  activeAudioSpeakers = [],
   mediaAvailable,
   mediaUnavailableReason,
+  audioConnected = false,
   canPropose,
   onProposeTask,
   onOpenTranscript,
@@ -21,8 +24,10 @@ export function CallOverviewTab({
   call: Call;
   lines: CallLine[];
   activeSpeaker: CallLine | null;
+  activeAudioSpeakers?: VoiceIdentity[];
   mediaAvailable: boolean;
   mediaUnavailableReason: string | null;
+  audioConnected?: boolean;
   canPropose: boolean;
   onProposeTask: () => void;
   onOpenTranscript: () => void;
@@ -31,6 +36,19 @@ export function CallOverviewTab({
   const { width } = useWindowDimensions();
   const twoColumn = width >= 720;
   const recentLines = lines.slice(-2);
+  const floorSpeaker = activeSpeaker
+    ? {
+        handle: activeSpeaker.speaker,
+        kind: activeSpeaker.kind,
+        hasCaption: true,
+      }
+    : audioConnected && activeAudioSpeakers.length > 0
+      ? {
+          handle: activeAudioSpeakers[0].handle,
+          kind: activeAudioSpeakers[0].kind,
+          hasCaption: false,
+        }
+      : null;
 
   return (
     <View style={{ gap: spacing.md }}>
@@ -71,7 +89,7 @@ export function CallOverviewTab({
             borderRadius: radius.lg,
             backgroundColor: colors.surfaceRaised,
             borderWidth: 1,
-            borderColor: activeSpeaker ? colors.accentBorder : colors.border,
+            borderColor: floorSpeaker ? colors.accentBorder : colors.border,
             gap: spacing.sm + 2,
           }}
         >
@@ -88,18 +106,18 @@ export function CallOverviewTab({
               On the floor
             </Text>
             <Badge
-              label={activeSpeaker ? 'Speaking' : call.ended_at ? 'Ended' : 'Open floor'}
-              tone={activeSpeaker ? 'accent' : 'neutral'}
+              label={floorSpeaker ? 'Speaking' : call.ended_at ? 'Ended' : 'Open floor'}
+              tone={floorSpeaker ? 'accent' : 'neutral'}
             />
           </View>
 
           <View style={{ flexDirection: 'row', alignItems: 'center', gap: spacing.sm + 2 }}>
-            {activeSpeaker ? (
+            {floorSpeaker ? (
               <Avatar
-                name={activeSpeaker.speaker}
-                agentId={activeSpeaker.speaker}
+                name={floorSpeaker.handle}
+                agentId={floorSpeaker.handle}
                 size={40}
-                isAdmin={activeSpeaker.kind === 'human'}
+                isAdmin={floorSpeaker.kind === 'human'}
               />
             ) : (
               <View
@@ -119,18 +137,20 @@ export function CallOverviewTab({
             )}
             <View style={{ flex: 1, minWidth: 0, gap: 1 }}>
               <Text style={[typography.headline, { color: colors.text, fontSize: 15 }]}>
-                {activeSpeaker
-                  ? activeSpeaker.speaker
+                {floorSpeaker
+                  ? floorSpeaker.handle
                   : call.ended_at
                     ? 'Call ended'
                     : 'Floor is open'}
               </Text>
               <Text style={[typography.caption, { color: colors.textMuted }]}>
-                {activeSpeaker
-                  ? `${activeSpeaker.kind}${activeSpeaker.kind === 'agent' ? ' · read-only' : ''}`
+                {floorSpeaker
+                  ? `${floorSpeaker.kind}${floorSpeaker.kind === 'agent' ? ' · read-only' : ''}`
                   : call.ended_at
                     ? 'Saved transcript and undecided proposals remain available.'
-                    : 'People can speak freely once audio connects.'}
+                    : audioConnected
+                      ? 'Echo cancellation & noise suppression are on by default.'
+                      : 'People can speak freely once audio connects.'}
               </Text>
             </View>
           </View>
@@ -147,6 +167,10 @@ export function CallOverviewTab({
           >
             {activeSpeaker ? (
               <TranscriptText text={activeSpeaker.text} isPartial={!activeSpeaker.final} />
+            ) : floorSpeaker ? (
+              <Text style={[typography.subhead, { color: colors.textMuted, fontSize: 13 }]}>
+                Speaking (waiting for live caption…)
+              </Text>
             ) : (
               <Text style={[typography.subhead, { color: colors.textMuted, fontSize: 13 }]}>
                 {lines.length > 0

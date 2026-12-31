@@ -54,6 +54,14 @@ export function CallScreen({ callId }: { callId: string }) {
     busyCallId,
     mediaAvailable,
     mediaUnavailableReason,
+    audioCallId,
+    audioConnected,
+    audioConnecting,
+    audioReconnecting,
+    audioMuted,
+    audioMicStarting,
+    audioCanPlayback,
+    audioError,
     micMode,
     micMuted,
     pttHeld,
@@ -62,13 +70,17 @@ export function CallScreen({ callId }: { callId: string }) {
     toggleMicMuted,
     setPttHeld,
     setDisclosureOpen,
+    connectAudio,
+    resumeAudioPlayback,
+    retryMicrophone,
+    clearAudioError,
     registerOpenCall,
     loadCallBundle,
     joinCall,
     leaveCall,
     endCall,
   } = useVoiceStore();
-  const { lines, updatedAtByKey } = useVoiceCaptions(callId);
+  const { lines, updatedAtByKey, activeAudioSpeakers } = useVoiceCaptions(callId);
 
   const [activeTab, setActiveTab] = useState<CallTabKey>('call');
   const [loading, setLoading] = useState(true);
@@ -130,6 +142,14 @@ export function CallScreen({ callId }: { callId: string }) {
   const inCall = Boolean(
     call && caller?.agent_id && isCallParticipantPresent(call, caller.agent_id, 'human'),
   );
+  const audioOnThisCall = Boolean(call && audioCallId === call.id && audioConnected);
+  const audioConnectingThisCall = Boolean(call && audioCallId === call.id && audioConnecting);
+  const audioReconnectingThisCall = Boolean(call && audioCallId === call.id && audioReconnecting);
+  const effectiveMicMuted = audioOnThisCall && micMode === 'open' ? audioMuted : micMuted;
+  const micStartingThisCall = audioOnThisCall && audioMicStarting;
+  const playbackBlocked = audioOnThisCall && !audioCanPlayback;
+  const visibleAudioError =
+    audioError && (audioCallId === null || audioCallId === call?.id) ? audioError : null;
   const canPropose = Boolean(isActive && isContributor && inCall);
   const canEndCall = Boolean(
     call &&
@@ -152,6 +172,15 @@ export function CallScreen({ callId }: { callId: string }) {
       await joinCall(call.id);
     } catch (err) {
       showToast(err instanceof Error ? err.message : 'Could not join call', 'danger');
+    }
+  };
+
+  const handleConnectAudio = async () => {
+    if (!call) return;
+    try {
+      await connectAudio(call.id);
+    } catch (err) {
+      showToast(err instanceof Error ? err.message : 'Could not connect call audio', 'danger');
     }
   };
 
@@ -321,13 +350,21 @@ export function CallScreen({ callId }: { callId: string }) {
     ? `${duration} · Ended`
     : !mediaAvailable
       ? `${duration} · ${micMode === 'ptt' ? 'PTT' : 'Open'}`
-      : micMode === 'ptt'
-        ? pttHeld
-          ? `${duration} · Talking`
-          : `${duration} · PTT`
-        : micMuted
-          ? `${duration} · Muted`
-          : `${duration} · Open`;
+      : inCall && audioConnectingThisCall
+        ? `${duration} · Connecting`
+        : inCall && audioReconnectingThisCall
+          ? `${duration} · Reconnecting`
+          : inCall && !audioOnThisCall
+            ? `${duration} · No audio`
+            : micMode === 'ptt'
+              ? pttHeld
+                ? `${duration} · Talking`
+                : `${duration} · PTT`
+              : micStartingThisCall
+                ? `${duration} · Starting mic`
+                : effectiveMicMuted
+                  ? `${duration} · Muted`
+                  : `${duration} · Open`;
 
   const dotColor = !isActive
     ? colors.textMuted
@@ -471,8 +508,10 @@ export function CallScreen({ callId }: { callId: string }) {
             isActive={isActive}
             inCall={inCall}
             mediaAvailable={mediaAvailable}
+            audioConnected={audioOnThisCall}
+            micStarting={micStartingThisCall}
             micMode={micMode}
-            micMuted={micMuted}
+            micMuted={effectiveMicMuted}
             pttHeld={pttHeld}
             hasActiveSpeaker={Boolean(activeSpeaker?.kind === 'agent')}
             disclosureOpen={disclosureOpen}
@@ -692,13 +731,187 @@ export function CallScreen({ callId }: { callId: string }) {
           </View>
         ) : null}
 
+        {/* Live audio status banners when joined in a browser build with real LiveKit */}
+        {isActive && inCall && mediaAvailable && audioConnectingThisCall ? (
+          <View
+            style={{
+              paddingHorizontal: spacing.md,
+              paddingVertical: spacing.sm + 1,
+              borderRadius: radius.md,
+              backgroundColor: colors.accentSoft,
+              borderWidth: 1,
+              borderColor: colors.accentBorder,
+              flexDirection: 'row',
+              alignItems: 'center',
+              gap: spacing.sm,
+            }}
+          >
+            <BridgeLoader size="xs" accessibilityLabel="Connecting audio" />
+            <Text style={[typography.caption, { color: colors.accent, fontWeight: '600' }]}>
+              Connecting call audio with echo cancellation and noise suppression…
+            </Text>
+          </View>
+        ) : null}
+
+        {isActive && inCall && mediaAvailable && !audioOnThisCall && !audioConnectingThisCall ? (
+          <View
+            style={{
+              paddingHorizontal: spacing.md,
+              paddingVertical: spacing.sm + 2,
+              borderRadius: radius.md,
+              backgroundColor: colors.warningSoft,
+              borderWidth: 1,
+              borderColor: colors.warningBorder,
+              flexDirection: 'row',
+              alignItems: 'center',
+              justifyContent: 'space-between',
+              flexWrap: 'wrap',
+              gap: spacing.sm,
+            }}
+          >
+            <View style={{ flex: 1, minWidth: 180, gap: 2 }}>
+              <Text style={[typography.subhead, { color: colors.text, fontWeight: '600' }]}>
+                Audio isn&apos;t connected in this browser tab
+              </Text>
+              <Text style={[typography.caption, { color: colors.textSecondary }]}>
+                {visibleAudioError ||
+                  'Connect audio to speak and listen. Echo cancellation and noise suppression turn on by default.'}
+              </Text>
+            </View>
+            <Pressable
+              accessibilityRole="button"
+              disabled={busyCallId === call.id}
+              onPress={() => void handleConnectAudio()}
+              style={({ pressed }) => ({
+                flexDirection: 'row',
+                alignItems: 'center',
+                gap: 6,
+                paddingHorizontal: spacing.md,
+                paddingVertical: spacing.sm,
+                borderRadius: radius.sm,
+                backgroundColor: colors.accent,
+                opacity: busyCallId === call.id ? 0.6 : pressed ? 0.8 : 1,
+              })}
+            >
+              {busyCallId === call.id ? (
+                <BridgeLoader size="xs" color={colors.onAccent} accessibilityLabel="Connecting" />
+              ) : (
+                <Icon name="phone" size={14} color={colors.onAccent} />
+              )}
+              <Text style={[typography.caption, { color: colors.onAccent, fontWeight: '700' }]}>
+                Connect audio
+              </Text>
+            </Pressable>
+          </View>
+        ) : null}
+
+        {isActive && playbackBlocked ? (
+          <View
+            style={{
+              paddingHorizontal: spacing.md,
+              paddingVertical: spacing.sm + 2,
+              borderRadius: radius.md,
+              backgroundColor: colors.warningSoft,
+              borderWidth: 1,
+              borderColor: colors.warningBorder,
+              flexDirection: 'row',
+              alignItems: 'center',
+              justifyContent: 'space-between',
+              flexWrap: 'wrap',
+              gap: spacing.sm,
+            }}
+          >
+            <View style={{ flex: 1, minWidth: 180, gap: 2 }}>
+              <Text style={[typography.subhead, { color: colors.text, fontWeight: '600' }]}>
+                Call audio playback is paused by the browser
+              </Text>
+              <Text style={[typography.caption, { color: colors.textSecondary }]}>
+                Tap Enable audio to hear other people and agents in this call.
+              </Text>
+            </View>
+            <Pressable
+              accessibilityRole="button"
+              onPress={() => void resumeAudioPlayback()}
+              style={({ pressed }) => ({
+                paddingHorizontal: spacing.md,
+                paddingVertical: spacing.sm,
+                borderRadius: radius.sm,
+                backgroundColor: colors.accent,
+                opacity: pressed ? 0.8 : 1,
+              })}
+            >
+              <Text style={[typography.caption, { color: colors.onAccent, fontWeight: '700' }]}>
+                Enable audio
+              </Text>
+            </Pressable>
+          </View>
+        ) : null}
+
+        {isActive && audioOnThisCall && visibleAudioError ? (
+          <View
+            style={{
+              paddingHorizontal: spacing.md,
+              paddingVertical: spacing.sm + 1,
+              borderRadius: radius.md,
+              backgroundColor: colors.warningSoft,
+              borderWidth: 1,
+              borderColor: colors.warningBorder,
+              flexDirection: 'row',
+              alignItems: 'center',
+              justifyContent: 'space-between',
+              flexWrap: 'wrap',
+              gap: spacing.sm,
+            }}
+          >
+            <Text style={[typography.caption, { color: colors.warning, fontWeight: '600', flex: 1, minWidth: 180 }]}>
+              {visibleAudioError}
+            </Text>
+            <View style={{ flexDirection: 'row', gap: spacing.xs }}>
+              <Pressable
+                accessibilityRole="button"
+                onPress={() => void retryMicrophone()}
+                style={({ pressed }) => ({
+                  paddingHorizontal: spacing.sm + 2,
+                  paddingVertical: 5,
+                  borderRadius: radius.sm,
+                  backgroundColor: colors.surface,
+                  borderWidth: 1,
+                  borderColor: colors.warningBorder,
+                  opacity: pressed ? 0.78 : 1,
+                })}
+              >
+                <Text style={[typography.caption, { color: colors.text, fontWeight: '600' }]}>
+                  Retry mic
+                </Text>
+              </Pressable>
+              <Pressable
+                accessibilityRole="button"
+                onPress={clearAudioError}
+                style={({ pressed }) => ({
+                  paddingHorizontal: spacing.sm + 2,
+                  paddingVertical: 5,
+                  borderRadius: radius.sm,
+                  backgroundColor: 'transparent',
+                  opacity: pressed ? 0.78 : 1,
+                })}
+              >
+                <Text style={[typography.caption, { color: colors.textMuted, fontWeight: '600' }]}>
+                  Dismiss
+                </Text>
+              </Pressable>
+            </View>
+          </View>
+        ) : null}
+
         {activeTab === 'call' ? (
           <CallOverviewTab
             call={call}
             lines={lines}
             activeSpeaker={activeSpeaker}
+            activeAudioSpeakers={activeAudioSpeakers}
             mediaAvailable={mediaAvailable}
             mediaUnavailableReason={mediaUnavailableReason}
+            audioConnected={audioOnThisCall}
             canPropose={canPropose}
             onProposeTask={handleProposeTask}
             onOpenTranscript={() => setActiveTab('transcript')}
@@ -724,7 +937,11 @@ export function CallScreen({ callId }: { callId: string }) {
 
         {activeTab === 'participants' ? (
           <>
-            <CallParticipantsTab call={call} activeSpeaker={activeSpeaker} />
+            <CallParticipantsTab
+              call={call}
+              activeSpeaker={activeSpeaker}
+              activeAudioSpeakers={activeAudioSpeakers}
+            />
 
             {canEndCall ? (
               <View

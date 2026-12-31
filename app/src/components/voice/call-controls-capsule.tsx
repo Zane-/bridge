@@ -1,7 +1,8 @@
-import React from 'react';
+import React, { useRef } from 'react';
 import { Platform, Pressable, Text, View } from 'react-native';
 
 import { Icon } from '@/components/icon';
+import { isPointerPressEvent } from '@/lib/voice';
 import type { VoiceMicMode } from '@/lib/voice-media';
 import { radius, spacing, useAppTheme } from '@/theme';
 
@@ -14,6 +15,8 @@ export interface CallControlsCapsuleProps {
   isActive: boolean;
   inCall: boolean;
   mediaAvailable: boolean;
+  audioConnected?: boolean;
+  micStarting?: boolean;
   micMode: VoiceMicMode;
   micMuted: boolean;
   pttHeld: boolean;
@@ -38,6 +41,8 @@ export function CallControlsCapsule({
   isActive,
   inCall,
   mediaAvailable,
+  audioConnected = false,
+  micStarting = false,
   micMode,
   micMuted,
   pttHeld,
@@ -53,12 +58,24 @@ export function CallControlsCapsule({
   onLeave,
 }: CallControlsCapsuleProps) {
   const { colors, mode } = useAppTheme();
+  const modeButtonRef = useRef<React.ComponentRef<typeof View>>(null);
+  const modePointerDownRef = useRef(false);
   const btnSize = compact ? 30 : 32;
   const iconSize = compact ? 14 : 16;
   const dangerFill = mode === 'dark' ? '#e11d48' : '#be123c';
 
   const isPtt = micMode === 'ptt';
-  const micActive = isPtt ? pttHeld : !micMuted;
+  const liveMic = mediaAvailable && inCall && audioConnected;
+  const micDisconnectedInCall = mediaAvailable && inCall && !audioConnected;
+  const showMicStarting = liveMic && micStarting && !isPtt;
+  const micActive = showMicStarting
+    ? false
+    : liveMic
+      ? isPtt
+        ? pttHeld
+        : !micMuted
+      : !isPtt && !micMuted && !micDisconnectedInCall;
+  const micDisabled = !isActive || micDisconnectedInCall || showMicStarting;
 
   const micLabel = !mediaAvailable
     ? isPtt
@@ -66,38 +83,48 @@ export function CallControlsCapsule({
       : micMuted
         ? "Unmute preference (audio isn't available in this version yet)"
         : "Mute preference (audio isn't available in this version yet)"
-    : isPtt
-      ? pttHeld
-        ? 'Talking (release to stop)'
-        : 'Hold to talk'
-      : micMuted
-        ? 'Unmute microphone'
-        : 'Mute microphone';
+    : micDisconnectedInCall
+      ? 'Connect audio to use microphone'
+      : showMicStarting
+        ? 'Starting microphone (waiting for browser permission)'
+        : !inCall
+          ? isPtt
+            ? 'Push-to-talk mode (join call to talk)'
+            : micMuted
+              ? 'Unmute before joining'
+              : 'Mute before joining'
+          : isPtt
+            ? pttHeld
+              ? 'Talking (release to stop)'
+              : 'Hold to talk (or hold Space)'
+            : micMuted
+              ? 'Unmute microphone'
+              : 'Mute microphone';
 
-  const micBg = !mediaAvailable
+  const micBg = !mediaAvailable || micDisconnectedInCall || showMicStarting
     ? colors.neutralSoft
     : isPtt
-      ? pttHeld
+      ? liveMic && pttHeld
         ? colors.successSoft
         : 'transparent'
       : micMuted
         ? colors.dangerSoft
         : colors.accentSoft;
 
-  const micBorder = !mediaAvailable
+  const micBorder = !mediaAvailable || micDisconnectedInCall || showMicStarting
     ? colors.neutralBorder
     : isPtt
-      ? pttHeld
+      ? liveMic && pttHeld
         ? colors.successBorder
         : 'transparent'
       : micMuted
         ? colors.dangerBorder
         : colors.accentBorder;
 
-  const micColor = !mediaAvailable
+  const micColor = !mediaAvailable || micDisconnectedInCall || showMicStarting
     ? colors.textMuted
     : isPtt
-      ? pttHeld
+      ? liveMic && pttHeld
         ? colors.success
         : colors.textSecondary
       : micMuted
@@ -123,6 +150,7 @@ export function CallControlsCapsule({
     >
       {showModeAndInfo && onToggleMode ? (
         <Pressable
+          ref={modeButtonRef}
           accessibilityRole="button"
           accessibilityLabel={
             isPtt ? 'Push-to-talk mode (switch to open mic)' : 'Open mic mode (switch to push-to-talk)'
@@ -130,7 +158,40 @@ export function CallControlsCapsule({
           accessibilityState={{ selected: isPtt, disabled: !isActive }}
           disabled={!isActive}
           hitSlop={6}
-          onPress={onToggleMode}
+          onPressIn={(event) => {
+            if (Platform.OS === 'web') {
+              const native = event?.nativeEvent as { detail?: unknown; type?: unknown } | undefined;
+              modePointerDownRef.current = isPointerPressEvent(false, native);
+            }
+          }}
+          onBlur={() => {
+            modePointerDownRef.current = false;
+          }}
+          onPress={(event) => {
+            const fromPointer =
+              Platform.OS === 'web' &&
+              isPointerPressEvent(
+                modePointerDownRef.current,
+                event?.nativeEvent as { detail?: unknown; type?: unknown } | undefined,
+              );
+            modePointerDownRef.current = false;
+            onToggleMode();
+            if (fromPointer) {
+              // Blur after a pointer click so holding Space right after picking PTT talks
+              // instead of pressing this button again; keyboard users keep normal focus/activation.
+              const el = (modeButtonRef.current ?? event?.currentTarget) as unknown as {
+                blur?: () => void;
+              } | null;
+              el?.blur?.();
+              if (typeof requestAnimationFrame === 'function' && typeof document !== 'undefined') {
+                requestAnimationFrame(() => {
+                  if (el && document.activeElement === (el as unknown as Element)) {
+                    el.blur?.();
+                  }
+                });
+              }
+            }
+          }}
           {...webTitleProp(
             !mediaAvailable
               ? isPtt
@@ -164,16 +225,16 @@ export function CallControlsCapsule({
         accessibilityRole="button"
         accessibilityLabel={micLabel}
         accessibilityState={{
-          selected: isPtt ? pttHeld : micMuted,
-          disabled: !isActive,
+          selected: isPtt ? liveMic && pttHeld : micMuted,
+          disabled: micDisabled,
         }}
-        disabled={!isActive}
+        disabled={micDisabled}
         hitSlop={6}
         onPress={() => {
           if (!isPtt) onToggleMute();
         }}
         onPressIn={() => {
-          if (isPtt && mediaAvailable && onPttChange) onPttChange(true);
+          if (isPtt && liveMic && onPttChange) onPttChange(true);
         }}
         onPressOut={() => {
           if (isPtt && onPttChange) onPttChange(false);
@@ -188,7 +249,7 @@ export function CallControlsCapsule({
           backgroundColor: micBg,
           borderWidth: 1,
           borderColor: micBorder,
-          opacity: !isActive ? 0.36 : pressed ? 0.72 : 1,
+          opacity: micDisabled ? 0.42 : pressed ? 0.72 : 1,
         })}
       >
         <Icon
@@ -209,7 +270,7 @@ export function CallControlsCapsule({
           accessibilityState={{ disabled: true }}
           disabled
           hitSlop={6}
-          {...webTitleProp('Cut off speaker (awaits live audio)')}
+          {...webTitleProp('Cut off speaker (arrives with Voice 2b)')}
           style={{
             width: btnSize,
             height: btnSize,

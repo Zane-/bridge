@@ -2,6 +2,45 @@
 
 use serde::{Deserialize, Serialize};
 
+use crate::runs::UsdCost;
+
+/// The only tools a voice call session may call. All of them read, and each either names a project
+/// or filters what it returns to the caller's. A tool added later stays closed to calls until it is
+/// listed here.
+///
+/// Left out on purpose: `bridge_who` (the roster spans every project), `bridge_wait` (the hub feeds
+/// a call session its turns) and `bridge_pr_checks` (CI logs, fetched with the hub's GitHub login).
+pub const CALL_SESSION_TOOLS: &[&str] = &[
+    "bridge_project_get",
+    "bridge_item_list",
+    "bridge_item_get",
+    "bridge_review_queue",
+    "bridge_read",
+    "bridge_handoff",
+    "bridge_attachment_read",
+    "bridge_file_list",
+    "bridge_thread_list",
+    "bridge_thread_get",
+    "bridge_approval_get",
+    "bridge_approval_list",
+    "bridge_milestone_list",
+    "bridge_verification_list",
+    "bridge_goal_list",
+    "bridge_goal_get",
+    "bridge_memory_search",
+    "bridge_memory_get",
+    "bridge_memory_index",
+];
+
+/// Most replies one agent gives during one stay in a call.
+pub const MAX_CALL_AGENT_REPLIES: u32 = 40;
+
+/// Longest short explanation stored for a paused or limited agent in a call.
+pub const MAX_CALL_STATE_DETAIL_CHARS: usize = 200;
+
+/// Longest single STT usage report accepted from the voice worker (24 hours).
+pub const MAX_WORKER_USAGE_AUDIO_MS: i64 = 86_400_000;
+
 /// Longest call title, in characters.
 pub const MAX_CALL_TITLE_CHARS: usize = 200;
 
@@ -309,6 +348,132 @@ impl ParticipantKind {
     }
 }
 
+/// Availability of an invited agent in a call.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CallAgentState {
+    /// Able to answer when addressed or revising a proposal.
+    #[default]
+    Active,
+    /// Holding because dispatching is paused.
+    Paused,
+    /// Holding because the provider reported a usage limit.
+    UsageLimit,
+    /// Holding because the agent hit its daily turn cap.
+    DailyCap,
+    /// Stopped because the agent spent its reply budget for this stay in the call.
+    TurnBudget,
+}
+
+impl CallAgentState {
+    /// The stored and serialized name.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Active => "active",
+            Self::Paused => "paused",
+            Self::UsageLimit => "usage_limit",
+            Self::DailyCap => "daily_cap",
+            Self::TurnBudget => "turn_budget",
+        }
+    }
+
+    /// Parses a stored state name.
+    #[must_use]
+    pub fn from_stored(raw: &str) -> Option<Self> {
+        match raw {
+            "active" => Some(Self::Active),
+            "paused" => Some(Self::Paused),
+            "usage_limit" => Some(Self::UsageLimit),
+            "daily_cap" => Some(Self::DailyCap),
+            "turn_budget" => Some(Self::TurnBudget),
+            _ => None,
+        }
+    }
+}
+
+/// Which voice worker service generated a usage record.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum WorkerUsageKind {
+    /// Speech-to-text transcription.
+    Stt,
+    /// Text-to-speech synthesis.
+    Tts,
+    /// Ambient call router call.
+    Router,
+}
+
+/// Usage reported by the voice worker for a call.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WorkerCallUsage {
+    /// Which service used resources.
+    pub kind: WorkerUsageKind,
+    /// Audio duration in milliseconds (for STT).
+    pub audio_ms: i64,
+    /// Synthesized characters (for TTS).
+    pub characters: i64,
+    /// Prompt tokens (for the router).
+    pub input_tokens: i64,
+    /// Completion tokens (for the router).
+    pub output_tokens: i64,
+    /// Vendor-reported cost, or zero when local/unspecified.
+    pub cost_usd: UsdCost,
+}
+
+/// Turn and session cost reported by an invited agent's runner.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AgentCallUsage {
+    /// CLI session ID whose running cost total `session_cost_usd` represents.
+    pub session_id: String,
+    /// Running cost total for `session_id`, when the CLI reports one.
+    pub session_cost_usd: Option<UsdCost>,
+    /// Monotonic count of replies this agent has given in its current stay.
+    pub replies_used: u32,
+    /// Reply budget enforced for this stay.
+    pub reply_budget: u32,
+}
+
+/// Accumulated usage and cost across one call.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CallUsage {
+    /// Total transcribed human audio in milliseconds.
+    pub stt_audio_ms: i64,
+    /// Total synthesized agent speech characters.
+    pub tts_characters: i64,
+    /// Total router prompt tokens.
+    pub router_input_tokens: i64,
+    /// Total router completion tokens.
+    pub router_output_tokens: i64,
+    /// Total completed agent replies across the call.
+    pub agent_turns: i64,
+    /// Total STT cost in US dollars (API-equivalent estimate when reported).
+    pub stt_cost_usd: UsdCost,
+    /// Total TTS cost in US dollars.
+    pub tts_cost_usd: UsdCost,
+    /// Total router cost in US dollars.
+    pub router_cost_usd: UsdCost,
+    /// Total agent CLI turn cost in US dollars (deduped per CLI session).
+    pub agent_cost_usd: UsdCost,
+    /// Sum of `stt_cost_usd`, `tts_cost_usd`, `router_cost_usd`, and `agent_cost_usd`.
+    pub total_cost_usd: UsdCost,
+}
+
+impl CallUsage {
+    /// Recomputes `total_cost_usd` from the four cost buckets using saturating addition.
+    #[must_use]
+    pub fn with_total(mut self) -> Self {
+        let total = self
+            .stt_cost_usd
+            .0
+            .saturating_add(self.tts_cost_usd.0)
+            .saturating_add(self.router_cost_usd.0)
+            .saturating_add(self.agent_cost_usd.0);
+        self.total_cost_usd = UsdCost(total);
+        self
+    }
+}
+
 /// One person or agent in a call.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CallParticipant {
@@ -320,6 +485,18 @@ pub struct CallParticipant {
     pub joined_at: String,
     /// RFC 3339 time they left, unless still in the call.
     pub left_at: Option<String>,
+    /// Current availability for an agent in a call.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub state: Option<CallAgentState>,
+    /// Short explanation when `state` is not `Active`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub state_detail: Option<String>,
+    /// Replies this agent has given during its current stay in the call.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub replies_used: Option<u32>,
+    /// Maximum replies allowed for this stay in the call.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reply_budget: Option<u32>,
 }
 
 /// A voice call in a project.
@@ -344,6 +521,9 @@ pub struct Call {
     /// What is working, while the call is running. It is not stored.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub health: Option<CallHealth>,
+    /// Accumulated usage and cost across STT, TTS, router, and agent turns.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub usage: Option<CallUsage>,
 }
 
 impl Call {

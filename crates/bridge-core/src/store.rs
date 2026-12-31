@@ -3540,6 +3540,42 @@ pub trait BridgeStore: Send + Sync {
         Err(calls_unsupported())
     }
 
+    /// Adds STT, TTS, or router usage reported by the voice worker to a call's totals and
+    /// broadcasts [`HubEvent::CallUpdated`].
+    async fn record_worker_call_usage(
+        &self,
+        call_id: &str,
+        usage: crate::WorkerCallUsage,
+    ) -> BridgeResult<crate::Call> {
+        let _ = (call_id, usage);
+        Err(calls_unsupported())
+    }
+
+    /// Updates an invited agent's per-session running cost delta and stay reply count in a call,
+    /// broadcasting [`HubEvent::CallUpdated`] when the stored totals change.
+    async fn record_agent_call_usage(
+        &self,
+        call_id: &str,
+        agent_id: &str,
+        usage: crate::AgentCallUsage,
+    ) -> BridgeResult<crate::Call> {
+        let _ = (call_id, agent_id, usage);
+        Err(calls_unsupported())
+    }
+
+    /// Sets an invited agent's live availability status (e.g. paused, usage limit, daily cap,
+    /// turn budget) in a running call and broadcasts [`HubEvent::CallUpdated`] when it changes.
+    async fn set_call_agent_state(
+        &self,
+        call_id: &str,
+        agent_id: &str,
+        state: crate::CallAgentState,
+        detail: Option<&str>,
+    ) -> BridgeResult<crate::Call> {
+        let _ = (call_id, agent_id, state, detail);
+        Err(calls_unsupported())
+    }
+
     // --- User profiles ---
 
     /// Fetches a human user's customized profile by handle (case-insensitive), if any.

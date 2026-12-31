@@ -851,7 +851,34 @@ CREATE TABLE IF NOT EXISTS call_participants (
     kind TEXT NOT NULL,
     joined_at TEXT NOT NULL,
     left_at TEXT,
+    state TEXT,
+    state_detail TEXT,
+    replies_used INTEGER,
+    reply_budget INTEGER,
     PRIMARY KEY (call_id, kind, agent_id)
+);
+
+-- Accumulated usage and cost across a call (STT, TTS, router, agent turns).
+CREATE TABLE IF NOT EXISTS call_usage (
+    call_id TEXT PRIMARY KEY NOT NULL REFERENCES calls(id) ON DELETE CASCADE,
+    stt_audio_ms INTEGER NOT NULL DEFAULT 0,
+    tts_characters INTEGER NOT NULL DEFAULT 0,
+    router_input_tokens INTEGER NOT NULL DEFAULT 0,
+    router_output_tokens INTEGER NOT NULL DEFAULT 0,
+    agent_turns INTEGER NOT NULL DEFAULT 0,
+    stt_cost_micro_usd INTEGER NOT NULL DEFAULT 0,
+    tts_cost_micro_usd INTEGER NOT NULL DEFAULT 0,
+    router_cost_micro_usd INTEGER NOT NULL DEFAULT 0,
+    agent_cost_micro_usd INTEGER NOT NULL DEFAULT 0
+);
+
+-- High-water running cost per CLI session in a call, so resumed turns never double-count.
+CREATE TABLE IF NOT EXISTS call_agent_sessions (
+    call_id TEXT NOT NULL REFERENCES calls(id) ON DELETE CASCADE,
+    agent_id TEXT NOT NULL COLLATE NOCASE,
+    session_id TEXT NOT NULL,
+    cost_micro_usd INTEGER NOT NULL DEFAULT 0,
+    PRIMARY KEY (call_id, agent_id, session_id)
 );
 
 -- The transcript: final lines only, and no audio. `seq` is the order they finished in.
@@ -1071,6 +1098,7 @@ pub(crate) fn init_schema(conn: &Connection) -> BridgeResult<()> {
     ensure_token_columns(conn)?;
     ensure_goal_checkin_columns(conn)?;
     ensure_invite_columns(conn)?;
+    ensure_call_participant_columns(conn)?;
     ensure_member_columns(conn)?;
     ensure_milestone_columns(conn)?;
     ensure_forum_threads_columns(conn)?;
@@ -1164,6 +1192,26 @@ fn ensure_invite_columns(conn: &Connection) -> BridgeResult<()> {
                 [],
             )
             .map_err(|err| map_sqlite_err("add project_invites column", &err))?;
+        }
+    }
+    Ok(())
+}
+
+/// Ensures `call_participants` tables written before Voice 2a status/budget tracking carry those columns.
+fn ensure_call_participant_columns(conn: &Connection) -> BridgeResult<()> {
+    let columns = table_columns(conn, "call_participants")?;
+    for (column, ty) in [
+        ("state", "TEXT"),
+        ("state_detail", "TEXT"),
+        ("replies_used", "INTEGER"),
+        ("reply_budget", "INTEGER"),
+    ] {
+        if !columns.contains(column) {
+            conn.execute(
+                &format!("ALTER TABLE call_participants ADD COLUMN {column} {ty}"),
+                [],
+            )
+            .map_err(|err| map_sqlite_err("add call_participants column", &err))?;
         }
     }
     Ok(())

@@ -158,18 +158,22 @@ impl Call {
     }
 
     fn dispatcher(&self, dir: &Path) -> Result<DispatcherRunner> {
-        let claude = dir.join("claude");
-        std::fs::write(&claude, FAKE_CLAUDE)?;
-        std::fs::set_permissions(&claude, std::fs::Permissions::from_mode(0o755))?;
+        self.dispatcher_with(dir, "claude", FAKE_CLAUDE)
+    }
+
+    fn dispatcher_with(&self, dir: &Path, runtime: &str, script: &str) -> Result<DispatcherRunner> {
+        let bin = dir.join(runtime);
+        std::fs::write(&bin, script)?;
+        std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o755))?;
         let config: DispatchConfig = serde_json::from_value(json!({
             "enabled": true,
             "hub_url": self.server.base_url,
             "projects": { "alpha": { "enabled": true, "cwd": dir } },
             "agents": [{
                 "agent_id": "builder-mac",
-                "runtime": "claude",
+                "runtime": runtime,
                 "enabled": true,
-                "binary": claude,
+                "binary": bin,
                 "allowed_projects": ["alpha"],
                 "daily_turn_cap": 0,
             }],
@@ -542,5 +546,590 @@ async fn only_an_invited_agents_own_token_speaks_for_it() -> Result<()> {
     let (status, body) = say(&call.agent).await?;
     assert_eq!(status, StatusCode::ACCEPTED, "{body}");
     assert_eq!(body["agent_id"], "builder-mac");
+    Ok(())
+}
+
+async fn agent_entry(call: &Call) -> Result<Value> {
+    let (status, body) = send(
+        &call.server,
+        Method::GET,
+        &format!("/api/calls/{}", call.id),
+        &call.person,
+        json!({}),
+    )
+    .await?;
+    ensure!(status == StatusCode::OK, "{status}: {body}");
+    body["participants"]
+        .as_array()
+        .and_then(|arr| arr.iter().find(|p| p["handle"] == "builder-mac"))
+        .cloned()
+        .context("missing builder-mac participant")
+}
+
+async fn wait_for_agent_state(call: &Call, expected: &str) -> Result<()> {
+    let path = format!("/api/calls/{}", call.id);
+    timeout(WAIT, async {
+        loop {
+            let (_, body) = send(&call.server, Method::GET, &path, &call.person, json!({})).await?;
+            let state = body["participants"]
+                .as_array()
+                .and_then(|arr| arr.iter().find(|p| p["handle"] == "builder-mac"))
+                .and_then(|p| p["state"].as_str());
+            if state == Some(expected) {
+                assert!(body["ended_at"].is_null());
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        anyhow::Ok(())
+    })
+    .await??;
+    Ok(())
+}
+
+async fn wait_for_agent_turns(call: &Call, expected: i64) -> Result<Value> {
+    let path = format!("/api/calls/{}", call.id);
+    timeout(WAIT, async {
+        loop {
+            let (_, body) = send(&call.server, Method::GET, &path, &call.person, json!({})).await?;
+            if body["usage"]["agent_turns"].as_i64() == Some(expected) {
+                return anyhow::Ok(body);
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    })
+    .await?
+}
+
+async fn wait_for_replies_used(call: &Call, expected: i64) -> Result<Value> {
+    timeout(WAIT, async {
+        loop {
+            let entry = agent_entry(call).await?;
+            if entry["replies_used"].as_i64() == Some(expected) {
+                return anyhow::Ok(entry);
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    })
+    .await?
+}
+
+async fn assert_worker_usage_validation(call: &Call, path: &str) -> Result<()> {
+    for token in [&call.person, &call.agent] {
+        let (status, _) = send(
+            &call.server,
+            Method::POST,
+            path,
+            token,
+            json!({ "kind": "stt", "audio_seconds": 1.0 }),
+        )
+        .await?;
+        assert_eq!(status, StatusCode::UNAUTHORIZED);
+    }
+    for bad in [
+        json!({ "kind": "stt", "audio_seconds": -1.0 }),
+        json!({ "kind": "stt", "audio_seconds": 90000.0 }),
+        json!({ "kind": "tts", "characters": -5 }),
+        json!({ "kind": "router", "input_tokens": -1 }),
+        json!({ "kind": "tts", "characters": 10, "cost_usd": -0.1 }),
+    ] {
+        let (status, _) = send(&call.server, Method::POST, path, &call.worker, bad).await?;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+    }
+    Ok(())
+}
+
+async fn assert_runner_usage_auth(call: &Call, agent_usage: &str, agent_state: &str) -> Result<()> {
+    let payload = json!({ "session_id": "s1", "session_cost_usd": 0.01, "replies_used": 1, "reply_budget": 40 });
+    assert_eq!(
+        send(
+            &call.server,
+            Method::POST,
+            agent_usage,
+            &call.person,
+            payload
+        )
+        .await?
+        .0,
+        StatusCode::FORBIDDEN
+    );
+    let dispatched = call
+        .server
+        .client
+        .post(call.server.url(agent_state))
+        .bearer_auth(&call.agent)
+        .header(bridge_core::DISPATCHED_SESSION_HEADER, "1")
+        .json(&json!({ "state": "paused" }))
+        .send()
+        .await?;
+    assert_eq!(dispatched.status(), StatusCode::FORBIDDEN);
+    Ok(())
+}
+
+#[tokio::test]
+async fn worker_and_agent_usage_record_cost_without_double_counting_resumes() -> Result<()> {
+    let call = call_with_an_agent().await?;
+    let worker_usage = format!("/api/voice/worker/calls/{}/usage", call.id);
+    let agent_usage = format!("/api/calls/{}/usage", call.id);
+    let agent_state = format!("/api/calls/{}/agent-state", call.id);
+    assert_worker_usage_validation(&call, &worker_usage).await?;
+    assert_runner_usage_auth(&call, &agent_usage, &agent_state).await?;
+    for payload in [
+        json!({ "kind": "stt", "audio_seconds": 12.5, "cost_usd": 0.01 }),
+        json!({ "kind": "tts", "characters": 200, "cost_usd": 0.003 }),
+        json!({ "kind": "router", "input_tokens": 150, "output_tokens": 20, "cost_usd": 0.0005 }),
+    ] {
+        let (status, body) = send(
+            &call.server,
+            Method::POST,
+            &worker_usage,
+            &call.worker,
+            payload,
+        )
+        .await?;
+        ensure!(status == StatusCode::NO_CONTENT, "{status}: {body}");
+    }
+    for payload in [
+        json!({ "session_id": "s1", "session_cost_usd": 0.02, "replies_used": 1, "reply_budget": 40 }),
+        json!({ "session_id": "s1", "session_cost_usd": 0.02, "replies_used": 1, "reply_budget": 999 }),
+        json!({ "session_id": "s1", "session_cost_usd": 0.05, "replies_used": 2, "reply_budget": 40 }),
+        json!({ "session_id": "s2", "session_cost_usd": 0.015, "replies_used": 3, "reply_budget": 40 }),
+    ] {
+        let (status, body) = send(
+            &call.server,
+            Method::POST,
+            &agent_usage,
+            &call.agent,
+            payload,
+        )
+        .await?;
+        ensure!(status == StatusCode::OK, "{status}: {body}");
+    }
+    let path = format!("/api/calls/{}", call.id);
+    let (_, body) = send(&call.server, Method::GET, &path, &call.person, json!({})).await?;
+    assert_eq!(body["usage"]["stt_audio_ms"], 12_500);
+    assert_eq!(body["usage"]["tts_characters"], 200);
+    assert_eq!(body["usage"]["router_input_tokens"], 150);
+    assert_eq!(body["usage"]["router_output_tokens"], 20);
+    assert_eq!(body["usage"]["agent_turns"], 3);
+    let total = body["usage"]["total_cost_usd"].as_f64().unwrap_or(0.0);
+    assert!((total - 0.0785).abs() < 1e-6, "unexpected total: {total}");
+    let agent = agent_entry(&call).await?;
+    assert_eq!(agent["replies_used"], 3);
+    assert_eq!(agent["reply_budget"], 40);
+    let cap = json!({ "session_id": "s2", "replies_used": 3, "reply_budget": 3 });
+    assert_eq!(
+        send(&call.server, Method::POST, &agent_usage, &call.agent, cap)
+            .await?
+            .0,
+        StatusCode::OK
+    );
+    let speech = format!("/api/calls/{}/speech", call.id);
+    assert_eq!(
+        send(
+            &call.server,
+            Method::POST,
+            &speech,
+            &call.agent,
+            json!({ "text": "over" }),
+        )
+        .await?
+        .0,
+        StatusCode::CONFLICT
+    );
+    // Late usage reports remain accepted briefly after the agent leaves and the call ends.
+    let remove = format!("/api/calls/{}/agents/builder-mac", call.id);
+    let (status, body) = send(
+        &call.server,
+        Method::DELETE,
+        &remove,
+        &call.person,
+        json!({}),
+    )
+    .await?;
+    ensure!(status == StatusCode::OK, "{status}: {body}");
+    let end = format!("/api/calls/{}/end", call.id);
+    let (status, body) = send(&call.server, Method::POST, &end, &call.person, json!({})).await?;
+    ensure!(status == StatusCode::OK, "{status}: {body}");
+    let late = json!({ "session_id": "s2", "session_cost_usd": 0.025, "replies_used": 3, "reply_budget": 3 });
+    let (status, body) = send(&call.server, Method::POST, &agent_usage, &call.agent, late).await?;
+    ensure!(status == StatusCode::OK, "{status}: {body}");
+    let final_total = body["usage"]["total_cost_usd"].as_f64().unwrap_or(0.0);
+    assert!(
+        (final_total - 0.0885).abs() < 1e-6,
+        "unexpected final total: {final_total}"
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn an_agent_proposes_receives_feedback_and_revises_without_being_renamed() -> Result<()> {
+    const SCRIPT: &str = r#"#!/bin/sh
+printf '%s\n' '{"type":"system","subtype":"init","tools":["Read","Grep","Glob"]}'
+n=0
+while IFS= read -r line; do
+  n=$((n + 1))
+  printf '%s\n' "$line" >> turns.jsonl
+  if [ "$n" -eq 1 ]; then
+    printf '%s\n' '{"type":"result","is_error":false,"total_cost_usd":0.02,"result":"I saw commit 3517a00.\n```rust\nfn x() {}\n```\nI proposed a bug for it.<bridge-proposal>{\"action\":\"propose\",\"kind\":\"bug\",\"title\":\"Fix idle drop\",\"description\":\"Initial\"}</bridge-proposal>"}'
+  else
+    pid=$(printf '%s\n' "$line" | sed -n 's/.*\\"id\\":\\"\([^\\]*\)\\".*/\1/p')
+    printf '%s\n' "{\"type\":\"result\",\"is_error\":false,\"total_cost_usd\":0.05,\"result\":\"Updated the proposal with the timeout.<bridge-proposal>{\\\"action\\\":\\\"revise\\\",\\\"proposal_id\\\":\\\"$pid\\\",\\\"version\\\":2,\\\"description\\\":\\\"Use 30s timeout\\\"}</bridge-proposal>\"}"
+  fi
+done
+"#;
+    let call = call_with_an_agent().await?;
+    let dir = std::env::temp_dir().join(format!("bridge-call-runner-{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir_all(&dir)?;
+    let mut speech = call.server.store.subscribe_speech();
+    let runner = call.dispatcher_with(&dir, "claude", SCRIPT)?;
+    let (stop, stopped) = watch::channel(false);
+    let running = tokio::spawn(async move {
+        runner
+            .run_until_shutdown(RunOptions::default(), stopped)
+            .await
+    });
+    call.hear("u1", "Builder, check the idle drop.").await?;
+    let (_, first_spoken) = spoken(&mut speech).await?;
+    assert!(
+        !first_spoken.contains("3517a00") && !first_spoken.contains("fn x()"),
+        "{first_spoken}"
+    );
+    assert!(!first_spoken.contains("bridge-proposal"), "{first_spoken}");
+    assert!(
+        first_spoken.contains("I proposed a bug for it."),
+        "{first_spoken}"
+    );
+    let proposals_path = format!("/api/calls/{}/proposals", call.id);
+    let (_, proposals) = send(
+        &call.server,
+        Method::GET,
+        &proposals_path,
+        &call.person,
+        json!({}),
+    )
+    .await?;
+    let pid = proposals[0]["id"]
+        .as_str()
+        .context("no proposal id")?
+        .to_string();
+    assert_eq!(proposals[0]["proposed_by"], "builder-mac");
+    let fb_path = format!("{proposals_path}/{pid}/feedback");
+    let fb = json!({ "version": 1, "feedback": "Include the 30s timeout" });
+    let (status, res) = send(&call.server, Method::POST, &fb_path, &call.person, fb).await?;
+    ensure!(status == StatusCode::OK, "{status}: {res}");
+    let (_, revised_spoken) = spoken(&mut speech).await?;
+    assert!(
+        revised_spoken.contains("Updated the proposal"),
+        "{revised_spoken}"
+    );
+    let turns = std::fs::read_to_string(dir.join("turns.jsonl"))?;
+    assert!(
+        turns
+            .lines()
+            .nth(1)
+            .context("no feedback turn")?
+            .contains("Include the 30s timeout")
+    );
+    let (_, updated) = send(
+        &call.server,
+        Method::GET,
+        &proposals_path,
+        &call.person,
+        json!({}),
+    )
+    .await?;
+    assert_eq!(
+        (updated[0]["id"].as_str(), updated[0]["version"].as_i64()),
+        (Some(pid.as_str()), Some(3))
+    );
+    assert_eq!(
+        (
+            updated[0]["state"].as_str(),
+            updated[0]["description"].as_str()
+        ),
+        (Some("proposed"), Some("Use 30s timeout"))
+    );
+    let call_json = wait_for_agent_turns(&call, 2).await?;
+    let cost = call_json["usage"]["agent_cost_usd"].as_f64().unwrap_or(0.0);
+    assert!(
+        (cost - 0.05).abs() < 1e-6,
+        "resumed cost should not double-count: {cost}"
+    );
+    assert_eq!(call_json["usage"]["agent_turns"], 2);
+    stop.send(true)?;
+    timeout(WAIT, running).await???;
+    std::fs::remove_dir_all(&dir)?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn an_interrupted_reply_marks_cut_off_and_limits_show_on_the_call() -> Result<()> {
+    let call = call_with_an_agent().await?;
+    let dir = std::env::temp_dir().join(format!("bridge-call-runner-{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir_all(&dir)?;
+    let mut speech = call.server.store.subscribe_speech();
+    let runner = call.dispatcher(&dir)?;
+    let (stop, stopped) = watch::channel(false);
+    let running = tokio::spawn(async move {
+        runner
+            .run_until_shutdown(RunOptions::default(), stopped)
+            .await
+    });
+    call.hear("u1", "Builder, status?").await?;
+    let SpeechCommand::Speak(first) = timeout(WAIT, speech.recv()).await?? else {
+        anyhow::bail!("expected speech");
+    };
+    let cut = SpeechReport {
+        state: SpeechState::Interrupted,
+        played_chars: Some(4),
+    };
+    call.server
+        .store
+        .report_speech(&call.id, &first.speech_id, cut)
+        .await?;
+    call.pause(true).await?;
+    call.hear("u2", "Builder, still there?").await?;
+    wait_for_agent_state(&call, "paused").await?;
+    call.pause(false).await?;
+    call.hear("u3", "Builder, go on.").await?;
+    spoken(&mut speech).await?;
+    let turns = std::fs::read_to_string(dir.join("turns.jsonl"))?;
+    let second_val: Value =
+        serde_json::from_str(turns.lines().nth(1).context("missing second turn")?)?;
+    let prompt = second_val["message"]["content"]
+        .as_str()
+        .context("missing prompt")?;
+    let cut_line = prompt
+        .lines()
+        .find(|line| line.contains("\"cut_off\":true"))
+        .with_context(|| format!("missing cut_off line in {prompt}"))?;
+    let cut_json: Value = serde_json::from_str(cut_line)?;
+    assert_eq!(cut_json["role"], "you");
+    assert_eq!(cut_json["text"], "The ");
+    let agent = wait_for_replies_used(&call, 2).await?;
+    assert_eq!(
+        (agent["state"].as_str(), agent["replies_used"].as_i64()),
+        (Some("active"), Some(2))
+    );
+    assert_eq!(agent["reply_budget"], 40);
+    let run = serde_json::from_value(json!({
+        "agent_id": "builder-mac", "project_slug": "alpha", "scope_key": "channel:general",
+        "reply_channel": "general", "runtime": "mock", "cwd": dir, "trigger_seq": 1,
+        "trigger_source": "web", "trigger_author_id": "owner", "worker_id": "test",
+    }))?;
+    call.server.store.claim_dispatch(run).await?;
+    let cap = json!({ "daily_turn_cap": 1 });
+    let (status, body) = send(
+        &call.server,
+        Method::PATCH,
+        "/api/dispatch/agents/builder-mac",
+        &call.person,
+        cap,
+    )
+    .await?;
+    ensure!(status == StatusCode::OK, "{status}: {body}");
+    call.hear("u4", "Builder, one more?").await?;
+    wait_for_agent_state(&call, "daily_cap").await?;
+    stop.send(true)?;
+    timeout(WAIT, running).await???;
+    std::fs::remove_dir_all(&dir)?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn an_invited_agy_agent_runs_an_isolated_acp_session() -> Result<()> {
+    const FAKE_AGY: &str = r#"#!/bin/sh
+printf '%s\n' "$*" > args.txt
+while IFS= read -r line; do
+  id=$(printf '%s\n' "$line" | sed -n 's/.*"id":\([0-9]*\).*/\1/p')
+  case "$line" in
+    *'"method":"initialize"'*)
+      printf '%s\n' "{\"jsonrpc\":\"2.0\",\"id\":$id,\"result\":{\"protocolVersion\":1}}" ;;
+    *'"method":"session/new"'*)
+      printf '%s\n' "$line" > new.json
+      printf '%s\n' "{\"jsonrpc\":\"2.0\",\"id\":$id,\"result\":{\"sessionId\":\"agy-1\"}}" ;;
+    *'"method":"session/prompt"'*)
+      printf '%s\n' '{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"agy-1","update":{"sessionUpdate":"agent_message_chunk","content":{"text":"Antigravity is ready."}}}}'
+      printf '%s\n' "{\"jsonrpc\":\"2.0\",\"id\":$id,\"result\":{\"stopReason\":\"end_turn\"}}" ;;
+  esac
+done
+"#;
+    let call = call_with_an_agent().await?;
+    let dir = std::env::temp_dir().join(format!("bridge-call-runner-agy-{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir_all(&dir)?;
+    let mut speech = call.server.store.subscribe_speech();
+    let runner = call.dispatcher_with(&dir, "agy", FAKE_AGY)?;
+    let (stop, stopped) = watch::channel(false);
+    let running = tokio::spawn(async move {
+        runner
+            .run_until_shutdown(RunOptions::default(), stopped)
+            .await
+    });
+
+    call.hear("u1", "Builder, are you connected?").await?;
+    assert_eq!(
+        spoken(&mut speech).await?,
+        (
+            "builder-mac".to_string(),
+            "Antigravity is ready.".to_string()
+        )
+    );
+
+    stop.send(true)?;
+    timeout(WAIT, running).await???;
+    std::fs::remove_dir_all(&dir)?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn failing_proposal_feedback_backs_off_and_stops_retrying() -> Result<()> {
+    const SCRIPT: &str = r#"#!/bin/sh
+printf '%s\n' '{"type":"system","subtype":"init","tools":["Read","Grep","Glob"]}'
+while IFS= read -r line; do
+  printf '%s\n' "$line" >> turns.jsonl
+  count=$(wc -l < turns.jsonl | tr -d ' ')
+  if [ "$count" -eq 1 ]; then
+    printf '%s\n' '{"type":"result","is_error":false,"total_cost_usd":0.01,"result":"Proposed it.<bridge-proposal>{\"action\":\"propose\",\"kind\":\"task\",\"title\":\"Cap retries\",\"description\":\"Initial\"}</bridge-proposal>"}'
+  else
+    printf '%s\n' '{"type":"result","subtype":"error","is_error":true,"result":"boom"}'
+    exit 1
+  fi
+done
+"#;
+    let call = call_with_an_agent().await?;
+    let dir = std::env::temp_dir().join(format!("bridge-call-retry-{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir_all(&dir)?;
+    let mut speech = call.server.store.subscribe_speech();
+    let runner = call.dispatcher_with(&dir, "claude", SCRIPT)?;
+    let (stop, stopped) = watch::channel(false);
+    let running = tokio::spawn(async move {
+        runner
+            .run_until_shutdown(RunOptions::default(), stopped)
+            .await
+    });
+    call.hear("u1", "Builder, propose a retry fix.").await?;
+    spoken(&mut speech).await?;
+    let proposals_path = format!("/api/calls/{}/proposals", call.id);
+    let (_, proposals) = send(
+        &call.server,
+        Method::GET,
+        &proposals_path,
+        &call.person,
+        json!({}),
+    )
+    .await?;
+    let pid = proposals[0]["id"].as_str().context("no proposal id")?;
+    let fb_path = format!("{proposals_path}/{pid}/feedback");
+    let fb = json!({ "version": 1, "feedback": "Tighten the wording" });
+    let (status, body) = send(&call.server, Method::POST, &fb_path, &call.person, fb).await?;
+    ensure!(status == StatusCode::OK, "{status}: {body}");
+
+    // 1 initial proposal turn + MAX_FAILURES (2) failed feedback turns.
+    timeout(WAIT, async {
+        loop {
+            let count =
+                std::fs::read_to_string(dir.join("turns.jsonl")).map_or(0, |s| s.lines().count());
+            if count >= 3 {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+    })
+    .await?;
+    tokio::time::sleep(Duration::from_secs(3)).await;
+    let final_count = std::fs::read_to_string(dir.join("turns.jsonl"))?
+        .lines()
+        .count();
+    assert_eq!(final_count, 3, "feedback loop should stop after 2 failures");
+
+    stop.send(true)?;
+    timeout(WAIT, running).await???;
+    std::fs::remove_dir_all(&dir)?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn the_last_reply_in_the_budget_is_spoken_and_survives_restart() -> Result<()> {
+    let call = call_with_an_agent().await?;
+    let usage_path = format!("/api/calls/{}/usage", call.id);
+    let cap = json!({ "session_id": "init", "replies_used": 0, "reply_budget": 1 });
+    let (status, body) = send(&call.server, Method::POST, &usage_path, &call.agent, cap).await?;
+    ensure!(status == StatusCode::OK, "{status}: {body}");
+
+    let dir = std::env::temp_dir().join(format!("bridge-call-budget-{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir_all(&dir)?;
+    let mut speech = call.server.store.subscribe_speech();
+    let runner = call.dispatcher(&dir)?;
+    let (stop, stopped) = watch::channel(false);
+    let running = tokio::spawn(async move {
+        runner
+            .run_until_shutdown(RunOptions::default(), stopped)
+            .await
+    });
+
+    call.hear("u1", "Builder, give me one reply.").await?;
+    assert_eq!(
+        spoken(&mut speech).await?,
+        ("builder-mac".to_string(), "The build is green.".to_string())
+    );
+    wait_for_agent_state(&call, "turn_budget").await?;
+    assert_eq!(agent_entry(&call).await?["replies_used"], 1);
+    stop.send(true)?;
+    timeout(WAIT, running).await???;
+
+    // A restarted dispatcher sees replies_used == reply_budget and takes no extra turn.
+    let dir2 = std::env::temp_dir().join(format!("bridge-call-budget-r2-{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir_all(&dir2)?;
+    let runner2 = call.dispatcher(&dir2)?;
+    let (stop2, stopped2) = watch::channel(false);
+    let running2 = tokio::spawn(async move {
+        runner2
+            .run_until_shutdown(RunOptions::default(), stopped2)
+            .await
+    });
+    call.hear("u2", "Builder, one more after restart?").await?;
+    assert!(
+        timeout(Duration::from_secs(3), speech.recv())
+            .await
+            .is_err(),
+        "restarted dispatcher spoke past budget"
+    );
+    assert!(
+        !dir2.join("turns.jsonl").exists(),
+        "restarted dispatcher should not start a turn once budget is spent"
+    );
+    assert_eq!(agent_entry(&call).await?["state"], "turn_budget");
+
+    stop2.send(true)?;
+    timeout(WAIT, running2).await???;
+    std::fs::remove_dir_all(&dir)?;
+    std::fs::remove_dir_all(&dir2)?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn pause_and_resume_update_agent_state_without_naming() -> Result<()> {
+    let call = call_with_an_agent().await?;
+    let dir = std::env::temp_dir().join(format!("bridge-call-state-{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir_all(&dir)?;
+    let runner = call.dispatcher(&dir)?;
+    let (stop, stopped) = watch::channel(false);
+    let running = tokio::spawn(async move {
+        runner
+            .run_until_shutdown(RunOptions::default(), stopped)
+            .await
+    });
+
+    wait_for_agent_state(&call, "active").await?;
+    call.pause(true).await?;
+    wait_for_agent_state(&call, "paused").await?;
+    call.pause(false).await?;
+    wait_for_agent_state(&call, "active").await?;
+    assert!(!dir.join("turns.jsonl").exists());
+
+    stop.send(true)?;
+    timeout(WAIT, running).await???;
+    std::fs::remove_dir_all(&dir)?;
     Ok(())
 }

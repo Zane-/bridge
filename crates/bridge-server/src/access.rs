@@ -192,6 +192,8 @@ pub const ROUTE_ACCESS: &[(Method, &str, MemberAccess)] = &[
     (Method::DELETE, "/api/calls/{id}/agents/{agent_id}", OwnerOnly),
     (Method::POST, "/api/calls/{id}/session", OwnerOnly),
     (Method::POST, "/api/calls/{id}/speech", OwnerOnly),
+    (Method::POST, "/api/calls/{id}/usage", OwnerOnly),
+    (Method::POST, "/api/calls/{id}/agent-state", OwnerOnly),
 
     // Approval cards. Deciding one can authorize a merge or deploy by the owner's agents, so it
     // takes the project's Admin role, and the handler takes the member's sign-in alone. The store

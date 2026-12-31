@@ -1577,10 +1577,13 @@ impl BridgeStore for SqliteStore {
 
     async fn reset_session_route(&self, route_id: &str) -> BridgeResult<SessionRoute> {
         let id = route_id.to_string();
-        let route = self
+        let (route, updated_subagents) = self
             .with_conn(move |conn| dispatch::reset_session_route(conn, &id))
             .await?;
         self.emit(HubEvent::SessionUpdated(route.clone()));
+        for subagent in updated_subagents {
+            self.emit(HubEvent::SubagentUpdated(subagent));
+        }
         Ok(route)
     }
 
@@ -1592,12 +1595,15 @@ impl BridgeStore for SqliteStore {
     ) -> BridgeResult<SessionRoute> {
         let id = route_id.to_string();
         let owned_note = note.map(ToString::to_string);
-        let route = self
+        let (route, updated_subagents) = self
             .with_conn(move |conn| {
                 dispatch::set_session_route_state(conn, &id, state, owned_note.as_deref())
             })
             .await?;
         self.emit(HubEvent::SessionUpdated(route.clone()));
+        for subagent in updated_subagents {
+            self.emit(HubEvent::SubagentUpdated(subagent));
+        }
         Ok(route)
     }
 

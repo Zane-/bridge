@@ -3829,6 +3829,80 @@ fn worktree_lock_serializes_exclusive_and_shared_access_and_guards_cleanup() {
     let _ = std::fs::remove_dir_all(&tmp);
 }
 
+#[cfg(unix)]
+#[test]
+fn worktree_lock_drop_unlocks_immediately_under_concurrent_spawns() {
+    use bridge_dispatch::try_acquire_worktree_lock;
+    use std::process::{Command, Stdio};
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    let tmp = std::env::temp_dir().join(format!(
+        "bridge-wt-lock-unlock-race-{}-{}",
+        std::process::id(),
+        uuid::Uuid::new_v4()
+    ));
+    let wt_root = tmp.join("worktrees");
+    std::fs::create_dir_all(&wt_root).expect("create wt_root");
+
+    let stop = Arc::new(AtomicBool::new(false));
+    let spawners: Vec<_> = (0..4)
+        .map(|_| {
+            let stop = Arc::clone(&stop);
+            std::thread::spawn(move || {
+                while !stop.load(Ordering::Relaxed) {
+                    if let Ok(mut child) = Command::new("/usr/bin/true")
+                        .stdin(Stdio::null())
+                        .stdout(Stdio::null())
+                        .stderr(Stdio::null())
+                        .spawn()
+                    {
+                        let _ = child.wait();
+                    }
+                }
+            })
+        })
+        .collect();
+
+    for i in 0..250 {
+        let excl = try_acquire_worktree_lock(
+            &wt_root,
+            "bridge",
+            "neon-mac",
+            "pr:99",
+            true,
+            Some("pid=test\n"),
+        )
+        .expect("lock io");
+        assert!(excl.is_some(), "exclusive lock appeared held on iter {i}");
+        drop(excl);
+
+        let shared =
+            try_acquire_worktree_lock(&wt_root, "bridge", "neon-mac", "pr:99", false, None)
+                .expect("lock io");
+        assert!(
+            shared.is_some(),
+            "shared lock appeared held right after exclusive drop on iter {i}"
+        );
+        drop(shared);
+
+        let excl2 = try_acquire_worktree_lock(&wt_root, "bridge", "neon-mac", "pr:99", true, None)
+            .expect("lock io");
+        assert!(
+            excl2.is_some(),
+            "exclusive lock appeared held right after shared drop on iter {i}"
+        );
+        drop(excl2);
+    }
+
+    stop.store(true, Ordering::Relaxed);
+    for handle in spawners {
+        handle.join().expect("join spawner");
+    }
+
+    let _ = std::fs::remove_dir_all(&tmp);
+}
+
 #[test]
 fn ensure_worktree_does_not_detach_locked_sibling_worktree() {
     use bridge_dispatch::{ensure_worktree_for_branch, try_acquire_worktree_lock_at};

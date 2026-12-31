@@ -306,11 +306,16 @@ impl WorktreeLockHandle {
 
 impl Drop for WorktreeLock {
     fn drop(&mut self) {
-        if self.exclusive
-            && let Ok(mut file) = self.file.lock()
-        {
-            let _ = file.set_len(0);
-            let _ = file.flush();
+        if let Ok(mut file) = self.file.lock() {
+            if self.exclusive {
+                let _ = file.set_len(0);
+                let _ = file.flush();
+            }
+            // Explicitly release the BSD flock before closing the descriptor: if another thread
+            // is concurrently spawning a subprocess (`fork` + `exec` before `O_CLOEXEC` runs),
+            // the short-lived child inherits a dup of this open file description, which would
+            // keep an implicit close-on-drop flock alive until the child execs or exits.
+            let _ = file.unlock();
         }
     }
 }
@@ -595,13 +600,18 @@ fn try_acquire_lock_file(
                     Ok(()) => {
                         let latest = read_lock_file_text(&mut file);
                         if !reap_stale_lock_owner(&latest) {
+                            let _ = file.unlock();
                             return Ok(None);
                         }
                         write_lock_metadata(&mut file, "");
                         match file.try_lock_shared() {
                             Ok(()) => {}
-                            Err(TryLockError::WouldBlock) => return Ok(None),
+                            Err(TryLockError::WouldBlock) => {
+                                let _ = file.unlock();
+                                return Ok(None);
+                            }
                             Err(TryLockError::Error(source)) => {
+                                let _ = file.unlock();
                                 return Err(WorktreeError::Io {
                                     context: format!(
                                         "downgrade worktree lock '{}'",
@@ -612,8 +622,12 @@ fn try_acquire_lock_file(
                             }
                         }
                     }
-                    Err(TryLockError::WouldBlock) => return Ok(None),
+                    Err(TryLockError::WouldBlock) => {
+                        let _ = file.unlock();
+                        return Ok(None);
+                    }
                     Err(TryLockError::Error(source)) => {
+                        let _ = file.unlock();
                         return Err(WorktreeError::Io {
                             context: format!("upgrade worktree lock '{}'", lock_path.display()),
                             source,
@@ -622,6 +636,7 @@ fn try_acquire_lock_file(
                 }
             } else if exclusive {
                 if !reap_stale_lock_owner(&existing) {
+                    let _ = file.unlock();
                     return Ok(None);
                 }
                 let base_note = owner_note.unwrap_or_default().to_string();

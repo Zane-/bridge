@@ -5,6 +5,7 @@ import { BridgeLoader } from '@/components/bridge-loader';
 import { BridgeSwitch } from '@/components/bridge-switch';
 import { BridgeTextInput } from '@/components/bridge-text-input';
 import { Icon } from '@/components/icon';
+import { SKILL_MCP_TOOLS, SKILL_PROMPT_PRESETS } from '@/lib/agent-prompt-creators';
 import {
   formatDraftMarkdown,
   formatSkillActivationMeta,
@@ -15,12 +16,27 @@ import {
   type SkillDraft,
 } from '@/lib/skill-triggers';
 import { radius, spacing, typography, useAppTheme } from '@/theme';
-import type { SkillMode } from '@/types/bridge';
+import type { AgentPresence, SkillMode } from '@/types/bridge';
 
+import { AgentPromptCreator, CreatorTabSwitcher, type CreatorTab } from './agent-prompt-creator';
 import { SkillChoicePill } from './project-skills-primitives';
 import { SettingsSectionCard } from './settings-primitives';
 
-type EditorTab = 'form' | 'yaml';
+export type SkillEditorTab = 'manual' | 'agent' | 'yaml';
+
+const EDITOR_TABS: readonly CreatorTab<SkillEditorTab>[] = [
+  { key: 'manual', label: 'Manual', icon: 'edit' },
+  { key: 'agent', label: 'With Agent', icon: 'sparkles' },
+  { key: 'yaml', label: 'YAML Preview', icon: 'file' },
+];
+
+/** What the editor asks the parent to send when the With Agent tab submits. */
+export interface SkillAgentRequest {
+  agent: AgentPresence;
+  userPrompt: string;
+  scope: 'project' | 'hub_global';
+  editingSkill: { id: string; name: string } | null;
+}
 
 function FieldLabel({ children, hint }: { children: string; hint?: string }) {
   const { colors } = useAppTheme();
@@ -38,21 +54,26 @@ export function ProjectSkillEditor({
   saving,
   error,
   canCreateGlobal,
+  projectSlug,
   projectName,
   onCancel,
   onSubmit,
+  onAskAgent,
 }: {
   draft: SkillDraft;
   setDraft: React.Dispatch<React.SetStateAction<SkillDraft>>;
   saving: boolean;
   error: string | null;
   canCreateGlobal: boolean;
+  projectSlug: string;
   projectName: string;
   onCancel: () => void;
   onSubmit: () => void;
+  /** Posts the agent request; throw to surface an inline error. */
+  onAskAgent: (request: SkillAgentRequest) => Promise<void>;
 }) {
   const { colors } = useAppTheme();
-  const [tab, setTab] = useState<EditorTab>('form');
+  const [tab, setTab] = useState<SkillEditorTab>('manual');
   const yamlPreview = useMemo(() => (tab === 'yaml' ? formatDraftMarkdown(draft) : ''), [draft, tab]);
 
   const inputStyle = {
@@ -85,6 +106,35 @@ export function ProjectSkillEditor({
       ? 'New Hub-Global Skill'
       : 'New Project Skill';
 
+  const scopePicker =
+    !isEditing && canCreateGlobal ? (
+      <View style={{ gap: 6 }}>
+        <FieldLabel
+          hint={
+            isGlobal
+              ? 'Hub-global defaults apply to every project; each project can disable it locally.'
+              : `Only applies to ${projectName}.`
+          }
+        >
+          Scope
+        </FieldLabel>
+        <View style={{ flexDirection: 'row', flexWrap: 'wrap', gap: spacing.xs }}>
+          <SkillChoicePill
+            label="This Project"
+            selected={!isGlobal}
+            disabled={saving}
+            onPress={() => patch({ scope: 'project' })}
+          />
+          <SkillChoicePill
+            label="Hub Global Default"
+            selected={isGlobal}
+            disabled={saving}
+            onPress={() => patch({ scope: 'hub_global' })}
+          />
+        </View>
+      </View>
+    ) : null;
+
   return (
     <SettingsSectionCard>
       <View style={{ flexDirection: 'row', alignItems: 'center', flexWrap: 'wrap', gap: spacing.sm }}>
@@ -99,39 +149,43 @@ export function ProjectSkillEditor({
         </Pressable>
       </View>
 
-      {/* Form / YAML preview switcher */}
-      <View style={{ flexDirection: 'row', gap: spacing.xs }}>
-        {(['form', 'yaml'] as const).map((value) => {
-          const active = tab === value;
-          return (
-            <Pressable
-              key={value}
-              accessibilityRole="tab"
-              accessibilityState={{ selected: active }}
-              onPress={() => setTab(value)}
-              style={{
-                paddingHorizontal: spacing.md,
-                paddingVertical: 6,
-                borderRadius: radius.sm,
-                borderWidth: 1,
-                borderColor: active ? colors.accentBorder : colors.border,
-                backgroundColor: active ? colors.accentSoft : colors.canvas,
-              }}
-            >
-              <Text
-                style={[
-                  typography.caption,
-                  { color: active ? colors.accent : colors.textSecondary, fontWeight: active ? '700' : '600' },
-                ]}
-              >
-                {value === 'form' ? 'Editor' : 'YAML Preview'}
-              </Text>
-            </Pressable>
-          );
-        })}
-      </View>
+      {/* Manual / With Agent / YAML preview switcher */}
+      <CreatorTabSwitcher tabs={EDITOR_TABS} activeKey={tab} onSelect={setTab} disabled={saving} />
 
-      {tab === 'yaml' ? (
+      {tab === 'agent' ? (
+        <>
+          {scopePicker}
+          <AgentPromptCreator
+            projectSlug={projectSlug}
+            title={isEditing ? 'Refine with an Agent' : 'Create with an Agent'}
+            description={
+              isEditing
+                ? `Describe what to change and the agent will update "${draft.name || 'this skill'}" for you.`
+                : isGlobal
+                  ? 'Describe the playbook and the agent will draft a Hub-global default skill with triggers and evals.'
+                  : `Describe the playbook and the agent will draft a ${projectName} skill with triggers and evals.`
+            }
+            toolName={isEditing ? SKILL_MCP_TOOLS.update : SKILL_MCP_TOOLS.create}
+            presets={SKILL_PROMPT_PRESETS}
+            placeholder={
+              isEditing
+                ? 'e.g. tighten the triggers to only fire on migration files and add two must-not-fire evals…'
+                : 'e.g. a runbook for flaky integration tests, triggered by timeout errors in the tests folder…'
+            }
+            actionLabel={isEditing ? 'Update Skill' : 'Create Skill'}
+            resetKey={draft.editingId ?? 'new'}
+            onCancel={onCancel}
+            onSubmit={(agent, userPrompt) =>
+              onAskAgent({
+                agent,
+                userPrompt,
+                scope: isGlobal ? 'hub_global' : 'project',
+                editingSkill: draft.editingId ? { id: draft.editingId, name: draft.name || draft.editingId } : null,
+              })
+            }
+          />
+        </>
+      ) : tab === 'yaml' ? (
         <View style={{ gap: 6 }}>
           <Text style={[typography.caption, { color: colors.textMuted, lineHeight: 17 }]}>
             Read-only bridge-skill/v2 SKILL.md generated from this draft — commit it under
@@ -153,33 +207,7 @@ export function ProjectSkillEditor({
         </View>
       ) : (
         <>
-          {!isEditing && canCreateGlobal ? (
-            <View style={{ gap: 6 }}>
-              <FieldLabel
-                hint={
-                  isGlobal
-                    ? 'Hub-global defaults apply to every project; each project can disable it locally.'
-                    : `Only applies to ${projectName}.`
-                }
-              >
-                Scope
-              </FieldLabel>
-              <View style={{ flexDirection: 'row', flexWrap: 'wrap', gap: spacing.xs }}>
-                <SkillChoicePill
-                  label="This Project"
-                  selected={!isGlobal}
-                  disabled={saving}
-                  onPress={() => patch({ scope: 'project' })}
-                />
-                <SkillChoicePill
-                  label="Hub Global Default"
-                  selected={isGlobal}
-                  disabled={saving}
-                  onPress={() => patch({ scope: 'hub_global' })}
-                />
-              </View>
-            </View>
-          ) : null}
+          {scopePicker}
 
           <View style={{ gap: 5 }}>
             <FieldLabel>Name</FieldLabel>
@@ -385,7 +413,7 @@ export function ProjectSkillEditor({
         </>
       )}
 
-      {error ? (
+      {tab !== 'agent' && error ? (
         <View
           style={{
             padding: spacing.sm,
@@ -399,49 +427,51 @@ export function ProjectSkillEditor({
         </View>
       ) : null}
 
-      <View style={{ flexDirection: 'row', justifyContent: 'flex-end', gap: spacing.sm }}>
-        <Pressable
-          accessibilityRole="button"
-          disabled={saving}
-          onPress={onCancel}
-          style={({ pressed }) => ({
-            minHeight: 38,
-            paddingHorizontal: spacing.md,
-            borderRadius: radius.sm,
-            justifyContent: 'center',
-            borderWidth: 1,
-            borderColor: colors.border,
-            backgroundColor: colors.canvas,
-            opacity: pressed ? 0.78 : 1,
-          })}
-        >
-          <Text style={[typography.caption, { color: colors.textSecondary, fontWeight: '600' }]}>Cancel</Text>
-        </Pressable>
-        <Pressable
-          accessibilityRole="button"
-          disabled={saving}
-          onPress={onSubmit}
-          style={({ pressed }) => ({
-            minHeight: 38,
-            paddingHorizontal: spacing.lg,
-            borderRadius: radius.sm,
-            flexDirection: 'row',
-            alignItems: 'center',
-            gap: 6,
-            backgroundColor: colors.accent,
-            opacity: saving ? 0.55 : pressed ? 0.82 : 1,
-          })}
-        >
-          {saving ? (
-            <BridgeLoader size="xs" color={colors.onAccent} accessibilityLabel="Saving skill" />
-          ) : (
-            <Icon name="check" size={14} color={colors.onAccent} />
-          )}
-          <Text style={[typography.caption, { color: colors.onAccent, fontWeight: '700' }]}>
-            {isEditing ? 'Save Skill' : isGlobal ? 'Create Hub Skill' : 'Create Skill'}
-          </Text>
-        </Pressable>
-      </View>
+      {tab === 'agent' ? null : (
+        <View style={{ flexDirection: 'row', justifyContent: 'flex-end', gap: spacing.sm }}>
+          <Pressable
+            accessibilityRole="button"
+            disabled={saving}
+            onPress={onCancel}
+            style={({ pressed }) => ({
+              minHeight: 38,
+              paddingHorizontal: spacing.md,
+              borderRadius: radius.sm,
+              justifyContent: 'center',
+              borderWidth: 1,
+              borderColor: colors.border,
+              backgroundColor: colors.canvas,
+              opacity: pressed ? 0.78 : 1,
+            })}
+          >
+            <Text style={[typography.caption, { color: colors.textSecondary, fontWeight: '600' }]}>Cancel</Text>
+          </Pressable>
+          <Pressable
+            accessibilityRole="button"
+            disabled={saving}
+            onPress={onSubmit}
+            style={({ pressed }) => ({
+              minHeight: 38,
+              paddingHorizontal: spacing.lg,
+              borderRadius: radius.sm,
+              flexDirection: 'row',
+              alignItems: 'center',
+              gap: 6,
+              backgroundColor: colors.accent,
+              opacity: saving ? 0.55 : pressed ? 0.82 : 1,
+            })}
+          >
+            {saving ? (
+              <BridgeLoader size="xs" color={colors.onAccent} accessibilityLabel="Saving skill" />
+            ) : (
+              <Icon name="check" size={14} color={colors.onAccent} />
+            )}
+            <Text style={[typography.caption, { color: colors.onAccent, fontWeight: '700' }]}>
+              {isEditing ? 'Save Skill' : isGlobal ? 'Create Hub Skill' : 'Create Skill'}
+            </Text>
+          </Pressable>
+        </View>
+      )}
     </SettingsSectionCard>
   );
 }

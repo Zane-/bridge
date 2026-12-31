@@ -212,6 +212,14 @@ const EXPECTED_LISTED_TOOLS: &[&str] = &[
     "bridge_memory_forget",
     "bridge_memory_checkpoint",
     "bridge_skill_promote_from_playbook",
+    "bridge_skill_list",
+    "bridge_skill_create",
+    "bridge_skill_update",
+    "bridge_skill_delete",
+    "bridge_autopilot_list",
+    "bridge_autopilot_create",
+    "bridge_autopilot_update",
+    "bridge_autopilot_delete",
 ];
 
 #[tokio::test]
@@ -234,7 +242,7 @@ async fn tools_list_exposes_all_21_valid_strict_schemas() {
     let tools = resp["result"]["tools"]
         .as_array()
         .expect("tools array missing");
-    assert_eq!(tools.len(), 71);
+    assert_eq!(tools.len(), 79);
 
     for name in EXPECTED_LISTED_TOOLS {
         assert!(

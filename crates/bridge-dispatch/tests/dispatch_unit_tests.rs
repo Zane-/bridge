@@ -6669,6 +6669,173 @@ permission_profile = "worktree_edit"
     );
 }
 
+const SKILL_AUTOPILOT_READ_TOOLS: &[&str] = &[
+    "mcp__bridge__bridge_skill_list",
+    "mcp__bridge__bridge_autopilot_list",
+];
+const SKILL_AUTOPILOT_WRITE_TOOLS: &[&str] = &[
+    "mcp__bridge__bridge_skill_create",
+    "mcp__bridge__bridge_skill_update",
+    "mcp__bridge__bridge_skill_delete",
+    "mcp__bridge__bridge_autopilot_create",
+    "mcp__bridge__bridge_autopilot_update",
+    "mcp__bridge__bridge_autopilot_delete",
+];
+
+#[test]
+fn skill_autopilot_mcp_tool_allowlists_separate_read_from_write() {
+    use bridge_dispatch::{
+        CLAUDE_WORKTREE_EDIT_CORE_TOOLS, DEFAULT_CLAUDE_READ_REVIEW_TOOLS,
+        DEFAULT_CLAUDE_WORKTREE_EDIT_TOOLS, PERMITTED_READ_REVIEW_TOOLS,
+        PERMITTED_WORKTREE_EDIT_TOOLS,
+    };
+
+    for tool in SKILL_AUTOPILOT_READ_TOOLS {
+        assert!(
+            DEFAULT_CLAUDE_READ_REVIEW_TOOLS.contains(tool),
+            "{tool} read default"
+        );
+        assert!(
+            PERMITTED_READ_REVIEW_TOOLS.contains(tool),
+            "{tool} read permitted"
+        );
+    }
+    for tool in SKILL_AUTOPILOT_WRITE_TOOLS {
+        assert!(
+            !DEFAULT_CLAUDE_READ_REVIEW_TOOLS.contains(tool),
+            "{tool} must NEVER appear in DEFAULT_CLAUDE_READ_REVIEW_TOOLS"
+        );
+        assert!(
+            !PERMITTED_READ_REVIEW_TOOLS.contains(tool),
+            "{tool} must NEVER appear in PERMITTED_READ_REVIEW_TOOLS"
+        );
+    }
+    for tool in SKILL_AUTOPILOT_READ_TOOLS
+        .iter()
+        .chain(SKILL_AUTOPILOT_WRITE_TOOLS)
+    {
+        assert!(
+            CLAUDE_WORKTREE_EDIT_CORE_TOOLS.contains(tool),
+            "{tool} edit core"
+        );
+        assert!(
+            DEFAULT_CLAUDE_WORKTREE_EDIT_TOOLS.contains(tool),
+            "{tool} edit default"
+        );
+        assert!(
+            PERMITTED_WORKTREE_EDIT_TOOLS.contains(tool),
+            "{tool} edit permitted"
+        );
+    }
+}
+
+#[test]
+fn skill_autopilot_tool_config_validation_enforces_profile_separation() {
+    for tool in SKILL_AUTOPILOT_WRITE_TOOLS {
+        let bad_ro = format!(
+            r#"
+enabled = true
+[[agents]]
+agent_id = "worker-ro"
+runtime = "claude"
+permission_profile = "read_review_reply"
+allowed_tools = ["Read", "{tool}"]
+"#
+        );
+        assert!(
+            DispatchConfig::from_toml_str(&bad_ro).is_err(),
+            "{tool} must be rejected in read_review_reply"
+        );
+    }
+
+    let ok_ro = r#"
+enabled = true
+[[agents]]
+agent_id = "worker-ro"
+runtime = "claude"
+permission_profile = "read_review_reply"
+allowed_tools = ["Read", "mcp__bridge__bridge_skill_list", "mcp__bridge__bridge_autopilot_list"]
+"#;
+    assert!(DispatchConfig::from_toml_str(ok_ro).is_ok());
+
+    let all_tools = SKILL_AUTOPILOT_READ_TOOLS
+        .iter()
+        .chain(SKILL_AUTOPILOT_WRITE_TOOLS)
+        .map(|t| format!("\"{t}\""))
+        .collect::<Vec<_>>()
+        .join(", ");
+    let ok_edit = format!(
+        r#"
+enabled = true
+[[agents]]
+agent_id = "worker-edit"
+runtime = "claude"
+permission_profile = "worktree_edit"
+allowed_tools = ["Read", {all_tools}]
+"#
+    );
+    let parsed = DispatchConfig::from_toml_str(&ok_edit).expect("worktree_edit config valid");
+    let edit_tools =
+        parsed.agents[0].effective_allowed_tools_for_profile(PermissionProfile::WorktreeEdit);
+    let downgraded =
+        parsed.agents[0].effective_allowed_tools_for_profile(PermissionProfile::ReadReviewReply);
+    for tool in SKILL_AUTOPILOT_WRITE_TOOLS {
+        assert!(
+            edit_tools.contains(&(*tool).to_string()),
+            "{tool} kept in edit"
+        );
+        assert!(
+            !downgraded.contains(&(*tool).to_string()),
+            "{tool} dropped on downgrade"
+        );
+    }
+}
+
+#[test]
+fn skill_autopilot_prompt_guidance_only_in_worktree_edit() {
+    let edit_prompt = build_turn_prompt(&sample_prompt_input(
+        "agent-1",
+        "thread:t1",
+        PermissionProfile::WorktreeEdit,
+        None,
+    ));
+    for needle in [
+        "create or refine a project or Hub-global skill or autopilot rule",
+        "`bridge_skill_list`",
+        "`bridge_autopilot_list`",
+        "`bridge_skill_create`",
+        "`bridge_skill_update`",
+        "YAML v2 triggers",
+        "`should_fire`",
+        "`must_not_fire`",
+        "`bridge_autopilot_create`",
+        "`bridge_autopilot_update`",
+    ] {
+        assert!(edit_prompt.contains(needle), "edit prompt missing {needle}");
+    }
+
+    let ro_prompt = build_turn_prompt(&sample_prompt_input(
+        "agent-1",
+        "thread:t1",
+        PermissionProfile::ReadReviewReply,
+        None,
+    ));
+    for needle in [
+        "bridge_skill_create",
+        "bridge_skill_update",
+        "bridge_skill_delete",
+        "bridge_autopilot_create",
+        "bridge_autopilot_update",
+        "bridge_autopilot_delete",
+        "Hub-global skill or autopilot rule",
+    ] {
+        assert!(
+            !ro_prompt.contains(needle),
+            "read-only prompt leaked {needle}"
+        );
+    }
+}
+
 async fn read_http_request(sock: &mut tokio::net::TcpStream) -> String {
     use tokio::io::AsyncReadExt as _;
     let mut data = Vec::new();

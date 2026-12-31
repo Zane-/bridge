@@ -99,6 +99,17 @@ pub const TOOL_ACCESS: [(&str, MemberAccess); TOOL_NAMES.len()] = [
         "bridge_skill_promote_from_playbook",
         Project(Named, Contributor),
     ),
+    // Skills and autopilots: anyone who can see the project reads them. Writes are hub-owner
+    // configuration (skills shape future turns; autopilots act on the hub machine), further gated
+    // in the handler by `require_owner_config_authority`.
+    ("bridge_skill_list", Project(Named, Viewer)),
+    ("bridge_skill_create", OwnerOnly),
+    ("bridge_skill_update", OwnerOnly),
+    ("bridge_skill_delete", OwnerOnly),
+    ("bridge_autopilot_list", Project(Named, Viewer)),
+    ("bridge_autopilot_create", OwnerOnly),
+    ("bridge_autopilot_update", OwnerOnly),
+    ("bridge_autopilot_delete", OwnerOnly),
 ];
 
 /// The rule for `tool`. A tool without one is closed to members.
@@ -157,9 +168,17 @@ mod tests {
             "bridge_subagent_spawn",
             "bridge_subagent_wait",
             "bridge_subagent_cancel",
+            "bridge_skill_create",
+            "bridge_skill_update",
+            "bridge_skill_delete",
+            "bridge_autopilot_create",
+            "bridge_autopilot_update",
+            "bridge_autopilot_delete",
         ] {
             assert_eq!(tool_access(tool), OwnerOnly, "{tool}");
         }
+        assert_eq!(tool_access("bridge_skill_list"), Project(Named, Viewer));
+        assert_eq!(tool_access("bridge_autopilot_list"), Project(Named, Viewer));
         assert_eq!(tool_access("bridge_not_a_tool"), OwnerOnly);
         assert_eq!(
             tool_access("bridge_skill_promote_from_playbook"),

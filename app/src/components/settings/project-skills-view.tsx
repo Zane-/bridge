@@ -5,6 +5,7 @@ import { Platform, Pressable, Text, View } from 'react-native';
 import { Badge } from '@/components/badge';
 import { BridgeLoader } from '@/components/bridge-loader';
 import { Icon } from '@/components/icon';
+import { AGENT_PROMPT_CHANNEL, buildSkillAgentPrompt } from '@/lib/agent-prompt-creators';
 import {
   canCreateGlobalSkill,
   canDeleteSkill,
@@ -32,7 +33,7 @@ import { MIN_TOUCH_TARGET, radius, spacing, typography, useAppTheme } from '@/th
 import type { Project, ProjectSkill, ProjectSkillsResponse, SkillMode, SkillSource } from '@/types/bridge';
 
 import { ProjectSkillCard } from './project-skills-card';
-import { ProjectSkillEditor } from './project-skills-editor';
+import { ProjectSkillEditor, type SkillAgentRequest } from './project-skills-editor';
 import { SkillEvalModal } from './project-skills-eval-modal';
 import { SkillActionButton, SkillChoicePill } from './project-skills-primitives';
 import { SkillRegistriesModal } from './project-skills-registries-modal';
@@ -218,6 +219,33 @@ export function ProjectSkillsView({ project, onBack }: { project: Project; onBac
     } finally {
       if (stillOn(requestSlug)) setSaving(false);
     }
+  };
+
+  const handleAskAgent = async ({ agent, userPrompt, scope, editingSkill }: SkillAgentRequest) => {
+    const requestSlug = project.slug.trim();
+    if (!isAdmin) throw new Error('Only admins can create skills.');
+    if (!requestSlug) throw new Error('Select a project first.');
+    if (!editingSkill && scope === 'hub_global' && !canCreateGlobalSkill(caller)) {
+      throw new Error('Only admins can create Hub-global skills.');
+    }
+    const body = buildSkillAgentPrompt({
+      agentId: agent.agent_id,
+      projectSlug: requestSlug,
+      projectName: project.name,
+      scope,
+      userPrompt,
+      editingSkill,
+    });
+    await api.postMessage({
+      project_slug: requestSlug,
+      channel: AGENT_PROMPT_CHANNEL,
+      body,
+      mentions: [agent.agent_id],
+    });
+    if (!stillOn(requestSlug)) return;
+    const verb = editingSkill ? 'update' : 'create';
+    showToast(`Asked @${agent.agent_id} in #${AGENT_PROMPT_CHANNEL} to ${verb} the skill`, 'success');
+    closeForm();
   };
 
   const handleToggleEnabled = async (skill: ProjectSkill) => {
@@ -525,14 +553,17 @@ export function ProjectSkillsView({ project, onBack }: { project: Project; onBac
 
       {formOpen && isAdmin ? (
         <ProjectSkillEditor
+          key={`${project.slug}:${draft.editingId ?? 'new'}`}
           draft={draft}
           setDraft={setDraft}
           saving={saving}
           error={formError}
           canCreateGlobal={canCreateGlobalSkill(caller)}
+          projectSlug={project.slug}
           projectName={project.name}
           onCancel={closeForm}
           onSubmit={() => void handleSubmitForm()}
+          onAskAgent={handleAskAgent}
         />
       ) : null}
 

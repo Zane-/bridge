@@ -12,9 +12,21 @@ import { BridgeLoader } from '@/components/bridge-loader';
 import { BridgeRefreshScrollView } from '@/components/bridge-refresh-scroll-view';
 import { Icon, type IconName } from '@/components/icon';
 import { RelativeTime } from '@/components/relative-time';
+import {
+  AgentPromptCreator,
+  CreatorTabSwitcher,
+  type CreatorTab,
+} from '@/components/settings/agent-prompt-creator';
+import {
+  AGENT_PROMPT_CHANNEL,
+  AUTOPILOT_MCP_TOOLS,
+  AUTOPILOT_PROMPT_PRESETS,
+  buildAutopilotAgentPrompt,
+} from '@/lib/agent-prompt-creators';
 import { useBridgeStore } from '@/state/bridge-store';
 import { radius, spacing, typography, useAppTheme } from '@/theme';
 import type {
+  AgentPresence,
   AutopilotAction,
   AutopilotRecipe,
   AutopilotRule,
@@ -33,6 +45,13 @@ const TOOLCHAIN_LABELS: Record<ToolchainPreset, string> = {
 };
 
 const ALL_TOOLCHAINS: readonly ToolchainPreset[] = ['rust', 'node', 'python', 'swift_ios', 'go'];
+
+type AutopilotCreatorTab = 'manual' | 'agent';
+
+const CREATOR_TABS: readonly CreatorTab<AutopilotCreatorTab>[] = [
+  { key: 'manual', label: 'Manual', icon: 'edit' },
+  { key: 'agent', label: 'With Agent', icon: 'sparkles' },
+];
 
 function parseCacheToolchainFilter(promptTemplate?: string | null): ToolchainPreset | null {
   if (!promptTemplate) return null;
@@ -344,7 +363,9 @@ export interface AutopilotsViewProps {
 export function AutopilotsView({ projectSlug, embedded = false }: AutopilotsViewProps = {}) {
   const { colors } = useAppTheme();
   const {
+    api,
     activeProjectSlug,
+    projects,
     autopilots,
     caller,
     dispatchControl,
@@ -364,6 +385,7 @@ export function AutopilotsView({ projectSlug, embedded = false }: AutopilotsView
   const [refreshing, setRefreshing] = useState(false);
   const [busyId, setBusyId] = useState<string | null>(null);
   const [addingCustom, setAddingCustom] = useState(false);
+  const [creatorTab, setCreatorTab] = useState<AutopilotCreatorTab>('manual');
   const [catalogRecipes, setCatalogRecipes] = useState<AutopilotRecipe[]>(FALLBACK_RECIPES);
   const [detectedToolchains, setDetectedToolchains] = useState<ToolchainPreset[]>([]);
 
@@ -386,6 +408,10 @@ export function AutopilotsView({ projectSlug, embedded = false }: AutopilotsView
   const [cacheToolchain, setCacheToolchain] = useState<ToolchainPreset | 'all'>('all');
   const [formError, setFormError] = useState<string | null>(null);
   const [savingCustom, setSavingCustom] = useState(false);
+
+  useEffect(() => {
+    setCreatorTab('manual');
+  }, [targetProjectSlug]);
 
   useEffect(() => {
     if (!targetProjectSlug) return;
@@ -427,6 +453,40 @@ export function AutopilotsView({ projectSlug, embedded = false }: AutopilotsView
   const pendingOnboardingCount = useMemo(
     () => availableRecipes.filter((r) => r.recommended_for_onboarding).length,
     [availableRecipes],
+  );
+
+  const targetProjectName = useMemo(
+    () => projects.find((p) => p.slug === targetProjectSlug)?.name ?? targetProjectSlug ?? '',
+    [projects, targetProjectSlug],
+  );
+
+  const closeCreator = useCallback(() => {
+    setAddingCustom(false);
+    setCreatorTab('manual');
+    setFormError(null);
+  }, []);
+
+  const handleAskAgent = useCallback(
+    async (agent: AgentPresence, userPrompt: string) => {
+      const requestSlug = (targetProjectSlug ?? '').trim();
+      if (!isAdmin) throw new Error('Only admins can create autopilot rules.');
+      if (!requestSlug) throw new Error('Select a project first.');
+      const body = buildAutopilotAgentPrompt({
+        agentId: agent.agent_id,
+        projectSlug: requestSlug,
+        projectName: targetProjectName,
+        userPrompt,
+      });
+      await api.postMessage({
+        project_slug: requestSlug,
+        channel: AGENT_PROMPT_CHANNEL,
+        body,
+        mentions: [agent.agent_id],
+      });
+      showToast(`Asked @${agent.agent_id} in #${AGENT_PROMPT_CHANNEL} to create the autopilot rule`, 'success');
+      closeCreator();
+    },
+    [api, closeCreator, isAdmin, showToast, targetProjectName, targetProjectSlug],
   );
 
   const handleRefresh = useCallback(async () => {
@@ -621,7 +681,7 @@ export function AutopilotsView({ projectSlug, embedded = false }: AutopilotsView
       setDescription('');
       setPromptTemplate('');
       setCacheToolchain('all');
-      setAddingCustom(false);
+      closeCreator();
     } catch (err) {
       setFormError(err instanceof Error ? err.message : 'Failed to create autopilot rule');
     } finally {
@@ -681,6 +741,7 @@ export function AutopilotsView({ projectSlug, embedded = false }: AutopilotsView
               accessibilityRole="button"
               onPress={() => {
                 setFormError(null);
+                setCreatorTab('manual');
                 setAddingCustom((v) => !v);
               }}
               style={({ pressed }) => ({
@@ -766,314 +827,353 @@ export function AutopilotsView({ projectSlug, embedded = false }: AutopilotsView
             gap: spacing.sm,
           }}
         >
-          <Text style={[typography.sectionTitle, { color: colors.accent }]}>
-            CREATE AUTOPILOT RULE
-          </Text>
-
-          <View style={{ gap: 4 }}>
-            <Text style={[typography.caption, { color: colors.textMuted }]}>Rule Name</Text>
-            <BridgeTextInput
-              value={name}
-              onChangeText={setName}
-              placeholder="e.g. Auto-verify open PRs"
-              placeholderTextColor={colors.textMuted}
-              style={[typography.body, inputStyle]}
-            />
-          </View>
-
-          <View style={{ gap: 4 }}>
-            <Text style={[typography.caption, { color: colors.textMuted }]}>
-              Description (optional)
+          <View style={{ flexDirection: 'row', alignItems: 'center', gap: spacing.sm }}>
+            <Text style={[typography.sectionTitle, { color: colors.accent, flex: 1 }]}>
+              CREATE AUTOPILOT RULE
             </Text>
-            <BridgeTextInput
-              value={description}
-              onChangeText={setDescription}
-              placeholder="What this automation does…"
-              placeholderTextColor={colors.textMuted}
-              style={[typography.body, inputStyle]}
-            />
-          </View>
-
-          <View style={{ gap: 6 }}>
-            <Text style={[typography.caption, { color: colors.textMuted }]}>Trigger</Text>
-            <View style={{ flexDirection: 'row', flexWrap: 'wrap', gap: 6 }}>
-              {TRIGGER_OPTIONS.map((opt) => {
-                const active = trigger === opt.value;
-                return (
-                  <Pressable
-                    key={opt.value}
-                    onPress={() => {
-                      setTrigger(opt.value);
-                      setAction(defaultActionForTrigger(opt.value));
-                    }}
-                    style={{
-                      paddingHorizontal: spacing.sm + 2,
-                      paddingVertical: 6,
-                      borderRadius: radius.sm,
-                      borderWidth: 1,
-                      borderColor: active ? colors.accentBorder : colors.border,
-                      backgroundColor: active ? colors.accentSoft : colors.canvas,
-                    }}
-                  >
-                    <Text
-                      style={[
-                        typography.caption,
-                        {
-                          color: active ? colors.accent : colors.textSecondary,
-                          fontWeight: active ? '700' : '500',
-                        },
-                      ]}
-                    >
-                      {opt.label}
-                    </Text>
-                  </Pressable>
-                );
-              })}
-            </View>
-          </View>
-
-          {allowedActions.length > 1 ? (
-            <View style={{ gap: 6 }}>
-              <Text style={[typography.caption, { color: colors.textMuted }]}>Action</Text>
-              <View style={{ flexDirection: 'row', flexWrap: 'wrap', gap: 6 }}>
-                {allowedActions.map((opt) => {
-                  const active = effectiveAction === opt;
-                  return (
-                    <Pressable
-                      key={opt}
-                      onPress={() => setAction(opt)}
-                      style={{
-                        paddingHorizontal: spacing.sm + 2,
-                        paddingVertical: 6,
-                        borderRadius: radius.sm,
-                        borderWidth: 1,
-                        borderColor: active ? colors.accentBorder : colors.border,
-                        backgroundColor: active ? colors.accentSoft : colors.canvas,
-                      }}
-                    >
-                      <Text
-                        style={[
-                          typography.caption,
-                          {
-                            color: active ? colors.accent : colors.textSecondary,
-                            fontWeight: active ? '700' : '500',
-                          },
-                        ]}
-                      >
-                        {ACTION_PICKER_LABELS[opt]}
-                      </Text>
-                    </Pressable>
-                  );
-                })}
-              </View>
-            </View>
-          ) : null}
-
-          {trigger === 'schedule' ? (
-            <View style={{ flexDirection: 'row', gap: spacing.sm, flexWrap: 'wrap' }}>
-              <View style={{ flex: 1, minWidth: 150, gap: 4 }}>
-                <Text style={[typography.caption, { color: colors.textMuted }]}>
-                  Schedule Interval (minutes, 5–10080)
-                </Text>
-                <BridgeTextInput
-                  value={scheduleMins}
-                  onChangeText={setScheduleMins}
-                  keyboardType="number-pad"
-                  placeholder="1440"
-                  placeholderTextColor={colors.textMuted}
-                  style={[typography.mono, inputStyle]}
-                />
-              </View>
-              {effectiveAction === 'health_check' ||
-              effectiveAction === 'cleanup_worktrees' ||
-              effectiveAction === 'cleanup_caches' ? (
-                <View style={{ width: 130, gap: 4 }}>
-                  <Text style={[typography.caption, { color: colors.textMuted }]}>
-                    Report Channel
-                  </Text>
-                  <BridgeTextInput
-                    value={channel}
-                    onChangeText={setChannel}
-                    autoCapitalize="none"
-                    autoCorrect={false}
-                    placeholder="general"
-                    placeholderTextColor={colors.textMuted}
-                    style={[typography.mono, inputStyle]}
-                  />
-                </View>
-              ) : null}
-            </View>
-          ) : null}
-
-          {effectiveAction === 'cleanup_caches' ? (
-            <View style={{ gap: 6 }}>
-              <Text style={[typography.caption, { color: colors.textMuted }]}>
-                Language Cache Scope
-              </Text>
-              <View style={{ flexDirection: 'row', flexWrap: 'wrap', gap: 6 }}>
-                {(['all', ...ALL_TOOLCHAINS] as const).map((tc) => {
-                  const active = cacheToolchain === tc;
-                  return (
-                    <Pressable
-                      key={tc}
-                      onPress={() => setCacheToolchain(tc)}
-                      style={{
-                        paddingHorizontal: spacing.sm + 2,
-                        paddingVertical: 6,
-                        borderRadius: radius.sm,
-                        borderWidth: 1,
-                        borderColor: active ? colors.accentBorder : colors.border,
-                        backgroundColor: active ? colors.accentSoft : colors.canvas,
-                      }}
-                    >
-                      <Text
-                        style={[
-                          typography.caption,
-                          {
-                            color: active ? colors.accent : colors.textSecondary,
-                            fontWeight: active ? '700' : '500',
-                          },
-                        ]}
-                      >
-                        {tc === 'all' ? 'All detected' : TOOLCHAIN_LABELS[tc]}
-                      </Text>
-                    </Pressable>
-                  );
-                })}
-              </View>
-            </View>
-          ) : null}
-
-          {effectiveAction === 'auto_merge' ? (
-            <View
-              style={{
-                flexDirection: 'row',
-                alignItems: 'flex-start',
-                gap: spacing.xs,
-                paddingHorizontal: spacing.sm,
-                paddingVertical: 8,
-                borderRadius: radius.sm,
-                backgroundColor: colors.accentSoft,
-                borderWidth: 1,
-                borderColor: colors.accentBorder,
-              }}
+            <Pressable
+              accessibilityRole="button"
+              accessibilityLabel="Close autopilot builder"
+              disabled={savingCustom}
+              onPress={closeCreator}
+              hitSlop={8}
+              style={({ pressed }) => ({ opacity: savingCustom ? 0.5 : pressed ? 0.7 : 1 })}
             >
-              <View style={{ paddingTop: 2 }}>
-                <Icon name="shield" size={14} color={colors.accent} />
-              </View>
-              <Text
-                style={[
-                  typography.caption,
-                  { color: colors.textSecondary, lineHeight: 17, flex: 1 },
-                ]}
-              >
-                Hub-executed auto-merge enforces the exact same cross-model approval, live green CI, conflict-free, goal, delegation, and global pause gates as bridge_pr_merge.
-              </Text>
-            </View>
-          ) : null}
+              <Icon name="close" size={18} color={colors.textMuted} />
+            </Pressable>
+          </View>
 
-          {effectiveAction === 'post_wakeup' ? (
+          <CreatorTabSwitcher
+            tabs={CREATOR_TABS}
+            activeKey={creatorTab}
+            onSelect={(key) => {
+              setFormError(null);
+              setCreatorTab(key);
+            }}
+            disabled={savingCustom}
+          />
+
+          {creatorTab === 'agent' ? (
+            <AgentPromptCreator
+              projectSlug={targetProjectSlug ?? ''}
+              title="Create with an Agent"
+              description={`Describe the automation and the agent will configure a valid trigger, action, and guardrails for ${targetProjectName || 'this project'}.`}
+              toolName={AUTOPILOT_MCP_TOOLS.create}
+              presets={AUTOPILOT_PROMPT_PRESETS}
+              placeholder="e.g. every morning, wake the opposite reviewer on PRs that have been green for over a day…"
+              actionLabel="Create Autopilot"
+              resetKey={targetProjectSlug ?? ''}
+              onCancel={closeCreator}
+              onSubmit={handleAskAgent}
+            />
+          ) : (
             <>
+            <View style={{ gap: 4 }}>
+              <Text style={[typography.caption, { color: colors.textMuted }]}>Rule Name</Text>
+              <BridgeTextInput
+                value={name}
+                onChangeText={setName}
+                placeholder="e.g. Auto-verify open PRs"
+                placeholderTextColor={colors.textMuted}
+                style={[typography.body, inputStyle]}
+              />
+            </View>
+
+            <View style={{ gap: 4 }}>
+              <Text style={[typography.caption, { color: colors.textMuted }]}>
+                Description (optional)
+              </Text>
+              <BridgeTextInput
+                value={description}
+                onChangeText={setDescription}
+                placeholder="What this automation does…"
+                placeholderTextColor={colors.textMuted}
+                style={[typography.body, inputStyle]}
+              />
+            </View>
+
+            <View style={{ gap: 6 }}>
+              <Text style={[typography.caption, { color: colors.textMuted }]}>Trigger</Text>
+              <View style={{ flexDirection: 'row', flexWrap: 'wrap', gap: 6 }}>
+                {TRIGGER_OPTIONS.map((opt) => {
+                  const active = trigger === opt.value;
+                  return (
+                    <Pressable
+                      key={opt.value}
+                      onPress={() => {
+                        setTrigger(opt.value);
+                        setAction(defaultActionForTrigger(opt.value));
+                      }}
+                      style={{
+                        paddingHorizontal: spacing.sm + 2,
+                        paddingVertical: 6,
+                        borderRadius: radius.sm,
+                        borderWidth: 1,
+                        borderColor: active ? colors.accentBorder : colors.border,
+                        backgroundColor: active ? colors.accentSoft : colors.canvas,
+                      }}
+                    >
+                      <Text
+                        style={[
+                          typography.caption,
+                          {
+                            color: active ? colors.accent : colors.textSecondary,
+                            fontWeight: active ? '700' : '500',
+                          },
+                        ]}
+                      >
+                        {opt.label}
+                      </Text>
+                    </Pressable>
+                  );
+                })}
+              </View>
+            </View>
+
+            {allowedActions.length > 1 ? (
+              <View style={{ gap: 6 }}>
+                <Text style={[typography.caption, { color: colors.textMuted }]}>Action</Text>
+                <View style={{ flexDirection: 'row', flexWrap: 'wrap', gap: 6 }}>
+                  {allowedActions.map((opt) => {
+                    const active = effectiveAction === opt;
+                    return (
+                      <Pressable
+                        key={opt}
+                        onPress={() => setAction(opt)}
+                        style={{
+                          paddingHorizontal: spacing.sm + 2,
+                          paddingVertical: 6,
+                          borderRadius: radius.sm,
+                          borderWidth: 1,
+                          borderColor: active ? colors.accentBorder : colors.border,
+                          backgroundColor: active ? colors.accentSoft : colors.canvas,
+                        }}
+                      >
+                        <Text
+                          style={[
+                            typography.caption,
+                            {
+                              color: active ? colors.accent : colors.textSecondary,
+                              fontWeight: active ? '700' : '500',
+                            },
+                          ]}
+                        >
+                          {ACTION_PICKER_LABELS[opt]}
+                        </Text>
+                      </Pressable>
+                    );
+                  })}
+                </View>
+              </View>
+            ) : null}
+
+            {trigger === 'schedule' ? (
               <View style={{ flexDirection: 'row', gap: spacing.sm, flexWrap: 'wrap' }}>
                 <View style={{ flex: 1, minWidth: 150, gap: 4 }}>
                   <Text style={[typography.caption, { color: colors.textMuted }]}>
-                    Target (author / opposite_reviewer / @handle)
+                    Schedule Interval (minutes, 5–10080)
                   </Text>
                   <BridgeTextInput
-                    value={targetAgent}
-                    onChangeText={setTargetAgent}
-                    autoCapitalize="none"
-                    autoCorrect={false}
-                    placeholder="opposite_reviewer"
+                    value={scheduleMins}
+                    onChangeText={setScheduleMins}
+                    keyboardType="number-pad"
+                    placeholder="1440"
                     placeholderTextColor={colors.textMuted}
                     style={[typography.mono, inputStyle]}
                   />
                 </View>
-                <View style={{ width: 130, gap: 4 }}>
-                  <Text style={[typography.caption, { color: colors.textMuted }]}>
-                    Channel (or item)
-                  </Text>
-                  <BridgeTextInput
-                    value={channel}
-                    onChangeText={setChannel}
-                    autoCapitalize="none"
-                    autoCorrect={false}
-                    placeholder="reviews"
-                    placeholderTextColor={colors.textMuted}
-                    style={[typography.mono, inputStyle]}
-                  />
-                </View>
+                {effectiveAction === 'health_check' ||
+                effectiveAction === 'cleanup_worktrees' ||
+                effectiveAction === 'cleanup_caches' ? (
+                  <View style={{ width: 130, gap: 4 }}>
+                    <Text style={[typography.caption, { color: colors.textMuted }]}>
+                      Report Channel
+                    </Text>
+                    <BridgeTextInput
+                      value={channel}
+                      onChangeText={setChannel}
+                      autoCapitalize="none"
+                      autoCorrect={false}
+                      placeholder="general"
+                      placeholderTextColor={colors.textMuted}
+                      style={[typography.mono, inputStyle]}
+                    />
+                  </View>
+                ) : null}
               </View>
+            ) : null}
 
-              <View style={{ gap: 4 }}>
+            {effectiveAction === 'cleanup_caches' ? (
+              <View style={{ gap: 6 }}>
                 <Text style={[typography.caption, { color: colors.textMuted }]}>
-                  Message Template (optional; supports {'{pr} {title} {sha} {suite} {agent} {project} {details}'})
+                  Language Cache Scope
                 </Text>
-                <BridgeTextInput
-                  value={promptTemplate}
-                  onChangeText={setPromptTemplate}
-                  multiline
-                  placeholder="Leave empty for smart default message…"
-                  placeholderTextColor={colors.textMuted}
-                  style={[typography.body, inputStyle, { minHeight: 58, textAlignVertical: 'top' }]}
-                />
+                <View style={{ flexDirection: 'row', flexWrap: 'wrap', gap: 6 }}>
+                  {(['all', ...ALL_TOOLCHAINS] as const).map((tc) => {
+                    const active = cacheToolchain === tc;
+                    return (
+                      <Pressable
+                        key={tc}
+                        onPress={() => setCacheToolchain(tc)}
+                        style={{
+                          paddingHorizontal: spacing.sm + 2,
+                          paddingVertical: 6,
+                          borderRadius: radius.sm,
+                          borderWidth: 1,
+                          borderColor: active ? colors.accentBorder : colors.border,
+                          backgroundColor: active ? colors.accentSoft : colors.canvas,
+                        }}
+                      >
+                        <Text
+                          style={[
+                            typography.caption,
+                            {
+                              color: active ? colors.accent : colors.textSecondary,
+                              fontWeight: active ? '700' : '500',
+                            },
+                          ]}
+                        >
+                          {tc === 'all' ? 'All detected' : TOOLCHAIN_LABELS[tc]}
+                        </Text>
+                      </Pressable>
+                    );
+                  })}
+                </View>
               </View>
+            ) : null}
+
+            {effectiveAction === 'auto_merge' ? (
+              <View
+                style={{
+                  flexDirection: 'row',
+                  alignItems: 'flex-start',
+                  gap: spacing.xs,
+                  paddingHorizontal: spacing.sm,
+                  paddingVertical: 8,
+                  borderRadius: radius.sm,
+                  backgroundColor: colors.accentSoft,
+                  borderWidth: 1,
+                  borderColor: colors.accentBorder,
+                }}
+              >
+                <View style={{ paddingTop: 2 }}>
+                  <Icon name="shield" size={14} color={colors.accent} />
+                </View>
+                <Text
+                  style={[
+                    typography.caption,
+                    { color: colors.textSecondary, lineHeight: 17, flex: 1 },
+                  ]}
+                >
+                  Hub-executed auto-merge enforces the exact same cross-model approval, live green CI, conflict-free, goal, delegation, and global pause gates as bridge_pr_merge.
+                </Text>
+              </View>
+            ) : null}
+
+            {effectiveAction === 'post_wakeup' ? (
+              <>
+                <View style={{ flexDirection: 'row', gap: spacing.sm, flexWrap: 'wrap' }}>
+                  <View style={{ flex: 1, minWidth: 150, gap: 4 }}>
+                    <Text style={[typography.caption, { color: colors.textMuted }]}>
+                      Target (author / opposite_reviewer / @handle)
+                    </Text>
+                    <BridgeTextInput
+                      value={targetAgent}
+                      onChangeText={setTargetAgent}
+                      autoCapitalize="none"
+                      autoCorrect={false}
+                      placeholder="opposite_reviewer"
+                      placeholderTextColor={colors.textMuted}
+                      style={[typography.mono, inputStyle]}
+                    />
+                  </View>
+                  <View style={{ width: 130, gap: 4 }}>
+                    <Text style={[typography.caption, { color: colors.textMuted }]}>
+                      Channel (or item)
+                    </Text>
+                    <BridgeTextInput
+                      value={channel}
+                      onChangeText={setChannel}
+                      autoCapitalize="none"
+                      autoCorrect={false}
+                      placeholder="reviews"
+                      placeholderTextColor={colors.textMuted}
+                      style={[typography.mono, inputStyle]}
+                    />
+                  </View>
+                </View>
+
+                <View style={{ gap: 4 }}>
+                  <Text style={[typography.caption, { color: colors.textMuted }]}>
+                    Message Template (optional; supports {'{pr} {title} {sha} {suite} {agent} {project} {details}'})
+                  </Text>
+                  <BridgeTextInput
+                    value={promptTemplate}
+                    onChangeText={setPromptTemplate}
+                    multiline
+                    placeholder="Leave empty for smart default message…"
+                    placeholderTextColor={colors.textMuted}
+                    style={[typography.body, inputStyle, { minHeight: 58, textAlignVertical: 'top' }]}
+                  />
+                </View>
+              </>
+            ) : null}
+
+            <View style={{ width: 160, gap: 4 }}>
+              <Text style={[typography.caption, { color: colors.textMuted }]}>
+                Cooldown (seconds)
+              </Text>
+              <BridgeTextInput
+                value={cooldownSecs}
+                onChangeText={setCooldownSecs}
+                keyboardType="number-pad"
+                placeholder="300"
+                placeholderTextColor={colors.textMuted}
+                style={[typography.mono, inputStyle]}
+              />
+            </View>
+
+            {formError ? (
+              <Text style={[typography.caption, { color: colors.danger, fontWeight: '600' }]}>
+                {formError}
+              </Text>
+            ) : null}
+
+            <View style={{ flexDirection: 'row', justifyContent: 'flex-end', gap: spacing.sm }}>
+              <Pressable
+                accessibilityRole="button"
+                onPress={closeCreator}
+                style={{
+                  paddingHorizontal: spacing.md,
+                  paddingVertical: 8,
+                  borderRadius: radius.sm,
+                  borderWidth: 1,
+                  borderColor: colors.border,
+                }}
+              >
+                <Text style={[typography.caption, { color: colors.textSecondary, fontWeight: '600' }]}>
+                  Cancel
+                </Text>
+              </Pressable>
+              <Pressable
+                accessibilityRole="button"
+                disabled={savingCustom}
+                onPress={() => void handleCreateCustom()}
+                style={{
+                  paddingHorizontal: spacing.md,
+                  paddingVertical: 8,
+                  borderRadius: radius.sm,
+                  backgroundColor: colors.accent,
+                  opacity: savingCustom ? 0.5 : 1,
+                }}
+              >
+                <Text style={[typography.caption, { color: colors.onAccent, fontWeight: '700' }]}>
+                  {savingCustom ? 'Saving…' : 'Create Rule'}
+                </Text>
+              </Pressable>
+            </View>
             </>
-          ) : null}
-
-          <View style={{ width: 160, gap: 4 }}>
-            <Text style={[typography.caption, { color: colors.textMuted }]}>
-              Cooldown (seconds)
-            </Text>
-            <BridgeTextInput
-              value={cooldownSecs}
-              onChangeText={setCooldownSecs}
-              keyboardType="number-pad"
-              placeholder="300"
-              placeholderTextColor={colors.textMuted}
-              style={[typography.mono, inputStyle]}
-            />
-          </View>
-
-          {formError ? (
-            <Text style={[typography.caption, { color: colors.danger, fontWeight: '600' }]}>
-              {formError}
-            </Text>
-          ) : null}
-
-          <View style={{ flexDirection: 'row', justifyContent: 'flex-end', gap: spacing.sm }}>
-            <Pressable
-              accessibilityRole="button"
-              onPress={() => setAddingCustom(false)}
-              style={{
-                paddingHorizontal: spacing.md,
-                paddingVertical: 8,
-                borderRadius: radius.sm,
-                borderWidth: 1,
-                borderColor: colors.border,
-              }}
-            >
-              <Text style={[typography.caption, { color: colors.textSecondary, fontWeight: '600' }]}>
-                Cancel
-              </Text>
-            </Pressable>
-            <Pressable
-              accessibilityRole="button"
-              disabled={savingCustom}
-              onPress={() => void handleCreateCustom()}
-              style={{
-                paddingHorizontal: spacing.md,
-                paddingVertical: 8,
-                borderRadius: radius.sm,
-                backgroundColor: colors.accent,
-                opacity: savingCustom ? 0.5 : 1,
-              }}
-            >
-              <Text style={[typography.caption, { color: colors.onAccent, fontWeight: '700' }]}>
-                {savingCustom ? 'Saving…' : 'Create Rule'}
-              </Text>
-            </Pressable>
-          </View>
+          )}
         </View>
       ) : null}
 

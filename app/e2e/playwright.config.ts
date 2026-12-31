@@ -27,7 +27,9 @@ export default defineConfig({
   fullyParallel: true,
   timeout: 30_000,
   expect: { timeout: 10_000 },
-  reporter: 'list',
+  // In CI, `github` also reports each failure as a check annotation, so the failing test and
+  // assertion can be read without the job log.
+  reporter: process.env.CI ? [['list'], ['github']] : 'list',
   use: { screenshot: 'only-on-failure', trace: 'retain-on-failure' },
   projects: [
     {

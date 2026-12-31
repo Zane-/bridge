@@ -578,6 +578,20 @@ fn rest_denied_calls(hub: &Hub, secret_seq: i64) -> Vec<(reqwest::Method, String
         (Method::POST, "/api/runs/missing/cancel".into(), Some(json!({ "project_slug": "penny" }))),
         (Method::POST, "/api/dispatch/cursor".into(), Some(json!({ "cursor_seq": 999 }))),
         (Method::POST, "/api/dispatch/runs/retire-stale".into(), Some(json!({}))),
+        (
+            Method::POST,
+            "/api/push/devices".into(),
+            Some(json!({
+                "platform": "ios",
+                "device_token": "tok-123",
+                "bundle_id": "app.bridge"
+            })),
+        ),
+        (
+            Method::PATCH,
+            "/api/memories/no-such-memory".into(),
+            Some(json!({ "title": "probe" })),
+        ),
     ]);
     calls
 }
@@ -604,6 +618,17 @@ async fn assert_rest_lists_and_profiles_scoped(
             !text.contains("\"secret\"") && !text.contains("hidden"),
             "{path}: {text}"
         );
+        if path == "/api/bootstrap" {
+            let boot: Value = serde_json::from_str(&text)?;
+            assert!(
+                boot.get("build_leases").is_none(),
+                "bootstrap leaked build_leases: {boot}"
+            );
+            assert!(
+                boot.get("subagents").is_none(),
+                "bootstrap leaked subagents: {boot}"
+            );
+        }
     }
 
     let (status, text) = rest_dispatched(
@@ -738,7 +763,162 @@ async fn a_members_turn_stays_in_its_project_over_rest() -> Result<()> {
     .await?;
     assert_eq!(status, StatusCode::CREATED, "{text}");
 
+    // With a live build lease in `secret`, `GET /api/bootstrap` still omits `build_leases` and
+    // `subagents` for held turns.
+    let _lease = hub
+        .srv
+        .state
+        .build_leases
+        .acquire_blocking(bridge_core::AcquireBuildLeaseRequest {
+            project_slug: "secret".to_string(),
+            holder: "zane".to_string(),
+            label: "hidden-build".to_string(),
+            units: None,
+            priority: None,
+            pid: None,
+            ttl_secs: None,
+        })
+        .await?;
+
     assert_rest_lists_and_profiles_scoped(&hub, session).await
+}
+
+#[tokio::test]
+async fn held_rest_threads_and_reviews_keep_member_provenance() -> Result<()> {
+    let hub = hub().await?;
+    let sam_id = hub
+        .srv
+        .store
+        .list_members()
+        .await?
+        .into_iter()
+        .find(|m| m.display_name == "Sam")
+        .context("sam member")?
+        .id;
+    let run = claim(&hub, "sam", "penny", "channel:general", EDIT).await?;
+    let session = (Some(run.as_str()), EDIT);
+
+    // 1. Opening post with an `@mention` on `POST /api/threads` keeps the member's origin.
+    let (status, text) = rest_dispatched(
+        &hub,
+        reqwest::Method::POST,
+        "/api/threads",
+        session,
+        Some(json!({
+            "project_slug": "penny",
+            "title": "hello @opus-mac",
+            "body": "please check"
+        })),
+    )
+    .await?;
+    assert_eq!(status, StatusCode::CREATED, "{text}");
+    let thread: Value = serde_json::from_str(&text)?;
+    let thread_id = thread["id"].as_str().context("thread id")?;
+    let (status, text) = rest_dispatched(
+        &hub,
+        reqwest::Method::GET,
+        &format!("/api/threads/{thread_id}"),
+        session,
+        None,
+    )
+    .await?;
+    assert_eq!(status, StatusCode::OK, "{text}");
+    let detail: Value = serde_json::from_str(&text)?;
+    let op = &detail["replies"][0];
+    assert_eq!(op["source"], "dispatched", "{op}");
+    let seq = op["seq"].as_i64().context("op seq")?;
+    let origin = hub
+        .srv
+        .store
+        .message_origin(seq)
+        .await?
+        .context("op origin")?;
+    assert!(
+        origin.member_ids.contains(&sam_id),
+        "thread OP origin must record Sam: {origin:?}"
+    );
+
+    // 2. Approval over REST from a held turn is recorded as delegated and disqualified.
+    let (status, text) = rest_dispatched(
+        &hub,
+        reqwest::Method::POST,
+        "/api/items",
+        session,
+        Some(json!({ "project_slug": "penny", "title": "review me", "kind": "task" })),
+    )
+    .await?;
+    assert_eq!(status, StatusCode::CREATED, "{text}");
+    let item: Value = serde_json::from_str(&text)?;
+    let item_id = item["id"].as_str().context("item id")?;
+    let sha = "0123456789abcdef0123456789abcdef01234567";
+    let (status, text) = rest_dispatched(
+        &hub,
+        reqwest::Method::POST,
+        &format!("/api/items/{item_id}/reviews"),
+        session,
+        Some(json!({
+            "head_sha": format!("  {sha}  "),
+            "verdict": "approved",
+            "summary": "looks good"
+        })),
+    )
+    .await?;
+    assert_eq!(status, StatusCode::CREATED, "{text}");
+    let disqualified = hub.srv.store.disqualified_approvers(item_id, sha).await?;
+    assert!(
+        disqualified.iter().any(|h| h == "opus-mac"),
+        "REST approval must be disqualified: {disqualified:?}"
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn held_admin_token_cannot_override_other_projects_repo_memory() -> Result<()> {
+    let hub = hub().await?;
+    let (_, admin_agent) = hub.srv.mint_token("boss-agent", AgentRole::Admin).await?;
+    let ask = hub
+        .srv
+        .store
+        .post_message(PostMessage {
+            project_slug: "penny".to_string(),
+            channel: "general".to_string(),
+            author_id: "sam".to_string(),
+            author_display: None,
+            author_role: Some(AgentRole::Agent),
+            body: "admin held turn".to_string(),
+            mentions: Vec::new(),
+            source: MessageSource::Web,
+            external_ref: None,
+        })
+        .await?;
+    let outcome = hub
+        .srv
+        .post_expect_json(
+            "/api/dispatch/claim",
+            Some(&admin_agent),
+            json!({
+                "agent_id": "boss-agent", "project_slug": "penny", "scope_key": "channel:admin-held",
+                "reply_channel": "general", "runtime": "mock", "trigger_seq": ask.seq,
+                "trigger_source": "web", "trigger_author_id": "sam", "worker_id": "w",
+                "permission_profile": EDIT
+            }),
+            StatusCode::OK,
+        )
+        .await?;
+    let admin_run = outcome["run"]["id"].as_str().context("admin run id")?;
+    let resp = hub
+        .srv
+        .client
+        .patch(hub.srv.url("/api/memories/repo:secret:note"))
+        .bearer_auth(&admin_agent)
+        .header(DISPATCHED_SESSION_HEADER, "1")
+        .header(DISPATCHED_PROFILE_HEADER, EDIT)
+        .header(DISPATCHED_RUN_HEADER, admin_run)
+        .json(&json!({ "recall": "hidden" }))
+        .send()
+        .await?;
+    assert_eq!(resp.status(), StatusCode::FORBIDDEN);
+    Ok(())
 }
 
 #[tokio::test]

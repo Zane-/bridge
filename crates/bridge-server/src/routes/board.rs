@@ -702,20 +702,25 @@ pub async fn create_thread(
         } else {
             format!("**{}**\n\n{}", thread.title.trim(), thread.body.trim())
         };
-        let _ = state
-            .store
-            .post_message(PostMessage {
-                project_slug: thread.project_slug.clone(),
-                channel: thread_channel(&thread.id),
-                author_id: thread.author_id.clone(),
-                author_display: None,
-                author_role: Some(caller.role),
-                body: op_body,
-                mentions: Vec::new(),
-                source: MessageSource::Web,
-                external_ref: Some(thread_op_external_ref(&thread.id)),
-            })
-            .await;
+        let post = PostMessage {
+            project_slug: thread.project_slug.clone(),
+            channel: thread_channel(&thread.id),
+            author_id: thread.author_id.clone(),
+            author_display: None,
+            author_role: Some(caller.role),
+            body: op_body,
+            mentions: Vec::new(),
+            source: if caller.dispatched {
+                MessageSource::Dispatched
+            } else {
+                MessageSource::Web
+            },
+            external_ref: Some(thread_op_external_ref(&thread.id)),
+        };
+        let _ = match &caller.dispatched_run_id {
+            Some(run_id) => state.store.post_session_message(post, run_id).await,
+            None => state.store.post_message(post).await,
+        };
     }
 
     Ok((StatusCode::CREATED, Json(thread)))

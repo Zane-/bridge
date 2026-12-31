@@ -496,6 +496,7 @@ pub async fn get_bootstrap(
         },
     });
     if caller.member.is_none()
+        && caller.held_to.is_none()
         && let Some(obj) = payload.as_object_mut()
     {
         attach_owner_bootstrap_fields(&state, active_project.as_deref(), obj).await?;

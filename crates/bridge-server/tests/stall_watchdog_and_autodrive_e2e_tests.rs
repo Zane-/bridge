@@ -3436,6 +3436,270 @@ async fn open_followup_child_pr_suppresses_needs_you_until_merged() -> Result<()
 }
 
 #[tokio::test]
+async fn watchdog_flags_claimed_in_progress_item_after_non_limit_retired_run_in_short_grace()
+-> Result<()> {
+    let server = TestServer::spawn(AuthConfig::default(), vec![]).await?;
+    seed_project(&server, "alpha", Some("acme/alpha")).await?;
+    register_agent(&server, "ada", "claude-sonnet-4").await?;
+    let milestone = server
+        .store
+        .create_milestone(CreateMilestone {
+            project_slug: "alpha".to_string(),
+            title: "Auto-drive recovery".to_string(),
+            description: String::new(),
+            status: Some(MilestoneStatus::Active),
+            target_date: None,
+            sort_order: None,
+            auto_drive: true,
+            created_by: "owner".to_string(),
+        })
+        .await?;
+
+    let claim_task = async |title: &str| -> Result<WorkItem> {
+        let mut input = new_item("alpha", title, ItemKind::Task);
+        input.milestone_id = Some(milestone.id.clone());
+        let item = server.store.create_item(input).await?;
+        Ok(server
+            .store
+            .claim_item(ClaimItem {
+                item_id: item.id.clone(),
+                agent_id: "ada".to_string(),
+                lease_secs: Some(7200),
+                note: None,
+                force: false,
+                claim_scope: None,
+                claim_session: None,
+                actor: None,
+                stale_claim_session: None,
+            })
+            .await?)
+    };
+
+    // 1. Task whose run was retired on worker recovery (no usage limit) -> flagged at +6m.
+    let retired_task = claim_task("Retired recovery task").await?;
+    let retired_scope = format!("item:{}", retired_task.id);
+    seed_branch_route(
+        &server,
+        "alpha",
+        "ada",
+        &retired_scope,
+        "feat/retired-task",
+        true,
+    )
+    .await?;
+    server.store.retire_stale_dispatch_runs(None, None).await?;
+
+    // 2. Task whose run was retired due to a usage limit -> NOT fast-flagged at +6m.
+    let limited_task = claim_task("Usage-limited task").await?;
+    let limited_scope = format!("item:{}", limited_task.id);
+    let limited_run_id = seed_branch_route(
+        &server,
+        "alpha",
+        "ada",
+        &limited_scope,
+        "feat/limited-task",
+        true,
+    )
+    .await?;
+    let reset_at = Timestamp::now().checked_add(1.hour())?;
+    let limit_err = bridge_core::UsageLimit {
+        name: "five_hour".to_string(),
+        resets_at: reset_at,
+    }
+    .to_string();
+    server
+        .store
+        .complete_dispatch_run(CompleteDispatchRun {
+            run_id: limited_run_id,
+            run_state: DispatchRunState::Retired,
+            session_state: SessionState::Idle,
+            session_id: None,
+            clear_session_id: false,
+            last_dispatched_seq: None,
+            human_triggered: true,
+            summary: None,
+            error: Some(limit_err),
+            expected_agent_id: None,
+            expected_worker_id: None,
+            worktree_branch: None,
+            usage: None,
+        })
+        .await?;
+
+    // 3. Task whose run was retired on recovery but has a pending approval card -> NOT fast-flagged.
+    let approval_task = claim_task("Pending approval task").await?;
+    let approval_scope = format!("item:{}", approval_task.id);
+    seed_branch_route(
+        &server,
+        "alpha",
+        "ada",
+        &approval_scope,
+        "feat/approval-task",
+        true,
+    )
+    .await?;
+    server.store.retire_stale_dispatch_runs(None, None).await?;
+    server
+        .store
+        .create_approval(CreateApproval {
+            project_slug: "alpha".to_string(),
+            channel: approval_scope.clone(),
+            requester_id: "ada".to_string(),
+            requester_role: Some(AgentRole::Agent),
+            kind: ApprovalKind::Decision,
+            action_kind: "decision".to_string(),
+            title: "Need design choice".to_string(),
+            target: approval_task.id.clone(),
+            multi_select: false,
+            min_selections: None,
+            max_selections: None,
+            allow_other: false,
+            details: "Pick option".to_string(),
+            options: vec![
+                ApprovalOptionInput::Label("A".to_string()),
+                ApprovalOptionInput::Label("B".to_string()),
+            ],
+            ttl_secs: Some(7200),
+            post_message: false,
+            source: MessageSource::Mcp,
+            session_run_id: None,
+        })
+        .await?;
+
+    // 4. Task whose run was retired on recovery but already has an open child PR -> NOT fast-flagged.
+    let with_pr_task = claim_task("Task with open child PR").await?;
+    let with_pr_scope = format!("item:{}", with_pr_task.id);
+    seed_branch_route(
+        &server,
+        "alpha",
+        "ada",
+        &with_pr_scope,
+        "feat/with-pr-task",
+        true,
+    )
+    .await?;
+    server.store.retire_stale_dispatch_runs(None, None).await?;
+    let mut child_pr = new_item("alpha", "PR for task", ItemKind::Pr);
+    child_pr.status = Some(ItemStatus::InReview);
+    child_pr.parent_id = Some(with_pr_task.id.clone());
+    child_pr.pr_number = Some(404);
+    server.store.create_item(child_pr).await?;
+
+    // 5. Task whose route was manually reset by an operator (`cancel_requested_at` set) -> NOT fast-flagged.
+    let reset_task = claim_task("Operator-reset route task").await?;
+    let reset_scope = format!("item:{}", reset_task.id);
+    let reset_run_id = seed_branch_route(
+        &server,
+        "alpha",
+        "ada",
+        &reset_scope,
+        "feat/reset-task",
+        true,
+    )
+    .await?;
+    let reset_route_id = server
+        .store
+        .get_dispatch_run(&reset_run_id)
+        .await?
+        .context("reset run")?
+        .route_id;
+    server.store.reset_session_route(&reset_route_id).await?;
+
+    // 6. Cross-agent isolation: assignee `ada` succeeded while `bo` had a retired run on the same
+    //    `item:<id>` -> NOT falsely flagged as retired for `ada`.
+    register_agent(&server, "bo", "gemini-3-pro").await?;
+    let other_retired_task = claim_task("Other agent retired task").await?;
+    let other_retired_scope = format!("item:{}", other_retired_task.id);
+    seed_branch_route(
+        &server,
+        "alpha",
+        "ada",
+        &other_retired_scope,
+        "feat/other-retired",
+        false,
+    )
+    .await?;
+    seed_branch_route(
+        &server,
+        "alpha",
+        "bo",
+        &other_retired_scope,
+        "feat/other-retired-bo",
+        true,
+    )
+    .await?;
+    server.store.retire_stale_dispatch_runs(None, None).await?;
+
+    // 7. Cross-agent isolation (converse): assignee `ada` was retired on recovery, and `bo`
+    //    completed a separate run on the same `item:<id>` -> STILL flagged for `ada` at +6m.
+    let cross_agent_retired_task = claim_task("Assignee retired despite peer reply").await?;
+    let cross_agent_scope = format!("item:{}", cross_agent_retired_task.id);
+    seed_branch_route(
+        &server,
+        "alpha",
+        "ada",
+        &cross_agent_scope,
+        "feat/cross-agent-retired",
+        true,
+    )
+    .await?;
+    server.store.retire_stale_dispatch_runs(None, None).await?;
+    seed_branch_route(
+        &server,
+        "alpha",
+        "bo",
+        &cross_agent_scope,
+        "feat/cross-agent-peer",
+        false,
+    )
+    .await?;
+
+    // At +3m (inside the 5m grace window): none flagged yet.
+    let at_3m = Timestamp::now().checked_add(3.minutes())?;
+    let stalled_3m = detect_stalled_items(server.store.as_ref(), Some("alpha"), at_3m).await?;
+    assert!(
+        !stalled_3m
+            .iter()
+            .any(|s| s.kind == StallKind::QuietInProgress),
+        "must respect 5m grace window: {stalled_3m:?}"
+    );
+
+    // At +6m: ONLY `retired_task` and `cross_agent_retired_task` are flagged as QuietInProgress.
+    let at_6m = Timestamp::now().checked_add(6.minutes())?;
+    let stalled_6m = detect_stalled_items(server.store.as_ref(), Some("alpha"), at_6m).await?;
+    let mut quiet_ids: Vec<&str> = stalled_6m
+        .iter()
+        .filter(|s| s.kind == StallKind::QuietInProgress)
+        .map(|s| s.item_id.as_str())
+        .collect();
+    quiet_ids.sort_unstable();
+    let mut expected_ids = vec![
+        retired_task.id.as_str(),
+        cross_agent_retired_task.id.as_str(),
+    ];
+    expected_ids.sort_unstable();
+    assert_eq!(quiet_ids, expected_ids);
+    assert!(
+        stalled_6m
+            .iter()
+            .find(|s| s.item_id == retired_task.id)
+            .unwrap()
+            .summary
+            .contains("retired on worker recovery")
+    );
+
+    // Watchdog pass posts wakeup nudges into both retired tasks' channels addressing `@ada`.
+    let posted = run_stall_watchdog_pass(server.store.as_ref(), at_6m).await?;
+    assert_eq!(posted, 2);
+    for scope in [&retired_scope, &cross_agent_scope] {
+        let msg =
+            wait_for_channel_message(&server, "alpha", scope, "retired on worker recovery").await?;
+        assert!(msg.mentions.iter().any(|m| m == "ada"), "{msg:?}");
+    }
+    Ok(())
+}
+
+#[tokio::test]
 async fn idle_unassigned_in_progress_items_never_block_needs_you() -> Result<()> {
     let server = TestServer::spawn(AuthConfig::default(), vec![]).await?;
     seed_project(&server, "alpha", Some("acme/alpha")).await?;

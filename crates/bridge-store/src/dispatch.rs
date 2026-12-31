@@ -1262,8 +1262,10 @@ struct EarlierClaim {
     coalesced_seqs: Vec<i64>,
     /// Cut off by a restart or a usage limit, not cancelled, and not requeued before.
     interrupted: bool,
-    /// When a usage limit ended it. After a restart the time is not known.
-    limited_at: Option<String>,
+    /// `true` when ended by a usage limit rather than a dispatcher restart.
+    limited: bool,
+    /// When the interrupted run ended (`dispatch_runs.finished_at`), if recorded.
+    finished_at: Option<String>,
 }
 
 fn earlier_claim(conn: &Connection, claim: &NormalizedClaim) -> BridgeResult<Option<EarlierClaim>> {
@@ -1288,7 +1290,8 @@ fn earlier_claim(conn: &Connection, claim: &NormalizedClaim) -> BridgeResult<Opt
                         started_at: row.get(2)?,
                         coalesced_seqs: Vec::new(),
                         interrupted: row.get(4)?,
-                        limited_at: if limited { row.get(6)? } else { None },
+                        limited,
+                        finished_at: row.get(6)?,
                     },
                     row.get::<_, Option<String>>(3)?,
                 ))
@@ -1308,22 +1311,90 @@ fn earlier_claim(conn: &Connection, claim: &NormalizedClaim) -> BridgeResult<Opt
 
 /// Whether a message may run a second time, which is once and only for a turn that a restart or a
 /// usage limit cut off.
-/// If the agent had already posted from it, running it again could post the same thing twice.
+///
+/// Chat and review turns that already posted are left alone so they do not reply twice. A
+/// `WorktreeEdit` turn for a claimed `in_progress` task cut off by a restart may still run its one
+/// retry if the task has no PR and no pending approval card, because an interim status update is
+/// not task completion.
 fn may_requeue(
     conn: &Connection,
     claim: &NormalizedClaim,
     earlier: &EarlierClaim,
+    now: &str,
 ) -> BridgeResult<bool> {
-    Ok(earlier.interrupted
-        && !overtaken(conn, &earlier.route_id, &earlier.run_id)?
-        && !posted_from(
-            conn,
-            &earlier.run_id,
-            &claim.agent_id,
-            claim.trigger_seq,
-            &earlier.started_at,
-            earlier.limited_at.as_deref(),
-        )?)
+    if !earlier.interrupted || overtaken(conn, &earlier.route_id, &earlier.run_id)? {
+        return Ok(false);
+    }
+    if !posted_from(
+        conn,
+        &earlier.run_id,
+        &claim.agent_id,
+        claim.trigger_seq,
+        &earlier.started_at,
+        earlier.finished_at.as_deref(),
+    )? {
+        return Ok(true);
+    }
+    Ok(!earlier.limited && unfinished_claimed_item_for_restart(conn, claim, now)?)
+}
+
+/// Returns `true` when `claim` is a `WorktreeEdit` turn targeting `item:<id>` whose task is still
+/// actively claimed by `claim.agent_id` in `in_progress` with no PR, no open child PR, and no
+/// pending approval card awaiting human input.
+fn unfinished_claimed_item_for_restart(
+    conn: &Connection,
+    claim: &NormalizedClaim,
+    now: &str,
+) -> BridgeResult<bool> {
+    if claim.permission_profile != PermissionProfile::WorktreeEdit {
+        return Ok(false);
+    }
+    let Some(item_id) = claim
+        .scope_key
+        .strip_prefix("item:")
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    else {
+        return Ok(false);
+    };
+    conn.query_row(
+        "SELECT EXISTS(
+             SELECT 1 FROM work_items w
+             WHERE w.id = ?1
+               AND w.project_slug = ?2
+               AND w.status = 'in_progress'
+               AND w.kind != 'pr'
+               AND w.pr_number IS NULL
+               AND w.is_fork = 0
+               AND w.archived_at IS NULL
+               AND LOWER(COALESCE(w.assignee_id, '')) = LOWER(?3)
+               AND (w.lease_expires_at IS NULL OR TRIM(w.lease_expires_at) = '' OR w.lease_expires_at > ?4)
+               AND NOT EXISTS(
+                   SELECT 1 FROM work_items sub
+                   WHERE sub.parent_id = w.id
+                     AND sub.project_slug = w.project_slug
+                     AND sub.kind = 'pr'
+                     AND sub.status NOT IN ('merged', 'closed')
+                     AND sub.archived_at IS NULL
+               )
+               AND NOT EXISTS(
+                   SELECT 1 FROM approvals a
+                   WHERE a.project_slug = w.project_slug
+                     AND a.channel = ?5
+                     AND a.state = 'pending'
+                     AND (a.expires_at IS NULL OR TRIM(a.expires_at) = '' OR a.expires_at > ?4)
+               )
+         )",
+        params![
+            item_id,
+            claim.project_slug,
+            claim.agent_id,
+            now,
+            format!("item:{item_id}"),
+        ],
+        |row| row.get(0),
+    )
+    .map_err(|err| map_sqlite_err("check unfinished claimed item for restart requeue", &err))
 }
 
 /// Whether a turn that a usage limit has just refused may run again after the reset.
@@ -1357,25 +1428,35 @@ fn posted_from(
     started_at: &str,
     until: Option<&str>,
 ) -> BridgeResult<bool> {
-    // A post elsewhere belongs to another of the agent's runs if that one was replying there. In
-    // this run's own channel nothing tells them apart, so it counts.
+    // Dispatched posts record their own `dispatch_run_id`, so a sibling run posting into this
+    // run's channel never counts against us. Messages without a recorded run ID fall back to
+    // channel/window attribution so legacy and direct posts behave as before.
     conn.query_row(
         "SELECT EXISTS(
                  SELECT 1 FROM messages m
                  WHERE m.seq > ?2 AND LOWER(m.author_id) = LOWER(?1) AND m.created_at >= ?3
-                   -- A limit can hold a message for days, and the agent may post from elsewhere.
-                   AND m.created_at <= COALESCE(?5, m.created_at)
                    -- The dispatcher's own note that the agent stopped answering other agents.
                    AND COALESCE(m.external_ref, '') NOT GLOB 'bounce-cap:*'
                    -- The hub writes a send-to's opening post under the thread author's name.
                    AND COALESCE(m.external_ref, '') NOT GLOB 'thread_op:*'
-                   AND NOT EXISTS(
-                       SELECT 1 FROM dispatch_runs own, dispatch_runs d
-                       WHERE own.id = ?4 AND d.id != ?4 AND LOWER(d.agent_id) = LOWER(?1)
-                         AND (own.project_slug != m.project_slug OR own.reply_channel != m.channel)
-                         AND d.project_slug = m.project_slug AND d.reply_channel = m.channel
-                         AND d.started_at <= m.created_at
-                         AND (d.finished_at IS NULL OR d.finished_at >= m.created_at)
+                   AND (
+                       -- A post tagged with this run's own ID always belongs to it, even if an
+                       -- in-flight request finished just after retirement stamped `finished_at`.
+                       m.dispatch_run_id = ?4
+                       OR (
+                           m.dispatch_run_id IS NULL
+                           -- Bound untagged posts to when the run ended so later posts never
+                           -- retroactively block requeue.
+                           AND m.created_at <= COALESCE(?5, m.created_at)
+                           AND NOT EXISTS(
+                               SELECT 1 FROM dispatch_runs own, dispatch_runs d
+                               WHERE own.id = ?4 AND d.id != ?4 AND LOWER(d.agent_id) = LOWER(?1)
+                                 AND (own.project_slug != m.project_slug OR own.reply_channel != m.channel)
+                                 AND d.project_slug = m.project_slug AND d.reply_channel = m.channel
+                                 AND d.started_at <= m.created_at
+                                 AND (d.finished_at IS NULL OR d.finished_at >= m.created_at)
+                           )
+                       )
                    )
              ) OR EXISTS(
                  SELECT 1 FROM forum_threads t
@@ -1427,16 +1508,17 @@ pub(crate) fn claim_dispatch(
     let mut coalesced_seqs = input.coalesced_seqs.clone();
     let mut requeued: Option<(String, &str)> = None;
     if let Some(earlier) = earlier_claim(&tx, &claim)? {
-        if may_requeue(&tx, &claim, &earlier)? {
+        if may_requeue(&tx, &claim, &earlier, &now)? {
             // The batch it was claimed with still decides who the turn is for.
             for seq in &earlier.coalesced_seqs {
                 if !coalesced_seqs.contains(seq) {
                     coalesced_seqs.push(*seq);
                 }
             }
-            let why = match earlier.limited_at {
-                Some(_) => "started again after a usage limit",
-                None => "requeued after a restart",
+            let why = if earlier.limited {
+                "started again after a usage limit"
+            } else {
+                "requeued after a restart"
             };
             requeued = Some((earlier.run_id, why));
         } else {

@@ -21,7 +21,7 @@ use bridge_core::{
     WorkItem, format_timestamp, parse_report_time, parse_timestamp, redact_secrets,
 };
 use jiff::tz::TimeZone;
-use jiff::{Timestamp, ToSpan, civil};
+use jiff::{SignedDuration, Timestamp, ToSpan, civil};
 use tokio::sync::watch;
 use tracing::{info, warn};
 
@@ -299,14 +299,16 @@ pub async fn generate_report(
             .get_daily_report_before(&project.slug, &date)
             .await?
             .and_then(|prev| parse_timestamp(&prev.window_end).ok())
-            .filter(|end| *end < now)
+            .filter(|end| *end <= now)
             .map_or_else(|| back(24), |end| end.max(back(MAX_LOOKBACK_DAYS * 24)))
     };
-    let window = Window {
-        start,
-        end: now,
-        zone,
-    };
+    // Stored timestamps truncate to milliseconds and report queries use half-open `[start, end)`,
+    // so advance the exclusive upper bound by 1ms to include events recorded in the same
+    // millisecond as `now` without breaking non-overlapping `[start, end)` chaining.
+    let end = now
+        .checked_add(SignedDuration::from_millis(1))
+        .unwrap_or(now);
+    let window = Window { start, end, zone };
     let rendered = build_report(store, project, &window, now, true)
         .await?
         .ok_or_else(|| {

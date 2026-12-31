@@ -8,13 +8,14 @@ use std::time::Duration;
 
 use bridge_core::{
     AUTOPILOT_EXTERNAL_REF_PREFIX, AUTOPILOT_WORK_EXTERNAL_REF_PREFIX, AgentPresence, AgentRole,
-    BridgeResult, BridgeStore, ChecksStatusClass, DEFAULT_DAILY_STALL_WAKEUP_CAP,
-    DispatchRouteFilter, DispatchRun, DispatchRunFilter, ItemFilter, ItemStatus, MAX_MESSAGE_LIMIT,
-    Message, MessageSource, MilestoneStatus, PermissionProfile, PostMessage,
-    ProjectDispatchSettings, ReadMessagesFilter, ReviewRecord, ReviewVerdict, SYSTEM_AUTHOR_ID,
-    SessionRoute, StallKind, StalledItem, WorkItem, ac_open_on_merge_pr_external_ref,
-    classify_checks_status, extract_pr_numbers, format_timestamp, is_expired, is_full_commit_sha,
-    model_family, parse_timestamp, utc_date_key,
+    ApprovalFilter, ApprovalState, BridgeResult, BridgeStore, ChecksStatusClass,
+    DEFAULT_DAILY_STALL_WAKEUP_CAP, DispatchRouteFilter, DispatchRun, DispatchRunFilter,
+    DispatchRunState, ItemFilter, ItemKind, ItemStatus, MAX_MESSAGE_LIMIT, Message, MessageSource,
+    MilestoneStatus, PermissionProfile, PostMessage, ProjectDispatchSettings, ReadMessagesFilter,
+    ReviewRecord, ReviewVerdict, SYSTEM_AUTHOR_ID, SessionRoute, StallKind, StalledItem,
+    UsageLimit, WorkItem, ac_open_on_merge_pr_external_ref, classify_checks_status,
+    extract_pr_numbers, format_timestamp, is_expired, is_full_commit_sha, model_family,
+    parse_timestamp, utc_date_key,
 };
 use jiff::{Timestamp, ToSpan};
 use tokio::sync::watch;
@@ -28,6 +29,9 @@ use crate::autopilots::sanitize_untrusted_snippet;
 const CHECK_INTERVAL: Duration = Duration::from_secs(180);
 /// Silence threshold for claimed `in_progress` items with an active (unexpired) lease.
 const QUIET_IN_PROGRESS_MINUTES: i64 = 45;
+/// Shorter grace window for claimed `in_progress` items whose latest run was retired on worker
+/// recovery (not a usage-limit hold) and was never picked back up.
+const RETIRED_IN_PROGRESS_MINUTES: i64 = 5;
 /// Grace window for cross-model approved, green-CI PRs before flagging as stalled.
 const APPROVED_UNMERGED_MINUTES: i64 = 15;
 /// Grace window for PRs with requested changes or merge conflicts before flagging as stalled.
@@ -193,13 +197,59 @@ fn resolve_branch_owning_channel_from_snapshot(
     best.map_or(fallback, |(_, owner_id)| format!("item:{owner_id}"))
 }
 
+#[derive(Clone, Copy)]
+struct LatestScopeRun {
+    ended_at: Timestamp,
+    retired_without_limit: bool,
+}
+
 #[derive(Default)]
 struct ProjectScanContext {
     active_scopes: BTreeSet<String>,
     latest_run_ended_by_scope: BTreeMap<String, Timestamp>,
+    latest_run_by_scope_agent: BTreeMap<(String, String), LatestScopeRun>,
     routes: Vec<SessionRoute>,
     merged_pr_numbers: BTreeSet<u64>,
     open_pr_numbers: BTreeSet<u64>,
+    items_with_open_child_pr: BTreeSet<String>,
+}
+
+#[derive(Clone, Copy, Default)]
+struct ItemRunSnapshot {
+    has_active_run: bool,
+    latest_run_ended: Option<Timestamp>,
+    assignee_latest_run: Option<LatestScopeRun>,
+    has_open_child_pr: bool,
+}
+
+fn item_run_snapshot(
+    ctx: &ProjectScanContext,
+    items_by_id: &BTreeMap<String, &WorkItem>,
+    agents: &[AgentPresence],
+    item: &WorkItem,
+) -> ItemRunSnapshot {
+    let preferred_agent = item
+        .assignee_id
+        .as_deref()
+        .and_then(non_empty_trimmed)
+        .map(ToString::to_string)
+        .or_else(|| resolve_item_author_handle(agents, item));
+    let branch_scope = resolve_branch_owning_channel_from_snapshot(
+        &ctx.routes,
+        items_by_id,
+        item,
+        preferred_agent.as_deref(),
+    );
+    let scopes = item_activity_scopes(item, &branch_scope);
+    ItemRunSnapshot {
+        has_active_run: scopes.iter().any(|s| ctx.active_scopes.contains(s)),
+        latest_run_ended: scopes
+            .iter()
+            .filter_map(|s| ctx.latest_run_ended_by_scope.get(s).copied())
+            .max(),
+        assignee_latest_run: latest_assignee_scope_run(ctx, &scopes, item.assignee_id.as_deref()),
+        has_open_child_pr: ctx.items_with_open_child_pr.contains(&item.id),
+    }
 }
 
 /// Detects all currently stalled open work items across `project_slug` (or every project when
@@ -256,27 +306,17 @@ pub async fn detect_stalled_items(
         let Some(ctx) = projects.get(&proj_key) else {
             continue;
         };
-        let preferred_agent = item
-            .assignee_id
-            .as_deref()
-            .and_then(non_empty_trimmed)
-            .map(ToString::to_string)
-            .or_else(|| resolve_item_author_handle(&agents, item));
-        let branch_scope = resolve_branch_owning_channel_from_snapshot(
-            &ctx.routes,
-            &items_by_id,
-            item,
-            preferred_agent.as_deref(),
-        );
-        let scopes = item_activity_scopes(item, &branch_scope);
-        let has_active_run = scopes.iter().any(|s| ctx.active_scopes.contains(s));
-        let latest_run_ended = scopes
-            .iter()
-            .filter_map(|s| ctx.latest_run_ended_by_scope.get(s).copied())
-            .max();
-
-        if !has_active_run {
-            if let Some(entry) = check_in_progress_stall(store, item, latest_run_ended, now).await?
+        let run_snap = item_run_snapshot(ctx, &items_by_id, &agents, item);
+        if !run_snap.has_active_run {
+            if let Some(entry) = check_in_progress_stall(
+                store,
+                item,
+                run_snap.latest_run_ended,
+                run_snap.assignee_latest_run,
+                run_snap.has_open_child_pr,
+                now,
+            )
+            .await?
             {
                 stalled.push(entry);
             }
@@ -287,7 +327,7 @@ pub async fn detect_stalled_items(
                 &owner_agents,
                 item,
                 item_reviews,
-                latest_run_ended,
+                run_snap.latest_run_ended,
                 now,
                 &mut stalled,
             )
@@ -312,6 +352,28 @@ pub async fn detect_stalled_items(
     Ok(stalled)
 }
 
+fn latest_assignee_scope_run(
+    ctx: &ProjectScanContext,
+    scopes: &[String],
+    assignee_id: Option<&str>,
+) -> Option<LatestScopeRun> {
+    let agent_key = assignee_id
+        .and_then(non_empty_trimmed)?
+        .to_ascii_lowercase();
+    scopes
+        .iter()
+        .filter_map(|s| {
+            ctx.latest_run_by_scope_agent
+                .get(&(s.clone(), agent_key.clone()))
+                .copied()
+        })
+        .max_by(|a, b| {
+            a.ended_at
+                .cmp(&b.ended_at)
+                .then_with(|| b.retired_without_limit.cmp(&a.retired_without_limit))
+        })
+}
+
 async fn load_project_scan_contexts(
     store: &dyn BridgeStore,
     all_items: &[WorkItem],
@@ -327,6 +389,13 @@ async fn load_project_scan_contexts(
             } else if item.status != ItemStatus::Closed && item.archived_at.is_none() {
                 entry.open_pr_numbers.insert(pr_num);
             }
+        }
+        if item.kind == ItemKind::Pr
+            && !matches!(item.status, ItemStatus::Merged | ItemStatus::Closed)
+            && item.archived_at.is_none()
+            && let Some(parent_id) = item.parent_id.as_deref().and_then(non_empty_trimmed)
+        {
+            entry.items_with_open_child_pr.insert(parent_id.to_string());
         }
     }
 
@@ -367,6 +436,26 @@ async fn load_project_scan_contexts(
                     .entry(run.scope_key.clone())
                     .and_modify(|existing| *existing = (*existing).max(ts))
                     .or_insert(ts);
+                let agent_key = run.agent_id.trim().to_ascii_lowercase();
+                if !agent_key.is_empty() {
+                    let candidate = LatestScopeRun {
+                        ended_at: ts,
+                        retired_without_limit: run.state == DispatchRunState::Retired
+                            && run.cancel_requested_at.is_none()
+                            && UsageLimit::of_run(run).is_none(),
+                    };
+                    ctx.latest_run_by_scope_agent
+                        .entry((run.scope_key.clone(), agent_key))
+                        .and_modify(|existing| {
+                            if candidate.ended_at > existing.ended_at
+                                || (candidate.ended_at == existing.ended_at
+                                    && !candidate.retired_without_limit)
+                            {
+                                *existing = candidate;
+                            }
+                        })
+                        .or_insert(candidate);
+                }
             }
         }
         ctx.routes = store
@@ -379,10 +468,74 @@ async fn load_project_scan_contexts(
     Ok(projects)
 }
 
+async fn has_pending_item_approval(
+    store: &dyn BridgeStore,
+    item: &WorkItem,
+    now: Timestamp,
+) -> BridgeResult<bool> {
+    let pending = store
+        .list_approvals(ApprovalFilter {
+            project_slug: Some(item.project_slug.clone()),
+            channel: Some(format!("item:{}", item.id)),
+            state: Some(ApprovalState::Pending),
+            limit: Some(10),
+        })
+        .await?;
+    Ok(pending.iter().any(|a| {
+        a.expires_at
+            .as_deref()
+            .and_then(non_empty_trimmed)
+            .is_none_or(|exp| !is_expired(exp, now).unwrap_or(false))
+    }))
+}
+
+fn build_quiet_in_progress_stall(
+    item: &WorkItem,
+    assignee: &str,
+    latest: Timestamp,
+    retired_recovery: bool,
+) -> StalledItem {
+    let (summary, recommended_action) = if retired_recovery {
+        (
+            format!(
+                "In progress by {assignee}; last run was retired on worker recovery with no active run for over {RETIRED_IN_PROGRESS_MINUTES}m"
+            ),
+            format!(
+                "Resume work on item {}, open a PR, or release it back to ready",
+                item.id
+            ),
+        )
+    } else {
+        (
+            format!(
+                "In progress by {assignee} with no activity or active run for over {QUIET_IN_PROGRESS_MINUTES}m"
+            ),
+            format!(
+                "Post a progress update, open a PR, or release item {}",
+                item.id
+            ),
+        )
+    };
+    StalledItem {
+        item_id: item.id.clone(),
+        project_slug: item.project_slug.clone(),
+        milestone_id: item.milestone_id.clone(),
+        title: item.title.clone(),
+        kind: StallKind::QuietInProgress,
+        summary,
+        owner_id: Some(assignee.to_string()),
+        pr_number: item.pr_number,
+        stale_since: format_timestamp(latest),
+        recommended_action,
+    }
+}
+
 async fn check_in_progress_stall(
     store: &dyn BridgeStore,
     item: &WorkItem,
     latest_run_ended: Option<Timestamp>,
+    assignee_latest_run: Option<LatestScopeRun>,
+    has_open_child_pr: bool,
     now: Timestamp,
 ) -> BridgeResult<Option<StalledItem>> {
     if item.status != ItemStatus::InProgress {
@@ -413,7 +566,15 @@ async fn check_in_progress_stall(
     let Some(mut latest) = latest_activity(item, latest_run_ended, None) else {
         return Ok(None);
     };
-    if older_than_minutes(latest, now, QUIET_IN_PROGRESS_MINUTES) {
+    let retired_recovery = item.pr_number.is_none()
+        && !has_open_child_pr
+        && assignee_latest_run.is_some_and(|r| r.retired_without_limit);
+    let threshold = if retired_recovery {
+        RETIRED_IN_PROGRESS_MINUTES
+    } else {
+        QUIET_IN_PROGRESS_MINUTES
+    };
+    if older_than_minutes(latest, now, threshold) {
         let recent_msgs = store
             .read_messages(ReadMessagesFilter {
                 project_slug: Some(item.project_slug.clone()),
@@ -430,24 +591,18 @@ async fn check_in_progress_stall(
         {
             latest = latest.max(msg_ts);
         }
+        if retired_recovery
+            && older_than_minutes(latest, now, RETIRED_IN_PROGRESS_MINUTES)
+            && !has_pending_item_approval(store, item, now).await?
+        {
+            return Ok(Some(build_quiet_in_progress_stall(
+                item, assignee, latest, true,
+            )));
+        }
         if older_than_minutes(latest, now, QUIET_IN_PROGRESS_MINUTES) {
-            return Ok(Some(StalledItem {
-                item_id: item.id.clone(),
-                project_slug: item.project_slug.clone(),
-                milestone_id: item.milestone_id.clone(),
-                title: item.title.clone(),
-                kind: StallKind::QuietInProgress,
-                summary: format!(
-                    "In progress by {assignee} with no activity or active run for over {QUIET_IN_PROGRESS_MINUTES}m"
-                ),
-                owner_id: Some(assignee.to_string()),
-                pr_number: item.pr_number,
-                stale_since: format_timestamp(latest),
-                recommended_action: format!(
-                    "Post a progress update, open a PR, or release item {}",
-                    item.id
-                ),
-            }));
+            return Ok(Some(build_quiet_in_progress_stall(
+                item, assignee, latest, false,
+            )));
         }
     }
     Ok(None)
@@ -1503,7 +1658,7 @@ mod tests {
 
         // 1. No messages in item:<id> -> flagged QuietInProgress when item.updated_at is 90m old.
         let check_at = msg_time.checked_add(5.minutes()).unwrap();
-        let flagged = check_in_progress_stall(&store, &item, None, check_at)
+        let flagged = check_in_progress_stall(&store, &item, None, None, false, check_at)
             .await
             .unwrap();
         assert!(matches!(
@@ -1526,7 +1681,7 @@ mod tests {
             })
             .await
             .unwrap();
-        let still_flagged = check_in_progress_stall(&store, &item, None, check_at)
+        let still_flagged = check_in_progress_stall(&store, &item, None, None, false, check_at)
             .await
             .unwrap();
         assert!(matches!(
@@ -1549,7 +1704,7 @@ mod tests {
             })
             .await
             .unwrap();
-        let suppressed = check_in_progress_stall(&store, &item, None, check_at)
+        let suppressed = check_in_progress_stall(&store, &item, None, None, false, check_at)
             .await
             .unwrap();
         assert!(
@@ -1563,7 +1718,7 @@ mod tests {
             .unwrap()
             .checked_add(46.minutes())
             .unwrap();
-        let reflagged = check_in_progress_stall(&store, &item, None, later)
+        let reflagged = check_in_progress_stall(&store, &item, None, None, false, later)
             .await
             .unwrap();
         assert_eq!(

@@ -4441,3 +4441,112 @@ async fn blocked_task_with_open_pr_ref_still_raises_needs_you() -> Result<()> {
     assert!(cards[0].details.contains("dev-1"));
     Ok(())
 }
+
+#[tokio::test]
+async fn returned_handout_releases_finished_pr_task_ref_and_keeps_open_ref() -> Result<()> {
+    let server = TestServer::spawn(AuthConfig::default(), vec![]).await?;
+    seed_project(&server, "alpha", Some("acme/alpha")).await?;
+    register_agent(&server, "ada", "claude-sonnet-4").await?;
+    let cfg = dispatch_config_for_alpha(true);
+
+    let ms = server
+        .store
+        .create_milestone(CreateMilestone {
+            project_slug: "alpha".to_string(),
+            title: "Returned Handout PR Refs".to_string(),
+            description: String::new(),
+            status: Some(MilestoneStatus::Active),
+            target_date: None,
+            sort_order: Some(1),
+            auto_drive: true,
+            created_by: "owner".to_string(),
+        })
+        .await?;
+
+    let mut closed_pr = new_item("alpha", "Closed PR #340", ItemKind::Pr);
+    closed_pr.status = Some(ItemStatus::Closed);
+    closed_pr.pr_number = Some(340);
+    closed_pr.from_github_sync = true;
+    server.store.create_item(closed_pr).await?;
+
+    let mut retry_in = new_item("alpha", "Task with only closed PR ref", ItemKind::Task);
+    retry_in.status = Some(ItemStatus::InProgress);
+    retry_in.milestone_id = Some(ms.id.clone());
+    let retry_item = server.store.create_item(retry_in).await?;
+    server
+        .store
+        .record_pr_task_refs("alpha", 340, std::slice::from_ref(&retry_item.id))
+        .await?;
+
+    let now = Timestamp::now();
+    let shift_id = milestone_auto_drive_shift_id(&ms.id);
+
+    // Pass 1: reclaims `retry_item` and hands it out to `ada`.
+    assert_eq!(
+        run_queue_pass(server.store.as_ref(), Some(&cfg), now).await?,
+        1
+    );
+    let first_handout = server
+        .store
+        .list_work_queue_handouts(Some("alpha"), Some(&shift_id))
+        .await?
+        .into_iter()
+        .find(|h| h.item_id == retry_item.id && h.state == HandoutState::Open)
+        .context("expected open handout")?;
+
+    // Return the handout with `release = true` (same path as never-started/failed/rate-limited).
+    server
+        .store
+        .close_work_queue_handout(bridge_core::CloseHandout {
+            id: first_handout.id,
+            state: HandoutState::Returned,
+            note: Some("the turn never started".to_string()),
+            release: true,
+        })
+        .await?;
+    let after_return = server.store.get_item(&retry_item.id).await?.unwrap();
+    assert_eq!(after_return.status, ItemStatus::Ready);
+    assert!(after_return.assignee_id.is_none());
+
+    // Pass 2: task is offered again cleanly instead of staying stranded on `ada`.
+    assert_eq!(
+        run_queue_pass(server.store.as_ref(), Some(&cfg), now).await?,
+        1,
+        "released task with only finished refs must be handed out again"
+    );
+    let second_handout = server
+        .store
+        .list_work_queue_handouts(Some("alpha"), Some(&shift_id))
+        .await?
+        .into_iter()
+        .find(|h| h.item_id == retry_item.id && h.state == HandoutState::Open)
+        .context("expected second open handout")?;
+
+    // Negative control: once an open PR #341 references the task, returning with `release = true`
+    // MUST keep the claim intact.
+    let mut open_pr = new_item("alpha", "Open PR #341", ItemKind::Pr);
+    open_pr.status = Some(ItemStatus::InReview);
+    open_pr.pr_number = Some(341);
+    open_pr.from_github_sync = true;
+    server.store.create_item(open_pr).await?;
+    server
+        .store
+        .record_pr_task_refs("alpha", 341, std::slice::from_ref(&retry_item.id))
+        .await?;
+    server
+        .store
+        .close_work_queue_handout(bridge_core::CloseHandout {
+            id: second_handout.id,
+            state: HandoutState::Returned,
+            note: Some("the turn failed".to_string()),
+            release: true,
+        })
+        .await?;
+    let after_open_ref = server.store.get_item(&retry_item.id).await?.unwrap();
+    assert_eq!(after_open_ref.status, ItemStatus::InProgress);
+    assert_eq!(
+        after_open_ref.assignee_id.as_deref(),
+        Some(second_handout.agent_id.as_str())
+    );
+    Ok(())
+}

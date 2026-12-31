@@ -1043,20 +1043,24 @@ pub(crate) fn close_handout(
     let mut released = None;
     if let Some((shift_id, item_id, agent_id)) = held {
         if input.release {
-            // A task with a PR, its own or a subtask's or one that names it, has work to keep.
+            // A task with a PR (its own, a subtask's, or an open/unknown ref that names it) has
+            // work to keep; finished refs must not strand it claimed after a returned/failed turn.
+            let sql = format!(
+                "UPDATE work_items
+                 SET status = CASE WHEN external_readonly = 1 THEN status ELSE 'ready' END,
+                     assignee_id = NULL, claimed_at = NULL, lease_expires_at = NULL,
+                     lease_note = NULL, claim_scope = NULL, claim_session = NULL, updated_at = ?1
+                 WHERE id = ?3 AND assignee_id = ?4 COLLATE NOCASE
+                   AND (status = 'in_progress' OR (external_readonly = 1 AND status = 'ready'))
+                   AND pr_number IS NULL
+                   AND NOT {HAS_OPEN_PR_TASK_REF_SQL}
+                   AND NOT EXISTS (SELECT 1 FROM work_items WHERE parent_id = ?3
+                                   AND status NOT IN ('merged', 'closed'))"
+            );
             let changed = tx
                 .execute(
-                    "UPDATE work_items
-                     SET status = CASE WHEN external_readonly = 1 THEN status ELSE 'ready' END,
-                         assignee_id = NULL, claimed_at = NULL, lease_expires_at = NULL,
-                         lease_note = NULL, claim_scope = NULL, claim_session = NULL, updated_at = ?1
-                     WHERE id = ?2 AND assignee_id = ?3 COLLATE NOCASE
-                       AND (status = 'in_progress' OR (external_readonly = 1 AND status = 'ready'))
-                       AND pr_number IS NULL
-                       AND NOT EXISTS (SELECT 1 FROM pr_task_refs WHERE item_id = ?2)
-                       AND NOT EXISTS (SELECT 1 FROM work_items WHERE parent_id = ?2
-                                       AND status NOT IN ('merged', 'closed'))",
-                    params![now, item_id, agent_id],
+                    &sql,
+                    params![now, AC_OPEN_ON_MERGE_EXTERNAL_REF_PREFIX, item_id, agent_id],
                 )
                 .map_err(|err| map_sqlite_err("release handed out work item", &err))?;
             if changed > 0 {

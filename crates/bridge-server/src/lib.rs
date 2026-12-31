@@ -27,6 +27,7 @@ pub mod item_diff;
 mod join;
 mod member_gate;
 pub mod memory;
+mod milestone_human_check;
 pub mod push;
 pub mod releases;
 pub mod review_summary;

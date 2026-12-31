@@ -101,6 +101,9 @@ async fn create_milestone(
             created_by: caller.agent_id.clone(),
         })
         .await?;
+    if milestone.auto_drive && milestone.status == MilestoneStatus::Active {
+        state.work_queue_wake.notify_one();
+    }
     Ok((StatusCode::CREATED, Json(milestone)))
 }
 
@@ -116,7 +119,11 @@ async fn update_milestone(
     if patch.auto_drive.is_some() && !is_hub_owner_admin(&caller) {
         return Err(ApiError(BridgeError::Forbidden));
     }
-    Ok(Json(state.store.update_milestone(id.trim(), patch).await?))
+    let updated = state.store.update_milestone(id.trim(), patch).await?;
+    if updated.auto_drive && updated.status == MilestoneStatus::Active {
+        state.work_queue_wake.notify_one();
+    }
+    Ok(Json(updated))
 }
 
 /// `DELETE /api/milestones/{id}` (admin only). Items are unscheduled, never deleted.

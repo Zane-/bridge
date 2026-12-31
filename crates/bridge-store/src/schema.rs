@@ -448,7 +448,8 @@ CREATE TABLE IF NOT EXISTS dispatch_project_settings (
     task_sync_json TEXT,
     toolchains_json TEXT,
     allowed_commands_json TEXT,
-    build_priority TEXT
+    build_priority TEXT,
+    daily_stall_wakeup_cap INTEGER
 );
 
 CREATE TABLE IF NOT EXISTS work_queue_shift (
@@ -1547,6 +1548,18 @@ fn ensure_project_settings_columns(conn: &Connection) -> BridgeResult<()> {
             [],
         )
         .map_err(|err| map_sqlite_err("migrate dispatch_project_settings.build_priority", &err))?;
+    }
+    if !columns.contains("daily_stall_wakeup_cap") {
+        conn.execute(
+            "ALTER TABLE dispatch_project_settings ADD COLUMN daily_stall_wakeup_cap INTEGER",
+            [],
+        )
+        .map_err(|err| {
+            map_sqlite_err(
+                "migrate dispatch_project_settings.daily_stall_wakeup_cap",
+                &err,
+            )
+        })?;
     }
     Ok(())
 }

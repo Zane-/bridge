@@ -986,6 +986,9 @@ pub struct ProjectDispatchSettingsPatch {
     /// Build-lease queue priority override (`null` clears to inherit `dispatch.toml` / `normal`).
     #[serde(default, deserialize_with = "tri_state")]
     pub build_priority: Option<Option<crate::build_lease::BuildPriority>>,
+    /// Daily stall watchdog wakeup cap (`null` resets to default 12/day, `0` = unlimited, `1..=200`).
+    #[serde(default, deserialize_with = "tri_state")]
+    pub daily_stall_wakeup_cap: Option<Option<u32>>,
 }
 
 impl ProjectDispatchSettingsPatch {
@@ -1027,6 +1030,9 @@ impl ProjectDispatchSettingsPatch {
         }
         if let Some(v) = self.build_priority {
             current.build_priority = v;
+        }
+        if let Some(v) = self.daily_stall_wakeup_cap {
+            current.daily_stall_wakeup_cap = v;
         }
         current
     }
@@ -1672,6 +1678,22 @@ pub trait BridgeStore: Send + Sync {
         Err(crate::BridgeError::Storage(
             "close_work_queue_handout is not implemented for this store".to_string(),
         ))
+    }
+
+    /// Moves stale unassigned `in_progress` tasks/bugs (no assignee, no PR, no open handout, no
+    /// linked PR refs, no open subtasks, and no active dispatch run) back to `ready` so the work
+    /// queue can hand them out again.
+    ///
+    /// When `milestone_ids` is `Some`, only items belonging to one of those milestones are
+    /// reclaimed.
+    async fn reclaim_unassigned_in_progress_tasks(
+        &self,
+        project_slug: &str,
+        milestone_ids: Option<std::collections::BTreeSet<String>>,
+        active_scopes: std::collections::BTreeSet<String>,
+    ) -> BridgeResult<Vec<WorkItem>> {
+        let _ = (project_slug, milestone_ids, active_scopes);
+        Ok(Vec::new())
     }
 
     /// Lists per-agent work queue opt-in records for one project.

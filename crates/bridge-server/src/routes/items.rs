@@ -188,6 +188,9 @@ pub async fn update_item(
     require_write(&caller)?;
     patch.actor = Some(caller.session());
     let updated = state.store.update_item(id.trim(), patch).await?;
+    if updated.status == ItemStatus::Ready {
+        state.work_queue_wake.notify_one();
+    }
     Ok(Json(updated))
 }
 
@@ -278,6 +281,9 @@ pub async fn release_item(
             stale_claim_session: None,
         })
         .await?;
+    if item.status == ItemStatus::Ready {
+        state.work_queue_wake.notify_one();
+    }
     Ok(Json(item))
 }
 

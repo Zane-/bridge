@@ -284,6 +284,7 @@ export type StallKind =
   | 'quiet_in_progress'
   | 'approved_unmerged'
   | 'unaddressed_review_or_conflict'
+  | 'awaiting_review'
   | 'stale_blocker_ref';
 
 export interface StalledItem {
@@ -1003,6 +1004,8 @@ export interface ProjectDispatchSettings {
   toolchains?: ToolchainPreset[] | null;
   allowed_commands?: string[] | null;
   build_priority?: BuildPriority | null;
+  /** Daily stall watchdog wakeup cap per UTC day (`null` = 12/day default, `0` = unlimited). */
+  daily_stall_wakeup_cap?: number | null;
   local?: ProjectDispatchLocalBaseline | null;
   updated_at?: string | null;
   updated_by?: string | null;
@@ -1023,6 +1026,7 @@ export type ProjectDispatchSettingsPatch = Partial<
     | 'toolchains'
     | 'allowed_commands'
     | 'build_priority'
+    | 'daily_stall_wakeup_cap'
   >
 >;
 

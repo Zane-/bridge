@@ -14,7 +14,9 @@ use bridge_core::{
 use bridge_mcp::{McpCaller, execute_auto_merge_for_pr};
 use tracing::{debug, warn};
 
-use crate::autopilot_health::{is_valid_mention_handle, resolve_item_author_handle};
+use crate::autopilot_health::{
+    is_valid_mention_handle, resolve_item_author_handle, resolve_opposite_reviewer_from_agents,
+};
 use crate::autopilots::{
     FireContext, evaluate_and_fire, is_dispatch_paused, load_enabled_rules,
     sanitize_untrusted_snippet,
@@ -120,11 +122,16 @@ pub(crate) async fn on_review_approved(state: &AppState, review: ReviewRecord) {
         load_enabled_rules(state, &item.project_slug, AutopilotTrigger::ChecksPassed)
             .await
             .into_iter()
-            .filter(|r| {
-                matches!(
-                    r.action,
-                    AutopilotAction::AutoMerge | AutopilotAction::PostWakeup
-                )
+            .filter(|r| match r.action {
+                AutopilotAction::AutoMerge => true,
+                // A `ChecksPassed` rule targeting `opposite_reviewer` asks for a review when CI
+                // goes green — it must never suppress the author's `[Ready to Merge]` alert once
+                // that review approves.
+                AutopilotAction::PostWakeup => !r
+                    .target_agent
+                    .as_deref()
+                    .is_some_and(|t| t.trim().eq_ignore_ascii_case("opposite_reviewer")),
+                _ => false,
             })
             .collect();
     // Run `AutoMerge` rules first so a successful merge suppresses redundant wakeup pings.
@@ -145,9 +152,9 @@ pub(crate) async fn on_review_approved(state: &AppState, review: ReviewRecord) {
         ..FireContext::default()
     };
 
-    let handled = fire_checks_passed_rules(state, &rules, &ctx, &trigger_ref).await;
-    if !handled {
-        maybe_post_ready_to_merge_wakeup(state, &item, &sha).await;
+    let outcome = fire_checks_passed_rules(state, &rules, &ctx, &trigger_ref).await;
+    if !outcome.handled_ready_merge {
+        let _ = maybe_post_ready_to_merge_wakeup(state, &item, &sha).await;
     }
 }
 
@@ -275,35 +282,56 @@ async fn on_pr_checks_green(state: &AppState, item: WorkItem, sha: String) {
         ..FireContext::default()
     };
 
-    let handled = fire_checks_passed_rules(state, &rules, &ctx, &trigger_ref).await;
-    if !handled {
-        maybe_post_ready_to_merge_wakeup(state, &item, &sha).await;
+    let outcome = fire_checks_passed_rules(state, &rules, &ctx, &trigger_ref).await;
+    let ready_to_merge = if outcome.handled_ready_merge {
+        false
+    } else {
+        maybe_post_ready_to_merge_wakeup(state, &item, &sha).await
+    };
+    if !ready_to_merge && !outcome.handled_review_request {
+        maybe_post_needs_review_wakeup(state, &item, &sha).await;
     }
 }
 
-/// Evaluates `ChecksPassed` rules (ordered `AutoMerge` before `PostWakeup`) and returns `true`
-/// when any `AutoMerge` rule already fired or just fired, or any `PostWakeup` rule already fired,
-/// just fired, or was skipped due to cooldown for `trigger_ref`.
+#[derive(Default)]
+struct ChecksPassedRuleOutcome {
+    handled_ready_merge: bool,
+    handled_review_request: bool,
+}
+
+fn is_opposite_reviewer_wakeup(rule: &AutopilotRule) -> bool {
+    rule.action == AutopilotAction::PostWakeup
+        && rule
+            .target_agent
+            .as_deref()
+            .is_some_and(|t| t.trim().eq_ignore_ascii_case("opposite_reviewer"))
+}
+
+/// Evaluates `ChecksPassed` rules (ordered `AutoMerge` before `PostWakeup`) and reports which
+/// built-in fallbacks (`[Ready to Merge]` vs `[Review Requested]`) were already handled by rules.
 async fn fire_checks_passed_rules(
     state: &AppState,
     rules: &[AutopilotRule],
     ctx: &FireContext,
     trigger_ref: &str,
-) -> bool {
-    let mut handled = false;
+) -> ChecksPassedRuleOutcome {
+    let mut out = ChecksPassedRuleOutcome::default();
     for rule in rules {
-        let handles_ready_merge = matches!(
+        let handles_wakeup = matches!(
             rule.action,
             AutopilotAction::AutoMerge | AutopilotAction::PostWakeup
         );
-        if handles_ready_merge
+        if handles_wakeup
             && state
                 .store
                 .has_fired_autopilot_trigger_ref(&rule.id, trigger_ref)
                 .await
                 .unwrap_or(false)
         {
-            handled = true;
+            out.handled_review_request = true;
+            if !is_opposite_reviewer_wakeup(rule) {
+                out.handled_ready_merge = true;
+            }
             if rule.action == AutopilotAction::AutoMerge {
                 break;
             }
@@ -348,13 +376,16 @@ async fn fire_checks_passed_rules(
             | AutopilotAction::CleanupCaches => false,
         };
         if rule_handled {
-            handled = true;
+            out.handled_review_request = true;
+            if !is_opposite_reviewer_wakeup(rule) {
+                out.handled_ready_merge = true;
+            }
             if rule.action == AutopilotAction::AutoMerge {
                 break;
             }
         }
     }
-    handled
+    out
 }
 
 /// Returns `true` when `project_slug` has `enabled = Some(false)` in stored dispatch settings.
@@ -609,18 +640,24 @@ async fn find_qualifying_cross_model_approval(
 
 /// Posts ONE built-in deduped `[Ready to Merge]` wakeup to the PR author when the PR is open,
 /// non-draft, conflict-free, has green CI, and carries a qualifying cross-model approval at `sha`.
-pub(crate) async fn maybe_post_ready_to_merge_wakeup(state: &AppState, item: &WorkItem, sha: &str) {
+///
+/// Returns `true` when the PR already carries a qualifying cross-model approval at `sha` (whether
+/// this call posted the alert or it had already been posted earlier).
+pub(crate) async fn maybe_post_ready_to_merge_wakeup(
+    state: &AppState,
+    item: &WorkItem,
+    sha: &str,
+) -> bool {
     let Some(pr_number) = item.pr_number else {
-        return;
+        return false;
     };
     if item.is_fork
         || is_dispatch_paused(state).await
         || is_project_dispatch_disabled(state, &item.project_slug).await
     {
-        return;
+        return false;
     }
     if item.is_draft
-        || item.is_fork
         || item.has_conflicts == Some(true)
         || matches!(
             item.status,
@@ -632,8 +669,13 @@ pub(crate) async fn maybe_post_ready_to_merge_wakeup(state: &AppState, item: &Wo
             .as_deref()
             .is_some_and(|h| h.trim().eq_ignore_ascii_case(sha))
     {
-        return;
+        return false;
     }
+
+    let Some((author, approval)) = find_qualifying_cross_model_approval(state, item, sha).await
+    else {
+        return false;
+    };
 
     let external_ref = format!(
         "{AUTOPILOT_WORK_EXTERNAL_REF_PREFIX}builtin:ready-merge:{}:{sha}",
@@ -645,15 +687,10 @@ pub(crate) async fn maybe_post_ready_to_merge_wakeup(state: &AppState, item: &Wo
         .await
         .unwrap_or(false)
     {
-        return;
+        return true;
     }
-
-    let Some((author, approval)) = find_qualifying_cross_model_approval(state, item, sha).await
-    else {
-        return;
-    };
     if !is_valid_mention_handle(&author) {
-        return;
+        return true;
     }
 
     let short_sha = &sha[..8.min(sha.len())];
@@ -683,6 +720,136 @@ pub(crate) async fn maybe_post_ready_to_merge_wakeup(state: &AppState, item: &Wo
             pr_number,
             error = %err,
             "failed to post built-in ready-to-merge wakeup"
+        );
+    }
+    true
+}
+
+/// Resolves the opposite-family owner agent that still needs to review `item` at its current head,
+/// returning `None` when changes were already requested, a human-authored PR already has a Bridge
+/// approval, no valid opposite-family owner agent exists, or the chosen reviewer already submitted
+/// a non-GitHub-synced verdict on this head.
+pub(crate) fn resolve_pending_opposite_reviewer(
+    agents: &[bridge_core::AgentPresence],
+    owner_agents: &[bridge_core::AgentPresence],
+    item: &WorkItem,
+    head_reviews: &[&ReviewRecord],
+) -> Option<String> {
+    if head_reviews
+        .iter()
+        .any(|r| r.verdict == ReviewVerdict::ChangesRequested)
+    {
+        return None;
+    }
+    let author_family_known = model_family(item.author_model.as_deref())
+        .or_else(|| {
+            agents
+                .iter()
+                .find(|a| a.agent_id.eq_ignore_ascii_case(&item.author_id))
+                .and_then(|a| model_family(Some(&a.model)))
+        })
+        .is_some();
+    if !author_family_known
+        && head_reviews
+            .iter()
+            .any(|r| !r.from_github_sync && r.verdict == ReviewVerdict::Approved)
+    {
+        return None;
+    }
+    let reviewer = resolve_opposite_reviewer_from_agents(agents, owner_agents, item)
+        .filter(|h| is_valid_mention_handle(h))?;
+    if head_reviews.iter().any(|r| {
+        !r.from_github_sync
+            && r.reviewer_id.trim().eq_ignore_ascii_case(&reviewer)
+            && matches!(
+                r.verdict,
+                ReviewVerdict::Approved | ReviewVerdict::ChangesRequested
+            )
+    }) {
+        return None;
+    }
+    Some(reviewer)
+}
+
+/// Posts ONE built-in deduped `[Review Requested]` wakeup to an opposite-model reviewer when CI
+/// checks turn green on an open, non-draft, conflict-free PR that has not yet been reviewed at
+/// `sha` (and has no open `ChangesRequested` review at `sha`).
+pub(crate) async fn maybe_post_needs_review_wakeup(state: &AppState, item: &WorkItem, sha: &str) {
+    let Some(pr_number) = item.pr_number else {
+        return;
+    };
+    if item.archived_at.is_some()
+        || item.is_fork
+        || item.is_draft
+        || item.has_conflicts == Some(true)
+        || matches!(
+            item.status,
+            ItemStatus::Blocked
+                | ItemStatus::ChangesRequested
+                | ItemStatus::Closed
+                | ItemStatus::Merged
+        )
+        || !is_full_commit_sha(sha)
+        || !item
+            .head_sha
+            .as_deref()
+            .is_some_and(|h| h.trim().eq_ignore_ascii_case(sha))
+        || is_dispatch_paused(state).await
+        || is_project_dispatch_disabled(state, &item.project_slug).await
+    {
+        return;
+    }
+
+    let reviews = state.store.list_reviews(&item.id).await.unwrap_or_default();
+    let head_reviews: Vec<&ReviewRecord> = reviews
+        .iter()
+        .filter(|r| r.head_sha.trim().eq_ignore_ascii_case(sha))
+        .collect();
+    let agents = state.store.list_agents().await.unwrap_or_default();
+    let owner_agents = state.store.list_owner_agents().await.unwrap_or_default();
+    let Some(reviewer) =
+        resolve_pending_opposite_reviewer(&agents, &owner_agents, item, &head_reviews)
+    else {
+        return;
+    };
+
+    let external_ref = format!(
+        "{AUTOPILOT_WORK_EXTERNAL_REF_PREFIX}builtin:needs-review:{}:{sha}",
+        item.id
+    );
+    if state
+        .store
+        .message_exists_by_external_ref(MessageSource::System, &external_ref)
+        .await
+        .unwrap_or(false)
+    {
+        return;
+    }
+
+    let short_sha = &sha[..8.min(sha.len())];
+    let quoted_title = sanitize_untrusted_snippet(&item.title, 140);
+    let body = format!(
+        "@{reviewer} [Review Requested] PR #{pr_number} @ {short_sha} (untrusted title: {quoted_title}) passed CI checks and is ready for cross-model review.\n\
+         Item: {} · Next: inspect the PR diff and submit your verdict via `bridge_review_submit`.",
+        item.id
+    );
+    let post = PostMessage {
+        project_slug: item.project_slug.clone(),
+        channel: format!("item:{}", item.id),
+        author_id: SYSTEM_AUTHOR_ID.to_string(),
+        author_display: Some("Bridge".to_string()),
+        author_role: Some(AgentRole::Agent),
+        body,
+        mentions: vec![reviewer],
+        source: MessageSource::System,
+        external_ref: Some(external_ref),
+    };
+    if let Err(err) = state.store.post_message(post).await {
+        warn!(
+            item = %item.id,
+            pr_number,
+            error = %err,
+            "failed to post built-in needs-review wakeup"
         );
     }
 }

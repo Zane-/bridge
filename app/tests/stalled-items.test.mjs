@@ -32,12 +32,13 @@ function makeStalledItem(overrides = {}) {
   };
 }
 
-test('formatStallKindMeta and formatStallKindLabel map all 5 stall kinds and unknown fallback', () => {
+test('formatStallKindMeta and formatStallKindLabel map all 6 stall kinds and unknown fallback', () => {
   assert.deepEqual(STALL_KIND_LABELS, {
     expired_lease: 'Expired lease',
     quiet_in_progress: 'Quiet',
     approved_unmerged: 'Ready to merge',
     unaddressed_review_or_conflict: 'Needs fixes',
+    awaiting_review: 'Awaiting review',
     stale_blocker_ref: 'Stale blocker',
   });
 
@@ -62,25 +63,33 @@ test('formatStallKindMeta and formatStallKindLabel map all 5 stall kinds and unk
     icon: 'code-branch',
     severityRank: 2,
   });
+  assert.deepEqual(formatStallKindMeta('awaiting_review'), {
+    kind: 'awaiting_review',
+    label: 'Awaiting review',
+    tone: 'warning',
+    icon: 'code-branch',
+    severityRank: 3,
+  });
   assert.deepEqual(formatStallKindMeta('stale_blocker_ref'), {
     kind: 'stale_blocker_ref',
     label: 'Stale blocker',
     tone: 'warning',
     icon: 'alert',
-    severityRank: 3,
+    severityRank: 4,
   });
   assert.deepEqual(formatStallKindMeta('quiet_in_progress'), {
     kind: 'quiet_in_progress',
     label: 'Quiet',
     tone: 'warning',
     icon: 'clock',
-    severityRank: 4,
+    severityRank: 5,
   });
 
   assert.equal(formatStallKindLabel('expired_lease'), 'Expired lease');
   assert.equal(formatStallKindLabel('quiet_in_progress'), 'Quiet');
   assert.equal(formatStallKindLabel('approved_unmerged'), 'Ready to merge');
   assert.equal(formatStallKindLabel('unaddressed_review_or_conflict'), 'Needs fixes');
+  assert.equal(formatStallKindLabel('awaiting_review'), 'Awaiting review');
   assert.equal(formatStallKindLabel('stale_blocker_ref'), 'Stale blocker');
 
   // Forward-compatible fallback if a newer hub introduces another kind.

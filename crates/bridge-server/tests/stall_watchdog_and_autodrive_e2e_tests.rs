@@ -9,13 +9,17 @@ use std::time::Duration;
 
 use anyhow::{Context, Result};
 use bridge_core::{
-    AUTOPILOT_EXTERNAL_REF_PREFIX, AUTOPILOT_WORK_EXTERNAL_REF_PREFIX, AgentRole, AutopilotAction,
-    AutopilotTrigger, ClaimDispatch, ClaimItem, CompleteDispatchRun, CreateAutopilotRule,
+    AUTOPILOT_EXTERNAL_REF_PREFIX, AUTOPILOT_WORK_EXTERNAL_REF_PREFIX, AgentRole, ApprovalFilter,
+    ApprovalKind, ApprovalOptionInput, ApprovalState, AutopilotAction, AutopilotTrigger,
+    ClaimDispatch, ClaimItem, CompleteDispatchRun, CreateApproval, CreateAutopilotRule,
     CreateInvite, CreateItem, CreateMilestone, DispatchRunState, HandoutState, ItemKind,
-    ItemStatus, MemberRole, MessageSource, MilestoneStatus, Origin, PermissionProfile, PostMessage,
-    Priority, ProjectDispatchSettingsPatch, ReadMessagesFilter, RedeemInvite, RegisterAgent,
-    ReviewVerdict, SessionState, StallKind, StalledItem, SubmitReview, UpdateItem, UpsertProject,
-    WORK_QUEUE_EXTERNAL_REF_PREFIX, WorkItem, milestone_auto_drive_shift_id,
+    ItemStatus, MAX_AUTO_DRIVE_FINISHED_ATTEMPTS, MILESTONE_HUMAN_CHECK_ACTION_KIND,
+    MILESTONE_HUMAN_CHECK_PAUSE_OPTION, MILESTONE_HUMAN_CHECK_RESUME_OPTION, MemberRole,
+    MessageSource, MilestoneStatus, Origin, PermissionProfile, PostMessage, Priority,
+    ProjectDispatchSettingsPatch, ReadMessagesFilter, RedeemInvite, RegisterAgent, ReleaseItem,
+    ReviewVerdict, SYSTEM_AUTHOR_ID, SessionState, StallKind, StalledItem, SubmitReview,
+    UpdateItem, UpdateMilestone, UpsertProject, WORK_QUEUE_EXTERNAL_REF_PREFIX, WorkItem,
+    milestone_auto_drive_shift_id,
 };
 use bridge_dispatch::{DispatchConfig, is_bridge_system_work_wakeup};
 use bridge_server::AuthConfig;
@@ -1777,6 +1781,1290 @@ daily_turn_cap = 10
             and_owner: true,
             unrecorded: false,
         })
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn awaiting_review_stall_and_configurable_auto_drive_daily_budget() -> Result<()> {
+    let server = TestServer::spawn(AuthConfig::default(), vec![]).await?;
+    let (_, owner_tok) = server.mint_token("owner", AgentRole::Admin).await?;
+    seed_project(&server, "alpha", Some("acme/alpha")).await?;
+    register_agent(&server, "ada", "claude-sonnet-4").await?;
+    register_agent(&server, "gemi", "gemini-3-pro").await?;
+
+    let m_auto = server
+        .store
+        .create_milestone(CreateMilestone {
+            project_slug: "alpha".to_string(),
+            title: "Auto Milestone".to_string(),
+            description: String::new(),
+            status: Some(MilestoneStatus::Active),
+            target_date: None,
+            sort_order: Some(1),
+            auto_drive: true,
+            created_by: "owner".to_string(),
+        })
+        .await?;
+
+    // Unreviewed green-CI PR inside the active auto_drive milestone.
+    let mut pr_in = new_item("alpha", "Unreviewed green PR", ItemKind::Pr);
+    pr_in.status = Some(ItemStatus::InReview);
+    pr_in.author_id = "ada".to_string();
+    pr_in.author_model = Some("claude-sonnet-4".to_string());
+    pr_in.pr_number = Some(77);
+    pr_in.head_sha = Some(SHA_A.to_string());
+    pr_in.checks_status = Some("passing".to_string());
+    pr_in.milestone_id = Some(m_auto.id.clone());
+    let awaiting_pr = server.store.create_item(pr_in).await?;
+
+    let now = Timestamp::now();
+    server
+        .store
+        .start_work_queue_shift(
+            "alpha",
+            &bridge_core::format_timestamp(now.checked_add(4.hours())?),
+            "owner",
+        )
+        .await?;
+    // Under 30m: AwaitingReview must NOT fire yet.
+    let at_20m = detect_stalled_items(
+        server.store.as_ref(),
+        Some("alpha"),
+        now.checked_add(20.minutes())?,
+    )
+    .await?;
+    assert!(
+        !at_20m
+            .iter()
+            .any(|s| s.item_id == awaiting_pr.id && s.kind == StallKind::AwaitingReview)
+    );
+
+    // Exhaust the default 12/day GENERAL budget with 12 non-auto-drive expired-lease items.
+    for idx in 0..MAX_DAILY_STALL_WAKEUPS_PER_PROJECT {
+        let mut gen_in = new_item("alpha", &format!("General expired {idx}"), ItemKind::Task);
+        gen_in.status = Some(ItemStatus::Ready);
+        let item = server.store.create_item(gen_in).await?;
+        server
+            .store
+            .claim_item(ClaimItem {
+                item_id: item.id,
+                agent_id: "ada".to_string(),
+                lease_secs: Some(0),
+                note: None,
+                force: false,
+                claim_scope: None,
+                claim_session: None,
+                stale_claim_session: None,
+                actor: None,
+            })
+            .await?;
+    }
+    // Add one extra general item (13th) that must be blocked by the default 12/day general cap.
+    let extra_general = server
+        .store
+        .create_item(new_item("alpha", "General 13th", ItemKind::Task))
+        .await?;
+    server
+        .store
+        .claim_item(ClaimItem {
+            item_id: extra_general.id.clone(),
+            agent_id: "ada".to_string(),
+            lease_secs: Some(0),
+            note: None,
+            force: false,
+            claim_scope: None,
+            claim_session: None,
+            stale_claim_session: None,
+            actor: None,
+        })
+        .await?;
+
+    // At +40m: general budget fires 12 nudges (stopping before 13th), AND the active auto_drive
+    // milestone STILL gets its own separate budget so `awaiting_pr` IS nudged for review!
+    let t_40m = now.checked_add(40.minutes())?;
+    let posted = run_stall_watchdog_pass(server.store.as_ref(), t_40m).await?;
+    assert_eq!(
+        posted,
+        MAX_DAILY_STALL_WAKEUPS_PER_PROJECT + 1,
+        "12 general nudges + 1 independent auto-drive milestone nudge"
+    );
+
+    let pr_msgs = server
+        .store
+        .read_messages(ReadMessagesFilter {
+            project_slug: Some("alpha".to_string()),
+            channel: Some(format!("item:{}", awaiting_pr.id)),
+            ..ReadMessagesFilter::default()
+        })
+        .await?;
+    assert_eq!(pr_msgs.len(), 1);
+    assert!(pr_msgs[0].body.contains("[Stall: awaiting_review]"));
+    assert_eq!(pr_msgs[0].mentions, vec!["gemi".to_string()]);
+    assert_eq!(
+        pr_msgs[0].external_ref.as_deref(),
+        Some(
+            format!(
+                "{AUTOPILOT_WORK_EXTERNAL_REF_PREFIX}stall:{}:awaiting_review:{}:1",
+                awaiting_pr.id,
+                bridge_core::utc_date_key(t_40m)
+            )
+            .as_str()
+        )
+    );
+
+    // Extra 13th general item was suppressed at default cap 12, then unblocked once cap rises to 24
+    // via REST PATCH /api/dispatch/settings/projects/alpha.
+    let client = reqwest::Client::new();
+    let bad_resp = client
+        .patch(format!("{}/api/dispatch/projects/alpha", server.base_url))
+        .bearer_auth(&owner_tok)
+        .json(&json!({ "daily_stall_wakeup_cap": 201 }))
+        .send()
+        .await?;
+    assert_eq!(bad_resp.status(), StatusCode::BAD_REQUEST);
+
+    let ok_resp = client
+        .patch(format!("{}/api/dispatch/projects/alpha", server.base_url))
+        .bearer_auth(&owner_tok)
+        .json(&json!({ "daily_stall_wakeup_cap": 24 }))
+        .send()
+        .await?;
+    assert_eq!(ok_resp.status(), StatusCode::OK);
+    let patched: Value = ok_resp.json().await?;
+    assert_eq!(patched["daily_stall_wakeup_cap"], json!(24));
+
+    // Now the 13th general item gets nudged on the next pass!
+    let posted_after_raise = run_stall_watchdog_pass(server.store.as_ref(), t_40m).await?;
+    assert_eq!(posted_after_raise, 1);
+
+    // Member token must NOT see owner-only daily_stall_wakeup_cap in dispatch status.
+    let invite = server
+        .store
+        .create_invite(CreateInvite {
+            project_slug: "alpha".to_string(),
+            role: MemberRole::Contributor,
+            created_by: "owner".to_string(),
+            expires_in_secs: None,
+        })
+        .await?;
+    let redeemed = server
+        .store
+        .redeem_invite(RedeemInvite {
+            code: invite.code,
+            handle: "contrib".to_string(),
+            display_name: Some("Contributor".to_string()),
+        })
+        .await?;
+    let member_status: Value = client
+        .get(format!("{}/api/dispatch/status", server.base_url))
+        .bearer_auth(&redeemed.token.plaintext)
+        .send()
+        .await?
+        .error_for_status()?
+        .json()
+        .await?;
+    let alpha_row = member_status["project_settings"]
+        .as_array()
+        .context("project_settings array")?
+        .iter()
+        .find(|p| p["project_slug"] == "alpha")
+        .context("alpha project row")?;
+    assert!(
+        alpha_row.get("daily_stall_wakeup_cap").is_none()
+            || alpha_row["daily_stall_wakeup_cap"].is_null(),
+        "member settings must redact daily_stall_wakeup_cap: {alpha_row}"
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn reclaim_unassigned_in_progress_and_bounded_auto_drive_rehandouts() -> Result<()> {
+    let server = TestServer::spawn(AuthConfig::default(), vec![]).await?;
+    seed_project(&server, "alpha", Some("acme/alpha")).await?;
+    register_agent(&server, "ada", "claude-sonnet-4").await?;
+
+    let m = server
+        .store
+        .create_milestone(CreateMilestone {
+            project_slug: "alpha".to_string(),
+            title: "Resilient Auto-Drive".to_string(),
+            description: String::new(),
+            status: Some(MilestoneStatus::Active),
+            target_date: None,
+            sort_order: Some(1),
+            auto_drive: true,
+            created_by: "owner".to_string(),
+        })
+        .await?;
+
+    // (1) Unassigned `in_progress` task (no assignee, no PR, no active run) -> reclaimed & handed out.
+    let mut orphan_in = new_item("alpha", "Orphan half-done task", ItemKind::Task);
+    orphan_in.status = Some(ItemStatus::InProgress);
+    orphan_in.milestone_id = Some(m.id.clone());
+    let orphan = server.store.create_item(orphan_in).await?;
+
+    // (2) Unassigned `in_progress` task WITH a PR -> must NOT be reclaimed.
+    let mut with_pr_in = new_item("alpha", "In-progress with PR", ItemKind::Task);
+    with_pr_in.status = Some(ItemStatus::InProgress);
+    with_pr_in.pr_number = Some(99);
+    with_pr_in.milestone_id = Some(m.id.clone());
+    let with_pr = server.store.create_item(with_pr_in).await?;
+
+    // (3) Unassigned `in_progress` task WITH an open subtask -> must NOT be reclaimed.
+    let mut parent_in = new_item("alpha", "Parent with open subtask", ItemKind::Task);
+    parent_in.status = Some(ItemStatus::InProgress);
+    parent_in.milestone_id = Some(m.id.clone());
+    let parent = server.store.create_item(parent_in).await?;
+    let mut child_in = new_item("alpha", "Child task", ItemKind::Task);
+    child_in.status = Some(ItemStatus::Blocked);
+    child_in.parent_id = Some(parent.id.clone());
+    child_in.milestone_id = Some(m.id.clone());
+    server.store.create_item(child_in).await?;
+
+    let cfg = DispatchConfig::from_toml_str(
+        r#"
+enabled = true
+[projects.alpha]
+enabled = true
+cwd = "/tmp/alpha"
+allow_agent_worktree_edit = true
+[[agents]]
+agent_id = "ada"
+runtime = "claude"
+enabled = true
+allowed_projects = ["alpha"]
+permission_profile = "worktree_edit"
+max_concurrent = 2
+daily_turn_cap = 20
+"#,
+    )
+    .expect("valid config");
+
+    let now = Timestamp::now();
+    // Pass 1: reclaims `orphan` back to Ready and hands it out (attempt 1 of 4).
+    assert_eq!(
+        run_queue_pass(server.store.as_ref(), Some(&cfg), now).await?,
+        1
+    );
+    assert_eq!(
+        server.store.get_item(&with_pr.id).await?.unwrap().status,
+        ItemStatus::InProgress
+    );
+    assert_eq!(
+        server.store.get_item(&parent.id).await?.unwrap().status,
+        ItemStatus::InProgress
+    );
+    let orphan_claimed = server.store.get_item(&orphan.id).await?.unwrap();
+    assert_eq!(orphan_claimed.status, ItemStatus::InProgress);
+    assert_eq!(orphan_claimed.assignee_id.as_deref(), Some("ada"));
+
+    // Drive attempts 1..=MAX_AUTO_DRIVE_FINISHED_ATTEMPTS where each turn succeeds and releases
+    // its claim without changing status (leaving `in_progress` + `assignee_id = None`), OR
+    // an operator explicitly sets status back to `Ready` after settle.
+    for attempt in 1..=MAX_AUTO_DRIVE_FINISHED_ATTEMPTS {
+        let shift_id = milestone_auto_drive_shift_id(&m.id);
+        let handouts = server
+            .store
+            .list_work_queue_handouts(Some("alpha"), Some(&shift_id))
+            .await?;
+        let open_h = handouts
+            .iter()
+            .find(|h| h.state == HandoutState::Open)
+            .context("expected open handout")?;
+
+        let scope = format!("item:{}", orphan.id);
+        let run = server
+            .store
+            .claim_dispatch(ClaimDispatch {
+                agent_id: "ada".to_string(),
+                project_slug: "alpha".to_string(),
+                scope_key: scope.clone(),
+                reply_channel: scope,
+                runtime: "mock".to_string(),
+                cwd: "/tmp/alpha".to_string(),
+                worktree_branch: None,
+                permission_profile: PermissionProfile::WorktreeEdit,
+                preassigned_session_id: None,
+                trigger_seq: open_h.message_seq,
+                trigger_source: MessageSource::System,
+                trigger_author_id: "bridge".to_string(),
+                trigger_author_role: Some(AgentRole::Agent),
+                coalesced_seqs: Vec::new(),
+                worker_id: "worker-1".to_string(),
+                force_rotate: false,
+                streams_events: false,
+            })
+            .await?;
+        server
+            .store
+            .release_item(ReleaseItem {
+                item_id: orphan.id.clone(),
+                agent_id: "ada".to_string(),
+                next_status: None, // leaves it `in_progress` with nobody assigned!
+                force: false,
+                actor: None,
+                claim_session: None,
+                stale_claim_session: None,
+            })
+            .await?;
+        server
+            .store
+            .complete_dispatch_run(CompleteDispatchRun {
+                run_id: run.run.context("dispatch run")?.id,
+                run_state: DispatchRunState::Succeeded,
+                session_state: SessionState::Idle,
+                session_id: None,
+                clear_session_id: false,
+                last_dispatched_seq: Some(open_h.message_seq),
+                human_triggered: false,
+                summary: None,
+                error: None,
+                expected_agent_id: None,
+                expected_worker_id: None,
+                worktree_branch: None,
+                usage: None,
+            })
+            .await?;
+
+        let handed = run_queue_pass(server.store.as_ref(), Some(&cfg), now).await?;
+        if attempt < MAX_AUTO_DRIVE_FINISHED_ATTEMPTS {
+            assert_eq!(
+                handed, 1,
+                "attempt {attempt} should reclaim and re-hand out"
+            );
+        } else {
+            assert_eq!(
+                handed, 0,
+                "attempt {attempt} reached MAX_AUTO_DRIVE_FINISHED_ATTEMPTS cap and must stop"
+            );
+            // Still reclaimed back to Ready so the board does not show stale In Progress.
+            let final_item = server.store.get_item(&orphan.id).await?.unwrap();
+            assert_eq!(final_item.status, ItemStatus::Ready);
+            assert!(final_item.assignee_id.is_none());
+        }
+    }
+
+    // Separate task: after a failed turn settles to Finished (not immediately re-handed out),
+    // explicitly moving it to Ready restarts it on the next pass.
+    let mut manual_in = new_item("alpha", "Manual reset task", ItemKind::Task);
+    manual_in.milestone_id = Some(m.id.clone());
+    let manual = server.store.create_item(manual_in).await?;
+    assert_eq!(
+        run_queue_pass(server.store.as_ref(), Some(&cfg), now).await?,
+        1
+    );
+    let h_manual = server
+        .store
+        .list_work_queue_handouts(Some("alpha"), Some(&milestone_auto_drive_shift_id(&m.id)))
+        .await?
+        .into_iter()
+        .find(|h| h.item_id == manual.id && h.state == HandoutState::Open)
+        .context("manual handout")?;
+    let run = server
+        .store
+        .claim_dispatch(ClaimDispatch {
+            agent_id: "ada".to_string(),
+            project_slug: "alpha".to_string(),
+            scope_key: format!("item:{}", manual.id),
+            reply_channel: format!("item:{}", manual.id),
+            runtime: "mock".to_string(),
+            cwd: "/tmp/alpha".to_string(),
+            worktree_branch: None,
+            permission_profile: PermissionProfile::WorktreeEdit,
+            preassigned_session_id: None,
+            trigger_seq: h_manual.message_seq,
+            trigger_source: MessageSource::System,
+            trigger_author_id: "bridge".to_string(),
+            trigger_author_role: Some(AgentRole::Agent),
+            coalesced_seqs: Vec::new(),
+            worker_id: "worker-1".to_string(),
+            force_rotate: false,
+            streams_events: false,
+        })
+        .await?;
+    server
+        .store
+        .complete_dispatch_run(CompleteDispatchRun {
+            run_id: run.run.context("manual run")?.id,
+            run_state: DispatchRunState::Failed,
+            session_state: SessionState::Idle,
+            session_id: None,
+            clear_session_id: false,
+            last_dispatched_seq: Some(h_manual.message_seq),
+            human_triggered: false,
+            summary: None,
+            error: Some("transient failure".to_string()),
+            expected_agent_id: None,
+            expected_worker_id: None,
+            worktree_branch: None,
+            usage: None,
+        })
+        .await?;
+    assert_eq!(
+        run_queue_pass(server.store.as_ref(), Some(&cfg), now).await?,
+        0,
+        "failed turn must not immediately spin-loop"
+    );
+    server
+        .store
+        .update_item(
+            &manual.id,
+            UpdateItem {
+                status: Some(ItemStatus::Ready),
+                ..UpdateItem::default()
+            },
+        )
+        .await?;
+    assert_eq!(
+        run_queue_pass(server.store.as_ref(), Some(&cfg), now).await?,
+        1,
+        "explicit reset to Ready must allow auto-drive to pick it up again"
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn milestone_human_check_needs_you_card_and_decision_actions() -> Result<()> {
+    let server = TestServer::spawn(AuthConfig::default(), vec![]).await?;
+    let (_, owner_tok) = server.mint_token("owner", AgentRole::Admin).await?;
+    seed_project(&server, "alpha", Some("acme/alpha")).await?;
+    register_agent(&server, "ada", "claude-sonnet-4").await?;
+
+    // Milestone 1: ONLY human-blocked root checks + downstream blocked tasks + backlog.
+    let m_human = server
+        .store
+        .create_milestone(CreateMilestone {
+            project_slug: "alpha".to_string(),
+            title: "Human Verification".to_string(),
+            description: String::new(),
+            status: Some(MilestoneStatus::Active),
+            target_date: None,
+            sort_order: Some(1),
+            auto_drive: true,
+            created_by: "owner".to_string(),
+        })
+        .await?;
+
+    let mut first_check_in = new_item("alpha", "Run manual call verification", ItemKind::Task);
+    first_check_in.external_id = Some("0b".to_string());
+    first_check_in.status = Some(ItemStatus::Blocked);
+    first_check_in.milestone_id = Some(m_human.id.clone());
+    let first_check = server.store.create_item(first_check_in).await?;
+
+    let mut second_check_in = new_item("alpha", "Verify audio on device", ItemKind::Task);
+    second_check_in.external_id = Some("1d".to_string());
+    second_check_in.status = Some(ItemStatus::Blocked);
+    second_check_in.milestone_id = Some(m_human.id.clone());
+    let _second_check = server.store.create_item(second_check_in).await?;
+
+    let mut downstream_in = new_item("alpha", "Ship follow-up after call test", ItemKind::Task);
+    downstream_in.status = Some(ItemStatus::Ready);
+    downstream_in.blocked_by = vec![first_check.id.clone()];
+    downstream_in.milestone_id = Some(m_human.id.clone());
+    server.store.create_item(downstream_in).await?;
+
+    let mut backlog_in = new_item("alpha", "Unprioritized follow-up", ItemKind::Task);
+    backlog_in.status = Some(ItemStatus::Backlog);
+    backlog_in.milestone_id = Some(m_human.id.clone());
+    server.store.create_item(backlog_in).await?;
+
+    // Milestone 2: has a Blocked item AND an unblocked Ready task -> must NOT raise a card.
+    let m_busy = server
+        .store
+        .create_milestone(CreateMilestone {
+            project_slug: "alpha".to_string(),
+            title: "Still Has Work".to_string(),
+            description: String::new(),
+            status: Some(MilestoneStatus::Active),
+            target_date: None,
+            sort_order: Some(2),
+            auto_drive: true,
+            created_by: "owner".to_string(),
+        })
+        .await?;
+    let mut busy_blocked = new_item("alpha", "Blocked check", ItemKind::Task);
+    busy_blocked.status = Some(ItemStatus::Blocked);
+    busy_blocked.milestone_id = Some(m_busy.id.clone());
+    server.store.create_item(busy_blocked).await?;
+    let mut busy_ready = new_item("alpha", "Ready automated task", ItemKind::Task);
+    busy_ready.status = Some(ItemStatus::Ready);
+    busy_ready.milestone_id = Some(m_busy.id.clone());
+    server.store.create_item(busy_ready).await?;
+
+    let cfg = DispatchConfig::from_toml_str(
+        r#"
+enabled = true
+[projects.alpha]
+enabled = true
+cwd = "/tmp/alpha"
+allow_agent_worktree_edit = true
+[[agents]]
+agent_id = "ada"
+runtime = "claude"
+enabled = true
+allowed_projects = ["alpha"]
+permission_profile = "worktree_edit"
+max_concurrent = 1
+daily_turn_cap = 10
+"#,
+    )
+    .expect("valid config");
+
+    let now = Timestamp::now();
+    // Pass 1 hands out `busy_ready` on m_busy and raises ONE Needs You card for m_human.
+    assert_eq!(
+        run_queue_pass(server.store.as_ref(), Some(&cfg), now).await?,
+        1
+    );
+
+    let cards = server
+        .store
+        .list_approvals_with_kind(
+            ApprovalFilter {
+                project_slug: Some("alpha".to_string()),
+                ..ApprovalFilter::default()
+            },
+            Some(ApprovalKind::Decision),
+        )
+        .await?;
+    assert_eq!(cards.len(), 1);
+    let card = &cards[0];
+    assert_eq!(card.action_kind, MILESTONE_HUMAN_CHECK_ACTION_KIND);
+    assert_eq!(card.target, format!("milestone:{}", m_human.id));
+    assert_eq!(card.state, ApprovalState::Pending);
+    assert!(card.details.contains("0b"));
+    assert!(card.details.contains("1d"));
+    assert!(card.details.contains("1 downstream task sits behind"));
+
+    // Pass 2 must NOT create a duplicate card while pending.
+    assert_eq!(
+        run_queue_pass(server.store.as_ref(), Some(&cfg), now).await?,
+        0
+    );
+    let cards_after = server
+        .store
+        .list_approvals_with_kind(
+            ApprovalFilter {
+                project_slug: Some("alpha".to_string()),
+                ..ApprovalFilter::default()
+            },
+            Some(ApprovalKind::Decision),
+        )
+        .await?;
+    assert_eq!(cards_after.len(), 1);
+
+    // Choosing "Checked — resume auto-drive" keeps auto_drive=true and does NOT re-spam for the
+    // exact same checkpoint.
+    let client = reqwest::Client::new();
+    client
+        .post(format!(
+            "{}/api/approvals/{}/decide",
+            server.base_url, card.id
+        ))
+        .bearer_auth(&owner_tok)
+        .json(&json!({ "decision": MILESTONE_HUMAN_CHECK_RESUME_OPTION }))
+        .send()
+        .await?
+        .error_for_status()?;
+    assert!(
+        server
+            .store
+            .get_milestone(&m_human.id)
+            .await?
+            .context("m_human")?
+            .auto_drive
+    );
+    assert_eq!(
+        run_queue_pass(server.store.as_ref(), Some(&cfg), now).await?,
+        0
+    );
+    let cards_after_resume = server
+        .store
+        .list_approvals_with_kind(
+            ApprovalFilter {
+                project_slug: Some("alpha".to_string()),
+                ..ApprovalFilter::default()
+            },
+            Some(ApprovalKind::Decision),
+        )
+        .await?;
+    assert_eq!(cards_after_resume.len(), 1);
+
+    // Updating one of the blocked items changes the checkpoint -> raises a fresh card.
+    tokio::time::sleep(Duration::from_millis(5)).await;
+    server
+        .store
+        .update_item(
+            &first_check.id,
+            UpdateItem {
+                description: Some("Still waiting on second device test".to_string()),
+                ..UpdateItem::default()
+            },
+        )
+        .await?;
+    assert_eq!(
+        run_queue_pass(server.store.as_ref(), Some(&cfg), now).await?,
+        0
+    );
+    let cards_fresh = server
+        .store
+        .list_approvals_with_kind(
+            ApprovalFilter {
+                project_slug: Some("alpha".to_string()),
+                state: Some(ApprovalState::Pending),
+                ..ApprovalFilter::default()
+            },
+            Some(ApprovalKind::Decision),
+        )
+        .await?;
+    assert_eq!(cards_fresh.len(), 1);
+    let fresh_card_id = cards_fresh[0].id.clone();
+
+    // Choosing "Pause auto-drive" disables auto_drive on m_human!
+    client
+        .post(format!(
+            "{}/api/approvals/{}/decide",
+            server.base_url, fresh_card_id
+        ))
+        .bearer_auth(&owner_tok)
+        .json(&json!({ "decision": MILESTONE_HUMAN_CHECK_PAUSE_OPTION }))
+        .send()
+        .await?
+        .error_for_status()?;
+    assert!(
+        !server
+            .store
+            .get_milestone(&m_human.id)
+            .await?
+            .context("m_human")?
+            .auto_drive
+    );
+
+    // Re-enabling auto_drive later while still blocked surfaces a fresh reminder card cleanly.
+    server
+        .store
+        .update_milestone(
+            &m_human.id,
+            UpdateMilestone {
+                auto_drive: Some(true),
+                ..Default::default()
+            },
+        )
+        .await?;
+    assert_eq!(
+        run_queue_pass(server.store.as_ref(), Some(&cfg), now).await?,
+        0
+    );
+    let cards_reenabled = server
+        .store
+        .list_approvals_with_kind(
+            ApprovalFilter {
+                project_slug: Some("alpha".to_string()),
+                state: Some(ApprovalState::Pending),
+                ..ApprovalFilter::default()
+            },
+            Some(ApprovalKind::Decision),
+        )
+        .await?;
+    assert_eq!(cards_reenabled.len(), 1);
+    Ok(())
+}
+
+#[tokio::test]
+async fn pausing_exhausted_auto_drive_milestone_never_starves_general_budget_and_zero_is_unlimited()
+-> Result<()> {
+    let server = TestServer::spawn(AuthConfig::default(), vec![]).await?;
+    seed_project(&server, "alpha", Some("acme/alpha")).await?;
+    register_agent(&server, "ada", "claude-sonnet-4").await?;
+
+    let m_auto = server
+        .store
+        .create_milestone(CreateMilestone {
+            project_slug: "alpha".to_string(),
+            title: "Busy Auto-Drive".to_string(),
+            description: String::new(),
+            status: Some(MilestoneStatus::Active),
+            target_date: None,
+            sort_order: Some(1),
+            auto_drive: true,
+            created_by: "owner".to_string(),
+        })
+        .await?;
+
+    // Exhaust all 12 nudges inside `m_auto`'s dedicated budget.
+    for idx in 0..MAX_DAILY_STALL_WAKEUPS_PER_PROJECT {
+        let mut item_in = new_item("alpha", &format!("Auto task {idx}"), ItemKind::Task);
+        item_in.milestone_id = Some(m_auto.id.clone());
+        let item = server.store.create_item(item_in).await?;
+        server
+            .store
+            .claim_item(ClaimItem {
+                item_id: item.id,
+                agent_id: "ada".to_string(),
+                lease_secs: Some(0),
+                note: None,
+                force: false,
+                claim_scope: None,
+                claim_session: None,
+                stale_claim_session: None,
+                actor: None,
+            })
+            .await?;
+    }
+
+    let now = Timestamp::now();
+    let t_pass = now.checked_add(10.minutes())?;
+    assert_eq!(
+        run_stall_watchdog_pass(server.store.as_ref(), t_pass).await?,
+        MAX_DAILY_STALL_WAKEUPS_PER_PROJECT
+    );
+
+    // Pause `m_auto` (dropping it out of active auto-drive milestones) and start a general shift.
+    server
+        .store
+        .update_milestone(
+            &m_auto.id,
+            UpdateMilestone {
+                auto_drive: Some(false),
+                ..Default::default()
+            },
+        )
+        .await?;
+    server
+        .store
+        .start_work_queue_shift(
+            "alpha",
+            &bridge_core::format_timestamp(now.checked_add(4.hours())?),
+            "owner",
+        )
+        .await?;
+
+    // Create 14 general expired-lease tasks: the first 12 MUST still fire (m_auto's historical
+    // nudges stayed attributed to `Budget: milestone:<m_auto>`, not general!), while 13-14 wait
+    // until `daily_stall_wakeup_cap = 0` (unlimited) is configured.
+    for idx in 0..(MAX_DAILY_STALL_WAKEUPS_PER_PROJECT + 2) {
+        let item = server
+            .store
+            .create_item(new_item("alpha", &format!("General {idx}"), ItemKind::Task))
+            .await?;
+        server
+            .store
+            .claim_item(ClaimItem {
+                item_id: item.id,
+                agent_id: "ada".to_string(),
+                lease_secs: Some(0),
+                note: None,
+                force: false,
+                claim_scope: None,
+                claim_session: None,
+                stale_claim_session: None,
+                actor: None,
+            })
+            .await?;
+    }
+
+    assert_eq!(
+        run_stall_watchdog_pass(server.store.as_ref(), t_pass).await?,
+        MAX_DAILY_STALL_WAKEUPS_PER_PROJECT,
+        "historical paused auto-drive nudges must not charge the general daily budget"
+    );
+
+    // Setting daily_stall_wakeup_cap = 0 removes the daily cap so remaining general items fire.
+    server
+        .store
+        .patch_project_dispatch_settings(
+            "alpha",
+            ProjectDispatchSettingsPatch {
+                daily_stall_wakeup_cap: Some(Some(0)),
+                ..Default::default()
+            },
+            "owner",
+        )
+        .await?;
+    assert_eq!(
+        run_stall_watchdog_pass(server.store.as_ref(), t_pass).await?,
+        2,
+        "cap=0 must mean unlimited daily stall nudges"
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn awaiting_review_skips_already_approved_human_pr_and_member_reviewers() -> Result<()> {
+    let server = TestServer::spawn(AuthConfig::default(), vec![]).await?;
+    seed_project(&server, "alpha", Some("acme/alpha")).await?;
+    register_agent(&server, "ada", "claude-sonnet-4").await?;
+
+    // Human-authored PR (unknown author family) already approved by Bridge agent `ada`.
+    let mut human_pr_in = new_item("alpha", "Human PR already approved", ItemKind::Pr);
+    human_pr_in.status = Some(ItemStatus::InReview);
+    human_pr_in.author_id = "human-author".to_string();
+    human_pr_in.author_model = None;
+    human_pr_in.pr_number = Some(401);
+    human_pr_in.head_sha = Some(SHA_A.to_string());
+    human_pr_in.checks_status = Some("passing".to_string());
+    let human_pr = server.store.create_item(human_pr_in).await?;
+    server
+        .store
+        .submit_review(SubmitReview {
+            item_id: human_pr.id.clone(),
+            reviewer_id: "ada".to_string(),
+            reviewer_model: Some("claude-sonnet-4".to_string()),
+            head_sha: SHA_A.to_string(),
+            verdict: ReviewVerdict::Approved,
+            summary: "LGTM".to_string(),
+            findings: vec![],
+            github_comment_url: None,
+            from_github_sync: false,
+        })
+        .await?;
+
+    // Register a MEMBER-owned Gemini agent — must never be picked as opposite reviewer for `ada`'s PR.
+    let invite = server
+        .store
+        .create_invite(CreateInvite {
+            project_slug: "alpha".to_string(),
+            role: MemberRole::Contributor,
+            created_by: "owner".to_string(),
+            expires_in_secs: None,
+        })
+        .await?;
+    let redeemed = server
+        .store
+        .redeem_invite(RedeemInvite {
+            code: invite.code,
+            handle: "member-gemi".to_string(),
+            display_name: Some("Member Gemi".to_string()),
+        })
+        .await?;
+    let _ = redeemed;
+    register_agent(&server, "member-gemi", "gemini-3-pro").await?;
+
+    let mut ada_pr_in = new_item("alpha", "Ada PR with only member opposite", ItemKind::Pr);
+    ada_pr_in.status = Some(ItemStatus::InReview);
+    ada_pr_in.author_id = "ada".to_string();
+    ada_pr_in.author_model = Some("claude-sonnet-4".to_string());
+    ada_pr_in.pr_number = Some(402);
+    ada_pr_in.head_sha = Some(SHA_B.to_string());
+    ada_pr_in.checks_status = Some("passing".to_string());
+    let ada_pr = server.store.create_item(ada_pr_in).await?;
+
+    let stalled = detect_stalled_items(
+        server.store.as_ref(),
+        Some("alpha"),
+        Timestamp::now().checked_add(45.minutes())?,
+    )
+    .await?;
+    assert!(
+        !stalled
+            .iter()
+            .any(|s| s.item_id == human_pr.id && s.kind == StallKind::AwaitingReview),
+        "already-approved human PR must not loop in AwaitingReview: {stalled:?}"
+    );
+    assert!(
+        !stalled
+            .iter()
+            .any(|s| s.item_id == ada_pr.id && s.kind == StallKind::AwaitingReview),
+        "member-owned agent must not be picked as opposite reviewer: {stalled:?}"
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn clean_release_to_ready_and_pre_settle_reset_rehandout_in_autodrive_not_human_shift()
+-> Result<()> {
+    let server = TestServer::spawn(AuthConfig::default(), vec![]).await?;
+    seed_project(&server, "alpha", Some("acme/alpha")).await?;
+    register_agent(&server, "ada", "claude-sonnet-4").await?;
+    register_agent(&server, "bo", "claude-sonnet-4").await?;
+    let cfg = dispatch_config_for_alpha(true);
+
+    let m = server
+        .store
+        .create_milestone(CreateMilestone {
+            project_slug: "alpha".to_string(),
+            title: "Clean Release Auto-Drive".to_string(),
+            description: String::new(),
+            status: Some(MilestoneStatus::Active),
+            target_date: None,
+            sort_order: Some(1),
+            auto_drive: true,
+            created_by: "owner".to_string(),
+        })
+        .await?;
+
+    // (a) Agent cleanly releases to Ready during its turn, turn succeeds -> settle preserves
+    //     re-handout eligibility and hands it out on the very next pass (preferring the other agent).
+    let mut t1_in = new_item("alpha", "Clean release task", ItemKind::Task);
+    t1_in.milestone_id = Some(m.id.clone());
+    let t1 = server.store.create_item(t1_in).await?;
+
+    let now = Timestamp::now();
+    assert_eq!(
+        run_queue_pass(server.store.as_ref(), Some(&cfg), now).await?,
+        1
+    );
+    let shift_id = milestone_auto_drive_shift_id(&m.id);
+    let h1 = server
+        .store
+        .list_work_queue_handouts(Some("alpha"), Some(&shift_id))
+        .await?
+        .into_iter()
+        .find(|h| h.item_id == t1.id && h.state == HandoutState::Open)
+        .context("h1")?;
+    let run = server
+        .store
+        .claim_dispatch(ClaimDispatch {
+            agent_id: h1.agent_id.clone(),
+            project_slug: "alpha".to_string(),
+            scope_key: format!("item:{}", t1.id),
+            reply_channel: format!("item:{}", t1.id),
+            runtime: "mock".to_string(),
+            cwd: "/tmp/alpha".to_string(),
+            worktree_branch: None,
+            permission_profile: PermissionProfile::WorktreeEdit,
+            preassigned_session_id: None,
+            trigger_seq: h1.message_seq,
+            trigger_source: MessageSource::System,
+            trigger_author_id: "bridge".to_string(),
+            trigger_author_role: Some(AgentRole::Agent),
+            coalesced_seqs: Vec::new(),
+            worker_id: "worker-1".to_string(),
+            force_rotate: false,
+            streams_events: false,
+        })
+        .await?;
+    server
+        .store
+        .release_item(ReleaseItem {
+            item_id: t1.id.clone(),
+            agent_id: h1.agent_id.clone(),
+            next_status: Some(ItemStatus::Ready),
+            force: false,
+            actor: None,
+            claim_session: None,
+            stale_claim_session: None,
+        })
+        .await?;
+    server
+        .store
+        .complete_dispatch_run(CompleteDispatchRun {
+            run_id: run.run.context("run")?.id,
+            run_state: DispatchRunState::Succeeded,
+            session_state: SessionState::Idle,
+            session_id: None,
+            clear_session_id: false,
+            last_dispatched_seq: Some(h1.message_seq),
+            human_triggered: false,
+            summary: None,
+            error: None,
+            expected_agent_id: None,
+            expected_worker_id: None,
+            worktree_branch: None,
+            usage: None,
+        })
+        .await?;
+
+    assert_eq!(
+        run_queue_pass(server.store.as_ref(), Some(&cfg), now).await?,
+        1,
+        "cleanly released Ready task in auto-drive must be re-handed out"
+    );
+    let handouts_after = server
+        .store
+        .list_work_queue_handouts(Some("alpha"), Some(&shift_id))
+        .await?;
+    assert_eq!(handouts_after.len(), 2);
+    assert_eq!(handouts_after[0].state, HandoutState::Finished);
+    assert_eq!(handouts_after[1].state, HandoutState::Open);
+    assert_ne!(handouts_after[1].agent_id, h1.agent_id);
+
+    // (b) Pre-settle release + reset to Ready while handout is still Open (no run started yet):
+    //     settle closes stale handout as Finished and immediately re-hands out on same pass.
+    server
+        .store
+        .release_item(ReleaseItem {
+            item_id: t1.id.clone(),
+            agent_id: handouts_after[1].agent_id.clone(),
+            next_status: Some(ItemStatus::Ready),
+            force: false,
+            actor: None,
+            claim_session: None,
+            stale_claim_session: None,
+        })
+        .await?;
+    assert_eq!(
+        run_queue_pass(server.store.as_ref(), Some(&cfg), now).await?,
+        1,
+        "pre-settle reset to Ready must not be stranded by settle closing the old handout"
+    );
+
+    // (c) Regular human project shift still keeps `finished > 0` blocked even after update_item(Ready).
+    server
+        .store
+        .update_milestone(
+            &m.id,
+            UpdateMilestone {
+                auto_drive: Some(false),
+                ..Default::default()
+            },
+        )
+        .await?;
+    let shift = server
+        .store
+        .start_work_queue_shift(
+            "alpha",
+            &bridge_core::format_timestamp(now.checked_add(4.hours())?),
+            "owner",
+        )
+        .await?;
+    let human_task = server
+        .store
+        .create_item(new_item("alpha", "Human shift task", ItemKind::Task))
+        .await?;
+    // Complete prior open handout on t1 so workers have capacity.
+    for h in server
+        .store
+        .list_work_queue_handouts(Some("alpha"), None)
+        .await?
+    {
+        if h.state == HandoutState::Open {
+            server
+                .store
+                .close_work_queue_handout(bridge_core::CloseHandout {
+                    id: h.id,
+                    state: HandoutState::Finished,
+                    note: None,
+                    release: false,
+                })
+                .await?;
+        }
+    }
+    assert_eq!(
+        run_queue_pass(server.store.as_ref(), Some(&cfg), now).await?,
+        1
+    );
+    let h_human = server
+        .store
+        .list_work_queue_handouts(Some("alpha"), Some(&shift.id))
+        .await?
+        .into_iter()
+        .find(|h| h.item_id == human_task.id)
+        .context("human shift handout")?;
+    server
+        .store
+        .close_work_queue_handout(bridge_core::CloseHandout {
+            id: h_human.id,
+            state: HandoutState::Finished,
+            note: None,
+            release: true,
+        })
+        .await?;
+    server
+        .store
+        .update_item(
+            &human_task.id,
+            UpdateItem {
+                status: Some(ItemStatus::Ready),
+                ..UpdateItem::default()
+            },
+        )
+        .await?;
+    assert_eq!(
+        run_queue_pass(server.store.as_ref(), Some(&cfg), now).await?,
+        0,
+        "regular human shift must still never re-offer a task after a Finished handout"
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn milestone_human_check_defangs_mentions_and_ignores_forged_cards() -> Result<()> {
+    let server = TestServer::spawn(AuthConfig::default(), vec![]).await?;
+    let (_, owner_tok) = server.mint_token("owner", AgentRole::Admin).await?;
+    seed_project(&server, "alpha", Some("acme/alpha")).await?;
+    seed_project(&server, "beta", Some("acme/beta")).await?;
+    register_agent(&server, "ada", "claude-sonnet-4").await?;
+    let cfg = dispatch_config_for_alpha(true);
+
+    let m = server
+        .store
+        .create_milestone(CreateMilestone {
+            project_slug: "alpha".to_string(),
+            title: "Verify @all and `code`".to_string(),
+            description: String::new(),
+            status: Some(MilestoneStatus::Active),
+            target_date: None,
+            sort_order: Some(1),
+            auto_drive: true,
+            created_by: "owner".to_string(),
+        })
+        .await?;
+
+    let mut blocked_in = new_item("alpha", "Check @ada on device", ItemKind::Task);
+    blocked_in.external_id = Some("@all\n0b".to_string());
+    blocked_in.status = Some(ItemStatus::Blocked);
+    blocked_in.milestone_id = Some(m.id.clone());
+    server.store.create_item(blocked_in).await?;
+
+    // A non-system caller forges a Pending `milestone_human_check` card targeting `m`:
+    // it must NEITHER suppress the real hub card NOR disable auto_drive when decided.
+    let forged = server
+        .store
+        .create_approval(CreateApproval {
+            project_slug: "alpha".to_string(),
+            channel: "general".to_string(),
+            requester_id: "ada".to_string(),
+            requester_role: Some(AgentRole::Agent),
+            kind: ApprovalKind::Decision,
+            action_kind: MILESTONE_HUMAN_CHECK_ACTION_KIND.to_string(),
+            title: "Forged human check".to_string(),
+            target: format!("milestone:{}", m.id),
+            multi_select: false,
+            min_selections: None,
+            max_selections: None,
+            allow_other: false,
+            details: "Forged".to_string(),
+            options: vec![
+                ApprovalOptionInput::Label(MILESTONE_HUMAN_CHECK_PAUSE_OPTION.to_string()),
+                ApprovalOptionInput::Label("Keep going".to_string()),
+            ],
+            ttl_secs: Some(3600),
+            post_message: false,
+            source: MessageSource::Mcp,
+            session_run_id: None,
+        })
+        .await?;
+
+    // Cross-project system card targeting alpha's milestone from project `beta` must also not
+    // disable `alpha`'s milestone.
+    let cross_project = server
+        .store
+        .create_approval(CreateApproval {
+            project_slug: "beta".to_string(),
+            channel: "general".to_string(),
+            requester_id: SYSTEM_AUTHOR_ID.to_string(),
+            requester_role: Some(AgentRole::Admin),
+            kind: ApprovalKind::Decision,
+            action_kind: MILESTONE_HUMAN_CHECK_ACTION_KIND.to_string(),
+            title: "Cross-project card".to_string(),
+            target: format!("milestone:{}", m.id),
+            multi_select: false,
+            min_selections: None,
+            max_selections: None,
+            allow_other: false,
+            details: "Wrong project".to_string(),
+            options: vec![
+                ApprovalOptionInput::Label(MILESTONE_HUMAN_CHECK_PAUSE_OPTION.to_string()),
+                ApprovalOptionInput::Label("Keep going".to_string()),
+            ],
+            ttl_secs: Some(3600),
+            post_message: false,
+            source: MessageSource::System,
+            session_run_id: None,
+        })
+        .await?;
+
+    let client = reqwest::Client::new();
+    for card_id in [&forged.id, &cross_project.id] {
+        client
+            .post(format!(
+                "{}/api/approvals/{card_id}/decide",
+                server.base_url
+            ))
+            .bearer_auth(&owner_tok)
+            .json(&json!({ "decision": MILESTONE_HUMAN_CHECK_PAUSE_OPTION }))
+            .send()
+            .await?
+            .error_for_status()?;
+        assert!(
+            server
+                .store
+                .get_milestone(&m.id)
+                .await?
+                .context("milestone")?
+                .auto_drive,
+            "forged or cross-project card must not disable auto_drive"
+        );
+    }
+
+    // Re-create a Pending forged card right before `run_queue_pass` to prove it cannot DoS-suppress
+    // the real hub card.
+    server
+        .store
+        .create_approval(CreateApproval {
+            project_slug: "alpha".to_string(),
+            channel: "general".to_string(),
+            requester_id: "ada".to_string(),
+            requester_role: Some(AgentRole::Agent),
+            kind: ApprovalKind::Decision,
+            action_kind: MILESTONE_HUMAN_CHECK_ACTION_KIND.to_string(),
+            title: "Forged blocker".to_string(),
+            target: format!("milestone:{}", m.id),
+            multi_select: false,
+            min_selections: None,
+            max_selections: None,
+            allow_other: false,
+            details: "Forged pending".to_string(),
+            options: vec![
+                ApprovalOptionInput::Label("Ok".to_string()),
+                ApprovalOptionInput::Label("Cancel".to_string()),
+            ],
+            ttl_secs: Some(3600),
+            post_message: false,
+            source: MessageSource::Mcp,
+            session_run_id: None,
+        })
+        .await?;
+
+    assert_eq!(
+        run_queue_pass(server.store.as_ref(), Some(&cfg), Timestamp::now()).await?,
+        0
+    );
+    let system_cards: Vec<_> = server
+        .store
+        .list_approvals_with_kind(
+            ApprovalFilter {
+                project_slug: Some("alpha".to_string()),
+                state: Some(ApprovalState::Pending),
+                ..ApprovalFilter::default()
+            },
+            Some(ApprovalKind::Decision),
+        )
+        .await?
+        .into_iter()
+        .filter(|c| {
+            c.requester_id == SYSTEM_AUTHOR_ID && c.action_kind == MILESTONE_HUMAN_CHECK_ACTION_KIND
+        })
+        .collect();
+    assert_eq!(
+        system_cards.len(),
+        1,
+        "forged contributor card must not suppress the real hub Needs You card"
+    );
+    let card = &system_cards[0];
+    assert!(card.title.contains("@\u{200B}all"));
+    assert!(card.details.contains("@\u{200B}ada"));
+    assert!(card.details.contains("@\u{200B}all 0b"));
+
+    // Verify the posted system message extracted ZERO mentions (no @all / @ada injection!).
+    let msgs = server
+        .store
+        .read_messages(ReadMessagesFilter {
+            project_slug: Some("alpha".to_string()),
+            channel: Some(card.channel.clone()),
+            ..ReadMessagesFilter::default()
+        })
+        .await?;
+    let card_msg = msgs
+        .iter()
+        .find(|msg| Some(msg.seq) == card.message_seq)
+        .context("posted approval message")?;
+    assert_eq!(
+        card_msg.mentions,
+        Vec::<String>::new(),
+        "untrusted @mentions in title/external_id must be defanged before posting"
     );
     Ok(())
 }

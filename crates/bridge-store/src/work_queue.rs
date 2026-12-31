@@ -7,11 +7,13 @@ use std::collections::BTreeSet;
 
 use bridge_core::{
     AgentRole, BridgeError, BridgeResult, CloseHandout, HandOutTask, HandoutState, ItemKind,
-    ItemStatus, MessageSource, MilestoneStatus, Origin, PostMessage, SYSTEM_AUTHOR_ID,
-    WORK_QUEUE_EXTERNAL_REF_PREFIX, WorkItem, WorkQueueAgentOptIn, WorkQueueHandout,
-    WorkQueueShift, format_timestamp, is_expired, milestone_auto_drive_shift_id, now_rfc3339,
-    now_utc, rfc3339_after_secs_from,
+    ItemStatus, MAX_AUTO_DRIVE_FINISHED_ATTEMPTS, MAX_WORK_QUEUE_RETURNS,
+    MILESTONE_AUTO_DRIVE_SHIFT_PREFIX, MessageSource, MilestoneStatus, Origin, PostMessage,
+    SYSTEM_AUTHOR_ID, WORK_QUEUE_EXTERNAL_REF_PREFIX, WorkItem, WorkQueueAgentOptIn,
+    WorkQueueHandout, WorkQueueShift, format_timestamp, is_expired, milestone_auto_drive_shift_id,
+    now_rfc3339, now_utc, parse_timestamp, rfc3339_after_secs_from,
 };
+use jiff::SignedDuration;
 use rusqlite::{Connection, OptionalExtension, Row, TransactionBehavior, params};
 use uuid::Uuid;
 
@@ -24,9 +26,6 @@ use crate::items::fetch_item_by_id;
 use crate::messages::{PostedMessageOutcome, insert_message_in_tx};
 use crate::origin::{encode as encode_origin, member_of};
 use crate::wakeups::{all_blockers_resolved, defang_mentions, resolves_blockers};
-
-/// A task whose turn never happened is offered again this many times in a shift.
-const MAX_RETURNS: i64 = 2;
 
 const HANDOUT_COLUMNS: &str = "
     id, shift_id, item_id, agent_id, project_slug, message_seq, state, note, created_at, closed_at
@@ -406,16 +405,164 @@ fn is_synced_project(conn: &Connection, project_slug: &str) -> BridgeResult<bool
     .map_err(|err| map_sqlite_err("check task sync setting", &err))
 }
 
+/// Returns `base_now`, or `max(closed_at) + 1ms` when a closed handout for `item_id` was recorded
+/// at or after `base_now`, so explicit resets or reclamations to `ready` are deterministically
+/// newer than prior closed handouts even within the same millisecond.
+pub(crate) fn bump_past_closed_handouts(
+    conn: &Connection,
+    item_id: &str,
+    base_now: String,
+) -> BridgeResult<String> {
+    let max_closed: Option<String> = conn
+        .query_row(
+            "SELECT MAX(closed_at) FROM work_queue_handouts
+             WHERE item_id = ?1 AND closed_at IS NOT NULL",
+            params![item_id],
+            |row| row.get(0),
+        )
+        .map_err(|err| map_sqlite_err("query max handout closed_at", &err))?;
+    let Some(max_closed) = max_closed else {
+        return Ok(base_now);
+    };
+    if base_now.as_str() > max_closed.as_str() {
+        return Ok(base_now);
+    }
+    let bumped = parse_timestamp(&max_closed)?
+        .checked_add(SignedDuration::from_millis(1))
+        .map_err(|err| BridgeError::InvalidInput(format!("timestamp overflow: {err}")))?;
+    Ok(format_timestamp(bumped))
+}
+
 /// Whether the shift has already offered this task as often as it may.
-fn already_offered(conn: &Connection, shift_id: &str, item_id: &str) -> BridgeResult<bool> {
-    conn.query_row(
-        "SELECT COUNT(*) FILTER (WHERE state != 'returned') > 0
-             OR COUNT(*) FILTER (WHERE state = 'returned') > ?3
-         FROM work_queue_handouts WHERE shift_id = ?1 AND item_id = ?2",
-        params![shift_id, item_id, MAX_RETURNS],
-        |row| row.get(0),
-    )
-    .map_err(|err| map_sqlite_err("count work_queue_handouts", &err))
+fn already_offered(conn: &Connection, shift_id: &str, item: &WorkItem) -> BridgeResult<bool> {
+    let (open_count, returned_count, finished_count, latest_finished_closed_at): (
+        i64,
+        i64,
+        i64,
+        Option<String>,
+    ) = conn
+        .query_row(
+            "SELECT
+                 COUNT(*) FILTER (WHERE state = 'open'),
+                 COUNT(*) FILTER (WHERE state = 'returned'),
+                 COUNT(*) FILTER (WHERE state = 'finished'),
+                 MAX(CASE WHEN state = 'finished' THEN closed_at END)
+             FROM work_queue_handouts WHERE shift_id = ?1 AND item_id = ?2",
+            params![shift_id, item.id],
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
+        )
+        .map_err(|err| map_sqlite_err("count work_queue_handouts", &err))?;
+    if open_count > 0 || returned_count > MAX_WORK_QUEUE_RETURNS {
+        return Ok(true);
+    }
+    if finished_count == 0 {
+        return Ok(false);
+    }
+    if !shift_id.starts_with(MILESTONE_AUTO_DRIVE_SHIFT_PREFIX) {
+        return Ok(true);
+    }
+    if finished_count >= MAX_AUTO_DRIVE_FINISHED_ATTEMPTS {
+        return Ok(true);
+    }
+    Ok(latest_finished_closed_at
+        .as_deref()
+        .is_none_or(|closed_at| item.updated_at.as_str() <= closed_at))
+}
+
+/// Moves stale unassigned `in_progress` tasks/bugs (no assignee, no PR, no open handout, no linked
+/// PR refs, no open subtasks, and no active dispatch run) back to `ready` so the queue can pick
+/// them up again.
+pub(crate) fn reclaim_unassigned_in_progress_tasks(
+    conn: &mut Connection,
+    project_slug: &str,
+    milestone_ids: Option<&BTreeSet<String>>,
+    active_scopes: &BTreeSet<String>,
+) -> BridgeResult<Vec<WorkItem>> {
+    let project_slug = normalize_project_slug(project_slug)?;
+    let base_now = now_rfc3339();
+    let tx = conn
+        .transaction_with_behavior(TransactionBehavior::Immediate)
+        .map_err(|err| map_sqlite_err("begin reclaim_unassigned_in_progress tx", &err))?;
+
+    let candidates: Vec<(String, Option<String>)> = {
+        let mut stmt = tx
+            .prepare(
+                "SELECT id, milestone_id
+                 FROM work_items
+                 WHERE LOWER(project_slug) = LOWER(?1)
+                   AND status = 'in_progress'
+                   AND (assignee_id IS NULL OR TRIM(assignee_id) = '')
+                   AND archived_at IS NULL
+                   AND external_readonly = 0
+                   AND pr_number IS NULL
+                   AND kind IN ('task', 'bug')
+                   AND NOT EXISTS (
+                       SELECT 1 FROM work_queue_handouts
+                       WHERE item_id = work_items.id AND state = 'open'
+                   )
+                   AND NOT EXISTS (
+                       SELECT 1 FROM pr_task_refs
+                       WHERE item_id = work_items.id
+                   )
+                   AND NOT EXISTS (
+                       SELECT 1 FROM work_items sub
+                       WHERE sub.parent_id = work_items.id
+                         AND sub.status NOT IN ('merged', 'closed')
+                   )
+                   AND NOT EXISTS (
+                       SELECT 1 FROM dispatch_runs dr
+                       WHERE LOWER(dr.project_slug) = LOWER(work_items.project_slug)
+                         AND dr.scope_key = 'item:' || work_items.id
+                         AND dr.state IN ('queued', 'claimed', 'running')
+                   )
+                 ORDER BY updated_at ASC, id ASC",
+            )
+            .map_err(|err| map_sqlite_err("prepare reclaim_unassigned_in_progress", &err))?;
+        stmt.query_map(params![project_slug], |row| Ok((row.get(0)?, row.get(1)?)))
+            .and_then(Iterator::collect)
+            .map_err(|err| map_sqlite_err("query reclaim_unassigned_in_progress", &err))?
+    };
+
+    let mut reclaimed = Vec::new();
+    for (item_id, milestone_id) in candidates {
+        if let Some(allowed) = milestone_ids
+            && !milestone_id
+                .as_deref()
+                .is_some_and(|mid| allowed.contains(mid))
+        {
+            continue;
+        }
+        if active_scopes.contains(&format!("item:{item_id}")) {
+            continue;
+        }
+        let next_updated_at = bump_past_closed_handouts(&tx, &item_id, base_now.clone())?;
+        let changed = tx
+            .execute(
+                "UPDATE work_items
+                 SET status = 'ready',
+                     assignee_id = NULL,
+                     claimed_at = NULL,
+                     lease_expires_at = NULL,
+                     lease_note = NULL,
+                     claim_scope = NULL,
+                     claim_session = NULL,
+                     updated_at = ?1
+                 WHERE id = ?2
+                   AND status = 'in_progress'
+                   AND (assignee_id IS NULL OR TRIM(assignee_id) = '')",
+                params![next_updated_at, item_id],
+            )
+            .map_err(|err| map_sqlite_err("reclaim unassigned in_progress work item", &err))?;
+        if changed > 0
+            && let Some(updated) = fetch_item_by_id(&tx, &item_id)?
+        {
+            reclaimed.push(updated);
+        }
+    }
+
+    tx.commit()
+        .map_err(|err| map_sqlite_err("commit reclaim_unassigned_in_progress tx", &err))?;
+    Ok(reclaimed)
 }
 
 fn handout_body(agent: &str, item: &WorkItem, stop_at: &str) -> String {
@@ -698,7 +845,7 @@ pub(crate) fn hand_out(
     if get_dispatch_control(&tx)?.paused || !is_agent_opted_in(&tx, &item.project_slug, &agent)? {
         return Ok(None);
     }
-    if !is_free_to_take(&tx, &item)? || already_offered(&tx, source.shift_id(), &item.id)? {
+    if !is_free_to_take(&tx, &item)? || already_offered(&tx, source.shift_id(), &item)? {
         return Ok(None);
     }
 
@@ -731,42 +878,69 @@ pub(crate) fn close_handout(
     conn: &mut Connection,
     input: &CloseHandout,
 ) -> BridgeResult<Option<WorkItem>> {
-    let now = format_timestamp(now_utc());
+    let now_ts = now_utc();
+    let now = format_timestamp(now_ts);
     let tx = conn
         .transaction_with_behavior(TransactionBehavior::Immediate)
         .map_err(|err| map_sqlite_err("begin close_work_queue_handout tx", &err))?;
-    let held: Option<(String, String)> = tx
+    let held: Option<(String, String, String)> = tx
         .query_row(
             "UPDATE work_queue_handouts SET state = ?1, note = ?2, closed_at = ?3
              WHERE id = ?4 AND state = 'open'
-             RETURNING item_id, agent_id",
+             RETURNING shift_id, item_id, agent_id",
             params![input.state.as_str(), input.note, now, input.id],
-            |row| Ok((row.get(0)?, row.get(1)?)),
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
         )
         .optional()
         .map_err(|err| map_sqlite_err("close work_queue_handout", &err))?;
     let mut released = None;
-    if let Some((item_id, agent_id)) = held
-        && input.release
-    {
-        // A task with a PR, its own or a subtask's or one that names it, has work to keep.
-        let changed = tx
-            .execute(
-                "UPDATE work_items
-                 SET status = CASE WHEN external_readonly = 1 THEN status ELSE 'ready' END,
-                     assignee_id = NULL, claimed_at = NULL, lease_expires_at = NULL,
-                     lease_note = NULL, claim_scope = NULL, claim_session = NULL, updated_at = ?1
-                 WHERE id = ?2 AND assignee_id = ?3 COLLATE NOCASE
-                   AND (status = 'in_progress' OR (external_readonly = 1 AND status = 'ready'))
-                   AND pr_number IS NULL
-                   AND NOT EXISTS (SELECT 1 FROM pr_task_refs WHERE item_id = ?2)
-                   AND NOT EXISTS (SELECT 1 FROM work_items WHERE parent_id = ?2
-                                   AND status NOT IN ('merged', 'closed'))",
-                params![now, item_id, agent_id],
+    if let Some((shift_id, item_id, agent_id)) = held {
+        if input.release {
+            // A task with a PR, its own or a subtask's or one that names it, has work to keep.
+            let changed = tx
+                .execute(
+                    "UPDATE work_items
+                     SET status = CASE WHEN external_readonly = 1 THEN status ELSE 'ready' END,
+                         assignee_id = NULL, claimed_at = NULL, lease_expires_at = NULL,
+                         lease_note = NULL, claim_scope = NULL, claim_session = NULL, updated_at = ?1
+                     WHERE id = ?2 AND assignee_id = ?3 COLLATE NOCASE
+                       AND (status = 'in_progress' OR (external_readonly = 1 AND status = 'ready'))
+                       AND pr_number IS NULL
+                       AND NOT EXISTS (SELECT 1 FROM pr_task_refs WHERE item_id = ?2)
+                       AND NOT EXISTS (SELECT 1 FROM work_items WHERE parent_id = ?2
+                                       AND status NOT IN ('merged', 'closed'))",
+                    params![now, item_id, agent_id],
+                )
+                .map_err(|err| map_sqlite_err("release handed out work item", &err))?;
+            if changed > 0 {
+                released = fetch_item_by_id(&tx, &item_id)?;
+            }
+        } else if input.state == HandoutState::Finished
+            && shift_id.starts_with(MILESTONE_AUTO_DRIVE_SHIFT_PREFIX)
+            && let Some(item) = fetch_item_by_id(&tx, &item_id)?
+            && item.status == ItemStatus::Ready
+            && item.pr_number.is_none()
+            && item.assignee_id.as_deref().is_none_or(|a| {
+                a.trim().is_empty()
+                    || item
+                        .lease_expires_at
+                        .as_deref()
+                        .is_some_and(|exp| is_expired(exp, now_ts).unwrap_or(false))
+            })
+            && now.as_str() >= item.updated_at.as_str()
+        {
+            // When an agent cleanly released an auto-drive task back to Ready during its turn,
+            // or an operator moved an unassigned task back to Ready before settle ran, keep
+            // `closed_at` strictly before `item.updated_at` so auto-drive can pick it up again
+            // (still bounded by `MAX_AUTO_DRIVE_FINISHED_ATTEMPTS`).
+            let before_update = parse_timestamp(&item.updated_at)?
+                .checked_sub(SignedDuration::from_millis(1))
+                .map_err(|err| BridgeError::InvalidInput(format!("timestamp overflow: {err}")))?;
+            tx.execute(
+                "UPDATE work_queue_handouts SET closed_at = ?1 WHERE id = ?2",
+                params![format_timestamp(before_update), input.id],
             )
-            .map_err(|err| map_sqlite_err("release handed out work item", &err))?;
-        if changed > 0 {
-            released = fetch_item_by_id(&tx, &item_id)?;
+            .map_err(|err| map_sqlite_err("adjust settled auto-drive closed_at", &err))?;
         }
     }
     tx.commit()

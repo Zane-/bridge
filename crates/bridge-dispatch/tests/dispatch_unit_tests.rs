@@ -1971,6 +1971,45 @@ fn resolve_turn_phase_covers_all_phases() {
 }
 
 #[test]
+fn needs_review_and_awaiting_review_wakeups_route_to_review_phase() {
+    use bridge_core::TurnPhase;
+    use bridge_dispatch::{resolve_scope, resolve_turn_phase};
+
+    // Built-in green-CI review requests and awaiting_review watchdog nudges route to Review
+    // even with WorktreeEdit permissions so reviewers use review models/skills and can call
+    // `bridge_review_submit`.
+    for (ext_ref, body) in [
+        (
+            "autopilot-work:builtin:needs-review:item-1:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+            "@opus-mac [Review Requested] PR #42 passed CI checks.",
+        ),
+        (
+            "autopilot-work:stall:item-1:awaiting_review:2026-12-31:1",
+            "@opus-mac [Stall: awaiting_review] PR #42 has passing CI with no cross-model review.",
+        ),
+    ] {
+        let mut msg = sample_msg(
+            2,
+            "bridge",
+            "item:item-1",
+            "bridge",
+            Some(AgentRole::Agent),
+            MessageSource::System,
+            body,
+            vec!["opus-mac"],
+        );
+        msg.external_ref = Some(ext_ref.to_string());
+        let scope = resolve_scope(&msg.channel, &msg.body);
+        assert!(bridge_dispatch::is_bridge_system_work_wakeup(&msg));
+        assert_eq!(
+            resolve_turn_phase(&msg, &scope, PermissionProfile::WorktreeEdit, None, false),
+            TurnPhase::Review,
+            "ext_ref={ext_ref}"
+        );
+    }
+}
+
+#[test]
 fn resolve_turn_model_selection_layers_overrides_over_fallback() {
     use bridge_core::{AgentPhaseModelOverrides, ModelSelection, TurnPhase};
     use bridge_dispatch::resolve_turn_model_selection;

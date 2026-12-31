@@ -30,6 +30,7 @@ export const STALL_KIND_LABELS: Record<StallKind, string> = {
   quiet_in_progress: 'Quiet',
   approved_unmerged: 'Ready to merge',
   unaddressed_review_or_conflict: 'Needs fixes',
+  awaiting_review: 'Awaiting review',
   stale_blocker_ref: 'Stale blocker',
 };
 
@@ -67,13 +68,21 @@ export function formatStallKindMeta(kind: StallKind | string): StallKindMeta {
         icon: 'code-branch',
         severityRank: 2,
       };
+    case 'awaiting_review':
+      return {
+        kind: 'awaiting_review',
+        label: STALL_KIND_LABELS.awaiting_review,
+        tone: 'warning',
+        icon: 'code-branch',
+        severityRank: 3,
+      };
     case 'stale_blocker_ref':
       return {
         kind: 'stale_blocker_ref',
         label: STALL_KIND_LABELS.stale_blocker_ref,
         tone: 'warning',
         icon: 'alert',
-        severityRank: 3,
+        severityRank: 4,
       };
     case 'quiet_in_progress':
       return {
@@ -81,7 +90,7 @@ export function formatStallKindMeta(kind: StallKind | string): StallKindMeta {
         label: STALL_KIND_LABELS.quiet_in_progress,
         tone: 'warning',
         icon: 'clock',
-        severityRank: 4,
+        severityRank: 5,
       };
     default:
       return FALLBACK_STALL_META;

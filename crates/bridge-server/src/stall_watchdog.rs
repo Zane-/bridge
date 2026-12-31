@@ -8,17 +8,18 @@ use std::time::Duration;
 
 use bridge_core::{
     AUTOPILOT_EXTERNAL_REF_PREFIX, AUTOPILOT_WORK_EXTERNAL_REF_PREFIX, AgentPresence, AgentRole,
-    BridgeResult, BridgeStore, ChecksStatusClass, DispatchRouteFilter, DispatchRun,
-    DispatchRunFilter, ItemFilter, ItemStatus, MAX_MESSAGE_LIMIT, Message, MessageSource,
-    MilestoneStatus, PermissionProfile, PostMessage, ProjectDispatchSettings, ReadMessagesFilter,
-    ReviewRecord, ReviewVerdict, SYSTEM_AUTHOR_ID, SessionRoute, StallKind, StalledItem, WorkItem,
-    classify_checks_status, extract_pr_numbers, format_timestamp, is_expired, is_full_commit_sha,
-    model_family, parse_timestamp, utc_date_key,
+    BridgeResult, BridgeStore, ChecksStatusClass, DEFAULT_DAILY_STALL_WAKEUP_CAP,
+    DispatchRouteFilter, DispatchRun, DispatchRunFilter, ItemFilter, ItemStatus, MAX_MESSAGE_LIMIT,
+    Message, MessageSource, MilestoneStatus, PermissionProfile, PostMessage,
+    ProjectDispatchSettings, ReadMessagesFilter, ReviewRecord, ReviewVerdict, SYSTEM_AUTHOR_ID,
+    SessionRoute, StallKind, StalledItem, WorkItem, classify_checks_status, extract_pr_numbers,
+    format_timestamp, is_expired, is_full_commit_sha, model_family, parse_timestamp, utc_date_key,
 };
 use jiff::{Timestamp, ToSpan};
 use tokio::sync::watch;
 use tracing::{info, warn};
 
+use crate::autopilot_checks::resolve_pending_opposite_reviewer;
 use crate::autopilot_health::{is_valid_mention_handle, resolve_item_author_handle};
 use crate::autopilots::sanitize_untrusted_snippet;
 
@@ -30,18 +31,25 @@ const QUIET_IN_PROGRESS_MINUTES: i64 = 45;
 const APPROVED_UNMERGED_MINUTES: i64 = 15;
 /// Grace window for PRs with requested changes or merge conflicts before flagging as stalled.
 const UNADDRESSED_REVIEW_OR_CONFLICT_MINUTES: i64 = 30;
+/// Grace window for green-CI unreviewed PRs before flagging as awaiting review.
+const AWAITING_REVIEW_MINUTES: i64 = 30;
 /// Rolling lookback window for per-`(item_id, kind)` stall wakeup backoff and caps.
 const STALL_WAKEUP_WINDOW_HOURS: i64 = 24;
 /// Maximum automatic stall wakeups posted for one `(item_id, kind)` in any 24h window.
 pub const MAX_STALL_WAKEUPS_PER_ITEM_KIND_PER_24H: usize = 4;
-/// Maximum automatic stall wakeups posted for one project per UTC day.
-pub const MAX_DAILY_STALL_WAKEUPS_PER_PROJECT: usize = 12;
+/// Default maximum automatic stall wakeups posted per UTC day for general project nudges
+/// (and separately for each active `auto_drive` milestone) when no project override is set.
+pub const MAX_DAILY_STALL_WAKEUPS_PER_PROJECT: usize = DEFAULT_DAILY_STALL_WAKEUP_CAP as usize;
 /// Maximum message history pages scanned per project for backoff/budget accounting.
 const MAX_HISTORY_PAGES: usize = 20;
 /// Recent dispatch runs queried per project during stall detection.
 const RECENT_PROJECT_RUNS: usize = 200;
 /// Hub-authored metadata line prefix embedding the observation timestamp of a stall wakeup.
 const OBSERVED_LINE_PREFIX: &str = "Stall watchdog · Observed: ";
+/// Suffix on the metadata line recording which daily budget bucket paid for this wakeup.
+const BUDGET_TAG_PREFIX: &str = " · Budget: ";
+const BUDGET_GENERAL_TAG: &str = "general";
+const BUDGET_MILESTONE_PREFIX: &str = "milestone:";
 
 /// Resolves the best `item:<owner_id>` channel for `item` by matching `item.branch` against open
 /// `session_routes` in the same project, ranking by:
@@ -232,6 +240,7 @@ pub async fn detect_stalled_items(
 
     let projects = load_project_scan_contexts(store, &items, &open_items).await?;
     let agents = store.list_agents().await?;
+    let owner_agents = store.list_owner_agents().await?;
     let mut reviews_by_item: BTreeMap<String, Vec<ReviewRecord>> = BTreeMap::new();
     for review in store.list_all_reviews().await? {
         reviews_by_item
@@ -274,6 +283,7 @@ pub async fn detect_stalled_items(
             check_pr_stalls(
                 store,
                 &agents,
+                &owner_agents,
                 item,
                 item_reviews,
                 latest_run_ended,
@@ -442,9 +452,11 @@ async fn check_in_progress_stall(
     Ok(None)
 }
 
+#[allow(clippy::too_many_arguments, clippy::too_many_lines)]
 async fn check_pr_stalls(
     store: &dyn BridgeStore,
     agents: &[AgentPresence],
+    owner_agents: &[AgentPresence],
     item: &WorkItem,
     item_reviews: &[ReviewRecord],
     latest_run_ended: Option<Timestamp>,
@@ -470,29 +482,43 @@ async fn check_pr_stalls(
             .as_deref()
             .map(str::trim)
             .filter(|s| is_full_commit_sha(s))
-        && let Some(approval) =
-            find_qualifying_approval(store, agents, item, sha, item_reviews).await?
     {
-        let approval_ts = parse_timestamp(&approval.created_at).ok();
-        if let Some(latest) = latest_activity(item, latest_run_ended, approval_ts)
-            && older_than_minutes(latest, now, APPROVED_UNMERGED_MINUTES)
+        if let Some(approval) =
+            find_qualifying_approval(store, agents, item, sha, item_reviews).await?
         {
-            out.push(StalledItem {
-                item_id: item.id.clone(),
-                project_slug: item.project_slug.clone(),
-                milestone_id: item.milestone_id.clone(),
-                title: item.title.clone(),
-                kind: StallKind::ApprovedUnmerged,
-                summary: format!(
-                    "PR #{pr_number} is cross-model approved with green checks but remains unmerged"
-                ),
-                owner_id: owner_id.clone(),
-                pr_number: Some(pr_number),
-                stale_since: format_timestamp(latest),
-                recommended_action: format!(
-                    "Merge PR #{pr_number} via bridge_pr_merge or open a merge_pr approval card"
-                ),
-            });
+            let approval_ts = parse_timestamp(&approval.created_at).ok();
+            if let Some(latest) = latest_activity(item, latest_run_ended, approval_ts)
+                && older_than_minutes(latest, now, APPROVED_UNMERGED_MINUTES)
+            {
+                out.push(StalledItem {
+                    item_id: item.id.clone(),
+                    project_slug: item.project_slug.clone(),
+                    milestone_id: item.milestone_id.clone(),
+                    title: item.title.clone(),
+                    kind: StallKind::ApprovedUnmerged,
+                    summary: format!(
+                        "PR #{pr_number} is cross-model approved with green checks but remains unmerged"
+                    ),
+                    owner_id: owner_id.clone(),
+                    pr_number: Some(pr_number),
+                    stale_since: format_timestamp(latest),
+                    recommended_action: format!(
+                        "Merge PR #{pr_number} via bridge_pr_merge or open a merge_pr approval card"
+                    ),
+                });
+            }
+        } else {
+            maybe_push_awaiting_review_stall(
+                agents,
+                owner_agents,
+                item,
+                pr_number,
+                sha,
+                item_reviews,
+                latest_run_ended,
+                now,
+                out,
+            );
         }
     }
 
@@ -602,8 +628,9 @@ const fn stall_severity_rank(kind: StallKind) -> u8 {
         StallKind::ExpiredLease => 0,
         StallKind::UnaddressedReviewOrConflict => 1,
         StallKind::ApprovedUnmerged => 2,
-        StallKind::StaleBlockerRef => 3,
-        StallKind::QuietInProgress => 4,
+        StallKind::AwaitingReview => 3,
+        StallKind::StaleBlockerRef => 4,
+        StallKind::QuietInProgress => 5,
     }
 }
 
@@ -781,6 +808,12 @@ async fn detect_stale_blocker_reason(
     Ok(None)
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum StallBudgetBucket {
+    General,
+    AutoDriveMilestone(String),
+}
+
 #[derive(Debug, Clone)]
 struct StallWakeupRecord {
     item_id: String,
@@ -788,11 +821,15 @@ struct StallWakeupRecord {
     day: String,
     attempt: usize,
     observed_at: Timestamp,
+    budget: Option<StallBudgetBucket>,
 }
 
 #[derive(Default)]
 struct ProjectWakeupHistory {
-    daily_count: usize,
+    /// Today's stall wakeups outside active `auto_drive` milestones.
+    daily_general_count: usize,
+    /// Today's stall wakeups counted separately per active `auto_drive` milestone.
+    daily_auto_drive_by_milestone: BTreeMap<String, usize>,
     /// Attempts within the last 24h for `(item_id, kind)`, ordered by `observed_at` ascending.
     recent_by_item_kind: BTreeMap<(String, StallKind), Vec<Timestamp>>,
     /// Highest attempt number already used on `today_ymd` for `(item_id, kind)`.
@@ -819,8 +856,10 @@ fn parse_stall_wakeup_message(msg: &Message) -> Option<StallWakeupRecord> {
     if item_id.is_empty() || day.is_empty() {
         return None;
     }
-    let observed_at =
-        parse_observed_timestamp(&msg.body).or_else(|| parse_timestamp(&msg.created_at).ok())?;
+    let (observed_at, budget) = match parse_observed_line(&msg.body) {
+        Some((ts, budget)) => (ts, budget),
+        None => (parse_timestamp(&msg.created_at).ok()?, None),
+    };
 
     Some(StallWakeupRecord {
         item_id,
@@ -828,19 +867,84 @@ fn parse_stall_wakeup_message(msg: &Message) -> Option<StallWakeupRecord> {
         day,
         attempt,
         observed_at,
+        budget,
     })
 }
 
-fn parse_observed_timestamp(body: &str) -> Option<Timestamp> {
-    body.lines()
+fn parse_observed_line(body: &str) -> Option<(Timestamp, Option<StallBudgetBucket>)> {
+    let rest = body
+        .lines()
         .rev()
-        .find_map(|line| line.strip_prefix(OBSERVED_LINE_PREFIX))
-        .and_then(|ts| parse_timestamp(ts.trim()).ok())
+        .find_map(|line| line.strip_prefix(OBSERVED_LINE_PREFIX))?;
+    let (ts_raw, budget_raw) = match rest.split_once(BUDGET_TAG_PREFIX) {
+        Some((ts, b)) => (ts.trim(), Some(b.trim())),
+        None => (rest.trim(), None),
+    };
+    let ts = parse_timestamp(ts_raw).ok()?;
+    let budget = budget_raw.and_then(|tag| {
+        if tag == BUDGET_GENERAL_TAG {
+            Some(StallBudgetBucket::General)
+        } else {
+            tag.strip_prefix(BUDGET_MILESTONE_PREFIX)
+                .map(str::trim)
+                .filter(|mid| !mid.is_empty())
+                .map(|mid| StallBudgetBucket::AutoDriveMilestone(mid.to_string()))
+        }
+    });
+    Some((ts, budget))
+}
+
+fn parse_observed_timestamp(body: &str) -> Option<Timestamp> {
+    parse_observed_line(body).map(|(ts, _)| ts)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn maybe_push_awaiting_review_stall(
+    agents: &[AgentPresence],
+    owner_agents: &[AgentPresence],
+    item: &WorkItem,
+    pr_number: u64,
+    sha: &str,
+    item_reviews: &[ReviewRecord],
+    latest_run_ended: Option<Timestamp>,
+    now: Timestamp,
+    out: &mut Vec<StalledItem>,
+) {
+    let head_reviews: Vec<&ReviewRecord> = item_reviews
+        .iter()
+        .filter(|r| r.head_sha.trim().eq_ignore_ascii_case(sha))
+        .collect();
+    let Some(reviewer) =
+        resolve_pending_opposite_reviewer(agents, owner_agents, item, &head_reviews)
+    else {
+        return;
+    };
+    if let Some(latest) = latest_activity(item, latest_run_ended, None)
+        && older_than_minutes(latest, now, AWAITING_REVIEW_MINUTES)
+    {
+        out.push(StalledItem {
+            item_id: item.id.clone(),
+            project_slug: item.project_slug.clone(),
+            milestone_id: item.milestone_id.clone(),
+            title: item.title.clone(),
+            kind: StallKind::AwaitingReview,
+            summary: format!(
+                "PR #{pr_number} has green checks and has been waiting for cross-model review for over {AWAITING_REVIEW_MINUTES}m"
+            ),
+            owner_id: Some(reviewer),
+            pr_number: Some(pr_number),
+            stale_since: format_timestamp(latest),
+            recommended_action: format!(
+                "Review PR #{pr_number} and submit your verdict via bridge_review_submit"
+            ),
+        });
+    }
 }
 
 async fn load_project_wakeup_history(
     store: &dyn BridgeStore,
     project_slug: &str,
+    item_auto_drive_milestone: &BTreeMap<String, String>,
     now: Timestamp,
     today_ymd: &str,
 ) -> BridgeResult<ProjectWakeupHistory> {
@@ -870,7 +974,23 @@ async fn load_project_wakeup_history(
             };
             let key = (rec.item_id.clone(), rec.kind);
             if rec.day == today_ymd {
-                history.daily_count += 1;
+                let bucket = rec.budget.unwrap_or_else(|| {
+                    item_auto_drive_milestone.get(&rec.item_id).cloned().map_or(
+                        StallBudgetBucket::General,
+                        StallBudgetBucket::AutoDriveMilestone,
+                    )
+                });
+                match bucket {
+                    StallBudgetBucket::AutoDriveMilestone(mid) => {
+                        *history
+                            .daily_auto_drive_by_milestone
+                            .entry(mid)
+                            .or_insert(0) += 1;
+                    }
+                    StallBudgetBucket::General => {
+                        history.daily_general_count += 1;
+                    }
+                }
                 history
                     .max_attempt_today
                     .entry(key.clone())
@@ -902,6 +1022,15 @@ async fn load_project_wakeup_history(
     }
 
     Ok(history)
+}
+
+/// Resolves the effective daily stall wakeup cap for a project (`None` means unlimited).
+fn effective_daily_stall_cap(proj_settings: Option<&ProjectDispatchSettings>) -> Option<usize> {
+    match proj_settings.and_then(|s| s.daily_stall_wakeup_cap) {
+        Some(0) => None,
+        Some(cap) => Some(cap as usize),
+        None => Some(MAX_DAILY_STALL_WAKEUPS_PER_PROJECT),
+    }
 }
 
 const fn required_backoff_minutes(prior_attempts_in_24h: usize) -> Option<i64> {
@@ -945,6 +1074,7 @@ async fn build_stall_wakeup_message(
     store: &dyn BridgeStore,
     ctx: &WakeupPassContext<'_>,
     proj_settings: Option<&ProjectDispatchSettings>,
+    auto_drive_milestone_id: Option<&str>,
     item: &WorkItem,
     stalled: &StalledItem,
     attempt: usize,
@@ -955,9 +1085,16 @@ async fn build_stall_wakeup_message(
         .map(str::trim)
         .filter(|h| is_valid_mention_handle(h))
         .map(ToString::to_string)
-        .or_else(|| resolve_item_author_handle(ctx.agents, item));
+        .or_else(|| {
+            // Never fall back to the PR author when requesting an opposite-model review.
+            if stalled.kind == StallKind::AwaitingReview {
+                None
+            } else {
+                resolve_item_author_handle(ctx.agents, item)
+            }
+        });
 
-    let channel = if item.is_fork {
+    let channel = if item.is_fork || stalled.kind == StallKind::AwaitingReview {
         format!("item:{}", item.id)
     } else {
         resolve_branch_owning_item_channel(store, item, valid_owner.as_deref()).await
@@ -973,6 +1110,7 @@ async fn build_stall_wakeup_message(
             | StallKind::QuietInProgress
             | StallKind::ApprovedUnmerged
             | StallKind::UnaddressedReviewOrConflict
+            | StallKind::AwaitingReview
     );
     let use_work_prefix =
         !item.is_fork && actionable_kind && valid_owner.is_some() && allows_worktree_edit;
@@ -1006,11 +1144,15 @@ async fn build_stall_wakeup_message(
     let pr_label = stalled
         .pr_number
         .map_or_else(String::new, |n| format!(" (PR #{n})"));
+    let budget_tag = match auto_drive_milestone_id {
+        Some(mid) => format!("{BUDGET_MILESTONE_PREFIX}{mid}"),
+        None => BUDGET_GENERAL_TAG.to_string(),
+    };
     let body = format!(
         "{mention_prefix}[Stall: {}] {safe_title}{pr_label}\n\
          {safe_summary}\n\
          Item: {} · Next: {safe_action}\n\
-         {OBSERVED_LINE_PREFIX}{}",
+         {OBSERVED_LINE_PREFIX}{}{BUDGET_TAG_PREFIX}{budget_tag}",
         stalled.kind.as_str(),
         item.id,
         ctx.now_str,
@@ -1029,11 +1171,22 @@ async fn maybe_post_stall_wakeup(
     store: &dyn BridgeStore,
     ctx: &WakeupPassContext<'_>,
     proj_settings: Option<&ProjectDispatchSettings>,
+    auto_drive_milestone_id: Option<&str>,
     history: &mut ProjectWakeupHistory,
     stalled: &StalledItem,
 ) -> BridgeResult<bool> {
-    if history.daily_count >= MAX_DAILY_STALL_WAKEUPS_PER_PROJECT {
-        return Ok(false);
+    if let Some(cap) = effective_daily_stall_cap(proj_settings) {
+        let used = match auto_drive_milestone_id {
+            Some(mid) => history
+                .daily_auto_drive_by_milestone
+                .get(mid)
+                .copied()
+                .unwrap_or(0),
+            None => history.daily_general_count,
+        };
+        if used >= cap {
+            return Ok(false);
+        }
     }
 
     let item_kind_key = (stalled.item_id.clone(), stalled.kind);
@@ -1065,8 +1218,16 @@ async fn maybe_post_stall_wakeup(
         .copied()
         .unwrap_or(0)
         + 1;
-    let built =
-        build_stall_wakeup_message(store, ctx, proj_settings, &item, stalled, attempt).await;
+    let built = build_stall_wakeup_message(
+        store,
+        ctx,
+        proj_settings,
+        auto_drive_milestone_id,
+        &item,
+        stalled,
+        attempt,
+    )
+    .await;
     if store
         .message_exists_by_external_ref(MessageSource::System, &built.external_ref)
         .await?
@@ -1095,7 +1256,14 @@ async fn maybe_post_stall_wakeup(
         attempt,
         "posted stall watchdog wakeup"
     );
-    history.daily_count += 1;
+    if let Some(mid) = auto_drive_milestone_id {
+        *history
+            .daily_auto_drive_by_milestone
+            .entry(mid.to_string())
+            .or_insert(0) += 1;
+    } else {
+        history.daily_general_count += 1;
+    }
     history
         .max_attempt_today
         .insert(item_kind_key.clone(), attempt);
@@ -1149,6 +1317,20 @@ pub async fn run_stall_watchdog_pass(
         return Ok(0);
     }
 
+    let item_auto_drive_milestone: BTreeMap<String, String> = if auto_drive_milestones.is_empty() {
+        BTreeMap::new()
+    } else {
+        store
+            .list_items(ItemFilter::default())
+            .await?
+            .into_iter()
+            .filter_map(|it| {
+                let mid = it.milestone_id?;
+                auto_drive_milestones.contains(&mid).then_some((it.id, mid))
+            })
+            .collect()
+    };
+
     let agents = store.list_agents().await?;
     let today_ymd = utc_date_key(now);
     let pass_ctx = WakeupPassContext {
@@ -1167,6 +1349,11 @@ pub async fn run_stall_watchdog_pass(
             continue;
         }
 
+        let auto_drive_mid = stalled
+            .milestone_id
+            .as_deref()
+            .filter(|mid| auto_drive_milestones.contains(*mid));
+
         // ExpiredLease and QuietInProgress wakeups only fire automatically when the project has
         // an active WorkQueueShift OR the item belongs to an Active auto_drive milestone.
         if matches!(
@@ -1174,25 +1361,36 @@ pub async fn run_stall_watchdog_pass(
             StallKind::ExpiredLease | StallKind::QuietInProgress
         ) {
             let has_shift = active_shift_projects.contains(&proj_key);
-            let in_auto_drive = stalled
-                .milestone_id
-                .as_deref()
-                .is_some_and(|mid| auto_drive_milestones.contains(mid));
-            if !has_shift && !in_auto_drive {
+            if !has_shift && auto_drive_mid.is_none() {
                 continue;
             }
         }
 
         if !history_by_project.contains_key(&proj_key) {
-            let loaded =
-                load_project_wakeup_history(store, &stalled.project_slug, now, &today_ymd).await?;
+            let loaded = load_project_wakeup_history(
+                store,
+                &stalled.project_slug,
+                &item_auto_drive_milestone,
+                now,
+                &today_ymd,
+            )
+            .await?;
             history_by_project.insert(proj_key.clone(), loaded);
         }
         let Some(history) = history_by_project.get_mut(&proj_key) else {
             continue;
         };
 
-        if maybe_post_stall_wakeup(store, &pass_ctx, proj_settings, history, stalled).await? {
+        if maybe_post_stall_wakeup(
+            store,
+            &pass_ctx,
+            proj_settings,
+            auto_drive_mid,
+            history,
+            stalled,
+        )
+        .await?
+        {
             posted += 1;
         }
     }

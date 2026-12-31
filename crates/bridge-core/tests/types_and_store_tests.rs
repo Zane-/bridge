@@ -742,6 +742,7 @@ fn stall_kind_and_stalled_item_round_trip_json() {
             StallKind::UnaddressedReviewOrConflict,
             "unaddressed_review_or_conflict",
         ),
+        (StallKind::AwaitingReview, "awaiting_review"),
         (StallKind::StaleBlockerRef, "stale_blocker_ref"),
     ] {
         assert_eq!(kind.as_str(), expected);

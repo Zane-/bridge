@@ -582,7 +582,7 @@ const PROJECT_SETTINGS_COLUMNS: &str = "
     project_slug, enabled, allow_agent_worktree_edit, max_permission_profile,
     allowed_agents_json, lead_agent, updated_at, updated_by, auto_merge, verify_suites_json,
     model_overrides_json, task_sync_json, toolchains_json, allowed_commands_json,
-    build_priority
+    build_priority, daily_stall_wakeup_cap
 ";
 
 fn read_json_col<T: serde::de::DeserializeOwned>(
@@ -622,6 +622,8 @@ fn row_to_project_settings(row: &Row<'_>) -> BridgeResult<ProjectDispatchSetting
             parse_stored_enum::<BuildPriority>("dispatch_project_settings.build_priority", raw)
         })
         .transpose()?;
+    let daily_stall_wakeup_cap =
+        read_i64(15, "daily_stall_wakeup_cap")?.and_then(|v| u32::try_from(v).ok());
     Ok(ProjectDispatchSettings {
         project_slug: row
             .get(0)
@@ -640,6 +642,7 @@ fn row_to_project_settings(row: &Row<'_>) -> BridgeResult<ProjectDispatchSetting
         toolchains: read_json_col(row, 12, "toolchains_json")?,
         allowed_commands: read_json_col(row, 13, "allowed_commands_json")?,
         build_priority,
+        daily_stall_wakeup_cap,
         local: None,
     })
 }
@@ -747,6 +750,14 @@ fn normalize_project_dispatch_settings(
             Some(normalized)
         };
     }
+    if let Some(cap) = settings.daily_stall_wakeup_cap
+        && cap > bridge_core::MAX_DAILY_STALL_WAKEUP_CAP
+    {
+        return Err(BridgeError::InvalidInput(format!(
+            "daily_stall_wakeup_cap must be 0 (unlimited) or 1..={}",
+            bridge_core::MAX_DAILY_STALL_WAKEUP_CAP
+        )));
+    }
     Ok(settings)
 }
 
@@ -817,8 +828,8 @@ pub(crate) fn patch_project_dispatch_settings(
             project_slug, enabled, allow_agent_worktree_edit, max_permission_profile,
             allowed_agents_json, lead_agent, updated_at, updated_by, auto_merge,
             verify_suites_json, model_overrides_json, task_sync_json,
-            toolchains_json, allowed_commands_json, build_priority
-         ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15)
+            toolchains_json, allowed_commands_json, build_priority, daily_stall_wakeup_cap
+         ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16)
          ON CONFLICT(project_slug) DO UPDATE SET
             enabled = excluded.enabled,
             allow_agent_worktree_edit = excluded.allow_agent_worktree_edit,
@@ -833,7 +844,8 @@ pub(crate) fn patch_project_dispatch_settings(
             task_sync_json = excluded.task_sync_json,
             toolchains_json = excluded.toolchains_json,
             allowed_commands_json = excluded.allowed_commands_json,
-            build_priority = excluded.build_priority",
+            build_priority = excluded.build_priority,
+            daily_stall_wakeup_cap = excluded.daily_stall_wakeup_cap",
         params![
             row.project_slug,
             row.enabled.map(i64::from),
@@ -850,6 +862,7 @@ pub(crate) fn patch_project_dispatch_settings(
             toolchains_json,
             allowed_commands_json,
             row.build_priority.map(BuildPriority::as_str),
+            row.daily_stall_wakeup_cap.map(i64::from),
         ],
     )
     .map_err(|err| map_sqlite_err("upsert dispatch_project_settings", &err))?;
@@ -2187,5 +2200,39 @@ mod tests {
 
         let listed_after = list_project_dispatch_settings(&conn).expect("list after clear");
         assert_eq!(listed_after[0].build_priority, None);
+    }
+
+    #[test]
+    fn project_dispatch_settings_persists_validates_and_clears_daily_stall_wakeup_cap() {
+        let mut conn = Connection::open_in_memory().unwrap();
+        crate::schema::init_schema(&conn).unwrap();
+
+        let set_cap: ProjectDispatchSettingsPatch =
+            serde_json::from_str(r#"{"daily_stall_wakeup_cap":24}"#).unwrap();
+        let updated = patch_project_dispatch_settings(&mut conn, "alpha", set_cap, "admin")
+            .expect("set daily_stall_wakeup_cap");
+        assert_eq!(updated.daily_stall_wakeup_cap, Some(24));
+
+        // Zero means unlimited and persists distinctly from None (default 12).
+        let set_unlimited: ProjectDispatchSettingsPatch =
+            serde_json::from_str(r#"{"daily_stall_wakeup_cap":0}"#).unwrap();
+        let unlimited = patch_project_dispatch_settings(&mut conn, "alpha", set_unlimited, "admin")
+            .expect("set unlimited daily_stall_wakeup_cap");
+        assert_eq!(unlimited.daily_stall_wakeup_cap, Some(0));
+
+        // Exceeding MAX_DAILY_STALL_WAKEUP_CAP is rejected cleanly.
+        let too_high: ProjectDispatchSettingsPatch =
+            serde_json::from_str(r#"{"daily_stall_wakeup_cap":201}"#).unwrap();
+        assert!(patch_project_dispatch_settings(&mut conn, "alpha", too_high, "admin").is_err());
+
+        // Null resets back to default (None).
+        let clear: ProjectDispatchSettingsPatch =
+            serde_json::from_str(r#"{"daily_stall_wakeup_cap":null}"#).unwrap();
+        let cleared = patch_project_dispatch_settings(&mut conn, "alpha", clear, "admin")
+            .expect("clear daily_stall_wakeup_cap");
+        assert_eq!(cleared.daily_stall_wakeup_cap, None);
+
+        let listed = list_project_dispatch_settings(&conn).expect("list after clear");
+        assert_eq!(listed[0].daily_stall_wakeup_cap, None);
     }
 }

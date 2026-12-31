@@ -14,6 +14,7 @@ pub mod goal;
 pub mod goal_checkin;
 pub mod handoff;
 pub mod masking;
+pub mod memory;
 pub mod model_catalog;
 pub mod model_family;
 pub mod not_started;
@@ -107,6 +108,29 @@ pub use handoff::{
 pub use masking::{
     MaskCredentials, is_typed_by_person, mask_agent_text, masked, redact_known_credentials,
     redact_secrets, request_by_person, typed_by_person,
+};
+pub use memory::{
+    BUILTIN_MEMORY_KINDS, CreateProjectMemory, DEFAULT_AMBIENT_CHAR_BUDGET, DEFAULT_AMBIENT_TOP_K,
+    DEFAULT_MEMORY_KIND, DEFAULT_MEMORY_PRIORITY, DEFAULT_MIN_SIMILARITY_BPS,
+    DEFAULT_PINNED_CHAR_BUDGET, FormattedMemoryPrompt, MAX_AMBIENT_CHAR_BUDGET, MAX_AMBIENT_TOP_K,
+    MAX_CUSTOM_MEMORY_KIND_SLUG_CHARS, MAX_MEMORY_BODY_CHARS, MAX_MEMORY_CONCEPT_CHARS,
+    MAX_MEMORY_CONCEPTS, MAX_MEMORY_INDEX_PROMPT_CHARS, MAX_MEMORY_LINK_TARGET_CHARS,
+    MAX_MEMORY_LINKS, MAX_MEMORY_PRIORITY, MAX_MEMORY_RECALL_LOG_PER_PROJECT,
+    MAX_MEMORY_SLUG_CHARS, MAX_MEMORY_TITLE_CHARS, MAX_MEMORY_TRIGGER_CHARS, MAX_MEMORY_TRIGGERS,
+    MAX_PINNED_CHAR_BUDGET, MAX_SIMILARITY_BPS, MEMORY_SCHEMA_V1, MIN_AMBIENT_CHAR_BUDGET,
+    MIN_AMBIENT_TOP_K, MIN_PINNED_CHAR_BUDGET, MIN_SIMILARITY_BPS, MemoryConfidence,
+    MemoryEmbeddingRecord, MemoryEmbeddingStatus, MemoryExportFile, MemoryFilter, MemoryIndexEntry,
+    MemoryIndexResponse, MemoryLink, MemoryLinkRel, MemoryPromptInput, MemoryRecallCounts,
+    MemoryRecallHit, MemoryRecallLogEntry, MemoryRecallMode, MemoryRecallResponse, MemoryScope,
+    MemorySource, ParsedMemoryDocument, ProjectMemoriesResponse, ProjectMemory,
+    ProjectMemorySettings, RecordMemoryRecall, RepoMemoryOverride, UpdateProjectMemory,
+    UpdateProjectMemorySettings, UpsertRepoMemoryOverride, ValidatedMemorySpec,
+    apply_memory_settings_patch, compute_memory_content_hash, compute_pinned_revision,
+    cosine_similarity, count_memory_concepts, count_memory_modes, decode_vector_f32,
+    encode_vector_f32, format_memory_prompt_section, l2_normalize, normalize_memory_concepts,
+    normalize_memory_scope, normalize_memory_triggers, parse_memory_markdown,
+    render_memory_markdown, scrub_memory_meta, slugify_memory_title, validate_memory_kind,
+    validate_memory_links, validate_memory_slug, validate_memory_spec,
 };
 pub use model_catalog::{
     AgentHarnessInfo, AgentPhaseModelOverrides, DispatchModelCatalogResponse, HarnessCatalog,

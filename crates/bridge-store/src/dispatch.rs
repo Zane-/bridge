@@ -2073,6 +2073,72 @@ pub(crate) fn retire_stale_dispatch_runs(
     Ok((retired, updated_routes, updated_subagents))
 }
 
+/// Returns `true` when `run_id` was triggered or coalesced with any untrusted external message
+/// (`Discord` or `GitHub`).
+pub(crate) fn dispatch_run_has_untrusted_trigger(
+    conn: &Connection,
+    run_id: &str,
+) -> BridgeResult<bool> {
+    let row: Option<(String, i64, String, Option<String>)> = conn
+        .query_row(
+            "SELECT project_slug, trigger_seq, trigger_source, coalesced_seqs_json
+             FROM dispatch_runs
+             WHERE id = ?1",
+            params![run_id.trim()],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+        )
+        .optional()
+        .map_err(|err| map_sqlite_err("query dispatch_run trigger provenance", &err))?;
+
+    let Some((project_slug, trigger_seq, trigger_source, coalesced_raw)) = row else {
+        return Ok(false);
+    };
+    if matches!(
+        trigger_source.trim().to_ascii_lowercase().as_str(),
+        "discord" | "github"
+    ) {
+        return Ok(true);
+    }
+
+    let mut seqs: Vec<i64> = match coalesced_raw
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        Some(raw) => serde_json::from_str(raw).map_err(|err| {
+            BridgeError::Storage(format!("decode dispatch_runs.coalesced_seqs_json: {err}"))
+        })?,
+        None => Vec::new(),
+    };
+    if trigger_seq > 0 && !seqs.contains(&trigger_seq) {
+        seqs.push(trigger_seq);
+    }
+
+    for seq in seqs {
+        if seq <= 0 {
+            continue;
+        }
+        let source_opt: Option<String> = conn
+            .query_row(
+                "SELECT source FROM messages WHERE seq = ?1 AND project_slug = ?2",
+                params![seq, project_slug],
+                |r| r.get(0),
+            )
+            .optional()
+            .map_err(|err| map_sqlite_err("query coalesced trigger message source", &err))?;
+        if source_opt.as_deref().is_some_and(|src| {
+            matches!(
+                src.trim().to_ascii_lowercase().as_str(),
+                "discord" | "github"
+            )
+        }) {
+            return Ok(true);
+        }
+    }
+
+    Ok(false)
+}
+
 #[cfg(test)]
 mod tests {
     #![allow(clippy::expect_used, clippy::unwrap_used)]

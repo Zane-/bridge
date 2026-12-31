@@ -8,6 +8,7 @@ import { MIN_TOUCH_TARGET, radius, spacing, typography, useAppTheme } from '@/th
 
 export type SettingsModuleId =
   | 'project'
+  | 'memory'
   | 'agents'
   | 'notifications'
   | 'appearance'
@@ -48,6 +49,14 @@ export const SETTINGS_MODULES: SettingsModuleMeta[] = [
     title: 'Projects',
     subtitle: 'Manage projects, create GitHub repos, and configure per-project permissions',
     icon: 'code-branch',
+    iconTone: 'accent',
+  },
+  {
+    id: 'memory',
+    category: 'workspace',
+    title: 'Project Memory',
+    subtitle: 'Pinned rules, ambient hybrid recall, and open-knowledge Markdown memories',
+    icon: 'layers',
     iconTone: 'accent',
   },
   {

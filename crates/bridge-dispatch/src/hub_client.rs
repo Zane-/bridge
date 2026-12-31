@@ -7,17 +7,18 @@ use anyhow::{Context, Result};
 use bridge_core::{
     ActiveWaiter, AgentDispatchSettings, ApprovalKind, ApprovalOptionInput, ApprovalRequest, Call,
     CallLine, ClaimDispatch, ClaimDispatchOutcome, CompleteDispatchRun, DispatchControl,
-    DispatchRun, DispatchRunState, ForumThread, HubEvent, Message, MessageSource, NotStartedReason,
-    Project, ProjectDispatchSettings, ProjectSkill, ProjectSkillsResponse, RunEventInput,
-    SessionRoute, SessionState, SubagentTask, TypingIndicator, UpdateDispatchRunWorkspace,
+    DispatchRun, DispatchRunState, ForumThread, HubEvent, MemoryRecallResponse, Message,
+    MessageSource, NotStartedReason, Project, ProjectDispatchSettings, ProjectSkill,
+    ProjectSkillsResponse, RunEventInput, SessionRoute, SessionState, SkillMode, SubagentTask,
+    TypingIndicator, UpdateDispatchRunWorkspace,
 };
 use jiff::Timestamp;
 use reqwest::header::HeaderValue;
 use reqwest::{Client, RequestBuilder, StatusCode};
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use tokio::sync::mpsc;
-use tracing::debug;
+use tracing::{debug, warn};
 
 /// Authenticated HTTP client targeting one Bridge Hub instance.
 #[derive(Debug, Clone)]
@@ -83,6 +84,37 @@ pub struct DispatchSnapshot {
     /// dispatcher: all of them for the hub owner's, those given a work grant for a member's.
     pub teammates: BTreeSet<String>,
 }
+
+/// Request payload sent to `POST /api/projects/{slug}/memories/recall`.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RecallProjectMemoriesRequest {
+    /// Query text derived from the turn's triggering message(s), title, and recent context.
+    pub query: String,
+    /// Target agent handle used for `MemoryScope::agents` filtering and telemetry.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub agent_id: Option<String>,
+    /// Turn skill mode (`build`, `review`, `plan`, `health_check`) for `MemoryScope::modes` filtering.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mode: Option<SkillMode>,
+    /// Repo-relative file paths touched or referenced by this turn for trigger-glob boosting.
+    #[serde(default)]
+    pub touched_paths: Vec<String>,
+    /// Last `pinned_revision` already injected into a resumed session (`None` on fresh sessions).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub known_pinned_revision: Option<String>,
+    /// Ambient memory IDs recently injected into the same resumed session (empty on fresh sessions).
+    #[serde(default)]
+    pub recently_injected_ids: Vec<String>,
+    /// Claimed dispatch run ID used to link `memory_recall_log` telemetry rows.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub run_id: Option<String>,
+    /// When `true` and `run_id` is set, the Hub persists injected memories in `memory_recall_log`.
+    #[serde(default)]
+    pub record_telemetry: bool,
+}
+
+/// Default timeout for best-effort project memory recall requests so slow hubs never stall turns.
+const MEMORY_RECALL_TIMEOUT: Duration = Duration::from_secs(5);
 
 impl HubClient {
     /// Constructs a new `HubClient` for `base_url` and `token`.
@@ -349,6 +381,99 @@ impl HubClient {
             .await
             .context("decode /api/projects/{slug}/skills")?;
         Ok(parsed.skills)
+    }
+
+    /// Recalls scoped project memories (`[PINNED MEMORIES]`, `[RECALLED MEMORIES]`, and
+    /// `[MEMORY INDEX]`) for one turn via `POST /api/projects/{slug}/memories/recall`.
+    ///
+    /// Always fails open: returns `Ok(None)` (with a `tracing::warn!`) on `404 Not Found` (older
+    /// hubs), timeouts, transient network errors, non-2xx statuses, or malformed payloads so agent
+    /// turns never fail due to memory recall unavailability.
+    ///
+    /// # Errors
+    /// Currently infallible (always degrades to `Ok(None)` on recall failure).
+    pub async fn recall_project_memories(
+        &self,
+        project_slug: &str,
+        request: &RecallProjectMemoriesRequest,
+    ) -> Result<Option<MemoryRecallResponse>> {
+        self.recall_project_memories_with_timeout(project_slug, request, MEMORY_RECALL_TIMEOUT)
+            .await
+    }
+
+    pub(crate) async fn recall_project_memories_with_timeout(
+        &self,
+        project_slug: &str,
+        request: &RecallProjectMemoriesRequest,
+        timeout: Duration,
+    ) -> Result<Option<MemoryRecallResponse>> {
+        let slug = project_slug.trim();
+        if slug.is_empty()
+            || slug
+                .chars()
+                .any(|c| c.is_whitespace() || matches!(c, '/' | '?' | '#'))
+        {
+            warn!(
+                project = %project_slug,
+                "skipping project memory recall for invalid project slug"
+            );
+            return Ok(None);
+        }
+
+        let resp = match self
+            .http
+            .post(format!(
+                "{}/api/projects/{slug}/memories/recall",
+                self.base_url
+            ))
+            .bearer_auth(&self.token)
+            .json(request)
+            .timeout(timeout)
+            .send()
+            .await
+        {
+            Ok(resp) => resp,
+            Err(err) => {
+                warn!(
+                    project = %slug,
+                    error = %err,
+                    "project memory recall request failed; continuing without project memories"
+                );
+                return Ok(None);
+            }
+        };
+
+        let status = resp.status();
+        if status == StatusCode::NOT_FOUND {
+            warn!(
+                project = %slug,
+                "project memory recall returned 404 Not Found (older hub or unknown project); continuing without project memories"
+            );
+            return Ok(None);
+        }
+        if !status.is_success() {
+            let body = resp.text().await.unwrap_or_default();
+            let excerpt: String = body.trim().chars().take(300).collect();
+            warn!(
+                project = %slug,
+                status = %status,
+                excerpt = %excerpt,
+                "project memory recall returned non-2xx; continuing without project memories"
+            );
+            return Ok(None);
+        }
+
+        match resp.json::<MemoryRecallResponse>().await {
+            Ok(parsed) => Ok(Some(parsed)),
+            Err(err) => {
+                warn!(
+                    project = %slug,
+                    error = %err,
+                    "failed to decode project memory recall response; continuing without project memories"
+                );
+                Ok(None)
+            }
+        }
     }
 
     /// Fetches global dispatch pause control, active waiters, and persisted session routes.
@@ -1257,5 +1382,47 @@ mod tests {
         assert_eq!(ws_json["permission_profile"], "read_review_reply");
         assert_eq!(ws_json["clear_session_id"], true);
         assert_eq!(ws_json["session_id"], "fresh-sid");
+    }
+
+    #[tokio::test]
+    async fn recall_project_memories_returns_none_gracefully_on_timeout_and_invalid_slug() {
+        use tokio::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind loopback");
+        let addr = listener.local_addr().expect("local addr");
+
+        // Accept the socket and stall longer than the client timeout without replying.
+        let stall = tokio::spawn(async move {
+            let (_sock, _) = listener.accept().await.expect("accept");
+            tokio::time::sleep(Duration::from_millis(250)).await;
+        });
+
+        let client = HubClient::new(format!("http://{addr}"), "agent-tok").expect("client");
+        let req = RecallProjectMemoriesRequest {
+            query: "test timeout".to_string(),
+            agent_id: Some("agent-1".to_string()),
+            mode: Some(SkillMode::Build),
+            touched_paths: Vec::new(),
+            known_pinned_revision: None,
+            recently_injected_ids: Vec::new(),
+            run_id: Some("run-1".to_string()),
+            record_telemetry: true,
+        };
+
+        let timed_out = client
+            .recall_project_memories_with_timeout("demo", &req, Duration::from_millis(40))
+            .await
+            .expect("timeout must degrade to Ok(None)");
+        assert!(timed_out.is_none());
+
+        let bad_slug = client
+            .recall_project_memories("../escape", &req)
+            .await
+            .expect("invalid slug must degrade to Ok(None)");
+        assert!(bad_slug.is_none());
+
+        let _ = stall.await;
     }
 }

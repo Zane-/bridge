@@ -19,6 +19,7 @@ mod invites;
 mod items;
 mod locks;
 mod members;
+mod memories;
 mod messages;
 mod milestones;
 mod not_started;

@@ -32,7 +32,7 @@ use crate::config::{
 use crate::driver::{
     AgentDriver, DriverError, DriverTurnOutput, DriverTurnRequest, TurnHooks, driver_for_agent,
 };
-use crate::hub_client::{HubClient, is_refusal};
+use crate::hub_client::{HubClient, RecallProjectMemoriesRequest, is_refusal};
 use crate::lease_shims::{
     TurnLeaseEnv, ensure_lease_shims, lease_shim_dir_for_worktree_root,
     lease_socket_path_for_worktree_root, resolve_bridge_binary,
@@ -55,12 +55,18 @@ use crate::worktree::{
 
 mod calls;
 mod completion;
+mod memory;
 mod notes;
 mod retry;
 mod shutdown;
 mod usage_limit;
 
 use completion::{Start, record_start, report_completion};
+pub use memory::{
+    MAX_MEMORY_RECALL_QUERY_CHARS, MAX_RECENTLY_INJECTED_MEMORY_IDS, SessionMemoryState,
+    build_memory_recall_query, extract_touched_paths_from_turn,
+};
+use memory::{collect_worktree_changed_paths, merge_touched_paths};
 use notes::{note, note_dropped, note_trigger, note_trigger_until};
 use retry::{DEFAULT_RETRY_DELAYS, RetryWait, is_retryable, session_missing, wait_to_retry};
 use shutdown::{DEFAULT_DRAIN_GRACE, keep_asking, stop_signal};
@@ -498,6 +504,7 @@ fn build_agents_from_config(
 
 type ScopeMapKey = (String, String, String);
 type ScopeQueueMap = Arc<Mutex<BTreeMap<ScopeMapKey, ScopeQueueState>>>;
+type SessionMemoryMap = Arc<Mutex<BTreeMap<ScopeMapKey, SessionMemoryState>>>;
 
 /// Long-running (or single-pass `--once`) auto-routing session dispatcher.
 pub struct DispatcherRunner {
@@ -506,6 +513,7 @@ pub struct DispatcherRunner {
     worker_id: String,
     hub: HubClient,
     scopes: ScopeQueueMap,
+    session_memories: SessionMemoryMap,
     worktree_root: PathBuf,
     dry_run: bool,
     /// `true` once shutdown begins, so turns held on the daily cap stop waiting and requeue.
@@ -561,6 +569,7 @@ struct CapHold {
     live: Arc<RwLock<Arc<RunnerConfigSnapshot>>>,
     hub: HubClient,
     usage_limits: UsageLimits,
+    session_memories: SessionMemoryMap,
     /// Set once the task holds a turn. From then on it retries in place and follows
     /// `dispatch.toml` reloads: requeueing would rewind the shared cursor across the whole hold.
     held: bool,
@@ -661,6 +670,7 @@ impl DispatcherRunner {
             worker_id,
             hub,
             scopes: Arc::new(Mutex::new(BTreeMap::new())),
+            session_memories: Arc::new(Mutex::new(BTreeMap::new())),
             worktree_root: default_worktree_root(),
             dry_run,
             draining: watch::Sender::new(false),
@@ -771,6 +781,7 @@ impl DispatcherRunner {
             worker_id,
             hub,
             scopes: Arc::new(Mutex::new(BTreeMap::new())),
+            session_memories: Arc::new(Mutex::new(BTreeMap::new())),
             worktree_root: default_worktree_root(),
             dry_run,
             draining: watch::Sender::new(false),
@@ -1543,6 +1554,7 @@ impl DispatcherRunner {
             live: Arc::clone(&self.snapshot),
             hub: self.hub.clone(),
             usage_limits: self.usage_limits.clone(),
+            session_memories: Arc::clone(&self.session_memories),
             held: false,
         };
         tasks.spawn(async move {
@@ -2945,13 +2957,71 @@ async fn execute_single_trigger(
         turn_profile == PermissionProfile::WorktreeEdit && trigger.allow_approval_gated_merge;
     let skills_section = (!selected_skills.prompt_section.is_empty())
         .then_some(selected_skills.prompt_section.as_str());
+
+    // Recall scoped project memories (`[PINNED MEMORIES]`, `[RECALLED MEMORIES]`, `[MEMORY INDEX]`).
+    // Always fails open (`None` on 404/timeout/transient error) so turns never stall or fail.
+    let recall_query = build_memory_recall_query(
+        thread_meta.as_ref(),
+        &scope.scope_key,
+        subagent_context.as_ref(),
+        &new_messages,
+        &prior_context,
+    );
+    let mut touched_paths =
+        extract_touched_paths_from_turn(thread_meta.as_ref(), &new_messages, &prior_context);
+    if worktree_branch.is_some() {
+        let wt_cwd = effective_cwd.clone();
+        let wt_default_branch = default_branch.to_string();
+        if let Ok(wt_paths) = tokio::task::spawn_blocking(move || {
+            collect_worktree_changed_paths(&wt_cwd, &wt_default_branch)
+        })
+        .await
+        {
+            touched_paths = merge_touched_paths(touched_paths, wt_paths);
+        }
+    }
+    let (known_pinned_revision, recently_injected_ids) = if resume_existing {
+        hold.session_memories
+            .lock()
+            .await
+            .get(scope_map_key)
+            .map_or((None, Vec::new()), |state| {
+                state.dedup_inputs(true, &route.session_id)
+            })
+    } else {
+        (None, Vec::new())
+    };
+    let mut memory_recall_req = RecallProjectMemoriesRequest {
+        query: recall_query,
+        agent_id: Some(agent_id.clone()),
+        mode: Some(skill_mode),
+        touched_paths,
+        known_pinned_revision,
+        recently_injected_ids,
+        run_id: Some(run.id.clone()),
+        record_telemetry: true,
+    };
+    let mut used_resume_memory_dedup = memory_recall_req.known_pinned_revision.is_some()
+        || !memory_recall_req.recently_injected_ids.is_empty();
+    let mut recalled_memories = agent
+        .client
+        .recall_project_memories(project_slug, &memory_recall_req)
+        .await
+        .ok()
+        .flatten();
+    let mut project_memory_section = recalled_memories
+        .as_ref()
+        .map(|r| r.prompt_section.trim())
+        .filter(|s| !s.is_empty())
+        .map(ToString::to_string);
+
     // The session already has the earlier messages, unless its last turn ended before it had read
     // them all.
     let already_seen = resume_existing
         && caps.resume_needs_session
         && existing_route
             .is_some_and(|r| r.session_id == route.session_id && r.last_error.is_none());
-    let prompt_with = |resumed: bool, prior_context: &[Message]| {
+    let prompt_with = |resumed: bool, prior_context: &[Message], memory_section: Option<&str>| {
         build_turn_prompt(&TurnPromptInput {
             agent_id,
             project: project_meta.as_ref(),
@@ -2971,14 +3041,19 @@ async fn execute_single_trigger(
             new_messages: &new_messages,
             lead_roster: trigger.lead_roster.as_deref(),
             skills_section,
+            project_memory_section: memory_section.map(ToString::to_string),
             collaborator: trigger.collaborator,
             subagent: subagent_context.clone(),
         })
     };
     let mut first_prompt = if already_seen {
-        prompt_with(true, &[])
+        prompt_with(true, &[], project_memory_section.as_deref())
     } else {
-        prompt_with(resume_existing, &prior_context)
+        prompt_with(
+            resume_existing,
+            &prior_context,
+            project_memory_section.as_deref(),
+        )
     };
 
     // 6b. Collect any unconsumed one-time tool-command approvals for this scope and consume them
@@ -3162,8 +3237,29 @@ async fn execute_single_trigger(
         if !turn_req.resume_existing {
             changed_session = true;
             lost_session = false;
+            if used_resume_memory_dedup {
+                // Attempt 1 skipped pinned/recent memories assuming an existing CLI session;
+                // re-recall the full fresh memory block for the new cold session and keep
+                // telemetry enabled (the store deduplicates `(run_id, memory_id)` so pinned and
+                // re-recalled ambient entries are captured without double-counting).
+                used_resume_memory_dedup = false;
+                memory_recall_req.known_pinned_revision = None;
+                memory_recall_req.recently_injected_ids.clear();
+                memory_recall_req.record_telemetry = true;
+                recalled_memories = agent
+                    .client
+                    .recall_project_memories(project_slug, &memory_recall_req)
+                    .await
+                    .ok()
+                    .flatten();
+                project_memory_section = recalled_memories
+                    .as_ref()
+                    .map(|r| r.prompt_section.trim())
+                    .filter(|s| !s.is_empty())
+                    .map(ToString::to_string);
+            }
             // A new session has none of the earlier messages.
-            first_prompt = prompt_with(false, &prior_context);
+            first_prompt = prompt_with(false, &prior_context, project_memory_section.as_deref());
             if caps.supports_preassigned_session_id {
                 turn_req.session_id = Uuid::new_v4().to_string();
             }
@@ -3205,6 +3301,8 @@ async fn execute_single_trigger(
         );
     }
     let limited = matches!(driver_res, Err(DriverError::UsageLimited(_)));
+
+    let attempted_session_id = turn_req.session_id.clone();
 
     // 9. Complete the dispatch run and update server-owned session state atomically.
     let completion = match driver_res {
@@ -3353,6 +3451,38 @@ async fn execute_single_trigger(
             }
         }
     };
+
+    {
+        let mut guard = hold.session_memories.lock().await;
+        if completion.run_state == DispatchRunState::Succeeded && !completion.clear_session_id {
+            let confirmed_sid = completion
+                .session_id
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .unwrap_or_else(|| attempted_session_id.trim());
+            let entry = guard.entry(scope_map_key.clone()).or_default();
+            if let Some(ref recalled) = recalled_memories {
+                let ambient_ids: Vec<String> = recalled
+                    .ambient
+                    .iter()
+                    .map(|hit| hit.memory.id.clone())
+                    .collect();
+                entry.record_injection(
+                    confirmed_sid,
+                    turn_req.resume_existing,
+                    &recalled.pinned_revision,
+                    &ambient_ids,
+                );
+            } else if !turn_req.resume_existing {
+                entry.reset();
+            }
+        } else if (completion.clear_session_id || lost_session)
+            && let Some(entry) = guard.get_mut(scope_map_key)
+        {
+            entry.reset();
+        }
+    }
 
     let recorded = report_completion(&agent.client, &completion, worker_id, hold).await;
     // Release the OS worktree lock only after the CLI process group has exited and completion has

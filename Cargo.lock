@@ -273,6 +273,7 @@ dependencies = [
  "async-trait",
  "axum",
  "bridge-core",
+ "bridge-store",
  "futures-util",
  "reqwest",
  "serde",

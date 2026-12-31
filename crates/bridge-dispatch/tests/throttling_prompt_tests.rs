@@ -23,6 +23,7 @@ fn make_input(profile: PermissionProfile) -> TurnPromptInput<'static> {
         new_messages: &[],
         lead_roster: None,
         skills_section: None,
+        project_memory_section: None,
         collaborator: false,
         subagent: None,
     }

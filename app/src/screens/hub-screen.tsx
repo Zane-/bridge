@@ -1,5 +1,5 @@
 import { useRouter } from 'expo-router';
-import React, { useCallback, useMemo, useState } from 'react';
+import React, { useCallback, useEffect, useMemo, useState } from 'react';
 import {
   Platform,
   Pressable,
@@ -18,6 +18,10 @@ import { ModalHeader } from '@/components/modal-header';
 import { formatDefaultBranchChecksBadge } from '@/lib/default-branch-checks';
 import { formatClockTime } from '@/lib/format';
 import {
+  formatMemorySummaryLine,
+  normalizeProjectMemoriesResponse,
+} from '@/lib/project-memory';
+import {
   AgentsSettingsSection,
   AgentSetupSection,
   AppearanceSettingsSection,
@@ -25,17 +29,20 @@ import {
   DispatchConfigEditorSection,
   NotificationsSettingsSection,
   ProfileEditorModal,
+  ProjectMemoryView,
   ProjectSettingsSection,
   SessionSettingsSection,
   SETTINGS_CATEGORIES,
   SETTINGS_MODULES,
   SettingsGroup,
   SettingsRow,
+  SettingsSectionCard,
   ThemeSegmentedControl,
   VoiceSettingsSection,
   type SettingsModuleId,
 } from '@/components/settings';
 import { useBridgeStore } from '@/state/bridge-store';
+import type { ProjectMemoriesCounts } from '@/types/bridge';
 import {
   DESKTOP_BREAKPOINT,
   MIN_TOUCH_TARGET,
@@ -53,12 +60,14 @@ export function HubScreen() {
   const isDesktop = width >= DESKTOP_BREAKPOINT;
 
   const {
+    api,
     agents,
     agentTelemetry,
     bridges,
     projects,
     activeProject,
     caller,
+    memoryRevision,
     connectionState,
     lastSyncedAt,
     serverUrl,
@@ -70,6 +79,29 @@ export function HubScreen() {
     hasUnseenRelease,
     openWhatsNew,
   } = useBridgeStore();
+
+  const [activeMemoryCounts, setActiveMemoryCounts] = useState<ProjectMemoriesCounts | null>(null);
+
+  useEffect(() => {
+    const slug = activeProject?.slug;
+    if (!slug) {
+      setActiveMemoryCounts(null);
+      return undefined;
+    }
+    let cancelled = false;
+    void api
+      .listProjectMemories(slug)
+      .then((res) => {
+        if (cancelled) return;
+        setActiveMemoryCounts(normalizeProjectMemoriesResponse(res, slug).counts);
+      })
+      .catch(() => {
+        if (!cancelled) setActiveMemoryCounts(null);
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [activeProject?.slug, api, memoryRevision]);
 
   // Mobile starts on the grouped index (null) and drills into modules; desktop defaults to Project.
   const [selectedModule, setSelectedModule] = useState<SettingsModuleId | null>(null);
@@ -300,6 +332,20 @@ export function HubScreen() {
             }
           />
         );
+      case 'memory':
+        return activeProject ? (
+          <ProjectMemoryView project={activeProject} />
+        ) : (
+          <SettingsSectionCard>
+            <View style={{ alignItems: 'center', gap: spacing.xs, paddingVertical: spacing.md }}>
+              <Icon name="layers" size={24} color={colors.textMuted} />
+              <Text style={[typography.headline, { color: colors.text }]}>No active project</Text>
+              <Text style={[typography.caption, { color: colors.textMuted, textAlign: 'center' }]}>
+                Select or create a project under Projects to view and manage its memory.
+              </Text>
+            </View>
+          </SettingsSectionCard>
+        );
       case 'agents':
         return <AgentsSettingsSection onOpenAgentSetup={() => setSelectedModule('mcp')} />;
       case 'notifications':
@@ -522,6 +568,11 @@ export function HubScreen() {
                         </View>
                         {showNew ? (
                           <Badge label="NEW" tone="accent" />
+                        ) : mod.id === 'memory' && activeMemoryCounts && activeMemoryCounts.needs_review > 0 ? (
+                          <Badge
+                            label={`${activeMemoryCounts.needs_review} review`}
+                            tone="warning"
+                          />
                         ) : mod.id === 'changelog' && latestRelease ? (
                           <Text
                             style={[
@@ -663,6 +714,21 @@ export function HubScreen() {
               }
               showChevron
               onPress={() => setSelectedModule('project')}
+            />
+            <SettingsRow
+              icon="layers"
+              iconTone={
+                activeMemoryCounts && activeMemoryCounts.needs_review > 0 ? 'warning' : 'accent'
+              }
+              title="Project Memory"
+              subtitle={activeProject ? formatMemorySummaryLine(activeMemoryCounts) : undefined}
+              badge={
+                activeMemoryCounts && activeMemoryCounts.needs_review > 0
+                  ? { label: `${activeMemoryCounts.needs_review} to review`, tone: 'warning' }
+                  : undefined
+              }
+              showChevron
+              onPress={() => setSelectedModule('memory')}
             />
             <SettingsRow
               icon="hub"

@@ -1005,6 +1005,20 @@ pub enum HubEvent {
         /// New `checks_status` recorded on the item.
         new_status: String,
     },
+    /// A project memory was created or updated.
+    MemoryUpdated {
+        /// Owning project slug.
+        project_slug: String,
+        /// Updated memory ID.
+        memory_id: String,
+    },
+    /// A project memory was permanently deleted.
+    MemoryDeleted {
+        /// Owning project slug.
+        project_slug: String,
+        /// Deleted memory ID.
+        memory_id: String,
+    },
 }
 
 impl HubEvent {
@@ -1042,6 +1056,8 @@ impl HubEvent {
             Self::BuildLeasesUpdated(_) => "build_leases_updated",
             Self::SubagentUpdated(_) => "subagent_updated",
             Self::PrChecksChanged { .. } => "pr_checks_changed",
+            Self::MemoryUpdated { .. } => "memory_updated",
+            Self::MemoryDeleted { .. } => "memory_deleted",
         }
     }
 
@@ -1062,7 +1078,9 @@ impl HubEvent {
             | Self::GoalUpdated { project_slug, .. }
             | Self::GoalDeleted { project_slug, .. }
             | Self::GoalEvidenceRecorded { project_slug, .. }
-            | Self::PrChecksChanged { project_slug, .. } => Some(project_slug.as_str()),
+            | Self::PrChecksChanged { project_slug, .. }
+            | Self::MemoryUpdated { project_slug, .. }
+            | Self::MemoryDeleted { project_slug, .. } => Some(project_slug.as_str()),
             Self::SessionUpdated(route) => Some(route.project_slug.as_str()),
             Self::ApprovalUpdated(approval) => Some(approval.project_slug.as_str()),
             Self::RunUpdated(run) => Some(run.project_slug.as_str()),

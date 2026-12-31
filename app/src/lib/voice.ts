@@ -926,3 +926,46 @@ export function getCallUsageSummary(usage: CallUsage | null | undefined): CallUs
     ],
   };
 }
+
+export const NATIVE_VOICE_ACTIVE_POLL_MS = 1_500;
+export const NATIVE_VOICE_IDLE_POLL_MS = 10_000;
+
+/**
+ * Determine which call IDs should be actively polled on native platforms (where Bridge uses
+ * incremental REST polling instead of browser SSE).
+ *
+ * Includes:
+ * - Any open call screen whose call is not yet known to have ended, or is still awaiting its
+ *   after-call summary within the pending window.
+ * - The call currently connected to LiveKit audio (`audioCallId`), if any.
+ * - The project's active running call (`activeCallId`), if any.
+ */
+export function collectNativePollCallIds(opts: {
+  openCallIds: Iterable<string>;
+  audioCallId: string | null;
+  activeCallId: string | null;
+  callsById: Record<string, Call>;
+  nowMs?: number;
+}): string[] {
+  const ids = new Set<string>();
+  const now = opts.nowMs ?? Date.now();
+
+  if (opts.audioCallId) {
+    ids.add(opts.audioCallId);
+  }
+  if (opts.activeCallId) {
+    ids.add(opts.activeCallId);
+  }
+  for (const id of opts.openCallIds) {
+    if (!id) continue;
+    const call = opts.callsById[id];
+    if (!call || call.ended_at === null) {
+      ids.add(id);
+      continue;
+    }
+    if (getCallSummaryState(call, now) === 'pending') {
+      ids.add(id);
+    }
+  }
+  return Array.from(ids);
+}

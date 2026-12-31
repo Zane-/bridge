@@ -1,5 +1,7 @@
 //! An Antigravity ACP process (`agy acp`) kept running for one agent in one voice call.
 //!
+//! A configured model is selected with ACP `session/set_model`, since `agy acp` has no `--model`.
+//!
 //! Verified on `agy` 1.6.1 (`docs/voice-0c-antigravity.md`):
 //! 1. Runs in a fresh empty temporary `cwd` (never a repo checkout, because
 //!    `<cwd>/.agents/mcp_config.json` and `<cwd>/.agents/hooks.json` still load even with
@@ -40,11 +42,14 @@ const CALL_MCP_SERVER_NAME: &str = "bridge-call";
 /// What every call credential starts with. An agent's own token opens far more.
 const CALL_TOKEN_PREFIX: &str = "bcall_";
 
-/// Maximum time to wait for `initialize` and `session/new`.
+/// Maximum time to wait for each handshake request.
 const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(20);
 
 /// Longest piece of stderr or CLI error text kept in an error.
 const ERROR_CHARS: usize = 400;
+
+/// Longest JSON-RPC error written to the log.
+const LOGGED_ERROR_CHARS: usize = 4000;
 
 /// How long the stderr of a process that has exited is waited for.
 const STDERR_GRACE: Duration = Duration::from_secs(2);
@@ -241,6 +246,19 @@ fn excerpt(text: &str) -> String {
     text.chars().skip(skip).collect()
 }
 
+/// Turns a JSON-RPC error into a failed turn. No `agy acp` quota refusal has been captured yet, so
+/// none is parsed as a usage limit (nor with Claude's `refused_by_limit`), and the whole error is
+/// logged for the first one to be read from.
+fn rpc_error(method: &str, error: &Value) -> DriverError {
+    let error = error.to_string();
+    let logged: String = redact_known_credentials(&error)
+        .chars()
+        .take(LOGGED_ERROR_CHARS)
+        .collect();
+    tracing::warn!(method, error = %logged, "agy acp returned a JSON-RPC error");
+    DriverError::TurnFailed(excerpt(&error))
+}
+
 /// A running isolated Antigravity ACP call session.
 #[derive(Debug)]
 pub struct AgyCallSession {
@@ -257,8 +275,9 @@ pub struct AgyCallSession {
 }
 
 impl AgyCallSession {
-    /// Starts an isolated `agy acp` process, completes `initialize` and `session/new`, and
-    /// attaches only the read-only `bcall_` HTTP MCP server.
+    /// Starts an isolated `agy acp` process, completes `initialize` and `session/new`, attaches
+    /// only the read-only `bcall_` HTTP MCP server, and selects the configured model. A model the
+    /// CLI refuses leaves the session on the CLI's default.
     ///
     /// # Errors
     /// Returns [`DriverError::Precondition`] without a `bcall_` credential, or when the CLI
@@ -269,18 +288,12 @@ impl AgyCallSession {
                 "a call session takes only a call credential".to_string(),
             ));
         }
-        if let Some(model) = config.model.as_deref().filter(|m| !m.trim().is_empty()) {
-            tracing::warn!(
-                model = model.trim(),
-                "ignoring configured model for agy acp call session until session/set_model is supported"
-            );
-        }
         let temp_root = TempDirGuard::create("bridge-agy-call")?;
         let (gem_dir, ws) = prepare_isolated_dirs(temp_root.path())?;
         let spec = command_spec(&config.binary, &gem_dir, &ws);
         let mut session = Self::spawn(&spec, Some(temp_root))?;
         let mcp_url = format!("{}/mcp", config.hub_url.trim().trim_end_matches('/'));
-        if let Err(err) = session.handshake(&ws, &mcp_url, &config.call_token).await {
+        if let Err(err) = session.open(&ws, &mcp_url, config).await {
             session.close().await;
             return Err(err);
         }
@@ -315,26 +328,59 @@ impl AgyCallSession {
         })
     }
 
+    async fn open(
+        &mut self,
+        ws: &Path,
+        mcp_url: &str,
+        config: &CallSessionConfig,
+    ) -> Result<(), DriverError> {
+        self.handshake(ws, mcp_url, &config.call_token).await?;
+        let model = config.model.as_deref().map(str::trim);
+        match model.filter(|model| !model.is_empty()) {
+            Some(model) => self.set_model(model).await,
+            None => Ok(()),
+        }
+    }
+
+    async fn set_model(&mut self, model: &str) -> Result<(), DriverError> {
+        let params = json!({ "sessionId": self.session_id, "modelId": model });
+        match self.request("session/set_model", params).await {
+            Err(DriverError::TurnFailed(error)) => {
+                tracing::warn!(
+                    model,
+                    %error,
+                    "agy acp refused the configured model; the call session uses its default"
+                );
+                Ok(())
+            }
+            outcome => outcome.map(drop),
+        }
+    }
+
+    /// Sends one handshake request and waits for its response.
+    async fn request(&mut self, method: &str, params: Value) -> Result<Value, DriverError> {
+        let id = self.send_request(method, params).await?;
+        tokio::time::timeout(HANDSHAKE_TIMEOUT, self.wait_response(method, id))
+            .await
+            .map_err(|_| DriverError::TimedOut {
+                timeout_secs: HANDSHAKE_TIMEOUT.as_secs(),
+            })?
+    }
+
     async fn handshake(
         &mut self,
         ws: &Path,
         mcp_url: &str,
         call_token: &str,
     ) -> Result<(), DriverError> {
-        let init_id = self
-            .send_request(
-                "initialize",
-                json!({ "protocolVersion": 1, "clientCapabilities": {} }),
-            )
-            .await?;
-        let _init_resp = tokio::time::timeout(HANDSHAKE_TIMEOUT, self.wait_response(init_id))
-            .await
-            .map_err(|_| DriverError::TimedOut {
-                timeout_secs: HANDSHAKE_TIMEOUT.as_secs(),
-            })??;
+        self.request(
+            "initialize",
+            json!({ "protocolVersion": 1, "clientCapabilities": {} }),
+        )
+        .await?;
 
-        let new_id = self
-            .send_request(
+        let new_resp = self
+            .request(
                 "session/new",
                 json!({
                     "cwd": ws.to_string_lossy(),
@@ -350,11 +396,6 @@ impl AgyCallSession {
                 }),
             )
             .await?;
-        let new_resp = tokio::time::timeout(HANDSHAKE_TIMEOUT, self.wait_response(new_id))
-            .await
-            .map_err(|_| DriverError::TimedOut {
-                timeout_secs: HANDSHAKE_TIMEOUT.as_secs(),
-            })??;
         let sid = new_resp["result"]["sessionId"]
             .as_str()
             .filter(|s| !s.trim().is_empty())
@@ -412,7 +453,7 @@ impl AgyCallSession {
         }
     }
 
-    async fn wait_response(&mut self, wanted_id: u64) -> Result<Value, DriverError> {
+    async fn wait_response(&mut self, method: &str, wanted_id: u64) -> Result<Value, DriverError> {
         loop {
             let Some(line) = self
                 .stdout
@@ -432,9 +473,7 @@ impl AgyCallSession {
                 && (msg.get("result").is_some() || msg.get("error").is_some())
             {
                 if let Some(err) = msg.get("error") {
-                    // Quota errors from `agy acp` haven't been captured yet, so don't run
-                    // Claude's `refused_by_limit` parser against JSON-RPC errors here.
-                    return Err(DriverError::TurnFailed(excerpt(&err.to_string())));
+                    return Err(rpc_error(method, err));
                 }
                 return Ok(msg);
             }
@@ -493,9 +532,7 @@ impl AgyCallSession {
                 && (msg.get("result").is_some() || msg.get("error").is_some())
             {
                 if let Some(err) = msg.get("error") {
-                    // Quota errors from `agy acp` haven't been captured yet, so don't run
-                    // Claude's `refused_by_limit` parser against JSON-RPC errors here.
-                    return Err(DriverError::TurnFailed(excerpt(&err.to_string())));
+                    return Err(rpc_error("session/prompt", err));
                 }
                 let stop_reason = msg["result"]["stopReason"].as_str();
                 let was_cancelled = interrupted || stop_reason == Some("cancelled");
@@ -615,6 +652,14 @@ while IFS= read -r line; do
     *'"method":"session/new"'*)
       printf '%s\n' "$line" > new.json
       printf '%s\n' "{\"jsonrpc\":\"2.0\",\"id\":$id,\"result\":{\"sessionId\":\"agy-s1\"}}" ;;
+    *'"method":"session/set_model"'*)
+      printf '%s\n' "$line" >> set_model.jsonl
+      case "$line" in
+        *no-such-model*)
+          printf '%s\n' "{\"jsonrpc\":\"2.0\",\"id\":$id,\"error\":{\"code\":-32602,\"message\":\"Unknown model ID: no-such-model\"}}" ;;
+        *)
+          printf '%s\n' "{\"jsonrpc\":\"2.0\",\"id\":$id,\"result\":{}}" ;;
+      esac ;;
     *'"method":"session/cancel"'*)
       printf '%s\n' "{\"jsonrpc\":\"2.0\",\"id\":$pending,\"result\":{\"stopReason\":\"cancelled\"}}" ;;
     *'"method":"session/prompt"'*)
@@ -658,6 +703,12 @@ done
     }
 
     async fn fake_session() -> Result<(AgyCallSession, PathBuf), DriverError> {
+        fake_session_with(None).await
+    }
+
+    async fn fake_session_with(
+        model: Option<&str>,
+    ) -> Result<(AgyCallSession, PathBuf), DriverError> {
         let root = TempDirGuard::create("bridge-agy-call-test")?;
         let (_, ws) = prepare_isolated_dirs(root.path())?;
         let ws_copy = ws.clone();
@@ -670,9 +721,11 @@ done
             nice_level: None,
         };
         let mut session = AgyCallSession::spawn(&spec, Some(root))?;
-        session
-            .handshake(&ws, "http://127.0.0.1:1/mcp", "bcall_secret")
-            .await?;
+        let config = CallSessionConfig {
+            model: model.map(str::to_string),
+            ..config()
+        };
+        session.open(&ws, "http://127.0.0.1:1/mcp", &config).await?;
         session.ready = true;
         Ok((session, ws_copy))
     }
@@ -745,6 +798,34 @@ done
                 .await
                 .is_err()
         );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn the_configured_model_is_selected_for_the_new_session() -> Result<(), DriverError> {
+        let (mut session, ws) = fake_session_with(Some(" gemini-helium-low ")).await?;
+        let sent = std::fs::read_to_string(ws.join("set_model.jsonl")).unwrap_or_default();
+        let sent: Value = serde_json::from_str(sent.trim())
+            .map_err(|err| DriverError::Precondition(err.to_string()))?;
+        assert_eq!(
+            sent["params"],
+            json!({ "sessionId": "agy-s1", "modelId": "gemini-helium-low" })
+        );
+        let reply = session.ask("hello", Duration::from_secs(10), None).await?;
+        assert_eq!(reply.text, "Heard you.");
+
+        for unset in [None, Some("  ")] {
+            let (_session, ws) = fake_session_with(unset).await?;
+            assert!(!ws.join("set_model.jsonl").exists(), "{unset:?}");
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn a_refused_model_leaves_the_session_on_the_default() -> Result<(), DriverError> {
+        let (mut session, _ws) = fake_session_with(Some("no-such-model")).await?;
+        let reply = session.ask("hello", Duration::from_secs(10), None).await?;
+        assert_eq!(reply.text, "Heard you.");
         Ok(())
     }
 

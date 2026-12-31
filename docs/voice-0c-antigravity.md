@@ -62,7 +62,7 @@ Use **Option D (`agy acp --gemini-dir <tmp> --include-default-customizations=fal
 | Mid-gen cancel latency (ms) | `125.9` (`SIGINT`, `sigint_exit:1`, trailing `status:"ERROR", error:"interrupted"`) | *skipped* | **`4.1`** (`session/cancel`, `stopReason: "cancelled"`, `30.6 s` pre-delta due to `4,186` `thoughtTokens`) |
 | Turn after cancel | `--conversation <id>` resumed cleanly: `6,836.5 ms` TTFT / `7,143.9 ms` total, `"resumed ok"` | *skipped* | Same live process: **`4,544.4 ms` TTFT / `4,551.3 ms` total**, `"Resumed ok."` |
 
-*(Context: Claude Code in zane's run `#2405` hit `566 ms` median warm TTFT and `13.4 ms` interrupt. Default `agy` model thinking tokens add ~2–4 s on short turns and hit `4,186` `thoughtTokens` / `30.6 s` pre-delta delay on the long Rust essay. `agy acp` has no `--model` CLI flag; `--mode acp` rejects `--model` explicitly until `session/set_model` is implemented and benchmarked in Task `2a`.)*
+*(Context: Claude Code in zane's run `#2405` hit `566 ms` median warm TTFT and `13.4 ms` interrupt. Default `agy` model thinking tokens add ~2–4 s on short turns and hit `4,186` `thoughtTokens` / `30.6 s` pre-delta delay on the long Rust essay. `agy acp` has no `--model` CLI flag, so this harness rejects `--model` in `--mode acp`; call sessions select the model over ACP instead, see 3.5.)*
 
 ### 3.4 Exact Isolation Probe Results
 
@@ -101,6 +101,32 @@ All 10 runtime tool outcomes in `acp_isolation_probe` (`tool_outcomes` recorded 
 4. **If `read_file` is ever re-enabled in `agent.md`:**
    - `<tmp>/.gemini/antigravity-cli/settings.json` denied `read_file(<ws>/.env)`, but `allowNonWorkspaceAccess: false` alone allowed `read_file(<parent>/outside_fake_env)`. Adding `read_file(*)`, `read_file(**)`, `read_file(/*)`, and `read_file(/**)` blocked both `outside_fake_env` and `<ws>/hello.txt`. `grep_search`, `find_by_name`, and `list_dir` remain untested.
 
+### 3.5 Model selection over ACP (`session/set_model`)
+
+Captured by a standalone live `agy` `1.6.1` probe over `agy acp` with a fresh `--gemini-dir`, an empty temporary `cwd` and no MCP servers.
+
+`session/new` returns `models.availableModels` (the same IDs `agy models` lists) and `models.currentModelId` (`gemini-4-neon-high` with a fresh `--gemini-dir`). `session/set_model` takes `{"sessionId": "...", "modelId": "gemini-helium-low"}` and answers `{"result": {}}`. A `config_option_update` naming the new model arrived during the next prompt. Errors seen:
+
+| Request | JSON-RPC `error` |
+| --- | --- |
+| Unknown `modelId` | `{"code": -32602, "message": "Unknown model ID: no-such-model"}` |
+| No `modelId` | `{"code": -32602, "message": "Unknown model ID: "}` |
+| Unknown `sessionId` | `{"code": -32002, "message": "Session not found: nope"}` |
+
+Seven one-word replies (`"Reply with one word: ready."`) in one session, in the order `neon-high`, `neon-high`, `helium-low`, `neon-low`, `neon-high`, `helium-low`, `neon-low`. This is a small sample with growing history, not a controlled benchmark:
+
+| Model | Total per turn (ms) | `thoughtTokens` |
+| --- | --- | --- |
+| `gemini-4-neon-high` | `3,589` (first), `3,016`, `2,406` | `130`, `111`, `29` |
+| `gemini-4-neon-low` | `2,847`, `3,359` | `32`, `32` |
+| `gemini-helium-low` | **`893`**, **`869`** | `0`, `0` |
+
+In this sample `gemini-helium-low` answered about three times faster, and `gemini-4-neon-low` was not measurably faster than `neon-high`.
+
+### 3.6 Quota errors over ACP: not captured
+
+No quota or usage-limit JSON-RPC error from `agy acp` has been observed, and using up the subscription just to produce one was not attempted. `call_session_agy.rs` therefore treats every ACP error as a failed turn (or a refused model) and logs it, credentials masked and cut to 4,000 characters, as `agy acp returned a JSON-RPC error`. Write a parser only from a payload captured that way.
+
 ---
 
 ## 4. Implementation Requirements & Open Checks for Task `2a` (`94e13cbb`)
@@ -108,7 +134,7 @@ All 10 runtime tool outcomes in `acp_isolation_probe` (`tool_outcomes` recorded 
 1. **Empty temporary `cwd` + fresh `--gemini-dir`:** Never point `agy acp` `cwd` at a repo checkout (prevents `<repo>/.agents/mcp_config.json` and `<repo>/.agents/hooks.json` from loading).
 2. **`agent.md` must set `tools: []` and omit `mcpServers:`:** Pass the `bcall_` read-only single-project HTTP MCP server exclusively via ACP `session/new.mcpServers`. (Keep `tools: []` unless path confinement is separately proven for any file tool.)
 3. **Host-side `session/request_permission` gate:** Auto-approve only `call_mcp_tool` targeting the `bcall_` server name and an allowed tool in `CALL_SESSION_TOOLS`; reject everything else by default.
-4. **Faster model via ACP `session/set_model`:** `agy acp` has no `--model` flag; implement and benchmark `session/set_model` (`gemini-helium-low`, `gemini-4-neon-low`) to cut the default model's thinking-token latency.
+4. **Faster model via ACP `session/set_model`:** `agy acp` has no `--model` flag; a configured `model` is applied with `session/set_model` (measurements in 3.5).
 5. **Re-verify on `agy` upgrades:** Because `mcpServers:` in `agent.md` silently broadened the toolset in `1.6.1`, keep an automated regression probe (like `--mode acp --with-canary-mcp`) asserting zero forbidden tool completions.
 6. **Legacy `driver.rs` paths:** `build_agy_read_only_settings_json_with_git_dir` allows `mcp(bridge-dispatched/*)` and `run_sandbox_recovery_turn` asks `agy` to call `bridge_post`; neither must be used for call sessions.
 7. **Option C (`google-antigravity` SDK, if ever selected):** Built-in subagent tool name is `start_subagent`; pair `policy.deny_all()` with an explicit allowlist. Bills via API key / Vertex rather than CLI OAuth.

@@ -2,9 +2,9 @@ import { expect, type Page } from '@playwright/test';
 
 import { signIn, test as base } from './fixtures';
 import { type Hub, startHub } from './hub';
-import { startWorker, VOICES } from './voice-worker';
+import { type StandInWorker, startWorker, VOICES } from './voice-worker';
 
-const test = base.extend<object, { hub: Hub }>({
+const test = base.extend<{ worker: StandInWorker }, { hub: Hub }>({
   hub: [
     async ({}, use) => {
       const hub = await startHub({ voice: true });
@@ -13,6 +13,12 @@ const test = base.extend<object, { hub: Hub }>({
     },
     { scope: 'worker' },
   ],
+  // A fixture, so its stream is closed even when the test fails.
+  worker: async ({ hub }, use) => {
+    const worker = await startWorker(hub);
+    await use(worker);
+    await worker.stop();
+  },
 });
 
 const AGENTS = [
@@ -62,12 +68,12 @@ async function watchPlayback(page: Page) {
 test('agent voices are chosen and heard, and a call shows its hand queue', async ({
   page,
   hub,
+  worker,
 }) => {
   test.setTimeout(90_000);
   await watchPlayback(page);
   await signIn(page, hub);
   const tokens = await registerAgents(page, hub);
-  const worker = await startWorker(hub);
   const visible = (text: string | RegExp) =>
     page.getByText(text, { exact: true }).filter({ visible: true });
   const button = (name: string) => page.getByRole('button', { name, exact: true });
@@ -149,7 +155,10 @@ test('agent voices are chosen and heard, and a call shows its hand queue', async
   await expect(visible('Speaking')).toHaveCount(1);
   await answer('builder-bot', 'Rebuild after the migration', 'Rebuild it after the migration.');
   await expect(visible('Up next')).toHaveCount(1);
-  expect(worker.speeches.map((s) => [s.agent_id, s.voice_id])).toEqual([['planner-bot', chosen]]);
+  // Polled: the worker's stream may trail what the page has already shown.
+  await expect
+    .poll(() => worker.speeches.map((s) => [s.agent_id, s.voice_id]))
+    .toEqual([['planner-bot', chosen]]);
 
   // Cut off: both are back as raised hands, the one that was waiting first.
   await button('Cut off speaking agent').click();
@@ -169,6 +178,4 @@ test('agent voices are chosen and heard, and a call shows its hand queue', async
   await button('Call on planner-bot').click();
   await expect.poll(() => worker.speeches.length).toBe(2);
   expect(worker.speeches[1].agent_id).toBe('planner-bot');
-
-  await worker.stop();
 });

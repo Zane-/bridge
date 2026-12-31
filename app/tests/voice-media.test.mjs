@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 
-import { DisconnectReason, RoomEvent } from 'livekit-client';
+import { DisconnectReason, RoomEvent, Track } from 'livekit-client';
 
 import { LiveKitVoiceAdapter } from '../src/lib/voice-media-room.ts';
 
@@ -29,8 +29,9 @@ function fakeRoom({ connectError = null } = {}) {
   };
 }
 
-function setup({ rooms = [fakeRoom()], acquireError = null } = {}) {
+function setup({ rooms = [fakeRoom()], acquireError = null, createRoom = null } = {}) {
   const calls = [];
+  const stopped = [];
   const queue = [...rooms];
   const platform = {
     assertSupported: () => {},
@@ -44,11 +45,13 @@ function setup({ rooms = [fakeRoom()], acquireError = null } = {}) {
     reclaim: async () => {
       calls.push('reclaim');
     },
-    attach: () => null,
+    attach: (track) => () => {
+      stopped.push(track.sid);
+    },
     startPlayback: async () => {},
   };
-  const adapter = new LiveKitVoiceAdapter(platform, () => queue.shift());
-  return { adapter, calls };
+  const adapter = new LiveKitVoiceAdapter(platform, createRoom ?? (() => queue.shift()));
+  return { adapter, calls, stopped };
 }
 
 const settle = () => new Promise((resolve) => setImmediate(resolve));
@@ -109,4 +112,42 @@ test('returning to the app reclaims the session only during a call', async () =>
   await adapter.disconnect();
   await adapter.reclaimAudioSession();
   assert.deepEqual(calls, ['acquire', 'reclaim', 'release']);
+});
+
+for (const outcome of ['resolves', 'rejects']) {
+  test(`an old join that ${outcome} late leaves the newer call's audio attached`, async () => {
+    const old = fakeRoom();
+    let finish;
+    old.connect = () =>
+      new Promise((resolve, reject) => {
+        finish = outcome === 'resolves' ? resolve : () => reject(new Error('cancelled'));
+      });
+    const next = fakeRoom();
+    const { adapter, calls, stopped } = setup({ rooms: [old, next] });
+
+    const first = adapter.connect(TICKET);
+    await settle();
+    await adapter.connect(TICKET);
+    const track = { kind: Track.Kind.Audio, sid: 'TR_next' };
+    next.emit(RoomEvent.TrackSubscribed, track, {}, { identity: 'human:b' });
+    finish();
+    await first;
+
+    assert.deepEqual(stopped, []);
+    assert.equal(adapter.getState().connected, true);
+    assert.deepEqual(calls, ['acquire']);
+    await adapter.disconnect();
+    assert.deepEqual(stopped, ['TR_next']);
+  });
+}
+
+test('a room that cannot be created releases the session and is not left connecting', async () => {
+  const { adapter, calls } = setup({
+    createRoom: () => {
+      throw new Error('no WebRTC');
+    },
+  });
+  await assert.rejects(adapter.connect(TICKET), /no WebRTC/);
+  assert.equal(adapter.getState().connecting, false);
+  assert.deepEqual(calls, ['acquire', 'release']);
 });

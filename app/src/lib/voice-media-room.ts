@@ -334,7 +334,8 @@ export class LiveKitVoiceAdapter implements VoiceMediaAdapter {
     if (this.room === target) {
       this.room = null;
     }
-    this.detachAllAudio();
+    // A newer call's room owns the attached audio; leave it alone.
+    if (this.room === null) this.detachAllAudio();
     if (!target) return;
     try {
       await target.disconnect(true);
@@ -393,28 +394,28 @@ export class LiveKitVoiceAdapter implements VoiceMediaAdapter {
     // Whoever superseded this attempt queued its own release behind the acquire.
     if (seq !== this.connectSeq) return;
 
-    const room = this.createRoom({
-      audioCaptureDefaults: captureOpts,
-      publishDefaults: {
-        stopMicTrackOnMute: false,
-      },
-      adaptiveStream: false,
-      dynacast: false,
-      disconnectOnPageLeave: true,
-    });
-    this.room = room;
-    this.bindRoomEvents(room);
-
+    let room: Room | null = null;
     try {
+      room = this.createRoom({
+        audioCaptureDefaults: captureOpts,
+        publishDefaults: {
+          stopMicTrackOnMute: false,
+        },
+        adaptiveStream: false,
+        dynacast: false,
+        disconnectOnPageLeave: true,
+      });
+      this.room = room;
+      this.bindRoomEvents(room);
       // Pass ticket.token strictly into LiveKit connect; never retain or log it.
       await room.connect(ticket.url, ticket.token, { autoSubscribe: true });
     } catch (err) {
       if (this.room === room) {
         this.room = null;
       }
-      this.detachAllAudio();
+      if (this.room === null) this.detachAllAudio();
       try {
-        await room.disconnect(true);
+        await room?.disconnect(true);
       } catch {
         // Ignore teardown error after failed connect.
       }

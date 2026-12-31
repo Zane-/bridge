@@ -1,5 +1,5 @@
 // Native (iPhone) call audio. Web resolves `voice-media.web.ts` instead.
-import { AppState, NativeModules } from 'react-native';
+import { AppState, NativeModules, Platform } from 'react-native';
 
 import { DEFAULT_AUDIO_CAPTURE_OPTIONS } from '@/lib/voice';
 
@@ -62,9 +62,12 @@ function nativeAdapter(): VoiceMediaAdapter {
     startPlayback: async () => {},
   });
 
-  AppState.addEventListener('change', (next) => {
-    if (next === 'active') void adapter.reclaimAudioSession();
-  });
+  // iOS only: elsewhere sessions aren't counted, so reclaim's stop would end call audio.
+  if (Platform.OS === 'ios') {
+    AppState.addEventListener('change', (next) => {
+      if (next === 'active') void adapter.reclaimAudioSession();
+    });
+  }
   return adapter;
 }
 

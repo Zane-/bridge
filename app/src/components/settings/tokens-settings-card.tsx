@@ -486,7 +486,7 @@ export function TokensSettingsCard() {
             <BridgeTextInput
               value={name}
               onChangeText={setName}
-              placeholder="e.g. neon-mac-worktree"
+              placeholder="e.g. claude-worktree"
               placeholderTextColor={colors.textMuted}
               autoCapitalize="none"
               autoCorrect={false}
@@ -512,7 +512,7 @@ export function TokensSettingsCard() {
             <BridgeTextInput
               value={agentId}
               onChangeText={setAgentId}
-              placeholder="e.g. neon-mac or opus-mac"
+              placeholder="e.g. claude-dev or gemini-dev"
               placeholderTextColor={colors.textMuted}
               autoCapitalize="none"
               autoCorrect={false}

@@ -822,8 +822,11 @@ async fn every_list_holds_only_the_members_projects() -> Result<()> {
 
     let mut lists = 0;
     for (method, path, access) in ROUTE_ACCESS {
-        // Live stream and binary avatar fetch have dedicated isolation tests.
-        let skip = matches!(*path, "/api/events" | "/api/profiles/{handle}/avatar");
+        // Live stream and binary avatar fetches have dedicated isolation tests.
+        let skip = matches!(
+            *path,
+            "/api/events" | "/api/profiles/{handle}/avatar" | "/api/agents/{id}/avatar"
+        );
         if *method != Method::GET || !matches!(access, MemberProjects(_)) || skip {
             continue;
         }
@@ -1000,5 +1003,60 @@ async fn a_members_wait_wakes_only_for_their_projects() -> Result<()> {
     let woken = wait.await??.to_string();
     assert_no_leak(&hub, "bridge_wait", &woken);
     assert!(woken.contains("sentinel-wait"), "{woken}");
+    Ok(())
+}
+
+#[tokio::test]
+async fn members_can_view_agent_avatars_but_cannot_modify_them() -> Result<()> {
+    let hub = hub().await?;
+    let png_data_url = "data:image/png;base64,iVBORw0KGgoAAAANSUhEUg==";
+    hub.server
+        .post_expect_json(
+            "/api/agents",
+            Some(&hub.owner),
+            json!({ "agent_id": "owner-bot", "display_name": "Owner Bot" }),
+            StatusCode::OK,
+        )
+        .await?;
+    let set_resp = hub
+        .server
+        .client
+        .put(format!(
+            "{}/api/agents/owner-bot/avatar",
+            hub.server.base_url
+        ))
+        .bearer_auth(&hub.owner)
+        .json(&json!({ "avatar_base64": png_data_url }))
+        .send()
+        .await?;
+    assert_eq!(set_resp.status(), StatusCode::OK);
+
+    // Member can fetch the agent's hub-stored avatar (matching `GET /api/agents`).
+    let get_resp = hub
+        .server
+        .client
+        .get(format!(
+            "{}/api/agents/owner-bot/avatar",
+            hub.server.base_url
+        ))
+        .bearer_auth(&hub.sam)
+        .send()
+        .await?;
+    assert_eq!(get_resp.status(), StatusCode::OK);
+    assert_eq!(get_resp.headers()["content-type"], "image/png");
+
+    // Member cannot overwrite or clear the hub owner's agent avatar.
+    let put_resp = hub
+        .server
+        .client
+        .put(format!(
+            "{}/api/agents/owner-bot/avatar",
+            hub.server.base_url
+        ))
+        .bearer_auth(&hub.sam)
+        .json(&json!({ "remove_avatar": true }))
+        .send()
+        .await?;
+    assert_eq!(put_resp.status(), StatusCode::FORBIDDEN);
     Ok(())
 }

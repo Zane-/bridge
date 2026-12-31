@@ -141,17 +141,17 @@ test('a message says why the agent it names has not started, and stops once that
     expect(res.ok(), `${route} returned ${res.status()}`).toBe(true);
     return res;
   };
-  await post('/api/agents', { agent_id: 'opus-mac', display_name: 'Opus' });
+  await post('/api/agents', { agent_id: 'claude-dev', display_name: 'Claude' });
   const sent = await post('/api/messages', {
     project_slug: 'smoke',
     channel: 'general',
-    body: '@opus-mac are you there?',
+    body: '@claude-dev are you there?',
   });
   const { seq } = await sent.json();
   // The smoke test runs no dispatcher, so this says what one would.
   const report = (reason: string | null) =>
     post('/api/dispatch/not-started', {
-      agent_id: 'opus-mac',
+      agent_id: 'claude-dev',
       project_slug: 'smoke',
       seqs: [seq],
       reason,
@@ -160,26 +160,26 @@ test('a message says why the agent it names has not started, and stops once that
   await page.goto(`${hub.url}/chat`);
   await expect(page.getByText('are you there?').first()).toBeVisible();
   await report('daily_cap');
-  await expect(page.getByText(/^Opus is waiting: out of turns for today\./)).toBeVisible();
+  await expect(page.getByText(/^Claude is waiting: out of turns for today\./)).toBeVisible();
   await report('agent_off');
-  await expect(page.getByText(/^Opus didn't start: auto-routing is switched off/)).toBeVisible();
+  await expect(page.getByText(/^Claude didn't start: auto-routing is switched off/)).toBeVisible();
   await report(null);
-  await expect(page.getByText(/^Opus (is waiting|didn't start)/)).toHaveCount(0);
+  await expect(page.getByText(/^Claude (is waiting|didn't start)/)).toHaveCount(0);
 
   // An opening post shows it on the thread itself.
   const thread = await (
-    await post('/api/threads', { project_slug: 'smoke', title: 'Plan', body: '@opus-mac plan it' })
+    await post('/api/threads', { project_slug: 'smoke', title: 'Plan', body: '@claude-dev plan it' })
   ).json();
   const listed = await page.request.get(
     `${hub.url}/api/messages?project=smoke&channel=thread:${thread.id}`,
   );
   const [opening] = await listed.json();
   await post('/api/dispatch/not-started', {
-    agent_id: 'opus-mac',
+    agent_id: 'claude-dev',
     project_slug: 'smoke',
     seqs: [opening.seq],
     reason: 'paused',
   });
   await page.goto(`${hub.url}/thread/${thread.id}`);
-  await expect(page.getByText(/^Opus is waiting: the dispatcher is paused\./)).toBeVisible();
+  await expect(page.getByText(/^Claude is waiting: the dispatcher is paused\./)).toBeVisible();
 });

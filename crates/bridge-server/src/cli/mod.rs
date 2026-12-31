@@ -267,7 +267,7 @@ pub struct ServeArgs {
     /// Required to bind a non-loopback address (forbidden with `--dev-no-auth`).
     #[arg(long)]
     pub allow_remote: bool,
-    /// Disable bearer auth on loopback ONLY (injects `zane`/`admin`; forbidden remotely).
+    /// Disable bearer auth on loopback ONLY (injects `dev-admin`/`admin`; forbidden remotely).
     #[arg(long)]
     pub dev_no_auth: bool,
     /// Optional Discord channel ID for bidirectional mirroring.

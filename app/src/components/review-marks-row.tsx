@@ -109,8 +109,8 @@ export function ReviewMarksRow({ marks }: { marks: ReviewMarks }) {
         gap: spacing.md,
       }}
     >
-      <SingleMark name={geminiName} mark={marks.neon} />
-      <SingleMark name={claudeName} mark={marks.tuppence} />
+      <SingleMark name={geminiName} mark={marks.gemini} />
+      <SingleMark name={claudeName} mark={marks.claude} />
       <SingleMark name="Checks" mark={marks.checks} />
     </View>
   );

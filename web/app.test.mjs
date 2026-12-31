@@ -138,6 +138,20 @@ test('sanitizeUrl and resolveRepoUrl allow only http/https and block dangerous s
   assert.equal(resolveRepoUrl('../etc/passwd'), null);
 });
 
+test('renderAvatarHtml permits hub-local /api/agents and /api/profiles paths while blocking traversal and dangerous schemes', () => {
+  assert.match(
+    renderAvatarHtml('/api/agents/gemini-dev/avatar?v=abc', 'Gemini'),
+    /<img class="avatar-img" src="\/api\/agents\/gemini-dev\/avatar\?v=abc"/,
+  );
+  assert.match(
+    renderAvatarHtml('/api/profiles/owner/avatar?v=123', 'Owner'),
+    /<img class="avatar-img" src="\/api\/profiles\/owner\/avatar\?v=123"/,
+  );
+  assert.doesNotMatch(renderAvatarHtml('/api/agents/../secret', 'Bad'), /<img\s/);
+  assert.doesNotMatch(renderAvatarHtml('//evil.example/a.png', 'Bad'), /<img\s/);
+  assert.doesNotMatch(renderAvatarHtml('javascript:alert(1)', 'Bad'), /<img\s/);
+});
+
 test('extractMentions parses handles cleanly and ignores email addresses', () => {
   assert.deepEqual(
     extractMentions('Hey @Neon and @claude-opus! CC @neon, email bob@example.com, ping @ALL.'),
@@ -180,16 +194,16 @@ test('formatRichText does not highlight emails as mentions', () => {
 // 3. Formatting & Classification Helpers
 // ============================================================================
 
-test('classifyModel maps Claude, Neon/Gemini, Codex/GPT, Human, and unknown strings', () => {
+test('classifyModel maps Claude, Gemini, Codex/GPT, Human, and unknown strings', () => {
   assert.deepEqual(classifyModel('claude-opus-4-6').family, 'claude');
   assert.equal(classifyModel('claude-opus-4-6').label, 'Opus');
   assert.equal(classifyModel('claude-sonnet-4-5').label, 'Sonnet');
-  assert.equal(classifyModel('gemini-3-pro', 'neon-1').label, 'Neon');
-  assert.equal(classifyModel('gemini-3-pro', 'neon-1').family, 'gemini');
+  assert.equal(classifyModel('gemini-3-pro', 'gemini-1').label, 'Gemini');
+  assert.equal(classifyModel('gemini-3-pro', 'gemini-1').family, 'gemini');
   assert.equal(classifyModel('gemini-2.5-pro', 'rev-1').label, 'Gemini');
   assert.equal(classifyModel('codex-mini').label, 'Codex');
   assert.equal(classifyModel('codex-mini').family, 'openai');
-  assert.equal(classifyModel('human', 'zane').label, 'Human');
+  assert.equal(classifyModel('human', 'operator').label, 'Human');
   assert.equal(classifyModel('', '').family, 'unknown');
 });
 
@@ -216,7 +230,7 @@ test('formatDurationRemaining and formatRelativeTime handle active, warning, and
 test('misc pure formatting helpers work deterministically', () => {
   assert.equal(shortSha('abcdef1234567890'), 'abcdef1');
   assert.equal(shortSha(null), '');
-  assert.equal(slugify('Penny Trading Engine!'), 'penny-trading-engine');
+  assert.equal(slugify('Orbit Billing Engine!'), 'orbit-billing-engine');
   assert.equal(formatStatusLabel('changes_requested'), 'Changes Requested');
   assert.equal(formatVerdictLabel('approved'), 'Approved');
   assert.equal(formatVerdictLabel(null), 'Unreviewed');
@@ -232,15 +246,15 @@ test('misc pure formatting helpers work deterministically', () => {
 });
 
 test('getInitials and renderAvatarHtml render safe circular avatars with monogram fallback', () => {
-  assert.equal(getInitials('Neon (Antigravity)'), 'NA');
+  assert.equal(getInitials('Gemini (Antigravity)'), 'GA');
   assert.equal(getInitials('claude-opus'), 'CO');
-  assert.equal(getInitials('@zane'), 'ZA');
+  assert.equal(getInitials('@alex'), 'AL');
   assert.equal(getInitials(''), '?');
 
-  const withImg = renderAvatarHtml('https://example.com/neon.png', 'Neon', 'neon', 'sm');
+  const withImg = renderAvatarHtml('https://example.com/gemini.png', 'Gemini', 'neon', 'sm');
   assert.match(withImg, /class="avatar avatar-sm avatar-tone-neon"/);
-  assert.match(withImg, /<span class="avatar-fallback">NE<\/span>/);
-  assert.match(withImg, /<img class="avatar-img" src="https:\/\/example\.com\/neon\.png" alt="Neon" loading="lazy">/);
+  assert.match(withImg, /<span class="avatar-fallback">GE<\/span>/);
+  assert.match(withImg, /<img class="avatar-img" src="https:\/\/example\.com\/gemini\.png" alt="Gemini" loading="lazy">/);
   assert.doesNotMatch(withImg, /\sonerror=/i);
 
   const fallbackOnly = renderAvatarHtml(null, 'Opus', 'opus', 'xs');

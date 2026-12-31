@@ -6,8 +6,6 @@ import { getInitials, sanitizeHttpUrl } from '@/lib/format';
 import { useOptionalBridgeMedia } from '@/state/bridge-store';
 import { useAppTheme } from '@/theme';
 
-const LOCAL_NEON = require('@/assets/images/neon.png');
-const LOCAL_TUPPENCE = require('@/assets/images/tuppence.png');
 const LOCAL_BRIDGE = require('@/assets/images/bridge.png');
 
 export interface AvatarProps {
@@ -23,10 +21,6 @@ export interface AvatarProps {
 
 function getLocalFallbackAsset(name: string, agentId?: string | null): number | null {
   const probe = `${name} ${agentId ?? ''}`.toLowerCase();
-  if (probe.includes('neon') || probe.includes('gemini')) return LOCAL_NEON;
-  if (probe.includes('tuppence') || probe.includes('opus') || probe.includes('claude')) {
-    return LOCAL_TUPPENCE;
-  }
   if (probe.includes('bridge') || probe.includes('system')) return LOCAL_BRIDGE;
   return null;
 }
@@ -38,7 +32,9 @@ function resolveAvatarUri(raw: string | null | undefined, serverUrl: string): {
   const trimmed = raw?.trim();
   if (!trimmed) return null;
   if (
-    (trimmed.startsWith('/api/profiles/') || trimmed.startsWith('/api/attachments/')) &&
+    (trimmed.startsWith('/api/profiles/') ||
+      trimmed.startsWith('/api/agents/') ||
+      trimmed.startsWith('/api/attachments/')) &&
     !trimmed.includes('..') &&
     !trimmed.startsWith('//')
   ) {
@@ -72,6 +68,8 @@ export const Avatar = React.memo(function Avatar({
   const profileAvatarUrl = useMemo(() => {
     if (avatarUrl) return avatarUrl;
     if (!idLower || !media) return null;
+    const fromAgents = media.agentProfilesById.get(idLower)?.avatar_url;
+    if (fromAgents) return fromAgents;
     const fromMembers = media.humanMembersById.get(idLower)?.avatar_url;
     if (fromMembers) return fromMembers;
     if (media.caller?.agent_id?.toLowerCase() === idLower && media.caller.avatar_url) {

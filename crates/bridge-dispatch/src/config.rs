@@ -726,9 +726,9 @@ impl EffectiveProjectPolicy {
 /// Per-agent dispatch configuration (opt-in via `enabled = true`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AgentDispatchConfig {
-    /// Bridge agent handle (e.g. `"opus-mac"`, `"neon-mac"`).
+    /// Bridge agent handle (e.g. `"claude-dev"`, `"gemini-dev"`).
     pub agent_id: String,
-    /// Optional human-friendly display name also matched in `@mentions` (e.g. `"Tuppence"`, `"Neon"`).
+    /// Optional human-friendly display name also matched in `@mentions` (e.g. `"Claude"`, `"Gemini"`).
     #[serde(default)]
     pub display_name: Option<String>,
     /// Underlying CLI runtime driver.
@@ -1053,27 +1053,21 @@ token_file = "~/.local/share/bridge/admin.token"
 poll_interval_secs = 15
 waiter_grace_secs = 120
 
-[projects.bridge]
+[projects.my-project]
 enabled = false
-cwd = "~/Projects/bridge"
+cwd = "~/Projects/my-project"
 allow_agent_worktree_edit = true
 allow_approval_gated_merge = false
 # Optional triage lead: an @all-only message wakes just this agent, which answers or hands off.
-# lead_agent = "opus-mac"
-
-[projects.penny]
-enabled = false
-cwd = "~/Projects/penny"
-allow_agent_worktree_edit = false
-allow_approval_gated_merge = false
+# lead_agent = "claude-dev"
 
 [[agents]]
-agent_id = "opus-mac"
-display_name = "Tuppence"
+agent_id = "claude-dev"
+display_name = "Claude"
 runtime = "claude"
 enabled = false
-token_file = "~/.local/share/bridge/opus.token"
-allowed_projects = ["bridge", "penny"]
+token_file = "~/.local/share/bridge/claude-dev.token"
+allowed_projects = ["my-project"]
 permission_profile = "read_review_reply"
 max_concurrent = 0
 turn_timeout_secs = 1800
@@ -1083,12 +1077,12 @@ rotate_after_idle_secs = 14400
 max_agent_bounces = 6
 
 [[agents]]
-agent_id = "neon-mac"
-display_name = "Neon"
+agent_id = "gemini-dev"
+display_name = "Gemini"
 runtime = "agy"
 enabled = false
-token_file = "~/.local/share/bridge/neon.token"
-allowed_projects = ["bridge", "penny"]
+token_file = "~/.local/share/bridge/gemini-dev.token"
+allowed_projects = ["my-project"]
 permission_profile = "read_review_reply"
 max_concurrent = 0
 turn_timeout_secs = 1800

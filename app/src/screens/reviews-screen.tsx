@@ -41,7 +41,7 @@ import type { ReviewBucket } from '@/types/bridge';
 
 function bucketColor(bucket: ReviewBucket, colors: ReturnType<typeof useAppTheme>['colors']): string {
   switch (bucket) {
-    case 'needs_zane':
+    case 'needs_owner':
     case 'needs_author':
       return colors.danger;
     case 'needs_reviewer':
@@ -55,7 +55,7 @@ function bucketColor(bucket: ReviewBucket, colors: ReturnType<typeof useAppTheme
 
 function bucketTone(bucket: ReviewBucket): BadgeTone {
   switch (bucket) {
-    case 'needs_zane':
+    case 'needs_owner':
     case 'needs_author':
       return 'danger';
     case 'needs_reviewer':
@@ -69,7 +69,7 @@ function bucketTone(bucket: ReviewBucket): BadgeTone {
 
 function bucketIcon(bucket: ReviewBucket): IconName {
   switch (bucket) {
-    case 'needs_zane':
+    case 'needs_owner':
       return 'alert';
     case 'needs_reviewer':
       return 'clock';
@@ -177,7 +177,7 @@ export function ReviewsScreen() {
 
   const bucketCounts = useMemo(() => {
     const counts: Record<ReviewBucket, number> = {
-      needs_zane: 0,
+      needs_owner: 0,
       needs_reviewer: 0,
       needs_author: 0,
       running: 0,
@@ -257,12 +257,12 @@ export function ReviewsScreen() {
                 },
               ]
             : []),
-          ...(bucketCounts.needs_zane > 0
+          ...(bucketCounts.needs_owner > 0
             ? [
                 {
-                  id: 'needs_zane',
+                  id: 'needs_owner',
                   label: NEEDS_OWNER_LABEL,
-                  count: bucketCounts.needs_zane,
+                  count: bucketCounts.needs_owner,
                   icon: 'alert' as const,
                   tone: 'danger' as const,
                 },
@@ -668,7 +668,7 @@ export function ReviewsScreen() {
                   </View>
                 </View>
 
-                {/* Line 3: Fixed-order Neon · Tuppence · Checks marks */}
+                {/* Line 3: Fixed-order Gemini · Claude · Checks marks */}
                 <ReviewMarksRow marks={summary.review_marks} />
 
                 {/* Line 4: Exact merge-gate status / blockers bound to head_sha */}

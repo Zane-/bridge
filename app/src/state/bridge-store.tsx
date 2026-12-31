@@ -95,6 +95,7 @@ import type {
   RunEvent,
   SendMessageToResponse,
   SessionRoute,
+  SetAgentAvatarInput,
   SetProjectIconInput,
   SteerMode,
   SubagentTask,
@@ -250,6 +251,7 @@ interface BridgeStoreValue {
   syncGitHub: (projectSlug?: string) => Promise<void>;
   upsertProject: (payload: UpsertProjectInput) => Promise<Project>;
   setProjectIcon: (slug: string, payload: SetProjectIconInput) => Promise<Project>;
+  setAgentAvatar: (agentId: string, payload: SetAgentAvatarInput) => Promise<AgentPresence>;
   getGithubRepoOptions: () => Promise<GithubRepoOptionsResponse>;
   createProjectWithGithubRepo: (
     payload: CreateGithubRepoProjectInput,
@@ -1290,26 +1292,12 @@ export function BridgeStoreProvider({ children }: { children: React.ReactNode })
       }
 
       try {
-        let data = await api.getBootstrap(savedProject || undefined, {
+        const data = await api.getBootstrap(savedProject || undefined, {
           skipAuthCallback: true,
           serverUrlOverride: resolvedUrl,
           tokenOverride: creds.token || undefined,
         });
         if (!mounted) return;
-
-        // When no project was previously saved, prefer 'penny' if available (or the project
-        // with the most recent activity) rather than strictly alphabetical first.
-        if (!savedProject && data.projects.length > 1) {
-          const penny = data.projects.find((p) => p.slug === 'penny');
-          if (penny && data.active_project !== 'penny') {
-            data = await api.getBootstrap('penny', {
-              skipAuthCallback: true,
-              serverUrlOverride: resolvedUrl,
-              tokenOverride: creds.token || undefined,
-            });
-            if (!mounted) return;
-          }
-        }
 
         applyBootstrap(data);
         setAuthPhase('authenticated');
@@ -1487,6 +1475,25 @@ export function BridgeStoreProvider({ children }: { children: React.ReactNode })
             const existing = prev.find((x) => x.agent_id === agent.agent_id);
             if (existing && sameAgent(existing, agent)) return prev;
             return upsertByKey(prev, agent, (x) => x.agent_id);
+          });
+          setAgentTelemetry((prev) => {
+            let changed = false;
+            const next = prev.map((entry) => {
+              if (entry.agent_id.toLowerCase() !== agent.agent_id.toLowerCase()) return entry;
+              if (
+                (entry.avatar_url ?? null) === (agent.avatar_url ?? null) &&
+                entry.display_name === agent.display_name
+              ) {
+                return entry;
+              }
+              changed = true;
+              return {
+                ...entry,
+                display_name: agent.display_name,
+                avatar_url: agent.avatar_url,
+              };
+            });
+            return changed ? next : prev;
           });
           break;
         }
@@ -2505,6 +2512,29 @@ export function BridgeStoreProvider({ children }: { children: React.ReactNode })
         payload.remove_icon
           ? `Removed custom icon for "${updated.name}"`
           : `Updated icon for "${updated.name}"`,
+        'success',
+      );
+      return updated;
+    },
+    [api, showToast],
+  );
+
+  const setAgentAvatarAction = useCallback(
+    async (agentId: string, payload: SetAgentAvatarInput) => {
+      const updated = await api.setAgentAvatar(agentId, payload);
+      setAgents((prev) => upsertByKey(prev, updated, (a) => a.agent_id.toLowerCase()));
+      setAgentTelemetry((prev) =>
+        prev.map((entry) =>
+          entry.agent_id.toLowerCase() === updated.agent_id.toLowerCase()
+            ? { ...entry, display_name: updated.display_name, avatar_url: updated.avatar_url }
+            : entry,
+        ),
+      );
+      const label = updated.display_name || updated.agent_id;
+      showToast(
+        payload.remove_avatar
+          ? `Removed custom avatar for "${label}"`
+          : `Updated avatar for "${label}"`,
         'success',
       );
       return updated;
@@ -3663,6 +3693,7 @@ export function BridgeStoreProvider({ children }: { children: React.ReactNode })
       syncGitHub,
       upsertProject: upsertProjectAction,
       setProjectIcon: setProjectIconAction,
+      setAgentAvatar: setAgentAvatarAction,
       getGithubRepoOptions: getGithubRepoOptionsAction,
       createProjectWithGithubRepo: createProjectWithGithubRepoAction,
       setDispatchPaused: setDispatchPausedAction,
@@ -3811,6 +3842,7 @@ export function BridgeStoreProvider({ children }: { children: React.ReactNode })
       syncGitHub,
       upsertProjectAction,
       setProjectIconAction,
+      setAgentAvatarAction,
       getGithubRepoOptionsAction,
       createProjectWithGithubRepoAction,
       setDispatchPausedAction,

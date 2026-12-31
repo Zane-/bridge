@@ -35,9 +35,9 @@ async fn project_context_upsert_get_and_github_sync() {
         "bridge_project_upsert",
         json!({
             "slug": "penny",
-            "name": "Penny Trading Engine",
-            "repo": "acme/penny",
-            "goal": "High-integrity Rust trading engine",
+            "name": "Orbit Billing Engine",
+            "repo": "acme/orbit",
+            "goal": "High-integrity Rust billing engine",
             "codepaths": ["/path/to/my-app", "https://github.com/acme/my-app"],
             "conventions": "Build inside scripts/dev.sh; forbid unsafe"
         }),
@@ -45,7 +45,7 @@ async fn project_context_upsert_get_and_github_sync() {
     .await
     .unwrap();
     assert!(!is_err);
-    assert_eq!(project["goal"], "High-integrity Rust trading engine");
+    assert_eq!(project["goal"], "High-integrity Rust billing engine");
     assert_eq!(project["codepaths"].as_array().unwrap().len(), 2);
 
     let (is_err, _) = call_tool(
@@ -231,7 +231,7 @@ async fn register_validates_avatar_url_and_returns_in_who() {
         assert_eq!(err["code"], "invalid_input");
     }
 
-    let avatar = "https://raw.githubusercontent.com/Zane-/bridge/main/assets/avatars/neon.png";
+    let avatar = "https://example.com/avatars/agent.png";
     let (is_err, reg) = call_tool(
         &client,
         &agent_base,

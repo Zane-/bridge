@@ -18,7 +18,7 @@ PYTHONPATH=voice-worker python3 -m bridge_voice_worker.worker --self-test
 ```
 
 ## Running against a Bridge hub (real local speech — default)
-Per zane's decision in `thread:ec57b562` (`#2405`), running **without** `--fake-vendors` uses local **`mlx-whisper`** (STT) and **`kokoro-onnx`** (TTS) on Apple Silicon ($0 spend, zero cloud audio egress):
+Running **without** `--fake-vendors` uses local **`mlx-whisper`** (STT) and **`kokoro-onnx`** (TTS) on Apple Silicon ($0 spend, zero cloud audio egress):
 
 ```bash
 cd voice-worker
@@ -29,10 +29,10 @@ uv sync --extra livekit --extra local
 
 export BRIDGE_HUB_URL="http://127.0.0.1:4100"
 export BRIDGE_VOICE_WORKER_TOKEN="..."  # same >=32-char secret configured on hub
-# Optional overrides (defaults: opus-mac -> af_heart, neon-mac -> am_michael):
-# export BRIDGE_VOICE_MAP='{"opus-mac":"af_heart","neon-mac":"am_michael"}'
+# Optional overrides (map each agent handle to a distinct Kokoro voice):
+# export BRIDGE_VOICE_MAP='{"claude-dev":"af_heart","gemini-dev":"am_michael"}'
 # export BRIDGE_MLX_WHISPER_MODEL="mlx-community/whisper-large-v3-turbo"
-# export BRIDGE_MLX_WHISPER_PROMPT="Bridge, opus-mac, neon-mac, Tuppence, Neon, Zane, bridge-dispatch, ..."
+# export BRIDGE_MLX_WHISPER_PROMPT="Bridge, claude-dev, gemini-dev, Claude, Gemini, bridge-dispatch, ..."
 # export BRIDGE_STT_MIN_UTTERANCE_SECS=0.12  # voiced audio needed before Whisper runs
 # export BRIDGE_KOKORO_MODEL_PATH="$HOME/.local/share/bridge/voice/kokoro-v1.0.onnx"
 # export BRIDGE_KOKORO_VOICES_PATH="$HOME/.local/share/bridge/voice/voices-v1.0.bin"

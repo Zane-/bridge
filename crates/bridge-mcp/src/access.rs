@@ -13,6 +13,7 @@ use crate::tools::TOOL_NAMES;
 /// One rule per entry of [`TOOL_NAMES`].
 pub const TOOL_ACCESS: [(&str, MemberAccess); TOOL_NAMES.len()] = [
     ("bridge_register", OwnData),
+    ("bridge_agent_avatar_set", OwnerOnly),
     ("bridge_who", MemberProjects(Viewer)),
     // Sets codepaths, repo and default branch, which decide what runs on the hub machine.
     ("bridge_project_upsert", OwnerOnly),

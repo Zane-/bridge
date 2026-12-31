@@ -71,7 +71,7 @@ async fn projects_context_upsert_and_agents_crud() {
             name: "Penny".to_string(),
             repo: Some("org/penny".to_string()),
             default_branch: Some("develop".to_string()),
-            goal: Some("Algorithmic trading platform".to_string()),
+            goal: Some("Real-time billing platform".to_string()),
             codepaths: Some(vec!["/path/to/my-app".to_string()]),
             conventions: Some("Build in dev.sh".to_string()),
             discord_channel_id: Some("111222333".to_string()),
@@ -120,7 +120,7 @@ async fn projects_context_upsert_and_agents_crud() {
     assert_eq!(updated.created_at, p1.created_at);
     assert_eq!(updated.repo.as_deref(), Some("org/penny"));
     assert_eq!(updated.default_branch, "develop");
-    assert_eq!(updated.goal, "Algorithmic trading platform");
+    assert_eq!(updated.goal, "Real-time billing platform");
     assert_eq!(updated.codepaths, vec!["/path/to/my-app"]);
     assert_eq!(updated.conventions, "Use cargo nextest");
     assert_eq!(updated.discord_channel_id.as_deref(), Some("111222333"));
@@ -810,4 +810,90 @@ async fn work_item_is_fork_persists_on_create_update_and_pr_change() {
         .await
         .expect("reassign pr_number");
     assert!(!reassigned.is_fork);
+}
+
+#[tokio::test]
+async fn agent_local_avatar_store_roundtrip_preserves_across_reregister_and_clears() {
+    let store = SqliteStore::open_in_memory().expect("open store");
+    let png_bytes: Vec<u8> = vec![
+        0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A, 0x00, 0x00, 0x00, 0x0D, 0x49, 0x48, 0x44,
+        0x52,
+    ];
+
+    // Setting an avatar for an unknown agent fails with NotFound.
+    assert!(matches!(
+        store
+            .set_agent_avatar("missing-agent", Some(png_bytes.clone()))
+            .await,
+        Err(BridgeError::NotFound(_))
+    ));
+
+    store
+        .register_agent(RegisterAgent {
+            agent_id: "gemini-dev".to_string(),
+            display_name: "Gemini".to_string(),
+            model: "gemini-3-pro".to_string(),
+            environment: "antigravity".to_string(),
+            capabilities: vec!["code".to_string()],
+            avatar_url: Some("https://example.com/old.png".to_string()),
+        })
+        .await
+        .expect("register agent");
+
+    // Non-raster payloads (e.g. SVG) are rejected.
+    assert!(matches!(
+        store
+            .set_agent_avatar("gemini-dev", Some(b"<svg></svg>".to_vec()))
+            .await,
+        Err(BridgeError::InvalidInput(_))
+    ));
+
+    let mut rx = store.subscribe();
+    let updated = store
+        .set_agent_avatar("GEMINI-DEV", Some(png_bytes.clone()))
+        .await
+        .expect("set local agent avatar");
+    let local_url = updated.avatar_url.as_deref().expect("local avatar url set");
+    assert!(
+        local_url.starts_with("/api/agents/gemini-dev/avatar?v="),
+        "unexpected avatar url: {local_url}"
+    );
+    assert!(matches!(rx.try_recv(), Ok(HubEvent::AgentUpdated(_))));
+
+    let stored = store
+        .get_agent_avatar("gemini-dev")
+        .await
+        .expect("get avatar")
+        .expect("avatar stored");
+    assert_eq!(stored.agent_id, "gemini-dev");
+    assert_eq!(stored.content_type, "image/png");
+    assert_eq!(stored.data, png_bytes);
+
+    // Re-registering without an avatar preserves the hub-stored local avatar.
+    let refreshed = store
+        .register_agent(RegisterAgent {
+            agent_id: "gemini-dev".to_string(),
+            display_name: "Gemini".to_string(),
+            model: "gemini-3-pro".to_string(),
+            environment: "antigravity".to_string(),
+            capabilities: vec!["code".to_string()],
+            avatar_url: None,
+        })
+        .await
+        .expect("re-register agent");
+    assert_eq!(refreshed.avatar_url.as_deref(), Some(local_url));
+
+    // Clearing removes both the blob and any external URL.
+    let cleared = store
+        .set_agent_avatar("gemini-dev", None)
+        .await
+        .expect("clear avatar");
+    assert_eq!(cleared.avatar_url, None);
+    assert!(
+        store
+            .get_agent_avatar("gemini-dev")
+            .await
+            .expect("get cleared avatar")
+            .is_none()
+    );
 }

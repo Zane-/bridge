@@ -387,7 +387,10 @@ impl DiscordBridge {
         let avatar_url = agent
             .and_then(|a| a.avatar_url)
             .map(|u| u.trim().to_string())
-            .filter(|u| !u.is_empty())
+            .filter(|u| {
+                let lower = u.to_ascii_lowercase();
+                lower.starts_with("https://") || lower.starts_with("http://")
+            })
             .unwrap_or_else(|| DEFAULT_BRIDGE_AVATAR_URL.to_string());
         (username, avatar_url)
     }

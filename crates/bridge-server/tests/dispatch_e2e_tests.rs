@@ -35,7 +35,7 @@ async fn dispatch_api_lifecycle_rbac_and_bootstrap() -> Result<()> {
         "scope_key": "thread:t1",
         "reply_channel": "thread:t1",
         "runtime": "claude",
-        "cwd": "/Users/zane/Projects/bridge",
+        "cwd": "/workspace/bridge",
         "permission_profile": "read_review_reply",
         "preassigned_session_id": "uuid-opus-1",
         "trigger_seq": 100,

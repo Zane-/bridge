@@ -174,7 +174,7 @@ pub(crate) async fn execute_health_check(
                     "- {item_label} — approved @ `{short_sha}` ({age_label}){ping}"
                 ));
             }
-            ReviewBucket::NeedsZane | ReviewBucket::Running => {}
+            ReviewBucket::NeedsOwner | ReviewBucket::Running => {}
         }
     }
 

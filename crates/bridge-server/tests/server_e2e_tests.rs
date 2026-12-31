@@ -229,7 +229,7 @@ async fn auth_fails_closed_on_api_and_mcp_and_enforces_rbac() {
 }
 
 #[tokio::test]
-async fn dev_no_auth_loopback_injects_zane_admin_caller() {
+async fn dev_no_auth_loopback_injects_dev_admin_caller() {
     let srv = TestServer::spawn(AuthConfig::dev_no_auth(), vec![])
         .await
         .unwrap();
@@ -247,7 +247,7 @@ async fn dev_no_auth_loopback_injects_zane_admin_caller() {
         .post_expect_json("/api/messages", None, body, StatusCode::CREATED)
         .await
         .unwrap();
-    assert_eq!(msg["author_id"], "zane");
+    assert_eq!(msg["author_id"], "dev-admin");
 }
 
 #[tokio::test]
@@ -269,7 +269,7 @@ async fn rest_projects_items_claims_reviews_and_locks() {
         .get_json("/api/projects/penny", Some(&neon))
         .await
         .unwrap();
-    assert_eq!(proj["goal"], "Rust algorithmic trading platform");
+    assert_eq!(proj["goal"], "Real-time analytics and billing workspace");
     assert_eq!(proj["codepaths"].as_array().unwrap().len(), 2);
     assert_eq!(proj["discord_channel_id"], "111222333444");
 
@@ -505,7 +505,10 @@ async fn mcp_initialize_tools_project_thread_and_wait_wakeup() {
         )
         .await
         .unwrap();
-    assert_eq!(proj["project"]["goal"], "Rust algorithmic trading platform");
+    assert_eq!(
+        proj["project"]["goal"],
+        "Real-time analytics and billing workspace"
+    );
 
     let thr_args = json!({"project_slug": "penny", "title": "Architecture review", "category": "architecture", "body": "MCP streaming", "tags": ["mcp"]});
     let tid = srv
@@ -1138,16 +1141,16 @@ async fn review_queue_returns_server_computed_summaries_and_stale_old_head_marks
         .unwrap();
     let pr_id = pr["id"].as_str().unwrap();
 
-    // Before review: server says "Waiting for Neon".
+    // Before review: server says "Waiting for Gemini".
     let queue1 = srv
         .get_json("/api/review-queue?project=penny", Some(&neon))
         .await
         .unwrap();
     let entry1 = queue1.as_array().unwrap().first().unwrap();
-    assert_eq!(entry1["review_status"], "Waiting for Neon");
+    assert_eq!(entry1["review_status"], "Waiting for Gemini");
     assert_eq!(entry1["review_bucket"], "needs_reviewer");
-    assert_eq!(entry1["review_marks"]["neon"]["label"], "Waiting");
-    assert_eq!(entry1["review_marks"]["tuppence"]["label"], "Author");
+    assert_eq!(entry1["review_marks"]["gemini"]["label"], "Waiting");
+    assert_eq!(entry1["review_marks"]["claude"]["label"], "Author");
     assert_eq!(entry1["review_marks"]["checks"]["label"], "Passing");
 
     // Neon approves exact SHA -> bootstrap review_summaries says "Ready to merge".
@@ -1174,11 +1177,11 @@ async fn review_queue_returns_server_computed_summaries_and_stale_old_head_marks
         "Ready to merge"
     );
     assert_eq!(
-        boot["review_summaries"][pr_id]["review_marks"]["neon"]["label"],
+        boot["review_summaries"][pr_id]["review_marks"]["gemini"]["label"],
         "Approved"
     );
 
-    // Advance head_sha -> Neon's previous approval turns stale ("Old head") and status asks for re-review.
+    // Advance head_sha -> previous approval turns stale ("Old head") and status asks for re-review.
     assert_eq!(
         srv.patch_status(
             &format!("/api/items/{pr_id}"),
@@ -1195,8 +1198,8 @@ async fn review_queue_returns_server_computed_summaries_and_stale_old_head_marks
         .unwrap();
     let entry2 = queue2.as_array().unwrap().first().unwrap();
     assert_eq!(entry2["review_status"], "New head, review again");
-    assert_eq!(entry2["review_marks"]["neon"]["label"], "Old head");
-    assert_eq!(entry2["review_marks"]["neon"]["stale"], true);
+    assert_eq!(entry2["review_marks"]["gemini"]["label"], "Old head");
+    assert_eq!(entry2["review_marks"]["gemini"]["stale"], true);
 }
 
 #[tokio::test]
@@ -2117,5 +2120,174 @@ async fn bootstrap_always_includes_core_chat_channels_under_high_item_traffic() 
     assert_eq!(
         general_msgs,
         vec!["general hello 0", "general hello 1", "general hello 2"]
+    );
+}
+
+#[tokio::test]
+async fn rest_local_agent_avatar_roundtrip_and_self_only_auth() {
+    let srv = TestServer::spawn(AuthConfig::fail_closed(), vec![])
+        .await
+        .unwrap();
+    let (_, admin_tok) = srv.mint_token("owner", AgentRole::Admin).await.unwrap();
+    let (_, gemini_tok) = srv
+        .mint_token("gemini-dev", AgentRole::Agent)
+        .await
+        .unwrap();
+    let (_, claude_tok) = srv
+        .mint_token("claude-dev", AgentRole::Agent)
+        .await
+        .unwrap();
+
+    for (tok, id, name) in [
+        (&gemini_tok, "gemini-dev", "Gemini"),
+        (&claude_tok, "claude-dev", "Claude"),
+    ] {
+        srv.post_expect_json(
+            "/api/agents",
+            Some(tok),
+            json!({ "agent_id": id, "display_name": name }),
+            StatusCode::OK,
+        )
+        .await
+        .unwrap();
+    }
+
+    let png_bytes: &[u8] = &[
+        0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A, 0x00, 0x00, 0x00, 0x0D, 0x49, 0x48, 0x44,
+        0x52,
+    ];
+    let png_data_url = "data:image/png;base64,iVBORw0KGgoAAAANSUhEUg==";
+
+    // A non-admin agent cannot overwrite another agent's avatar.
+    let forbidden = srv
+        .client
+        .put(format!("{}/api/agents/gemini-dev/avatar", srv.base_url))
+        .bearer_auth(&claude_tok)
+        .json(&json!({ "avatar_base64": png_data_url }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(forbidden.status(), StatusCode::FORBIDDEN);
+
+    // An agent can set its own local hub-stored avatar via REST.
+    let set_resp = srv
+        .client
+        .put(format!("{}/api/agents/gemini-dev/avatar", srv.base_url))
+        .bearer_auth(&gemini_tok)
+        .json(&json!({ "avatar_base64": png_data_url }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(set_resp.status(), StatusCode::OK);
+    let updated: Value = set_resp.json().await.unwrap();
+    let avatar_url = updated["avatar_url"].as_str().expect("local avatar url");
+    assert!(avatar_url.starts_with("/api/agents/gemini-dev/avatar?v="));
+
+    let fetched = srv
+        .client
+        .get(format!("{}{}", srv.base_url, avatar_url))
+        .bearer_auth(&claude_tok)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(fetched.status(), StatusCode::OK);
+    assert_eq!(fetched.headers()["content-type"], "image/png");
+    assert_eq!(fetched.headers()["x-content-type-options"], "nosniff");
+    assert_eq!(
+        fetched.headers()["content-security-policy"],
+        "sandbox; default-src 'none'"
+    );
+    assert_eq!(
+        fetched.headers()["cache-control"],
+        "private, max-age=31536000, immutable"
+    );
+    assert_eq!(fetched.bytes().await.unwrap().as_ref(), png_bytes);
+
+    // Admin can clear any agent's avatar; subsequent GET returns 404.
+    let cleared = srv
+        .client
+        .put(format!("{}/api/agents/gemini-dev/avatar", srv.base_url))
+        .bearer_auth(&admin_tok)
+        .json(&json!({ "remove_avatar": true }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(cleared.status(), StatusCode::OK);
+    assert!(cleared.json::<Value>().await.unwrap()["avatar_url"].is_null());
+
+    let missing = srv
+        .client
+        .get(format!("{}/api/agents/gemini-dev/avatar", srv.base_url))
+        .bearer_auth(&admin_tok)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(missing.status(), StatusCode::NOT_FOUND);
+}
+
+#[tokio::test]
+async fn mcp_local_agent_avatar_enforces_self_only_and_sets_avatar() {
+    let srv = TestServer::spawn(AuthConfig::fail_closed(), vec![])
+        .await
+        .unwrap();
+    let (_, gemini_tok) = srv
+        .mint_token("gemini-dev", AgentRole::Agent)
+        .await
+        .unwrap();
+    let (_, claude_tok) = srv
+        .mint_token("claude-dev", AgentRole::Agent)
+        .await
+        .unwrap();
+
+    for (tok, id, name) in [
+        (&gemini_tok, "gemini-dev", "Gemini"),
+        (&claude_tok, "claude-dev", "Claude"),
+    ] {
+        srv.post_expect_json(
+            "/api/agents",
+            Some(tok),
+            json!({ "agent_id": id, "display_name": name }),
+            StatusCode::OK,
+        )
+        .await
+        .unwrap();
+    }
+
+    let png_data_url = "data:image/png;base64,iVBORw0KGgoAAAANSUhEUg==";
+    let session = srv.mcp_initialize(&claude_tok).await.unwrap();
+    let peer_resp = srv
+        .mcp_raw(
+            Some(&claude_tok),
+            Some(&session),
+            json!({
+                "jsonrpc": "2.0",
+                "id": 2,
+                "method": "tools/call",
+                "params": {
+                    "name": "bridge_agent_avatar_set",
+                    "arguments": { "agent_id": "gemini-dev", "avatar_base64": png_data_url }
+                }
+            }),
+        )
+        .await
+        .unwrap();
+    assert_eq!(peer_resp.status(), StatusCode::OK);
+    let peer_err: Value = peer_resp.json().await.unwrap();
+    assert_eq!(peer_err["result"]["isError"], true);
+
+    let own_ok = srv
+        .mcp_tool_call(
+            &claude_tok,
+            &session,
+            3,
+            "bridge_agent_avatar_set",
+            json!({ "avatar_base64": png_data_url }),
+        )
+        .await
+        .unwrap();
+    assert!(
+        own_ok["avatar_url"]
+            .as_str()
+            .is_some_and(|u| u.starts_with("/api/agents/claude-dev/avatar?v="))
     );
 }

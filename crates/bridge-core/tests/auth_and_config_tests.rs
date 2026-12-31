@@ -306,13 +306,7 @@ fn url_validators_enforce_discord_hosts_and_redact_credentials() {
         );
     }
 
-    assert!(
-        validate_http_url(
-            "avatar_url",
-            "https://raw.githubusercontent.com/Zane-/bridge/main/assets/avatars/neon.png"
-        )
-        .is_ok()
-    );
+    assert!(validate_http_url("avatar_url", "https://example.com/avatars/agent.png").is_ok());
     assert!(validate_http_url("avatar_url", "http://127.0.0.1:8080/a.png").is_ok());
     for bad_http in [
         "javascript:alert(1)",

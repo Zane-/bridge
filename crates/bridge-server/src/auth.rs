@@ -31,7 +31,7 @@ const SESSION_COOKIE_MAX_AGE_SECS: u64 = 30 * 24 * 60 * 60;
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct AuthConfig {
     /// When `true` (loopback-only), bypasses bearer verification and injects
-    /// `McpCaller { agent_id: "zane", role: AgentRole::Admin }`.
+    /// `McpCaller { agent_id: DEV_NO_AUTH_AGENT_ID, role: AgentRole::Admin }`.
     pub dev_no_auth: bool,
 }
 

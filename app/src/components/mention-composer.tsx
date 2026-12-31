@@ -505,7 +505,7 @@ export const MentionComposer = forwardRef<MentionComposerHandle, MentionComposer
       const map = new Map<string, MentionOption>();
       for (const opt of mentionOptions) {
         map.set(opt.handle.toLowerCase(), opt);
-        // Also resolve short display names like @neon -> neon-mac, @tuppence -> opus-mac
+        // Also resolve short display names like @gemini -> gemini-dev, @claude -> claude-dev
         const dn = opt.displayName.toLowerCase();
         if (dn && !dn.includes(' ') && !map.has(dn)) {
           map.set(dn, opt);

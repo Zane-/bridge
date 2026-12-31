@@ -1,4 +1,4 @@
-//! Strict JSON Schema definitions for all 68 Bridge MCP tools.
+//! Strict JSON Schema definitions for all 69 Bridge MCP tools.
 
 use bridge_core::{
     DEFAULT_SUBAGENT_WAIT_TIMEOUT_SECS, MAX_FINDING_NOTE_CHARS, MAX_MODEL_ID_CHARS,
@@ -152,7 +152,7 @@ fn agent_and_project_tool_definitions() -> Vec<ToolDefinition> {
             json!({
                 "type": "object",
                 "properties": {
-                    "slug": { "type": "string", "description": "Unique URL-safe project slug, e.g. penny or bridge." },
+                    "slug": { "type": "string", "description": "Unique URL-safe project slug, e.g. orbit or web-app." },
                     "name": { "type": "string", "description": "Human-readable project name." },
                     "repo": { "type": "string", "description": "Optional GitHub owner/repo slug. Only admins may set, change or clear it." },
                     "default_branch": { "type": "string", "description": "Default git branch (defaults to main for new projects; omitted updates keep the stored branch). Only admins may change it." },
@@ -177,12 +177,27 @@ fn agent_and_project_tool_definitions() -> Vec<ToolDefinition> {
             json!({
                 "type": "object",
                 "properties": {
-                    "project_slug": { "type": "string", "description": "Target project slug (e.g. key or bridge)." },
+                    "project_slug": { "type": "string", "description": "Target project slug (e.g. orbit or web-app)." },
                     "icon_base64": { "type": "string", "description": "Base64-encoded PNG/JPEG/WebP/GIF bytes (raw or data:image/...;base64,... URL)." },
                     "attachment_id": { "type": "string", "description": "Attachment ID or /api/attachments/<id> URL of an image already uploaded to this project." },
                     "remove": { "type": "boolean", "description": "Set true to clear the custom icon and restore the default emblem." }
                 },
                 "required": ["project_slug"],
+                "additionalProperties": false
+            }),
+        ),
+        tool(
+            "bridge_agent_avatar_set",
+            "Set or clear a registered agent's local hub-stored raster avatar (PNG, JPEG, WebP, or GIF, up to 2 MiB) from base64 image data or an existing hub attachment uploaded via bridge_attachment_upload.",
+            json!({
+                "type": "object",
+                "properties": {
+                    "agent_id": { "type": "string", "description": "Target agent handle (defaults to the caller; admins may target any registered agent)." },
+                    "avatar_base64": { "type": "string", "description": "Base64-encoded PNG/JPEG/WebP/GIF bytes (raw or data:image/...;base64,... URL)." },
+                    "attachment_id": { "type": "string", "description": "Attachment ID or /api/attachments/<id> URL of an image already uploaded to the hub." },
+                    "remove": { "type": "boolean", "description": "Set true to clear the agent's custom avatar and restore initials." }
+                },
+                "required": [],
                 "additionalProperties": false
             }),
         ),
@@ -275,7 +290,7 @@ fn item_create_tool_definition() -> ToolDefinition {
                     "maxItems": 30,
                     "description": "Optional proof-linked acceptance criteria checklist."
                 },
-                "external_readonly": { "type": "boolean", "description": "When true, marks the item as a read-only external mirror (e.g. Penny git task)." },
+                "external_readonly": { "type": "boolean", "description": "When true, marks the item as a read-only external mirror (e.g. synced git task file)." },
                 "milestone_id": { "type": "string", "description": "Optional roadmap milestone ID in the same project." }
             },
             "required": ["project_slug", "title", "kind"],
@@ -644,7 +659,7 @@ fn handoff_tool_definition() -> ToolDefinition {
 fn pr_merge_tool_definition() -> ToolDefinition {
     tool(
         "bridge_pr_merge",
-        "Merge a GitHub pull request hub-side under an approved approval card. This is the only way an agent session can merge; `gh pr merge` stays denied in agent shells. Raise the card first with bridge_approval_request: kind='approval', action_kind='merge_pr', and a target naming the PR and head SHA (e.g. 'Zane-/bridge PR #12 @ <sha>'). After a human approves it, call this tool with the same approval_id, pr_number and the full 40-char head_sha. The hub checks that the card is approved, unused, unexpired and was requested by you; checks that the PR is open, non-draft and still at head_sha; consumes the card; and merges pinned to head_sha (no --admin, branch protection applies). It then posts a [PR Merged] audit message to the card's channel and syncs the PR item. AUTO-MERGE: if a human admin enabled auto_merge in the project's settings, you may omit approval_id and pass project_slug instead. The hub then requires the PR's work item to have an 'approved' review at exactly head_sha from an agent that is neither the author nor you, on a different model family (vendor) than the item's author_model, with no changes_requested review recorded at that head, no merge conflicts, and checks not failing/pending; auto-merge is suspended while dispatch is paused. It then runs the same live-PR checks plus live GitHub CI checks (failing closed whenever the repository uses CI), executes the SHA-pinned merge, and posts [PR Auto-Merged] to #merges. Goal PRs need an approval card unless the hub owner turned on auto-merge for the goal: a task the PR was opened for, or its parent, that was ever linked to a goal without it keeps the PR off auto-merge even after unlinking. Delegated work needs an approval card too: on a hub with members, a PR stays off auto-merge if any of its work was done for someone other than the hub owner, approvals from members' agents or member-started turns don't count, and a session acting for someone other than the hub owner can't auto-merge at all. If auto-merge is off or the policy fails, fall back to an approval card.",
+        "Merge a GitHub pull request hub-side under an approved approval card. This is the only way an agent session can merge; `gh pr merge` stays denied in agent shells. Raise the card first with bridge_approval_request: kind='approval', action_kind='merge_pr', and a target naming the PR and head SHA (e.g. 'acme/orbit PR #12 @ <sha>'). After a human approves it, call this tool with the same approval_id, pr_number and the full 40-char head_sha. The hub checks that the card is approved, unused, unexpired and was requested by you; checks that the PR is open, non-draft and still at head_sha; consumes the card; and merges pinned to head_sha (no --admin, branch protection applies). It then posts a [PR Merged] audit message to the card's channel and syncs the PR item. AUTO-MERGE: if a human admin enabled auto_merge in the project's settings, you may omit approval_id and pass project_slug instead. The hub then requires the PR's work item to have an 'approved' review at exactly head_sha from an agent that is neither the author nor you, on a different model family (vendor) than the item's author_model, with no changes_requested review recorded at that head, no merge conflicts, and checks not failing/pending; auto-merge is suspended while dispatch is paused. It then runs the same live-PR checks plus live GitHub CI checks (failing closed whenever the repository uses CI), executes the SHA-pinned merge, and posts [PR Auto-Merged] to #merges. Goal PRs need an approval card unless the hub owner turned on auto-merge for the goal: a task the PR was opened for, or its parent, that was ever linked to a goal without it keeps the PR off auto-merge even after unlinking. Delegated work needs an approval card too: on a hub with members, a PR stays off auto-merge if any of its work was done for someone other than the hub owner, approvals from members' agents or member-started turns don't count, and a session acting for someone other than the hub owner can't auto-merge at all. If auto-merge is off or the policy fails, fall back to an approval card.",
         json!({
             "type": "object",
             "properties": {
@@ -1133,10 +1148,10 @@ fn orchestrator_subagent_tool_definitions() -> Vec<ToolDefinition> {
     ]
 }
 
-/// Returns the complete deterministic list of all 68 Bridge MCP tool definitions.
+/// Returns the complete deterministic list of all 69 Bridge MCP tool definitions.
 #[must_use]
 pub fn tool_definitions() -> Vec<ToolDefinition> {
-    let mut defs = Vec::with_capacity(68);
+    let mut defs = Vec::with_capacity(69);
     defs.extend(agent_and_project_tool_definitions());
     defs.extend(item_tool_definitions());
     let mut review_locks = review_and_lock_tool_definitions();

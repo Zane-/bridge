@@ -256,7 +256,7 @@ class VoiceWorkerTests(unittest.TestCase):
     def test_self_test_pipeline(self) -> None:
         out = asyncio.run(run_self_test())
         self.assertEqual(out["captions"], 2)
-        self.assertEqual(out["routed_wake"], ["neon-mac"])
+        self.assertEqual(out["routed_wake"], ["gemini-dev"])
         self.assertTrue(out["interrupted"])
         self.assertEqual(out["spoken_text"], "one two")
         self.assertEqual(out["played_chars"], len("one two"))

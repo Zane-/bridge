@@ -14,7 +14,7 @@ pub const MAX_TOKEN_MODEL_CHARS: usize = 64;
 /// Known model vendor families.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum ModelFamily {
-    /// Anthropic Claude models (and the `tuppence` alias).
+    /// Anthropic Claude models.
     Anthropic,
     /// Google Gemini / Gemma models (and the `antigravity` alias).
     Google,
@@ -34,15 +34,7 @@ impl ModelFamily {
     }
 }
 
-const ANTHROPIC_MARKERS: &[&str] = &[
-    "claude",
-    "anthropic",
-    "opus",
-    "sonnet",
-    "haiku",
-    "fable",
-    "tuppence",
-];
+const ANTHROPIC_MARKERS: &[&str] = &["claude", "anthropic", "opus", "sonnet", "haiku", "fable"];
 const GOOGLE_MARKERS: &[&str] = &["gemini", "gemma", "google", "antigravity"];
 const OPENAI_MARKERS: &[&str] = &["gpt", "codex", "openai"];
 const OPENAI_PREFIXES: &[&str] = &["o1", "o3", "o4"];
@@ -114,7 +106,7 @@ mod tests {
             "Claude Sonnet 5.5",
             "claude-haiku-5-5",
             "claude-fable-5-2",
-            "tuppence",
+            "anthropic/claude",
         ] {
             assert_eq!(known_model_family(m), Some(ModelFamily::Anthropic), "{m}");
         }
@@ -134,7 +126,7 @@ mod tests {
             model_family(Some("claude-opus-5-5")).as_deref(),
             Some("anthropic")
         );
-        assert_eq!(model_family(Some("tuppence")), model_family(Some("opus")));
+        assert_eq!(model_family(Some("claude")), model_family(Some("opus")));
         assert_eq!(
             model_family(Some("antigravity")),
             model_family(Some("gemini-neon-high"))

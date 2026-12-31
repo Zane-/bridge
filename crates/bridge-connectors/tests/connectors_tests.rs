@@ -208,13 +208,13 @@ async fn github_sync_specific_pr_imports_current_and_older_head_cross_reviews_wi
     let reviews = store.list_reviews(&item.id).await.unwrap();
     assert_eq!(reviews.len(), 2);
     // Older-head review imported first with its older SHA; current-head review imported second with full headRefOid.
-    assert_eq!(reviews[0].reviewer_id, "opus-mac");
-    assert_eq!(reviews[0].reviewer_model.as_deref(), Some("Claude Opus"));
+    assert_eq!(reviews[0].reviewer_id, "claude");
+    assert_eq!(reviews[0].reviewer_model.as_deref(), Some("Claude"));
     assert_eq!(reviews[0].head_sha, "1111222");
     assert_eq!(reviews[0].verdict, ReviewVerdict::ChangesRequested);
 
-    assert_eq!(reviews[1].reviewer_id, "opus-mac");
-    assert_eq!(reviews[1].reviewer_model.as_deref(), Some("Claude Opus"));
+    assert_eq!(reviews[1].reviewer_id, "claude");
+    assert_eq!(reviews[1].reviewer_model.as_deref(), Some("Claude"));
     assert_eq!(reviews[1].head_sha, "9999888877776666");
     assert_eq!(reviews[1].verdict, ReviewVerdict::Approved);
 
@@ -295,20 +295,20 @@ fn github_parse_cross_review_formats_first_line_only_and_normalizes_identities()
 
     // Reviewer normalization rules.
     assert_eq!(
-        normalize_reviewer_identity("Antigravity (Gemini Neon)"),
-        ("neon-mac".to_string(), Some("Gemini Neon".to_string()))
+        normalize_reviewer_identity("Antigravity (Gemini)"),
+        ("gemini".to_string(), Some("Gemini".to_string()))
     );
     assert_eq!(
-        normalize_reviewer_identity("neon"),
-        ("neon-mac".to_string(), Some("Gemini Neon".to_string()))
+        normalize_reviewer_identity("gemini-dev"),
+        ("gemini".to_string(), Some("Gemini".to_string()))
     );
     assert_eq!(
         normalize_reviewer_identity("Claude (Opus 5.6)"),
-        ("opus-mac".to_string(), Some("Claude Opus".to_string()))
+        ("claude".to_string(), Some("Claude".to_string()))
     );
     assert_eq!(
-        normalize_reviewer_identity("Tuppence"),
-        ("opus-mac".to_string(), Some("Claude Opus".to_string()))
+        normalize_reviewer_identity("claude-sonnet"),
+        ("claude".to_string(), Some("Claude".to_string()))
     );
     assert_eq!(
         normalize_reviewer_identity("external-human"),
@@ -321,7 +321,7 @@ fn lifecycle_sync1_open_json() -> String {
         {
             "number": 1518,
             "title": "P10.1: live stream reconnect",
-            "url": "https://github.com/Zane-/penny/pull/1518",
+            "url": "https://github.com/acme/orbit/pull/1518",
             "headRefName": "claude/stream-reconnect",
             "headRefOid": "aaaa1111bbbb2222cccc3333",
             "isDraft": false,
@@ -333,14 +333,14 @@ fn lifecycle_sync1_open_json() -> String {
                     "authorAssociation": "OWNER",
                     "body": "> CROSS-REVIEW: CHANGES REQUESTED @ aaaa111 by Neon\n\nQuoting earlier note.",
                     "createdAt": "2026-12-25T10:00:00Z",
-                    "url": "https://github.com/Zane-/penny/pull/1518#issuecomment-1"
+                    "url": "https://github.com/acme/orbit/pull/1518#issuecomment-1"
                 },
                 {
                     "author": {"login": "Zane-"},
                     "authorAssociation": "OWNER",
                     "body": "CROSS-REVIEW: APPROVED @ aaaa111 by Antigravity (Gemini Neon)\n\nVerified clean.",
                     "createdAt": "2026-12-25T11:00:00Z",
-                    "url": "https://github.com/Zane-/penny/pull/1518#issuecomment-2"
+                    "url": "https://github.com/acme/orbit/pull/1518#issuecomment-2"
                 }
             ],
             "reviews": [
@@ -363,7 +363,7 @@ fn lifecycle_sync1_open_json() -> String {
         {
             "number": 1524,
             "title": "P10.2: stale-head PR waiting for re-review",
-            "url": "https://github.com/Zane-/penny/pull/1524",
+            "url": "https://github.com/acme/orbit/pull/1524",
             "headRefName": "task/p10-2-stale",
             "headRefOid": "ffff9999eeee8888dddd7777",
             "isDraft": false,
@@ -381,7 +381,7 @@ fn lifecycle_sync1_open_json() -> String {
         {
             "number": 1530,
             "title": "P10.3: superseded PR to close",
-            "url": "https://github.com/Zane-/penny/pull/1530",
+            "url": "https://github.com/acme/orbit/pull/1530",
             "headRefName": "claude/superseded",
             "headRefOid": "3333444455556666",
             "isDraft": true,
@@ -398,7 +398,7 @@ fn lifecycle_sync2_fixtures() -> (String, String, String) {
     let sync2_open = serde_json::json!([{
         "number": 1524,
         "title": "P10.2: stale-head PR waiting for re-review",
-        "url": "https://github.com/Zane-/penny/pull/1524",
+        "url": "https://github.com/acme/orbit/pull/1524",
         "headRefName": "task/p10-2-stale",
         "headRefOid": "ffff9999eeee8888dddd7777",
         "isDraft": false,
@@ -407,7 +407,7 @@ fn lifecycle_sync2_fixtures() -> (String, String, String) {
         "comments": [{
             "author": {"login": "Zane-"},
             "authorAssociation": "OWNER",
-            "body": "CROSS-REVIEW: APPROVED @ ffff999 by Tuppence\n\nRe-verified new head.",
+            "body": "CROSS-REVIEW: APPROVED @ ffff999 by Claude\n\nRe-verified new head.",
             "createdAt": "2026-12-25T12:00:00Z"
         }],
         "reviews": [{
@@ -452,7 +452,7 @@ async fn github_sync_list_imports_comments_and_reviews_deduplicates_and_reconcil
     let bridge = GitHubBridge::new(store.clone(), runner.clone());
 
     let r1 = bridge
-        .sync_open_prs("penny", "Zane-/penny", None)
+        .sync_open_prs("penny", "acme/orbit", None)
         .await
         .unwrap();
     assert_eq!(r1.created, 3);
@@ -465,8 +465,8 @@ async fn github_sync_list_imports_comments_and_reviews_deduplicates_and_reconcil
     assert_eq!(rev1518.len(), 2);
     assert_eq!(rev1518[0].reviewer_id, "external-auditor");
     assert_eq!(rev1518[0].reviewer_model, None);
-    assert_eq!(rev1518[1].reviewer_id, "neon-mac");
-    assert_eq!(rev1518[1].reviewer_model.as_deref(), Some("Gemini Neon"));
+    assert_eq!(rev1518[1].reviewer_id, "gemini");
+    assert_eq!(rev1518[1].reviewer_model.as_deref(), Some("Gemini"));
     assert_eq!(rev1518[1].head_sha, "aaaa1111bbbb2222cccc3333");
 
     // #1524 only had an older-head approval, so its live status stays InReview.
@@ -474,12 +474,12 @@ async fn github_sync_list_imports_comments_and_reviews_deduplicates_and_reconcil
     assert_eq!(pr1524.status, ItemStatus::InReview);
     let rev1524 = store.list_reviews(&pr1524.id).await.unwrap();
     assert_eq!(rev1524.len(), 1);
-    assert_eq!(rev1524[0].reviewer_id, "opus-mac");
+    assert_eq!(rev1524[0].reviewer_id, "claude");
     assert_eq!(rev1524[0].head_sha, "0000111");
 
     // Sync 2 reconciles #1518 -> Merged, #1530 -> Closed, and imports #1524's current-head approval.
     let r2 = bridge
-        .sync_open_prs("penny", "Zane-/penny", None)
+        .sync_open_prs("penny", "acme/orbit", None)
         .await
         .unwrap();
     assert_eq!(r2.reviews_imported, 1);
@@ -515,7 +515,7 @@ async fn github_sync_list_imports_comments_and_reviews_deduplicates_and_reconcil
             "pr",
             "list",
             "--repo",
-            "Zane-/penny",
+            "acme/orbit",
             "--state",
             "merged",
             "--limit",
@@ -531,7 +531,7 @@ async fn github_sync_list_imports_comments_and_reviews_deduplicates_and_reconcil
             "view",
             "1530",
             "--repo",
-            "Zane-/penny",
+            "acme/orbit",
             "--json",
             "number,state,mergedAt,headRefOid",
         ]
@@ -573,7 +573,7 @@ async fn github_sync_ignores_verdicts_from_outside_the_repository() {
             let store = InMemoryStore::new();
             let runner = FakeCommandRunner::new(vec![Ok(output)]);
             let report = GitHubBridge::new(store.clone(), runner)
-                .sync_open_prs("penny", "Zane-/penny", None)
+                .sync_open_prs("penny", "acme/orbit", None)
                 .await
                 .unwrap();
             let item = store.find_item_by_pr("penny", 1541).await.unwrap().unwrap();
@@ -601,7 +601,7 @@ async fn github_sync_preserves_verdict_reversals_on_same_head_sha() {
     let pr_json = serde_json::json!([{
         "number": 1540,
         "title": "P10.4: verdict reversal test",
-        "url": "https://github.com/Zane-/penny/pull/1540",
+        "url": "https://github.com/acme/orbit/pull/1540",
         "headRefName": "claude/reversal",
         "headRefOid": "abcd1234ef567890",
         "isDraft": false,
@@ -613,21 +613,21 @@ async fn github_sync_preserves_verdict_reversals_on_same_head_sha() {
                 "authorAssociation": "OWNER",
                 "body": "CROSS-REVIEW: CHANGES REQUESTED @ abcd123 by Antigravity (Gemini Neon)\n\nInitial issue.",
                 "createdAt": "2026-12-25T10:00:00Z",
-                "url": "https://github.com/Zane-/penny/pull/1540#issuecomment-1"
+                "url": "https://github.com/acme/orbit/pull/1540#issuecomment-1"
             },
             {
                 "author": {"login": "Zane-"},
                 "authorAssociation": "OWNER",
                 "body": "CROSS-REVIEW: APPROVED @ abcd123 by Antigravity (Gemini Neon)\n\nAuthor explained.",
                 "createdAt": "2026-12-25T10:10:00Z",
-                "url": "https://github.com/Zane-/penny/pull/1540#issuecomment-2"
+                "url": "https://github.com/acme/orbit/pull/1540#issuecomment-2"
             },
             {
                 "author": {"login": "Zane-"},
                 "authorAssociation": "OWNER",
                 "body": "CROSS-REVIEW: CHANGES REQUESTED @ abcd123 by Antigravity (Gemini Neon)\n\nSpotted second bug.",
                 "createdAt": "2026-12-25T10:20:00Z",
-                "url": "https://github.com/Zane-/penny/pull/1540#issuecomment-3"
+                "url": "https://github.com/acme/orbit/pull/1540#issuecomment-3"
             }
         ],
         "reviews": []
@@ -638,7 +638,7 @@ async fn github_sync_preserves_verdict_reversals_on_same_head_sha() {
     let bridge = GitHubBridge::new(store.clone(), runner);
 
     let r1 = bridge
-        .sync_open_prs("penny", "Zane-/penny", None)
+        .sync_open_prs("penny", "acme/orbit", None)
         .await
         .unwrap();
     assert_eq!(r1.reviews_imported, 3);
@@ -653,7 +653,7 @@ async fn github_sync_preserves_verdict_reversals_on_same_head_sha() {
 
     // Re-sync is completely idempotent (0 new reviews).
     let r2 = bridge
-        .sync_open_prs("penny", "Zane-/penny", None)
+        .sync_open_prs("penny", "acme/orbit", None)
         .await
         .unwrap();
     assert_eq!(r2.reviews_imported, 0);
@@ -667,7 +667,7 @@ async fn github_sync_reconcile_leaves_open_prs_untouched_on_open_view_or_gh_erro
         {
             "number": 1601,
             "title": "PR #1601 truncated beyond limit 50",
-            "url": "https://github.com/Zane-/penny/pull/1601",
+            "url": "https://github.com/acme/orbit/pull/1601",
             "headRefName": "claude/p1601",
             "headRefOid": "1111aaaa",
             "isDraft": false,
@@ -679,7 +679,7 @@ async fn github_sync_reconcile_leaves_open_prs_untouched_on_open_view_or_gh_erro
         {
             "number": 1602,
             "title": "PR #1602 transient gh view error",
-            "url": "https://github.com/Zane-/penny/pull/1602",
+            "url": "https://github.com/acme/orbit/pull/1602",
             "headRefName": "claude/p1602",
             "headRefOid": "2222bbbb",
             "isDraft": false,
@@ -713,11 +713,11 @@ async fn github_sync_reconcile_leaves_open_prs_untouched_on_open_view_or_gh_erro
     let bridge = GitHubBridge::new(store.clone(), runner);
 
     let _ = bridge
-        .sync_open_prs("penny", "Zane-/penny", None)
+        .sync_open_prs("penny", "acme/orbit", None)
         .await
         .unwrap();
     let r2 = bridge
-        .sync_open_prs("penny", "Zane-/penny", None)
+        .sync_open_prs("penny", "acme/orbit", None)
         .await
         .unwrap();
     assert_eq!((r2.merged, r2.closed), (0, 0));

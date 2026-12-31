@@ -48,8 +48,8 @@ SETUP = (
     "You are listening in on a voice call. Answer in at most two short spoken sentences. "
     f"The codeword for this call is {CODEWORD}. Say that you are ready."
 )
-ASK_CODEWORD = "Transcript since your last reply:\n[zane] Quick check, what was the codeword?"
-ASK_REPO = "Transcript since your last reply:\n[zane] In one sentence, what is README.md about?"
+ASK_CODEWORD = "Transcript since your last reply:\n[alex] Quick check, what was the codeword?"
+ASK_REPO = "Transcript since your last reply:\n[alex] In one sentence, what is README.md about?"
 LONG = (
     "Count from 1 to 300, one number per line. The two-sentence limit does not apply to this "
     "reply. Start at 1, write only the numbers and do not abbreviate."

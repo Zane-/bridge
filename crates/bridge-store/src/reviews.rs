@@ -339,7 +339,7 @@ mod tests {
     fn models_match_uses_vendor_families() {
         // Same vendor, different model names: same family (previously missed by substring).
         assert!(models_match("claude-opus-5-5", "claude-sonnet-5-5"));
-        assert!(models_match("tuppence", "claude-opus-5-5"));
+        assert!(models_match("claude", "claude-opus-5-5"));
         assert!(models_match("antigravity", "gemini-neon-high"));
         // Cross-vendor.
         assert!(!models_match("claude-opus-5-5", "gemini-neon-high"));

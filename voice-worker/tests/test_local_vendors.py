@@ -927,7 +927,7 @@ class LocalVendorsTests(unittest.TestCase):
         self.assertEqual(code, 2)
         self.assertEqual(len(loaded), 1)
         self.assertIn("mlx-whisper is not installed", stderr.getvalue())
-        self.assertNotEqual(DEFAULT_LOCAL_VOICE_MAP["opus-mac"], DEFAULT_LOCAL_VOICE_MAP["neon-mac"])
+        self.assertEqual(DEFAULT_LOCAL_VOICE_MAP, {})
 
         # Bad mapped voice name fails at startup with exit 2 and names the bad voice.
         class BadVoiceKokoro:
@@ -942,14 +942,14 @@ class LocalVendorsTests(unittest.TestCase):
                 _run_hub_worker(
                     "http://127.0.0.1:4100",
                     WORKER_SECRET,
-                    voice_map={"opus-mac": "voice-opus"},
+                    voice_map={"claude-dev": "voice-invalid"},
                     default_voice_id="default",
                     fake_vendors=False,
                     provider_loader=lambda _s, _t: (stt, tts),
                 )
             )
         self.assertEqual(code2, 2)
-        self.assertIn("voice-opus", stderr2.getvalue())
+        self.assertIn("voice-invalid", stderr2.getvalue())
 
 
 if __name__ == "__main__":

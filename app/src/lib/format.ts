@@ -64,7 +64,7 @@ export const PRIORITY_ORDER: Record<Priority, number> = {
 };
 
 export const BUCKET_ORDER: Record<ReviewBucket, number> = {
-  needs_zane: 0,
+  needs_owner: 0,
   needs_reviewer: 1,
   needs_author: 2,
   running: 3,
@@ -112,7 +112,7 @@ export function itemNeedsOperator(
   if (item.status === 'blocked') {
     return countOpenDependencyBlockers(item, statusById) === 0;
   }
-  return summary?.review_bucket === 'needs_zane';
+  return summary?.review_bucket === 'needs_owner';
 }
 
 export function formatBytes(bytes: number): string {
@@ -287,12 +287,11 @@ export function classifyModel(
 ): { label: string; family: 'claude' | 'gemini' | 'openai' | 'human' | 'other' } {
   const raw = String(model ?? '').trim();
   const probe = `${raw} ${fallbackId ?? ''}`.toLowerCase();
-  if (/opus|tuppence/.test(probe)) return { label: 'Opus', family: 'claude' };
+  if (/opus/.test(probe)) return { label: 'Opus', family: 'claude' };
   if (/sonnet/.test(probe)) return { label: 'Sonnet', family: 'claude' };
   if (/haiku/.test(probe)) return { label: 'Haiku', family: 'claude' };
   if (/claude|anthropic/.test(probe)) return { label: 'Claude', family: 'claude' };
-  if (/neon|antigravity/.test(probe)) return { label: 'Neon', family: 'gemini' };
-  if (/gemini/.test(probe)) return { label: 'Gemini', family: 'gemini' };
+  if (/gemini|antigravity/.test(probe)) return { label: 'Gemini', family: 'gemini' };
   if (/codex/.test(probe)) return { label: 'Codex', family: 'openai' };
   if (/gpt|openai/.test(probe)) return { label: 'GPT', family: 'openai' };
   const compact = raw ? raw.split('/').pop()?.slice(0, 14) || 'Agent' : 'Agent';

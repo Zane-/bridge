@@ -8,29 +8,41 @@ import React, {
   useState,
 } from 'react';
 
+import { Platform } from 'react-native';
+
 import { ApiError } from '@/lib/api';
 import {
   CAPTION_STALE_MS,
+  DEFAULT_AUDIO_CAPTURE_OPTIONS,
   TRANSCRIPT_PAGE_LIMIT,
   dropNonFinalCaptions,
   fetchTranscriptPages,
   getActiveCallForProject,
+  isCallParticipantPresent,
   isCallRouteVoiceDisabled,
+  isTypingOrInteractivePttTarget,
   isVoiceStatusRouteDisabled,
   mergeCallCaption,
   mergeSavedTranscript,
   pruneStaleLiveCaptions,
   reconcileLiveCaptionsWithCall,
+  shouldEnableMicrophone,
   upsertCall,
   upsertCallProposal,
   utteranceKey,
+  type VoiceIdentity,
 } from '@/lib/voice';
-import { voiceMediaAdapter, type VoiceMicMode } from '@/lib/voice-media';
+import {
+  voiceMediaAdapter,
+  type VoiceMediaSessionState,
+  type VoiceMicMode,
+} from '@/lib/voice-media';
 import { useBridgeStore } from '@/state/bridge-store';
 import type {
   Call,
   CallLine,
   CallProposal,
+  CallTicket,
   CreateCallProposalInput,
   EditCallProposalInput,
   HubEvent,
@@ -45,11 +57,14 @@ export interface VoiceAvailabilityValue {
 export interface VoiceCaptionsValue {
   lines: CallLine[];
   updatedAtByKey: Record<string, number>;
+  activeAudioSpeakers: VoiceIdentity[];
 }
 
 interface VoiceCaptionsContextValue {
   linesByCallId: Record<string, CallLine[]>;
   captionUpdatedAtByCallId: Record<string, Record<string, number>>;
+  audioCallId: string | null;
+  activeAudioSpeakers: VoiceIdentity[];
 }
 
 export interface VoiceStoreValue {
@@ -63,6 +78,12 @@ export interface VoiceStoreValue {
   busyCallId: string | null;
   mediaAvailable: boolean;
   mediaUnavailableReason: string | null;
+  audioCallId: string | null;
+  audioConnected: boolean;
+  audioConnecting: boolean;
+  audioReconnecting: boolean;
+  audioCanPlayback: boolean;
+  audioError: string | null;
   micMode: VoiceMicMode;
   micMuted: boolean;
   pttHeld: boolean;
@@ -71,6 +92,11 @@ export interface VoiceStoreValue {
   toggleMicMuted: () => void;
   setPttHeld: (held: boolean) => void;
   setDisclosureOpen: (open: boolean) => void;
+  connectAudio: (callId: string) => Promise<void>;
+  disconnectAudio: () => Promise<void>;
+  resumeAudioPlayback: () => Promise<boolean>;
+  retryMicrophone: () => Promise<void>;
+  clearAudioError: () => void;
   registerOpenCall: (callId: string) => () => void;
   refreshVoice: () => Promise<Call | null>;
   refreshCalls: (projectSlug?: string) => Promise<Call[]>;
@@ -108,6 +134,7 @@ const VoiceStoreContext = createContext<VoiceStoreValue | null>(null);
 const EMPTY_CALLS: Call[] = [];
 const EMPTY_LINES: CallLine[] = [];
 const EMPTY_TIMESTAMPS: Record<string, number> = {};
+const EMPTY_SPEAKERS: VoiceIdentity[] = [];
 
 function isVoiceStatusOffError(err: unknown): boolean {
   return err instanceof ApiError && isVoiceStatusRouteDisabled(err.status);
@@ -122,6 +149,7 @@ export function VoiceStoreProvider({ children }: { children: React.ReactNode }) 
     api,
     authPhase,
     activeProjectSlug,
+    caller,
     connectionState,
     subscribeHubEvents,
     showToast,
@@ -140,20 +168,259 @@ export function VoiceStoreProvider({ children }: { children: React.ReactNode }) 
 
   const [micMode, setMicModeState] = useState<VoiceMicMode>('open');
   const [micMuted, setMicMuted] = useState(false);
-  const [pttHeld, setPttHeld] = useState(false);
+  const [pttHeld, setPttHeldState] = useState(false);
   // Default open so everyone immediately sees transcription + external service disclosures.
   const [disclosureOpen, setDisclosureOpen] = useState(true);
 
+  const [audioCallId, setAudioCallId] = useState<string | null>(null);
+  const [audioStatus, setAudioStatus] = useState<
+    Omit<VoiceMediaSessionState, 'activeSpeakers' | 'speaking'>
+  >(() => {
+    const initial = voiceMediaAdapter.getState();
+    return {
+      connected: initial.connected,
+      connecting: initial.connecting,
+      reconnecting: initial.reconnecting,
+      muted: initial.muted,
+      canPlaybackAudio: initial.canPlaybackAudio,
+      error: initial.error,
+      lastDisconnectKind: initial.lastDisconnectKind,
+    };
+  });
+  const [activeAudioSpeakers, setActiveAudioSpeakers] = useState<VoiceIdentity[]>(
+    EMPTY_SPEAKERS,
+  );
+
   const activeProjectRef = useRef(activeProjectSlug);
   activeProjectRef.current = activeProjectSlug;
+  const callerHandleRef = useRef(caller?.agent_id ?? '');
+  callerHandleRef.current = caller?.agent_id ?? '';
   const voiceEnabledRef = useRef(voiceEnabled);
   voiceEnabledRef.current = voiceEnabled;
   const prevConnectionRef = useRef(connectionState);
+
+  const micModeRef = useRef<VoiceMicMode>(micMode);
+  micModeRef.current = micMode;
+  const micMutedRef = useRef(micMuted);
+  micMutedRef.current = micMuted;
+  const pttHeldRef = useRef(pttHeld);
+  pttHeldRef.current = pttHeld;
+  const audioCallIdRef = useRef<string | null>(audioCallId);
+  audioCallIdRef.current = audioCallId;
+  const audioConnectAttemptRef = useRef(0);
+  const initialMicSyncDoneRef = useRef(false);
+  const mediaConnectedRef = useRef(audioStatus.connected);
+  mediaConnectedRef.current = audioStatus.connected;
 
   // Track highest contiguous seq fetched over REST separately from live SSE caption seqs.
   const fetchedSeqByCallIdRef = useRef<Record<string, number>>({});
   // Track open CallScreen IDs (even from other projects or already ended) for reconnect refresh.
   const openCallIdsRef = useRef<Set<string>>(new Set());
+
+  const setPttHeldDirect = useCallback((held: boolean) => {
+    pttHeldRef.current = held;
+    setPttHeldState(held);
+  }, []);
+
+  const setMicMutedDirect = useCallback((muted: boolean) => {
+    micMutedRef.current = muted;
+    setMicMuted(muted);
+  }, []);
+
+  const disconnectAudio = useCallback(async () => {
+    audioConnectAttemptRef.current += 1;
+    initialMicSyncDoneRef.current = false;
+    audioCallIdRef.current = null;
+    setAudioCallId(null);
+    setPttHeldDirect(false);
+    setActiveAudioSpeakers(EMPTY_SPEAKERS);
+    await voiceMediaAdapter.disconnect();
+  }, [setPttHeldDirect]);
+
+  const applyMicDesiredState = useCallback(
+    async (opts?: { notifyOnError?: boolean }): Promise<boolean> => {
+      if (!voiceMediaAdapter.available || !mediaConnectedRef.current) return false;
+      const desired = shouldEnableMicrophone({
+        connected: true,
+        micMode: micModeRef.current,
+        micMuted: micMutedRef.current,
+        pttHeld: pttHeldRef.current,
+      });
+      try {
+        const enabled = await voiceMediaAdapter.setMicrophoneEnabled(
+          desired,
+          DEFAULT_AUDIO_CAPTURE_OPTIONS,
+        );
+        return enabled;
+      } catch (err) {
+        const message =
+          err instanceof Error
+            ? err.message
+            : 'Could not enable microphone. You can still listen to the call.';
+        if (micModeRef.current === 'ptt') {
+          setPttHeldDirect(false);
+        } else if (desired) {
+          setMicMutedDirect(true);
+        }
+        if (opts?.notifyOnError !== false) {
+          showToast(message, 'warning');
+        }
+        return false;
+      }
+    },
+    [setMicMutedDirect, setPttHeldDirect, showToast],
+  );
+
+  const connectWithTicket = useCallback(
+    async (callId: string, ticket: CallTicket): Promise<void> => {
+      if (!voiceMediaAdapter.available) return;
+      const attempt = ++audioConnectAttemptRef.current;
+      initialMicSyncDoneRef.current = false;
+      audioCallIdRef.current = callId;
+      setAudioCallId(callId);
+      setPttHeldDirect(false);
+      setActiveAudioSpeakers(EMPTY_SPEAKERS);
+
+      try {
+        await voiceMediaAdapter.connect(ticket, DEFAULT_AUDIO_CAPTURE_OPTIONS);
+      } catch (err) {
+        if (audioConnectAttemptRef.current !== attempt) return;
+        initialMicSyncDoneRef.current = false;
+        audioCallIdRef.current = null;
+        setAudioCallId(null);
+        const message =
+          err instanceof Error
+            ? err.message
+            : 'Could not connect call audio. Check that LiveKit is running and reachable.';
+        showToast(message, 'danger');
+        return;
+      }
+
+      if (
+        audioConnectAttemptRef.current !== attempt ||
+        audioCallIdRef.current !== callId ||
+        !voiceMediaAdapter.getState().connected
+      ) {
+        return;
+      }
+
+      const wantMic = shouldEnableMicrophone({
+        connected: true,
+        micMode: micModeRef.current,
+        micMuted: micMutedRef.current,
+        pttHeld: pttHeldRef.current,
+      });
+      if (!wantMic) {
+        await voiceMediaAdapter
+          .setMicrophoneEnabled(false, DEFAULT_AUDIO_CAPTURE_OPTIONS)
+          .catch(() => {});
+        if (audioConnectAttemptRef.current === attempt) {
+          initialMicSyncDoneRef.current = true;
+        }
+        return;
+      }
+
+      try {
+        await voiceMediaAdapter.setMicrophoneEnabled(true, DEFAULT_AUDIO_CAPTURE_OPTIONS);
+      } catch (err) {
+        if (audioConnectAttemptRef.current !== attempt) return;
+        if (micModeRef.current === 'ptt') {
+          setPttHeldDirect(false);
+        } else {
+          setMicMutedDirect(true);
+        }
+        const message =
+          err instanceof Error
+            ? err.message
+            : 'Microphone permission was denied. You can still listen to the call.';
+        showToast(message, 'warning');
+      } finally {
+        if (audioConnectAttemptRef.current === attempt) {
+          initialMicSyncDoneRef.current = true;
+        }
+      }
+    },
+    [setMicMutedDirect, setPttHeldDirect, showToast],
+  );
+
+  // Subscribe to the LiveKit media adapter once (web only; no-op on native stub).
+  useEffect(() => {
+    if (!voiceMediaAdapter.available) return undefined;
+    let prevConnected = voiceMediaAdapter.getState().connected;
+    const unsubscribe = voiceMediaAdapter.subscribe((next) => {
+      const wasConnected = prevConnected;
+      prevConnected = next.connected;
+      mediaConnectedRef.current = next.connected;
+
+      setAudioStatus((prev) => {
+        if (
+          prev.connected === next.connected &&
+          prev.connecting === next.connecting &&
+          prev.reconnecting === next.reconnecting &&
+          prev.muted === next.muted &&
+          prev.canPlaybackAudio === next.canPlaybackAudio &&
+          prev.error === next.error &&
+          prev.lastDisconnectKind === next.lastDisconnectKind
+        ) {
+          return prev;
+        }
+        return {
+          connected: next.connected,
+          connecting: next.connecting,
+          reconnecting: next.reconnecting,
+          muted: next.muted,
+          canPlaybackAudio: next.canPlaybackAudio,
+          error: next.error,
+          lastDisconnectKind: next.lastDisconnectKind,
+        };
+      });
+
+      setActiveAudioSpeakers((prev) => {
+        if (prev.length === 0 && next.activeSpeakers.length === 0) return prev;
+        if (
+          prev.length === next.activeSpeakers.length &&
+          prev.every(
+            (s, i) =>
+              s.kind === next.activeSpeakers[i].kind &&
+              s.handle === next.activeSpeakers[i].handle,
+          )
+        ) {
+          return prev;
+        }
+        return next.activeSpeakers.length === 0 ? EMPTY_SPEAKERS : next.activeSpeakers;
+      });
+
+      if (
+        next.connected &&
+        initialMicSyncDoneRef.current &&
+        micModeRef.current === 'open'
+      ) {
+        micMutedRef.current = next.muted;
+        setMicMuted((prev) => (prev === next.muted ? prev : next.muted));
+      }
+
+      if (!next.connected && !next.connecting) {
+        initialMicSyncDoneRef.current = false;
+        audioCallIdRef.current = null;
+        setAudioCallId((prev) => (prev === null ? prev : null));
+        setPttHeldDirect(false);
+        if (
+          wasConnected &&
+          next.lastDisconnectKind &&
+          next.lastDisconnectKind !== 'client_initiated' &&
+          next.error
+        ) {
+          showToast(next.error, 'warning');
+        }
+      }
+    });
+    return () => {
+      unsubscribe();
+      audioConnectAttemptRef.current += 1;
+      audioCallIdRef.current = null;
+      void voiceMediaAdapter.disconnect();
+    };
+  }, [setPttHeldDirect, showToast]);
 
   const reconcileCaptionsForCall = useCallback((call: Call) => {
     setLinesByCallId((prev) => {
@@ -347,6 +614,7 @@ export function VoiceStoreProvider({ children }: { children: React.ReactNode }) 
   // Reset on sign-out; check availability on sign-in or project switch.
   useEffect(() => {
     if (authPhase !== 'authenticated') {
+      void disconnectAudio();
       fetchedSeqByCallIdRef.current = {};
       openCallIdsRef.current.clear();
       voiceEnabledRef.current = false;
@@ -356,7 +624,7 @@ export function VoiceStoreProvider({ children }: { children: React.ReactNode }) 
       setLinesByCallId({});
       setCaptionUpdatedAtByCallId({});
       setProposalsByCallId({});
-      setPttHeld(false);
+      setPttHeldDirect(false);
       return;
     }
     void refreshVoice().then((running) => {
@@ -364,7 +632,7 @@ export function VoiceStoreProvider({ children }: { children: React.ReactNode }) 
         void loadCallBundle(running.id).catch(() => {});
       }
     });
-  }, [activeProjectSlug, authPhase, loadCallBundle, refreshVoice]);
+  }, [activeProjectSlug, authPhase, disconnectAudio, loadCallBundle, refreshVoice, setPttHeldDirect]);
 
   // Subscribe to live call/proposal/caption events without churning BridgeStoreProvider.
   useEffect(() => {
@@ -375,7 +643,17 @@ export function VoiceStoreProvider({ children }: { children: React.ReactNode }) 
         if (!call?.id) return;
         storeCall(call);
         if (call.ended_at !== null) {
-          setPttHeld(false);
+          setPttHeldDirect(false);
+          if (audioCallIdRef.current === call.id) {
+            void disconnectAudio();
+          }
+        } else if (
+          audioCallIdRef.current === call.id &&
+          mediaConnectedRef.current &&
+          callerHandleRef.current &&
+          !isCallParticipantPresent(call, callerHandleRef.current, 'human')
+        ) {
+          void disconnectAudio();
         }
         return;
       }
@@ -426,7 +704,7 @@ export function VoiceStoreProvider({ children }: { children: React.ReactNode }) 
       }
     };
     return subscribeHubEvents(onHubEvent);
-  }, [authPhase, storeCall, subscribeHubEvents]);
+  }, [authPhase, disconnectAudio, setPttHeldDirect, storeCall, subscribeHubEvents]);
 
   // Re-check voice and catch up active + open calls (including other projects or ended calls) on reconnect.
   useEffect(() => {
@@ -496,8 +774,9 @@ export function VoiceStoreProvider({ children }: { children: React.ReactNode }) 
 
   const setMicMode = useCallback(
     (mode: VoiceMicMode) => {
+      micModeRef.current = mode;
       setMicModeState(mode);
-      setPttHeld(false);
+      setPttHeldDirect(false);
       if (!voiceMediaAdapter.available) {
         showToast(
           mode === 'ptt'
@@ -505,25 +784,231 @@ export function VoiceStoreProvider({ children }: { children: React.ReactNode }) 
             : "Open mic preference saved. Audio isn't available in this version yet.",
           'info',
         );
+        return;
+      }
+      if (mediaConnectedRef.current) {
+        void applyMicDesiredState({ notifyOnError: true });
       }
     },
-    [showToast],
+    [applyMicDesiredState, setPttHeldDirect, showToast],
   );
 
   const toggleMicMuted = useCallback(() => {
-    setMicMuted((prev) => {
-      const next = !prev;
-      if (!voiceMediaAdapter.available) {
+    const next = !micMutedRef.current;
+    if (!voiceMediaAdapter.available) {
+      setMicMutedDirect(next);
+      showToast(
+        next
+          ? "Mic preference muted. Audio isn't available in this version yet."
+          : "Mic preference unmuted. Audio isn't available in this version yet.",
+        'info',
+      );
+      return;
+    }
+
+    if (!mediaConnectedRef.current || micModeRef.current === 'ptt') {
+      setMicMutedDirect(next);
+      return;
+    }
+
+    if (next) {
+      // Mute immediately for snappy feedback while disabling the LiveKit mic track.
+      setMicMutedDirect(true);
+      void voiceMediaAdapter
+        .setMicrophoneEnabled(false, DEFAULT_AUDIO_CAPTURE_OPTIONS)
+        .catch(() => {});
+      return;
+    }
+
+    // Only show unmuted once LiveKit actually enables the microphone track.
+    void voiceMediaAdapter
+      .setMicrophoneEnabled(true, DEFAULT_AUDIO_CAPTURE_OPTIONS)
+      .then((enabled) => {
+        if (enabled) {
+          setMicMutedDirect(false);
+        }
+      })
+      .catch((err) => {
+        setMicMutedDirect(true);
         showToast(
-          next
-            ? "Mic preference muted. Audio isn't available in this version yet."
-            : "Mic preference unmuted. Audio isn't available in this version yet.",
-          'info',
+          err instanceof Error
+            ? err.message
+            : 'Could not enable microphone. You can still listen to the call.',
+          'warning',
+        );
+      });
+  }, [setMicMutedDirect, showToast]);
+
+  const setPttHeld = useCallback(
+    (held: boolean) => {
+      if (pttHeldRef.current === held) return;
+      setPttHeldDirect(held);
+      if (!voiceMediaAdapter.available || !mediaConnectedRef.current) return;
+      if (micModeRef.current !== 'ptt') return;
+      if (!held) {
+        void voiceMediaAdapter
+          .setMicrophoneEnabled(false, DEFAULT_AUDIO_CAPTURE_OPTIONS)
+          .catch(() => {});
+        return;
+      }
+      void voiceMediaAdapter
+        .setMicrophoneEnabled(true, DEFAULT_AUDIO_CAPTURE_OPTIONS)
+        .then((enabled) => {
+          if (!enabled && pttHeldRef.current) {
+            setPttHeldDirect(false);
+          }
+        })
+        .catch((err) => {
+          setPttHeldDirect(false);
+          showToast(
+            err instanceof Error
+              ? err.message
+              : 'Could not enable microphone. You can still listen to the call.',
+            'warning',
+          );
+        });
+    },
+    [setPttHeldDirect, showToast],
+  );
+
+  // Desktop Spacebar hold-to-talk when PTT mode is active and connected.
+  useEffect(() => {
+    if (
+      Platform.OS !== 'web' ||
+      !voiceMediaAdapter.available ||
+      !audioStatus.connected ||
+      micMode !== 'ptt' ||
+      typeof window === 'undefined'
+    ) {
+      return undefined;
+    }
+    const isIgnored = (target: EventTarget | null) => {
+      if (!target || typeof target !== 'object') return false;
+      const el = target as {
+        tagName?: string;
+        isContentEditable?: boolean;
+        getAttribute?: (name: string) => string | null;
+      };
+      return isTypingOrInteractivePttTarget(
+        el.tagName,
+        Boolean(el.isContentEditable),
+        typeof el.getAttribute === 'function' ? el.getAttribute('role') : null,
+      );
+    };
+    const onKeyDown = (event: KeyboardEvent) => {
+      if (
+        event.code !== 'Space' ||
+        event.repeat ||
+        event.metaKey ||
+        event.ctrlKey ||
+        event.altKey ||
+        isIgnored(event.target)
+      ) {
+        return;
+      }
+      event.preventDefault();
+      setPttHeld(true);
+    };
+    const onKeyUp = (event: KeyboardEvent) => {
+      if (event.code !== 'Space' || !pttHeldRef.current) return;
+      event.preventDefault();
+      setPttHeld(false);
+    };
+    window.addEventListener('keydown', onKeyDown);
+    window.addEventListener('keyup', onKeyUp);
+    return () => {
+      window.removeEventListener('keydown', onKeyDown);
+      window.removeEventListener('keyup', onKeyUp);
+    };
+  }, [audioStatus.connected, micMode, setPttHeld]);
+
+  // Safety release so a lost pointerup, tab blur, or backgrounding never leaves PTT stuck hot.
+  useEffect(() => {
+    if (Platform.OS !== 'web' || !pttHeld || typeof window === 'undefined') {
+      return undefined;
+    }
+    const release = () => setPttHeld(false);
+    const onVisibilityChange = () => {
+      if (typeof document !== 'undefined' && document.hidden) {
+        release();
+      }
+    };
+    window.addEventListener('blur', release);
+    window.addEventListener('mouseup', release);
+    window.addEventListener('touchend', release);
+    window.addEventListener('touchcancel', release);
+    window.addEventListener('pointercancel', release);
+    document.addEventListener('visibilitychange', onVisibilityChange);
+    return () => {
+      window.removeEventListener('blur', release);
+      window.removeEventListener('mouseup', release);
+      window.removeEventListener('touchend', release);
+      window.removeEventListener('touchcancel', release);
+      window.removeEventListener('pointercancel', release);
+      document.removeEventListener('visibilitychange', onVisibilityChange);
+    };
+  }, [pttHeld, setPttHeld]);
+
+  const resumeAudioPlayback = useCallback(async (): Promise<boolean> => {
+    if (!voiceMediaAdapter.available) return false;
+    const allowed = await voiceMediaAdapter.resumeAudio();
+    if (!allowed) {
+      showToast('Browser still blocked call audio playback. Click again to allow.', 'warning');
+    }
+    return allowed;
+  }, [showToast]);
+
+  const retryMicrophone = useCallback(async (): Promise<void> => {
+    if (!voiceMediaAdapter.available || !mediaConnectedRef.current) return;
+    if (micModeRef.current === 'open') {
+      setMicMutedDirect(false);
+      try {
+        const enabled = await voiceMediaAdapter.setMicrophoneEnabled(
+          true,
+          DEFAULT_AUDIO_CAPTURE_OPTIONS,
+        );
+        if (!enabled) setMicMutedDirect(true);
+      } catch (err) {
+        setMicMutedDirect(true);
+        showToast(
+          err instanceof Error
+            ? err.message
+            : 'Could not enable microphone. You can still listen to the call.',
+          'warning',
         );
       }
-      return next;
-    });
-  }, [showToast]);
+    } else {
+      voiceMediaAdapter.clearError();
+      showToast('Hold the mic button or Spacebar to talk.', 'info');
+    }
+  }, [setMicMutedDirect, showToast]);
+
+  const clearAudioError = useCallback(() => {
+    voiceMediaAdapter.clearError();
+  }, []);
+
+  const connectAudio = useCallback(
+    async (callId: string): Promise<void> => {
+      if (!voiceMediaAdapter.available) {
+        showToast("Audio isn't available in this version yet.", 'info');
+        return;
+      }
+      setBusyCallId(callId);
+      try {
+        const res = await api.joinCall(callId);
+        storeCall(res.call);
+        await connectWithTicket(callId, {
+          url: res.url,
+          identity: res.identity,
+          token: res.token,
+          expires_at: res.expires_at,
+        });
+      } finally {
+        setBusyCallId(null);
+      }
+    },
+    [api, connectWithTicket, showToast, storeCall],
+  );
 
   const startCall = useCallback(
     async (title = '', projectOverride?: string): Promise<Call> => {
@@ -546,47 +1031,60 @@ export function VoiceStoreProvider({ children }: { children: React.ReactNode }) 
       setBusyCallId(callId);
       try {
         const res = await api.joinCall(callId);
-        // Never keep or log LiveKit tokens until the real media adapter connects with them.
         storeCall(res.call);
         if (!voiceMediaAdapter.available) {
           showToast("Joined call. Audio isn't available in this version yet.", 'info');
+          return res.call;
         }
+        // Pass the short-lived LiveKit ticket directly into connect; never retain or log it.
+        await connectWithTicket(callId, {
+          url: res.url,
+          identity: res.identity,
+          token: res.token,
+          expires_at: res.expires_at,
+        });
         return res.call;
       } finally {
         setBusyCallId(null);
       }
     },
-    [api, showToast, storeCall],
+    [api, connectWithTicket, showToast, storeCall],
   );
 
   const leaveCall = useCallback(
     async (callId: string): Promise<Call> => {
       setBusyCallId(callId);
+      if (audioCallIdRef.current === callId) {
+        void disconnectAudio();
+      }
       try {
         const call = await api.leaveCall(callId);
         storeCall(call);
-        setPttHeld(false);
+        setPttHeldDirect(false);
         return call;
       } finally {
         setBusyCallId(null);
       }
     },
-    [api, storeCall],
+    [api, disconnectAudio, setPttHeldDirect, storeCall],
   );
 
   const endCall = useCallback(
     async (callId: string): Promise<Call> => {
       setBusyCallId(callId);
+      if (audioCallIdRef.current === callId) {
+        void disconnectAudio();
+      }
       try {
         const call = await api.endCall(callId);
         storeCall(call);
-        setPttHeld(false);
+        setPttHeldDirect(false);
         return call;
       } finally {
         setBusyCallId(null);
       }
     },
-    [api, storeCall],
+    [api, disconnectAudio, setPttHeldDirect, storeCall],
   );
 
   const inviteAgent = useCallback(
@@ -727,8 +1225,10 @@ export function VoiceStoreProvider({ children }: { children: React.ReactNode }) 
     () => ({
       linesByCallId,
       captionUpdatedAtByCallId,
+      audioCallId,
+      activeAudioSpeakers,
     }),
-    [linesByCallId, captionUpdatedAtByCallId],
+    [activeAudioSpeakers, audioCallId, captionUpdatedAtByCallId, linesByCallId],
   );
 
   const value = useMemo<VoiceStoreValue>(
@@ -743,6 +1243,12 @@ export function VoiceStoreProvider({ children }: { children: React.ReactNode }) 
       busyCallId,
       mediaAvailable: voiceMediaAdapter.available,
       mediaUnavailableReason: voiceMediaAdapter.unavailableReason,
+      audioCallId,
+      audioConnected: audioStatus.connected,
+      audioConnecting: audioStatus.connecting,
+      audioReconnecting: audioStatus.reconnecting,
+      audioCanPlayback: audioStatus.canPlaybackAudio,
+      audioError: audioStatus.error,
       micMode,
       micMuted,
       pttHeld,
@@ -751,6 +1257,11 @@ export function VoiceStoreProvider({ children }: { children: React.ReactNode }) 
       toggleMicMuted,
       setPttHeld,
       setDisclosureOpen,
+      connectAudio,
+      disconnectAudio,
+      resumeAudioPlayback,
+      retryMicrophone,
+      clearAudioError,
       registerOpenCall,
       refreshVoice,
       refreshCalls,
@@ -777,12 +1288,20 @@ export function VoiceStoreProvider({ children }: { children: React.ReactNode }) 
       proposalsByCallId,
       loadingCalls,
       busyCallId,
+      audioCallId,
+      audioStatus,
       micMode,
       micMuted,
       pttHeld,
       disclosureOpen,
       setMicMode,
       toggleMicMuted,
+      setPttHeld,
+      connectAudio,
+      disconnectAudio,
+      resumeAudioPlayback,
+      retryMicrophone,
+      clearAudioError,
       registerOpenCall,
       refreshVoice,
       refreshCalls,
@@ -830,13 +1349,25 @@ export function useVoiceCaptions(callId: string | null | undefined): VoiceCaptio
   }
   return useMemo(() => {
     if (!callId) {
-      return { lines: EMPTY_LINES, updatedAtByKey: EMPTY_TIMESTAMPS };
+      return {
+        lines: EMPTY_LINES,
+        updatedAtByKey: EMPTY_TIMESTAMPS,
+        activeAudioSpeakers: EMPTY_SPEAKERS,
+      };
     }
     return {
       lines: ctx.linesByCallId[callId] ?? EMPTY_LINES,
       updatedAtByKey: ctx.captionUpdatedAtByCallId[callId] ?? EMPTY_TIMESTAMPS,
+      activeAudioSpeakers:
+        ctx.audioCallId === callId ? ctx.activeAudioSpeakers : EMPTY_SPEAKERS,
     };
-  }, [callId, ctx.captionUpdatedAtByCallId, ctx.linesByCallId]);
+  }, [
+    callId,
+    ctx.activeAudioSpeakers,
+    ctx.audioCallId,
+    ctx.captionUpdatedAtByCallId,
+    ctx.linesByCallId,
+  ]);
 }
 
 export function useVoiceStore(): VoiceStoreValue {

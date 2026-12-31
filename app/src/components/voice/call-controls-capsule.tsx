@@ -14,6 +14,7 @@ export interface CallControlsCapsuleProps {
   isActive: boolean;
   inCall: boolean;
   mediaAvailable: boolean;
+  audioConnected?: boolean;
   micMode: VoiceMicMode;
   micMuted: boolean;
   pttHeld: boolean;
@@ -38,6 +39,7 @@ export function CallControlsCapsule({
   isActive,
   inCall,
   mediaAvailable,
+  audioConnected = false,
   micMode,
   micMuted,
   pttHeld,
@@ -58,7 +60,10 @@ export function CallControlsCapsule({
   const dangerFill = mode === 'dark' ? '#e11d48' : '#be123c';
 
   const isPtt = micMode === 'ptt';
-  const micActive = isPtt ? pttHeld : !micMuted;
+  const liveMic = mediaAvailable && inCall && audioConnected;
+  const micDisconnectedInCall = mediaAvailable && inCall && !audioConnected;
+  const micActive = liveMic ? (isPtt ? pttHeld : !micMuted) : !isPtt && !micMuted && !micDisconnectedInCall;
+  const micDisabled = !isActive || micDisconnectedInCall;
 
   const micLabel = !mediaAvailable
     ? isPtt
@@ -66,38 +71,46 @@ export function CallControlsCapsule({
       : micMuted
         ? "Unmute preference (audio isn't available in this version yet)"
         : "Mute preference (audio isn't available in this version yet)"
-    : isPtt
-      ? pttHeld
-        ? 'Talking (release to stop)'
-        : 'Hold to talk'
-      : micMuted
-        ? 'Unmute microphone'
-        : 'Mute microphone';
+    : micDisconnectedInCall
+      ? 'Connect audio to use microphone'
+      : !inCall
+        ? isPtt
+          ? 'Push-to-talk mode (join call to talk)'
+          : micMuted
+            ? 'Unmute before joining'
+            : 'Mute before joining'
+        : isPtt
+          ? pttHeld
+            ? 'Talking (release to stop)'
+            : 'Hold to talk (or hold Space)'
+          : micMuted
+            ? 'Unmute microphone'
+            : 'Mute microphone';
 
-  const micBg = !mediaAvailable
+  const micBg = !mediaAvailable || micDisconnectedInCall
     ? colors.neutralSoft
     : isPtt
-      ? pttHeld
+      ? liveMic && pttHeld
         ? colors.successSoft
         : 'transparent'
       : micMuted
         ? colors.dangerSoft
         : colors.accentSoft;
 
-  const micBorder = !mediaAvailable
+  const micBorder = !mediaAvailable || micDisconnectedInCall
     ? colors.neutralBorder
     : isPtt
-      ? pttHeld
+      ? liveMic && pttHeld
         ? colors.successBorder
         : 'transparent'
       : micMuted
         ? colors.dangerBorder
         : colors.accentBorder;
 
-  const micColor = !mediaAvailable
+  const micColor = !mediaAvailable || micDisconnectedInCall
     ? colors.textMuted
     : isPtt
-      ? pttHeld
+      ? liveMic && pttHeld
         ? colors.success
         : colors.textSecondary
       : micMuted
@@ -164,16 +177,16 @@ export function CallControlsCapsule({
         accessibilityRole="button"
         accessibilityLabel={micLabel}
         accessibilityState={{
-          selected: isPtt ? pttHeld : micMuted,
-          disabled: !isActive,
+          selected: isPtt ? liveMic && pttHeld : micMuted,
+          disabled: micDisabled,
         }}
-        disabled={!isActive}
+        disabled={micDisabled}
         hitSlop={6}
         onPress={() => {
           if (!isPtt) onToggleMute();
         }}
         onPressIn={() => {
-          if (isPtt && mediaAvailable && onPttChange) onPttChange(true);
+          if (isPtt && liveMic && onPttChange) onPttChange(true);
         }}
         onPressOut={() => {
           if (isPtt && onPttChange) onPttChange(false);
@@ -188,7 +201,7 @@ export function CallControlsCapsule({
           backgroundColor: micBg,
           borderWidth: 1,
           borderColor: micBorder,
-          opacity: !isActive ? 0.36 : pressed ? 0.72 : 1,
+          opacity: micDisabled ? 0.42 : pressed ? 0.72 : 1,
         })}
       >
         <Icon
@@ -209,7 +222,7 @@ export function CallControlsCapsule({
           accessibilityState={{ disabled: true }}
           disabled
           hitSlop={6}
-          {...webTitleProp('Cut off speaker (awaits live audio)')}
+          {...webTitleProp('Cut off speaker (arrives with Voice 2b)')}
           style={{
             width: btnSize,
             height: btnSize,

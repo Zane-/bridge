@@ -6,6 +6,7 @@ import {
   CAPTION_STALE_MS,
   DEFAULT_AUDIO_CAPTURE_OPTIONS,
   countOpenProposals,
+  describeVoiceDisconnect,
   dropNonFinalCaptions,
   fetchTranscriptPages,
   formatCallDuration,
@@ -15,14 +16,21 @@ import {
   getCallHealthSummary,
   getDisclosureSummary,
   hasProposalVersionDrift,
+  isAudioSpeakerActive,
   isCallParticipantPresent,
   isCallRouteVoiceDisabled,
+  isTypingOrInteractivePttTarget,
   isVoiceStatusRouteDisabled,
   lastTranscriptSeq,
   mergeCallCaption,
   mergeSavedTranscript,
+  normalizeConnectError,
+  normalizeMicrophoneError,
+  parseLiveKitIdentity,
   pruneStaleLiveCaptions,
   reconcileLiveCaptionsWithCall,
+  sanitizeVoiceErrorText,
+  shouldEnableMicrophone,
   splitRedactedSegments,
   upsertCall,
   upsertCallProposal,
@@ -385,4 +393,91 @@ test('proposal version drift and route-specific voice-off status helpers', () =>
   assert.equal(isCallRouteVoiceDisabled(404), false);
   assert.equal(isCallRouteVoiceDisabled(500), false);
   assert.equal(isCallRouteVoiceDisabled(undefined), false);
+});
+
+test('parseLiveKitIdentity parses user and agent identities and ignores worker/unknown', () => {
+  assert.deepEqual(parseLiveKitIdentity('user:zane'), { kind: 'human', handle: 'zane' });
+  assert.deepEqual(parseLiveKitIdentity('agent:opus-mac'), { kind: 'agent', handle: 'opus-mac' });
+  assert.equal(parseLiveKitIdentity('worker'), null);
+  assert.equal(parseLiveKitIdentity('user:   '), null);
+  assert.equal(parseLiveKitIdentity('agent:'), null);
+  assert.equal(parseLiveKitIdentity(''), null);
+  assert.equal(parseLiveKitIdentity(null), null);
+});
+
+test('shouldEnableMicrophone enforces open-mic mute, PTT hold, and disconnected guard', () => {
+  assert.equal(
+    shouldEnableMicrophone({ connected: false, micMode: 'open', micMuted: false, pttHeld: true }),
+    false,
+  );
+  assert.equal(
+    shouldEnableMicrophone({ connected: true, micMode: 'open', micMuted: false, pttHeld: false }),
+    true,
+  );
+  assert.equal(
+    shouldEnableMicrophone({ connected: true, micMode: 'open', micMuted: true, pttHeld: true }),
+    false,
+  );
+  assert.equal(
+    shouldEnableMicrophone({ connected: true, micMode: 'ptt', micMuted: false, pttHeld: false }),
+    false,
+  );
+  assert.equal(
+    shouldEnableMicrophone({ connected: true, micMode: 'ptt', micMuted: true, pttHeld: true }),
+    true,
+  );
+});
+
+test('isAudioSpeakerActive matches participant kind and handle case-insensitively', () => {
+  const speakers = [
+    { kind: 'human', handle: 'Zane' },
+    { kind: 'agent', handle: 'opus-mac' },
+  ];
+  assert.equal(isAudioSpeakerActive(speakers, 'human', 'zane'), true);
+  assert.equal(isAudioSpeakerActive(speakers, 'agent', 'zane'), false);
+  assert.equal(isAudioSpeakerActive(speakers, 'agent', 'OPUS-MAC'), true);
+  assert.equal(isAudioSpeakerActive(speakers, 'human', ''), false);
+});
+
+test('disconnect and error normalizers sanitize tokens and give actionable copy', () => {
+  assert.equal(describeVoiceDisconnect('client_initiated'), null);
+  assert.match(describeVoiceDisconnect('duplicate_identity') ?? '', /another tab or device/i);
+  assert.match(describeVoiceDisconnect('participant_removed') ?? '', /removed/i);
+  assert.match(describeVoiceDisconnect('room_deleted') ?? '', /closed/i);
+  assert.match(describeVoiceDisconnect('server_shutdown') ?? '', /restarted/i);
+
+  const fakeJwt = 'eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiJ1c2VyOnphbmUifQ.abcDEF123_-xyz';
+  const redacted = sanitizeVoiceErrorText(`failed wss://hub:7880?access_token=${fakeJwt}`);
+  assert.equal(redacted.includes(fakeJwt), false);
+  assert.match(redacted, /access_token=\[REDACTED\]/);
+
+  const denied = new Error('Permission denied');
+  denied.name = 'NotAllowedError';
+  assert.match(normalizeMicrophoneError(denied), /permission was denied/i);
+  assert.match(normalizeMicrophoneError(denied), /still listen/i);
+
+  const notFound = new Error('no device');
+  notFound.name = 'NotFoundError';
+  assert.match(normalizeMicrophoneError(notFound), /No microphone/i);
+
+  assert.match(
+    normalizeConnectError(new Error(`cannot open ?access_token=${fakeJwt}`)),
+    /\[REDACTED\]/,
+  );
+  assert.match(
+    normalizeConnectError(new Error('mediaDevices is undefined in insecure context')),
+    /HTTPS/i,
+  );
+});
+
+test('isTypingOrInteractivePttTarget protects inputs and interactive elements from Space PTT', () => {
+  assert.equal(isTypingOrInteractivePttTarget('INPUT'), true);
+  assert.equal(isTypingOrInteractivePttTarget('textarea'), true);
+  assert.equal(isTypingOrInteractivePttTarget('BUTTON'), true);
+  assert.equal(isTypingOrInteractivePttTarget('A'), true);
+  assert.equal(isTypingOrInteractivePttTarget('DIV', true), true);
+  assert.equal(isTypingOrInteractivePttTarget('DIV', false, 'button'), true);
+  assert.equal(isTypingOrInteractivePttTarget('DIV', false, 'textbox'), true);
+  assert.equal(isTypingOrInteractivePttTarget('BODY', false, null), false);
+  assert.equal(isTypingOrInteractivePttTarget('DIV', false, null), false);
 });

@@ -380,6 +380,171 @@ export interface DisclosureSummary {
   safetyNote: string;
 }
 
+export interface VoiceIdentity {
+  kind: ParticipantKind;
+  handle: string;
+}
+
+export type VoiceDisconnectKind =
+  | 'client_initiated'
+  | 'duplicate_identity'
+  | 'participant_removed'
+  | 'room_deleted'
+  | 'room_closed'
+  | 'server_shutdown'
+  | 'join_failure'
+  | 'other';
+
+/**
+ * Parses a LiveKit participant identity according to `docs/voice-protocol.md`:
+ * - `user:<handle>` -> human participant
+ * - `agent:<agent_id>` -> agent participant
+ * - `worker` or unknown -> null
+ */
+export function parseLiveKitIdentity(identity: string | null | undefined): VoiceIdentity | null {
+  if (!identity) return null;
+  const trimmed = identity.trim();
+  if (trimmed.startsWith('user:')) {
+    const handle = trimmed.slice('user:'.length).trim();
+    return handle ? { kind: 'human', handle } : null;
+  }
+  if (trimmed.startsWith('agent:')) {
+    const handle = trimmed.slice('agent:'.length).trim();
+    return handle ? { kind: 'agent', handle } : null;
+  }
+  return null;
+}
+
+/**
+ * Determines whether the local microphone track should be enabled (unmuted).
+ * Never enables the mic while disconnected.
+ */
+export function shouldEnableMicrophone(input: {
+  connected: boolean;
+  micMode: 'open' | 'ptt';
+  micMuted: boolean;
+  pttHeld: boolean;
+}): boolean {
+  if (!input.connected) return false;
+  if (input.micMode === 'ptt') return input.pttHeld;
+  return !input.micMuted;
+}
+
+/** Returns true if a LiveKit active-speaker entry matches the given participant. */
+export function isAudioSpeakerActive(
+  speakers: readonly VoiceIdentity[],
+  kind: ParticipantKind,
+  handle: string,
+): boolean {
+  const target = handle.trim().toLowerCase();
+  if (!target) return false;
+  return speakers.some((s) => s.kind === kind && s.handle.toLowerCase() === target);
+}
+
+/** Strips JWTs and access_token query values so tickets never leak into UI errors or logs. */
+export function sanitizeVoiceErrorText(raw: string): string {
+  return raw
+    .replace(/eyJ[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+/g, '[REDACTED]')
+    .replace(/access_token=[^&\s]+/gi, 'access_token=[REDACTED]')
+    .trim();
+}
+
+/** Maps a normalized LiveKit disconnect reason to user-facing copy (null for intentional leave). */
+export function describeVoiceDisconnect(kind: VoiceDisconnectKind): string | null {
+  switch (kind) {
+    case 'client_initiated':
+      return null;
+    case 'duplicate_identity':
+      return 'Call audio moved to another tab or device.';
+    case 'participant_removed':
+      return 'You were removed from the call audio.';
+    case 'room_deleted':
+    case 'room_closed':
+      return 'The call room closed.';
+    case 'server_shutdown':
+      return 'The LiveKit server restarted. Tap Connect audio to rejoin.';
+    case 'join_failure':
+      return 'Could not connect to call audio. Tap Connect audio to retry.';
+    case 'other':
+      return 'Call audio disconnected. Tap Connect audio to rejoin.';
+  }
+}
+
+function errorNameAndMessage(err: unknown): { name: string; message: string } {
+  if (err && typeof err === 'object') {
+    const rec = err as { name?: unknown; message?: unknown };
+    return {
+      name: typeof rec.name === 'string' ? rec.name : '',
+      message: typeof rec.message === 'string' ? rec.message : '',
+    };
+  }
+  return { name: '', message: typeof err === 'string' ? err : '' };
+}
+
+/** Maps browser microphone capture errors to honest, actionable messages. */
+export function normalizeMicrophoneError(err: unknown): string {
+  const { name, message } = errorNameAndMessage(err);
+  const safeMsg = sanitizeVoiceErrorText(message);
+  if (name === 'NotAllowedError' || name === 'PermissionDeniedError') {
+    return 'Microphone permission was denied. You can still listen to the call.';
+  }
+  if (name === 'NotFoundError' || name === 'DevicesNotFoundError') {
+    return 'No microphone was found on this device. You can still listen to the call.';
+  }
+  if (name === 'NotReadableError' || name === 'TrackStartError') {
+    return 'Your microphone is busy or unavailable in another app.';
+  }
+  if (name === 'OverconstrainedError') {
+    return 'The microphone did not accept the default audio settings.';
+  }
+  if (safeMsg) {
+    return `Could not enable microphone: ${safeMsg}`;
+  }
+  return 'Could not enable microphone. You can still listen to the call.';
+}
+
+/** Maps LiveKit room connection errors to safe, actionable user-facing copy. */
+export function normalizeConnectError(err: unknown): string {
+  const { name, message } = errorNameAndMessage(err);
+  const safeMsg = sanitizeVoiceErrorText(message);
+  if (/secure context|mediadevices/i.test(safeMsg)) {
+    return 'Browser audio requires HTTPS (or localhost).';
+  }
+  if (name === 'NotAllowedError' || name === 'PermissionDeniedError') {
+    return 'Microphone permission was denied.';
+  }
+  if (safeMsg) {
+    return `Could not connect call audio: ${safeMsg}`;
+  }
+  return 'Could not connect call audio. Check that LiveKit is running and reachable.';
+}
+
+const PTT_IGNORED_TAGS = new Set(['INPUT', 'TEXTAREA', 'SELECT', 'BUTTON', 'A', 'SUMMARY']);
+const PTT_IGNORED_ROLES = new Set([
+  'button',
+  'link',
+  'textbox',
+  'checkbox',
+  'radio',
+  'switch',
+  'tab',
+  'menuitem',
+  'combobox',
+  'option',
+]);
+
+/** Returns true when Spacebar belongs to an input or interactive element instead of push-to-talk. */
+export function isTypingOrInteractivePttTarget(
+  tagName: string | null | undefined,
+  isContentEditable = false,
+  role: string | null | undefined = null,
+): boolean {
+  if (isContentEditable) return true;
+  if (tagName && PTT_IGNORED_TAGS.has(tagName.toUpperCase())) return true;
+  if (role && PTT_IGNORED_ROLES.has(role.toLowerCase())) return true;
+  return false;
+}
+
 /**
  * Builds truthful disclosure wording grounded only in what the app knows from `call` state.
  */

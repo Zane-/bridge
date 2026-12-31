@@ -49,14 +49,20 @@ export function PersistentCallBar() {
     proposalsByCallId,
     busyCallId,
     mediaAvailable,
+    audioCallId,
+    audioConnected,
+    audioConnecting,
+    audioReconnecting,
+    audioCanPlayback,
     micMode,
     micMuted,
     pttHeld,
     toggleMicMuted,
     setPttHeld,
+    resumeAudioPlayback,
     leaveCall,
   } = useVoiceStore();
-  const { lines, updatedAtByKey } = useVoiceCaptions(activeCall?.id);
+  const { lines, updatedAtByKey, activeAudioSpeakers } = useVoiceCaptions(activeCall?.id);
 
   const onCallRoute = pathname === '/call' || pathname.startsWith('/call/');
   const visible = Boolean(voiceEnabled && activeCall && !onCallRoute);
@@ -72,12 +78,30 @@ export function PersistentCallBar() {
   const inCall = Boolean(
     caller?.agent_id && isCallParticipantPresent(activeCall, caller.agent_id, 'human'),
   );
+  const audioOnThisCall = audioCallId === activeCall.id && audioConnected;
+  const audioConnectingThisCall = audioCallId === activeCall.id && audioConnecting;
+  const audioReconnectingThisCall = audioCallId === activeCall.id && audioReconnecting;
+  const playbackBlocked = audioOnThisCall && !audioCanPlayback;
   const duration = formatCallDuration(activeCall.started_at, activeCall.ended_at, nowMs);
-  const dotColor = health?.anyDown ? colors.warning : colors.success;
+  const dotColor = health?.anyDown
+    ? colors.warning
+    : playbackBlocked || (inCall && mediaAvailable && !audioOnThisCall && !audioConnectingThisCall)
+      ? colors.warning
+      : colors.success;
 
   const statusParts: string[] = [];
   if (speakerLine) {
     statusParts.push(`${speakerLine.speaker} speaking`);
+  } else if (audioOnThisCall && activeAudioSpeakers.length > 0) {
+    statusParts.push(`${activeAudioSpeakers[0].handle} speaking`);
+  } else if (playbackBlocked) {
+    statusParts.push('Audio blocked');
+  } else if (audioConnectingThisCall) {
+    statusParts.push('Connecting audio');
+  } else if (audioReconnectingThisCall) {
+    statusParts.push('Reconnecting audio');
+  } else if (inCall && mediaAvailable && !audioOnThisCall) {
+    statusParts.push('No audio');
   } else if (health?.anyDown) {
     statusParts.push(health.label);
   }
@@ -185,11 +209,34 @@ export function PersistentCallBar() {
           ) : null}
         </Pressable>
 
+        {playbackBlocked ? (
+          <Pressable
+            accessibilityRole="button"
+            accessibilityLabel="Enable call audio playback"
+            onPress={() => void resumeAudioPlayback()}
+            style={({ pressed }) => ({
+              paddingHorizontal: spacing.sm,
+              paddingVertical: 5,
+              borderRadius: radius.full,
+              backgroundColor: colors.warningSoft,
+              borderWidth: 1,
+              borderColor: colors.warningBorder,
+              flexShrink: 0,
+              opacity: pressed ? 0.78 : 1,
+            })}
+          >
+            <Text style={[typography.caption, { color: colors.warning, fontWeight: '700', fontSize: 11 }]}>
+              Enable audio
+            </Text>
+          </Pressable>
+        ) : null}
+
         <CallControlsCapsule
           compact
           isActive
           inCall={inCall}
           mediaAvailable={mediaAvailable}
+          audioConnected={audioOnThisCall}
           micMode={micMode}
           micMuted={micMuted}
           pttHeld={pttHeld}

@@ -16,7 +16,9 @@
         "aps-environment": "development"
       },
       "infoPlist": {
-        "UIBackgroundModes": ["remote-notification", "audio"]
+        "UIBackgroundModes": ["remote-notification", "audio"],
+        "NSMicrophoneUsageDescription": "Bridge uses your microphone for voice calls and live chat dictation.",
+        "NSSpeechRecognitionUsageDescription": "Bridge uses speech recognition to transcribe your live chat dictation into messages."
       }
     },
     "android": {

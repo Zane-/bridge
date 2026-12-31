@@ -19,8 +19,10 @@ import {
   ScrollView,
   Text,
   TextInput,
+  useWindowDimensions,
   View,
 } from 'react-native';
+import { useSharedValue, withTiming } from 'react-native-reanimated';
 
 import { Avatar } from '@/components/avatar';
 import { BridgeLoader } from '@/components/bridge-loader';
@@ -30,6 +32,7 @@ import {
   type BubbleMenuItem,
   useComposerBubbleMenu,
 } from '@/components/composer-bubble-menu';
+import { DictationCapsuleControl } from '@/components/dictation-waveform';
 import { Icon, type IconName } from '@/components/icon';
 import {
   isTouchWeb,
@@ -37,6 +40,11 @@ import {
   type WebRichInputHandle,
 } from '@/components/web-rich-input';
 import { composerDrafts } from '@/lib/composer-drafts';
+import {
+  type DictationStatus,
+  formatDictationError,
+  mergeDictationTranscript,
+} from '@/lib/dictation';
 import { classifyModel, formatBytes } from '@/lib/format';
 import { subscribeNativeImagePaste } from '@/lib/native-image-paste';
 import {
@@ -59,6 +67,11 @@ import {
   toggleLineQuote,
   toggleRichMark,
 } from '@/lib/rich-composer';
+import {
+  type DictationSession,
+  isDictationSupported,
+  startLiveDictation,
+} from '@/lib/speech-dictation';
 import { useBridgeStore } from '@/state/bridge-store';
 import { MIN_TOUCH_TARGET, radius, spacing, typography, useAppTheme } from '@/theme';
 
@@ -206,7 +219,9 @@ export const MentionComposer = forwardRef<MentionComposerHandle, MentionComposer
     },
     ref,
   ) {
-    const { colors } = useAppTheme();
+    const { colors, mode } = useAppTheme();
+    const { width: viewportWidth } = useWindowDimensions();
+    const isNarrowViewport = viewportWidth < 460;
     const {
       agents,
       projectMembers,
@@ -327,15 +342,36 @@ export const MentionComposer = forwardRef<MentionComposerHandle, MentionComposer
     const isFormatMenuOpenRef = useRef(isFormatMenuOpen);
     isFormatMenuOpenRef.current = isFormatMenuOpen;
 
+    // Live dictation session state (Option 2: Right Capsule with Symmetric Bars)
+    const [dictationStatus, setDictationStatus] = useState<DictationStatus>('idle');
+    const dictationStatusRef = useRef<DictationStatus>('idle');
+    dictationStatusRef.current = dictationStatus;
+    const dictationSessionRef = useRef<DictationSession | null>(null);
+    const dictationBaseTextRef = useRef<string>('');
+    const dictationLevel = useSharedValue(0);
+    const isDictating = dictationStatus !== 'idle';
+
+    const abortActiveDictation = useCallback(() => {
+      const session = dictationSessionRef.current;
+      dictationSessionRef.current = null;
+      if (session) {
+        session.cancel();
+      }
+      dictationStatusRef.current = 'idle';
+      setDictationStatus('idle');
+      dictationLevel.set(0);
+    }, [dictationLevel]);
+
     useEffect(() => {
       return () => {
         closeMenu();
+        abortActiveDictation();
         if (pendingEditEchoFrameRef.current !== null && typeof cancelAnimationFrame === 'function') {
           cancelAnimationFrame(pendingEditEchoFrameRef.current);
           pendingEditEchoFrameRef.current = null;
         }
       };
-    }, [closeMenu]);
+    }, [abortActiveDictation, closeMenu]);
 
     const scheduleEditEchoClear = useCallback(() => {
       pendingEditSelectionEchoRef.current = true;
@@ -384,6 +420,7 @@ export const MentionComposer = forwardRef<MentionComposerHandle, MentionComposer
         setHighlightIndex(0);
         setDismissedAt(null);
         closeMenu();
+        abortActiveDictation();
         // The web editor remounts for the new channel, which drops focus without a blur event.
         if (Platform.OS === 'web') inputFocusedRef.current = false;
       }
@@ -410,7 +447,7 @@ export const MentionComposer = forwardRef<MentionComposerHandle, MentionComposer
       setRichDoc(parsed);
       setActiveMarks(new Set());
       setSelection({ start: endPos, end: endPos });
-    }, [closeMenu, draftKey, value]);
+    }, [abortActiveDictation, closeMenu, draftKey, value]);
 
     const richRuns = useMemo(() => buildRichRenderRuns(richDoc), [richDoc]);
     const activeFormatState = useMemo(
@@ -576,6 +613,10 @@ export const MentionComposer = forwardRef<MentionComposerHandle, MentionComposer
     // same React batch never diff against stale state or oscillate activeMarks.
     const handlePlainTextEdit = useCallback(
       (nextText: string, explicitSelection?: { start: number; end: number }) => {
+        if (dictationStatusRef.current !== 'idle') {
+          // Preserve manual typing/paste edits cleanly instead of letting dictation overwrite them.
+          abortActiveDictation();
+        }
         const prevDoc = richDocRef.current;
         const prevSel = selectionRef.current;
         const marks = activeMarksRef.current;
@@ -601,6 +642,7 @@ export const MentionComposer = forwardRef<MentionComposerHandle, MentionComposer
         }
       },
       [
+        abortActiveDictation,
         closeMenu,
         commitRichDoc,
         formatMenuId,
@@ -647,6 +689,9 @@ export const MentionComposer = forwardRef<MentionComposerHandle, MentionComposer
     const selectMentionOption = useCallback(
       (option: MentionOption) => {
         if (!activeMention) return;
+        if (dictationStatusRef.current !== 'idle') {
+          abortActiveDictation();
+        }
         const curDoc = richDocRef.current;
         const prefix = curDoc.text.slice(0, activeMention.start);
         const suffix = curDoc.text.slice(activeMention.end);
@@ -679,6 +724,7 @@ export const MentionComposer = forwardRef<MentionComposerHandle, MentionComposer
         });
       },
       [
+        abortActiveDictation,
         activeMention,
         commitRichDoc,
         focusComposer,
@@ -923,6 +969,9 @@ export const MentionComposer = forwardRef<MentionComposerHandle, MentionComposer
         const end = Math.max(start, Math.min(curSel.end, textLen));
 
         if (kind === 'mention') {
+          if (dictationStatusRef.current !== 'idle') {
+            abortActiveDictation();
+          }
           const before = curDoc.text.slice(0, start);
           const after = curDoc.text.slice(end);
           const spacer = before.length > 0 && !/\s$/.test(before) ? ' ' : '';
@@ -974,7 +1023,14 @@ export const MentionComposer = forwardRef<MentionComposerHandle, MentionComposer
           });
         }
       },
-      [commitRichDoc, focusComposer, scheduleEditEchoClear, setActiveMarksSync, setSelectionSync],
+      [
+        abortActiveDictation,
+        commitRichDoc,
+        focusComposer,
+        scheduleEditEchoClear,
+        setActiveMarksSync,
+        setSelectionSync,
+      ],
     );
 
     const anyUploading = attachments.some((a) => a.uploading);
@@ -1008,6 +1064,9 @@ export const MentionComposer = forwardRef<MentionComposerHandle, MentionComposer
       if (!finalBody) return;
 
       clearTypingState(false);
+      if (dictationSessionRef.current || dictationStatusRef.current !== 'idle') {
+        abortActiveDictation();
+      }
       if ((await onSend(finalBody)) === false) return;
       updateDraft(() => ({ attachments: [], mode: 'auto' }));
       // Another channel is on screen by now: its draft must not be wiped by this send.
@@ -1034,6 +1093,125 @@ export const MentionComposer = forwardRef<MentionComposerHandle, MentionComposer
       richDoc,
       turnMode,
       updateDraft,
+      abortActiveDictation,
+    ]);
+
+    const applyDictatedPlainText = useCallback(
+      (nextText: string) => {
+        const prevDoc = richDocRef.current;
+        if (prevDoc.text === nextText) return;
+        const endPos = nextText.length;
+        const { doc: nextDoc } = applyPlainTextEditWithCaret(
+          prevDoc,
+          nextText,
+          new Set(),
+          { start: prevDoc.text.length, end: prevDoc.text.length },
+          { start: endPos, end: endPos },
+        );
+        scheduleEditEchoClear();
+        commitRichDoc(nextDoc);
+        pulseTyping(Boolean(nextText.trim()));
+        setSelectionSync({ start: endPos, end: endPos });
+        setHighlightIndex(0);
+        setDismissedAt(null);
+      },
+      [commitRichDoc, pulseTyping, scheduleEditEchoClear, setSelectionSync],
+    );
+
+    const handleCancelDictation = useCallback(() => {
+      if (Platform.OS === 'ios') {
+        void Haptics.impactAsync(Haptics.ImpactFeedbackStyle.Light);
+      }
+      const baseText = dictationBaseTextRef.current;
+      abortActiveDictation();
+      applyDictatedPlainText(baseText);
+      requestAnimationFrame(() => focusComposer());
+    }, [abortActiveDictation, applyDictatedPlainText, focusComposer]);
+
+    const handleToggleDictation = useCallback(() => {
+      if (dictationStatusRef.current === 'finalizing') {
+        return;
+      }
+      if (dictationStatusRef.current !== 'idle') {
+        if (Platform.OS === 'ios') {
+          void Haptics.impactAsync(Haptics.ImpactFeedbackStyle.Light);
+        }
+        const session = dictationSessionRef.current;
+        if (session) {
+          dictationStatusRef.current = 'finalizing';
+          setDictationStatus('finalizing');
+          dictationLevel.set(withTiming(0.14, { duration: 120 }));
+          session.stop();
+        } else {
+          abortActiveDictation();
+        }
+        return;
+      }
+
+      if (!isDictationSupported()) {
+        showToast(formatDictationError('unsupported'), 'warning');
+        return;
+      }
+
+      closeMenu();
+      if (Platform.OS === 'ios') {
+        void Haptics.impactAsync(Haptics.ImpactFeedbackStyle.Medium);
+      }
+
+      dictationBaseTextRef.current = richDocRef.current.text;
+      dictationStatusRef.current = 'connecting';
+      setDictationStatus('connecting');
+      dictationLevel.set(withTiming(0.24, { duration: 160 }));
+
+      let endedSynchronously = false;
+      const session = startLiveDictation({
+        onListening: () => {
+          dictationStatusRef.current = 'listening';
+          setDictationStatus('listening');
+        },
+        onTranscript: (finalized, interim) => {
+          const merged = mergeDictationTranscript(
+            dictationBaseTextRef.current,
+            finalized,
+            interim,
+          );
+          applyDictatedPlainText(merged.displayText);
+        },
+        onLevel: (lvl) => {
+          const clamped = Math.max(0.14, Math.min(1, lvl));
+          dictationLevel.set(withTiming(clamped, { duration: 85 }));
+        },
+        onEnd: (finalized) => {
+          endedSynchronously = true;
+          dictationSessionRef.current = null;
+          dictationStatusRef.current = 'idle';
+          setDictationStatus('idle');
+          dictationLevel.set(withTiming(0, { duration: 140 }));
+          if (finalized.trim()) {
+            const merged = mergeDictationTranscript(dictationBaseTextRef.current, finalized, '');
+            applyDictatedPlainText(merged.committedText);
+          }
+          requestAnimationFrame(() => focusComposer());
+        },
+        onError: (code, message) => {
+          endedSynchronously = true;
+          dictationSessionRef.current = null;
+          dictationStatusRef.current = 'idle';
+          setDictationStatus('idle');
+          dictationLevel.set(withTiming(0, { duration: 140 }));
+          showToast(message, code === 'no-speech' ? 'info' : 'warning');
+        },
+      });
+      if (!endedSynchronously) {
+        dictationSessionRef.current = session;
+      }
+    }, [
+      abortActiveDictation,
+      applyDictatedPlainText,
+      closeMenu,
+      dictationLevel,
+      focusComposer,
+      showToast,
     ]);
 
     useEffect(() => {
@@ -1133,31 +1311,35 @@ export const MentionComposer = forwardRef<MentionComposerHandle, MentionComposer
       }
     }, [formatMenuId, formatMenuItems, isFormatMenuOpen, updateMenuItems]);
 
-    const handleToggleFormatMenu = useCallback(() => {
-      if (Platform.OS === 'ios') {
-        void Haptics.impactAsync(Haptics.ImpactFeedbackStyle.Light);
-      }
-      if (isFormatMenuOpen) {
-        closeMenu(formatMenuId);
-        return;
-      }
-      measureAnchor(formatButtonRef, (anchor) => {
-        openMenu({
-          id: formatMenuId,
-          anchor,
-          preferredWidth: 204,
-          keepOpenOnSelect: true,
-          items: formatMenuItems,
+    const handleToggleFormatMenu = useCallback(
+      (anchorRef: React.RefObject<React.ComponentRef<typeof View> | null> = formatButtonRef) => {
+        if (Platform.OS === 'ios') {
+          void Haptics.impactAsync(Haptics.ImpactFeedbackStyle.Light);
+        }
+        if (isFormatMenuOpen) {
+          closeMenu(formatMenuId);
+          return;
+        }
+        const resolvedRef = anchorRef.current ? anchorRef : attachButtonRef;
+        measureAnchor(resolvedRef, (anchor) => {
+          openMenu({
+            id: formatMenuId,
+            anchor,
+            preferredWidth: 212,
+            keepOpenOnSelect: true,
+            items: formatMenuItems,
+          });
         });
-      });
-    }, [
-      closeMenu,
-      formatMenuId,
-      formatMenuItems,
-      isFormatMenuOpen,
-      measureAnchor,
-      openMenu,
-    ]);
+      },
+      [
+        closeMenu,
+        formatMenuId,
+        formatMenuItems,
+        isFormatMenuOpen,
+        measureAnchor,
+        openMenu,
+      ],
+    );
 
     const handleToggleAttachMenu = useCallback(() => {
       if (Platform.OS === 'ios') {
@@ -1171,7 +1353,7 @@ export const MentionComposer = forwardRef<MentionComposerHandle, MentionComposer
         openMenu({
           id: attachMenuId,
           anchor,
-          preferredWidth: 232,
+          preferredWidth: 248,
           items: [
             {
               key: 'photo',
@@ -1195,14 +1377,42 @@ export const MentionComposer = forwardRef<MentionComposerHandle, MentionComposer
                 void handlePickFile();
               },
             },
+            {
+              key: 'mention',
+              label: 'Mention',
+              hint: 'Wake an agent or human',
+              glyph: '@',
+              glyphStyle: { fontWeight: '800' },
+              accessibilityRole: 'button',
+              accessibilityLabel: 'Insert @mention',
+              onPress: () => {
+                applyRichFormat('mention');
+              },
+            },
+            {
+              key: 'format',
+              label: 'Format text',
+              hint: activeFormatBadge ? `Active: ${activeFormatBadge}` : 'Bold, italic, code, or quote',
+              glyph: 'Aa',
+              glyphStyle: { fontWeight: '700' },
+              active: Boolean(activeFormatBadge),
+              accessibilityRole: 'button',
+              accessibilityLabel: 'Formatting options',
+              onPress: () => {
+                requestAnimationFrame(() => handleToggleFormatMenu(attachButtonRef));
+              },
+            },
           ],
         });
       });
     }, [
+      activeFormatBadge,
+      applyRichFormat,
       attachMenuId,
       closeMenu,
       handlePickFile,
       handlePickPhoto,
+      handleToggleFormatMenu,
       isAttachMenuOpen,
       measureAnchor,
       openMenu,
@@ -1488,301 +1698,138 @@ export const MentionComposer = forwardRef<MentionComposerHandle, MentionComposer
           </View>
         ) : null}
 
-        {/* Attachment Preview Tray above Composer */}
-        {attachments.length > 0 ? (
-          <ScrollView
-            horizontal
-            showsHorizontalScrollIndicator={false}
-            keyboardShouldPersistTaps="always"
-            style={{ flexGrow: 0, flexShrink: 0 }}
-            contentContainerStyle={{
-              paddingHorizontal: spacing.md,
-              paddingTop: spacing.sm,
-              gap: spacing.sm,
-            }}
-          >
-            {attachments.map((att) => {
-              const imgUri =
-                att.previewUri ||
-                (att.meta?.is_image
-                  ? `${serverUrl.trim().replace(/\/+$/, '')}${att.meta.url}`
-                  : undefined);
-              return (
-                <View
-                  key={att.localId}
-                  style={{
-                    flexDirection: 'row',
-                    alignItems: 'center',
-                    gap: spacing.xs,
-                    backgroundColor: colors.surfaceRaised,
-                    borderRadius: radius.md,
-                    borderCurve: 'continuous',
-                    borderWidth: 1,
-                    borderColor: colors.border,
-                    padding: 6,
-                    paddingRight: 8,
-                    maxWidth: 220,
-                  }}
-                >
-                  {att.isImage && imgUri ? (
-                    <Image
-                      source={
-                        !imgUri.startsWith('data:') && !imgUri.startsWith('file:') && mediaHeaders
-                          ? { uri: imgUri, headers: mediaHeaders }
-                          : { uri: imgUri }
-                      }
-                      contentFit="cover"
-                      style={{ width: 38, height: 38, borderRadius: radius.xs }}
-                    />
-                  ) : (
-                    <View
-                      style={{
-                        width: 34,
-                        height: 34,
-                        borderRadius: radius.xs,
-                        backgroundColor: colors.accentSoft,
-                        alignItems: 'center',
-                        justifyContent: 'center',
-                      }}
-                    >
-                      <Icon name="file" size={16} color={colors.accent} />
-                    </View>
-                  )}
-                  <View style={{ flex: 1, minWidth: 0 }}>
-                    <Text
-                      numberOfLines={1}
-                      style={[typography.caption, { color: colors.text, fontWeight: '600' }]}
-                    >
-                      {att.filename}
-                    </Text>
-                    <Text style={[typography.caption, { color: colors.textMuted, fontSize: 11 }]}>
-                      {att.uploading
-                        ? 'Uploading…'
-                        : att.meta
-                          ? formatBytes(att.meta.size_bytes)
-                          : 'Ready'}
-                    </Text>
-                  </View>
-                  {att.uploading ? (
-                    <BridgeLoader size="xs" color={colors.accent} accessibilityLabel="Uploading attachment" />
-                  ) : (
-                    <Pressable
-                      accessibilityRole="button"
-                      accessibilityLabel={`Remove ${att.filename}`}
-                      hitSlop={8}
-                      onPress={() =>
-                        setAttachments((prev) => prev.filter((a) => a.localId !== att.localId))
-                      }
-                      style={{ padding: 2 }}
-                    >
-                      <Icon name="close" size={14} color={colors.textMuted} />
-                    </Pressable>
-                  )}
-                </View>
-              );
-            })}
-          </ScrollView>
-        ) : null}
-
-        {/* Attachment & Markdown Formatting Toolbar (above Input & Send Button) */}
-        <ScrollView
-          horizontal
-          showsHorizontalScrollIndicator={false}
-          keyboardShouldPersistTaps="always"
-          style={{ flexGrow: 0, flexShrink: 0 }}
-          contentContainerStyle={{
-            paddingHorizontal: spacing.md,
-            paddingTop: spacing.xs + 2,
-            gap: 6,
-            alignItems: 'center',
-          }}
-        >
-          <View ref={attachButtonRef} collapsable={false}>
-            <Pressable
-              accessibilityRole="button"
-              accessibilityLabel="Attach photo or files"
-              accessibilityState={{ expanded: isAttachMenuOpen }}
-              onPress={handleToggleAttachMenu}
-              style={({ pressed }) => ({
-                flexDirection: 'row',
-                alignItems: 'center',
-                justifyContent: 'center',
-                gap: 4,
-                paddingHorizontal: 9,
-                paddingVertical: 5,
-                borderRadius: radius.full,
-                backgroundColor:
-                  isAttachMenuOpen || attachments.length > 0 || pressed
-                    ? colors.accentSoft
-                    : colors.surfaceMuted,
-                borderWidth: 1,
-                borderColor:
-                  isAttachMenuOpen || attachments.length > 0 || pressed
-                    ? colors.accentBorder
-                    : colors.borderSubtle,
-              })}
-            >
-              <Icon
-                name="paperclip"
-                size={13}
-                color={
-                  isAttachMenuOpen || attachments.length > 0
-                    ? colors.accent
-                    : colors.textSecondary
-                }
-              />
-              <Icon
-                name={isAttachMenuOpen ? 'chevron-down' : 'chevron-up'}
-                size={10}
-                color={
-                  isAttachMenuOpen || attachments.length > 0 ? colors.accent : colors.textMuted
-                }
-              />
-            </Pressable>
-          </View>
-
-          <Pressable
-            accessibilityRole="button"
-            accessibilityLabel="Insert @mention"
-            onPress={() => applyRichFormat('mention')}
-            style={({ pressed }) => ({
-              paddingHorizontal: 9,
-              paddingVertical: 5,
-              borderRadius: radius.full,
-              backgroundColor: pressed ? colors.accentSoft : colors.surfaceMuted,
-              borderWidth: 1,
-              borderColor: pressed ? colors.accentBorder : colors.borderSubtle,
-            })}
-          >
-            <Text style={[typography.caption, { color: colors.accent, fontWeight: '700' }]}>
-              @
-            </Text>
-          </Pressable>
-
-          <View ref={formatButtonRef} collapsable={false}>
-            <Pressable
-              accessibilityRole="button"
-              accessibilityLabel="Formatting options"
-              accessibilityState={{ expanded: isFormatMenuOpen }}
-              onPress={handleToggleFormatMenu}
-              style={({ pressed }) => ({
-                flexDirection: 'row',
-                alignItems: 'center',
-                gap: 4,
-                paddingHorizontal: 9,
-                paddingVertical: 5,
-                borderRadius: radius.full,
-                backgroundColor:
-                  isFormatMenuOpen || activeFormatBadge || pressed
-                    ? colors.accentSoft
-                    : colors.surfaceMuted,
-                borderWidth: 1,
-                borderColor:
-                  isFormatMenuOpen || activeFormatBadge || pressed
-                    ? colors.accentBorder
-                    : colors.borderSubtle,
-              })}
-            >
-              <Text
-                style={[
-                  typography.caption,
-                  {
-                    color:
-                      isFormatMenuOpen || activeFormatBadge ? colors.accent : colors.textSecondary,
-                    fontWeight: '700',
-                  },
-                ]}
-              >
-                {activeFormatBadge ? `Aa · ${activeFormatBadge}` : 'Aa'}
-              </Text>
-              <Icon
-                name={isFormatMenuOpen ? 'chevron-down' : 'chevron-up'}
-                size={10}
-                color={isFormatMenuOpen || activeFormatBadge ? colors.accent : colors.textMuted}
-              />
-            </Pressable>
-          </View>
-
-          {/* Discuss / Plan / Build Turn Mode Floating Bubble Trigger */}
-          <View ref={modeButtonRef} collapsable={false}>
-            <Pressable
-              accessibilityRole="button"
-              accessibilityLabel={`Turn mode: ${activeModeSpec.label}`}
-              accessibilityState={{ expanded: isModeMenuOpen }}
-              onPress={handleToggleModeMenu}
-              style={({ pressed }) => ({
-                flexDirection: 'row',
-                alignItems: 'center',
-                gap: 4,
-                paddingHorizontal: 9,
-                paddingVertical: 5,
-                borderRadius: radius.full,
-                backgroundColor:
-                  turnMode !== 'auto' || isModeMenuOpen || pressed
-                    ? colors.accentSoft
-                    : colors.surfaceMuted,
-                borderWidth: 1,
-                borderColor:
-                  turnMode !== 'auto' || isModeMenuOpen || pressed
-                    ? colors.accentBorder
-                    : colors.borderSubtle,
-              })}
-            >
-              <Icon
-                name={turnMode === 'auto' ? 'message' : activeModeSpec.icon}
-                size={12}
-                color={
-                  turnMode !== 'auto' || isModeMenuOpen ? colors.accent : colors.textSecondary
-                }
-              />
-              <Text
-                style={[
-                  typography.caption,
-                  {
-                    color:
-                      turnMode !== 'auto' || isModeMenuOpen ? colors.accent : colors.textSecondary,
-                    fontWeight: '700',
-                  },
-                ]}
-              >
-                {turnMode === 'auto' ? 'Mode' : activeModeSpec.label}
-              </Text>
-              <Icon
-                name={isModeMenuOpen ? 'chevron-down' : 'chevron-up'}
-                size={11}
-                color={turnMode !== 'auto' || isModeMenuOpen ? colors.accent : colors.textMuted}
-              />
-            </Pressable>
-          </View>
-        </ScrollView>
-
-        {/* Input Box (with Validated Mention & PR Smart Chips inside!) + Send Button */}
+        {/* Unified Rounded Composer Card: 100% full-width input on top, merged controls below */}
         <View
           style={{
             paddingHorizontal: spacing.md,
-            paddingTop: spacing.xs + 2,
+            paddingTop: spacing.sm,
             paddingBottom: spacing.sm,
-            flexDirection: 'row',
-            alignItems: 'flex-end',
-            gap: spacing.sm,
           }}
         >
           <View
             style={{
-              flex: 1,
               backgroundColor: colors.canvas,
-              borderRadius: radius.md,
+              borderRadius: 20,
               borderCurve: 'continuous',
               borderWidth: 1,
-              borderColor: showPopover ? colors.accentBorder : colors.border,
-              paddingHorizontal: spacing.sm + 2,
-              paddingVertical: 6,
-              gap: 6,
+              borderColor: isDictating || showPopover ? colors.accentBorder : colors.border,
+              ...(isDictating && Platform.OS === 'web'
+                ? {
+                    boxShadow:
+                      mode === 'dark'
+                        ? '0 0 0 1px rgba(56, 189, 248, 0.34), 0 0 20px -6px rgba(56, 189, 248, 0.28)'
+                        : '0 0 0 1px rgba(2, 132, 199, 0.30), 0 0 18px -6px rgba(2, 132, 199, 0.18)',
+                  }
+                : undefined),
             }}
           >
+            {/* Attachment Preview Tray inside top of card */}
+            {attachments.length > 0 ? (
+              <ScrollView
+                horizontal
+                showsHorizontalScrollIndicator={false}
+                keyboardShouldPersistTaps="always"
+                style={{ flexGrow: 0, flexShrink: 0 }}
+                contentContainerStyle={{
+                  paddingHorizontal: spacing.md,
+                  paddingTop: spacing.sm + 2,
+                  gap: spacing.sm,
+                }}
+              >
+                {attachments.map((att) => {
+                  const imgUri =
+                    att.previewUri ||
+                    (att.meta?.is_image
+                      ? `${serverUrl.trim().replace(/\/+$/, '')}${att.meta.url}`
+                      : undefined);
+                  return (
+                    <View
+                      key={att.localId}
+                      style={{
+                        flexDirection: 'row',
+                        alignItems: 'center',
+                        gap: spacing.xs,
+                        backgroundColor: colors.surfaceRaised,
+                        borderRadius: radius.md,
+                        borderCurve: 'continuous',
+                        borderWidth: 1,
+                        borderColor: colors.border,
+                        padding: 6,
+                        paddingRight: 8,
+                        maxWidth: 220,
+                      }}
+                    >
+                      {att.isImage && imgUri ? (
+                        <Image
+                          source={
+                            !imgUri.startsWith('data:') && !imgUri.startsWith('file:') && mediaHeaders
+                              ? { uri: imgUri, headers: mediaHeaders }
+                              : { uri: imgUri }
+                          }
+                          contentFit="cover"
+                          style={{ width: 38, height: 38, borderRadius: radius.xs }}
+                        />
+                      ) : (
+                        <View
+                          style={{
+                            width: 34,
+                            height: 34,
+                            borderRadius: radius.xs,
+                            backgroundColor: colors.accentSoft,
+                            alignItems: 'center',
+                            justifyContent: 'center',
+                          }}
+                        >
+                          <Icon name="file" size={16} color={colors.accent} />
+                        </View>
+                      )}
+                      <View style={{ flex: 1, minWidth: 0 }}>
+                        <Text
+                          numberOfLines={1}
+                          style={[typography.caption, { color: colors.text, fontWeight: '600' }]}
+                        >
+                          {att.filename}
+                        </Text>
+                        <Text style={[typography.caption, { color: colors.textMuted, fontSize: 11 }]}>
+                          {att.uploading
+                            ? 'Uploading…'
+                            : att.meta
+                              ? formatBytes(att.meta.size_bytes)
+                              : 'Ready'}
+                        </Text>
+                      </View>
+                      {att.uploading ? (
+                        <BridgeLoader size="xs" color={colors.accent} accessibilityLabel="Uploading attachment" />
+                      ) : (
+                        <Pressable
+                          accessibilityRole="button"
+                          accessibilityLabel={`Remove ${att.filename}`}
+                          hitSlop={8}
+                          onPress={() =>
+                            setAttachments((prev) => prev.filter((a) => a.localId !== att.localId))
+                          }
+                          style={{ padding: 2 }}
+                        >
+                          <Icon name="close" size={14} color={colors.textMuted} />
+                        </Pressable>
+                      )}
+                    </View>
+                  );
+                })}
+              </ScrollView>
+            ) : null}
+
             {/* PR Quick-Preview Chips */}
             {prChips.length > 0 ? (
-              <View style={{ flexDirection: 'row', flexWrap: 'wrap', gap: 6, paddingTop: 2 }}>
+              <View
+                style={{
+                  flexDirection: 'row',
+                  flexWrap: 'wrap',
+                  gap: 6,
+                  paddingHorizontal: spacing.md,
+                  paddingTop: spacing.sm,
+                }}
+              >
                 {prChips.map((num) => (
                   <Pressable
                     key={`pr-${num}`}
@@ -1815,41 +1862,33 @@ export const MentionComposer = forwardRef<MentionComposerHandle, MentionComposer
               </View>
             ) : null}
 
-            {Platform.OS === 'web' ? (
-              <WebRichInput
-                // A fresh editor per channel, so an unfinished IME composition cannot carry over.
-                key={draftKey}
-                ref={webInputRef}
-                doc={richDoc}
-                selection={selection}
-                placeholder={placeholder}
-                onPlainTextChange={(nextText, nextSel) => handlePlainTextEdit(nextText, nextSel)}
-                onSelectionChange={handleSelectionUpdate}
-                onShortcutFormat={(mark) => applyRichFormat(mark)}
-                onKeyPress={handleKeyPress}
-                onFocus={() => {
-                  inputFocusedRef.current = true;
-                }}
-                onBlur={() => {
-                  inputFocusedRef.current = false;
-                  clearTypingState(true);
-                }}
-              />
-            ) : (
-              <View
-                style={
-                  activeFormatState.quote
-                    ? {
-                        borderLeftWidth: 3,
-                        borderLeftColor: colors.accent,
-                        paddingLeft: 8,
-                      }
-                    : undefined
-                }
-              >
-                <TextInput
-                  ref={inputRef}
-                  onChangeText={handleChangeText}
+            {/* Top Zone: 100% Full-Width Text Input */}
+            <View
+              style={{
+                paddingHorizontal: 14,
+                paddingTop: 10,
+                paddingBottom: 4,
+              }}
+            >
+              {Platform.OS === 'web' ? (
+                <WebRichInput
+                  // A fresh editor per channel, so an unfinished IME composition cannot carry over.
+                  key={draftKey}
+                  ref={webInputRef}
+                  doc={richDoc}
+                  selection={selection}
+                  placeholder={
+                    dictationStatus === 'connecting'
+                      ? 'Starting microphone…'
+                      : isDictating
+                        ? 'Listening…'
+                        : placeholder
+                  }
+                  accessibilityLabel={placeholder}
+                  onPlainTextChange={(nextText, nextSel) => handlePlainTextEdit(nextText, nextSel)}
+                  onSelectionChange={handleSelectionUpdate}
+                  onShortcutFormat={(mark) => applyRichFormat(mark)}
+                  onKeyPress={handleKeyPress}
                   onFocus={() => {
                     inputFocusedRef.current = true;
                   }}
@@ -1857,116 +1896,342 @@ export const MentionComposer = forwardRef<MentionComposerHandle, MentionComposer
                     inputFocusedRef.current = false;
                     clearTypingState(true);
                   }}
-                  onSelectionChange={(e) => {
-                    const sel = e.nativeEvent.selection;
-                    if (sel && typeof sel.start === 'number' && typeof sel.end === 'number') {
-                      handleSelectionUpdate({ start: sel.start, end: sel.end });
-                    }
-                  }}
-                  placeholder={placeholder}
-                  placeholderTextColor={colors.textMuted}
-                  selectionColor={colors.accent}
-                  multiline
-                  maxLength={4000}
-                  onKeyPress={handleKeyPress}
-                  style={[
-                    typography.body,
-                    {
-                      ...(richDoc.text.length === 0 ? { height: 32 } : null),
-                      minHeight: 32,
-                      maxHeight: 120,
-                      color: colors.text,
-                      paddingHorizontal: 2,
-                      paddingVertical: 4,
-                    },
-                  ]}
+                />
+              ) : (
+                <View
+                  style={
+                    activeFormatState.quote
+                      ? {
+                          borderLeftWidth: 3,
+                          borderLeftColor: colors.accent,
+                          paddingLeft: 8,
+                        }
+                      : undefined
+                  }
                 >
-                  {richDoc.text.length > 0 ? (
+                  <TextInput
+                    ref={inputRef}
+                    onChangeText={handleChangeText}
+                    onFocus={() => {
+                      inputFocusedRef.current = true;
+                    }}
+                    onBlur={() => {
+                      inputFocusedRef.current = false;
+                      clearTypingState(true);
+                    }}
+                    onSelectionChange={(e) => {
+                      const sel = e.nativeEvent.selection;
+                      if (sel && typeof sel.start === 'number' && typeof sel.end === 'number') {
+                        handleSelectionUpdate({ start: sel.start, end: sel.end });
+                      }
+                    }}
+                    placeholder={
+                      dictationStatus === 'connecting'
+                        ? 'Starting microphone…'
+                        : isDictating
+                          ? 'Listening…'
+                          : placeholder
+                    }
+                    placeholderTextColor={colors.textMuted}
+                    selectionColor={colors.accent}
+                    multiline
+                    maxLength={4000}
+                    onKeyPress={handleKeyPress}
+                    style={[
+                      typography.body,
+                      {
+                        ...(richDoc.text.length === 0 ? { height: 34 } : null),
+                        minHeight: 34,
+                        maxHeight: 132,
+                        color: colors.text,
+                        paddingHorizontal: 0,
+                        paddingVertical: 4,
+                      },
+                    ]}
+                  >
+                    {richDoc.text.length > 0 ? (
+                      <Text
+                        style={[
+                          typography.body,
+                          {
+                            color: colors.text,
+                            fontWeight: '400',
+                            backgroundColor: 'transparent',
+                          },
+                        ]}
+                      >
+                        {richRuns.map((run, idx) => (
+                          <Text
+                            key={`${run.lineIndex}-${idx}-${run.bold ? 1 : 0}${run.italic ? 1 : 0}${run.code ? 1 : 0}${run.mention ? 1 : 0}${run.quoted ? 1 : 0}`}
+                            style={{
+                              color: run.mention || run.code
+                                ? colors.accent
+                                : run.quoted
+                                  ? colors.textSecondary
+                                  : colors.text,
+                              fontWeight: run.bold ? '700' : run.mention ? '600' : '400',
+                              fontStyle: run.italic ? 'italic' : 'normal',
+                              fontFamily: run.code
+                                ? Platform.select({ ios: 'Menlo', default: 'monospace' })
+                                : undefined,
+                              fontSize: run.code ? 13.5 : typography.body.fontSize,
+                              lineHeight: typography.body.lineHeight,
+                              backgroundColor:
+                                run.mention || run.code ? colors.accentSoft : 'transparent',
+                            }}
+                          >
+                            {run.text}
+                          </Text>
+                        ))}
+                      </Text>
+                    ) : null}
+                  </TextInput>
+                </View>
+              )}
+            </View>
+
+            {/* Bottom Zone: Unified Control Row (+, Mode, @, Active Format | Dictation Capsule, Send) */}
+            <View
+              style={{
+                flexDirection: 'row',
+                alignItems: 'center',
+                justifyContent: 'space-between',
+                gap: spacing.sm,
+                paddingHorizontal: 10,
+                paddingTop: 4,
+                paddingBottom: 8,
+                minHeight: 48,
+              }}
+            >
+              {/* Left Cluster: Scalable '+' actions + Mode pill + quick '@' */}
+              <View
+                style={{
+                  flexDirection: 'row',
+                  alignItems: 'center',
+                  gap: 6,
+                  flex: 1,
+                  minWidth: 0,
+                }}
+              >
+                <View ref={attachButtonRef} collapsable={false}>
+                  <Pressable
+                    testID="composer-plus-button"
+                    accessibilityRole="button"
+                    accessibilityLabel="Add to message"
+                    accessibilityState={{ expanded: isAttachMenuOpen }}
+                    hitSlop={4}
+                    onPress={handleToggleAttachMenu}
+                    style={({ pressed }) => ({
+                      width: 36,
+                      height: 36,
+                      borderRadius: radius.full,
+                      alignItems: 'center',
+                      justifyContent: 'center',
+                      backgroundColor:
+                        isAttachMenuOpen || attachments.length > 0 || pressed
+                          ? colors.accentSoft
+                          : 'transparent',
+                      borderWidth: 1,
+                      borderColor:
+                        isAttachMenuOpen || attachments.length > 0
+                          ? colors.accentBorder
+                          : 'transparent',
+                    })}
+                  >
+                    <Icon
+                      name="plus"
+                      size={18}
+                      color={
+                        isAttachMenuOpen || attachments.length > 0
+                          ? colors.accent
+                          : colors.textSecondary
+                      }
+                    />
+                  </Pressable>
+                </View>
+
+                {/* Turn Mode Pill (Auto / Discuss / Plan / Build) */}
+                <View ref={modeButtonRef} collapsable={false}>
+                  <Pressable
+                    testID="composer-mode-button"
+                    accessibilityRole="button"
+                    accessibilityLabel={`Turn mode: ${activeModeSpec.label}`}
+                    accessibilityState={{ expanded: isModeMenuOpen }}
+                    hitSlop={4}
+                    onPress={handleToggleModeMenu}
+                    style={({ pressed }) => ({
+                      height: 36,
+                      flexDirection: 'row',
+                      alignItems: 'center',
+                      gap: 5,
+                      paddingHorizontal: 11,
+                      borderRadius: radius.full,
+                      backgroundColor:
+                        turnMode !== 'auto' || isModeMenuOpen || pressed
+                          ? colors.accentSoft
+                          : colors.neutralSoft,
+                      borderWidth: 1,
+                      borderColor:
+                        turnMode !== 'auto' || isModeMenuOpen || pressed
+                          ? colors.accentBorder
+                          : colors.borderSubtle,
+                    })}
+                  >
+                    <Icon
+                      name={activeModeSpec.icon}
+                      size={13}
+                      color={colors.accent}
+                    />
                     <Text
+                      numberOfLines={1}
                       style={[
-                        typography.body,
+                        typography.caption,
                         {
-                          color: colors.text,
-                          fontWeight: '400',
-                          backgroundColor: 'transparent',
+                          fontSize: 13,
+                          color:
+                            turnMode !== 'auto' || isModeMenuOpen ? colors.accent : colors.text,
+                          fontWeight: '600',
                         },
                       ]}
                     >
-                      {richRuns.map((run, idx) => (
-                        <Text
-                          key={`${run.lineIndex}-${idx}-${run.bold ? 1 : 0}${run.italic ? 1 : 0}${run.code ? 1 : 0}${run.mention ? 1 : 0}${run.quoted ? 1 : 0}`}
-                          style={{
-                            color: run.mention || run.code
-                              ? colors.accent
-                              : run.quoted
-                                ? colors.textSecondary
-                                : colors.text,
-                            fontWeight: run.bold ? '700' : run.mention ? '600' : '400',
-                            fontStyle: run.italic ? 'italic' : 'normal',
-                            fontFamily: run.code
-                              ? Platform.select({ ios: 'Menlo', default: 'monospace' })
-                              : undefined,
-                            fontSize: run.code ? 13.5 : typography.body.fontSize,
-                            lineHeight: typography.body.lineHeight,
-                            backgroundColor:
-                              run.mention || run.code ? colors.accentSoft : 'transparent',
-                          }}
-                        >
-                          {run.text}
-                        </Text>
-                      ))}
+                      {activeModeSpec.label}
                     </Text>
-                  ) : null}
-                </TextInput>
-              </View>
-            )}
-          </View>
+                    <Icon
+                      name={isModeMenuOpen ? 'chevron-up' : 'chevron-down'}
+                      size={11}
+                      color={turnMode !== 'auto' || isModeMenuOpen ? colors.accent : colors.textMuted}
+                    />
+                  </Pressable>
+                </View>
 
-          {sendVariant === 'button' ? (
-            <Pressable
-              accessibilityRole="button"
-              accessibilityLabel={sendLabel}
-              disabled={!canSend}
-              onPress={() => void handleSubmit()}
-              style={({ pressed }) => ({
-                minHeight: MIN_TOUCH_TARGET,
-                paddingHorizontal: spacing.lg,
-                borderRadius: radius.md,
-                borderCurve: 'continuous',
-                backgroundColor: colors.accent,
-                alignItems: 'center',
-                justifyContent: 'center',
-                opacity: !canSend ? 0.4 : pressed ? 0.8 : 1,
-              })}
-            >
-              {sending || anyUploading ? (
-                <BridgeLoader size="sm" color={colors.onAccent} accessibilityLabel="Sending message" />
-              ) : (
-                <Text style={[typography.headline, { color: colors.onAccent }]}>Reply</Text>
-              )}
-            </Pressable>
-          ) : (
-            <Pressable
-              accessibilityRole="button"
-              accessibilityLabel={sendLabel}
-              disabled={!canSend}
-              onPress={() => void handleSubmit()}
-              style={({ pressed }) => ({
-                width: MIN_TOUCH_TARGET,
-                height: MIN_TOUCH_TARGET,
-                borderRadius: radius.full,
-                alignItems: 'center',
-                justifyContent: 'center',
-                opacity: !canSend ? 0.35 : pressed ? 0.75 : 1,
-              })}
-            >
-              {sending || anyUploading ? (
-                <BridgeLoader size="sm" color={colors.accent} accessibilityLabel="Sending message" />
-              ) : (
-                <Icon name="send" size={32} color={colors.accent} />
-              )}
-            </Pressable>
-          )}
+                {/* Quick '@' Mention button (collapses on narrow phones while dictation capsule expands) */}
+                {!(isNarrowViewport && isDictating) ? (
+                  <Pressable
+                    accessibilityRole="button"
+                    accessibilityLabel="Insert @mention"
+                    hitSlop={4}
+                    onPress={() => applyRichFormat('mention')}
+                    style={({ pressed }) => ({
+                      width: 32,
+                      height: 32,
+                      borderRadius: radius.full,
+                      alignItems: 'center',
+                      justifyContent: 'center',
+                      backgroundColor: pressed ? colors.accentSoft : 'transparent',
+                    })}
+                  >
+                    <Text
+                      style={[
+                        typography.subhead,
+                        { color: colors.textMuted, fontWeight: '700', fontSize: 14.5 },
+                      ]}
+                    >
+                      @
+                    </Text>
+                  </Pressable>
+                ) : null}
+
+                {/* Compact active formatting indicator (hidden on narrow phones while dictation capsule expands) */}
+                {!(isNarrowViewport && isDictating) && (activeFormatBadge || isFormatMenuOpen) ? (
+                  <View ref={formatButtonRef} collapsable={false}>
+                    <Pressable
+                      accessibilityRole="button"
+                      accessibilityLabel="Formatting options"
+                      accessibilityState={{ expanded: isFormatMenuOpen }}
+                      hitSlop={4}
+                      onPress={() => handleToggleFormatMenu(formatButtonRef)}
+                      style={({ pressed }) => ({
+                        height: 30,
+                        flexDirection: 'row',
+                        alignItems: 'center',
+                        gap: 4,
+                        paddingHorizontal: 9,
+                        borderRadius: radius.full,
+                        backgroundColor: colors.accentSoft,
+                        borderWidth: 1,
+                        borderColor: colors.accentBorder,
+                        opacity: pressed ? 0.78 : 1,
+                      })}
+                    >
+                      <Text
+                        numberOfLines={1}
+                        style={[typography.caption, { color: colors.accent, fontWeight: '700' }]}
+                      >
+                        {activeFormatBadge ? `Aa · ${activeFormatBadge}` : 'Aa'}
+                      </Text>
+                    </Pressable>
+                  </View>
+                ) : null}
+              </View>
+
+              {/* Right Cluster: Live Dictation Right Capsule (Symmetric Bars) + Send */}
+              <View
+                style={{
+                  flexDirection: 'row',
+                  alignItems: 'center',
+                  gap: 6,
+                  flexShrink: 0,
+                }}
+              >
+                <DictationCapsuleControl
+                  status={dictationStatus}
+                  level={dictationLevel}
+                  disabled={sending}
+                  onToggle={handleToggleDictation}
+                  onCancel={handleCancelDictation}
+                />
+
+                {sendVariant === 'button' ? (
+                  <Pressable
+                    accessibilityRole="button"
+                    accessibilityLabel={sendLabel}
+                    disabled={!canSend}
+                    onPress={() => void handleSubmit()}
+                    style={({ pressed }) => ({
+                      height: 36,
+                      paddingHorizontal: spacing.md + 2,
+                      borderRadius: radius.full,
+                      backgroundColor: colors.accent,
+                      alignItems: 'center',
+                      justifyContent: 'center',
+                      opacity: !canSend ? 0.35 : pressed ? 0.8 : 1,
+                    })}
+                  >
+                    {sending || anyUploading ? (
+                      <BridgeLoader size="xs" color={colors.onAccent} accessibilityLabel="Sending message" />
+                    ) : (
+                      <Text style={[typography.subhead, { color: colors.onAccent, fontWeight: '700' }]}>
+                        Reply
+                      </Text>
+                    )}
+                  </Pressable>
+                ) : (
+                  <Pressable
+                    accessibilityRole="button"
+                    accessibilityLabel={sendLabel}
+                    disabled={!canSend}
+                    hitSlop={4}
+                    onPress={() => void handleSubmit()}
+                    style={({ pressed }) => ({
+                      width: 36,
+                      height: 36,
+                      borderRadius: radius.full,
+                      backgroundColor: colors.accent,
+                      alignItems: 'center',
+                      justifyContent: 'center',
+                      opacity: !canSend ? 0.32 : pressed ? 0.78 : 1,
+                    })}
+                  >
+                    {sending || anyUploading ? (
+                      <BridgeLoader size="xs" color={colors.onAccent} accessibilityLabel="Sending message" />
+                    ) : (
+                      <Icon name="arrow-up" size={17} color={colors.onAccent} />
+                    )}
+                  </Pressable>
+                )}
+              </View>
+            </View>
+          </View>
         </View>
       </View>
     );

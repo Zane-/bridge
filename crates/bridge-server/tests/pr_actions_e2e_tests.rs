@@ -7,7 +7,9 @@ mod common;
 
 use anyhow::{Context, Result};
 use bridge_connectors::CommandOutput;
-use bridge_core::{AgentRole, DISPATCHED_SESSION_HEADER};
+use bridge_core::{
+    AgentRole, CreateInvite, CreateToken, DISPATCHED_SESSION_HEADER, MemberRole, RedeemInvite,
+};
 use bridge_server::AuthConfig;
 use reqwest::StatusCode;
 use serde_json::{Value, json};
@@ -27,10 +29,14 @@ fn gh_ok(stdout: String) -> CommandOutput {
 
 /// The live read before an action.
 fn live(state: &str, head: &str, draft: bool) -> CommandOutput {
+    live_from(state, head, draft, false)
+}
+
+fn live_from(state: &str, head: &str, draft: bool, fork: bool) -> CommandOutput {
     gh_ok(
         json!({
             "number": 7, "state": state, "mergedAt": null, "headRefOid": head, "isDraft": draft,
-            "headRefName": BRANCH
+            "headRefName": BRANCH, "isCrossRepository": fork
         })
         .to_string(),
     )
@@ -181,6 +187,89 @@ async fn only_a_person_can_use_the_pr_page_actions() -> Result<()> {
 }
 
 #[tokio::test]
+async fn a_member_needs_admin_on_every_project_sharing_the_repository() -> Result<()> {
+    let hub = hub().await?;
+    let store = &hub.srv.store;
+    let invite = store
+        .create_invite(CreateInvite {
+            project_slug: "penny".to_string(),
+            role: MemberRole::Contributor,
+            created_by: "zane".to_string(),
+            expires_in_secs: None,
+        })
+        .await?;
+    let kim = store
+        .redeem_invite(RedeemInvite {
+            code: invite.code,
+            handle: "kim".to_string(),
+            display_name: None,
+        })
+        .await?;
+    let signed_in = kim.token.plaintext.as_str();
+    let close = json!({ "action": "close" });
+    let status = hub
+        .srv
+        .post_status(&hub.path(), Some(signed_in), close.clone())
+        .await?;
+    assert_eq!(status, StatusCode::FORBIDDEN, "a contributor");
+
+    store
+        .set_project_membership(&kim.member.id, "penny", MemberRole::Admin)
+        .await?;
+    let agent = store
+        .create_member_token(
+            &kim.member.id,
+            CreateToken {
+                name: "kim's agent".to_string(),
+                agent_id: "kim-bot".to_string(),
+                role: AgentRole::Agent,
+                model: None,
+            },
+        )
+        .await?;
+    let status = hub
+        .srv
+        .post_status(&hub.path(), Some(&agent.plaintext), close.clone())
+        .await?;
+    assert_eq!(status, StatusCode::FORBIDDEN, "a member's agent");
+
+    // A second project on the same repository: Admin of one is not enough for its code.
+    hub.srv
+        .post_expect_json(
+            "/api/projects",
+            Some(&hub.zane),
+            json!({ "slug": "penny-twin", "name": "penny-twin", "repo": "ACME/Penny" }),
+            StatusCode::OK,
+        )
+        .await?;
+    let status = hub
+        .srv
+        .post_status(&hub.path(), Some(signed_in), close.clone())
+        .await?;
+    assert_eq!(status, StatusCode::CONFLICT, "admin of one of the two");
+    assert!(
+        hub.srv.gh_runner.calls().is_empty(),
+        "nothing reached GitHub"
+    );
+
+    store
+        .set_project_membership(&kim.member.id, "penny-twin", MemberRole::Admin)
+        .await?;
+    hub.queue([
+        live("OPEN", SHA, false),
+        gh_ok(String::new()),
+        synced("CLOSED", SHA, false),
+    ]);
+    let status = hub
+        .srv
+        .post_status(&hub.path(), Some(signed_in), close)
+        .await?;
+    assert_eq!(status, StatusCode::OK, "admin of both");
+    assert_eq!(hub.changes().len(), 1);
+    Ok(())
+}
+
+#[tokio::test]
 async fn a_person_drafts_readies_and_closes_a_pr() -> Result<()> {
     let hub = hub().await?;
 
@@ -318,15 +407,31 @@ async fn agents_close_only_prs_from_their_own_branches() -> Result<()> {
     assert_eq!(hub.changes().len(), 0);
 
     let sid = hub.srv.mcp_initialize(&hub.opus).await?;
+    // A fork can name its branch after this agent, and the item (made by hand) says it isn't one.
+    hub.queue([live_from("OPEN", SHA, false, true)]);
+    let resp = hub
+        .srv
+        .mcp_raw(
+            Some(&hub.opus),
+            Some(&sid),
+            json!({
+                "jsonrpc": "2.0", "id": 3, "method": "tools/call",
+                "params": { "name": "bridge_pr_update", "arguments": args }
+            }),
+        )
+        .await?;
+    let refused: Value = resp.json().await?;
+    assert_eq!(refused["result"]["isError"], true, "a fork: {refused}");
+    assert_eq!(hub.changes().len(), 0);
+
     hub.queue([
-        live("OPEN", SHA, false),
         live("OPEN", SHA, false),
         gh_ok(String::new()),
         synced("CLOSED", SHA, false),
     ]);
     let done = hub
         .srv
-        .mcp_tool_call(&hub.opus, &sid, 3, "bridge_pr_update", args)
+        .mcp_tool_call(&hub.opus, &sid, 4, "bridge_pr_update", args)
         .await?;
     assert_eq!(done["changed"], true);
     assert_eq!(hub.changes().len(), 1);

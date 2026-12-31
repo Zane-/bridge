@@ -22,10 +22,18 @@ function mergeWarnings(item: WorkItem, reviews: ReviewRecord[]): string[] {
     warnings.push(`Checks: ${checks}`);
   }
   if (item.has_conflicts) warnings.push('This PR conflicts with its base branch.');
-  const atHead = reviews.filter((r) => r.head_sha === item.head_sha);
-  if (atHead.some((r) => r.verdict === 'changes_requested')) {
+  // Each reviewer's latest verdict at this head. A comment doesn't take a verdict back.
+  const head = item.head_sha?.toLowerCase();
+  const verdicts = new Map(
+    reviews
+      .filter((r) => r.head_sha.toLowerCase() === head && r.verdict !== 'commented')
+      .sort((a, b) => Date.parse(a.created_at) - Date.parse(b.created_at))
+      .map((r) => [r.reviewer_id.toLowerCase(), r.verdict]),
+  );
+  const latest = [...verdicts.values()];
+  if (latest.includes('changes_requested')) {
     warnings.push('Changes were requested at this commit.');
-  } else if (!atHead.some((r) => r.verdict === 'approved')) {
+  } else if (!latest.includes('approved')) {
     warnings.push('No approving review at this commit.');
   }
   return warnings;
@@ -42,10 +50,13 @@ export function PrActionsBar({
 }: {
   item: WorkItem;
   reviews: ReviewRecord[];
-  onAction: (action: PrAction, mergeMethod?: PrMergeMethod) => Promise<void>;
+  onAction: (action: PrAction, mergeMethod?: PrMergeMethod, headSha?: string) => Promise<void>;
 }) {
   const { colors } = useAppTheme();
-  const [confirming, setConfirming] = useState<'close' | 'merge' | null>(null);
+  // A merge confirmation keeps the head it was opened on: the item updates live underneath it.
+  const [confirming, setConfirming] = useState<
+    { kind: 'close' } | { kind: 'merge'; headSha: string } | null
+  >(null);
   const [method, setMethod] = useState<PrMergeMethod>('merge');
   const [busy, setBusy] = useState<PrAction | null>(null);
   const [error, setError] = useState<string | null>(null);
@@ -55,7 +66,12 @@ export function PrActionsBar({
     setBusy(action);
     setError(null);
     try {
-      await onAction(action, action === 'merge' ? method : undefined);
+      if (action === 'merge') {
+        if (confirming?.kind !== 'merge') return;
+        await onAction(action, method, confirming.headSha);
+      } else {
+        await onAction(action);
+      }
       setConfirming(null);
     } catch (err) {
       setConfirming(null);
@@ -119,8 +135,11 @@ export function PrActionsBar({
   };
 
   const row = { flexDirection: 'row', flexWrap: 'wrap', alignItems: 'center', gap: spacing.xs } as const;
-  const canMerge = !item.is_draft && Boolean(item.head_sha);
-  const shortHead = item.head_sha?.slice(0, 8) ?? '';
+  const headSha = item.head_sha;
+  const canMerge = !item.is_draft && Boolean(headSha);
+  const shortHead = confirming?.kind === 'merge' ? confirming.headSha.slice(0, 8) : '';
+  const headMoved = confirming?.kind === 'merge' && confirming.headSha !== headSha;
+  if (confirming?.kind === 'merge' && item.is_draft) setConfirming(null);
 
   return (
     <View style={{ gap: spacing.xs }}>
@@ -129,15 +148,17 @@ export function PrActionsBar({
           {item.is_draft
             ? button('Ready for review', () => void run('ready'), 'primary', { busy: busy === 'ready' })
             : null}
-          {canMerge ? button('Merge…', () => setConfirming('merge'), 'primary') : null}
+          {canMerge && headSha
+            ? button('Merge…', () => setConfirming({ kind: 'merge', headSha }), 'primary')
+            : null}
           {!item.is_draft
             ? button('Convert to draft', () => void run('draft'), 'plain', { busy: busy === 'draft' })
             : null}
-          {button('Close PR…', () => setConfirming('close'), 'danger')}
+          {button('Close PR…', () => setConfirming({ kind: 'close' }), 'danger')}
         </View>
       ) : null}
 
-      {confirming === 'close' ? (
+      {confirming?.kind === 'close' ? (
         <View style={{ gap: spacing.xs }}>
           <Text style={[typography.caption, { color: colors.text }]}>
             {`Close PR #${item.pr_number} without merging it? Its branch is kept.`}
@@ -149,12 +170,15 @@ export function PrActionsBar({
         </View>
       ) : null}
 
-      {confirming === 'merge' ? (
+      {confirming?.kind === 'merge' ? (
         <View style={{ gap: spacing.xs }}>
           <Text style={[typography.caption, { color: colors.text }]}>
             {`Merge PR #${item.pr_number} at ${shortHead}?`}
           </Text>
-          {mergeWarnings(item, reviews).map((warning) => (
+          {(headMoved
+            ? ['New commits arrived. Cancel and review them before merging.']
+            : mergeWarnings(item, reviews)
+          ).map((warning) => (
             <View key={warning} style={{ flexDirection: 'row', alignItems: 'center', gap: 6 }}>
               <Icon name="alert" size={13} color={colors.warning} />
               <Text numberOfLines={2} style={[typography.caption, { color: colors.warning, flexShrink: 1 }]}>
@@ -168,7 +192,10 @@ export function PrActionsBar({
             )}
           </View>
           <View style={row}>
-            {button(`Merge ${shortHead}`, () => void run('merge'), 'primary', { busy: busy === 'merge' })}
+            {button(`Merge ${shortHead}`, () => void run('merge'), 'primary', {
+              busy: busy === 'merge',
+              disabled: headMoved,
+            })}
             {button('Cancel', () => setConfirming(null), 'plain')}
           </View>
         </View>

@@ -38,7 +38,7 @@ const PR_VIEW_JSON_FIELDS: &str = "number,title,url,headRefName,headRefOid,isDra
 const PR_MERGED_LIST_JSON_FIELDS: &str = "number,mergedAt,headRefOid";
 const PR_STATE_VIEW_JSON_FIELDS: &str = "number,state,mergedAt,headRefOid";
 const PR_MERGE_VIEW_JSON_FIELDS: &str =
-    "number,state,mergedAt,headRefOid,isDraft,headRefName,body,statusCheckRollup";
+    "number,state,mergedAt,headRefOid,isDraft,headRefName,body,statusCheckRollup,isCrossRepository";
 const PR_CREATE_LOOKUP_JSON_FIELDS: &str = "number,url,isDraft,headRefOid,baseRefName,headRefName";
 const MAX_PR_TITLE_CHARS: usize = 256;
 const MAX_PR_BODY_BYTES: usize = 64 * 1024;
@@ -196,6 +196,7 @@ pub fn validate_safe_branch_name(branch: &str) -> BridgeResult<String> {
 
 /// Live GitHub state of one pull request, as read before (and returned after) a gated merge.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[allow(clippy::struct_excessive_bools)] // Independent facts GitHub reports about a PR
 pub struct PrMergeState {
     /// GitHub repository (`owner/repo`).
     pub repo: String,
@@ -207,6 +208,9 @@ pub struct PrMergeState {
     pub merged: bool,
     /// `true` while the PR is a draft.
     pub is_draft: bool,
+    /// `true` unless GitHub says the head branch is in this repository, not a fork.
+    #[serde(default)]
+    pub is_fork: bool,
     /// Current head commit SHA on GitHub.
     pub head_sha: String,
     /// Bridge work items the PR's branch and body name (see [`extract_task_refs`]).
@@ -471,6 +475,7 @@ impl GitHubBridge {
             open: !pr.is_merged() && !pr.is_closed_unmerged(),
             merged: pr.is_merged(),
             is_draft: pr.is_draft,
+            is_fork: pr.is_cross_repository != Some(false),
             task_refs: extract_task_refs(&pr.head_ref_name, &pr.body),
             head_sha: pr.head_ref_oid,
             head_branch: pr.head_ref_name,

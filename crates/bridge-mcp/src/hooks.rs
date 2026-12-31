@@ -15,6 +15,7 @@ use serde_json::{Value, json};
 
 /// Live GitHub state of one pull request, used to gate approval-bound merges.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[allow(clippy::struct_excessive_bools)] // Independent facts GitHub reports about a PR
 pub struct PullRequestState {
     /// GitHub repository (`owner/repo`).
     pub repo: String,
@@ -26,6 +27,9 @@ pub struct PullRequestState {
     pub merged: bool,
     /// `true` while the PR is a draft.
     pub is_draft: bool,
+    /// `true` unless GitHub says the head branch is in this repository, not a fork.
+    #[serde(default)]
+    pub is_fork: bool,
     /// Current head commit SHA on GitHub.
     pub head_sha: String,
     /// IDs (or 8+ character prefixes) of the work items the live branch name and body name.

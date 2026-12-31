@@ -35,6 +35,15 @@ async fn read_open_pr(
     pr_number: u64,
 ) -> BridgeResult<PullRequestState> {
     let live = state.hooks.github_pr_state(project, pr_number).await?;
+    require_open(state, project, pr_number, live).await
+}
+
+async fn require_open(
+    state: &McpState,
+    project: &str,
+    pr_number: u64,
+    live: PullRequestState,
+) -> BridgeResult<PullRequestState> {
     if live.open {
         return Ok(live);
     }
@@ -64,7 +73,34 @@ pub async fn execute_pr_state_change(
     channel: &str,
     source: MessageSource,
 ) -> BridgeResult<Value> {
-    let live = read_open_pr(state, project, pr_number).await?;
+    let target = OpenPr {
+        project,
+        number: pr_number,
+        live: read_open_pr(state, project, pr_number).await?,
+    };
+    apply_state_change(state, caller, &target, action, channel, source).await
+}
+
+/// A PR just read from GitHub and found open.
+struct OpenPr<'a> {
+    project: &'a str,
+    number: u64,
+    live: PullRequestState,
+}
+
+async fn apply_state_change(
+    state: &McpState,
+    caller: &McpCaller,
+    target: &OpenPr<'_>,
+    action: PrStateAction,
+    channel: &str,
+    source: MessageSource,
+) -> BridgeResult<Value> {
+    let &OpenPr {
+        project,
+        number: pr_number,
+        ref live,
+    } = target;
     let changed = match action {
         PrStateAction::Close => true,
         PrStateAction::Ready => live.is_draft,
@@ -195,30 +231,33 @@ pub(super) async fn handle_pr_update(
                 .to_string(),
         ));
     }
-    let item = state.store.find_item_by_pr(&project, pr_number).await?;
+    let live = state.hooks.github_pr_state(&project, pr_number).await?;
     if !caller.role.is_admin() {
-        let item = item.as_ref().ok_or_else(|| {
-            BridgeError::NotFound(format!(
-                "work item for PR #{pr_number} in project '{project}' (run bridge_github_sync first)"
-            ))
-        })?;
-        // A fork may name its branch anything, this agent's namespace included.
-        if item.is_fork {
+        // A fork may name its branch anything, this agent's namespace included. Ask GitHub, not
+        // the work item: an agent can create an item that says whatever it likes.
+        if live.is_fork {
             return Err(BridgeError::Forbidden);
         }
-        let live = state.hooks.github_pr_state(&project, pr_number).await?;
         validate_agent_owned_bridge_branch(&live.head_branch, caller)
             .map_err(|_| BridgeError::Forbidden)?;
     }
-    let channel = item.map_or_else(
-        || MERGE_AUDIT_CHANNEL.to_string(),
-        |item| format!("item:{}", item.id),
-    );
-    execute_pr_state_change(
+    let target = OpenPr {
+        project: &project,
+        number: pr_number,
+        live: require_open(state, &project, pr_number, live).await?,
+    };
+    let channel = state
+        .store
+        .find_item_by_pr(&project, pr_number)
+        .await?
+        .map_or_else(
+            || MERGE_AUDIT_CHANNEL.to_string(),
+            |item| format!("item:{}", item.id),
+        );
+    apply_state_change(
         state,
         caller,
-        &project,
-        pr_number,
+        &target,
         args.action,
         &channel,
         caller.message_source(),

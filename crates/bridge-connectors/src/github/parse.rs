@@ -128,6 +128,8 @@ pub(super) struct GhPrLifecycle {
         deserialize_with = "deserialize_null_default"
     )]
     pub(super) status_check_rollup: Vec<GhStatusCheck>,
+    #[serde(default, rename = "isCrossRepository")]
+    pub(super) is_cross_repository: Option<bool>,
 }
 
 impl GhPrLifecycle {

@@ -1246,6 +1246,7 @@ mod tests {
             open: true,
             merged: false,
             is_draft: false,
+            is_fork: false,
             head_sha: SHA.to_uppercase(),
             task_refs: Vec::new(),
             head_branch: "feature".to_string(),

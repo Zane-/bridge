@@ -1,8 +1,9 @@
 //! `POST /api/items/{id}/pr-actions`: close, ready, draft or merge an item's PR from the PR page.
 //!
-//! Only a person may use it: the hub owner, or a signed-in member who is Admin on the project.
-//! Their click is the decision, so a merge needs no approval card. Agents, their tokens and
-//! dispatched sessions are refused; they use `bridge_pr_update` and `bridge_pr_merge`.
+//! Only a person may use it: the hub owner, or a signed-in member who is Admin on the project and
+//! on every project that shares its repository or checkout. Their click is the decision, so a merge
+//! needs no approval card. Agents, their tokens and dispatched sessions are refused; they use
+//! `bridge_pr_update` and `bridge_pr_merge`.
 
 use axum::Router;
 use axum::extract::{Extension, Json, Path, State};
@@ -57,6 +58,20 @@ async fn act_on_pr(
         .get_item(id.trim())
         .await?
         .ok_or_else(|| ApiError::not_found(format!("work item '{id}'")))?;
+    // The same reach as deciding an approval card: these actions change the repository itself.
+    if let Some(member) = caller.member.as_deref()
+        && !state
+            .store
+            .list_member_approval_projects(&member.member_id)
+            .await?
+            .contains(&item.project_slug)
+    {
+        return Err(ApiError(BridgeError::Conflict(format!(
+            "you can't act on PRs in '{}': it takes the Admin role there and on every project that \
+             shares its repository or checkout",
+            item.project_slug
+        ))));
+    }
     let pr_number = item
         .pr_number
         .ok_or_else(|| ApiError::bad_request("this work item has no pull request"))?;

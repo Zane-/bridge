@@ -606,12 +606,12 @@ function ItemDetailContent({ itemId }: { itemId: string }) {
       (caller?.role === 'admin' || caller?.approves_in?.includes(item.project_slug)),
   );
   // Reload either way: a refusal usually means GitHub moved on and the hub has just caught up.
-  const handlePrAction = async (action: PrAction, mergeMethod?: PrMergeMethod) => {
+  const handlePrAction = async (action: PrAction, mergeMethod?: PrMergeMethod, headSha?: string) => {
     if (!item) return;
     try {
       await api.prAction(item.id, {
         action,
-        head_sha: action === 'merge' ? (item.head_sha ?? undefined) : undefined,
+        head_sha: headSha,
         merge_method: mergeMethod,
       });
       showToast(

@@ -1247,6 +1247,7 @@ mod tests {
             claimed_at: Some(format_timestamp(updated_at)),
             lease_expires_at: Some(format_timestamp(lease_exp)),
             lease_note: None,
+            claim_scope: None,
             pr_number: None,
             pr_url: None,
             branch: None,

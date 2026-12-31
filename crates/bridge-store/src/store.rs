@@ -1039,6 +1039,12 @@ impl BridgeStore for SqliteStore {
         Ok(item)
     }
 
+    async fn item_claim_session(&self, item_id: &str) -> BridgeResult<Option<String>> {
+        let item_id = item_id.to_string();
+        self.with_conn(move |conn| items::item_claim_session(conn, &item_id))
+            .await
+    }
+
     async fn release_item(&self, input: ReleaseItem) -> BridgeResult<WorkItem> {
         let outcome = self
             .with_conn(move |conn| items::release_item(conn, &input))

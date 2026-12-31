@@ -195,6 +195,10 @@ async fn a_mirrored_tasks_pr_wakes_the_agent_that_opened_it_not_the_claim_holder
                 lease_secs: None,
                 note: None,
                 force: false,
+                claim_scope: None,
+                claim_session: None,
+                actor: None,
+                stale_claim_session: None,
             })
             .await
             .unwrap();

@@ -315,6 +315,8 @@ async fn a_daily_limit_holds_work_whose_origin_is_otherwise_unrecorded() {
                     next_status: Some(ItemStatus::Closed),
                     force: false,
                     actor,
+                    claim_session: None,
+                    stale_claim_session: None,
                 })
                 .await
                 .unwrap();

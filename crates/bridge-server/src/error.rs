@@ -64,15 +64,22 @@ fn error_status_and_body(err: &BridgeError) -> (StatusCode, Value) {
                 "code": "conflict",
             }),
         ),
-        BridgeError::AlreadyClaimed { holder, expires_at } => (
-            StatusCode::CONFLICT,
-            json!({
+        BridgeError::AlreadyClaimed {
+            holder,
+            expires_at,
+            holder_scope,
+        } => {
+            let mut body = json!({
                 "error": err.to_string(),
                 "code": "already_claimed",
                 "holder": holder,
                 "expires_at": expires_at,
-            }),
-        ),
+            });
+            if let (Some(scope), Some(obj)) = (holder_scope, body.as_object_mut()) {
+                obj.insert("holder_scope".to_string(), json!(scope));
+            }
+            (StatusCode::CONFLICT, body)
+        }
         BridgeError::LockHeld {
             holder,
             expires_at,

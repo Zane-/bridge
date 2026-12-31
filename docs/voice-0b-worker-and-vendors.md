@@ -66,9 +66,16 @@ When a human interrupts an agent mid-sentence, **generated audio ≠ played audi
 
 ---
 
-## 5. Pending Human Steps (Before Locking Vendor Choice)
+## 5. Selected Stack (`thread:ec57b562`, `#2405`)
 
-1. Choose whether to test **Deepgram Nova-3 + Cartesia Sonic**, **Deepgram Nova-3 + ElevenLabs Flash v2.5**, **Gemini Transcribe Live 1**, and/or **local `mlx-whisper` + `kokoro-onnx`**.
-2. Supply chosen vendor API keys in local env / OS keychain (never chat or git).
-3. Generate and listen to short voice samples (one distinct voice per agent: Opus vs. Neon) + measure live TTFA and buffered-cancel cutoff accuracy on real speakers/AirPods.
-4. Record final runtime, STT, TTS, and cheap-router vendor choices in `thread:ec57b562-8931-4895-a416-7c6a32135fc1` (this completes Task `f96d6462`'s decision criterion).
+- **Runtime:** Python `livekit-agents` 1.x sidecar (`uv`-managed venv; use Python **3.12+** because `mlx`/`onnxruntime` wheels may lag newest CPython releases).
+- **STT:** Local **`mlx-whisper`** (`mlx-community/whisper-large-v3-turbo` default, 16 kHz mono int16 PCM via `AudioStream.from_track(sample_rate=16000, num_channels=1)` — no sample-rate-less fallback), preloaded & warmed up in `ensure_ready()`, async reader/inference split prioritizing finals over speculative partials, `voiced_samples` gating (rejects short clicks and skips partials during trailing silence), `condition_on_previous_text=False`, silence-hallucination filtering (with empty-final caption clearing in `runtime.py`), `initial_prompt` biasing, and a dedicated `ThreadPoolExecutor(max_workers=1)` serializing MLX/Metal calls even across cancellation.
+- **TTS:** Local **`kokoro-onnx`** (Kokoro-82M, 24 kHz mono int16 PCM, sentence-split `create()` on a dedicated `ThreadPoolExecutor(max_workers=1)` with `create_stream` fallback, sub-chunked to 200 ms frames for crisp mid-sentence barge-in cancellation, untimed -> `PlaybackCutoffTracker` uses `timing_source="estimated"` conservatively). Default distinct voices: `opus-mac` -> `af_heart`, `neon-mac` -> `am_michael` (overridable via `BRIDGE_VOICE_MAP`; default and mapped voices validated at startup).
+- **Spend:** **$0/mo**, zero cloud audio egress. Deepgram Nova-3 + Cartesia Sonic stay as future optional cloud fallbacks behind `SttProvider`/`TtsProvider`.
+- **Implementation:** [`voice-worker/bridge_voice_worker/local_vendors.py`](../voice-worker/bridge_voice_worker/local_vendors.py) wired into [`worker.py`](../voice-worker/bridge_voice_worker/worker.py) as the default when `--fake-vendors` is omitted. Fails fast with exit code `2` if `numpy`/`mlx-whisper`/`kokoro-onnx` or the Kokoro model files are missing.
+
+## 6. Pending Live-Host Verification (Host Venv + Real Ear)
+
+1. On the Mac hub host (outside this sandbox), create a Python 3.12 venv with `uv`, run `uv sync --extra livekit --extra local`, and place `kokoro-v1.0.onnx` + `voices-v1.0.bin` in `~/.local/share/bridge/voice/`.
+2. Run `bridge-voice-worker` without `--fake-vendors` against a LiveKit room to verify live room join, transcription of agent names/code terms (`opus-mac`, `neon-mac`, `bridge-dispatch`, `cargo clippy`), two-voice speech back, and mid-sentence interrupt cutoff accuracy against actually played audio.
+3. Generate and post short voice samples (`af_heart` vs. `am_michael`) and measured real-Mac STT/TTS latencies for zane's ear (completing the remaining live ACs on Task `f96d6462`).

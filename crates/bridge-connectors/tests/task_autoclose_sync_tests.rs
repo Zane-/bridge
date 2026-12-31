@@ -323,6 +323,10 @@ async fn claim_by_neon(store: &InMemoryStore, item_id: &str) {
             lease_secs: Some(600),
             note: None,
             force: false,
+            claim_scope: None,
+            claim_session: None,
+            actor: None,
+            stale_claim_session: None,
         })
         .await
         .unwrap();
@@ -578,6 +582,10 @@ async fn direct_pr_task_with_unchecked_acs_stays_open_on_upsert_pr_merge_and_ded
             lease_secs: Some(600),
             note: None,
             force: false,
+            claim_scope: None,
+            claim_session: None,
+            actor: None,
+            stale_claim_session: None,
         })
         .await
         .unwrap();
@@ -602,6 +610,10 @@ async fn direct_pr_task_with_unchecked_acs_stays_open_on_upsert_pr_merge_and_ded
             lease_secs: Some(600),
             note: None,
             force: false,
+            claim_scope: None,
+            claim_session: None,
+            actor: None,
+            stale_claim_session: None,
         })
         .await
         .unwrap();
@@ -663,6 +675,10 @@ async fn reconcile_closed_prs_keeps_direct_pr_task_with_unchecked_acs_open_witho
             lease_secs: Some(600),
             note: None,
             force: false,
+            claim_scope: None,
+            claim_session: None,
+            actor: None,
+            stale_claim_session: None,
         })
         .await
         .unwrap();

@@ -194,8 +194,15 @@ async fn get_profile_avatar(
     Path(handle): Path<String>,
 ) -> ApiResult<Response> {
     let caller = extract_caller(caller_ext)?;
-    if let Some(scope) = caller.member.as_deref()
-        && !scope.sees_handle(state.store.as_ref(), &handle).await?
+    let reach = caller.reach(MemberRole::Viewer);
+    if !reach.is_all()
+        && !bridge_mcp::reach::reach_sees_handle(
+            state.store.as_ref(),
+            &reach,
+            caller.member.as_deref().map(|m| m.member_id.as_str()),
+            &handle,
+        )
+        .await?
     {
         return Err(ApiError::not_found(format!("avatar for '{handle}'")));
     }

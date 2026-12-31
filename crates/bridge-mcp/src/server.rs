@@ -21,8 +21,9 @@ use tracing::warn;
 
 use crate::protocol::{
     CallToolParams, ERR_INTERNAL, ERR_INVALID_PARAMS, ERR_INVALID_REQUEST, ERR_METHOD_NOT_FOUND,
-    ERR_PARSE, JSONRPC_VERSION, JsonRpcRequest, JsonRpcResponse, MCP_PROTOCOL_VERSION,
-    MCP_SESSION_HEADER_LOWER, SERVER_INSTRUCTIONS, SERVER_NAME, SERVER_VERSION,
+    ERR_PARSE, ERR_SESSION_NOT_FOUND, JSONRPC_VERSION, JsonRpcRequest, JsonRpcResponse,
+    MCP_PROTOCOL_VERSION, MCP_SESSION_HEADER_LOWER, SERVER_INSTRUCTIONS, SERVER_NAME,
+    SERVER_VERSION,
 };
 use crate::reach::member_receives;
 use crate::state::{McpCaller, McpState};
@@ -90,11 +91,19 @@ async fn handle_post(
     caller_ext: Option<Extension<McpCaller>>,
     body: Bytes,
 ) -> Response {
-    let caller = session_caller(&headers, caller_ext);
     let incoming_session = headers
         .get(MCP_SESSION_HEADER_LOWER)
         .and_then(|val| val.to_str().ok())
+        .map(str::trim)
+        .filter(|sid| !sid.is_empty())
         .map(str::to_string);
+    let mut caller = session_caller(&headers, caller_ext);
+    if caller.call.is_none()
+        && let Some(ref sid) = incoming_session
+        && state.has_session(sid)
+    {
+        caller.mcp_session_id = Some(sid.clone());
+    }
 
     let req: JsonRpcRequest = match serde_json::from_slice(&body) {
         Ok(parsed) => parsed,
@@ -111,6 +120,15 @@ async fn handle_post(
             format!("unsupported jsonrpc version '{}'", req.jsonrpc),
         );
         return json_rpc_response(StatusCode::OK, &resp, incoming_session.as_deref());
+    }
+
+    if req.method != "initialize"
+        && caller.dispatched_run_id.is_none()
+        && let Some(ref sid) = incoming_session
+        && !state.has_session(sid)
+    {
+        let resp = JsonRpcResponse::err(req.id, ERR_SESSION_NOT_FOUND, "Session not found");
+        return json_rpc_response(StatusCode::NOT_FOUND, &resp, None);
     }
 
     if req.method == "notifications/initialized" || req.method.starts_with("notifications/") {
@@ -206,12 +224,11 @@ fn notification(method: &str, params: &impl serde::Serialize) -> Event {
     Event::default().data(serde_json::to_string(&body).unwrap_or_default())
 }
 
-/// The caller behind a request, with what its headers say about a dispatched session.
-fn session_caller(headers: &HeaderMap, caller_ext: Option<Extension<McpCaller>>) -> McpCaller {
-    let mut caller = caller_ext.map_or_else(McpCaller::default, |Extension(c)| c);
+/// Copies dispatched-session metadata (`x-bridge-dispatched*`) from HTTP headers onto `caller`.
+pub fn apply_dispatched_headers(caller: &mut McpCaller, headers: &HeaderMap) {
     // A call session's limits come from its credential, so its headers say nothing about them.
     if caller.call.is_some() {
-        return caller;
+        return;
     }
     caller.dispatched = headers.contains_key(DISPATCHED_SESSION_HEADER);
     caller.dispatched_profile = if caller.dispatched {
@@ -231,6 +248,12 @@ fn session_caller(headers: &HeaderMap, caller_ext: Option<Extension<McpCaller>>)
         .map(str::trim)
         .filter(|id| !id.is_empty())
         .map(str::to_string);
+}
+
+/// The caller behind a request, with what its headers say about a dispatched session.
+fn session_caller(headers: &HeaderMap, caller_ext: Option<Extension<McpCaller>>) -> McpCaller {
+    let mut caller = caller_ext.map_or_else(McpCaller::default, |Extension(c)| c);
+    apply_dispatched_headers(&mut caller, headers);
     caller
 }
 

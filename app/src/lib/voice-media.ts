@@ -1,44 +1,28 @@
 import { DEFAULT_AUDIO_CAPTURE_OPTIONS } from '@/lib/voice';
-import type { CallTicket } from '@/types/bridge';
 
-export type VoiceMicMode = 'open' | 'ptt';
+import {
+  INITIAL_VOICE_MEDIA_STATE,
+  type VoiceMediaAdapter,
+  type VoiceMediaSessionState,
+} from './voice-media-types';
 
-export interface VoiceAudioCaptureOptions {
-  echoCancellation: boolean;
-  noiseSuppression: boolean;
-}
+export * from './voice-media-types';
 
-export interface VoiceMediaSessionState {
-  connected: boolean;
-  connecting: boolean;
-  muted: boolean;
-  speaking: boolean;
-  error: string | null;
-}
+const NATIVE_UNAVAILABLE_REASON =
+  "Audio isn't available in this version yet. Echo cancellation and noise suppression will default on once it is.";
 
-export interface VoiceMediaAdapter {
-  /** Whether a real LiveKit client transport is compiled into this build. */
-  readonly available: boolean;
-  /** Short honest reason shown when `available` is false. */
-  readonly unavailableReason: string | null;
-  readonly defaultCaptureOptions: VoiceAudioCaptureOptions;
-  connect: (
-    ticket: CallTicket,
-    options?: Partial<VoiceAudioCaptureOptions>,
-  ) => Promise<void>;
-  disconnect: () => Promise<void>;
-  setMicrophoneEnabled: (enabled: boolean) => Promise<void>;
-}
+const stubState: VoiceMediaSessionState = { ...INITIAL_VOICE_MEDIA_STATE };
 
 /**
- * Placeholder media boundary until the LiveKit web client package is installed.
- * Never simulates WebRTC or claims a microphone is live.
+ * Native stub media boundary until Voice 3a wires native WebRTC (`@livekit/react-native`).
+ * Keeps `livekit-client` out of iOS/Android bundles and never fakes a live microphone.
  */
 export const voiceMediaAdapter: VoiceMediaAdapter = {
   available: false,
-  unavailableReason:
-    "Audio isn't available in this version yet. Echo cancellation and noise suppression will default on once it is.",
+  unavailableReason: NATIVE_UNAVAILABLE_REASON,
   defaultCaptureOptions: { ...DEFAULT_AUDIO_CAPTURE_OPTIONS },
+  getState: () => stubState,
+  subscribe: () => () => {},
   connect: async () => {
     throw new Error("Audio isn't available in this version yet.");
   },
@@ -46,4 +30,6 @@ export const voiceMediaAdapter: VoiceMediaAdapter = {
   setMicrophoneEnabled: async () => {
     throw new Error("Audio isn't available in this version yet.");
   },
+  resumeAudio: async () => false,
+  clearError: () => {},
 };

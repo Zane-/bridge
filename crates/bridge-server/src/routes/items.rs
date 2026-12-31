@@ -235,6 +235,10 @@ pub async fn claim_item(
             lease_secs: req.lease_secs,
             note: req.note,
             force: req.force,
+            claim_scope: None,
+            claim_session: None,
+            actor: Some(caller.session()),
+            stale_claim_session: None,
         })
         .await?;
     Ok(Json(item))
@@ -270,6 +274,8 @@ pub async fn release_item(
             next_status: req.next_status,
             force: req.force,
             actor: Some(caller.session()),
+            claim_session: None,
+            stale_claim_session: None,
         })
         .await?;
     Ok(Json(item))
@@ -326,6 +332,8 @@ pub async fn submit_review(
         ));
     }
 
+    let head_sha = clean_opt(Some(body.head_sha))
+        .ok_or_else(|| ApiError::bad_request("head_sha must not be empty"))?;
     let reviewer_id = resolve_self_actor(body.reviewer_id, &caller)?;
     let item = state
         .store
@@ -333,13 +341,18 @@ pub async fn submit_review(
         .await?
         .ok_or_else(|| ApiError::not_found(format!("work item '{item_id}'")))?;
 
+    // Recorded first, so the approval is never countable without it.
+    state
+        .store
+        .note_delegated_review(&item.id, &head_sha, &reviewer_id, caller.session())
+        .await?;
     let mut review = state
         .store
         .submit_review(SubmitReview {
             item_id: item_id.clone(),
             reviewer_model: caller.effective_model(&reviewer_id, body.reviewer_model),
             reviewer_id,
-            head_sha: body.head_sha,
+            head_sha,
             verdict: body.verdict,
             summary: body.summary,
             findings: body.findings,

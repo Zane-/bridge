@@ -89,7 +89,7 @@ pub fn routes() -> Router<AppState> {
 }
 
 const fn is_hub_owner_admin(caller: &McpCaller) -> bool {
-    matches!(caller.role, AgentRole::Admin) && caller.member.is_none()
+    matches!(caller.role, AgentRole::Admin) && caller.member.is_none() && caller.held_to.is_none()
 }
 
 fn require_hub_owner_admin(caller: &McpCaller) -> ApiResult<()> {
@@ -386,8 +386,9 @@ async fn list_project_memories(
         .transpose()?;
 
     let settings = state.store.get_memory_settings(&clean_slug).await?;
-    // Refreshing runs `git fetch` with the hub owner's credentials; skip for invited members.
-    let refresh_repo = caller.member.is_none();
+    // Refreshing runs `git fetch` with the hub owner's credentials; skip for invited members and
+    // held turns.
+    let refresh_repo = caller.member.is_none() && caller.held_to.is_none();
     let base_filter = MemoryFilter {
         project_slug: Some(clean_slug.clone()),
         exclude_hidden,
@@ -861,8 +862,9 @@ async fn update_project_memory(
     }
 
     let Some(existing) = state.store.get_memory(&clean_id).await? else {
-        // Answer missing IDs like forbidden for invited members so IDs cannot be probed across projects.
-        if caller.member.is_some() {
+        // Answer missing IDs like forbidden for invited members and held turns so IDs cannot be
+        // probed across projects.
+        if caller.member.is_some() || caller.held_to.is_some() {
             return Err(ApiError(BridgeError::Forbidden));
         }
         return Err(ApiError::not_found(format!("project memory '{clean_id}'")));

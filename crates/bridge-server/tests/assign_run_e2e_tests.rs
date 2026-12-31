@@ -89,6 +89,7 @@ async fn admin_assign_and_run_claims_item_and_posts_defused_brief() -> Result<()
         .await?;
     assert_eq!(res["item"]["assignee_id"], "neon-mac");
     assert_eq!(res["item"]["status"], "in_progress");
+    assert_eq!(res["item"]["claim_scope"], format!("item:{item_id}"));
     assert!(
         res["item"]["lease_note"]
             .as_str()
@@ -118,6 +119,7 @@ async fn admin_assign_and_run_claims_item_and_posts_defused_brief() -> Result<()
         )
         .await?;
     assert_eq!(res["item"]["assignee_id"], "opus-mac");
+    assert!(res["item"]["claim_scope"].is_null());
     assert!(res["message"].is_null());
 
     // Unassign clears the claim.
@@ -131,6 +133,7 @@ async fn admin_assign_and_run_claims_item_and_posts_defused_brief() -> Result<()
         .await?;
     assert!(res["item"]["assignee_id"].is_null());
     assert!(res["item"]["lease_expires_at"].is_null());
+    assert!(res["item"]["claim_scope"].is_null());
     assert!(res["message"].is_null());
 
     // Closed items cannot start a run.

@@ -17,6 +17,7 @@ elevenlabs = ["livekit-plugins-elevenlabs>=1.0"]
 openai = ["livekit-plugins-openai>=1.0"]
 google = ["google-genai>=3.11.0"]
 local = [
+    "numpy>=1.26",
     "mlx-whisper",
     "kokoro-onnx",
 ]

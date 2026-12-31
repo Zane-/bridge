@@ -720,6 +720,7 @@ mod tests {
             claimed_at: None,
             lease_expires_at: None,
             lease_note: None,
+            claim_scope: None,
             pr_number: Some(1524),
             pr_url: Some("https://github.com/Zane-/penny/pull/1524".to_string()),
             branch: Some("fix/oms".to_string()),

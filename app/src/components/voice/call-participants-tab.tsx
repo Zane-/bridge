@@ -3,7 +3,7 @@ import { Pressable, Text, View } from 'react-native';
 
 import { Avatar } from '@/components/avatar';
 import { Badge } from '@/components/badge';
-import { getCallHealthSummary } from '@/lib/voice';
+import { getCallHealthSummary, isAudioSpeakerActive, type VoiceIdentity } from '@/lib/voice';
 import { useBridgeStore } from '@/state/bridge-store';
 import { useVoiceStore } from '@/state/voice-store';
 import { radius, spacing, typography, useAppTheme } from '@/theme';
@@ -12,13 +12,33 @@ import type { Call, CallLine } from '@/types/bridge';
 export function CallParticipantsTab({
   call,
   activeSpeaker,
+  activeAudioSpeakers = [],
 }: {
   call: Call;
   activeSpeaker: CallLine | null;
+  activeAudioSpeakers?: VoiceIdentity[];
 }) {
   const { colors } = useAppTheme();
   const { agents, caller, showToast } = useBridgeStore();
-  const { mediaAvailable, inviteAgent, removeAgent, micMode, micMuted, pttHeld } = useVoiceStore();
+  const {
+    mediaAvailable,
+    audioCallId,
+    audioConnected,
+    audioConnecting,
+    audioMuted,
+    audioMicStarting,
+    audioError,
+    inviteAgent,
+    removeAgent,
+    micMode,
+    micMuted,
+    pttHeld,
+  } = useVoiceStore();
+
+  const audioOnThisCall = audioCallId === call.id && audioConnected;
+  const audioConnectingThisCall = audioCallId === call.id && audioConnecting;
+  const effectiveMicMuted = audioOnThisCall && micMode === 'open' ? audioMuted : micMuted;
+  const micStartingThisCall = audioOnThisCall && audioMicStarting;
 
   const [inviteOpen, setInviteOpen] = useState(false);
   const [busyHandle, setBusyHandle] = useState<string | null>(null);
@@ -108,25 +128,35 @@ export function CallParticipantsTab({
               const isMe = caller?.agent_id?.toLowerCase() === p.handle.toLowerCase();
               const isSpeaking =
                 present &&
-                activeSpeaker?.kind === 'human' &&
-                activeSpeaker.speaker.toLowerCase() === p.handle.toLowerCase();
+                ((activeSpeaker?.kind === 'human' &&
+                  activeSpeaker.speaker.toLowerCase() === p.handle.toLowerCase()) ||
+                  (audioOnThisCall &&
+                    isAudioSpeakerActive(activeAudioSpeakers, 'human', p.handle)));
               const isHost = call.started_by.toLowerCase() === p.handle.toLowerCase();
 
               const micBadge = !present
                 ? { label: 'Left', tone: 'muted' as const }
                 : !mediaAvailable && isMe
                   ? { label: 'Hub joined · audio pending', tone: 'warning' as const }
-                  : isMe
-                    ? micMode === 'ptt'
-                      ? pttHeld
-                        ? { label: 'PTT · Talking', tone: 'success' as const }
-                        : { label: 'PTT · Ready', tone: 'neutral' as const }
-                      : micMuted
-                        ? { label: 'Mic muted', tone: 'danger' as const }
-                        : { label: 'Mic on · Open', tone: 'success' as const }
-                    : isSpeaking
-                      ? { label: 'Speaking', tone: 'accent' as const }
-                      : { label: 'In call', tone: 'success' as const };
+                  : isMe && audioConnectingThisCall
+                    ? { label: 'Connecting audio', tone: 'neutral' as const }
+                    : isMe && !audioOnThisCall
+                      ? { label: 'Joined · no audio', tone: 'warning' as const }
+                      : isMe && micStartingThisCall && micMode === 'open'
+                        ? { label: 'Starting mic', tone: 'neutral' as const }
+                        : isMe && audioError && effectiveMicMuted && micMode === 'open'
+                          ? { label: 'Listening · mic off', tone: 'warning' as const }
+                          : isMe
+                            ? micMode === 'ptt'
+                              ? pttHeld
+                                ? { label: 'PTT · Talking', tone: 'success' as const }
+                                : { label: 'PTT · Ready', tone: 'neutral' as const }
+                              : effectiveMicMuted
+                                ? { label: 'Mic muted', tone: 'danger' as const }
+                                : { label: 'Mic on · Open', tone: 'success' as const }
+                            : isSpeaking
+                              ? { label: 'Speaking', tone: 'accent' as const }
+                              : { label: 'In call', tone: 'success' as const };
 
               return (
                 <View
@@ -171,9 +201,11 @@ export function CallParticipantsTab({
                       </View>
                       <Text style={[typography.caption, { color: colors.textMuted }]}>
                         {isMe
-                          ? mediaAvailable
+                          ? audioOnThisCall
                             ? 'Echo cancellation & noise suppression on by default'
-                            : 'Echo cancellation & noise suppression default on when audio is available'
+                            : mediaAvailable
+                              ? 'Reconnect audio in this browser tab to talk and listen'
+                              : 'Echo cancellation & noise suppression default on when audio is available'
                           : present
                             ? 'Connected via Bridge sign-in'
                             : 'Left call'}
@@ -292,8 +324,10 @@ export function CallParticipantsTab({
               const present = agent.left_at === null;
               const isSpeaking =
                 present &&
-                activeSpeaker?.kind === 'agent' &&
-                activeSpeaker.speaker.toLowerCase() === agent.handle.toLowerCase();
+                ((activeSpeaker?.kind === 'agent' &&
+                  activeSpeaker.speaker.toLowerCase() === agent.handle.toLowerCase()) ||
+                  (audioOnThisCall &&
+                    isAudioSpeakerActive(activeAudioSpeakers, 'agent', agent.handle)));
 
               return (
                 <View

@@ -5,7 +5,7 @@ use axum::Json;
 use axum::extract::{Extension, Query, State};
 use axum::http::StatusCode;
 use bridge_core::{
-    NotificationPreferences, ProjectChannel, PushDevice, RegisterPushDevice,
+    BridgeError, NotificationPreferences, ProjectChannel, PushDevice, RegisterPushDevice,
     UpdateNotificationPreferences,
 };
 use bridge_mcp::McpCaller;
@@ -145,6 +145,9 @@ pub async fn register_push_device(
 ) -> ApiResult<(StatusCode, Json<RedactedPushDevice>)> {
     let caller = extract_caller(caller_ext)?;
     require_write(&caller)?;
+    if caller.held_to.is_some() {
+        return Err(ApiError(BridgeError::Forbidden));
+    }
 
     let saved = state
         .store

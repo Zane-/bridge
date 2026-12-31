@@ -322,7 +322,7 @@ fn item_tool_definitions() -> Vec<ToolDefinition> {
         ),
         tool(
             "bridge_claim",
-            "Atomically claim or renew a TTL lease on a work item (defaults agent_id to caller).",
+            "Atomically claim or renew a TTL lease on a work item (defaults agent_id to caller; refuses if another live session of the same agent already holds the lease unless force=true).",
             json!({
                 "type": "object",
                 "properties": {

@@ -42,6 +42,8 @@ pub struct McpCaller {
     pub dispatched_profile: Option<PermissionProfile>,
     /// The run a dispatched session says it is serving. The Hub only honors the caller's own.
     pub dispatched_run_id: Option<String>,
+    /// Server-issued `Mcp-Session-Id` verified open by the MCP transport, if present.
+    pub mcp_session_id: Option<String>,
     /// Admin-bound model from the caller's API token, if any. When set, the hub records this
     /// model for the caller's own reviews, items, and presence instead of self-reported values.
     pub model: Option<String>,
@@ -65,6 +67,7 @@ impl McpCaller {
             dispatched: false,
             dispatched_profile: None,
             dispatched_run_id: None,
+            mcp_session_id: None,
             model: None,
             member: None,
             held_to: None,
@@ -155,6 +158,7 @@ impl Default for McpCaller {
             dispatched: false,
             dispatched_profile: None,
             dispatched_run_id: None,
+            mcp_session_id: None,
             model: None,
             member: None,
             held_to: None,

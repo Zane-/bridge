@@ -9,13 +9,15 @@ pub enum BridgeError {
     #[error("not found: {0}")]
     NotFound(String),
 
-    /// Work item is already claimed by another agent with an active lease.
-    #[error("item already claimed by {holder} until {expires_at}")]
+    /// Work item is already claimed by another agent or session with an active lease.
+    #[error("{}", already_claimed_message(holder, expires_at, holder_scope.as_deref()))]
     AlreadyClaimed {
         /// Agent ID currently holding the item lease.
         holder: String,
         /// RFC 3339 UTC timestamp when the current lease expires.
         expires_at: String,
+        /// Claiming scope (e.g. `item:<id>`, `thread:<id>`) or safe label for the holding session.
+        holder_scope: Option<String>,
     },
 
     /// Exclusive resource lock is currently held by another agent.
@@ -56,3 +58,12 @@ pub enum BridgeError {
 
 /// Convenience result alias using [`BridgeError`].
 pub type BridgeResult<T> = Result<T, BridgeError>;
+
+fn already_claimed_message(holder: &str, expires_at: &str, holder_scope: Option<&str>) -> String {
+    match holder_scope {
+        Some(scope) if !scope.trim().is_empty() => {
+            format!("item already claimed by {holder} (session {scope}) until {expires_at}")
+        }
+        _ => format!("item already claimed by {holder} until {expires_at}"),
+    }
+}

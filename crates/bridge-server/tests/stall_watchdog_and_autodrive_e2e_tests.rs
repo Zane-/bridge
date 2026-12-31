@@ -256,6 +256,10 @@ async fn detects_all_five_stall_kinds_and_serves_filtered_member_isolated_api() 
             lease_secs: Some(0),
             note: Some("short lease".to_string()),
             force: false,
+            claim_scope: None,
+            claim_session: None,
+            actor: None,
+            stale_claim_session: None,
         })
         .await?;
 
@@ -272,6 +276,10 @@ async fn detects_all_five_stall_kinds_and_serves_filtered_member_isolated_api() 
             lease_secs: Some(7_200),
             note: None,
             force: false,
+            claim_scope: None,
+            claim_session: None,
+            actor: None,
+            stale_claim_session: None,
         })
         .await?;
 
@@ -385,6 +393,10 @@ async fn detects_all_five_stall_kinds_and_serves_filtered_member_isolated_api() 
             lease_secs: Some(0),
             note: None,
             force: false,
+            claim_scope: None,
+            claim_session: None,
+            actor: None,
+            stale_claim_session: None,
         })
         .await?;
 
@@ -598,6 +610,10 @@ async fn stall_watchdog_backoff_caps_budget_pause_and_branch_routing() -> Result
             lease_secs: Some(0),
             note: None,
             force: false,
+            claim_scope: None,
+            claim_session: None,
+            actor: None,
+            stale_claim_session: None,
         })
         .await?;
 

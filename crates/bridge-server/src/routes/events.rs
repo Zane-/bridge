@@ -54,6 +54,9 @@ pub async fn stream_events(
 ) -> ApiResult<Response> {
     let caller = extract_caller(caller_ext)?;
     let project_filter = clean_opt(query.project);
+    // Dispatched sessions read through tools, which check every call. The stream can outlive the
+    // turn it was opened in, so it tells them nothing, matching `GET /mcp`.
+    let silent = caller.dispatched;
     let member = caller.member.as_ref().map(|m| m.member_id.clone());
     let store = Arc::clone(&state.store);
 
@@ -62,7 +65,7 @@ pub async fn stream_events(
     let lease_rx = state.build_leases.subscribe();
     let caption_rx = state.store.subscribe_captions();
 
-    let replayed = if let Some(since_seq) = query.since {
+    let replayed = if !silent && let Some(since_seq) = query.since {
         reach::read_messages(
             state.store.as_ref(),
             &caller.reach(MemberRole::Viewer),
@@ -98,45 +101,15 @@ pub async fn stream_events(
             let member = member.clone();
             let store = Arc::clone(&store);
             async move {
-                match item {
-                    Ok(Live::Caption(line)) => {
-                        if let Some(ref target_project) = project_filter
-                            && !line.project_slug.eq_ignore_ascii_case(target_project)
-                        {
-                            return Some(None);
-                        }
-                        if let Some(ref id) = member
-                            && !member_views(store.as_ref(), id, &line.project_slug).await?
-                        {
-                            return Some(None);
-                        }
-                        Some(Some(caption_to_sse(&line)))
-                    }
-                    Ok(Live::Hub(event)) => {
-                        if let HubEvent::MessagePosted(ref msg) = *event
-                            && msg.seq <= max_replayed_seq
-                        {
-                            return Some(None);
-                        }
-                        // Strictly isolate SSE streams per project whenever a project filter is set.
-                        if let Some(ref target_project) = project_filter
-                            && let Some(event_project) = event.project_slug()
-                            && !event_project.eq_ignore_ascii_case(target_project)
-                        {
-                            return Some(None);
-                        }
-                        if let Some(ref id) = member
-                            && !member_receives(store.as_ref(), id, &event).await?
-                        {
-                            return Some(None);
-                        }
-                        Some(Some(hub_event_to_sse(&event)))
-                    }
-                    Err(BroadcastStreamRecvError::Lagged(skipped)) => {
-                        warn!(skipped, "SSE subscriber lagged behind HubEvent broadcast");
-                        Some(None)
-                    }
-                }
+                live_item_to_sse(
+                    item,
+                    silent,
+                    max_replayed_seq,
+                    project_filter.as_deref(),
+                    member.as_deref(),
+                    store.as_ref(),
+                )
+                .await
             }
         })
         .take_while(|step| future::ready(step.is_some()))
@@ -159,6 +132,56 @@ pub async fn stream_events(
         HeaderValue::from_static("no"),
     );
     Ok(resp)
+}
+
+async fn live_item_to_sse(
+    item: Result<Live, BroadcastStreamRecvError>,
+    silent: bool,
+    max_replayed_seq: i64,
+    project_filter: Option<&str>,
+    member: Option<&str>,
+    store: &dyn bridge_core::BridgeStore,
+) -> Option<Option<Event>> {
+    match item {
+        _ if silent => Some(None),
+        Ok(Live::Caption(line)) => {
+            if let Some(target_project) = project_filter
+                && !line.project_slug.eq_ignore_ascii_case(target_project)
+            {
+                return Some(None);
+            }
+            if let Some(id) = member
+                && !member_views(store, id, &line.project_slug).await?
+            {
+                return Some(None);
+            }
+            Some(Some(caption_to_sse(&line)))
+        }
+        Ok(Live::Hub(event)) => {
+            if let HubEvent::MessagePosted(ref msg) = *event
+                && msg.seq <= max_replayed_seq
+            {
+                return Some(None);
+            }
+            // Strictly isolate SSE streams per project whenever a project filter is set.
+            if let Some(target_project) = project_filter
+                && let Some(event_project) = event.project_slug()
+                && !event_project.eq_ignore_ascii_case(target_project)
+            {
+                return Some(None);
+            }
+            if let Some(id) = member
+                && !member_receives(store, id, &event).await?
+            {
+                return Some(None);
+            }
+            Some(Some(hub_event_to_sse(&event)))
+        }
+        Err(BroadcastStreamRecvError::Lagged(skipped)) => {
+            warn!(skipped, "SSE subscriber lagged behind HubEvent broadcast");
+            Some(None)
+        }
+    }
 }
 
 pub(crate) async fn wait_for_shutdown(mut rx: watch::Receiver<bool>) {

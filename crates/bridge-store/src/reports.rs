@@ -13,22 +13,48 @@ use crate::helpers::{map_sqlite_err, require_non_empty, usize_to_i64};
 
 const REPORT_SELECT: &str = "
     SELECT r.project_slug, r.report_date, r.revision, r.attachment_id, a.filename, r.summary,
-           r.window_start, r.window_end, r.channel, r.message_seq, r.generated_by, r.created_at
+           r.window_start, r.window_end, r.channel, r.message_seq, r.generated_by, r.created_at,
+           r.includes_private_activity
     FROM daily_reports r JOIN attachments a ON a.id = r.attachment_id";
 
+const REPORT_INDEX_SELECT: &str = "
+    SELECT r.project_slug, r.report_date, r.revision, r.attachment_id, COALESCE(a.filename, ''),
+           r.summary, r.window_start, r.window_end, r.channel, r.message_seq, r.generated_by,
+           r.created_at, r.includes_private_activity
+    FROM daily_reports r LEFT JOIN attachments a ON a.id = r.attachment_id";
+
+fn default_report_filename(date: &str, revision: u32) -> String {
+    let suffix = if revision > 1 {
+        format!("-r{revision}")
+    } else {
+        String::new()
+    };
+    sanitize_filename(&format!("daily-report-{date}{suffix}.md"))
+}
+
 fn row_to_report(row: &Row<'_>) -> rusqlite::Result<DailyReport> {
+    let report_date: String = row.get(1)?;
+    let revision: u32 = row.get(2)?;
+    let raw_filename: String = row.get(4)?;
+    let filename = if raw_filename.is_empty() {
+        default_report_filename(&report_date, revision)
+    } else {
+        raw_filename
+    };
+    let includes_private: i64 = row.get(12)?;
     Ok(DailyReport {
         project_slug: row.get(0)?,
-        report_date: row.get(1)?,
-        revision: row.get(2)?,
+        report_date,
+        revision,
         attachment_id: row.get(3)?,
-        filename: row.get(4)?,
+        filename,
         summary: row.get(5)?,
         window_start: row.get(6)?,
         window_end: row.get(7)?,
         channel: row.get(8)?,
         message_seq: row.get(9)?,
         generated_by: row.get(10)?,
+        includes_private_activity: includes_private != 0,
         created_at: row.get(11)?,
     })
 }
@@ -110,10 +136,26 @@ pub(crate) fn get_daily_report(
 ) -> BridgeResult<Option<DailyReport>> {
     let project = normalize_slug(project_slug)?;
     let date = require_non_empty("report_date", report_date)?;
-    let sql = format!("{REPORT_SELECT} WHERE r.project_slug = ?1 AND r.report_date = ?2");
+    let sql = format!("{REPORT_INDEX_SELECT} WHERE r.project_slug = ?1 AND r.report_date = ?2");
     conn.query_row(&sql, params![project, date], row_to_report)
         .optional()
         .map_err(|err| map_sqlite_err("get daily report", &err))
+}
+
+pub(crate) fn get_daily_report_before(
+    conn: &Connection,
+    project_slug: &str,
+    before_date: &str,
+) -> BridgeResult<Option<DailyReport>> {
+    let project = normalize_slug(project_slug)?;
+    let before = require_non_empty("before_date", before_date)?;
+    let sql = format!(
+        "{REPORT_INDEX_SELECT} WHERE r.project_slug = ?1 AND r.report_date < ?2
+         ORDER BY r.report_date DESC LIMIT 1"
+    );
+    conn.query_row(&sql, params![project, before], row_to_report)
+        .optional()
+        .map_err(|err| map_sqlite_err("get daily report before", &err))
 }
 
 pub(crate) fn list_daily_reports(
@@ -168,13 +210,8 @@ pub(crate) fn save_daily_report(
         return Ok((report.clone(), false));
     }
     let revision = existing.map_or(1, |report| report.revision.saturating_add(1));
-    let suffix = if revision > 1 {
-        format!("-r{revision}")
-    } else {
-        String::new()
-    };
     prepared.meta.project_slug.clone_from(&project);
-    prepared.meta.filename = sanitize_filename(&format!("daily-report-{date}{suffix}.md"));
+    prepared.meta.filename = default_report_filename(date, revision);
     let (attachment, moved_to) = insert_prepared_attachment_in_tx(
         &tx,
         &prepared,
@@ -194,13 +231,14 @@ pub(crate) fn save_daily_report(
         channel,
         message_seq: None,
         generated_by: input.generated_by.clone(),
+        includes_private_activity: input.includes_private_activity,
         created_at: now_rfc3339(),
     };
     if let Err(err) = tx.execute(
         "INSERT OR REPLACE INTO daily_reports (
              project_slug, report_date, revision, attachment_id, summary, window_start,
-             window_end, channel, message_seq, generated_by, created_at
-         ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, NULL, ?9, ?10)",
+             window_end, channel, message_seq, generated_by, includes_private_activity, created_at
+         ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, NULL, ?9, ?10, ?11)",
         params![
             report.project_slug,
             report.report_date,
@@ -211,6 +249,7 @@ pub(crate) fn save_daily_report(
             report.window_end,
             report.channel,
             report.generated_by,
+            i64::from(report.includes_private_activity),
             report.created_at,
         ],
     ) {

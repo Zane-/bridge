@@ -165,7 +165,7 @@ async fn publish_project_if_due(
     if !settings.enabled {
         return Ok(false);
     }
-    let window = match settings.time_utc.as_deref() {
+    let mut window = match settings.time_utc.as_deref() {
         Some(time_utc) => {
             let (hour, minute) = parse_report_time(time_utc)?;
             Window::latest(now, &TimeZone::UTC, hour, minute)
@@ -179,26 +179,51 @@ async fn publish_project_if_due(
     })?;
     let date = window.local(window.end).strftime("%Y-%m-%d").to_string();
     let legacy_ref = format!("{DAILY_REPORT_EXTERNAL_REF_PREFIX}{}:{date}", project.slug);
-    if settled.contains(&legacy_ref) {
+    let settled_key = format!("{legacy_ref}:{}", format_timestamp(window.end));
+    if settled.contains(&settled_key) {
         return Ok(false);
     }
-    if let Some(existing) = store.get_daily_report(&project.slug, &date).await? {
-        if existing.message_seq.is_some() {
-            settled.insert(legacy_ref);
+    let lookback_floor = window
+        .end
+        .checked_sub((MAX_LOOKBACK_DAYS * 24).hours())
+        .unwrap_or(window.start);
+    let regenerate = if let Some(existing) = store.get_daily_report(&project.slug, &date).await? {
+        let Ok(existing_end) = parse_timestamp(&existing.window_end) else {
+            if existing.message_seq.is_some() {
+                settled.insert(settled_key);
+            }
+            return Ok(false);
+        };
+        if existing_end >= window.end {
+            if existing.message_seq.is_some() {
+                settled.insert(settled_key);
+            }
+            return Ok(false);
         }
-        return Ok(false);
-    }
-    // Skip dates already announced by hubs running before the `daily_reports` index existed.
-    if store
-        .message_exists_by_external_ref(MessageSource::System, &legacy_ref)
-        .await?
-    {
-        settled.insert(legacy_ref);
-        return Ok(false);
-    }
+        // An earlier manual report or schedule change only covered part of this day; continue
+        // from where it stopped and publish a new revision at the scheduled time.
+        window.start = existing_end.max(lookback_floor);
+        true
+    } else {
+        // Skip dates already announced by hubs running before the `daily_reports` index existed.
+        if store
+            .message_exists_by_external_ref(MessageSource::System, &legacy_ref)
+            .await?
+        {
+            settled.insert(settled_key);
+            return Ok(false);
+        }
+        if let Some(prev) = store.get_daily_report_before(&project.slug, &date).await?
+            && let Ok(prev_end) = parse_timestamp(&prev.window_end)
+            && prev_end < window.start
+        {
+            window.start = prev_end.max(lookback_floor);
+        }
+        false
+    };
 
     let Some(report) = build_report(store, project, &window, now, false).await? else {
-        settled.insert(legacy_ref);
+        settled.insert(settled_key);
         return Ok(false);
     };
     let (saved, created) = store
@@ -211,15 +236,20 @@ async fn publish_project_if_due(
             markdown: report.markdown,
             channel: settings.channel,
             generated_by: SYSTEM_AUTHOR_ID.to_string(),
-            regenerate: false,
+            includes_private_activity: report.includes_private_activity,
+            regenerate,
         })
         .await?;
-    if !created && saved.message_seq.is_some() {
-        settled.insert(legacy_ref);
+    if !created {
+        if saved.message_seq.is_some()
+            && parse_timestamp(&saved.window_end).is_ok_and(|end| end >= window.end)
+        {
+            settled.insert(settled_key);
+        }
         return Ok(false);
     }
     announce(store, &saved).await?;
-    settled.insert(legacy_ref);
+    settled.insert(settled_key);
     Ok(true)
 }
 
@@ -244,24 +274,26 @@ pub async fn generate_report(
         TimeZone::system()
     };
     let date = local(&zone, now).date().strftime("%Y-%m-%d").to_string();
-    let recent = store.list_daily_reports(&project.slug, 2).await?;
-    if !regenerate && let Some(existing) = recent.iter().find(|r| r.report_date == date) {
-        let existing = if existing.message_seq.is_some() {
-            existing.clone()
+    let today = store.get_daily_report(&project.slug, &date).await?;
+    if !regenerate && let Some(existing) = today {
+        let existing = if existing.message_seq.is_none()
+            && store.get_attachment(&existing.attachment_id).await.is_ok()
+        {
+            announce(store, &existing).await?
         } else {
-            announce(store, existing).await?
+            existing
         };
         return Ok((existing, false));
     }
 
     let back = |hours: i64| now.checked_sub(hours.hours()).unwrap_or(now);
     // Regenerating keeps the same window start as the revision it replaces.
-    let start = if let Some(today) = recent.iter().find(|r| r.report_date == date) {
-        parse_timestamp(&today.window_start).unwrap_or_else(|_| back(24))
+    let start = if let Some(existing) = today {
+        parse_timestamp(&existing.window_start).unwrap_or_else(|_| back(24))
     } else {
-        recent
-            .iter()
-            .find(|r| r.report_date < date)
+        store
+            .get_daily_report_before(&project.slug, &date)
+            .await?
             .and_then(|prev| parse_timestamp(&prev.window_end).ok())
             .filter(|end| *end < now)
             .map_or_else(|| back(24), |end| end.max(back(MAX_LOOKBACK_DAYS * 24)))
@@ -286,10 +318,13 @@ pub async fn generate_report(
             markdown: rendered.markdown,
             channel: settings.channel,
             generated_by: actor_id.to_string(),
+            includes_private_activity: rendered.includes_private_activity,
             regenerate,
         })
         .await?;
-    let saved = if saved.message_seq.is_none() {
+    let saved = if saved.message_seq.is_none()
+        && (created || store.get_attachment(&saved.attachment_id).await.is_ok())
+    {
         announce(store, &saved).await?
     } else {
         saved
@@ -361,6 +396,7 @@ pub(crate) async fn owner_handles(store: &dyn BridgeStore) -> BridgeResult<Vec<S
 struct Report {
     markdown: String,
     summary: String,
+    includes_private_activity: bool,
 }
 
 /// Builds the report, or `None` when `allow_quiet` is `false` and there is no news to report.
@@ -400,7 +436,7 @@ async fn build_report(
             limit: Some(MAX_VERIFICATION_RUNS),
         })
         .await?;
-    verifications.retain(|run| in_window(&run.created_at));
+    verifications.retain(|run| run.finished_at.as_deref().is_some_and(in_window));
     let (failed_verify, flaky_verify) = verification_lines(&verifications);
 
     // Members who only view a project may not see agent runs, and they can read its files.
@@ -666,6 +702,7 @@ impl<'a> Sections<'a> {
         Report {
             markdown: md,
             summary,
+            includes_private_activity: activity.is_some() || goals.is_some(),
         }
     }
 }

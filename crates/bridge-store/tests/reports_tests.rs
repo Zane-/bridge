@@ -57,6 +57,7 @@ fn save_input(slug: &str, date: &str, markdown: &str, regenerate: bool) -> SaveD
         markdown: markdown.to_string(),
         channel: "ops".to_string(),
         generated_by: "bridge".to_string(),
+        includes_private_activity: true,
         regenerate,
     }
 }
@@ -209,6 +210,107 @@ async fn reports_are_idempotent_until_regenerated_and_track_unannounced_rows() {
     let listed = store.list_daily_reports("alpha", 10).await.unwrap();
     assert_eq!(listed.len(), 1);
     assert_eq!(listed[0].message_seq, Some(42));
+}
+
+#[tokio::test]
+async fn deleted_attachment_preserves_index_row_and_revision_sequence() {
+    let dir = TempDir::new("reports-deleted-att");
+    let db_path = dir.path().join("bridge.db");
+    let store = SqliteStore::open(&db_path).unwrap();
+    store.upsert_project(project("alpha")).await.unwrap();
+
+    let (first, _) = store
+        .save_daily_report(save_input("alpha", "2026-12-29", "# v1\n", false))
+        .await
+        .unwrap();
+    let (second, _) = store
+        .save_daily_report(save_input("alpha", "2026-12-29", "# v2\n", true))
+        .await
+        .unwrap();
+    assert_eq!(second.revision, 2);
+
+    // Deleting the attachment hides it from live listings and unannounced retries, but the index
+    // row stays so the day is not treated as missing or reset back to revision 1.
+    store
+        .delete_attachment(&second.attachment_id)
+        .await
+        .unwrap();
+    assert_eq!(store.list_daily_reports("alpha", 10).await.unwrap(), []);
+    assert_eq!(store.list_unannounced_daily_reports().await.unwrap(), []);
+
+    let indexed = store
+        .get_daily_report("alpha", "2026-12-29")
+        .await
+        .unwrap()
+        .expect("index row kept");
+    assert_eq!(indexed.revision, 2);
+    assert_eq!(indexed.filename, "daily-report-2026-12-29-r2.md");
+    assert_eq!(indexed.attachment_id, second.attachment_id);
+
+    let prev = store
+        .get_daily_report_before("alpha", "2026-12-30")
+        .await
+        .unwrap()
+        .expect("prev index row kept");
+    assert_eq!(prev.report_date, "2026-12-29");
+    assert_eq!(prev.window_end, second.window_end);
+
+    // Non-regenerate save must still return the existing row instead of inserting a new rev 1.
+    let (same, created) = store
+        .save_daily_report(save_input("alpha", "2026-12-29", "# dup\n", false))
+        .await
+        .unwrap();
+    assert!(!created);
+    assert_eq!(same.attachment_id, second.attachment_id);
+    assert_ne!(same.attachment_id, first.attachment_id);
+
+    // Regenerating must continue from revision 2 -> 3.
+    let (third, created) = store
+        .save_daily_report(save_input("alpha", "2026-12-29", "# v3\n", true))
+        .await
+        .unwrap();
+    assert!(created);
+    assert_eq!(third.revision, 3);
+    assert_eq!(third.filename, "daily-report-2026-12-29-r3.md");
+}
+
+#[tokio::test]
+async fn pre_migration_daily_reports_default_to_private_activity() {
+    let dir = TempDir::new("reports-migrate");
+    let db_path = dir.path().join("bridge.db");
+    {
+        let conn = Connection::open(&db_path).unwrap();
+        conn.execute_batch(
+            "CREATE TABLE daily_reports (
+                project_slug TEXT NOT NULL,
+                report_date TEXT NOT NULL,
+                revision INTEGER NOT NULL DEFAULT 1,
+                attachment_id TEXT NOT NULL,
+                summary TEXT NOT NULL,
+                window_start TEXT NOT NULL,
+                window_end TEXT NOT NULL,
+                channel TEXT NOT NULL DEFAULT 'general',
+                message_seq INTEGER,
+                generated_by TEXT NOT NULL,
+                created_at TEXT NOT NULL,
+                PRIMARY KEY (project_slug, report_date)
+            );
+            INSERT INTO daily_reports VALUES (
+                'alpha', '2026-12-28', 1, 'att-old', '3 agent turns (1 failed)',
+                '2026-12-27T07:00:00Z', '2026-12-28T07:00:00Z', 'general', 9,
+                'bridge', '2026-12-28T07:00:00Z'
+            );",
+        )
+        .unwrap();
+    }
+
+    let store = SqliteStore::open(&db_path).unwrap();
+    let migrated = store
+        .get_daily_report("alpha", "2026-12-28")
+        .await
+        .unwrap()
+        .expect("migrated row");
+    assert!(migrated.includes_private_activity);
 }
 
 fn pr_item(slug: &str, title: &str, pr_number: u64) -> CreateItem {

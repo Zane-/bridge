@@ -316,6 +316,7 @@ CREATE TABLE IF NOT EXISTS daily_reports (
     channel TEXT NOT NULL DEFAULT 'general',
     message_seq INTEGER,
     generated_by TEXT NOT NULL,
+    includes_private_activity INTEGER NOT NULL DEFAULT 1,
     created_at TEXT NOT NULL,
     PRIMARY KEY (project_slug, report_date)
 );
@@ -948,6 +949,7 @@ pub(crate) fn init_schema(conn: &Connection) -> BridgeResult<()> {
     ensure_review_columns(conn)?;
     ensure_work_item_task_columns(conn)?;
     ensure_goal_merge_holds(conn)?;
+    ensure_daily_report_columns(conn)?;
     ensure_item_merge_times(conn)?;
     ensure_goal_autonomy_columns(conn)?;
     ensure_session_route_columns(conn)?;
@@ -1717,6 +1719,20 @@ fn ensure_goal_merge_holds(conn: &Connection) -> BridgeResult<()> {
         SELECT project_slug, pr_number, id FROM work_items WHERE pr_number IS NOT NULL;",
     )
     .map_err(|err| map_sqlite_err("init goal merge holds", &err))
+}
+
+/// Ensures `daily_reports` rows record whether they include agent or goal data. Defaults to `1`
+/// (fail-closed) so rows created before this column stay hidden from Viewers added later.
+fn ensure_daily_report_columns(conn: &Connection) -> BridgeResult<()> {
+    let columns = table_columns(conn, "daily_reports")?;
+    if !columns.contains("includes_private_activity") {
+        conn.execute(
+            "ALTER TABLE daily_reports ADD COLUMN includes_private_activity INTEGER NOT NULL DEFAULT 1",
+            [],
+        )
+        .map_err(|err| map_sqlite_err("migrate daily_reports.includes_private_activity", &err))?;
+    }
+    Ok(())
 }
 
 /// Records when each work item first reached `merged`, so daily reports do not depend on

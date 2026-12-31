@@ -3165,7 +3165,8 @@ pub trait BridgeStore: Send + Sync {
         )))
     }
 
-    /// Fetches a project's indexed daily report for `report_date`, if present.
+    /// Fetches a project's indexed daily report for `report_date` from `daily_reports` even if its
+    /// attachment was later deleted.
     async fn get_daily_report(
         &self,
         project_slug: &str,
@@ -3175,7 +3176,18 @@ pub trait BridgeStore: Send + Sync {
         Ok(None)
     }
 
-    /// Lists a project's indexed daily reports, newest date first.
+    /// Fetches a project's latest indexed daily report strictly before `before_date` from
+    /// `daily_reports`, even if its attachment was later deleted.
+    async fn get_daily_report_before(
+        &self,
+        project_slug: &str,
+        before_date: &str,
+    ) -> BridgeResult<Option<crate::report::DailyReport>> {
+        let _ = (project_slug, before_date);
+        Ok(None)
+    }
+
+    /// Lists indexed daily reports whose attachments still exist, newest date first.
     async fn list_daily_reports(
         &self,
         project_slug: &str,

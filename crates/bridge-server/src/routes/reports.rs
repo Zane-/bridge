@@ -1,7 +1,9 @@
 //! REST handlers for daily project reports and their per-project schedule settings.
 //!
-//! Anyone who can view a project may list, read, and download its reports (which omit agent run
-//! and goal turn sections whenever the project has a Viewer). Generating on demand posts to the
+//! Anyone who can view a project may list, read, and download its Viewer-safe reports. Reports
+//! that include agent run or goal turn data (and pre-migration rows) are withheld from Viewers by
+//! these endpoints; gating `GET /api/attachments/{id}` and `GET /api/projects/{slug}/files` for
+//! pre-upgrade and superseded report files is tracked separately. Generating on demand posts to the
 //! project and report settings configure hub scheduling, so both stay owner-only.
 
 use axum::Json;
@@ -12,8 +14,8 @@ use axum::http::{HeaderValue, StatusCode, header};
 use axum::response::{IntoResponse, Response};
 use axum::routing::get;
 use bridge_core::{
-    BridgeError, DEFAULT_REPORTS_LIMIT, DailyReport, Project, ReportSettings, StoredAttachment,
-    UpdateReportSettings, now_utc,
+    BridgeError, DEFAULT_REPORTS_LIMIT, DailyReport, MAX_REPORTS_LIMIT, MemberRole, Project,
+    ReportSettings, StoredAttachment, UpdateReportSettings, now_utc,
 };
 use bridge_mcp::McpCaller;
 use jiff::tz::TimeZone;
@@ -52,6 +54,9 @@ struct ListParams {
 struct ReportSettingsView {
     #[serde(flatten)]
     settings: ReportSettings,
+    /// Whether the hub's scheduled daily report worker is running (`false` with
+    /// `--no-daily-report`).
+    worker_enabled: bool,
     /// Hub-wide default local hour used when `time_utc` is `null`.
     default_hour_local: i8,
     /// IANA name of the hub's local time zone, when known.
@@ -63,10 +68,15 @@ impl ReportSettingsView {
         let zone = TimeZone::system();
         Self {
             settings,
+            worker_enabled: state.daily_report_enabled,
             default_hour_local: state.daily_report_hour,
             hub_time_zone: zone.iana_name().unwrap_or("local").to_string(),
         }
     }
+}
+
+fn can_see_private_activity(caller: &McpCaller, project_slug: &str) -> bool {
+    caller.reach(MemberRole::Contributor).includes(project_slug)
 }
 
 async fn require_project(state: &AppState, slug: &str) -> ApiResult<Project> {
@@ -80,6 +90,7 @@ async fn require_project(state: &AppState, slug: &str) -> ApiResult<Project> {
 
 async fn load_report(
     state: &AppState,
+    caller: &McpCaller,
     slug: &str,
     date: &str,
 ) -> ApiResult<(DailyReport, StoredAttachment)> {
@@ -89,6 +100,9 @@ async fn load_report(
         .get_daily_report(&project.slug, date)
         .await?
         .ok_or_else(|| BridgeError::NotFound(format!("report for {date}")))?;
+    if report.includes_private_activity && !can_see_private_activity(caller, &project.slug) {
+        return Err(BridgeError::Forbidden.into());
+    }
     let stored = state.store.get_attachment(&report.attachment_id).await?;
     Ok((report, stored))
 }
@@ -99,12 +113,26 @@ async fn list_reports(
     Path(slug): Path<String>,
     Query(params): Query<ListParams>,
 ) -> ApiResult<Json<Value>> {
-    extract_caller(caller_ext)?;
+    let caller = extract_caller(caller_ext)?;
     let project = require_project(&state, &slug).await?;
-    let reports = state
+    let limit = params
+        .limit
+        .unwrap_or(DEFAULT_REPORTS_LIMIT)
+        .clamp(1, MAX_REPORTS_LIMIT);
+    let can_see_private = can_see_private_activity(&caller, &project.slug);
+    let fetch_limit = if can_see_private {
+        limit
+    } else {
+        MAX_REPORTS_LIMIT
+    };
+    let mut reports = state
         .store
-        .list_daily_reports(&project.slug, params.limit.unwrap_or(DEFAULT_REPORTS_LIMIT))
+        .list_daily_reports(&project.slug, fetch_limit)
         .await?;
+    if !can_see_private {
+        reports.retain(|report| !report.includes_private_activity);
+        reports.truncate(limit);
+    }
     Ok(Json(json!({ "reports": reports })))
 }
 
@@ -113,8 +141,8 @@ async fn read_report(
     caller_ext: Option<Extension<McpCaller>>,
     Path((slug, date)): Path<(String, String)>,
 ) -> ApiResult<Json<Value>> {
-    extract_caller(caller_ext)?;
-    let (report, stored) = load_report(&state, &slug, &date).await?;
+    let caller = extract_caller(caller_ext)?;
+    let (report, stored) = load_report(&state, &caller, &slug, &date).await?;
     Ok(Json(json!({
         "report": report,
         "markdown": String::from_utf8_lossy(&stored.data),
@@ -126,8 +154,8 @@ async fn download_report(
     caller_ext: Option<Extension<McpCaller>>,
     Path((slug, date)): Path<(String, String)>,
 ) -> ApiResult<Response> {
-    extract_caller(caller_ext)?;
-    let (report, stored) = load_report(&state, &slug, &date).await?;
+    let caller = extract_caller(caller_ext)?;
+    let (report, stored) = load_report(&state, &caller, &slug, &date).await?;
     let safe_name = report.filename.replace(['"', '\\', '\r', '\n'], "_");
     let disposition = HeaderValue::from_str(&format!("attachment; filename=\"{safe_name}\""))
         .map_err(|err| BridgeError::Storage(format!("report filename: {err}")))?;

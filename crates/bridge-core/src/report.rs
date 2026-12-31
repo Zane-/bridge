@@ -85,6 +85,9 @@ pub struct DailyReport {
     pub message_seq: Option<i64>,
     /// `bridge` for scheduled reports, or the requesting admin handle for manual runs.
     pub generated_by: String,
+    /// Whether this report contains agent run or goal turn data (defaults `true` for pre-migration
+    /// rows so Viewers added later never read unverified historical reports).
+    pub includes_private_activity: bool,
     /// RFC 3339 timestamp when this revision was created.
     pub created_at: String,
 }
@@ -108,6 +111,8 @@ pub struct SaveDailyReport {
     pub channel: String,
     /// `bridge` or the requesting admin handle.
     pub generated_by: String,
+    /// Whether the rendered report includes agent run or goal turn data.
+    pub includes_private_activity: bool,
     /// When `true`, creates a new revision even if a report for `report_date` already exists.
     pub regenerate: bool,
 }

@@ -48,6 +48,8 @@ pub struct AppState {
     pub task_sync: Arc<TaskSyncRunner>,
     /// Hub-wide default daily report hour (in hub local time) for projects without `time_utc`.
     pub daily_report_hour: i8,
+    /// Whether the hub's scheduled daily report worker is running (`false` with `--no-daily-report`).
+    pub daily_report_enabled: bool,
     /// Voice call settings and secrets; `None` when calls are off.
     pub voice: Option<Arc<VoiceRuntime>>,
     /// The `[voice]` config as written, to explain why calls are off.
@@ -283,6 +285,7 @@ impl AppState {
             work_queue_wake: Arc::default(),
             task_sync: Arc::default(),
             daily_report_hour: crate::daily_report::DEFAULT_DAILY_REPORT_HOUR,
+            daily_report_enabled: true,
             voice: None,
             voice_config: Arc::default(),
             build_leases: Arc::new(BuildLeaseService::new()),
@@ -293,6 +296,13 @@ impl AppState {
     #[must_use]
     pub const fn with_daily_report_hour(mut self, hour: i8) -> Self {
         self.daily_report_hour = hour;
+        self
+    }
+
+    /// Records whether the hub's scheduled daily report worker is enabled.
+    #[must_use]
+    pub const fn with_daily_report_enabled(mut self, enabled: bool) -> Self {
+        self.daily_report_enabled = enabled;
         self
     }
 

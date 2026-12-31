@@ -2952,6 +2952,17 @@ impl BridgeStore for SqliteStore {
             .await
     }
 
+    async fn get_daily_report_before(
+        &self,
+        project_slug: &str,
+        before_date: &str,
+    ) -> BridgeResult<Option<DailyReport>> {
+        let slug = project_slug.to_string();
+        let before = before_date.to_string();
+        self.with_conn(move |conn| reports::get_daily_report_before(conn, &slug, &before))
+            .await
+    }
+
     async fn list_daily_reports(
         &self,
         project_slug: &str,

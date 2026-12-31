@@ -9,6 +9,7 @@ use std::{
 use crate::{
     contract::pb::{self, perf_profile::Workload, request::Op},
     registry::{Registry, Subject},
+    runner::check,
 };
 
 /// Timings for one implementation on one profile.
@@ -38,6 +39,9 @@ impl SplitMix {
 fn requests(profile: &pb::PerfProfile) -> Result<(pb::Interface, Vec<pb::Request>), String> {
     let mut random = SplitMix(profile.seed);
     let count = profile.operations;
+    if count == 0 {
+        return Err(format!("profile '{}' runs no operations", profile.name));
+    }
     match &profile.workload {
         Some(Workload::Cache(load)) => {
             let value = "x".repeat(load.value_bytes as usize);
@@ -102,10 +106,12 @@ fn drive(
 ) -> Result<(Vec<pb::Response>, Vec<Duration>), String> {
     let mut responses = Vec::with_capacity(requests.len());
     let mut timings = Vec::with_capacity(requests.len());
-    for request in requests {
+    for (index, request) in requests.iter().enumerate() {
         let started = Instant::now();
         let response = subject.call(request)?;
         timings.push(started.elapsed());
+        // Outside the timing: the same rules as a case step with no expectation.
+        check(request, None, response.clone()).map_err(|e| format!("request {index}: {e}"))?;
         responses.push(response);
     }
     timings.sort_unstable();
@@ -115,7 +121,8 @@ fn drive(
 /// Runs one profile against every implementation of its interface.
 ///
 /// # Errors
-/// When a subject breaks, or two implementations answer a request differently.
+/// When the profile runs nothing, a subject breaks or fails a request, or two
+/// implementations answer a request differently.
 pub fn run_profile(profile: &pb::PerfProfile, registry: &Registry) -> Result<Vec<PerfRow>, String> {
     let (interface, requests) = requests(profile)?;
     let mut first: Option<(String, Vec<pb::Response>)> = None;

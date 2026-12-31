@@ -52,7 +52,7 @@ fn play(case: &pb::TestCase, subject: &mut dyn Subject) -> Result<(), String> {
     Ok(())
 }
 
-fn check(
+pub(crate) fn check(
     request: &pb::Request,
     expected: Option<&pb::Response>,
     mut actual: pb::Response,

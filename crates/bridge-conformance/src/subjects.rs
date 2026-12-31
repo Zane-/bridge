@@ -3,12 +3,12 @@
 
 use std::{
     collections::{BTreeSet, HashMap},
-    io::{BufRead, BufReader, Write},
+    io::{self, BufRead, BufReader, Read, Write},
     path::{Path, PathBuf},
-    process::{Child, ChildStdin, Command, Stdio},
-    sync::mpsc,
+    process::{Child, ChildStderr, ChildStdin, ChildStdout, Command, Stdio},
+    sync::{Arc, Mutex, PoisonError, mpsc},
     thread,
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 use bridge_core::{ProjectSkill, SkillMode, SkillSource, select_skills_for_mode};
@@ -24,6 +24,10 @@ use crate::{
 };
 
 const REPLY_TIMEOUT: Duration = Duration::from_secs(10);
+/// How long a failed subject gets to exit and finish writing to stderr.
+const EXIT_GRACE: Duration = Duration::from_secs(1);
+/// How much of a subject's stderr a failure message keeps.
+const STDERR_TAIL_BYTES: usize = 4096;
 const CACHE_FAULTS: [pb::Injection; 2] = [
     pb::Injection::SnapshotSaveFails,
     pb::Injection::SnapshotCorrupt,
@@ -272,11 +276,63 @@ impl Subject for CoreSelector {
 
 // Out-of-process subjects
 
-/// Speaks one JSON message per line with a child process.
+/// Speaks one JSON message per line with a child process. All three pipes are
+/// served by their own threads, so a stuck child can never block the runner.
 struct Process {
     child: Child,
-    stdin: ChildStdin,
-    lines: mpsc::Receiver<String>,
+    requests: mpsc::Sender<String>,
+    replies: mpsc::Receiver<io::Result<String>>,
+    stderr: Arc<Mutex<Vec<u8>>>,
+    stderr_closed: mpsc::Receiver<()>,
+    reply_timeout: Duration,
+}
+
+fn write_lines(mut stdin: ChildStdin) -> mpsc::Sender<String> {
+    let (requests, queued) = mpsc::channel::<String>();
+    thread::spawn(move || {
+        for line in queued {
+            // A failed write means the child is gone; the missing reply reports it.
+            if writeln!(stdin, "{line}")
+                .and_then(|()| stdin.flush())
+                .is_err()
+            {
+                break;
+            }
+        }
+    });
+    requests
+}
+
+fn read_lines(stdout: ChildStdout) -> mpsc::Receiver<io::Result<String>> {
+    let (sender, replies) = mpsc::channel();
+    thread::spawn(move || {
+        for line in BufReader::new(stdout).lines() {
+            let failed = line.is_err();
+            if sender.send(line).is_err() || failed {
+                break;
+            }
+        }
+    });
+    replies
+}
+
+/// Keeps the end of the child's stderr, and signals when the pipe closes.
+fn keep_tail(mut stderr: ChildStderr) -> (Arc<Mutex<Vec<u8>>>, mpsc::Receiver<()>) {
+    let tail = Arc::new(Mutex::new(Vec::new()));
+    let (closed, stderr_closed) = mpsc::channel();
+    let writer = Arc::clone(&tail);
+    thread::spawn(move || {
+        let mut chunk = [0; 1024];
+        while let Ok(read @ 1..) = stderr.read(&mut chunk) {
+            let mut tail = writer.lock().unwrap_or_else(PoisonError::into_inner);
+            tail.extend_from_slice(&chunk[..read]);
+            let excess = tail.len().saturating_sub(STDERR_TAIL_BYTES);
+            tail.drain(..excess);
+        }
+        // The receiver is gone if the subject was dropped without failing.
+        let _ = closed.send(());
+    });
+    (tail, stderr_closed)
 }
 
 fn to_json(message: &str, value: &impl Message) -> Result<String, String> {
@@ -301,50 +357,81 @@ fn response_from_json(line: &str) -> Result<pb::Response, String> {
 }
 
 impl Process {
-    fn spawn(dir: &Path, command: &[String], setup: &pb::Setup) -> Result<Self, String> {
+    fn spawn(
+        dir: &Path,
+        command: &[String],
+        setup: &pb::Setup,
+        reply_timeout: Duration,
+    ) -> Result<Self, String> {
         let (program, args) = command.split_first().ok_or("empty command")?;
         let mut child = Command::new(program)
             .args(args)
             .current_dir(dir)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
             .spawn()
             .map_err(|e| format!("cannot start {program}: {e}"))?;
-        let (Some(stdin), Some(stdout)) = (child.stdin.take(), child.stdout.take()) else {
+        let (Some(stdin), Some(stdout), Some(stderr)) =
+            (child.stdin.take(), child.stdout.take(), child.stderr.take())
+        else {
             return Err("child has no pipes".into());
         };
-        let (sender, lines) = mpsc::channel();
-        thread::spawn(move || {
-            for line in BufReader::new(stdout).lines().map_while(Result::ok) {
-                if sender.send(line).is_err() {
-                    break;
-                }
-            }
-        });
-        let mut process = Self {
+        let (stderr, stderr_closed) = keep_tail(stderr);
+        let process = Self {
             child,
-            stdin,
-            lines,
+            requests: write_lines(stdin),
+            replies: read_lines(stdout),
+            stderr,
+            stderr_closed,
+            reply_timeout,
         };
-        process.send(&to_json("Setup", setup)?)?;
+        process.send(to_json("Setup", setup)?);
         Ok(process)
     }
 
-    fn send(&mut self, line: &str) -> Result<(), String> {
-        writeln!(self.stdin, "{line}")
-            .and_then(|()| self.stdin.flush())
-            .map_err(|e| format!("subject stopped reading: {e}"))
+    /// Queues a line without waiting for the child to read it.
+    fn send(&self, line: String) {
+        // The writer only stops once the child is gone, which `call` reports.
+        let _ = self.requests.send(line);
+    }
+
+    /// Stops a subject that broke and describes what it left behind.
+    fn broken(&mut self, problem: &str) -> String {
+        let deadline = Instant::now() + EXIT_GRACE;
+        let status = loop {
+            match self.child.try_wait() {
+                Ok(Some(status)) => break format!("subject ended with {status}"),
+                Ok(None) if Instant::now() < deadline => thread::sleep(Duration::from_millis(10)),
+                _ => {
+                    let _ = self.child.kill();
+                    let _ = self.child.wait();
+                    break "subject was still running and was killed".into();
+                }
+            }
+        };
+        // Bounded, because a grandchild can hold stderr open after the subject dies.
+        let _ = self.stderr_closed.recv_timeout(EXIT_GRACE);
+        let tail = self.stderr.lock().unwrap_or_else(PoisonError::into_inner);
+        let stderr = String::from_utf8_lossy(&tail);
+        format!("{problem}; {status}; stderr: {}", stderr.trim())
     }
 }
 
 impl Subject for Process {
     fn call(&mut self, request: &pb::Request) -> Result<pb::Response, String> {
-        self.send(&to_json("Request", request)?)?;
-        let line = self
-            .lines
-            .recv_timeout(REPLY_TIMEOUT)
-            .map_err(|e| format!("no reply from subject: {e}"))?;
-        response_from_json(&line)
+        self.send(to_json("Request", request)?);
+        match self.replies.recv_timeout(self.reply_timeout) {
+            Ok(Ok(line)) => response_from_json(&line),
+            Ok(Err(e)) => Err(self.broken(&format!("cannot read from subject: {e}"))),
+            Err(mpsc::RecvTimeoutError::Timeout) => {
+                let problem = format!("no reply within {:?}", self.reply_timeout);
+                Err(self.broken(&problem))
+            }
+            Err(mpsc::RecvTimeoutError::Disconnected) => {
+                Err(self.broken("subject closed stdout without replying"))
+            }
+        }
     }
 }
 
@@ -379,7 +466,70 @@ pub(crate) fn process(
                 interface: interface.into(),
                 inject: faults.iter().map(|&f| f.into()).collect(),
             };
-            Ok(Box::new(Process::spawn(&dir, &command, &setup)?))
+            let process = Process::spawn(&dir, &command, &setup, REPLY_TIMEOUT)?;
+            Ok(Box::new(process))
         }),
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Calls a Python one-liner once and returns how the call failed.
+    fn failure_of(script: &str, value_bytes: usize, timeout: Duration) -> Result<String, String> {
+        let command = ["python3".to_owned(), "-c".to_owned(), script.to_owned()];
+        let mut process = Process::spawn(Path::new("."), &command, &pb::Setup::default(), timeout)?;
+        let request = pb::Request {
+            now_ms: 0,
+            op: Some(Op::CachePut(pb::CachePut {
+                key: "k".into(),
+                value: "x".repeat(value_bytes),
+                ttl_ms: 1,
+            })),
+        };
+        match process.call(&request) {
+            Ok(response) => Err(format!("the call succeeded: {response:?}")),
+            Err(reason) => Ok(reason),
+        }
+    }
+
+    #[test]
+    fn a_subject_that_stops_reading_times_out() -> Result<(), String> {
+        let started = Instant::now();
+        // Far larger than a pipe buffer, so writing it can never finish.
+        let reason = failure_of(
+            "import time; time.sleep(60)",
+            1 << 20,
+            Duration::from_millis(500),
+        )?;
+        assert!(reason.contains("no reply within"), "{reason}");
+        assert!(reason.contains("was killed"), "{reason}");
+        assert!(started.elapsed() < Duration::from_secs(30), "{reason}");
+        Ok(())
+    }
+
+    #[test]
+    fn a_crash_reports_the_exit_status_and_stderr() -> Result<(), String> {
+        let reason = failure_of(
+            "import sys; sys.stdin.readline(); sys.stderr.write('boom'); sys.exit(3)",
+            1,
+            REPLY_TIMEOUT,
+        )?;
+        assert!(reason.contains("exit status: 3"), "{reason}");
+        assert!(reason.contains("stderr: boom"), "{reason}");
+        Ok(())
+    }
+
+    #[test]
+    fn unreadable_output_is_not_mistaken_for_silence() -> Result<(), String> {
+        let reason = failure_of(
+            "import sys, time; sys.stdout.buffer.write(bytes([255, 10])); \
+             sys.stdout.flush(); time.sleep(60)",
+            1,
+            REPLY_TIMEOUT,
+        )?;
+        assert!(reason.contains("cannot read from subject"), "{reason}");
+        Ok(())
+    }
 }

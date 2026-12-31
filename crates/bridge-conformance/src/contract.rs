@@ -87,13 +87,22 @@ pub fn load_cases(dir: &Path) -> Result<Vec<pb::TestCase>, String> {
 }
 
 fn validate(case: &pb::TestCase) -> Result<(), String> {
-    use pb::{Interface, request::Op, step::Action};
+    use pb::{Injection, Interface, request::Op, response::Result as Reply, step::Action};
 
     if case.name.is_empty() {
         return Err("has no name".into());
     }
     if case.interface() == Interface::Unspecified {
         return Err("has no interface".into());
+    }
+    // The raw numbers, because the typed accessor silently drops unknown ones.
+    if case.inject.iter().any(|&fault| {
+        matches!(
+            Injection::try_from(fault),
+            Err(_) | Ok(Injection::Unspecified)
+        )
+    }) {
+        return Err("injects an unknown fault".into());
     }
     let mut checks = 0;
     for (index, step) in case.steps.iter().enumerate() {
@@ -114,7 +123,31 @@ fn validate(case: &pb::TestCase) -> Result<(), String> {
                 if !fits {
                     return Err(format!("step {index} calls another interface's operation"));
                 }
-                checks += usize::from(step.expect.is_some());
+                if request.now_ms != 0 {
+                    return Err(format!(
+                        "step {index} sets now_ms, which the runner overwrites"
+                    ));
+                }
+                // An unknown mode would be dropped, leaving a skill in every mode.
+                if let Some(Op::SelectSkills(select)) = &request.op
+                    && select
+                        .skills
+                        .iter()
+                        .any(|s| s.modes().count() != s.modes.len())
+                {
+                    return Err(format!("step {index} has a skill with an unknown mode"));
+                }
+                if let Some(expect) = &step.expect {
+                    match &expect.result {
+                        None => return Err(format!("step {index} has an empty expect")),
+                        Some(Reply::SelectedSkills(selected)) if !selected.prompt.is_empty() => {
+                            return Err(format!(
+                                "step {index} expects prompt text, which is never compared"
+                            ));
+                        }
+                        Some(_) => checks += 1,
+                    }
+                }
             }
         }
     }
@@ -136,7 +169,7 @@ pub fn load_external_subjects(corpus: &Path) -> Result<Vec<pb::ExternalSubject>,
 /// Loads every performance profile under `corpus/perf`.
 ///
 /// # Errors
-/// On an unreadable or malformed file.
+/// On an unreadable or malformed file, or if there are no profiles.
 pub fn load_perf_profiles(corpus: &Path) -> Result<Vec<pb::PerfProfile>, String> {
     let mut files = Vec::new();
     textproto_files(&corpus.join("perf"), &mut files)?;
@@ -144,6 +177,12 @@ pub fn load_perf_profiles(corpus: &Path) -> Result<Vec<pb::PerfProfile>, String>
     let mut profiles = Vec::new();
     for file in files {
         profiles.extend(read::<pb::PerfSuite>("PerfSuite", &file)?.profiles);
+    }
+    if profiles.is_empty() {
+        return Err(format!(
+            "no performance profiles under {}",
+            corpus.display()
+        ));
     }
     Ok(profiles)
 }

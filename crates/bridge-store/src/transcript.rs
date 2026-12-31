@@ -5,8 +5,8 @@
 
 use bridge_core::{
     BridgeError, BridgeResult, Call, CallLine, HeardLine, LATE_LINE_SECS, MAX_CALL_LINE_CHARS,
-    MAX_UTTERANCE_ID_CHARS, ParticipantKind, SpeechCommand, SpeechReport, SpeechState,
-    now_rfc3339, now_utc, redact_secrets,
+    MAX_UTTERANCE_ID_CHARS, ParticipantKind, SpeechCommand, SpeechReport, SpeechState, now_rfc3339,
+    now_utc, redact_secrets,
 };
 use rusqlite::{Connection, OptionalExtension, Row, TransactionBehavior, params};
 use tokio::sync::broadcast;

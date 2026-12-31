@@ -47,9 +47,7 @@ async fn call_on(
     Path((id, agent_id)): Path<(String, String)>,
 ) -> ApiResult<Json<Call>> {
     person_in_call(&state, caller_ext, &id).await?;
-    Ok(Json(
-        state.store.call_on_agent(&id, agent_id.trim()).await?,
-    ))
+    Ok(Json(state.store.call_on_agent(&id, agent_id.trim()).await?))
 }
 
 /// `POST /api/calls/{id}/agents/{agent_id}/dismiss`

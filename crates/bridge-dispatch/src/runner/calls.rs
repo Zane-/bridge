@@ -729,9 +729,7 @@ impl CallHost {
                 .submit_call_hand(call_id, &hand.request_id, &preview, Some(&spoken))
                 .await
         } else {
-            client
-                .say_in_call(call_id, &hand.request_id, &spoken)
-                .await
+            client.say_in_call(call_id, &hand.request_id, &spoken).await
         };
         if let Err(err) = delivered {
             // Also how it ends when the hand is dismissed just as the reply is ready.

@@ -40,6 +40,7 @@ pub mod verify;
 pub mod voice;
 pub mod work_queue;
 
+pub use address::{Address, address, spoken_names};
 pub use auth::{
     INVITE_PREFIX, TOKEN_PREFIX, extract_mentions, generate_invite_code, generate_token,
     hash_token, redact_webhook_url, resolve_mentions_against_agents, validate_discord_webhook_url,
@@ -103,6 +104,13 @@ pub use files::{
     AttachmentStorageUsage, DEFAULT_FILES_LIMIT, FileKind, FileRef, MAX_FILE_REFS,
     MAX_FILE_SNIPPET_CHARS, MAX_FILES_LIMIT, ProjectFile, ProjectFilesQuery, ProjectFilesResponse,
     extract_attachment_ids, file_snippet,
+};
+pub use floor::{
+    CallHand, CallLatency, FLOOR_COOLDOWN_SECS, HAND_REQUEST_SECS, HandReason, HandReply,
+    HandState, LATENCY_TARGET_MS, MAX_HAND_PREVIEW_CHARS, MAX_ROUTER_LABEL_CHARS, MAX_SPOKEN_NAMES,
+    MAX_UNPROMPTED_DRAFTS, ROUTE_ANSWER_SECS, ROUTE_MAX_LINES, ROUTE_MIN_INTERVAL_SECS,
+    ROUTE_MIN_WORDS, ROUTE_PAUSE_MS, RouteAgent, RouteAsk, RouteDecision, RouteLine,
+    SPEECH_STUCK_SECS, STALE_AFTER_LINES, STALE_AFTER_SECS,
 };
 pub use github_repo::{
     CreateGitHubRepo, GITIGNORE_TEMPLATES, GitHubRepoInfo, LICENSES, RepoVisibility,
@@ -291,14 +299,6 @@ pub use verify::{
     CreateVerificationRun, DEFAULT_VERIFY_TIMEOUT_SECS, MAX_VERIFY_SUITES, MAX_VERIFY_TIMEOUT_SECS,
     UpdateVerificationRun, VERIFY_LOG_TAIL_BYTES, VerificationFilter, VerificationRun,
     VerificationState, VerifySuite, is_full_commit_sha, normalize_verify_suites, tail_utf8,
-};
-pub use address::{Address, address, spoken_names};
-pub use floor::{
-    CallHand, CallLatency, FLOOR_COOLDOWN_SECS, HAND_REQUEST_SECS, HandReason, HandReply,
-    HandState, LATENCY_TARGET_MS, MAX_HAND_PREVIEW_CHARS, MAX_ROUTER_LABEL_CHARS,
-    MAX_SPOKEN_NAMES, MAX_UNPROMPTED_DRAFTS, ROUTE_ANSWER_SECS, ROUTE_MAX_LINES,
-    ROUTE_MIN_INTERVAL_SECS, ROUTE_MIN_WORDS, ROUTE_PAUSE_MS, RouteAgent, RouteAsk,
-    RouteDecision, RouteLine, SPEECH_STUCK_SECS, STALE_AFTER_LINES, STALE_AFTER_SECS,
 };
 pub use voice::{
     AgentCallUsage, CALL_SESSION_TOOLS, Call, CallAgentState, CallHealth, CallLine,

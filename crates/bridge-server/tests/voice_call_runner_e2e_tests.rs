@@ -1029,7 +1029,10 @@ done
     };
     assert!(!dir.join("turns.jsonl").exists(), "no turn before the pick");
 
-    let path = format!("/api/voice/worker/calls/{}/routes/{}", call.id, ask.route_id);
+    let path = format!(
+        "/api/voice/worker/calls/{}/routes/{}",
+        call.id, ask.route_id
+    );
     let answer = json!({
         "wake": ["builder-mac"],
         "usage": { "input_tokens": 40, "output_tokens": 5 },
@@ -1040,7 +1043,10 @@ done
     let hand = wait_for_hand(&call, |hand| hand["state"] == "raised").await?;
     assert_eq!(hand["preview"], "About the nightly release");
     assert_eq!(hand["ready"], true);
-    assert!(speech.try_recv().is_err(), "it spoke without being called on");
+    assert!(
+        speech.try_recv().is_err(),
+        "it spoke without being called on"
+    );
 
     let call_on = format!("/api/calls/{}/agents/builder-mac/call-on", call.id);
     let (status, body) = send(

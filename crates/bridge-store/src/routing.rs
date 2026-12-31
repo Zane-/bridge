@@ -115,7 +115,11 @@ fn window(conn: &Connection, call_id: &str, latest: i64) -> BridgeResult<Vec<Rou
         .map_err(|err| map_sqlite_err("prepare router lines", &err))?;
     let mut lines: Vec<RouteLine> = stmt
         .query_map(
-            params![call_id, latest, i64::try_from(ROUTE_MAX_LINES).unwrap_or(40)],
+            params![
+                call_id,
+                latest,
+                i64::try_from(ROUTE_MAX_LINES).unwrap_or(40)
+            ],
             |row| {
                 let kind: String = row.get(1)?;
                 Ok(RouteLine {
@@ -210,7 +214,11 @@ pub(crate) fn ask(
             .collect(),
         agents,
     };
-    let offered: Vec<&str> = question.agents.iter().map(|a| a.agent_id.as_str()).collect();
+    let offered: Vec<&str> = question
+        .agents
+        .iter()
+        .map(|a| a.agent_id.as_str())
+        .collect();
     tx.execute(
         "UPDATE call_routing SET routed_seq = ?2, asked_at = ?3, route_id = ?4, offered = ?5 \
          WHERE call_id = ?1",

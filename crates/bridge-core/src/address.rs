@@ -76,11 +76,63 @@ const QUESTION_OPENERS: &[&str] = &["is", "does", "has", "was", "can", "should",
 
 /// Words a call-on may be made of. Anything else puts something new to the agent.
 const CALL_ON_WORDS: &[&str] = &[
-    "go", "ahead", "what", "do", "you", "think", "your", "turn", "yes", "yeah", "okay", "ok",
-    "sure", "please", "so", "and", "now", "thoughts", "any", "had", "have", "something", "to",
-    "say", "add", "let", "lets", "s", "us", "hear", "it", "from", "well", "alright", "right", "hey",
-    "hi", "um", "uh", "tell", "me", "on", "call", "calling", "over", "up", "the", "floor", "is",
-    "yours", "got", "with", "hand", "raised", "about", "that", "this",
+    "go",
+    "ahead",
+    "what",
+    "do",
+    "you",
+    "think",
+    "your",
+    "turn",
+    "yes",
+    "yeah",
+    "okay",
+    "ok",
+    "sure",
+    "please",
+    "so",
+    "and",
+    "now",
+    "thoughts",
+    "any",
+    "had",
+    "have",
+    "something",
+    "to",
+    "say",
+    "add",
+    "let",
+    "lets",
+    "s",
+    "us",
+    "hear",
+    "it",
+    "from",
+    "well",
+    "alright",
+    "right",
+    "hey",
+    "hi",
+    "um",
+    "uh",
+    "tell",
+    "me",
+    "on",
+    "call",
+    "calling",
+    "over",
+    "up",
+    "the",
+    "floor",
+    "is",
+    "yours",
+    "got",
+    "with",
+    "hand",
+    "raised",
+    "about",
+    "that",
+    "this",
 ];
 
 /// Words that make up thanks or praise, which asks for nothing.
@@ -96,8 +148,22 @@ const THANKS_MARKERS: &[&str] = &[
 
 /// Words a request to stay quiet may be made of.
 const STOP_WORDS: &[&str] = &[
-    "stop", "never", "mind", "nevermind", "cancel", "not", "now", "hold", "on", "thanks", "wait",
-    "please", "ok", "okay", "talking", "it",
+    "stop",
+    "never",
+    "mind",
+    "nevermind",
+    "cancel",
+    "not",
+    "now",
+    "hold",
+    "on",
+    "thanks",
+    "wait",
+    "please",
+    "ok",
+    "okay",
+    "talking",
+    "it",
 ];
 
 /// A trailing name after one of these is the object of the sentence.
@@ -289,8 +355,8 @@ fn in_sentence(
             .map(|t| t.word.as_str())
             .collect::<Vec<_>>()
             .join(" ");
-        let called = CALLS.contains(&without_fillers.as_str())
-            || CALLS.contains(&before_text.as_str());
+        let called =
+            CALLS.contains(&without_fillers.as_str()) || CALLS.contains(&before_text.as_str());
         let trailing = after.iter().all(|t| t.word == "please");
         let how = if called {
             classify(&after.iter().collect::<Vec<_>>())

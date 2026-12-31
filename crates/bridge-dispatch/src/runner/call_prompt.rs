@@ -120,8 +120,8 @@ impl Heard {
         }
         prompt.push_str("Said in the call since your last turn:\n");
         for line in &self.lines {
-            let own = line.kind == ParticipantKind::Agent
-                && line.speaker.eq_ignore_ascii_case(agent_id);
+            let own =
+                line.kind == ParticipantKind::Agent && line.speaker.eq_ignore_ascii_case(agent_id);
             // The session remembers its own replies; it needs telling only when one was cut off.
             if own && has_history && !line.interrupted {
                 continue;

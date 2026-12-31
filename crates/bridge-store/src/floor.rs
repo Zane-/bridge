@@ -217,8 +217,13 @@ pub(crate) fn latency(conn: &Connection, call_id: &str) -> BridgeResult<Option<C
         prepared_starts: i64::try_from(measured.len()).unwrap_or(i64::MAX),
         last_ms,
         max_ms: measured.iter().copied().max().unwrap_or(0),
-        over_target: i64::try_from(measured.iter().filter(|&&ms| ms > LATENCY_TARGET_MS).count())
-            .unwrap_or(i64::MAX),
+        over_target: i64::try_from(
+            measured
+                .iter()
+                .filter(|&&ms| ms > LATENCY_TARGET_MS)
+                .count(),
+        )
+        .unwrap_or(i64::MAX),
     }))
 }
 
@@ -253,7 +258,11 @@ pub(crate) fn has_replies_left(agent: &CallParticipant) -> bool {
 }
 
 /// What people call an agent: from its handle, its registration and what its runner said.
-pub(crate) fn names_of(conn: &Connection, call_id: &str, agent_id: &str) -> BridgeResult<Vec<String>> {
+pub(crate) fn names_of(
+    conn: &Connection,
+    call_id: &str,
+    agent_id: &str,
+) -> BridgeResult<Vec<String>> {
     let registered: Option<String> = conn
         .query_row(
             "SELECT display_name FROM agents WHERE agent_id = ?1 COLLATE NOCASE",
@@ -339,7 +348,13 @@ fn request(
 
 /// Asks the router's pick for a draft.
 pub(crate) fn request_draft(conn: &Connection, call_id: &str, agent_id: &str) -> BridgeResult<()> {
-    request(conn, call_id, agent_id, HandState::Drafting, HandReason::Router)
+    request(
+        conn,
+        call_id,
+        agent_id,
+        HandState::Drafting,
+        HandReason::Router,
+    )
 }
 
 /// Calls on an agent without putting anything new to it: a fresh draft is what it will say.
@@ -382,9 +397,7 @@ pub(crate) fn release(conn: &Connection, call: &Call) -> BridgeResult<Option<Spe
         return Ok(None);
     };
     let speech = Speech {
-        speech_id: next
-            .speech_id
-            .unwrap_or_else(|| Uuid::new_v4().to_string()),
+        speech_id: next.speech_id.unwrap_or_else(|| Uuid::new_v4().to_string()),
         call_id: call.id.clone(),
         project_slug: call.project_slug.clone(),
         agent_id: next.agent_id.clone(),
@@ -590,7 +603,11 @@ pub(crate) fn submit(
     agent_id: &str,
     reply: &HandReply,
 ) -> BridgeResult<(Call, bool)> {
-    let text = reply.text.as_deref().map(str::trim).filter(|t| !t.is_empty());
+    let text = reply
+        .text
+        .as_deref()
+        .map(str::trim)
+        .filter(|t| !t.is_empty());
     if text.is_some_and(|t| t.chars().count() > MAX_CALL_LINE_CHARS) {
         return Err(BridgeError::InvalidInput(format!(
             "text exceeds {MAX_CALL_LINE_CHARS} characters"
@@ -608,7 +625,13 @@ pub(crate) fn submit(
         let Some(text) = text else {
             // Called on while it was deciding whether to speak: now it is asked outright.
             if waiting.state == HandState::Called && waiting.wants == WANTS_DRAFT {
-                request(tx, &call.id, &agent.handle, HandState::Called, waiting.reason)?;
+                request(
+                    tx,
+                    &call.id,
+                    &agent.handle,
+                    HandState::Called,
+                    waiting.reason,
+                )?;
             } else {
                 drop_hand(tx, &call.id, &agent.handle)?;
             }
@@ -670,9 +693,7 @@ pub(crate) fn heard(conn: &Connection, call: &Call, text: &str) -> BridgeResult<
         let how = address(text, own, &everyone);
         addressed |= how.is_some();
         changed |= match how {
-            Some(Address::CallOn) => {
-                call_on_agent(conn, &call.id, agent, HandReason::Addressed)?
-            }
+            Some(Address::CallOn) => call_on_agent(conn, &call.id, agent, HandReason::Addressed)?,
             Some(Address::Question) if has_replies_left(agent) => {
                 request(
                     conn,
@@ -780,9 +801,8 @@ pub(crate) fn reported(
             conn,
             &call.id,
             &Hand {
-                preview: preview.or_else(|| {
-                    Some(text.chars().take(MAX_HAND_PREVIEW_CHARS).collect())
-                }),
+                preview: preview
+                    .or_else(|| Some(text.chars().take(MAX_HAND_PREVIEW_CHARS).collect())),
                 agent_id: agent,
                 state: HandState::Raised,
                 reason: HandReason::CalledOn,

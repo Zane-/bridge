@@ -325,6 +325,16 @@ fn ensure_usage_row(conn: &Connection, call_id: &str) -> BridgeResult<()> {
     Ok(())
 }
 
+fn require_within_late_window(since: &str, err: BridgeError) -> BridgeResult<()> {
+    let ts: jiff::Timestamp = since.parse().map_err(|parse_err| {
+        BridgeError::Storage(format!("stored call time '{since}': {parse_err}"))
+    })?;
+    if now_utc().duration_since(ts).as_secs() > LATE_LINE_SECS {
+        return Err(err);
+    }
+    Ok(())
+}
+
 /// Adds STT, TTS, or router usage reported by the voice worker. Late usage reports are accepted
 /// briefly after a call ends so trailing vendor usage isn't lost.
 pub(crate) fn record_worker_usage(
@@ -352,12 +362,10 @@ pub(crate) fn record_worker_usage(
         .map_err(|err| map_sqlite_err("begin worker usage", &err))?;
     let call = require_call(&tx, call_id)?;
     if let Some(ended_at) = call.ended_at.as_deref() {
-        let ended: jiff::Timestamp = ended_at
-            .parse()
-            .map_err(|err| BridgeError::Storage(format!("stored call time '{ended_at}': {err}")))?;
-        if now_utc().duration_since(ended).as_secs() > LATE_LINE_SECS {
-            return Err(BridgeError::Conflict("this call has ended".to_string()));
-        }
+        require_within_late_window(
+            ended_at,
+            BridgeError::Conflict("this call has ended".to_string()),
+        )?;
     }
     let (audio_ms, chars, in_tok, out_tok, stt_cost, tts_cost, router_cost) = match usage.kind {
         WorkerUsageKind::Stt => (usage.audio_ms, 0, 0, 0, usage.cost_usd.0, 0, 0),
@@ -423,16 +431,21 @@ pub(crate) fn record_agent_usage(
     let tx = conn
         .transaction_with_behavior(TransactionBehavior::Immediate)
         .map_err(|err| map_sqlite_err("begin agent usage", &err))?;
-    let call = require_active_call(&tx, call_id)?;
+    let call = require_call(&tx, call_id)?;
+    if let Some(ended_at) = call.ended_at.as_deref() {
+        require_within_late_window(
+            ended_at,
+            BridgeError::Conflict("this call has ended".to_string()),
+        )?;
+    }
     let participant = call
         .participants
         .iter()
-        .find(|p| {
-            p.kind == ParticipantKind::Agent
-                && p.left_at.is_none()
-                && p.handle.eq_ignore_ascii_case(agent_id)
-        })
+        .find(|p| p.kind == ParticipantKind::Agent && p.handle.eq_ignore_ascii_case(agent_id))
         .ok_or(BridgeError::Forbidden)?;
+    if let Some(left_at) = participant.left_at.as_deref() {
+        require_within_late_window(left_at, BridgeError::Forbidden)?;
+    }
     let handle = participant.handle.clone();
     let prev_replies = participant.replies_used.unwrap_or(0);
     let prev_budget = participant.reply_budget;
@@ -552,4 +565,61 @@ pub(crate) fn set_agent_state(
     tx.commit()
         .map_err(|err| map_sqlite_err("commit call agent state", &err))?;
     Ok((call, true))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::schema::init_schema;
+
+    #[test]
+    fn late_agent_usage_is_accepted_within_grace_period_and_rejected_after() -> BridgeResult<()> {
+        let mut conn = Connection::open_in_memory()
+            .map_err(|err| map_sqlite_err("open in-memory db", &err))?;
+        init_schema(&conn)?;
+        conn.execute(
+            "INSERT INTO projects (id, slug, name, created_at) \
+             VALUES ('p1', 'alpha', 'Alpha', '2026-01-01T00:00:00Z')",
+            [],
+        )
+        .map_err(|err| map_sqlite_err("insert project", &err))?;
+        let (call, _) = start_call(&mut conn, "alpha", "test", "owner")?;
+        let call = join_call(&mut conn, &call.id, "builder-mac", ParticipantKind::Agent)?;
+        let _ = leave_call(&mut conn, &call.id, "builder-mac", ParticipantKind::Agent)?;
+        let _ = end_call(&mut conn, &call.id, "owner")?;
+
+        // Immediately after leave/end: accepted within LATE_LINE_SECS.
+        let usage = AgentCallUsage {
+            session_id: "s1".to_string(),
+            session_cost_usd: Some(UsdCost::from_usd(0.02)),
+            replies_used: 1,
+            reply_budget: 40,
+        };
+        let (updated, changed) = record_agent_usage(&mut conn, &call.id, "builder-mac", &usage)?;
+        assert!(changed);
+        assert_eq!(
+            updated.usage.as_ref().map(|u| u.agent_cost_usd.0),
+            Some(20_000)
+        );
+
+        // Backdate left_at beyond LATE_LINE_SECS while keeping ended_at fresh: Forbidden.
+        let old = (now_utc() - jiff::SignedDuration::from_secs(LATE_LINE_SECS + 5)).to_string();
+        conn.execute(
+            "UPDATE call_participants SET left_at = ?2 WHERE call_id = ?1 AND agent_id = 'builder-mac'",
+            params![call.id, old],
+        )
+        .map_err(|err| map_sqlite_err("backdate left_at", &err))?;
+        let err = record_agent_usage(&mut conn, &call.id, "builder-mac", &usage);
+        assert!(matches!(err, Err(BridgeError::Forbidden)), "{err:?}");
+
+        // Backdate ended_at beyond LATE_LINE_SECS: Conflict.
+        conn.execute(
+            "UPDATE calls SET ended_at = ?2 WHERE id = ?1",
+            params![call.id, old],
+        )
+        .map_err(|err| map_sqlite_err("backdate ended_at", &err))?;
+        let err = record_agent_usage(&mut conn, &call.id, "builder-mac", &usage);
+        assert!(matches!(err, Err(BridgeError::Conflict(_))), "{err:?}");
+        Ok(())
+    }
 }

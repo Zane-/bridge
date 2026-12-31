@@ -710,6 +710,28 @@ async fn worker_and_agent_usage_record_cost_without_double_counting_resumes() ->
         .0,
         StatusCode::CONFLICT
     );
+    // Late usage reports remain accepted briefly after the agent leaves and the call ends.
+    let remove = format!("/api/calls/{}/agents/builder-mac", call.id);
+    let (status, body) = send(
+        &call.server,
+        Method::DELETE,
+        &remove,
+        &call.person,
+        json!({}),
+    )
+    .await?;
+    ensure!(status == StatusCode::OK, "{status}: {body}");
+    let end = format!("/api/calls/{}/end", call.id);
+    let (status, body) = send(&call.server, Method::POST, &end, &call.person, json!({})).await?;
+    ensure!(status == StatusCode::OK, "{status}: {body}");
+    let late = json!({ "session_id": "s2", "session_cost_usd": 0.025, "replies_used": 3, "reply_budget": 3 });
+    let (status, body) = send(&call.server, Method::POST, &agent_usage, &call.agent, late).await?;
+    ensure!(status == StatusCode::OK, "{status}: {body}");
+    let final_total = body["usage"]["total_cost_usd"].as_f64().unwrap_or(0.0);
+    assert!(
+        (final_total - 0.0885).abs() < 1e-6,
+        "unexpected final total: {final_total}"
+    );
     Ok(())
 }
 
@@ -927,6 +949,158 @@ done
             "Antigravity is ready.".to_string()
         )
     );
+
+    stop.send(true)?;
+    timeout(WAIT, running).await???;
+    std::fs::remove_dir_all(&dir)?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn failing_proposal_feedback_backs_off_and_stops_retrying() -> Result<()> {
+    const SCRIPT: &str = r#"#!/bin/sh
+printf '%s\n' '{"type":"system","subtype":"init","tools":["Read","Grep","Glob"]}'
+while IFS= read -r line; do
+  printf '%s\n' "$line" >> turns.jsonl
+  count=$(wc -l < turns.jsonl | tr -d ' ')
+  if [ "$count" -eq 1 ]; then
+    printf '%s\n' '{"type":"result","is_error":false,"total_cost_usd":0.01,"result":"Proposed it.<bridge-proposal>{\"action\":\"propose\",\"kind\":\"task\",\"title\":\"Cap retries\",\"description\":\"Initial\"}</bridge-proposal>"}'
+  else
+    printf '%s\n' '{"type":"result","subtype":"error","is_error":true,"result":"boom"}'
+    exit 1
+  fi
+done
+"#;
+    let call = call_with_an_agent().await?;
+    let dir = std::env::temp_dir().join(format!("bridge-call-retry-{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir_all(&dir)?;
+    let mut speech = call.server.store.subscribe_speech();
+    let runner = call.dispatcher_with(&dir, "claude", SCRIPT)?;
+    let (stop, stopped) = watch::channel(false);
+    let running = tokio::spawn(async move {
+        runner
+            .run_until_shutdown(RunOptions::default(), stopped)
+            .await
+    });
+    call.hear("u1", "Builder, propose a retry fix.").await?;
+    spoken(&mut speech).await?;
+    let proposals_path = format!("/api/calls/{}/proposals", call.id);
+    let (_, proposals) = send(
+        &call.server,
+        Method::GET,
+        &proposals_path,
+        &call.person,
+        json!({}),
+    )
+    .await?;
+    let pid = proposals[0]["id"].as_str().context("no proposal id")?;
+    let fb_path = format!("{proposals_path}/{pid}/feedback");
+    let fb = json!({ "version": 1, "feedback": "Tighten the wording" });
+    let (status, body) = send(&call.server, Method::POST, &fb_path, &call.person, fb).await?;
+    ensure!(status == StatusCode::OK, "{status}: {body}");
+
+    // 1 initial proposal turn + MAX_FAILURES (2) failed feedback turns.
+    timeout(WAIT, async {
+        loop {
+            let count =
+                std::fs::read_to_string(dir.join("turns.jsonl")).map_or(0, |s| s.lines().count());
+            if count >= 3 {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+    })
+    .await?;
+    tokio::time::sleep(Duration::from_secs(3)).await;
+    let final_count = std::fs::read_to_string(dir.join("turns.jsonl"))?
+        .lines()
+        .count();
+    assert_eq!(final_count, 3, "feedback loop should stop after 2 failures");
+
+    stop.send(true)?;
+    timeout(WAIT, running).await???;
+    std::fs::remove_dir_all(&dir)?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn the_last_reply_in_the_budget_is_spoken_and_survives_restart() -> Result<()> {
+    let call = call_with_an_agent().await?;
+    let usage_path = format!("/api/calls/{}/usage", call.id);
+    let cap = json!({ "session_id": "init", "replies_used": 0, "reply_budget": 1 });
+    let (status, body) = send(&call.server, Method::POST, &usage_path, &call.agent, cap).await?;
+    ensure!(status == StatusCode::OK, "{status}: {body}");
+
+    let dir = std::env::temp_dir().join(format!("bridge-call-budget-{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir_all(&dir)?;
+    let mut speech = call.server.store.subscribe_speech();
+    let runner = call.dispatcher(&dir)?;
+    let (stop, stopped) = watch::channel(false);
+    let running = tokio::spawn(async move {
+        runner
+            .run_until_shutdown(RunOptions::default(), stopped)
+            .await
+    });
+
+    call.hear("u1", "Builder, give me one reply.").await?;
+    assert_eq!(
+        spoken(&mut speech).await?,
+        ("builder-mac".to_string(), "The build is green.".to_string())
+    );
+    wait_for_agent_state(&call, "turn_budget").await?;
+    assert_eq!(agent_entry(&call).await?["replies_used"], 1);
+    stop.send(true)?;
+    timeout(WAIT, running).await???;
+
+    // A restarted dispatcher sees replies_used == reply_budget and takes no extra turn.
+    let dir2 = std::env::temp_dir().join(format!("bridge-call-budget-r2-{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir_all(&dir2)?;
+    let runner2 = call.dispatcher(&dir2)?;
+    let (stop2, stopped2) = watch::channel(false);
+    let running2 = tokio::spawn(async move {
+        runner2
+            .run_until_shutdown(RunOptions::default(), stopped2)
+            .await
+    });
+    call.hear("u2", "Builder, one more after restart?").await?;
+    assert!(
+        timeout(Duration::from_secs(3), speech.recv())
+            .await
+            .is_err(),
+        "restarted dispatcher spoke past budget"
+    );
+    assert!(
+        !dir2.join("turns.jsonl").exists(),
+        "restarted dispatcher should not start a turn once budget is spent"
+    );
+    assert_eq!(agent_entry(&call).await?["state"], "turn_budget");
+
+    stop2.send(true)?;
+    timeout(WAIT, running2).await???;
+    std::fs::remove_dir_all(&dir)?;
+    std::fs::remove_dir_all(&dir2)?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn pause_and_resume_update_agent_state_without_naming() -> Result<()> {
+    let call = call_with_an_agent().await?;
+    let dir = std::env::temp_dir().join(format!("bridge-call-state-{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir_all(&dir)?;
+    let runner = call.dispatcher(&dir)?;
+    let (stop, stopped) = watch::channel(false);
+    let running = tokio::spawn(async move {
+        runner
+            .run_until_shutdown(RunOptions::default(), stopped)
+            .await
+    });
+
+    wait_for_agent_state(&call, "active").await?;
+    call.pause(true).await?;
+    wait_for_agent_state(&call, "paused").await?;
+    call.pause(false).await?;
+    wait_for_agent_state(&call, "active").await?;
+    assert!(!dir.join("turns.jsonl").exists());
 
     stop.send(true)?;
     timeout(WAIT, running).await???;

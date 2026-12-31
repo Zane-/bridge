@@ -178,6 +178,14 @@ fn strip_fenced_code_blocks(text: &str) -> (String, bool) {
         if let Some(ch @ ('`' | '~')) = marker {
             let count = trimmed.chars().take_while(|c| *c == ch).count();
             if count >= 3 {
+                let info = &trimmed[count * ch.len_utf8()..];
+                // Per CommonMark, a backtick fence's info string cannot contain backticks;
+                // otherwise it is an inline code span like ```cargo test```.
+                if ch == '`' && info.contains('`') {
+                    out.push_str(line);
+                    out.push('\n');
+                    continue;
+                }
                 fence = Some((ch, count));
                 had_block = true;
                 out.push('\n');
@@ -507,5 +515,19 @@ Check https://example.com/logs for details.";
         assert_eq!(sanitize_for_speech(text), text);
         let many = "One. Two. Three. Four. Five. Six.";
         assert_eq!(sanitize_for_speech(many), "One. Two. Three. Four.");
+    }
+
+    #[test]
+    fn inline_triple_backtick_span_does_not_swallow_following_text() {
+        let raw = "Run ```cargo test``` to verify. Everything after it stays.";
+        assert_eq!(
+            sanitize_for_speech(raw),
+            "Run cargo test to verify. Everything after it stays."
+        );
+        let starts_line = "```cargo test```\nSecond sentence survives.";
+        assert_eq!(
+            sanitize_for_speech(starts_line),
+            "cargo test Second sentence survives."
+        );
     }
 }

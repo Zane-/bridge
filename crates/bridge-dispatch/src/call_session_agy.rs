@@ -17,7 +17,7 @@ use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
-use bridge_core::{CALL_SESSION_TOOLS, now_utc, redact_known_credentials};
+use bridge_core::{CALL_SESSION_TOOLS, redact_known_credentials};
 use serde_json::{Value, json};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader, Lines};
 use tokio::process::{Child, ChildStdin, ChildStdout};
@@ -27,8 +27,8 @@ use uuid::Uuid;
 
 use crate::call_session::{CallReply, CallSessionConfig};
 use crate::driver::{
-    CommandSpec, DriverError, build_spawn_command, read_bounded, refused_by_limit,
-    terminate_process_group, wait_for_cancel,
+    CommandSpec, DriverError, build_spawn_command, read_bounded, terminate_process_group,
+    wait_for_cancel,
 };
 
 /// Custom agent name written under `<temp_ws>/.agents/agents/bridge-call/agent.md`.
@@ -269,6 +269,12 @@ impl AgyCallSession {
                 "a call session takes only a call credential".to_string(),
             ));
         }
+        if let Some(model) = config.model.as_deref().filter(|m| !m.trim().is_empty()) {
+            tracing::warn!(
+                model = model.trim(),
+                "ignoring configured model for agy acp call session until session/set_model is supported"
+            );
+        }
         let temp_root = TempDirGuard::create("bridge-agy-call")?;
         let (gem_dir, ws) = prepare_isolated_dirs(temp_root.path())?;
         let spec = command_spec(&config.binary, &gem_dir, &ws);
@@ -426,11 +432,9 @@ impl AgyCallSession {
                 && (msg.get("result").is_some() || msg.get("error").is_some())
             {
                 if let Some(err) = msg.get("error") {
-                    let rendered = err.to_string();
-                    if let Some(limit) = refused_by_limit(&rendered, now_utc()) {
-                        return Err(DriverError::UsageLimited(limit));
-                    }
-                    return Err(DriverError::TurnFailed(excerpt(&rendered)));
+                    // Quota errors from `agy acp` haven't been captured yet, so don't run
+                    // Claude's `refused_by_limit` parser against JSON-RPC errors here.
+                    return Err(DriverError::TurnFailed(excerpt(&err.to_string())));
                 }
                 return Ok(msg);
             }
@@ -489,11 +493,9 @@ impl AgyCallSession {
                 && (msg.get("result").is_some() || msg.get("error").is_some())
             {
                 if let Some(err) = msg.get("error") {
-                    let rendered = err.to_string();
-                    if let Some(limit) = refused_by_limit(&rendered, now_utc()) {
-                        return Err(DriverError::UsageLimited(limit));
-                    }
-                    return Err(DriverError::TurnFailed(excerpt(&rendered)));
+                    // Quota errors from `agy acp` haven't been captured yet, so don't run
+                    // Claude's `refused_by_limit` parser against JSON-RPC errors here.
+                    return Err(DriverError::TurnFailed(excerpt(&err.to_string())));
                 }
                 let stop_reason = msg["result"]["stopReason"].as_str();
                 let was_cancelled = interrupted || stop_reason == Some("cancelled");

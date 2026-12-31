@@ -101,7 +101,7 @@ members' runners.
 | `DELETE /api/calls/{id}/agents/{agent_id}` | the hub owner, signed in as a person | the call |
 | `POST /api/calls/{id}/session` | an invited agent's runner, with that agent's token | `{ call_id, project_slug, token }` |
 | `POST /api/calls/{id}/speech` `{text}` | an invited agent's runner, with that agent's token | `202` and the speech sent to the worker (`409` when its reply budget is spent) |
-| `POST /api/calls/{id}/usage` `{session_id, session_cost_usd?, replies_used, reply_budget}` | an invited agent's runner, with that agent's token | the call (dedupes running session cost per CLI session) |
+| `POST /api/calls/{id}/usage` `{session_id, session_cost_usd?, replies_used, reply_budget}` | an invited agent's runner, with that agent's token | the call (dedupes running session cost per CLI session; accepts late reports for 30 s after the call ends or the agent leaves) |
 | `POST /api/calls/{id}/agent-state` `{state, detail?}` | an invited agent's runner, with that agent's token | the call (`active`, `paused`, `usage_limit`, `daily_cap`, `turn_budget`) |
 
 Members can't use these, so remote members' runners can't join calls yet.
@@ -127,10 +127,14 @@ call ends (`claude` `stream-json` for Claude; `agy acp --gemini-dir <tmp>
   raw commit SHAs, and caps the reply to 4 spoken sentences.
 - A call session takes none of the agent's concurrency slots. The dispatch pause switch, usage
   limits and the daily turn cap still hold answers while keeping the call and transcript running
-  and updating the participant's `state` (`paused`, `usage_limit`, `daily_cap`, `turn_budget`).
-  Each agent answers at most 40 times per stay in a call (enforced by both runner and hub), after
-  which its session ends. Call turns aren't recorded as runs, so they don't count towards the daily
-  cap.
+  and updating the participant's `state` (`active`, `paused`, `usage_limit`, `daily_cap`,
+  `turn_budget`) on a periodic check even when nobody names the agent. Each agent answers at most
+  40 times per stay in a call (enforced by both runner and hub, and carried across dispatcher
+  restarts), after which its session ends. Call turns aren't recorded as runs, so they don't count
+  towards the daily cap.
+- Antigravity call sessions currently ignore a configured `model` (logged once at startup) until
+  ACP `session/set_model` is supported, and don't auto-detect ACP quota errors yet (no real `agy
+  acp` quota error payload has been captured).
 
 The automated tests use a stand-in for `claude`. To check the session against the real CLI, run
 this signed in to it; it costs a little:
@@ -311,5 +315,6 @@ call ends):
 Accumulated STT audio, TTS characters, router tokens, agent turns, and all four USD cost buckets
 (plus `total_cost_usd`) are stored on the call and returned as `call.usage` on `GET /api/calls/{id}`
 and `call_updated` events. Agent turn costs are reported by the dispatcher via
-`POST /api/calls/{id}/usage` and deduplicated per CLI `session_id` so resumed turns never
-double-count.
+`POST /api/calls/{id}/usage` (accepting late reports up to 30 seconds after a call ends or the
+agent leaves; a turn cut off mid-flight when a call ends is dropped and isn't counted) and
+deduplicated per CLI `session_id` so resumed turns never double-count.

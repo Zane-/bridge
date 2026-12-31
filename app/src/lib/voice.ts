@@ -546,6 +546,99 @@ export function isTypingOrInteractivePttTarget(
 }
 
 /**
+ * Picks which call the persistent Call Bar should control:
+ * prefers the call with active/connecting audio even after switching projects or viewing another call.
+ */
+export function resolveCallBarCall(input: {
+  audioCallId: string | null;
+  audioConnected: boolean;
+  audioConnecting: boolean;
+  callsById: Readonly<Record<string, Call>>;
+  activeCall: Call | null;
+}): Call | null {
+  if (input.audioCallId && (input.audioConnected || input.audioConnecting)) {
+    const audioCall = input.callsById[input.audioCallId];
+    if (audioCall) return audioCall;
+  }
+  return input.activeCall;
+}
+
+/**
+ * Returns true when the persistent Call Bar should be shown on web.
+ * Hides only on the route for `barCall` itself so controls stay visible on other `/call/*` routes.
+ */
+export function shouldShowCallBar(input: {
+  isWeb: boolean;
+  voiceEnabled: boolean;
+  barCall: Pick<Call, 'id'> | null;
+  pathname: string;
+}): boolean {
+  if (!input.isWeb || !input.voiceEnabled || !input.barCall) return false;
+  const cleanPath = input.pathname.split('?')[0].split('#')[0].replace(/\/+$/, '');
+  const encodedRoute = `/call/${encodeURIComponent(input.barCall.id)}`;
+  const rawRoute = `/call/${input.barCall.id}`;
+  return cleanPath !== encodedRoute && cleanPath !== rawRoute;
+}
+
+export interface AudioAttemptState {
+  seq: number;
+  callId: string | null;
+}
+
+/** Allocates a fresh audio-join attempt before awaiting `POST /api/calls/{id}/join`. */
+export function beginAudioAttempt(
+  state: AudioAttemptState,
+  callId: string,
+): { state: AudioAttemptState; attempt: number } {
+  const attempt = state.seq + 1;
+  return {
+    state: { seq: attempt, callId },
+    attempt,
+  };
+}
+
+/** Invalidates the active/pending audio-join attempt (all calls, or only `onlyCallId`). */
+export function cancelAudioAttempt(
+  state: AudioAttemptState,
+  onlyCallId?: string,
+): { state: AudioAttemptState; cancelled: boolean } {
+  if (onlyCallId !== undefined && state.callId !== onlyCallId) {
+    return { state, cancelled: false };
+  }
+  return {
+    state: { seq: state.seq + 1, callId: null },
+    cancelled: true,
+  };
+}
+
+/** Returns true only when `attempt` for `callId` has not been superseded or cancelled. */
+export function isAudioAttemptCurrent(
+  state: AudioAttemptState,
+  attempt: number,
+  callId: string,
+): boolean {
+  return state.seq === attempt && state.callId === callId;
+}
+
+/** Detects whether a web press event came from a pointer/touch rather than keyboard activation. */
+export function isPointerPressEvent(
+  sawPointerDown: boolean,
+  nativeEvent: { detail?: unknown; type?: unknown } | null | undefined,
+): boolean {
+  if (sawPointerDown) return true;
+  if (!nativeEvent) return false;
+  if (typeof nativeEvent.detail === 'number' && nativeEvent.detail > 0) return true;
+  if (typeof nativeEvent.type === 'string') {
+    return (
+      nativeEvent.type.startsWith('mouse') ||
+      nativeEvent.type.startsWith('pointer') ||
+      nativeEvent.type.startsWith('touch')
+    );
+  }
+  return false;
+}
+
+/**
  * Builds truthful disclosure wording grounded only in what the app knows from `call` state.
  */
 export function getDisclosureSummary(

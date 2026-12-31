@@ -5,6 +5,8 @@ import test from 'node:test';
 import {
   CAPTION_STALE_MS,
   DEFAULT_AUDIO_CAPTURE_OPTIONS,
+  beginAudioAttempt,
+  cancelAudioAttempt,
   countOpenProposals,
   describeVoiceDisconnect,
   dropNonFinalCaptions,
@@ -16,9 +18,11 @@ import {
   getCallHealthSummary,
   getDisclosureSummary,
   hasProposalVersionDrift,
+  isAudioAttemptCurrent,
   isAudioSpeakerActive,
   isCallParticipantPresent,
   isCallRouteVoiceDisabled,
+  isPointerPressEvent,
   isTypingOrInteractivePttTarget,
   isVoiceStatusRouteDisabled,
   lastTranscriptSeq,
@@ -29,8 +33,10 @@ import {
   parseLiveKitIdentity,
   pruneStaleLiveCaptions,
   reconcileLiveCaptionsWithCall,
+  resolveCallBarCall,
   sanitizeVoiceErrorText,
   shouldEnableMicrophone,
+  shouldShowCallBar,
   splitRedactedSegments,
   upsertCall,
   upsertCallProposal,
@@ -480,4 +486,119 @@ test('isTypingOrInteractivePttTarget protects inputs and interactive elements fr
   assert.equal(isTypingOrInteractivePttTarget('DIV', false, 'textbox'), true);
   assert.equal(isTypingOrInteractivePttTarget('BODY', false, null), false);
   assert.equal(isTypingOrInteractivePttTarget('DIV', false, null), false);
+});
+
+test('resolveCallBarCall and shouldShowCallBar keep controls visible across project switches and other call routes', () => {
+  const callA = {
+    id: 'call-a',
+    project_slug: 'proj-a',
+    title: 'Alpha',
+    started_by: 'zane',
+    started_at: '2026-12-30T10:00:00Z',
+    ended_at: null,
+    ended_by: null,
+    participants: [],
+  };
+  const callB = {
+    id: 'call-b',
+    project_slug: 'proj-b',
+    title: 'Beta',
+    started_by: 'zane',
+    started_at: '2026-12-30T10:05:00Z',
+    ended_at: null,
+    ended_by: null,
+    participants: [],
+  };
+  const callsById = { 'call-a': callA, 'call-b': callB };
+
+  // Connected in project A after switching to project B (activeCall is B or null): bar stays on A.
+  assert.equal(
+    resolveCallBarCall({
+      audioCallId: 'call-a',
+      audioConnected: true,
+      audioConnecting: false,
+      callsById,
+      activeCall: callB,
+    })?.id,
+    'call-a',
+  );
+  assert.equal(
+    resolveCallBarCall({
+      audioCallId: 'call-a',
+      audioConnected: false,
+      audioConnecting: true,
+      callsById,
+      activeCall: null,
+    })?.id,
+    'call-a',
+  );
+  // Disconnected: falls back to selected project's activeCall.
+  assert.equal(
+    resolveCallBarCall({
+      audioCallId: 'call-a',
+      audioConnected: false,
+      audioConnecting: false,
+      callsById,
+      activeCall: callB,
+    })?.id,
+    'call-b',
+  );
+
+  // Bar hides only on barCall's own route; stays visible on other /call/* routes and lobby.
+  assert.equal(
+    shouldShowCallBar({ isWeb: true, voiceEnabled: true, barCall: callA, pathname: '/call/call-a' }),
+    false,
+  );
+  assert.equal(
+    shouldShowCallBar({ isWeb: true, voiceEnabled: true, barCall: callA, pathname: '/call/call-a/' }),
+    false,
+  );
+  assert.equal(
+    shouldShowCallBar({ isWeb: true, voiceEnabled: true, barCall: callA, pathname: '/call/call-b' }),
+    true,
+  );
+  assert.equal(
+    shouldShowCallBar({ isWeb: true, voiceEnabled: true, barCall: callA, pathname: '/call' }),
+    true,
+  );
+  assert.equal(
+    shouldShowCallBar({ isWeb: false, voiceEnabled: true, barCall: callA, pathname: '/chat' }),
+    false,
+  );
+});
+
+test('audio attempt helpers cancel joins in flight on sign-out, call end, or newer join', () => {
+  const initial = { seq: 0, callId: null };
+  const j1 = beginAudioAttempt(initial, 'call-a');
+  assert.equal(isAudioAttemptCurrent(j1.state, j1.attempt, 'call-a'), true);
+
+  // Sign-out cancels pending attempt before api.joinCall resolves.
+  const signedOut = cancelAudioAttempt(j1.state);
+  assert.equal(signedOut.cancelled, true);
+  assert.equal(isAudioAttemptCurrent(signedOut.state, j1.attempt, 'call-a'), false);
+
+  // Call-ended cancels only the matching call.
+  const j2 = beginAudioAttempt(signedOut.state, 'call-a');
+  const otherEnded = cancelAudioAttempt(j2.state, 'call-b');
+  assert.equal(otherEnded.cancelled, false);
+  assert.equal(isAudioAttemptCurrent(otherEnded.state, j2.attempt, 'call-a'), true);
+  const sameEnded = cancelAudioAttempt(otherEnded.state, 'call-a');
+  assert.equal(sameEnded.cancelled, true);
+  assert.equal(isAudioAttemptCurrent(sameEnded.state, j2.attempt, 'call-a'), false);
+
+  // Starting a join for call-b supersedes call-a.
+  const jA = beginAudioAttempt(sameEnded.state, 'call-a');
+  const jB = beginAudioAttempt(jA.state, 'call-b');
+  assert.equal(isAudioAttemptCurrent(jB.state, jA.attempt, 'call-a'), false);
+  assert.equal(isAudioAttemptCurrent(jB.state, jB.attempt, 'call-b'), true);
+});
+
+test('isPointerPressEvent distinguishes pointer clicks from keyboard activation', () => {
+  assert.equal(isPointerPressEvent(true, { detail: 0, type: 'click' }), true);
+  assert.equal(isPointerPressEvent(false, { detail: 1, type: 'click' }), true);
+  assert.equal(isPointerPressEvent(false, { detail: 0, type: 'pointerup' }), true);
+  assert.equal(isPointerPressEvent(false, { detail: 0, type: 'mousedown' }), true);
+  assert.equal(isPointerPressEvent(false, { detail: 0, type: 'keydown' }), false);
+  assert.equal(isPointerPressEvent(false, { detail: 0, type: 'click' }), false);
+  assert.equal(isPointerPressEvent(false, null), false);
 });

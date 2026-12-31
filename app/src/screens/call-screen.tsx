@@ -58,6 +58,8 @@ export function CallScreen({ callId }: { callId: string }) {
     audioConnected,
     audioConnecting,
     audioReconnecting,
+    audioMuted,
+    audioMicStarting,
     audioCanPlayback,
     audioError,
     micMode,
@@ -143,6 +145,8 @@ export function CallScreen({ callId }: { callId: string }) {
   const audioOnThisCall = Boolean(call && audioCallId === call.id && audioConnected);
   const audioConnectingThisCall = Boolean(call && audioCallId === call.id && audioConnecting);
   const audioReconnectingThisCall = Boolean(call && audioCallId === call.id && audioReconnecting);
+  const effectiveMicMuted = audioOnThisCall && micMode === 'open' ? audioMuted : micMuted;
+  const micStartingThisCall = audioOnThisCall && audioMicStarting;
   const playbackBlocked = audioOnThisCall && !audioCanPlayback;
   const visibleAudioError =
     audioError && (audioCallId === null || audioCallId === call?.id) ? audioError : null;
@@ -356,9 +360,11 @@ export function CallScreen({ callId }: { callId: string }) {
               ? pttHeld
                 ? `${duration} · Talking`
                 : `${duration} · PTT`
-              : micMuted
-                ? `${duration} · Muted`
-                : `${duration} · Open`;
+              : micStartingThisCall
+                ? `${duration} · Starting mic`
+                : effectiveMicMuted
+                  ? `${duration} · Muted`
+                  : `${duration} · Open`;
 
   const dotColor = !isActive
     ? colors.textMuted
@@ -503,8 +509,9 @@ export function CallScreen({ callId }: { callId: string }) {
             inCall={inCall}
             mediaAvailable={mediaAvailable}
             audioConnected={audioOnThisCall}
+            micStarting={micStartingThisCall}
             micMode={micMode}
-            micMuted={micMuted}
+            micMuted={effectiveMicMuted}
             pttHeld={pttHeld}
             hasActiveSpeaker={Boolean(activeSpeaker?.kind === 'agent')}
             disclosureOpen={disclosureOpen}

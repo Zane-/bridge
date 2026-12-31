@@ -25,6 +25,8 @@ export function CallParticipantsTab({
     audioCallId,
     audioConnected,
     audioConnecting,
+    audioMuted,
+    audioMicStarting,
     audioError,
     inviteAgent,
     removeAgent,
@@ -35,6 +37,8 @@ export function CallParticipantsTab({
 
   const audioOnThisCall = audioCallId === call.id && audioConnected;
   const audioConnectingThisCall = audioCallId === call.id && audioConnecting;
+  const effectiveMicMuted = audioOnThisCall && micMode === 'open' ? audioMuted : micMuted;
+  const micStartingThisCall = audioOnThisCall && audioMicStarting;
 
   const [inviteOpen, setInviteOpen] = useState(false);
   const [busyHandle, setBusyHandle] = useState<string | null>(null);
@@ -138,19 +142,21 @@ export function CallParticipantsTab({
                     ? { label: 'Connecting audio', tone: 'neutral' as const }
                     : isMe && !audioOnThisCall
                       ? { label: 'Joined · no audio', tone: 'warning' as const }
-                      : isMe && audioError && micMuted && micMode === 'open'
-                        ? { label: 'Listening · mic off', tone: 'warning' as const }
-                        : isMe
-                          ? micMode === 'ptt'
-                            ? pttHeld
-                              ? { label: 'PTT · Talking', tone: 'success' as const }
-                              : { label: 'PTT · Ready', tone: 'neutral' as const }
-                            : micMuted
-                              ? { label: 'Mic muted', tone: 'danger' as const }
-                              : { label: 'Mic on · Open', tone: 'success' as const }
-                          : isSpeaking
-                            ? { label: 'Speaking', tone: 'accent' as const }
-                            : { label: 'In call', tone: 'success' as const };
+                      : isMe && micStartingThisCall && micMode === 'open'
+                        ? { label: 'Starting mic', tone: 'neutral' as const }
+                        : isMe && audioError && effectiveMicMuted && micMode === 'open'
+                          ? { label: 'Listening · mic off', tone: 'warning' as const }
+                          : isMe
+                            ? micMode === 'ptt'
+                              ? pttHeld
+                                ? { label: 'PTT · Talking', tone: 'success' as const }
+                                : { label: 'PTT · Ready', tone: 'neutral' as const }
+                              : effectiveMicMuted
+                                ? { label: 'Mic muted', tone: 'danger' as const }
+                                : { label: 'Mic on · Open', tone: 'success' as const }
+                            : isSpeaking
+                              ? { label: 'Speaking', tone: 'accent' as const }
+                              : { label: 'In call', tone: 'success' as const };
 
               return (
                 <View

@@ -9,6 +9,7 @@ import {
   getActiveSpeakerLine,
   getCallHealthSummary,
   isCallParticipantPresent,
+  shouldShowCallBar,
 } from '@/lib/voice';
 import { useBridgeStore } from '@/state/bridge-store';
 import {
@@ -23,17 +24,22 @@ import { CallControlsCapsule } from './call-controls-capsule';
 
 /**
  * Lightweight visibility hook backed by `VoiceAvailabilityContext` (never re-renders on captions).
+ * Tracks `barCall` (active audio call first, else active project's call) and hides only on that
+ * call's own screen so controls stay reachable after switching projects or opening another call.
  */
 export function useIsCallBarVisible(): boolean {
   const pathname = usePathname();
-  const { voiceEnabled, activeCall } = useVoiceAvailability();
-  if (Platform.OS !== 'web') return false;
-  const onCallRoute = pathname === '/call' || pathname.startsWith('/call/');
-  return Boolean(voiceEnabled && activeCall && !onCallRoute);
+  const { voiceEnabled, barCall } = useVoiceAvailability();
+  return shouldShowCallBar({
+    isWeb: Platform.OS === 'web',
+    voiceEnabled,
+    barCall,
+    pathname,
+  });
 }
 
 /**
- * Persistent mini Call Bar shown while browsing Activity, Chat, Reviews, or Work.
+ * Persistent mini Call Bar shown while browsing Activity, Chat, Reviews, Work, or another call.
  * Matches approved Mockup v4 (`voice-huddles-mockup-v4.html`) and stays crisp at 375px.
  */
 export function PersistentCallBar() {
@@ -45,7 +51,7 @@ export function PersistentCallBar() {
   const { caller, showToast } = useBridgeStore();
   const {
     voiceEnabled,
-    activeCall,
+    barCall,
     proposalsByCallId,
     busyCallId,
     mediaAvailable,
@@ -53,6 +59,8 @@ export function PersistentCallBar() {
     audioConnected,
     audioConnecting,
     audioReconnecting,
+    audioMuted,
+    audioMicStarting,
     audioCanPlayback,
     micMode,
     micMuted,
@@ -62,27 +70,33 @@ export function PersistentCallBar() {
     resumeAudioPlayback,
     leaveCall,
   } = useVoiceStore();
-  const { lines, updatedAtByKey, activeAudioSpeakers } = useVoiceCaptions(activeCall?.id);
+  const { lines, updatedAtByKey, activeAudioSpeakers } = useVoiceCaptions(barCall?.id);
 
-  const onCallRoute = pathname === '/call' || pathname.startsWith('/call/');
-  const visible = Boolean(voiceEnabled && activeCall && !onCallRoute);
+  const visible = shouldShowCallBar({
+    isWeb: Platform.OS === 'web',
+    voiceEnabled,
+    barCall,
+    pathname,
+  });
   const nowMs = useCallNowTick(visible);
 
-  if (!visible || !activeCall) return null;
+  if (!visible || !barCall) return null;
 
   const isCompact = width < 520;
-  const proposals = proposalsByCallId[activeCall.id] ?? [];
+  const proposals = proposalsByCallId[barCall.id] ?? [];
   const speakerLine = getActiveSpeakerLine(lines, updatedAtByKey, nowMs);
   const openProposals = countOpenProposals(proposals);
-  const health = getCallHealthSummary(activeCall);
+  const health = getCallHealthSummary(barCall);
   const inCall = Boolean(
-    caller?.agent_id && isCallParticipantPresent(activeCall, caller.agent_id, 'human'),
+    caller?.agent_id && isCallParticipantPresent(barCall, caller.agent_id, 'human'),
   );
-  const audioOnThisCall = audioCallId === activeCall.id && audioConnected;
-  const audioConnectingThisCall = audioCallId === activeCall.id && audioConnecting;
-  const audioReconnectingThisCall = audioCallId === activeCall.id && audioReconnecting;
+  const audioOnThisCall = audioCallId === barCall.id && audioConnected;
+  const audioConnectingThisCall = audioCallId === barCall.id && audioConnecting;
+  const audioReconnectingThisCall = audioCallId === barCall.id && audioReconnecting;
+  const effectiveMicMuted = audioOnThisCall && micMode === 'open' ? audioMuted : micMuted;
+  const micStartingThisCall = audioOnThisCall && audioMicStarting;
   const playbackBlocked = audioOnThisCall && !audioCanPlayback;
-  const duration = formatCallDuration(activeCall.started_at, activeCall.ended_at, nowMs);
+  const duration = formatCallDuration(barCall.started_at, barCall.ended_at, nowMs);
   const dotColor = health?.anyDown
     ? colors.warning
     : playbackBlocked || (inCall && mediaAvailable && !audioOnThisCall && !audioConnectingThisCall)
@@ -100,6 +114,8 @@ export function PersistentCallBar() {
     statusParts.push('Connecting audio');
   } else if (audioReconnectingThisCall) {
     statusParts.push('Reconnecting audio');
+  } else if (micStartingThisCall && micMode === 'open') {
+    statusParts.push('Starting mic');
   } else if (inCall && mediaAvailable && !audioOnThisCall) {
     statusParts.push('No audio');
   } else if (health?.anyDown) {
@@ -114,11 +130,11 @@ export function PersistentCallBar() {
   const subtitle = statusParts.length > 0 ? ` · ${statusParts.join(' · ')}` : '';
 
   const openCallScreen = () => {
-    router.push(`/call/${encodeURIComponent(activeCall.id)}` as never);
+    router.push(`/call/${encodeURIComponent(barCall.id)}` as never);
   };
 
   const handleLeave = () => {
-    void leaveCall(activeCall.id)
+    void leaveCall(barCall.id)
       .then(() => {
         showToast('Left call — undecided proposals stay available', 'info');
       })
@@ -159,7 +175,7 @@ export function PersistentCallBar() {
       >
         <Pressable
           accessibilityRole="button"
-          accessibilityLabel={`Open call in ${activeCall.project_slug}, ${duration}`}
+          accessibilityLabel={`Open call in ${barCall.project_slug}, ${duration}`}
           onPress={openCallScreen}
           style={{
             flexDirection: 'row',
@@ -191,7 +207,7 @@ export function PersistentCallBar() {
               },
             ]}
           >
-            {`${activeCall.title || activeCall.project_slug} · ${duration}`}
+            {`${barCall.title || barCall.project_slug} · ${duration}`}
             {!isCompact && subtitle ? (
               <Text style={{ color: colors.textMuted, fontWeight: '500' }}>{subtitle}</Text>
             ) : null}
@@ -237,10 +253,11 @@ export function PersistentCallBar() {
           inCall={inCall}
           mediaAvailable={mediaAvailable}
           audioConnected={audioOnThisCall}
+          micStarting={micStartingThisCall}
           micMode={micMode}
-          micMuted={micMuted}
+          micMuted={effectiveMicMuted}
           pttHeld={pttHeld}
-          busy={busyCallId === activeCall.id}
+          busy={busyCallId === barCall.id}
           showModeAndInfo={false}
           onToggleMute={toggleMicMuted}
           onPttChange={setPttHeld}

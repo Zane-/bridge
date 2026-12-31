@@ -20,6 +20,7 @@ mod me;
 mod members;
 mod milestones;
 mod notifications;
+mod pr_actions;
 mod proposals;
 mod releases;
 mod reports;
@@ -81,6 +82,7 @@ pub fn api_router() -> Router<AppState> {
         .merge(files::routes())
         .merge(reports::routes())
         .merge(goals::routes())
+        .merge(pr_actions::routes())
         .route("/api/projects/{slug}", get(workspace::get_project))
         .route(
             "/api/projects/{slug}/icon",

@@ -197,6 +197,27 @@ pub trait BridgeHooks: Send + Sync {
         Err(github_not_configured())
     }
 
+    /// Closes `pr_number` in `project`'s repository without merging it.
+    ///
+    /// Callers are responsible for authorization and for checking that the PR is open.
+    async fn close_github_pr(&self, project: &str, pr_number: u64) -> BridgeResult<()> {
+        let _ = (project, pr_number);
+        Err(github_not_configured())
+    }
+
+    /// Marks `pr_number` ready for review (`draft == false`) or turns it back into a draft.
+    ///
+    /// Callers are responsible for authorization and for checking that the PR is open.
+    async fn set_github_pr_draft(
+        &self,
+        project: &str,
+        pr_number: u64,
+        draft: bool,
+    ) -> BridgeResult<()> {
+        let _ = (project, pr_number, draft);
+        Err(github_not_configured())
+    }
+
     /// Creates a new GitHub repository. Callers are responsible for authorization (admin-only).
     async fn create_github_repo(&self, spec: CreateGitHubRepo) -> BridgeResult<GitHubRepoInfo> {
         let _ = spec;

@@ -416,6 +416,11 @@ async fn run_lease_session(
     next.run(req).await
 }
 
+/// Request extension present only on a write made by a person signed in as themselves (see
+/// [`is_person`]). Routes that only a person may use require it.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct ByPerson;
+
 /// Runs an authenticated request, noting whether a person made it.
 async fn run_as(
     state: &AppState,
@@ -436,6 +441,7 @@ async fn run_as(
     let handle = caller.agent_id.clone();
     req.extensions_mut().insert(caller);
     if by_person {
+        req.extensions_mut().insert(ByPerson);
         typed_by_person(handle, next.run(req)).await
     } else {
         next.run(req).await

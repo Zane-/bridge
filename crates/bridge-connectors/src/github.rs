@@ -1028,6 +1028,54 @@ impl GitHubBridge {
         })
     }
 
+    /// Closes `repo#pr_number` without merging it. The head branch is kept.
+    ///
+    /// # Errors
+    /// Returns [`BridgeError::InvalidInput`] for malformed inputs and [`BridgeError::Connector`]
+    /// when `gh` fails.
+    pub async fn close_pr(&self, repo: &str, pr_number: u64) -> BridgeResult<()> {
+        let repo = validate_repo_and_pr(repo, pr_number)?;
+        self.run_pr_command(repo, pr_number, "close", &[]).await
+    }
+
+    /// Marks `repo#pr_number` ready for review, or turns it back into a draft.
+    ///
+    /// # Errors
+    /// Returns [`BridgeError::InvalidInput`] for malformed inputs and [`BridgeError::Connector`]
+    /// when `gh` fails.
+    pub async fn set_pr_draft(&self, repo: &str, pr_number: u64, draft: bool) -> BridgeResult<()> {
+        let repo = validate_repo_and_pr(repo, pr_number)?;
+        let flags: &[&str] = if draft { &["--undo"] } else { &[] };
+        self.run_pr_command(repo, pr_number, "ready", flags).await
+    }
+
+    /// Runs `gh pr <verb> <pr_number> --repo <repo> [flags]` (argv only, never a shell).
+    async fn run_pr_command(
+        &self,
+        repo: &str,
+        pr_number: u64,
+        verb: &str,
+        flags: &[&str],
+    ) -> BridgeResult<()> {
+        let mut args = vec![
+            "pr".to_string(),
+            verb.to_string(),
+            pr_number.to_string(),
+            "--repo".to_string(),
+            repo.to_string(),
+        ];
+        args.extend(flags.iter().map(ToString::to_string));
+        let output = self.runner.run("gh", &args, None).await?;
+        if !output.is_success() {
+            return Err(BridgeError::Connector(format!(
+                "gh pr {verb} failed for {repo}#{pr_number} (exit {}): {}",
+                output.status_code,
+                first_stderr_line(&output.stderr)
+            )));
+        }
+        Ok(())
+    }
+
     /// Creates a new GitHub repository with `gh repo create` (argv only, never a shell).
     ///
     /// # Errors
@@ -1403,22 +1451,7 @@ impl GitHubBridge {
 
         if let Some(existing) = self.find_open_pr_by_head(repo, &head, &base).await? {
             if existing.is_draft && !draft {
-                let ready_args = vec![
-                    "pr".to_string(),
-                    "ready".to_string(),
-                    existing.pr_number.to_string(),
-                    "--repo".to_string(),
-                    repo.to_string(),
-                ];
-                let ready_out = self.runner.run("gh", &ready_args, None).await?;
-                if !ready_out.is_success() {
-                    return Err(BridgeError::Connector(format!(
-                        "gh pr ready failed for {repo}#{} (exit {}): {}",
-                        existing.pr_number,
-                        ready_out.status_code,
-                        first_stderr_line(&ready_out.stderr)
-                    )));
-                }
+                self.set_pr_draft(repo, existing.pr_number, false).await?;
                 let mut ready_pr = existing;
                 ready_pr.is_draft = false;
                 return Ok(ready_pr);

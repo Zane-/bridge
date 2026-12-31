@@ -678,6 +678,18 @@ impl FromStr for ApprovalKind {
     }
 }
 
+/// A change to an open pull request's state that is not a merge.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PrStateAction {
+    /// Close without merging.
+    Close,
+    /// Mark a draft ready for review.
+    Ready,
+    /// Turn it back into a draft.
+    Draft,
+}
+
 /// How an approval-gated pull request merge lands on the base branch.
 #[derive(
     Debug, Clone, Copy, Default, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize,

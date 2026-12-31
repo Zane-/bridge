@@ -621,6 +621,21 @@ impl BridgeHooks for GitHubBridgeHooks {
         Ok(to_hook_state(state))
     }
 
+    async fn close_github_pr(&self, project: &str, pr_number: u64) -> BridgeResult<()> {
+        let repo = self.require_project_repo(project).await?;
+        self.bridge.close_pr(&repo, pr_number).await
+    }
+
+    async fn set_github_pr_draft(
+        &self,
+        project: &str,
+        pr_number: u64,
+        draft: bool,
+    ) -> BridgeResult<()> {
+        let repo = self.require_project_repo(project).await?;
+        self.bridge.set_pr_draft(&repo, pr_number, draft).await
+    }
+
     async fn create_github_repo(&self, spec: CreateGitHubRepo) -> BridgeResult<GitHubRepoInfo> {
         self.bridge.create_repo(spec).await
     }

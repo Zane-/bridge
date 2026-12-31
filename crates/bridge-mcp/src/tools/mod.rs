@@ -10,6 +10,7 @@ mod goals;
 mod merge;
 mod messaging;
 mod orchestrator;
+mod pr_actions;
 mod review_lock;
 mod schemas;
 mod verify;
@@ -34,14 +35,15 @@ pub use checks::read_item_checks;
 pub use goals::{authorize_goal_create, authorize_goal_evidence, authorize_goal_update};
 pub use merge::execute_auto_merge_for_pr;
 pub use messaging::WAIT_PRESENCE_HEARTBEAT_INTERVAL;
+pub use pr_actions::{execute_person_merge, execute_pr_state_change};
 pub use schemas::tool_definitions;
 pub use verify::{VerifyRequest, start_verifications};
 pub use work::{
     authorize_project_codepaths, authorize_project_default_branch, authorize_project_repo,
 };
 
-/// All supported MCP tool names in deterministic order (61 tools).
-pub const TOOL_NAMES: [&str; 61] = [
+/// All supported MCP tool names in deterministic order (62 tools).
+pub const TOOL_NAMES: [&str; 62] = [
     "bridge_register",
     "bridge_who",
     "bridge_project_upsert",
@@ -83,6 +85,7 @@ pub const TOOL_NAMES: [&str; 61] = [
     "bridge_git_push",
     "bridge_git_branch",
     "bridge_pr_create",
+    "bridge_pr_update",
     "bridge_verify",
     "bridge_verification_list",
     "bridge_goal_list",
@@ -167,6 +170,7 @@ pub fn is_mutating_tool(tool_name: &str) -> bool {
             | "bridge_git_push"
             | "bridge_git_branch"
             | "bridge_pr_create"
+            | "bridge_pr_update"
             | "bridge_verify"
             | "bridge_goal_upsert"
             | "bridge_goal_link"
@@ -223,6 +227,7 @@ pub fn is_dispatched_session_tool_for_profile(tool_name: &str, profile: Permissi
                 | "bridge_git_push"
                 | "bridge_git_branch"
                 | "bridge_pr_create"
+                | "bridge_pr_update"
                 | "bridge_verify"
                 | "bridge_goal_upsert"
                 | "bridge_goal_link"
@@ -414,6 +419,7 @@ async fn invoke_json_tool(
         "bridge_git_push" => git_ops::handle_git_push(state, caller, raw_args).await,
         "bridge_git_branch" => git_ops::handle_git_branch(state, caller, raw_args).await,
         "bridge_pr_create" => git_ops::handle_pr_create(state, caller, raw_args).await,
+        "bridge_pr_update" => pr_actions::handle_pr_update(state, caller, raw_args).await,
         "bridge_verify" => verify::handle_verify(state, caller, raw_args).await,
         "bridge_verification_list" => verify::handle_verification_list(state, raw_args).await,
         "bridge_pr_checks" => checks::handle_pr_checks(state, raw_args).await,

@@ -224,6 +224,10 @@ export interface WorkItem {
   updated_at: string;
 }
 
+/** An action on an item's pull request from the PR page. */
+export type PrAction = 'close' | 'ready' | 'draft' | 'merge';
+export type PrMergeMethod = 'merge' | 'squash' | 'rebase';
+
 export type MilestoneStatus = 'planned' | 'active' | 'completed' | 'archived';
 
 export interface MilestoneCounts {

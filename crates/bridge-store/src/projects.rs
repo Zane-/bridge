@@ -96,7 +96,7 @@ fn fetch_project_by_slug(conn: &Connection, slug: &str) -> BridgeResult<Option<P
         .transpose()
 }
 
-fn normalize_discord_channel(input: Option<String>, existing: Option<String>) -> Option<String> {
+fn normalize_optional_trimmed(input: Option<String>, existing: Option<String>) -> Option<String> {
     match input {
         Some(raw) => {
             let trimmed = raw.trim();
@@ -149,7 +149,7 @@ fn update_existing_project(
     name: String,
     input: UpsertProject,
 ) -> BridgeResult<Project> {
-    let repo = input.repo.or(existing.repo);
+    let repo = normalize_optional_trimmed(input.repo, existing.repo);
     let default_branch = input
         .default_branch
         .as_deref()
@@ -161,7 +161,7 @@ fn update_existing_project(
     let codepaths = input.codepaths.unwrap_or(existing.codepaths);
     let conventions = input.conventions.unwrap_or(existing.conventions);
     let discord_channel_id =
-        normalize_discord_channel(input.discord_channel_id, existing.discord_channel_id);
+        normalize_optional_trimmed(input.discord_channel_id, existing.discord_channel_id);
     let discord_webhook_url = normalize_optional_discord_webhook_url(
         "discord_webhook_url",
         input.discord_webhook_url,
@@ -219,10 +219,11 @@ fn insert_new_project(
         .filter(|s| !s.is_empty())
         .unwrap_or("main")
         .to_string();
+    let repo = normalize_optional_trimmed(input.repo, None);
     let goal = input.goal.unwrap_or_default();
     let codepaths = input.codepaths.unwrap_or_default();
     let conventions = input.conventions.unwrap_or_default();
-    let discord_channel_id = normalize_discord_channel(input.discord_channel_id, None);
+    let discord_channel_id = normalize_optional_trimmed(input.discord_channel_id, None);
     let discord_webhook_url = normalize_optional_discord_webhook_url(
         "discord_webhook_url",
         input.discord_webhook_url,
@@ -239,7 +240,7 @@ fn insert_new_project(
             id,
             slug,
             name,
-            input.repo,
+            repo,
             default_branch,
             goal,
             codepaths_json,
@@ -255,7 +256,7 @@ fn insert_new_project(
         id,
         slug,
         name,
-        repo: input.repo,
+        repo,
         default_branch,
         goal,
         codepaths,

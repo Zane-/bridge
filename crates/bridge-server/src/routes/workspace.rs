@@ -904,10 +904,15 @@ pub async fn get_bridges_status(
 ) -> ApiResult<Json<BridgesStatusResponse>> {
     let _caller = extract_caller(caller_ext)?;
     let projects = state.store.list_projects().await?;
-    let first_repo = projects.iter().find_map(|p| p.repo.as_deref());
-    let first_discord = projects
+    let first_repo = projects
         .iter()
-        .find_map(|p| p.discord_channel_id.as_deref());
+        .find_map(|p| p.repo.as_deref().map(str::trim).filter(|s| !s.is_empty()));
+    let first_discord = projects.iter().find_map(|p| {
+        p.discord_channel_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+    });
     Ok(Json(
         state
             .bridges

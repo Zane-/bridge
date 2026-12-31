@@ -47,6 +47,9 @@ function approvalBadgeInfo(approval: ApprovalRequest): {
           icon: 'sparkles',
         };
       }
+      if (approval.action_kind === 'tool_command') {
+        return { label: 'Command permission', tone: 'warning', icon: 'alert' };
+      }
       return { label: 'Needs approval', tone: 'warning', icon: 'alert' };
     case 'approved':
       return {
@@ -134,9 +137,12 @@ export const ApprovalCard = React.memo(function ApprovalCard({
     if (!isPending) clearApprovalDraft(draftKey);
   }, [draftKey, isPending]);
   const isAdmin = caller?.role === 'admin';
-  // Decision cards stay with the hub owner.
+  // Decision cards and host tool-command permission cards stay with the hub owner.
   const canDecide =
-    isAdmin || (!isDecision && Boolean(caller?.approves_in?.includes(approval.project_slug)));
+    isAdmin ||
+    (!isDecision &&
+      approval.action_kind !== 'tool_command' &&
+      Boolean(caller?.approves_in?.includes(approval.project_slug)));
   const canCancel =
     isPending &&
     (isAdmin ||

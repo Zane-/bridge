@@ -9,6 +9,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use bridge_core::access::{MemberAccess, ProjectFrom};
 use bridge_core::{
     BridgeError, BridgeResult, BridgeStore, GoalLinkKind, MemberRole, ReadMessagesFilter,
+    SUBAGENT_CHANNEL_PREFIX,
 };
 use serde_json::Value;
 
@@ -75,6 +76,10 @@ pub const ITEM_GITHUB_FIELDS: &[&str] = &[
     "pr_url",
 ];
 
+/// Milestone fields that start autonomous work queue handouts and stall wakeups. Only the hub
+/// owner may set or change them.
+pub const MILESTONE_ADMIN_FIELDS: &[&str] = &["auto_drive"];
+
 /// Keys that name who is acting. A member may only name themselves.
 const ACTOR_KEYS: &[&str] = &[
     "agent_id",
@@ -98,6 +103,8 @@ const CLOSED_TEXT_KEYS: &[&str] = &[
 
 /// Switches a member must leave unset or false.
 const CLOSED_SWITCHES: &[&str] = &[
+    // Starts autonomous work queue handouts and stall wakeups for a milestone.
+    "auto_drive",
     // Hides the item from later edits, as a mirrored external task does.
     "external_readonly",
     // Takes over a claim or lock that someone else holds.
@@ -123,6 +130,7 @@ enum Row {
     Run,
     Route,
     Verification,
+    Call,
 }
 
 /// Keys that point at a stored row, whatever the rule.
@@ -136,6 +144,7 @@ const fn referenced_row(key: &str) -> Option<Row> {
         b"milestone_id" => Some(Row::Milestone),
         b"goal_id" => Some(Row::Goal),
         b"verification_run_id" => Some(Row::Verification),
+        b"call_id" => Some(Row::Call),
         _ => None,
     }
 }
@@ -170,6 +179,7 @@ const fn anchor_row(from: ProjectFrom) -> Option<Row> {
         ProjectFrom::Run => Some(Row::Run),
         ProjectFrom::Route => Some(Row::Route),
         ProjectFrom::Verification => Some(Row::Verification),
+        ProjectFrom::Call => Some(Row::Call),
     }
 }
 
@@ -227,13 +237,13 @@ fn check_values(
         } else if key == "source" {
             // `web` is the app's message source; `hypothesis` is unmeasured goal evidence.
             names(value, &["web", "hypothesis"])
+        } else if locked.contains(&key) {
+            // Null only: a blank or false value would still overwrite what is stored.
+            value.is_null()
         } else if CLOSED_TEXT_KEYS.contains(&key) {
             is_blank(value)
         } else if CLOSED_SWITCHES.contains(&key) {
             is_unset(value)
-        } else if locked.contains(&key) {
-            // Null only: a blank or false value would still overwrite what is stored.
-            value.is_null()
         } else {
             true
         };
@@ -257,7 +267,9 @@ async fn message_project(store: &dyn BridgeStore, seq: i64) -> BridgeResult<Opti
         .await?;
     Ok(found
         .into_iter()
-        .find(|message| message.seq == seq)
+        .find(|message| {
+            message.seq == seq && !message.channel.trim().starts_with(SUBAGENT_CHANNEL_PREFIX)
+        })
         .map(|message| message.project_slug))
 }
 
@@ -275,12 +287,21 @@ async fn row_project(store: &dyn BridgeStore, row: Row, id: &str) -> BridgeResul
         Row::Milestone => store.get_milestone(id).await?.map(|r| r.project_slug),
         Row::Goal => store.get_goal(id).await?.map(|r| r.project_slug),
         Row::Autopilot => store.get_autopilot_rule(id).await?.map(|r| r.project_slug),
-        Row::Run => store.get_dispatch_run(id).await?.map(|r| r.project_slug),
-        Row::Route => store.get_session_route(id).await?.map(|r| r.project_slug),
+        Row::Run => store
+            .get_dispatch_run(id)
+            .await?
+            .filter(|r| !r.scope_key.trim().starts_with(SUBAGENT_CHANNEL_PREFIX))
+            .map(|r| r.project_slug),
+        Row::Route => store
+            .get_session_route(id)
+            .await?
+            .filter(|r| !r.scope_key.trim().starts_with(SUBAGENT_CHANNEL_PREFIX))
+            .map(|r| r.project_slug),
         Row::Verification => store
             .get_verification_run(id)
             .await?
             .map(|r| r.project_slug),
+        Row::Call => store.get_call(id).await?.map(|c| c.project_slug),
     };
     Ok(found)
 }

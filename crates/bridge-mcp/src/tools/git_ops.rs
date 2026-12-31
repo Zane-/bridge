@@ -444,13 +444,12 @@ async fn link_or_seed_pr_item(
         }
     }
 
-    if state
+    if let Some(existing) = state
         .store
         .find_item_by_pr(project_slug, pr.pr_number)
         .await?
-        .is_some()
     {
-        return Ok(false);
+        return sync_existing_pr_draft_state(state, &existing, pr).await;
     }
 
     // Pre-seed the PR work item with the verified token-bound caller identity (falling back to
@@ -481,13 +480,48 @@ async fn link_or_seed_pr_item(
             head_sha: (!pr.head_sha.is_empty()).then(|| pr.head_sha.clone()),
             checks_status: None,
             is_draft: pr.is_draft,
+            is_fork: false,
             parent_id: seed_parent_id,
             blocked_by: Vec::new(),
             acceptance_criteria: Vec::new(),
             external_readonly: false,
             milestone_id: None,
             from_github_sync: false,
+            allow_checks_event: false,
         })
+        .await?;
+    Ok(true)
+}
+
+async fn sync_existing_pr_draft_state(
+    state: &McpState,
+    existing: &WorkItem,
+    pr: &CreatedPullRequest,
+) -> BridgeResult<bool> {
+    if existing.is_draft == pr.is_draft {
+        return Ok(false);
+    }
+    let next_status = if !pr.is_draft
+        && matches!(
+            existing.status,
+            ItemStatus::Backlog | ItemStatus::Ready | ItemStatus::InProgress
+        ) {
+        Some(ItemStatus::InReview)
+    } else {
+        None
+    };
+    let _ = state
+        .store
+        .update_item(
+            &existing.id,
+            UpdateItem {
+                status: next_status,
+                head_sha: (!pr.head_sha.is_empty()).then(|| pr.head_sha.clone()),
+                is_draft: Some(pr.is_draft),
+                from_github_sync: existing.external_readonly,
+                ..Default::default()
+            },
+        )
         .await?;
     Ok(true)
 }
@@ -505,6 +539,7 @@ mod tests {
             model: None,
             member: None,
             held_to: None,
+            call: None,
             dispatched: true,
             dispatched_profile: Some(bridge_core::PermissionProfile::WorktreeEdit),
             dispatched_run_id: None,

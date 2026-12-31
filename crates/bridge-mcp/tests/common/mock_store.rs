@@ -5,11 +5,15 @@ use std::sync::{Mutex, MutexGuard};
 
 use async_trait::async_trait;
 use bridge_core::{
-    AcquireLock, ActingSession, AgentPresence, BridgeError, BridgeResult, BridgeStore, ClaimItem,
-    CreateItem, CreateThread, CreateToken, CreatedToken, ForumThread, HubEvent, ItemFilter,
-    Message, MessageSource, PostMessage, Project, ReadMessagesFilter, RegisterAgent, ReleaseItem,
-    ReleaseLock, ResourceLock, ReviewQueueFilter, ReviewRecord, SubmitReview, ThreadFilter,
-    TokenRecord, UpdateItem, UpdateThread, UpsertProject, WorkItem, generate_token, now_rfc3339,
+    AcquireLock, ActingSession, AgentPresence, ApprovalRequest, BridgeError, BridgeResult,
+    BridgeStore, ClaimItem, CreateItem, CreateMilestone, CreateSubagentTask, CreateThread,
+    CreateToken, CreatedToken, DispatchControl, DispatchRouteFilter, DispatchRun,
+    DispatchRunFilter, ForumThread, HubEvent, ItemFilter, Message, MessageSource, Milestone,
+    PostMessage, Project, ProjectDispatchSettings, ReadMessagesFilter, RegisterAgent, ReleaseItem,
+    ReleaseLock, ResourceLock, ReviewQueueFilter, ReviewRecord, RunEvent, SessionRoute, SteerMode,
+    SubagentFilter, SubagentTask, SubmitReview, ThreadFilter, TokenRecord, UpdateItem,
+    UpdateMilestone, UpdateSubagentTask, UpdateThread, UpsertProject, WorkItem, generate_token,
+    now_rfc3339,
 };
 use tokio::sync::broadcast;
 use uuid::Uuid;
@@ -19,11 +23,24 @@ pub(super) struct StoreData {
     pub projects: BTreeMap<String, Project>,
     pub agents: BTreeMap<String, AgentPresence>,
     pub items: BTreeMap<String, WorkItem>,
+    pub milestones: BTreeMap<String, Milestone>,
     pub reviews: Vec<ReviewRecord>,
     pub locks: BTreeMap<(String, String), ResourceLock>,
     pub messages: Vec<Message>,
     pub threads: BTreeMap<String, ForumThread>,
     pub tokens: BTreeMap<String, TokenRecord>,
+    pub runs: BTreeMap<String, DispatchRun>,
+    pub run_events: BTreeMap<String, Vec<RunEvent>>,
+    pub session_routes: Vec<SessionRoute>,
+    pub dispatch_control: Option<DispatchControl>,
+    pub subagents: BTreeMap<String, SubagentTask>,
+    pub project_dispatch_settings: Vec<ProjectDispatchSettings>,
+    pub observed_ci_projects: BTreeSet<String>,
+    pub goal_holding_prs: BTreeMap<(String, u64), String>,
+    pub delegated_prs: BTreeSet<(String, u64)>,
+    pub acting_for_others: bool,
+    pub recorded_pr_task_refs: Vec<(String, u64, Vec<String>)>,
+    pub approvals: BTreeMap<String, ApprovalRequest>,
     pub next_seq: i64,
     pub touch_calls: Vec<String>,
     pub fail_touch_agent: bool,
@@ -78,10 +95,83 @@ impl MockStore {
         }
     }
 
+    #[allow(dead_code)]
+    pub fn insert_approval(&self, card: ApprovalRequest) {
+        if let Ok(mut data) = self.lock_data() {
+            data.approvals.insert(card.id.clone(), card);
+        }
+    }
+
     pub fn set_fail_touch_agent(&self, fail: bool) {
         if let Ok(mut data) = self.lock_data() {
             data.fail_touch_agent = fail;
         }
+    }
+
+    pub fn set_project_auto_merge(&self, project_slug: &str, enabled: bool) {
+        if let Ok(mut data) = self.lock_data() {
+            if let Some(existing) = data
+                .project_dispatch_settings
+                .iter_mut()
+                .find(|s| s.project_slug.eq_ignore_ascii_case(project_slug))
+            {
+                existing.auto_merge = Some(enabled);
+            } else {
+                data.project_dispatch_settings
+                    .push(ProjectDispatchSettings {
+                        project_slug: project_slug.to_string(),
+                        auto_merge: Some(enabled),
+                        ..ProjectDispatchSettings::default()
+                    });
+            }
+        }
+    }
+
+    pub fn set_project_has_observed_ci_checks(&self, project_slug: &str, observed: bool) {
+        if let Ok(mut data) = self.lock_data() {
+            let key = project_slug.trim().to_ascii_lowercase();
+            if observed {
+                data.observed_ci_projects.insert(key);
+            } else {
+                data.observed_ci_projects.remove(&key);
+            }
+        }
+    }
+
+    pub fn set_goal_holding_pr(&self, project_slug: &str, pr_number: u64, goal_id: Option<&str>) {
+        if let Ok(mut data) = self.lock_data() {
+            let key = (project_slug.trim().to_ascii_lowercase(), pr_number);
+            match goal_id {
+                Some(id) => {
+                    data.goal_holding_prs.insert(key, id.to_string());
+                }
+                None => {
+                    data.goal_holding_prs.remove(&key);
+                }
+            }
+        }
+    }
+
+    pub fn set_delegated_pr(&self, project_slug: &str, pr_number: u64, delegated: bool) {
+        if let Ok(mut data) = self.lock_data() {
+            let key = (project_slug.trim().to_ascii_lowercase(), pr_number);
+            if delegated {
+                data.delegated_prs.insert(key);
+            } else {
+                data.delegated_prs.remove(&key);
+            }
+        }
+    }
+
+    pub fn set_acting_for_others(&self, acting: bool) {
+        if let Ok(mut data) = self.lock_data() {
+            data.acting_for_others = acting;
+        }
+    }
+
+    pub fn recorded_pr_task_refs(&self) -> Vec<(String, u64, Vec<String>)> {
+        self.lock_data()
+            .map_or_default(|data| data.recorded_pr_task_refs.clone())
     }
 }
 
@@ -136,8 +226,37 @@ impl BridgeStore for MockStore {
             .cloned())
     }
 
+    async fn project_has_observed_ci_checks(&self, project_slug: &str) -> BridgeResult<bool> {
+        let key = project_slug.trim().to_ascii_lowercase();
+        Ok(self.lock_data()?.observed_ci_projects.contains(&key))
+    }
+
     async fn list_items(&self, f: ItemFilter) -> BridgeResult<Vec<WorkItem>> {
         self.op_list_items(&f)
+    }
+
+    async fn create_milestone(&self, input: CreateMilestone) -> BridgeResult<Milestone> {
+        self.op_create_milestone(input)
+    }
+
+    async fn update_milestone(&self, id: &str, patch: UpdateMilestone) -> BridgeResult<Milestone> {
+        self.op_update_milestone(id, patch)
+    }
+
+    async fn get_milestone(&self, id: &str) -> BridgeResult<Option<Milestone>> {
+        Ok(self.lock_data()?.milestones.get(id).cloned())
+    }
+
+    async fn list_milestones(&self, project_slug: &str) -> BridgeResult<Vec<Milestone>> {
+        let mut out: Vec<Milestone> = self
+            .lock_data()?
+            .milestones
+            .values()
+            .filter(|m| m.project_slug == project_slug)
+            .cloned()
+            .collect();
+        out.sort_by_key(|m| m.sort_order);
+        Ok(out)
     }
 
     async fn claim_item(&self, input: ClaimItem) -> BridgeResult<WorkItem> {
@@ -162,9 +281,8 @@ impl BridgeStore for MockStore {
             .collect())
     }
 
-    // The mock has no members, so nothing is ever delegated.
     async fn is_acting_for_others(&self, _session: ActingSession) -> BridgeResult<bool> {
-        Ok(false)
+        Ok(self.lock_data()?.acting_for_others)
     }
 
     async fn session_projects(
@@ -203,11 +321,39 @@ impl BridgeStore for MockStore {
 
     async fn is_delegated_pr(
         &self,
-        _project_slug: &str,
-        _pr_number: u64,
+        project_slug: &str,
+        pr_number: u64,
         _head_branch: &str,
     ) -> BridgeResult<bool> {
-        Ok(false)
+        let key = (project_slug.trim().to_ascii_lowercase(), pr_number);
+        Ok(self.lock_data()?.delegated_prs.contains(&key))
+    }
+
+    async fn list_project_dispatch_settings(&self) -> BridgeResult<Vec<ProjectDispatchSettings>> {
+        Ok(self.lock_data()?.project_dispatch_settings.clone())
+    }
+
+    async fn record_pr_task_refs(
+        &self,
+        project_slug: &str,
+        pr_number: u64,
+        item_refs: &[String],
+    ) -> BridgeResult<()> {
+        self.lock_data()?.recorded_pr_task_refs.push((
+            project_slug.to_string(),
+            pr_number,
+            item_refs.to_vec(),
+        ));
+        Ok(())
+    }
+
+    async fn goal_holding_pr(
+        &self,
+        project_slug: &str,
+        pr_number: u64,
+    ) -> BridgeResult<Option<String>> {
+        let key = (project_slug.trim().to_ascii_lowercase(), pr_number);
+        Ok(self.lock_data()?.goal_holding_prs.get(&key).cloned())
     }
 
     async fn review_queue(&self, f: ReviewQueueFilter) -> BridgeResult<Vec<WorkItem>> {
@@ -313,6 +459,150 @@ impl BridgeStore for MockStore {
             .ok_or_else(|| BridgeError::NotFound(format!("token '{id}'")))?;
         tok.revoked_at = Some(now_rfc3339());
         Ok(tok.clone())
+    }
+
+    async fn get_dispatch_control(&self) -> BridgeResult<DispatchControl> {
+        self.op_get_dispatch_control()
+    }
+
+    async fn set_dispatch_paused(
+        &self,
+        paused: bool,
+        updated_by: &str,
+    ) -> BridgeResult<DispatchControl> {
+        self.op_set_dispatch_paused(paused, updated_by)
+    }
+
+    async fn list_session_routes(
+        &self,
+        filter: DispatchRouteFilter,
+    ) -> BridgeResult<Vec<SessionRoute>> {
+        self.op_list_session_routes(&filter)
+    }
+
+    async fn get_session_route(&self, route_id: &str) -> BridgeResult<Option<SessionRoute>> {
+        let id = route_id.trim();
+        Ok(self
+            .lock_data()?
+            .session_routes
+            .iter()
+            .find(|r| r.id == id)
+            .cloned())
+    }
+
+    async fn get_dispatch_run(&self, run_id: &str) -> BridgeResult<Option<DispatchRun>> {
+        Ok(self.lock_data()?.runs.get(run_id.trim()).cloned())
+    }
+
+    async fn query_dispatch_runs(
+        &self,
+        filter: DispatchRunFilter,
+    ) -> BridgeResult<Vec<DispatchRun>> {
+        self.op_query_dispatch_runs(&filter)
+    }
+
+    async fn list_run_events(
+        &self,
+        run_id: &str,
+        after_seq: i64,
+        limit: usize,
+    ) -> BridgeResult<(Vec<RunEvent>, bool)> {
+        self.op_list_run_events(run_id, after_seq, limit)
+    }
+
+    async fn list_run_events_tail(
+        &self,
+        run_id: &str,
+        limit: usize,
+    ) -> BridgeResult<(Vec<RunEvent>, bool)> {
+        self.op_list_run_events_tail(run_id, limit)
+    }
+
+    async fn request_run_cancel(
+        &self,
+        run_id: &str,
+        requested_by: &str,
+    ) -> BridgeResult<DispatchRun> {
+        self.op_request_run_cancel(run_id, requested_by)
+    }
+
+    async fn record_run_steer(
+        &self,
+        run_id: &str,
+        author_id: &str,
+        text: &str,
+        mode: SteerMode,
+    ) -> BridgeResult<(DispatchRun, Vec<RunEvent>)> {
+        self.op_record_run_steer(run_id, author_id, text, mode)
+    }
+
+    async fn create_subagent(&self, input: CreateSubagentTask) -> BridgeResult<SubagentTask> {
+        self.op_create_subagent(input)
+    }
+
+    async fn get_subagent(&self, id: &str) -> BridgeResult<Option<SubagentTask>> {
+        Ok(self.lock_data()?.subagents.get(id.trim()).cloned())
+    }
+
+    async fn get_subagent_by_channel(&self, channel: &str) -> BridgeResult<Option<SubagentTask>> {
+        let ch = channel.trim();
+        Ok(self
+            .lock_data()?
+            .subagents
+            .values()
+            .find(|s| s.channel == ch)
+            .cloned())
+    }
+
+    async fn list_subagents(&self, filter: SubagentFilter) -> BridgeResult<Vec<SubagentTask>> {
+        self.op_list_subagents(&filter)
+    }
+
+    async fn update_subagent(
+        &self,
+        id: &str,
+        patch: UpdateSubagentTask,
+    ) -> BridgeResult<SubagentTask> {
+        self.op_update_subagent(id, patch)
+    }
+
+    async fn cancel_subagent(
+        &self,
+        id: &str,
+        cancelled_by: &str,
+        reason: Option<&str>,
+    ) -> BridgeResult<SubagentTask> {
+        self.op_cancel_subagent(id, cancelled_by, reason)
+    }
+
+    async fn count_active_subagents_for_parent(
+        &self,
+        parent_run_id: Option<&str>,
+        parent_agent_id: &str,
+    ) -> BridgeResult<usize> {
+        self.op_count_active_subagents_for_parent(parent_run_id, parent_agent_id)
+    }
+
+    async fn get_approval(&self, id: &str) -> BridgeResult<Option<ApprovalRequest>> {
+        Ok(self.lock_data()?.approvals.get(id).cloned())
+    }
+
+    async fn consume_approval(&self, id: &str, actor_id: &str) -> BridgeResult<ApprovalRequest> {
+        let mut data = self.lock_data()?;
+        let card = data
+            .approvals
+            .get_mut(id)
+            .ok_or_else(|| BridgeError::NotFound(format!("approval '{id}'")))?;
+        if card.used_at.is_some() {
+            return Err(BridgeError::Conflict(format!(
+                "approval '{id}' was already used"
+            )));
+        }
+        let now = now_rfc3339();
+        card.used_at = Some(now.clone());
+        card.used_by = Some(actor_id.to_string());
+        card.updated_at = now;
+        Ok(card.clone())
     }
 
     fn subscribe(&self) -> broadcast::Receiver<HubEvent> {

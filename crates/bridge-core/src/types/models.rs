@@ -103,6 +103,18 @@ pub struct ProjectDispatchSettings {
     /// Per-agent, per-phase model and effort overrides (`agent_id` -> `{ default, plan, implement, review }`).
     #[serde(default)]
     pub model_overrides: Option<BTreeMap<String, AgentPhaseModelOverrides>>,
+    /// Per-project toolchain presets allowed in `worktree_edit` turns (`None` = inherit
+    /// `dispatch.toml` or auto-detect from the project's local repository).
+    #[serde(default)]
+    pub toolchains: Option<Vec<crate::toolchains::ToolchainPreset>>,
+    /// Additional validated command prefixes allowed in `worktree_edit` turns on this project
+    /// (e.g. `"just"`, `"cmake"`, or commands approved via "Allow always" cards).
+    #[serde(default)]
+    pub allowed_commands: Option<Vec<String>>,
+    /// Build-lease queue priority and CPU niceness override (`None` = inherit `dispatch.toml`
+    /// or default to [`crate::build_lease::BuildPriority::Normal`]).
+    #[serde(default)]
+    pub build_priority: Option<crate::build_lease::BuildPriority>,
     /// RFC 3339 UTC timestamp of the last update.
     #[serde(default)]
     pub updated_at: Option<String>,
@@ -126,6 +138,15 @@ pub struct LocalProjectDispatch {
     /// `[projects.<slug>] lead_agent`.
     #[serde(default)]
     pub lead_agent: Option<String>,
+    /// `[projects.<slug>] toolchains` override in `dispatch.toml`, if set.
+    #[serde(default)]
+    pub toolchains: Option<Vec<crate::toolchains::ToolchainPreset>>,
+    /// Toolchains auto-detected from `[projects.<slug>] cwd` on the Hub machine.
+    #[serde(default)]
+    pub detected_toolchains: Vec<crate::toolchains::ToolchainPreset>,
+    /// `[projects.<slug>] build_priority` override in `dispatch.toml`, if set.
+    #[serde(default)]
+    pub build_priority: Option<crate::build_lease::BuildPriority>,
 }
 
 /// Registered agent presence and capability metadata.
@@ -182,6 +203,9 @@ pub struct Project {
     /// Optional per-project Discord webhook URL for persona mirroring (token redacted in `Debug`).
     #[serde(default)]
     pub discord_webhook_url: Option<String>,
+    /// Optional relative project icon endpoint URL (`/api/projects/<slug>/icon?v=<ver>`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub icon_url: Option<String>,
     /// RFC 3339 UTC creation timestamp.
     pub created_at: String,
 }
@@ -200,6 +224,7 @@ impl fmt::Debug for Project {
             .field("conventions", &self.conventions)
             .field("discord_channel_id", &self.discord_channel_id)
             .field("discord_webhook_url", &redacted_webhook)
+            .field("icon_url", &self.icon_url)
             .field("created_at", &self.created_at)
             .finish()
     }
@@ -207,9 +232,93 @@ impl fmt::Debug for Project {
 
 /// Default category assigned to a [`ForumThread`] when none is specified.
 pub const DEFAULT_THREAD_CATEGORY: &str = "general";
+/// Dedicated forum thread category for milestone tracking threads.
+pub const THREAD_CATEGORY_MILESTONES: &str = "milestones";
+/// Dedicated forum thread category for goal tracking & check-in threads.
+pub const THREAD_CATEGORY_GOALS: &str = "goals";
+
+/// `action_kind` values accepted as a PR merge approval (normalized lowercase, `-` → `_`).
+pub const MERGE_APPROVAL_ACTION_KINDS: [&str; 3] = ["merge_pr", "pr_merge", "merge"];
+
+/// Returns `true` when `action_kind` identifies a PR merge approval card.
+#[must_use]
+pub fn is_merge_approval_action_kind(action_kind: &str) -> bool {
+    let normalized = action_kind.trim().to_ascii_lowercase().replace('-', "_");
+    MERGE_APPROVAL_ACTION_KINDS.contains(&normalized.as_str())
+}
+
+fn find_first_pr_number(text: &str) -> Option<u64> {
+    let bytes = text.as_bytes();
+    for prefix in ["/pull/", "#"] {
+        for (start, _) in text.match_indices(prefix) {
+            if prefix == "#" && start > 0 && bytes[start - 1].is_ascii_digit() {
+                continue;
+            }
+            let rest = &text[start + prefix.len()..];
+            let digits_len = rest.bytes().take_while(u8::is_ascii_digit).count();
+            if digits_len == 0 {
+                continue;
+            }
+            if let Ok(num) = rest[..digits_len].parse::<u64>()
+                && num > 0
+            {
+                return Some(num);
+            }
+        }
+    }
+    None
+}
+
+/// Extracts a GitHub PR number (`#N` or `/pull/N`) from a merge approval card's `target` or `title`.
+#[must_use]
+pub fn extract_merge_approval_pr_number(target: &str, title: &str) -> Option<u64> {
+    find_first_pr_number(target).or_else(|| find_first_pr_number(title))
+}
 
 fn default_thread_category() -> String {
     DEFAULT_THREAD_CATEGORY.to_string()
+}
+
+/// Controls which replies in a [`ForumThread`] automatically wake dispatched agents.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ThreadWakeMode {
+    /// Wake agents only when explicitly `@mentioned` (or `@all`). Default.
+    #[default]
+    DirectMentions,
+    /// Wake allowed agents on every non-quiet message posted in this thread.
+    AllMessages,
+}
+
+impl ThreadWakeMode {
+    /// Canonical `snake_case` wire and SQLite representation.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::DirectMentions => "direct_mentions",
+            Self::AllMessages => "all_messages",
+        }
+    }
+}
+
+impl fmt::Display for ThreadWakeMode {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+impl std::str::FromStr for ThreadWakeMode {
+    type Err = crate::BridgeError;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "direct_mentions" | "mentions" | "" => Ok(Self::DirectMentions),
+            "all_messages" | "all" => Ok(Self::AllMessages),
+            other => Err(crate::BridgeError::InvalidInput(format!(
+                "invalid thread wake_mode '{other}' (expected 'direct_mentions' or 'all_messages')"
+            ))),
+        }
+    }
 }
 
 /// Project-organized forum discussion thread.
@@ -244,6 +353,9 @@ pub struct ForumThread {
     /// RFC 3339 UTC timestamp when the thread was soft-archived, or `None` when active.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub archived_at: Option<String>,
+    /// Whether replies in this thread wake agents only on direct `@mentions` or on all messages.
+    #[serde(default)]
+    pub wake_mode: ThreadWakeMode,
     /// Categorization and search tags.
     #[serde(default)]
     pub tags: Vec<String>,
@@ -351,6 +463,9 @@ pub struct WorkItem {
     /// Whether an associated GitHub pull request is currently a draft.
     #[serde(default)]
     pub is_draft: bool,
+    /// Whether the associated GitHub pull request originates from a fork / cross-repository branch.
+    #[serde(default)]
+    pub is_fork: bool,
     /// Whether the associated GitHub pull request conflicts with its base branch: GitHub's last
     /// definite answer, or `None` if it hasn't given one.
     #[serde(default)]
@@ -378,6 +493,113 @@ pub struct WorkItem {
     pub created_at: String,
     /// RFC 3339 UTC last-modified timestamp.
     pub updated_at: String,
+}
+
+/// Returns `true` when `item` declares acceptance criteria and at least one is not yet marked done.
+#[must_use]
+pub fn has_unchecked_acceptance_criteria(item: &WorkItem) -> bool {
+    !item.acceptance_criteria.is_empty() && item.acceptance_criteria.iter().any(|ac| !ac.done)
+}
+
+/// Classification of a detected workflow stall on an open [`WorkItem`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum StallKind {
+    /// Claimed work item whose lease timestamp has expired.
+    ExpiredLease,
+    /// Claimed `in_progress` item with no recent discussion, run, or status progress.
+    QuietInProgress,
+    /// Pull request approved on its current head with green checks that has not been merged.
+    ApprovedUnmerged,
+    /// Pull request with unresolved review findings or base-branch merge conflicts.
+    UnaddressedReviewOrConflict,
+    /// Open item whose `blocked_by` list references already-resolved or missing blockers.
+    StaleBlockerRef,
+}
+
+impl StallKind {
+    /// Canonical `snake_case` wire and storage identifier.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::ExpiredLease => "expired_lease",
+            Self::QuietInProgress => "quiet_in_progress",
+            Self::ApprovedUnmerged => "approved_unmerged",
+            Self::UnaddressedReviewOrConflict => "unaddressed_review_or_conflict",
+            Self::StaleBlockerRef => "stale_blocker_ref",
+        }
+    }
+}
+
+impl fmt::Display for StallKind {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+impl std::str::FromStr for StallKind {
+    type Err = crate::BridgeError;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "expired_lease" => Ok(Self::ExpiredLease),
+            "quiet_in_progress" => Ok(Self::QuietInProgress),
+            "approved_unmerged" => Ok(Self::ApprovedUnmerged),
+            "unaddressed_review_or_conflict" => Ok(Self::UnaddressedReviewOrConflict),
+            "stale_blocker_ref" => Ok(Self::StaleBlockerRef),
+            other => Err(crate::BridgeError::InvalidInput(format!(
+                "invalid stall kind '{other}'"
+            ))),
+        }
+    }
+}
+
+/// Summary of one stalled [`WorkItem`] surfaced by the stall watchdog and REST/UI views.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct StalledItem {
+    /// Stalled work item ID.
+    pub item_id: String,
+    /// Owning project slug.
+    pub project_slug: String,
+    /// Scheduled roadmap milestone ID, if any.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub milestone_id: Option<String>,
+    /// Work item title.
+    pub title: String,
+    /// Detected stall category.
+    pub kind: StallKind,
+    /// Concise human-readable explanation of why the item is stalled.
+    pub summary: String,
+    /// Current assignee or responsible owner handle, if known.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub owner_id: Option<String>,
+    /// Associated GitHub pull request number, if any.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pr_number: Option<u64>,
+    /// RFC 3339 UTC timestamp indicating when the stall condition started.
+    pub stale_since: String,
+    /// Concrete next step recommended to unstick the item.
+    pub recommended_action: String,
+}
+
+/// Latest CI check summary for a repository's default branch (e.g. `"main"`).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DefaultBranchChecks {
+    /// Branch name (e.g. `"main"`).
+    pub branch: String,
+    /// Full 40-char commit SHA checked.
+    pub sha: String,
+    /// Summarized status (`"green"`, `"pending"`, or `"failing"`).
+    pub status: String,
+    /// Names of failing check runs / status contexts (capped, deduped).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub failed_checks: Vec<String>,
+    /// First line of the tip commit message (sanitized/bounded), if available.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub commit_summary: Option<String>,
+    /// RFC 3339 UTC timestamp when checked.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub checked_at: Option<String>,
 }
 
 /// Lifecycle status of a roadmap [`Milestone`].
@@ -464,6 +686,12 @@ pub struct Milestone {
     pub target_date: Option<String>,
     /// Ascending display order within the project.
     pub sort_order: i64,
+    /// Optional linked forum thread ID (`category = "milestones"`) for tracking this milestone.
+    #[serde(default)]
+    pub thread_id: Option<String>,
+    /// Whether autonomous drive is enabled to hand out ready tasks and nudge stalled work.
+    #[serde(default)]
+    pub auto_drive: bool,
     /// Handle that created the milestone.
     pub created_by: String,
     /// RFC 3339 UTC creation timestamp.
@@ -616,6 +844,9 @@ pub struct Message {
     /// Whether this message is pinned in its channel or thread.
     #[serde(default)]
     pub pinned: bool,
+    /// `true` when posted with `wake: false` so no agent is woken even in `all_messages` threads.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub quiet: bool,
     /// Read receipts from peers/humans who acknowledged this message, ordered by `read_at` ascending.
     #[serde(default)]
     pub reads: Vec<MessageRead>,
@@ -627,7 +858,7 @@ pub struct Message {
 }
 
 /// Real-time event broadcast to SSE subscribers and `bridge_wait` listeners.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "type", content = "data", rename_all = "snake_case")]
 pub enum HubEvent {
     /// A new message was appended to a channel.
@@ -748,6 +979,32 @@ pub enum HubEvent {
     DispatchControlUpdated(DispatchControl),
     /// A human user updated their display name or avatar.
     UserProfileUpdated(UserProfile),
+    /// A project's metadata or custom icon changed.
+    ProjectUpdated(Project),
+    /// A voice call started or ended, or someone joined or left it.
+    CallUpdated(crate::voice::Call),
+    /// A task proposed in a call was added, revised or decided.
+    ProposalUpdated(crate::voice::CallProposal),
+    /// The hub's build-lease pool, priority queue, or host load state changed.
+    BuildLeasesUpdated(crate::build_lease::BuildLeaseSnapshot),
+    /// A spawned cross-model subagent task was created, updated, or finished.
+    SubagentUpdated(crate::subagent::SubagentTask),
+    /// A pull request's CI/presubmit `checks_status` changed or reported on a new `head_sha`.
+    PrChecksChanged {
+        /// Owning project slug.
+        project_slug: String,
+        /// Work item ID tracking the pull request.
+        item_id: String,
+        /// GitHub pull request number.
+        pr_number: u64,
+        /// Commit SHA the checks status applies to.
+        head_sha: String,
+        /// Previous `checks_status` before the transition, if any.
+        #[serde(default)]
+        previous_status: Option<String>,
+        /// New `checks_status` recorded on the item.
+        new_status: String,
+    },
 }
 
 impl HubEvent {
@@ -779,6 +1036,12 @@ impl HubEvent {
             Self::GoalEvidenceRecorded { .. } => "goal_evidence_recorded",
             Self::DispatchControlUpdated(_) => "dispatch_control_updated",
             Self::UserProfileUpdated(_) => "user_profile_updated",
+            Self::ProjectUpdated(_) => "project_updated",
+            Self::CallUpdated(_) => "call_updated",
+            Self::ProposalUpdated(_) => "proposal_updated",
+            Self::BuildLeasesUpdated(_) => "build_leases_updated",
+            Self::SubagentUpdated(_) => "subagent_updated",
+            Self::PrChecksChanged { .. } => "pr_checks_changed",
         }
     }
 
@@ -798,17 +1061,23 @@ impl HubEvent {
             | Self::AutopilotDeleted { project_slug, .. }
             | Self::GoalUpdated { project_slug, .. }
             | Self::GoalDeleted { project_slug, .. }
-            | Self::GoalEvidenceRecorded { project_slug, .. } => Some(project_slug.as_str()),
+            | Self::GoalEvidenceRecorded { project_slug, .. }
+            | Self::PrChecksChanged { project_slug, .. } => Some(project_slug.as_str()),
             Self::SessionUpdated(route) => Some(route.project_slug.as_str()),
             Self::ApprovalUpdated(approval) => Some(approval.project_slug.as_str()),
             Self::RunUpdated(run) => Some(run.project_slug.as_str()),
             Self::MilestoneUpdated(milestone) => Some(milestone.project_slug.as_str()),
             Self::VerificationUpdated(run) => Some(run.project_slug.as_str()),
             Self::AutopilotUpdated(rule) => Some(rule.project_slug.as_str()),
+            Self::ProjectUpdated(project) => Some(project.slug.as_str()),
+            Self::CallUpdated(call) => Some(call.project_slug.as_str()),
+            Self::ProposalUpdated(proposal) => Some(proposal.project_slug.as_str()),
+            Self::SubagentUpdated(subagent) => Some(subagent.project_slug.as_str()),
             Self::ReviewSubmitted(_)
             | Self::AgentUpdated(_)
             | Self::DispatchControlUpdated(_)
-            | Self::UserProfileUpdated(_) => None,
+            | Self::UserProfileUpdated(_)
+            | Self::BuildLeasesUpdated(_) => None,
         }
     }
 }
@@ -861,6 +1130,22 @@ pub const MAX_PROFILE_DISPLAY_NAME_LEN: usize = 64;
 
 /// Maximum decoded size (2 MiB) for a customized user avatar image.
 pub const MAX_PROFILE_AVATAR_BYTES: usize = 2 * 1024 * 1024;
+
+/// Maximum decoded size (2 MiB) for a customized project icon image.
+pub const MAX_PROJECT_ICON_BYTES: usize = MAX_PROFILE_AVATAR_BYTES;
+
+/// Raw icon image bytes and validated MIME type for a project.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StoredProjectIcon {
+    /// Owning project slug.
+    pub slug: String,
+    /// Validated raster image MIME type (`image/png`, `image/jpeg`, `image/webp`, or `image/gif`).
+    pub content_type: String,
+    /// Image payload bytes.
+    pub data: Vec<u8>,
+    /// RFC 3339 UTC timestamp of the icon version or project creation.
+    pub updated_at: String,
+}
 
 /// Customizable display profile for a human participant (hub owner or invited member).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

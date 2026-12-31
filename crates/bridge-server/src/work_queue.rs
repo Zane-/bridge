@@ -10,9 +10,10 @@ use std::time::Duration;
 
 use bridge_core::{
     BridgeResult, BridgeStore, CloseHandout, DispatchControl, DispatchRun, DispatchRunFilter,
-    DispatchRunState, HandOutTask, HandoutState, ItemFilter, ItemStatus, MemberRole,
-    PermissionProfile, ReadMessagesFilter, UsageLimit, WorkQueueAgentOptIn, WorkQueueHandout,
-    WorkQueueShift, format_timestamp, parse_timestamp, start_of_utc_day,
+    DispatchRunState, HandOutTask, HandoutState, ItemFilter, ItemKind, ItemStatus, MemberRole,
+    MilestoneStatus, PermissionProfile, ReadMessagesFilter, SYSTEM_AUTHOR_ID, UsageLimit, WorkItem,
+    WorkQueueAgentOptIn, WorkQueueHandout, WorkQueueShift, format_timestamp,
+    milestone_auto_drive_shift_id, parse_timestamp, start_of_utc_day,
 };
 use bridge_dispatch::{DispatchConfig, EffectiveProjectPolicy, effective_agent_config};
 use jiff::{Timestamp, ToSpan};
@@ -25,8 +26,13 @@ use crate::state::AppState;
 const CHECK_INTERVAL: Duration = Duration::from_secs(30);
 /// Covers the longest turn the dispatcher allows.
 const LEASE_SECS: u64 = 7_200;
+/// Failure-freshness lookback for synthetic milestone auto-drive shifts.
+const AUTO_DRIVE_FAILURE_WINDOW_HOURS: i64 = 24;
 /// A handout with no turn after this long, on an idle agent, was never picked up.
 const NEVER_STARTED_MINUTES: i64 = 30;
+/// How long an open handout stays held after a restart retires its turn, giving the dispatcher
+/// time to replay the handout message before the queue returns the task.
+const RESTART_REPLAY_GRACE_SECS: i64 = 60;
 /// How long a rate limited agent is left alone.
 const RATE_LIMIT_BACKOFF_HOURS: i64 = 1;
 /// Turns in a row that must fail before an agent gets no more tasks this shift.
@@ -34,22 +40,55 @@ const FAILURE_STREAK: usize = 3;
 /// Runs read per agent.
 const RECENT_RUNS: usize = 200;
 
-/// Why the queue cannot hand out tasks on this hub, whatever the shift says.
+/// Looks up a project's dispatch config case-insensitively.
+pub(crate) fn lookup_project_config<'a>(
+    config: &'a DispatchConfig,
+    project_slug: &str,
+) -> Option<&'a bridge_dispatch::ProjectDispatchConfig> {
+    config.projects.get(project_slug).or_else(|| {
+        config
+            .projects
+            .iter()
+            .find(|(slug, _)| slug.eq_ignore_ascii_case(project_slug))
+            .map(|(_, cfg)| cfg)
+    })
+}
+
+/// Why the queue cannot hand out tasks on this hub (and optionally for one specific project),
+/// whatever the shift says.
 ///
 /// # Errors
 /// Returns an error when the store cannot be read.
 pub(crate) async fn blocked_reason(
-    _store: &dyn BridgeStore,
+    store: &dyn BridgeStore,
     config: Option<&DispatchConfig>,
+    project_slug: Option<&str>,
 ) -> BridgeResult<Option<&'static str>> {
-    Ok(match config {
-        None => Some("The hub is not running its own dispatcher."),
-        Some(config) if !config.enabled => Some("The dispatcher is turned off in dispatch.toml."),
-        Some(_) => None,
-    })
+    let Some(config) = config else {
+        return Ok(Some("The hub is not running its own dispatcher."));
+    };
+    if !config.enabled {
+        return Ok(Some("The dispatcher is turned off in dispatch.toml."));
+    }
+    if let Some(slug) = project_slug {
+        let Some(project) = lookup_project_config(config, slug) else {
+            return Ok(Some("This project is not configured in the dispatcher."));
+        };
+        let settings = store.list_project_dispatch_settings().await?;
+        let policy = EffectiveProjectPolicy::resolve(project, slug, &settings);
+        if !policy.enabled {
+            return Ok(Some("Auto-dispatch is disabled for this project."));
+        }
+        if !policy.allow_agent_worktree_edit || policy.caps_to_read_only() {
+            return Ok(Some("Agents cannot edit code in this project."));
+        }
+    }
+    Ok(None)
 }
 
-/// Settles finished handouts, then hands out what it can. Returns how many tasks were handed out.
+/// Settles finished handouts, then hands out what it can across active project shifts and
+/// active `auto_drive` milestones (on projects without a full-project human shift). Returns how
+/// many tasks were handed out.
 ///
 /// # Errors
 /// Returns an error when the store cannot be read or written.
@@ -58,20 +97,52 @@ pub async fn run_queue_pass(
     config: Option<&DispatchConfig>,
     now: Timestamp,
 ) -> BridgeResult<usize> {
-    let shift = store.get_work_queue_shift().await?;
-    settle(store, shift.as_ref(), now).await?;
+    settle(store, now).await?;
     let now_str = format_timestamp(now);
-    let Some(shift) = shift.filter(|s| s.is_active(&now_str)) else {
+    let active_shifts: Vec<WorkQueueShift> = store
+        .list_work_queue_shifts()
+        .await?
+        .into_iter()
+        .filter(|s| s.is_active(&now_str))
+        .collect();
+    let active_shift_projects: BTreeSet<String> = active_shifts
+        .iter()
+        .map(|s| s.project_slug.to_ascii_lowercase())
+        .collect();
+
+    let mut auto_drive_by_project: BTreeMap<String, (String, BTreeSet<String>)> = BTreeMap::new();
+    for milestone in store.list_all_milestones().await? {
+        if milestone.status == MilestoneStatus::Active && milestone.auto_drive {
+            let key = milestone.project_slug.to_ascii_lowercase();
+            if !active_shift_projects.contains(&key) {
+                let entry = auto_drive_by_project
+                    .entry(key)
+                    .or_insert_with(|| (milestone.project_slug.clone(), BTreeSet::new()));
+                entry.1.insert(milestone.id);
+            }
+        }
+    }
+
+    if active_shifts.is_empty() && auto_drive_by_project.is_empty() {
         return Ok(0);
-    };
-    if blocked_reason(store, config).await?.is_some() || store.get_dispatch_control().await?.paused
+    }
+    if blocked_reason(store, config, None).await?.is_some()
+        || store.get_dispatch_control().await?.paused
     {
         return Ok(0);
     }
-    match config {
-        Some(config) => hand_out(store, config, &shift, now).await,
-        None => Ok(0),
+    let Some(config) = config else {
+        return Ok(0);
+    };
+    let mut handed = 0;
+    for shift in active_shifts {
+        handed += hand_out(store, config, &shift, now).await?;
     }
+    for (project_slug, milestones) in auto_drive_by_project.into_values() {
+        handed +=
+            hand_out_auto_drive_milestones(store, config, &project_slug, &milestones, now).await?;
+    }
+    Ok(handed)
 }
 
 fn item_scope(item_id: &str) -> String {
@@ -100,20 +171,18 @@ fn turn_for<'a>(runs: &'a [DispatchRun], handout: &WorkQueueHandout) -> Option<&
 }
 
 /// Ends the handouts whose turn is over, or never happened.
-async fn settle(
-    store: &dyn BridgeStore,
-    shift: Option<&WorkQueueShift>,
-    now: Timestamp,
-) -> BridgeResult<()> {
-    let handouts = store
-        .list_work_queue_handouts(shift.map(|s| s.id.as_str()))
-        .await?;
+async fn settle(store: &dyn BridgeStore, now: Timestamp) -> BridgeResult<()> {
+    let handouts = store.list_work_queue_handouts(None, None).await?;
     for handout in handouts.iter().filter(|h| h.state == HandoutState::Open) {
         let runs = store
             .list_dispatch_runs(None, Some(&handout.agent_id), RECENT_RUNS)
             .await?;
+        let control = store.get_dispatch_control().await?;
         let outcome = match turn_for(&runs, handout) {
-            Some(run) if held_by_limit(&runs, run, &store.get_dispatch_control().await?, now) => {
+            Some(run)
+                if held_by_limit(&runs, run, &control, now)
+                    || held_by_restart(run, &control, now) =>
+            {
                 None
             }
             Some(run) => finished_turn(run),
@@ -162,6 +231,29 @@ fn held_by_limit(
     free_since
         .checked_add(NEVER_STARTED_MINUTES.minutes())
         .is_ok_and(|end| now <= end)
+}
+
+/// Whether a turn cut off by a restart is still inside the short startup window where the
+/// dispatcher replays its handout message. Keeping the handout open avoids releasing the claim
+/// and handing the task out a second time right before the replay starts.
+fn held_by_restart(run: &DispatchRun, control: &DispatchControl, now: Timestamp) -> bool {
+    if run.state != DispatchRunState::Retired || UsageLimit::of_run(run).is_some() {
+        return false;
+    }
+    if control.paused {
+        return true;
+    }
+    let Ok(ended) = parse_timestamp(ended_at(run)) else {
+        return false;
+    };
+    let resumed = control
+        .updated_by
+        .as_ref()
+        .and_then(|_| parse_timestamp(&control.updated_at).ok());
+    let since = resumed.map_or(ended, |at| ended.max(at));
+    since
+        .checked_add(RESTART_REPLAY_GRACE_SECS.seconds())
+        .is_ok_and(|deadline| now <= deadline)
 }
 
 fn finished_turn(run: &DispatchRun) -> Option<Ending> {
@@ -320,18 +412,21 @@ fn is_opted_in_from_snapshot(
     }
 }
 
-/// The agents that are opted in, may edit, are well, and are under their limits.
+/// The agents that are opted in for `shift.project_slug`, may edit, are well, and are under their
+/// limits.
 async fn available_workers(
     store: &dyn BridgeStore,
     config: &DispatchConfig,
     shift: &WorkQueueShift,
-    handouts: &[WorkQueueHandout],
+    shift_ids: &BTreeSet<String>,
+    project_handouts: &[WorkQueueHandout],
+    all_open_handouts: &[WorkQueueHandout],
     now: Timestamp,
 ) -> BridgeResult<Vec<Worker>> {
     let overrides = store.list_agent_dispatch_settings().await?;
     let has_members = store.hub_has_members().await?;
     let opt_in_map: BTreeMap<String, WorkQueueAgentOptIn> = store
-        .list_work_queue_agent_opt_ins()
+        .list_work_queue_agent_opt_ins(&shift.project_slug)
         .await?
         .into_iter()
         .map(|rec| (rec.agent_id.to_ascii_lowercase(), rec))
@@ -368,7 +463,9 @@ async fn available_workers(
             agent.max_concurrent.max(1),
             agent.daily_turn_cap,
             shift,
-            handouts,
+            shift_ids,
+            project_handouts,
+            all_open_handouts,
             &day_start,
             now,
             Some(agent),
@@ -380,7 +477,7 @@ async fn available_workers(
         }
     }
 
-    // Also include opted-in, online remote member agents.
+    // Also include opted-in, online remote member agents that belong to this project.
     if has_members {
         append_opted_in_member_workers(
             store,
@@ -388,7 +485,9 @@ async fn available_workers(
             &tokens,
             &seen_agents,
             shift,
-            handouts,
+            shift_ids,
+            project_handouts,
+            all_open_handouts,
             &day_start,
             now,
             &mut workers,
@@ -405,7 +504,9 @@ async fn build_worker_slot(
     slots: usize,
     daily_turn_cap: u64,
     shift: &WorkQueueShift,
-    handouts: &[WorkQueueHandout],
+    shift_ids: &BTreeSet<String>,
+    project_handouts: &[WorkQueueHandout],
+    all_open_handouts: &[WorkQueueHandout],
     day_start: &str,
     now: Timestamp,
     config: Option<bridge_dispatch::AgentDispatchConfig>,
@@ -418,10 +519,10 @@ async fn build_worker_slot(
     if is_unwell(&runs, &control, shift, now) {
         return Ok(None);
     }
-    let waiting = handouts
+    let waiting = all_open_handouts
         .iter()
         .filter(|h| h.state == HandoutState::Open && h.agent_id.eq_ignore_ascii_case(agent_id))
-        .filter(|h| turn_for(&runs, h).is_none())
+        .filter(|h| turn_for(&runs, h).is_none_or(|r| r.state.is_terminal()))
         .count();
     let running = runs.iter().filter(|r| !r.state.is_terminal()).count();
     let mut free = slots.saturating_sub(running + waiting) as u64;
@@ -432,11 +533,12 @@ async fn build_worker_slot(
     if free == 0 {
         return Ok(None);
     }
+    let handed = project_handouts
+        .iter()
+        .filter(|h| shift_ids.contains(&h.shift_id) && h.agent_id.eq_ignore_ascii_case(agent_id))
+        .count();
     Ok(Some(Worker {
-        handed: handouts
-            .iter()
-            .filter(|h| h.shift_id == shift.id && h.agent_id.eq_ignore_ascii_case(agent_id))
-            .count(),
+        handed,
         agent_id: agent_id.to_string(),
         free,
         config,
@@ -451,7 +553,9 @@ async fn append_opted_in_member_workers(
     tokens: &[bridge_core::TokenRecord],
     seen_agents: &BTreeSet<String>,
     shift: &WorkQueueShift,
-    handouts: &[WorkQueueHandout],
+    shift_ids: &BTreeSet<String>,
+    project_handouts: &[WorkQueueHandout],
+    all_open_handouts: &[WorkQueueHandout],
     day_start: &str,
     now: Timestamp,
     workers: &mut Vec<Worker>,
@@ -463,7 +567,9 @@ async fn append_opted_in_member_workers(
         .filter(|a| a.online)
         .map(|a| a.agent_id.to_ascii_lowercase())
         .collect();
-    let memberships = store.list_project_memberships(None, None).await?;
+    let memberships = store
+        .list_project_memberships(None, Some(&shift.project_slug))
+        .await?;
     let mut contributor_projects: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
     for m in memberships {
         if m.role != MemberRole::Viewer {
@@ -499,7 +605,9 @@ async fn append_opted_in_member_workers(
             1,
             0,
             shift,
-            handouts,
+            shift_ids,
+            project_handouts,
+            all_open_handouts,
             day_start,
             now,
             None,
@@ -519,8 +627,31 @@ async fn hand_out(
     shift: &WorkQueueShift,
     now: Timestamp,
 ) -> BridgeResult<usize> {
-    let handouts = store.list_work_queue_handouts(Some(&shift.id)).await?;
-    let mut workers = available_workers(store, config, shift, &handouts, now).await?;
+    let Some(project) = lookup_project_config(config, &shift.project_slug) else {
+        return Ok(0);
+    };
+    let project_settings = store.list_project_dispatch_settings().await?;
+    let policy = EffectiveProjectPolicy::resolve(project, &shift.project_slug, &project_settings);
+    // A turn that cannot edit cannot do a task.
+    if !policy.enabled || !policy.allow_agent_worktree_edit || policy.caps_to_read_only() {
+        return Ok(0);
+    }
+
+    let handouts = store
+        .list_work_queue_handouts(Some(&shift.project_slug), Some(&shift.id))
+        .await?;
+    let all_open_handouts = store.list_work_queue_handouts(None, None).await?;
+    let shift_ids = BTreeSet::from([shift.id.clone()]);
+    let mut workers = available_workers(
+        store,
+        config,
+        shift,
+        &shift_ids,
+        &handouts,
+        &all_open_handouts,
+        now,
+    )
+    .await?;
     if workers.is_empty() {
         return Ok(0);
     }
@@ -530,17 +661,7 @@ async fn hand_out(
         .map(|h| h.item_id.as_str())
         .collect();
     // Someone already working in a task's channel, woken there but not yet holding the claim.
-    let busy: BTreeSet<String> = store
-        .query_dispatch_runs(DispatchRunFilter {
-            active_only: true,
-            limit: Some(RECENT_RUNS),
-            ..DispatchRunFilter::default()
-        })
-        .await?
-        .into_iter()
-        .map(|r| r.scope_key)
-        .collect();
-    let project_settings = store.list_project_dispatch_settings().await?;
+    let busy = active_project_scopes(store, &shift.project_slug).await?;
     // Handed out but not started yet: each will take a turn from its goal's budget.
     let mut waiting: Vec<String> = handouts
         .iter()
@@ -551,58 +672,255 @@ async fn hand_out(
 
     let ready = store
         .list_items(ItemFilter {
+            project_slug: Some(shift.project_slug.clone()),
             status: Some(ItemStatus::Ready),
             ..ItemFilter::default()
         })
         .await?;
     let mut handed = 0;
     for item in ready {
+        if !item.project_slug.eq_ignore_ascii_case(&shift.project_slug) {
+            continue;
+        }
         let scope = item_scope(&item.id);
         if done.contains(item.id.as_str()) || busy.contains(&scope) {
             continue;
         }
-        let Some(project) = config.projects.get(&item.project_slug) else {
-            continue;
-        };
-        let policy =
-            EffectiveProjectPolicy::resolve(project, &item.project_slug, &project_settings);
-        // A turn that cannot edit cannot do a task.
-        if !policy.enabled || !policy.allow_agent_worktree_edit || policy.caps_to_read_only() {
-            continue;
+        if try_hand_out_item(
+            store,
+            &policy,
+            &mut workers,
+            &mut waiting,
+            &item,
+            &shift.id,
+            false,
+        )
+        .await?
+        {
+            handed += 1;
         }
-        // Spread the work: the agent handed the fewest tasks so far goes first.
-        let Some(worker) = workers
-            .iter_mut()
-            .filter(|w| {
-                w.free > 0
-                    && w.allows_project(&item.project_slug)
-                    && policy.allows_agent(&w.agent_id)
-            })
-            .min_by_key(|w| (w.handed, w.agent_id.clone()))
-        else {
-            continue;
-        };
-        if !store
-            .goal_scope_allows_agent_edits(&item.project_slug, &scope)
+    }
+    Ok(handed)
+}
+
+fn synthetic_auto_drive_shift(project_slug: &str, now: Timestamp) -> WorkQueueShift {
+    WorkQueueShift {
+        project_slug: project_slug.to_string(),
+        id: format!("auto-drive:{project_slug}"),
+        stop_at: format_timestamp(
+            now.checked_add(AUTO_DRIVE_FAILURE_WINDOW_HOURS.hours())
+                .unwrap_or(now),
+        ),
+        started_at: format_timestamp(
+            now.checked_sub(AUTO_DRIVE_FAILURE_WINDOW_HOURS.hours())
+                .unwrap_or(now),
+        ),
+        started_by: SYSTEM_AUTHOR_ID.to_string(),
+    }
+}
+
+async fn active_project_scopes(
+    store: &dyn BridgeStore,
+    project_slug: &str,
+) -> BridgeResult<BTreeSet<String>> {
+    Ok(store
+        .query_dispatch_runs(DispatchRunFilter {
+            project_slug: Some(project_slug.to_string()),
+            active_only: true,
+            limit: Some(RECENT_RUNS),
+            ..DispatchRunFilter::default()
+        })
+        .await?
+        .into_iter()
+        .map(|r| r.scope_key)
+        .collect())
+}
+
+/// Spreads work across eligible workers: fewest tasks handed so far first, breaking ties by handle.
+fn candidate_worker_indices(
+    workers: &[Worker],
+    project_slug: &str,
+    policy: &EffectiveProjectPolicy,
+) -> Vec<usize> {
+    let mut indices: Vec<usize> = workers
+        .iter()
+        .enumerate()
+        .filter(|(_, w)| {
+            w.free > 0 && w.allows_project(project_slug) && policy.allows_agent(&w.agent_id)
+        })
+        .map(|(idx, _)| idx)
+        .collect();
+    indices.sort_by(|&a, &b| {
+        (workers[a].handed, workers[a].agent_id.as_str())
+            .cmp(&(workers[b].handed, workers[b].agent_id.as_str()))
+    });
+    indices
+}
+
+async fn try_hand_out_item(
+    store: &dyn BridgeStore,
+    policy: &EffectiveProjectPolicy,
+    workers: &mut [Worker],
+    waiting: &mut Vec<String>,
+    item: &WorkItem,
+    shift_id: &str,
+    allow_milestone_auto_drive: bool,
+) -> BridgeResult<bool> {
+    let candidates = candidate_worker_indices(workers, &item.project_slug, policy);
+    if candidates.is_empty() {
+        return Ok(false);
+    }
+    let scope = item_scope(&item.id);
+    if !store
+        .goal_scope_allows_agent_edits(&item.project_slug, &scope)
+        .await?
+        || store
+            .goal_budget_spent(&item.project_slug, &scope, waiting.clone())
             .await?
-            || store
-                .goal_budget_spent(&item.project_slug, &scope, waiting.clone())
-                .await?
+    {
+        return Ok(false);
+    }
+    for idx in candidates {
+        let task = HandOutTask {
+            shift_id: shift_id.to_string(),
+            item_id: item.id.clone(),
+            agent_id: workers[idx].agent_id.clone(),
+            lease_secs: LEASE_SECS,
+            allow_milestone_auto_drive,
+        };
+        if store.hand_out_task(task).await?.is_some() {
+            info!(
+                agent = %workers[idx].agent_id,
+                item = %item.id,
+                shift = shift_id,
+                "work queue handed out a task"
+            );
+            workers[idx].free -= 1;
+            workers[idx].handed += 1;
+            waiting.push(scope);
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+async fn load_milestone_handouts(
+    store: &dyn BridgeStore,
+    project_slug: &str,
+    milestones: &BTreeSet<String>,
+) -> BridgeResult<(BTreeSet<String>, Vec<WorkQueueHandout>)> {
+    let mut shift_ids = BTreeSet::new();
+    let mut handouts = Vec::new();
+    let mut seen_ids = BTreeSet::new();
+    for milestone_id in milestones {
+        let shift_id = milestone_auto_drive_shift_id(milestone_id);
+        for handout in store
+            .list_work_queue_handouts(Some(project_slug), Some(&shift_id))
+            .await?
+        {
+            if seen_ids.insert(handout.id.clone()) {
+                handouts.push(handout);
+            }
+        }
+        shift_ids.insert(shift_id);
+    }
+    Ok((shift_ids, handouts))
+}
+
+/// Hands out ready tasks belonging to active `auto_drive` milestones on `project_slug` when no
+/// human `WorkQueueShift` already covers the whole project. Goes through
+/// [`BridgeStore::hand_out_task`] so handouts write real `work_queue_handouts` rows settled by
+/// [`settle`] and enforce `MAX_RETURNS`, shared-project delegation/origin stamping, and
+/// cross-project concurrency and daily caps.
+async fn hand_out_auto_drive_milestones(
+    store: &dyn BridgeStore,
+    config: &DispatchConfig,
+    project_slug: &str,
+    milestones: &BTreeSet<String>,
+    now: Timestamp,
+) -> BridgeResult<usize> {
+    let Some(project) = lookup_project_config(config, project_slug) else {
+        return Ok(0);
+    };
+    let project_settings = store.list_project_dispatch_settings().await?;
+    let policy = EffectiveProjectPolicy::resolve(project, project_slug, &project_settings);
+    if !policy.enabled || !policy.allow_agent_worktree_edit || policy.caps_to_read_only() {
+        return Ok(0);
+    }
+
+    let (milestone_shift_ids, project_handouts) =
+        load_milestone_handouts(store, project_slug, milestones).await?;
+    let all_open_handouts = store.list_work_queue_handouts(None, None).await?;
+    let shift = synthetic_auto_drive_shift(project_slug, now);
+    let mut workers = available_workers(
+        store,
+        config,
+        &shift,
+        &milestone_shift_ids,
+        &project_handouts,
+        &all_open_handouts,
+        now,
+    )
+    .await?;
+    if workers.is_empty() {
+        return Ok(0);
+    }
+
+    let done: BTreeSet<(String, String)> = project_handouts
+        .iter()
+        .filter(|h| milestone_shift_ids.contains(&h.shift_id) && h.state != HandoutState::Returned)
+        .map(|h| (h.shift_id.clone(), h.item_id.clone()))
+        .collect();
+    let busy = active_project_scopes(store, project_slug).await?;
+    let mut waiting: Vec<String> = all_open_handouts
+        .iter()
+        .filter(|h| {
+            h.state == HandoutState::Open && h.project_slug.eq_ignore_ascii_case(project_slug)
+        })
+        .map(|h| item_scope(&h.item_id))
+        .filter(|scope| !busy.contains(scope))
+        .collect();
+
+    let ready = store
+        .list_items(ItemFilter {
+            project_slug: Some(project_slug.to_string()),
+            status: Some(ItemStatus::Ready),
+            ..ItemFilter::default()
+        })
+        .await?;
+    let mut handed = 0;
+    for item in ready {
+        if !item.project_slug.eq_ignore_ascii_case(project_slug)
+            || item.archived_at.is_some()
+            || item.pr_number.is_some()
+            || !matches!(item.kind, ItemKind::Task | ItemKind::Bug)
         {
             continue;
         }
-        let task = HandOutTask {
-            shift_id: shift.id.clone(),
-            item_id: item.id.clone(),
-            agent_id: worker.agent_id.clone(),
-            lease_secs: LEASE_SECS,
+        let Some(milestone_id) = item
+            .milestone_id
+            .as_deref()
+            .filter(|mid| milestones.contains(*mid))
+        else {
+            continue;
         };
-        if store.hand_out_task(task).await?.is_some() {
-            info!(agent = %worker.agent_id, item = %item.id, "work queue handed out a task");
-            worker.free -= 1;
-            worker.handed += 1;
+        let shift_id = milestone_auto_drive_shift_id(milestone_id);
+        let scope = item_scope(&item.id);
+        if done.contains(&(shift_id.clone(), item.id.clone())) || busy.contains(&scope) {
+            continue;
+        }
+        if try_hand_out_item(
+            store,
+            &policy,
+            &mut workers,
+            &mut waiting,
+            &item,
+            &shift_id,
+            true,
+        )
+        .await?
+        {
             handed += 1;
-            waiting.push(scope);
         }
     }
     Ok(handed)

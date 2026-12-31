@@ -726,6 +726,7 @@ mod tests {
             head_sha: Some("1234567890abcdef".to_string()),
             checks_status: Some("passing".to_string()),
             is_draft: false,
+            is_fork: false,
             has_conflicts: None,
             parent_id: None,
             blocked_by: Vec::new(),

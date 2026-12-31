@@ -3,12 +3,14 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use bridge_core::{
-    AUTOCLOSE_EXTERNAL_REF_PREFIX, AUTOPILOT_EXTERNAL_REF_PREFIX,
-    AUTOPILOT_HEALTH_EXTERNAL_REF_PREFIX, AUTOPILOT_WORK_EXTERNAL_REF_PREFIX, AgentRole,
-    BridgeError, BridgeResult, DAILY_REPORT_EXTERNAL_REF_PREFIX, DEFAULT_MESSAGE_LIMIT,
-    ForumThread, GOAL_CHECKIN_EXTERNAL_REF_PREFIX, HEALTH_ALERT_EXTERNAL_REF_PREFIX,
-    MAX_MESSAGE_LIMIT, Message, MessageRead, MessageReadEvent, MessageSource, Origin, PostMessage,
-    ReadMessagesFilter, SYSTEM_AUTHOR_ID, WAKEUP_EXTERNAL_REF_PREFIX,
+    AC_OPEN_ON_MERGE_EXTERNAL_REF_PREFIX, AUTOCLOSE_EXTERNAL_REF_PREFIX,
+    AUTOPILOT_EXTERNAL_REF_PREFIX, AUTOPILOT_HEALTH_EXTERNAL_REF_PREFIX,
+    AUTOPILOT_WORK_EXTERNAL_REF_PREFIX, AgentRole, BridgeError, BridgeResult,
+    DAILY_REPORT_EXTERNAL_REF_PREFIX, DEFAULT_MESSAGE_LIMIT, ForumThread,
+    GOAL_CHECKIN_EXTERNAL_REF_PREFIX, HEALTH_ALERT_EXTERNAL_REF_PREFIX, MAX_MESSAGE_LIMIT, Message,
+    MessageRead, MessageReadEvent, MessageSource, ORCH_STEER_EXTERNAL_REF_PREFIX, Origin,
+    PostMessage, ReadMessagesFilter, SUBAGENT_READ_EXTERNAL_REF_PREFIX,
+    SUBAGENT_WORK_EXTERNAL_REF_PREFIX, SYSTEM_AUTHOR_ID, WAKEUP_EXTERNAL_REF_PREFIX,
     WORK_QUEUE_EXTERNAL_REF_PREFIX, extract_mentions, now_rfc3339, resolve_mentions_against_agents,
 };
 use rusqlite::types::Value;
@@ -23,7 +25,7 @@ const THREAD_CHANNEL_PREFIX: &str = "thread:";
 
 const MESSAGE_COLUMNS: &str = "
     seq, project_slug, channel, author_id, author_display,
-    author_role, body, mentions_json, source, external_ref, created_at, pinned
+    author_role, body, mentions_json, source, external_ref, created_at, pinned, quiet
 ";
 
 /// Result of [`post_message`], including whether a new row was inserted and any updated thread.
@@ -77,6 +79,10 @@ fn row_to_message(row: &Row<'_>) -> BridgeResult<Message> {
         pinned: row
             .get::<_, i64>(11)
             .map_err(|err| map_sqlite_err("read messages.pinned", &err))?
+            != 0,
+        quiet: row
+            .get::<_, i64>(12)
+            .map_err(|err| map_sqlite_err("read messages.quiet", &err))?
             != 0,
         reads: Vec::new(),
         not_started: Vec::new(),
@@ -234,7 +240,7 @@ pub(crate) fn insert_session_message_in_tx(
     session_run_id: Option<&str>,
 ) -> BridgeResult<PostedMessageOutcome> {
     let raw_mentions = merge_mentions(&[&input.body], &input.mentions);
-    insert_in_tx(tx, input, &raw_mentions, session_run_id, None)
+    insert_in_tx(tx, input, &raw_mentions, session_run_id, None, false)
 }
 
 /// Who a posted message mentions.
@@ -255,7 +261,7 @@ pub(crate) fn insert_quoting_message_in_tx(
     authored_texts: &[&str],
 ) -> BridgeResult<PostedMessageOutcome> {
     let raw_mentions = merge_mentions(authored_texts, &input.mentions);
-    insert_in_tx(tx, input, &raw_mentions, None, None)
+    insert_in_tx(tx, input, &raw_mentions, None, None, false)
 }
 
 /// [`insert_message_in_tx`] for a hub message that an action by `actor` caused.
@@ -265,7 +271,7 @@ pub(crate) fn insert_caused_message_in_tx(
     actor: Option<&Origin>,
 ) -> BridgeResult<PostedMessageOutcome> {
     let raw_mentions = merge_mentions(&[&input.body], &input.mentions);
-    insert_in_tx(tx, input, &raw_mentions, None, actor)
+    insert_in_tx(tx, input, &raw_mentions, None, actor, false)
 }
 
 #[allow(clippy::too_many_lines)]
@@ -275,6 +281,7 @@ fn insert_in_tx(
     raw_mentions: &[String],
     session_run_id: Option<&str>,
     actor: Option<&Origin>,
+    quiet: bool,
 ) -> BridgeResult<PostedMessageOutcome> {
     let project_slug = require_non_empty("project_slug", &input.project_slug)?.to_string();
     let channel = require_non_empty("channel", &input.channel)?.to_string();
@@ -321,8 +328,8 @@ fn insert_in_tx(
     tx.execute(
         "INSERT INTO messages (
             project_slug, channel, author_id, author_display, author_role, body,
-            mentions_json, source, external_ref, created_at, origin_json
-        ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)",
+            mentions_json, source, external_ref, created_at, origin_json, quiet
+        ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)",
         params![
             project_slug,
             channel,
@@ -335,6 +342,7 @@ fn insert_in_tx(
             external_ref,
             created_at,
             origin_json,
+            i64::from(quiet),
         ],
     )
     .map_err(|err| map_sqlite_err("insert message", &err))?;
@@ -378,6 +386,7 @@ fn insert_in_tx(
         source: input.source,
         external_ref,
         pinned: false,
+        quiet,
         reads: Vec::new(),
         not_started: Vec::new(),
         created_at,
@@ -437,6 +446,10 @@ pub(crate) fn post_message(
                 AUTOPILOT_HEALTH_EXTERNAL_REF_PREFIX,
                 DAILY_REPORT_EXTERNAL_REF_PREFIX,
                 HEALTH_ALERT_EXTERNAL_REF_PREFIX,
+                SUBAGENT_WORK_EXTERNAL_REF_PREFIX,
+                SUBAGENT_READ_EXTERNAL_REF_PREFIX,
+                ORCH_STEER_EXTERNAL_REF_PREFIX,
+                AC_OPEN_ON_MERGE_EXTERNAL_REF_PREFIX,
             ] {
                 if trimmed.starts_with(prefix) {
                     return Err(BridgeError::InvalidInput(format!(
@@ -451,7 +464,7 @@ pub(crate) fn post_message(
         .map_err(|err| map_sqlite_err("begin post_message tx", &err))?;
     let outcome = match mentions {
         Mentions::Named => insert_session_message_in_tx(&tx, input, session_run_id)?,
-        Mentions::Nobody => insert_in_tx(&tx, input, &[], session_run_id, None)?,
+        Mentions::Nobody => insert_in_tx(&tx, input, &[], session_run_id, None, true)?,
     };
     tx.commit()
         .map_err(|err| map_sqlite_err("commit post_message tx", &err))?;
@@ -720,6 +733,9 @@ pub(crate) fn read_messages(
     if let Some(ref channel) = filter.channel {
         sql.push_str(" AND channel = ?");
         values.push(Value::Text(channel.clone()));
+    }
+    if filter.exclude_subagent_channels {
+        sql.push_str(" AND channel NOT LIKE 'subagent:%'");
     }
     if let Some(since) = filter.since {
         sql.push_str(" AND seq > ?");

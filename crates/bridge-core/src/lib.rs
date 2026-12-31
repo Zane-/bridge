@@ -3,6 +3,7 @@
 pub mod access;
 pub mod auth;
 pub mod autopilot;
+pub mod build_lease;
 pub mod checks;
 pub mod config;
 pub mod diff;
@@ -21,12 +22,15 @@ pub mod pr_refs;
 pub mod runs;
 pub mod skill;
 pub mod store;
+pub mod subagent;
 pub mod task_sync;
 pub mod time;
+pub mod toolchains;
 pub mod turn_reason;
 pub mod types;
 pub mod usage_limit;
 pub mod verify;
+pub mod voice;
 pub mod work_queue;
 
 pub use auth::{
@@ -37,15 +41,24 @@ pub use auth::{
 pub use autopilot::{
     AUTOPILOT_EXTERNAL_REF_PREFIX, AUTOPILOT_HEALTH_EXTERNAL_REF_PREFIX,
     AUTOPILOT_WORK_EXTERNAL_REF_PREFIX, AutopilotAction, AutopilotRule, AutopilotRun,
-    AutopilotRunOutcome, AutopilotTrigger, CreateAutopilotRule, DEFAULT_AUTOPILOT_COOLDOWN_SECS,
-    MAX_AUTOPILOT_COOLDOWN_SECS, MAX_AUTOPILOT_DESCRIPTION_CHARS, MAX_AUTOPILOT_NAME_CHARS,
-    MAX_AUTOPILOT_PROMPT_CHARS, MAX_AUTOPILOT_RULES_PER_PROJECT, MAX_AUTOPILOT_RUNS_PER_RULE,
-    MAX_SCHEDULE_INTERVAL_MINS, MIN_AUTOPILOT_COOLDOWN_SECS, MIN_SCHEDULE_INTERVAL_MINS,
-    RecordAutopilotRun, UpdateAutopilotRule, ValidatedAutopilotSpec,
-    all_required_suites_passed_for_sha, render_autopilot_prompt, validate_autopilot_spec,
+    AutopilotRunOutcome, AutopilotTrigger, ChecksStatusClass, CreateAutopilotRule,
+    DEFAULT_AUTOPILOT_COOLDOWN_SECS, MAX_AUTOPILOT_COOLDOWN_SECS, MAX_AUTOPILOT_DESCRIPTION_CHARS,
+    MAX_AUTOPILOT_NAME_CHARS, MAX_AUTOPILOT_PROMPT_CHARS, MAX_AUTOPILOT_RULES_PER_PROJECT,
+    MAX_AUTOPILOT_RUNS_PER_RULE, MAX_SCHEDULE_INTERVAL_MINS, MIN_AUTOPILOT_COOLDOWN_SECS,
+    MIN_SCHEDULE_INTERVAL_MINS, RecordAutopilotRun, UpdateAutopilotRule, ValidatedAutopilotSpec,
+    all_required_suites_passed_for_sha, classify_checks_status, render_autopilot_prompt,
+    validate_autopilot_spec,
+};
+pub use build_lease::{
+    AcquireBuildLeaseRequest, AcquireBuildLeaseResponse, ActiveBuildLease,
+    BUILD_LEASE_AGING_BUMP_SECS, BUILD_LEASE_BACKFILL_HEAD_GRACE_SECS, BuildLeaseAcquireStatus,
+    BuildLeaseScheduler, BuildLeaseSnapshot, BuildLeaseWaitReason, BuildPriority,
+    DEFAULT_BUILD_LEASE_TTL_SECS, DEFAULT_BUILD_LEASE_UNITS, HostLoadMetrics,
+    MAX_BUILD_LEASE_TTL_SECS, MIN_BUILD_LEASE_TTL_SECS, QUEUED_WAITER_STALE_SECS, QueuedBuildLease,
+    default_load_high_watermark, default_pool_capacity,
 };
 pub use checks::{FailedCheck, ItemChecks, PullRequestChecks, failure_log_tail};
-pub use config::{BridgeConfig, DiscordConfig, GitHubConfig};
+pub use config::{BridgeConfig, DiscordConfig, GitHubConfig, VoiceConfig};
 pub use diff::{
     DIFF_MAX_FILES, DIFF_MAX_LINE_CHARS, DIFF_MAX_LINES_PER_FILE, DIFF_MAX_TOTAL_BYTES, DiffFile,
     DiffFileStatus, DiffHunk, DiffLimits, DiffLine, DiffLineKind, DiffSource, ItemDiffResponse,
@@ -87,7 +100,7 @@ pub use handoff::{
 };
 pub use masking::{
     MaskCredentials, is_typed_by_person, mask_agent_text, masked, redact_known_credentials,
-    redact_secrets, typed_by_person,
+    redact_secrets, request_by_person, typed_by_person,
 };
 pub use model_catalog::{
     AgentHarnessInfo, AgentPhaseModelOverrides, DispatchModelCatalogResponse, HarnessCatalog,
@@ -115,25 +128,34 @@ pub use skill::{
     select_skills_for_mode, validate_skill_spec,
 };
 pub use store::{
-    AUTOCLOSE_EXTERNAL_REF_PREFIX, AcquireLock, ActingSession, ApprovalFilter, AuthorModelPatch,
-    BridgeStore, ChatSearchQuery, ClaimDispatch, ClaimItem, CompleteDispatchRun, CreateApproval,
-    CreateAttachment, CreateItem, CreateMilestone, CreateThread, CreateToken, CreatedToken,
-    DAILY_REPORT_EXTERNAL_REF_PREFIX, DEFAULT_AGENT_ONLINE_TTL_SECS, DEFAULT_APPROVAL_TTL_SECS,
-    DEFAULT_LEASE_SECS, DEFAULT_LOCK_TTL_SECS, DEFAULT_MAX_ATTACHMENT_STORAGE_BYTES,
-    DEFAULT_MCP_TYPING_TTL_SECS, DEFAULT_MESSAGE_LIMIT, DEFAULT_SEARCH_LIMIT,
-    DEFAULT_TYPING_TTL_SECS, DEFAULT_WAITER_GRACE_SECS, DEV_NO_AUTH_AGENT_ID, DecideApproval,
-    DispatchRouteFilter, DispatchRunFilter, GITHUB_AUTHOR_ID, HEALTH_ALERT_EXTERNAL_REF_PREFIX,
-    ItemFilter, MAX_APPROVAL_TTL_SECS, MAX_ATTACHMENT_BYTES, MAX_DECISION_OPTIONS,
-    MAX_DECISION_OTHER_CHARS, MAX_MESSAGE_LIMIT, MAX_SEARCH_LIMIT, MAX_TYPING_STATUS_LEN,
-    MAX_TYPING_TTL_SECS, MIN_APPROVAL_TTL_SECS, PostMessage, ProjectDispatchSettingsPatch,
-    ReadMessagesFilter, RedeemedInvite, RegisterAgent, RegisterPushDevice, ReleaseItem,
-    ReleaseLock, ReviewQueueFilter, SENDTO_EXTERNAL_REF_PREFIX, SYSTEM_AUTHOR_ID, SetTyping,
-    SubmitReview, TALK_ONLY_CLAIM_REASON, THREAD_OP_EXTERNAL_REF_PREFIX, ThreadFilter,
-    UpdateDispatchRunWorkspace, UpdateFinding, UpdateItem, UpdateMilestone,
-    UpdateNotificationPreferences, UpdateThread, UpsertProject, UpsertUserProfile,
-    WAKEUP_EXTERNAL_REF_PREFIX, thread_channel, thread_op_external_ref, validate_target_date,
+    AC_OPEN_ON_MERGE_EXTERNAL_REF_PREFIX, AUTOCLOSE_EXTERNAL_REF_PREFIX, AcquireLock,
+    ActingSession, ApprovalFilter, AuthorModelPatch, BridgeStore, ChatSearchQuery, ClaimDispatch,
+    ClaimItem, CompleteDispatchRun, CreateApproval, CreateAttachment, CreateItem, CreateMilestone,
+    CreateThread, CreateToken, CreatedToken, DAILY_REPORT_EXTERNAL_REF_PREFIX,
+    DEFAULT_AGENT_ONLINE_TTL_SECS, DEFAULT_APPROVAL_TTL_SECS, DEFAULT_LEASE_SECS,
+    DEFAULT_LOCK_TTL_SECS, DEFAULT_MAX_ATTACHMENT_STORAGE_BYTES, DEFAULT_MCP_TYPING_TTL_SECS,
+    DEFAULT_MESSAGE_LIMIT, DEFAULT_SEARCH_LIMIT, DEFAULT_TYPING_TTL_SECS,
+    DEFAULT_WAITER_GRACE_SECS, DEV_NO_AUTH_AGENT_ID, DecideApproval, DispatchRouteFilter,
+    DispatchRunFilter, GITHUB_AUTHOR_ID, HEALTH_ALERT_EXTERNAL_REF_PREFIX, ItemFilter,
+    MAX_APPROVAL_TTL_SECS, MAX_ATTACHMENT_BYTES, MAX_DECISION_OPTIONS, MAX_DECISION_OTHER_CHARS,
+    MAX_MESSAGE_LIMIT, MAX_SEARCH_LIMIT, MAX_TYPING_STATUS_LEN, MAX_TYPING_TTL_SECS,
+    MIN_APPROVAL_TTL_SECS, PostMessage, ProjectDispatchSettingsPatch, ReadMessagesFilter,
+    RedeemedInvite, RegisterAgent, RegisterPushDevice, ReleaseItem, ReleaseLock, ReviewQueueFilter,
+    SENDTO_EXTERNAL_REF_PREFIX, SYSTEM_AUTHOR_ID, SetTyping, SubmitReview, TALK_ONLY_CLAIM_REASON,
+    THREAD_OP_EXTERNAL_REF_PREFIX, ThreadFilter, UpdateDispatchRunWorkspace, UpdateFinding,
+    UpdateItem, UpdateMilestone, UpdateNotificationPreferences, UpdateThread, UpsertProject,
+    UpsertUserProfile, WAKEUP_EXTERNAL_REF_PREFIX, thread_channel, thread_op_external_ref,
+    validate_target_date,
 };
 pub use store::{GOAL_BUDGET_CLAIM_REASON, MEMBER_LIMIT_CLAIM_REASON, WORK_BUSY_CLAIM_REASON};
+pub use subagent::{
+    CreateSubagentTask, DEFAULT_SUBAGENT_WAIT_TIMEOUT_SECS, MAX_ACTIVE_SUBAGENTS_PER_PARENT,
+    MAX_SUBAGENT_DEPTH, MAX_SUBAGENT_PROMPT_CHARS, MAX_SUBAGENT_RESULT_SUMMARY_CHARS,
+    MAX_SUBAGENT_ROLE_CHARS, MAX_SUBAGENT_WAIT_TIMEOUT_SECS, ORCH_STEER_EXTERNAL_REF_PREFIX,
+    SUBAGENT_CHANNEL_PREFIX, SUBAGENT_READ_EXTERNAL_REF_PREFIX, SUBAGENT_WORK_EXTERNAL_REF_PREFIX,
+    SubagentFilter, SubagentStatus, SubagentTask, SubagentWorktreeMode, UpdateSubagentTask,
+    subagent_channel, subagent_external_ref, subagent_id_from_channel,
+};
 pub use task_sync::{
     ApplyTaskExport, DEFAULT_TASK_SYNC_TIMEOUT_SECS, DroppedBlocker, EXTERNAL_ID_TITLE_SEPARATOR,
     ExportedMilestone, ExportedTask, TASK_EXPORT_FORMAT, TaskExport, TaskSyncConfig,
@@ -143,24 +165,35 @@ pub use time::{
     format_timestamp, is_expired, now_rfc3339, now_utc, parse_timestamp, rfc3339_after_secs,
     rfc3339_after_secs_from, start_of_utc_day, utc_date_key,
 };
+pub use toolchains::{
+    CORE_READ_ONLY_COMMANDS, DEFAULT_FALLBACK_TOOLCHAINS, MAX_ALLOWED_COMMAND_CHARS,
+    MAX_PROJECT_ALLOWED_COMMANDS, TOOL_APPROVAL_ALLOW_ALWAYS_PREFIX, TOOL_APPROVAL_ALLOW_ONCE,
+    TOOL_APPROVAL_DENY, TOOL_COMMAND_APPROVAL_ACTION_KIND, ToolchainPreset,
+    detect_toolchains_in_dir, extract_approvable_command, is_core_read_only_command,
+    normalize_allowed_commands, normalize_toolchains, validate_allowed_command,
+};
 pub use turn_reason::{TurnReason, TurnReasonStats, TurnTrigger};
 pub use types::{
     AcceptanceCriterion, ActiveWaiter, AgentDispatchSettings, AgentPresence, AgentRole,
     ApprovalKind, ApprovalOption, ApprovalOptionInput, ApprovalOptionSpec, ApprovalRequest,
     ApprovalState, AttachmentMeta, ChatSearchHit, ClaimDispatchOutcome, CreateInvite,
     CreatedInvite, DEFAULT_INVITE_TTL_SECS, DEFAULT_THREAD_CATEGORY, DISPATCHED_PROFILE_HEADER,
-    DISPATCHED_RUN_HEADER, DISPATCHED_SESSION_HEADER, DelegationGrant, DispatchControl,
-    DispatchRun, DispatchRunState, DriverCapabilities, FindingSeverity, FindingState,
-    FindingUpdate, ForumThread, HUB_OWNER_GRANTEE, HandoffPacket, HubEvent, ItemKind, ItemStatus,
-    LocalProjectDispatch, MAX_FINDING_NOTE_CHARS, MAX_INVITE_TTL_SECS, MAX_MEMBER_HANDLE_LEN,
-    MAX_MEMBER_HANDLES, MAX_MEMBER_NAME_LEN, MAX_MEMBER_TOKENS, MAX_PROFILE_AVATAR_BYTES,
-    MAX_PROFILE_DISPLAY_NAME_LEN, MIN_INVITE_TTL_SECS, Member, MemberRole, MemberWorkGrant,
-    Message, MessageRead, MessageReadEvent, MessageSource, Milestone, MilestoneCounts,
-    MilestoneStatus, NotificationPreferences, PermissionProfile, PrMergeMethod, Priority, Project,
-    ProjectChannel, ProjectDispatchSettings, ProjectInvite, ProjectMembership, PushDevice,
-    RedeemInvite, ReleaseSeen, ResourceLock, ReviewFinding, ReviewRecord, ReviewVerdict,
-    SearchHitKind, SearchScope, SessionRoute, SessionState, StoredAttachment, StoredUserAvatar,
-    ThreadFollow, TokenRecord, TypingIndicator, UserProfile, WorkItem,
+    DISPATCHED_RUN_HEADER, DISPATCHED_SESSION_HEADER, DefaultBranchChecks, DelegationGrant,
+    DispatchControl, DispatchRun, DispatchRunState, DriverCapabilities, FindingSeverity,
+    FindingState, FindingUpdate, ForumThread, HUB_OWNER_GRANTEE, HandoffPacket, HubEvent, ItemKind,
+    ItemStatus, LocalProjectDispatch, MAX_FINDING_NOTE_CHARS, MAX_INVITE_TTL_SECS,
+    MAX_MEMBER_HANDLE_LEN, MAX_MEMBER_HANDLES, MAX_MEMBER_NAME_LEN, MAX_MEMBER_TOKENS,
+    MAX_PROFILE_AVATAR_BYTES, MAX_PROFILE_DISPLAY_NAME_LEN, MAX_PROJECT_ICON_BYTES,
+    MERGE_APPROVAL_ACTION_KINDS, MIN_INVITE_TTL_SECS, Member, MemberRole, MemberWorkGrant, Message,
+    MessageRead, MessageReadEvent, MessageSource, Milestone, MilestoneCounts, MilestoneStatus,
+    NotificationPreferences, PermissionProfile, PrMergeMethod, Priority, Project, ProjectChannel,
+    ProjectDispatchSettings, ProjectInvite, ProjectMembership, PushDevice, RedeemInvite,
+    ReleaseSeen, ResourceLock, ReviewFinding, ReviewRecord, ReviewVerdict, SearchHitKind,
+    SearchScope, SessionRoute, SessionState, StallKind, StalledItem, StoredAttachment,
+    StoredProjectIcon, StoredUserAvatar, THREAD_CATEGORY_GOALS, THREAD_CATEGORY_MILESTONES,
+    ThreadFollow, ThreadWakeMode, TokenRecord, TypingIndicator, UserProfile, WorkItem,
+    extract_merge_approval_pr_number, has_unchecked_acceptance_criteria,
+    is_merge_approval_action_kind,
 };
 pub use usage_limit::UsageLimit;
 pub use verify::{
@@ -168,7 +201,15 @@ pub use verify::{
     UpdateVerificationRun, VERIFY_LOG_TAIL_BYTES, VerificationFilter, VerificationRun,
     VerificationState, VerifySuite, is_full_commit_sha, normalize_verify_suites, tail_utf8,
 };
+pub use voice::{
+    Call, CallHealth, CallLine, CallParticipant, CallProposal, HeardLine, LATE_LINE_SECS,
+    MAX_CALL_LINE_CHARS, MAX_CALL_TITLE_CHARS, MAX_OPEN_PROPOSALS, MAX_PROPOSAL_DESCRIPTION_CHARS,
+    MAX_PROPOSAL_FEEDBACK_CHARS, MAX_PROPOSAL_TITLE_CHARS, MAX_UTTERANCE_ID_CHARS, NewProposal,
+    ParticipantKind, ProposalChange, ProposalKind, ProposalState, ServiceHealth, Speech,
+    SpeechCommand, SpeechReport, SpeechState, VendorStatus,
+};
 pub use work_queue::{
-    CloseHandout, HandOutTask, HandoutState, WORK_QUEUE_EXTERNAL_REF_PREFIX, WorkQueueAgentOptIn,
-    WorkQueueHandout, WorkQueueShift,
+    CloseHandout, HandOutTask, HandoutState, MILESTONE_AUTO_DRIVE_SHIFT_PREFIX,
+    WORK_QUEUE_EXTERNAL_REF_PREFIX, WorkQueueAgentOptIn, WorkQueueHandout, WorkQueueShift,
+    milestone_auto_drive_shift_id,
 };

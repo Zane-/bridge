@@ -164,6 +164,13 @@ class SetupHelperTests(unittest.TestCase):
         )
         self.assertIn('exec "/usr/local/bin/bridge" serve', sh)
         self.assertIn('--default-project "orbit"', sh)
+        self.assertNotIn("--config", sh)
+
+        # A hand-written hub.toml (voice calls live there) survives running setup again.
+        with tempfile.TemporaryDirectory() as tmp:
+            (Path(tmp) / "hub.toml").write_text("[voice]\n", encoding="utf-8")
+            sh = bridge_setup.render_run_hub_sh(Path("/usr/local/bin/bridge"), Path(tmp), 7777, "", 120, [])
+            self.assertIn(f'--config "{Path(tmp) / "hub.toml"}"', sh)
         plist = bridge_setup.render_launchd_plist("io.bridge.hub", Path("/tmp/run-hub.sh"), Path("/tmp/bridge-data"))
         self.assertIn("<string>io.bridge.hub</string>", plist)
         unit = bridge_setup.render_systemd_unit(Path("/tmp/run-hub.sh"), Path("/tmp/bridge-data"))

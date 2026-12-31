@@ -5,9 +5,11 @@
 //! record-first Hub claims, interactive waiter stand-down, bounce caps, and turn/idle rotation.
 
 pub mod agy_stream;
+pub mod call_session;
 pub mod config;
 pub mod driver;
 pub mod hub_client;
+pub mod lease_shims;
 pub mod models;
 pub mod prompt;
 pub mod router;
@@ -20,13 +22,13 @@ pub use agy_stream::{
     AgyTranscriptParser, default_agy_brain_dir, prompt_fingerprint, transcript_path_for_session,
 };
 pub use config::{
-    AgentDispatchConfig, ConfigError, DEFAULT_CLAUDE_READ_REVIEW_TOOLS,
-    DEFAULT_CLAUDE_WORKTREE_EDIT_TOOLS, DEFAULT_DAILY_TURN_CAP, DEFAULT_DISPATCH_HUB_URL,
-    DEFAULT_DISPATCH_WAITER_GRACE_SECS, DEFAULT_MAX_AGENT_BOUNCES, DEFAULT_MAX_CONCURRENT,
-    DEFAULT_POLL_INTERVAL_SECS, DEFAULT_ROTATE_AFTER_IDLE_SECS, DEFAULT_ROTATE_AFTER_TURNS,
-    DEFAULT_TURN_TIMEOUT_SECS, DispatchConfig, DriverRuntime, EffectiveProjectPolicy,
-    PERMITTED_READ_REVIEW_TOOLS, PERMITTED_WORKTREE_EDIT_TOOLS, ProjectDispatchConfig,
-    starter_config_toml,
+    AgentDispatchConfig, CLAUDE_WORKTREE_EDIT_CORE_TOOLS, ConfigError,
+    DEFAULT_CLAUDE_READ_REVIEW_TOOLS, DEFAULT_CLAUDE_WORKTREE_EDIT_TOOLS, DEFAULT_DAILY_TURN_CAP,
+    DEFAULT_DISPATCH_HUB_URL, DEFAULT_DISPATCH_WAITER_GRACE_SECS, DEFAULT_MAX_AGENT_BOUNCES,
+    DEFAULT_MAX_CONCURRENT, DEFAULT_POLL_INTERVAL_SECS, DEFAULT_ROTATE_AFTER_IDLE_SECS,
+    DEFAULT_ROTATE_AFTER_TURNS, DEFAULT_TURN_TIMEOUT_SECS, DispatchConfig, DriverRuntime,
+    EffectiveProjectPolicy, PERMITTED_READ_REVIEW_TOOLS, PERMITTED_WORKTREE_EDIT_TOOLS,
+    ProjectDispatchConfig, ProjectMergePolicy, starter_config_toml,
 };
 pub use driver::{
     AgentDriver, AgyDriver, CLAUDE_READ_ONLY_DISALLOWED_TOOLS, CLAUDE_READ_ONLY_TOOLS,
@@ -35,17 +37,24 @@ pub use driver::{
     build_agy_read_only_settings_json, build_agy_read_only_settings_json_with_git_dir,
     build_agy_worktree_edit_settings_json, build_agy_worktree_edit_settings_json_with_extra_dirs,
     build_agy_worktree_edit_settings_json_with_git_dir,
-    build_agy_worktree_edit_settings_json_with_options, build_bridge_only_mcp_json,
+    build_agy_worktree_edit_settings_json_with_options,
+    build_agy_worktree_edit_settings_json_with_toolchains, build_bridge_only_mcp_json,
     build_bridge_only_mcp_json_for_profile, driver_for_agent, execute_command_spec,
     execute_command_spec_with_hooks, parse_cli_json_output, usage_from_result,
 };
 pub use hub_client::{DispatchSnapshot, HubClient, WORKER_ID_HEADER, parse_sse_frame};
+pub use lease_shims::{
+    LEASE_SHIM_TOOLS, LEASE_SHIM_UNITS, TurnLeaseEnv, ensure_lease_shims,
+    lease_shim_dir_for_worktree_root, lease_socket_path_for_worktree_root, prepend_path_dir,
+    resolve_bridge_binary,
+};
 pub use models::{curated_model_catalog_for_config, discover_model_catalog};
 pub use prompt::{TurnPromptInput, build_turn_prompt};
 pub use router::{
     LeadRouting, ResolvedScope, RoutePolicyDecision, SkipReason, TriggerDecision, WaiterStandDown,
-    evaluate_route_policy, evaluate_trigger, evaluate_waiter_standdown, extract_pr_numbers,
-    has_active_waiter, infer_turn_skill_mode, is_bridge_system_message,
+    evaluate_route_policy, evaluate_trigger, evaluate_trigger_with_wake_mode,
+    evaluate_waiter_standdown, extract_pr_numbers, has_active_waiter, infer_turn_skill_mode,
+    is_bridge_system_message, is_bridge_system_orch_steer, is_bridge_system_subagent_read_wakeup,
     is_bridge_system_work_wakeup, is_trusted_role, is_trusted_source, message_names_agent,
     message_requests_read_only_mode, message_targets_agent, resolve_lead_routing, resolve_scope,
     resolve_turn_model_selection, resolve_turn_permission_profile,
@@ -55,13 +64,15 @@ pub use router::{
 pub use run_stream::{claude_stream_events, final_usage};
 pub use runner::{
     AgentMessageProgress, DispatchReloader, DispatchStats, DispatcherRunner, ReloadOutcome,
-    RunOptions, classify_agent_message_progress, effective_agent_config, has_fresh_custom_typing,
+    RunOptions, apply_subagent_model_overrides, build_tool_command_approval_options,
+    classify_agent_message_progress, effective_agent_config, has_fresh_custom_typing,
     post_ack_typing_status, validate_token_files,
 };
 pub use worktree::{
-    PruneReport, WorktreeError, WorktreeInfo, WorktreeLocation, cleanup_worktree_if_clean,
-    default_worktree_root, ensure_shared_cargo_target_dir, ensure_worktree,
-    ensure_worktree_for_branch, existing_worktree, prune_merged_ephemeral_worktrees,
-    resolve_git_common_dir, resolve_shared_cargo_target_dir, resolve_symlinked_node_modules_dirs,
+    CARGO_TARGET_LAST_USED_MARKER, PruneReport, WorktreeError, WorktreeInfo, WorktreeLocation,
+    cargo_target_dir_for_worktree_path, cleanup_worktree_if_clean, default_worktree_root,
+    ensure_worktree, ensure_worktree_cargo_target_dir, ensure_worktree_for_branch,
+    existing_worktree, prune_merged_ephemeral_worktrees, resolve_git_common_dir,
+    resolve_symlinked_node_modules_dirs, resolve_worktree_cargo_target_dir,
     resolve_worktree_location,
 };

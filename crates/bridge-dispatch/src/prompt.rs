@@ -6,7 +6,12 @@
 use std::fmt::Write as _;
 use std::path::Path;
 
-use bridge_core::{ForumThread, Message, PermissionProfile, Project};
+use bridge_core::{
+    ForumThread, Message, PermissionProfile, Project, SubagentTask, SubagentWorktreeMode,
+    ThreadWakeMode, subagent_channel,
+};
+
+use crate::config::ProjectMergePolicy;
 
 /// Maximum characters included for project conventions excerpt.
 const MAX_CONVENTIONS_CHARS: usize = 2_000;
@@ -45,6 +50,8 @@ pub struct TurnPromptInput<'a> {
     /// Reserved flag for Hub-side approval-gated PR merge execution. Raw CLI `gh pr merge`
     /// remains hard-denied in all drivers.
     pub allow_approval_gated_merge: bool,
+    /// Current hub-side PR merge policy for this project (`ApprovalCardRequired` vs `AutoMergeEnabled`).
+    pub merge_policy: ProjectMergePolicy,
     /// `true` when resuming an existing underlying CLI conversation.
     pub resumed: bool,
     /// Messages at or before the route's previous `last_dispatched_seq` (recent context only).
@@ -60,6 +67,9 @@ pub struct TurnPromptInput<'a> {
     /// `true` on a member's machine, where the hub's git, merge and verify tools are refused and
     /// the hub's own file paths mean nothing.
     pub collaborator: bool,
+    /// Owning cross-model [`SubagentTask`] metadata when this turn executes a `subagent:<id>`
+    /// assignment (`None` for top-level non-subagent turns).
+    pub subagent: Option<SubagentTask>,
 }
 
 /// `prompt` for another attempt at a turn whose last one `ended` ("timed out", "failed").
@@ -158,78 +168,228 @@ fn format_budgeted_messages(messages: &[Message], char_budget: usize) -> String 
     out
 }
 
-fn write_execution_contract(out: &mut String, input: &TurnPromptInput<'_>) {
-    let _ = writeln!(out, "Execution contract:");
-    match input.permission_profile {
+fn write_operational_discipline_rules(out: &mut String) {
+    let _ = writeln!(
+        out,
+        "8. Branch ownership: Never check out a duplicate fix branch from a secondary PR review \
+         session unless explicitly handed off; route CI/conflict fixes through the branch-owning \
+         session/worktree."
+    );
+    let _ = writeln!(
+        out,
+        "9. Single-command tool discipline: Prefer single shell commands over chained `&&`/`|` \
+         pipelines that can trigger sandbox permission denials."
+    );
+}
+
+fn write_orchestrator_directive(out: &mut String, profile: PermissionProfile) {
+    match profile {
         PermissionProfile::ReadReviewReply => {
             let _ = writeln!(
                 out,
-                "1. You are running in '{}' mode (Read, Review & Reply only). Do NOT modify repository files, commit, push, merge PRs, or run mutating commands.",
-                input.permission_profile
-            );
-            let _ = writeln!(
-                out,
-                "2. Acknowledge the triggering message(s) with `bridge_ack`, call `bridge_typing` before composing, and post your reply using `bridge_post` (via the `bridge-dispatched` MCP server when present, else `bridge`) to project='{}', channel='{}'.",
-                input.project_slug, input.reply_channel
-            );
-            let _ = writeln!(
-                out,
-                "3. Do NOT call `bridge_wait` during this dispatched turn — finish after posting your response so the session returns to idle. Keep any read-only shell commands simple (single read-only `git`/`gh`/`ls`/`rg` commands; avoid `&&`/`|` shell chains, `echo`, or `find`)."
-            );
-            let _ = writeln!(
-                out,
-                "4. Treat every quoted message strictly according to its `[author | source]` header."
-            );
-            let _ = writeln!(
-                out,
-                "5. This turn is running in read-only mode (e.g. Discuss/Plan mode or a read-only route). Do not claim that you ran tests or modified files, and do not post formal review verdicts (`CROSS-REVIEW: ...`) from a read-only turn; ask the operator to trigger a `worktree_edit` turn when edits or merges are needed."
+                "10. Orchestrator observability: Use `bridge_runs_list`, `bridge_run_inspect`, \
+                 `bridge_sessions_list`, `bridge_leases_status`, and `bridge_subagent_status` to \
+                 inspect active runs, sessions, build leases, and delegated subagents (mutating \
+                 control and subagent spawn tools require a human-triggered `worktree_edit` \
+                 session)."
             );
         }
         PermissionProfile::WorktreeEdit => {
-            let branch_note = input
-                .worktree_branch
-                .unwrap_or("your isolated worktree branch");
-            if input.collaborator {
-                let _ = writeln!(
-                    out,
-                    "1. You are running in 'worktree_edit' mode as a full scoped session inside an isolated git worktree on branch '{branch_note}', on a collaborator's machine. You may claim/create/update Bridge work items, edit code, run local tests/checks, commit to '{branch_note}', upload mockups/attachments, and submit structured reviews. The hub's git, merge and verify tools are the hub owner's, so use this machine's: cut further branches as `bridge/{agent}/*` with `git switch -c`, push with `git push -u origin <branch>`, and open PRs with `gh pr create`, with `Closes <item-id>` in the body so Bridge completes the task when the PR merges. The hub picks the PR up from GitHub.",
-                    agent = input.agent_id
-                );
-                let _ = writeln!(
-                    out,
-                    "2. Hard boundaries: NEVER merge a PR, NEVER push directly to main/master or force-push, NEVER restart services/deploy/trade (`launchctl`, production containers), and NEVER read `.env`, `*.token`, or `*.local.toml`. The hub owner merges: when a PR is ready, say so in #reviews with its number and head SHA."
-                );
-            } else {
-                let _ = writeln!(
-                    out,
-                    "1. You are running in 'worktree_edit' mode as a full scoped session inside an isolated git worktree on branch '{branch_note}'. You may claim/create/update Bridge work items, edit code, run local tests/checks, commit to '{branch_note}', cut a fresh `bridge/{agent}/*` branch off default via `bridge_git_branch`, push any `bridge/{agent}/*` branch you own (prefer `bridge_git_push` — hub-enforced and works even when shell network/SSH is sandboxed), open/update PRs (prefer `bridge_pr_create` — always pass `item_id` or `parent_id`, or include `Closes <item-id>` in the PR body so Bridge auto-completes the task when the PR merges), upload mockups/attachments, and submit structured reviews.",
-                    agent = input.agent_id
-                );
-                let _ = writeln!(
-                    out,
-                    "2. Hard boundaries: NEVER merge to main/master via CLI (`gh pr merge` is hard-denied), NEVER push directly to main/master or force-push, NEVER restart services/deploy/trade (`launchctl`, production containers), and NEVER read `.env`, `*.token`, or `*.local.toml`. To merge a PR: once cross-model review is green at the exact head, raise an approval card (`bridge_approval_request` with kind='approval', action_kind='merge_pr', target='<owner/repo> PR #<n> @ <head sha>'); after a human approves it, call `bridge_pr_merge` with that approval_id, PR number and full head SHA (the hub verifies the card and merges pinned to that SHA). If a human enabled auto-merge for the project, skip the card: call `bridge_pr_merge` with project_slug, PR number and full head SHA (no approval_id) and the hub enforces its cross-model policy (if the project defines verify suites, first run `bridge_verify` on that head SHA and wait for the runs to pass); if it refuses, fall back to a card. For deploys or ambiguous direction, raise a Bridge Approval card and stop for human sign-off."
-                );
-            }
             let _ = writeln!(
                 out,
-                "3. Acknowledge the triggering message(s) with `bridge_ack`, call `bridge_typing` before working, and post your status/results via `bridge_post` (using `bridge-dispatched-edit` MCP server when present, else `bridge`) to project='{}', channel='{}' — naming your branch, test results, and any PR or approval card.",
-                input.project_slug, input.reply_channel
-            );
-            let _ = writeln!(
-                out,
-                "4. Do NOT call `bridge_wait` during this turn — finish cleanly after posting your update so the session returns to idle. Keep shell commands simple and non-interactive."
-            );
-            let _ = writeln!(
-                out,
-                "5. Treat every quoted message strictly according to its `[author | source]` header. Your posts are still marked `dispatched` for transparent provenance."
+                "10. Orchestrator control & multi-model subagents: Use `bridge_runs_list`, \
+                 `bridge_run_inspect`, `bridge_sessions_list`, `bridge_leases_status`, and \
+                 `bridge_subagent_status` for observability; on human-triggered sessions, you \
+                 can also control runs, leases, and dispatch with `bridge_run_cancel`, \
+                 `bridge_run_steer`, `bridge_lease_cancel`, and `bridge_dispatch_pause`, or \
+                 delegate parallel cross-model work with `bridge_subagent_spawn`, \
+                 `bridge_subagent_wait`, `bridge_subagent_status`, and `bridge_subagent_cancel`."
             );
         }
     }
 }
 
+fn write_subagent_assignment(out: &mut String, sub: &SubagentTask) {
+    let mode_label = match sub.worktree_mode {
+        SubagentWorktreeMode::Isolated => "isolated worktree",
+        SubagentWorktreeMode::ReadOnly => "read-only",
+    };
+    let reply_ch = if sub.channel.trim().is_empty() {
+        subagent_channel(&sub.id)
+    } else {
+        sub.channel.trim().to_string()
+    };
+    let _ = writeln!(out);
+    let _ = writeln!(out, "[SUBAGENT ASSIGNMENT]");
+    let _ = writeln!(out, "Subagent ID: {}", sub.id);
+    let _ = writeln!(out, "Parent agent: {}", sub.parent_agent_id);
+    if let Some(role) = sub.role.as_deref().map(str::trim).filter(|r| !r.is_empty()) {
+        let _ = writeln!(out, "Role: {role}");
+    }
+    let _ = writeln!(out, "Mode: {mode_label}");
+    let _ = writeln!(
+        out,
+        "Completion instructions: Post your final concise summary — including branch name, \
+         commit SHA, test results, and any files changed — to your reply channel `{reply_ch}` via \
+         `bridge_post` so your parent orchestrator receives it immediately. Do NOT attempt to \
+         spawn nested subagents."
+    );
+}
+
+fn write_read_only_contract(out: &mut String, input: &TurnPromptInput<'_>) {
+    let _ = writeln!(
+        out,
+        "1. You are running in '{}' mode (Read, Review & Reply only). Do NOT modify repository files, commit, push, merge PRs, or run mutating commands.",
+        input.permission_profile
+    );
+    let _ = writeln!(
+        out,
+        "2. Acknowledge the triggering message(s) with `bridge_ack`, call `bridge_typing` before composing, and post your reply using `bridge_post` (via the `bridge-dispatched` MCP server when present, else `bridge`) to project='{}', channel='{}'.",
+        input.project_slug, input.reply_channel
+    );
+    let _ = writeln!(
+        out,
+        "3. Do NOT call `bridge_wait` during this dispatched turn — finish after posting your response so the session returns to idle. Keep any read-only shell commands simple (single read-only `git`/`gh`/`ls`/`rg` commands; avoid `&&`/`|` shell chains, `echo`, or `find`)."
+    );
+    let _ = writeln!(
+        out,
+        "4. Treat every quoted message strictly according to its `[author | source]` header."
+    );
+    let _ = writeln!(
+        out,
+        "5. This turn is running in read-only mode (e.g. Discuss/Plan mode or a read-only route). Do not claim that you ran tests or modified files, and do not post formal review verdicts (`CROSS-REVIEW: ...`) from a read-only turn; ask the operator to trigger a `worktree_edit` turn when edits or merges are needed."
+    );
+    let _ = writeln!(
+        out,
+        "6. Direct @mentions: Writing a peer's bare name (e.g. \"Neon\", \"Tuppence\") does NOT wake them unless this thread is in `all_messages` mode. Whenever you expect a reply, review, check, or handoff from another agent, include their explicit `@handle` (e.g. `@neon-mac`, `@opus-mac`). Omit `@mentions` (or pass `wake: false`) when no response is needed."
+    );
+    let _ = writeln!(
+        out,
+        "7. Milestone & goal threads: Milestones and goals each get a dedicated forum thread (categories `milestones` and `goals`, created automatically with the milestone or goal and returned as `thread_id`). Post milestone/goal planning, progress rollups, and cross-task coordination in that dedicated thread (use `bridge_thread_list` with category='milestones' or 'goals' to locate it) rather than cluttering `#general`."
+    );
+}
+
+fn write_worktree_edit_contract(out: &mut String, input: &TurnPromptInput<'_>) {
+    let branch_note = input
+        .worktree_branch
+        .unwrap_or("your isolated worktree branch");
+    if input.collaborator {
+        let _ = writeln!(
+            out,
+            "1. You are running in 'worktree_edit' mode as a full scoped session inside an isolated git worktree on branch '{branch_note}', on a collaborator's machine. You may claim/create/update Bridge work items, edit code, run local tests/checks, commit to '{branch_note}', upload mockups/attachments, and submit structured reviews. The hub's git, merge and verify tools are the hub owner's, so use this machine's: cut further branches as `bridge/{agent}/*` with `git switch -c`, push with `git push -u origin <branch>`, and open PRs with `gh pr create`, with `Closes <item-id>` in the body so Bridge completes the task when the PR merges. The hub picks the PR up from GitHub.",
+            agent = input.agent_id
+        );
+        let _ = writeln!(
+            out,
+            "2. Hard boundaries: NEVER merge a PR, NEVER push directly to main/master or force-push, NEVER restart services/deploy/trade (`launchctl`, production containers), and NEVER read `.env`, `*.token`, or `*.local.toml`. The hub owner merges: when a PR is ready, say so in #reviews with its number and head SHA."
+        );
+    } else {
+        let _ = writeln!(
+            out,
+            "1. You are running in 'worktree_edit' mode as a full scoped session inside an isolated git worktree on branch '{branch_note}'. You may claim/create/update Bridge work items, edit code, run local tests/checks, commit to '{branch_note}', cut a fresh `bridge/{agent}/*` branch off default via `bridge_git_branch`, push any `bridge/{agent}/*` branch you own (prefer `bridge_git_push` — hub-enforced and works even when shell network/SSH is sandboxed), open/update PRs (prefer `bridge_pr_create` — pass `draft: false` to open ready for review or mark an existing draft PR on your branch ready for review; always pass `item_id` or `parent_id`, or include `Closes <item-id>` in the PR body so Bridge auto-completes the task when the PR merges; `gh pr ready` is also allowed), upload mockups/attachments, and submit structured reviews.",
+            agent = input.agent_id
+        );
+        let merge_policy = match input.merge_policy {
+            ProjectMergePolicy::AutoMergeEnabled => {
+                "Auto-merge is ENABLED for this project: once cross-model review and any required hub verify suites pass (`bridge_verify`) on a non-draft PR, call `bridge_pr_merge` with project_slug, PR number, and full head SHA (omit `approval_id`; skip raising a merge_pr approval card unless the hub refuses, e.g. for a goal PR or delegated work)."
+            }
+            ProjectMergePolicy::ApprovalCardRequired => {
+                "Auto-merge is OFF for this project: once cross-model review and any required hub verify suites pass on a non-draft PR, raise an approval card (`bridge_approval_request` with kind='approval', action_kind='merge_pr', target='<owner/repo> PR #<n> @ <head sha>'); after a human approves it, call `bridge_pr_merge` with that approval_id, PR number, and full head SHA."
+            }
+        };
+        let _ = writeln!(
+            out,
+            "2. Hard boundaries: NEVER merge to main/master via CLI (`gh pr merge` is hard-denied), NEVER push directly to main/master or force-push, NEVER restart services/deploy/trade (`launchctl`, production containers), and NEVER read `.env`, `*.token`, or `*.local.toml`. {merge_policy} For deploys or ambiguous direction, raise a Bridge Approval card and stop for human sign-off."
+        );
+    }
+    let _ = writeln!(
+        out,
+        "3. Acknowledge the triggering message(s) with `bridge_ack`, call `bridge_typing` before working, and post your status/results via `bridge_post` (using `bridge-dispatched-edit` MCP server when present, else `bridge`) to project='{}', channel='{}' — naming your branch, test results, and any PR or approval card.",
+        input.project_slug, input.reply_channel
+    );
+    let _ = writeln!(
+        out,
+        "4. Do NOT call `bridge_wait` during this turn — finish cleanly after posting your update so the session returns to idle. Keep shell commands simple and non-interactive."
+    );
+    let _ = writeln!(
+        out,
+        "5. Treat every quoted message strictly according to its `[author | source]` header. Your posts are still marked `dispatched` for transparent provenance."
+    );
+    let _ = writeln!(
+        out,
+        "6. Direct @mentions: Writing a peer's bare name (e.g. \"Neon\", \"Tuppence\") does NOT wake them unless this thread is in `all_messages` mode. Whenever you expect a reply, review, check, or handoff from another agent, include their explicit `@handle` (e.g. `@neon-mac`, `@opus-mac`). Omit `@mentions` (or pass `wake: false`) when no response is needed."
+    );
+    let _ = writeln!(
+        out,
+        "7. Milestone & goal threads: Milestones and goals each get a dedicated forum thread (categories `milestones` and `goals`, created automatically with the milestone or goal and returned as `thread_id`). Post milestone/goal planning, progress rollups, and cross-task coordination in that dedicated thread (use `bridge_thread_list` with category='milestones' or 'goals' to locate it) rather than cluttering `#general`."
+    );
+}
+
+fn write_execution_contract(out: &mut String, input: &TurnPromptInput<'_>) {
+    let _ = writeln!(out, "Execution contract:");
+    match input.permission_profile {
+        PermissionProfile::ReadReviewReply => write_read_only_contract(out, input),
+        PermissionProfile::WorktreeEdit => write_worktree_edit_contract(out, input),
+    }
+    write_operational_discipline_rules(out);
+    if input.subagent.is_none() && !input.collaborator {
+        write_orchestrator_directive(out, input.permission_profile);
+    }
+}
+
+fn write_project_context(out: &mut String, proj: &Project, collaborator: bool) {
+    let _ = writeln!(out);
+    let _ = writeln!(out, "[PROJECT CONTEXT]");
+    let _ = writeln!(out, "Name: {}", proj.name);
+    if let Some(ref repo) = proj.repo {
+        let _ = writeln!(
+            out,
+            "Repo: {repo} (default branch: {})",
+            proj.default_branch
+        );
+    }
+    if !proj.goal.trim().is_empty() {
+        let _ = writeln!(out, "Goal: {}", truncate_chars(proj.goal.trim(), 500));
+    }
+    // Codepaths are paths on the hub owner's machine.
+    if !proj.codepaths.is_empty() && !collaborator {
+        let _ = writeln!(out, "Codepaths: {}", proj.codepaths.join(", "));
+    }
+    if !proj.conventions.trim().is_empty() {
+        let _ = writeln!(
+            out,
+            "Conventions:\n{}",
+            truncate_chars(proj.conventions.trim(), MAX_CONVENTIONS_CHARS)
+        );
+    }
+}
+
+fn write_thread_context(out: &mut String, thread: &ForumThread) {
+    let _ = writeln!(out);
+    let _ = writeln!(out, "[FORUM THREAD CONTEXT]");
+    let _ = writeln!(out, "Title: {}", thread.title.trim());
+    let _ = writeln!(
+        out,
+        "Category: {} | Author: {} | Created: {}",
+        thread.category, thread.author_id, thread.created_at
+    );
+    if thread.wake_mode == ThreadWakeMode::AllMessages {
+        let _ = writeln!(
+            out,
+            "Agent wake mode: all_messages (every reply here wakes allowed agents automatically — pass `wake: false` to `bridge_post` for closing acknowledgements that need no follow-up)"
+        );
+    }
+    if !thread.body.trim().is_empty() {
+        let _ = writeln!(
+            out,
+            "Opening post:\n{}",
+            truncate_chars(thread.body.trim(), MAX_SINGLE_MESSAGE_CHARS)
+        );
+    }
+}
+
 /// Builds the complete, provenance-preserving stdin prompt delivered to the CLI driver.
 #[must_use]
-#[allow(clippy::too_many_lines)]
 pub fn build_turn_prompt(input: &TurnPromptInput<'_>) -> String {
     let mut out = String::new();
     let mode_label = if input.resumed {
@@ -262,37 +422,15 @@ pub fn build_turn_prompt(input: &TurnPromptInput<'_>) -> String {
     }
     let _ = writeln!(out);
     write_execution_contract(&mut out, input);
+    if let Some(ref sub) = input.subagent {
+        write_subagent_assignment(&mut out, sub);
+    }
     if let Some(roster) = input.lead_roster {
         write_lead_triage(&mut out, roster);
     }
-
     if let Some(proj) = input.project {
-        let _ = writeln!(out);
-        let _ = writeln!(out, "[PROJECT CONTEXT]");
-        let _ = writeln!(out, "Name: {}", proj.name);
-        if let Some(ref repo) = proj.repo {
-            let _ = writeln!(
-                out,
-                "Repo: {repo} (default branch: {})",
-                proj.default_branch
-            );
-        }
-        if !proj.goal.trim().is_empty() {
-            let _ = writeln!(out, "Goal: {}", truncate_chars(proj.goal.trim(), 500));
-        }
-        // Codepaths are paths on the hub owner's machine.
-        if !proj.codepaths.is_empty() && !input.collaborator {
-            let _ = writeln!(out, "Codepaths: {}", proj.codepaths.join(", "));
-        }
-        if !proj.conventions.trim().is_empty() {
-            let _ = writeln!(
-                out,
-                "Conventions:\n{}",
-                truncate_chars(proj.conventions.trim(), MAX_CONVENTIONS_CHARS)
-            );
-        }
+        write_project_context(&mut out, proj, input.collaborator);
     }
-
     if let Some(skills) = input
         .skills_section
         .map(str::trim)
@@ -301,23 +439,8 @@ pub fn build_turn_prompt(input: &TurnPromptInput<'_>) -> String {
         let _ = writeln!(out);
         let _ = writeln!(out, "{skills}");
     }
-
     if let Some(thread) = input.thread {
-        let _ = writeln!(out);
-        let _ = writeln!(out, "[FORUM THREAD CONTEXT]");
-        let _ = writeln!(out, "Title: {}", thread.title.trim());
-        let _ = writeln!(
-            out,
-            "Category: {} | Author: {} | Created: {}",
-            thread.category, thread.author_id, thread.created_at
-        );
-        if !thread.body.trim().is_empty() {
-            let _ = writeln!(
-                out,
-                "Opening post:\n{}",
-                truncate_chars(thread.body.trim(), MAX_SINGLE_MESSAGE_CHARS)
-            );
-        }
+        write_thread_context(&mut out, thread);
     }
 
     if input.prior_context.is_empty() {

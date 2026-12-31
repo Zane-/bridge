@@ -6,7 +6,8 @@ use bridge_core::{
     AUTOCLOSE_EXTERNAL_REF_PREFIX, AcceptanceCriterion, ActingSession, AgentRole, BridgeError,
     BridgeResult, ClaimItem, CreateItem, DEFAULT_LEASE_SECS, ItemFilter, ItemKind, ItemStatus,
     MessageSource, Origin, PostMessage, Priority, ReleaseItem, SYSTEM_AUTHOR_ID, UpdateItem,
-    WorkItem, format_timestamp, is_expired, now_rfc3339, now_utc, rfc3339_after_secs_from,
+    WorkItem, format_timestamp, has_unchecked_acceptance_criteria, is_expired, now_rfc3339,
+    now_utc, rfc3339_after_secs_from,
 };
 use rusqlite::types::Value;
 use rusqlite::{Connection, OptionalExtension, Row, TransactionBehavior, params, params_from_iter};
@@ -21,12 +22,24 @@ use crate::wakeups::{
     just_resolved, resolves_blockers, wake_conflicting_author, wake_unblocked_dependents,
 };
 
+/// Recorded PR checks transition emitted when a PR item's `checks_status` changes or reports
+/// on a new `head_sha`.
+pub(crate) struct PrChecksTransition {
+    pub(crate) project_slug: String,
+    pub(crate) item_id: String,
+    pub(crate) pr_number: u64,
+    pub(crate) head_sha: String,
+    pub(crate) previous_status: Option<String>,
+    pub(crate) new_status: String,
+}
+
 /// Result of a work-item mutation that may also auto-complete its parent task and emit
 /// `[Auto-Completed]` / `[Unblocked]` system messages inside the same transaction.
 pub(crate) struct ItemMutationOutcome {
     pub(crate) item: WorkItem,
     pub(crate) auto_completed: Vec<WorkItem>,
     pub(crate) wakeups: Vec<PostedMessageOutcome>,
+    pub(crate) checks_changed: Option<PrChecksTransition>,
 }
 
 pub(crate) const MAX_BLOCKERS_PER_ITEM: usize = 20;
@@ -40,110 +53,59 @@ pub(crate) const ITEM_COLUMNS: &str = "
     pr_number, pr_url, branch, head_sha, checks_status,
     parent_id, blocked_by_json, acceptance_criteria_json, external_readonly,
     created_at, updated_at, claimed_at, is_draft, milestone_id, archived_at,
-    has_conflicts
+    has_conflicts, is_fork
 ";
 
+fn item_col<T: rusqlite::types::FromSql>(row: &Row<'_>, idx: usize, name: &str) -> BridgeResult<T> {
+    row.get(idx)
+        .map_err(|err| map_sqlite_err(&format!("read work_items.{name}"), &err))
+}
+
 pub(crate) fn row_to_item(row: &Row<'_>) -> BridgeResult<WorkItem> {
-    let kind_raw: String = row
-        .get(4)
-        .map_err(|err| map_sqlite_err("read work_items.kind", &err))?;
-    let status_raw: String = row
-        .get(5)
-        .map_err(|err| map_sqlite_err("read work_items.status", &err))?;
-    let priority_raw: String = row
-        .get(6)
-        .map_err(|err| map_sqlite_err("read work_items.priority", &err))?;
-    let pr_number_raw: Option<i64> = row
-        .get(13)
-        .map_err(|err| map_sqlite_err("read work_items.pr_number", &err))?;
+    let kind_raw: String = item_col(row, 4, "kind")?;
+    let status_raw: String = item_col(row, 5, "status")?;
+    let priority_raw: String = item_col(row, 6, "priority")?;
+    let pr_number_raw: Option<i64> = item_col(row, 13, "pr_number")?;
     let pr_number = pr_number_raw
         .map(|val| i64_to_u64("work_items.pr_number", val))
         .transpose()?;
-    let blocked_by_raw: String = row
-        .get(19)
-        .map_err(|err| map_sqlite_err("read work_items.blocked_by_json", &err))?;
-    let ac_raw: String = row
-        .get(20)
-        .map_err(|err| map_sqlite_err("read work_items.acceptance_criteria_json", &err))?;
-    let external_readonly_raw: i64 = row
-        .get(21)
-        .map_err(|err| map_sqlite_err("read work_items.external_readonly", &err))?;
-    let is_draft_raw: i64 = row
-        .get(25)
-        .map_err(|err| map_sqlite_err("read work_items.is_draft", &err))?;
+    let blocked_by_raw: String = item_col(row, 19, "blocked_by_json")?;
+    let ac_raw: String = item_col(row, 20, "acceptance_criteria_json")?;
+    let external_readonly_raw: i64 = item_col(row, 21, "external_readonly")?;
+    let is_draft_raw: i64 = item_col(row, 25, "is_draft")?;
+    let is_fork_raw: i64 = item_col(row, 29, "is_fork")?;
 
     Ok(WorkItem {
-        id: row
-            .get(0)
-            .map_err(|err| map_sqlite_err("read work_items.id", &err))?,
-        project_slug: row
-            .get(1)
-            .map_err(|err| map_sqlite_err("read work_items.project_slug", &err))?,
-        external_id: row
-            .get(2)
-            .map_err(|err| map_sqlite_err("read work_items.external_id", &err))?,
-        title: row
-            .get(3)
-            .map_err(|err| map_sqlite_err("read work_items.title", &err))?,
+        id: item_col(row, 0, "id")?,
+        project_slug: item_col(row, 1, "project_slug")?,
+        external_id: item_col(row, 2, "external_id")?,
+        title: item_col(row, 3, "title")?,
         kind: parse_stored_enum::<ItemKind>("work_items.kind", &kind_raw)?,
         status: parse_stored_enum::<ItemStatus>("work_items.status", &status_raw)?,
         priority: parse_stored_enum::<Priority>("work_items.priority", &priority_raw)?,
-        description: row
-            .get(7)
-            .map_err(|err| map_sqlite_err("read work_items.description", &err))?,
-        author_id: row
-            .get(8)
-            .map_err(|err| map_sqlite_err("read work_items.author_id", &err))?,
-        author_model: row
-            .get(9)
-            .map_err(|err| map_sqlite_err("read work_items.author_model", &err))?,
-        assignee_id: row
-            .get(10)
-            .map_err(|err| map_sqlite_err("read work_items.assignee_id", &err))?,
-        claimed_at: row
-            .get(24)
-            .map_err(|err| map_sqlite_err("read work_items.claimed_at", &err))?,
-        lease_expires_at: row
-            .get(11)
-            .map_err(|err| map_sqlite_err("read work_items.lease_expires_at", &err))?,
-        lease_note: row
-            .get(12)
-            .map_err(|err| map_sqlite_err("read work_items.lease_note", &err))?,
+        description: item_col(row, 7, "description")?,
+        author_id: item_col(row, 8, "author_id")?,
+        author_model: item_col(row, 9, "author_model")?,
+        assignee_id: item_col(row, 10, "assignee_id")?,
+        claimed_at: item_col(row, 24, "claimed_at")?,
+        lease_expires_at: item_col(row, 11, "lease_expires_at")?,
+        lease_note: item_col(row, 12, "lease_note")?,
         pr_number,
-        pr_url: row
-            .get(14)
-            .map_err(|err| map_sqlite_err("read work_items.pr_url", &err))?,
-        branch: row
-            .get(15)
-            .map_err(|err| map_sqlite_err("read work_items.branch", &err))?,
-        head_sha: row
-            .get(16)
-            .map_err(|err| map_sqlite_err("read work_items.head_sha", &err))?,
-        checks_status: row
-            .get(17)
-            .map_err(|err| map_sqlite_err("read work_items.checks_status", &err))?,
+        pr_url: item_col(row, 14, "pr_url")?,
+        branch: item_col(row, 15, "branch")?,
+        head_sha: item_col(row, 16, "head_sha")?,
+        checks_status: item_col(row, 17, "checks_status")?,
         is_draft: is_draft_raw != 0,
-        has_conflicts: row
-            .get(28)
-            .map_err(|err| map_sqlite_err("read work_items.has_conflicts", &err))?,
-        parent_id: row
-            .get(18)
-            .map_err(|err| map_sqlite_err("read work_items.parent_id", &err))?,
+        is_fork: is_fork_raw != 0,
+        has_conflicts: item_col(row, 28, "has_conflicts")?,
+        parent_id: item_col(row, 18, "parent_id")?,
         blocked_by: decode_json("work_items.blocked_by_json", &blocked_by_raw)?,
         acceptance_criteria: decode_json("work_items.acceptance_criteria_json", &ac_raw)?,
         external_readonly: external_readonly_raw != 0,
-        milestone_id: row
-            .get(26)
-            .map_err(|err| map_sqlite_err("read work_items.milestone_id", &err))?,
-        archived_at: row
-            .get(27)
-            .map_err(|err| map_sqlite_err("read work_items.archived_at", &err))?,
-        created_at: row
-            .get(22)
-            .map_err(|err| map_sqlite_err("read work_items.created_at", &err))?,
-        updated_at: row
-            .get(23)
-            .map_err(|err| map_sqlite_err("read work_items.updated_at", &err))?,
+        milestone_id: item_col(row, 26, "milestone_id")?,
+        archived_at: item_col(row, 27, "archived_at")?,
+        created_at: item_col(row, 22, "created_at")?,
+        updated_at: item_col(row, 23, "updated_at")?,
     })
 }
 
@@ -401,13 +363,13 @@ pub(crate) fn insert_item(tx: &Connection, input: CreateItem) -> BridgeResult<Wo
         "INSERT INTO work_items (
             id, project_slug, external_id, title, kind, status, priority, description,
             author_id, author_model, assignee_id, lease_expires_at, lease_note,
-            pr_number, pr_url, branch, head_sha, checks_status, is_draft,
+            pr_number, pr_url, branch, head_sha, checks_status, is_draft, is_fork,
             parent_id, blocked_by_json, acceptance_criteria_json, external_readonly,
             created_at, updated_at, milestone_id
         ) VALUES (
             ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8,
             ?9, ?10, NULL, NULL, NULL,
-            ?11, ?12, ?13, ?14, ?15, ?16,
+            ?11, ?12, ?13, ?14, ?15, ?16, ?24,
             ?17, ?18, ?19, ?20,
             ?21, ?22, ?23
         )",
@@ -435,6 +397,7 @@ pub(crate) fn insert_item(tx: &Connection, input: CreateItem) -> BridgeResult<Wo
             now,
             now,
             milestone_id,
+            i64::from(input.is_fork),
         ],
     );
 
@@ -469,6 +432,7 @@ pub(crate) fn insert_item(tx: &Connection, input: CreateItem) -> BridgeResult<Wo
         head_sha: input.head_sha,
         checks_status: input.checks_status,
         is_draft: input.is_draft,
+        is_fork: input.is_fork,
         has_conflicts: None,
         parent_id,
         blocked_by,
@@ -520,6 +484,7 @@ fn apply_update_fields(
     if let Some(pr_number) = patch.pr_number {
         if item.pr_number != Some(pr_number) {
             item.has_conflicts = None;
+            item.is_fork = false;
         }
         item.pr_number = Some(pr_number);
     }
@@ -543,6 +508,9 @@ fn apply_update_fields(
     }
     if let Some(is_draft) = patch.is_draft {
         item.is_draft = is_draft;
+    }
+    if let Some(is_fork) = patch.is_fork {
+        item.is_fork = is_fork;
     }
     if let Some(has_conflicts) = patch.has_conflicts {
         item.has_conflicts = Some(has_conflicts);
@@ -589,6 +557,7 @@ const fn is_archive_only_patch(patch: &UpdateItem) -> bool {
         && patch.head_sha.is_none()
         && patch.checks_status.is_none()
         && patch.is_draft.is_none()
+        && patch.is_fork.is_none()
         && patch.has_conflicts.is_none()
         && patch.parent_id.is_none()
         && !patch.clear_parent
@@ -643,6 +612,7 @@ fn actor_origin(conn: &Connection, actor: Option<&ActingSession>) -> BridgeResul
 /// Safety invariants:
 /// - Never mutates `external_readonly` items or parents that already resolved.
 /// - Never overrides a parent that tracks its own direct `pr_number` (GitHub sync owns that PR).
+/// - Never closes a parent that still has unchecked acceptance criteria.
 /// - Closing/abandoning unmerged PRs alone (`Closed` without any `Merged` child) never closes the
 ///   parent task.
 /// - Releases any stale claim lease on the parent, records a deduplicated `[Auto-Completed]`
@@ -656,7 +626,11 @@ pub(crate) fn maybe_auto_complete_parent(
     let Some(mut parent) = fetch_item_by_id(tx, parent_id)? else {
         return Ok((Vec::new(), Vec::new()));
     };
-    if parent.external_readonly || resolves_blockers(parent.status) || parent.pr_number.is_some() {
+    if parent.external_readonly
+        || resolves_blockers(parent.status)
+        || parent.pr_number.is_some()
+        || has_unchecked_acceptance_criteria(&parent)
+    {
         return Ok((Vec::new(), Vec::new()));
     }
 
@@ -762,6 +736,37 @@ pub(crate) fn finalize_item_transitions(
     Ok((auto_completed, wakeups))
 }
 
+fn detect_pr_checks_transition(
+    item: &WorkItem,
+    previous_checks_status: Option<String>,
+    previous_head_sha: Option<&str>,
+) -> Option<PrChecksTransition> {
+    let pr_number = item.pr_number?;
+    let head_sha = item
+        .head_sha
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())?;
+    let next_status = item
+        .checks_status
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())?;
+    if previous_checks_status.as_deref().map(str::trim) == Some(next_status)
+        && previous_head_sha.map(str::trim) == Some(head_sha)
+    {
+        return None;
+    }
+    Some(PrChecksTransition {
+        project_slug: item.project_slug.clone(),
+        item_id: item.id.clone(),
+        pr_number,
+        head_sha: head_sha.to_string(),
+        previous_status: previous_checks_status.filter(|s| !s.trim().is_empty()),
+        new_status: next_status.to_string(),
+    })
+}
+
 /// Applies a partial update patch to an existing work item. When the update resolves the item
 /// (merged/closed), also auto-completes its parent if all sibling work finished and returns any
 /// `[Auto-Completed]` / `[Unblocked]` system messages committed in the same transaction.
@@ -789,8 +794,11 @@ pub(crate) fn update_item(
 
     let previous_status = item.status;
     let previous_parent_id = item.parent_id.clone();
+    let previous_checks_status = item.checks_status.clone();
+    let previous_head_sha = item.head_sha.clone();
     let had_conflicts = item.has_conflicts == Some(true);
     let wake_author_on_conflicts = patch.wake_author_on_conflicts;
+    let emit_checks = !patch.from_github_sync || patch.allow_checks_event;
     let actor = actor_origin(&tx, patch.actor.as_ref())?;
     apply_update_fields(&tx, &mut item, patch)?;
 
@@ -812,7 +820,7 @@ pub(crate) fn update_item(
              head_sha = ?10, checks_status = ?11, is_draft = ?12, parent_id = ?13,
              blocked_by_json = ?14, acceptance_criteria_json = ?15, updated_at = ?16,
              milestone_id = ?18, author_model = ?19, author_id = ?20, archived_at = ?21,
-             has_conflicts = ?22
+             has_conflicts = ?22, is_fork = ?23
          WHERE id = ?17",
         params![
             item.title,
@@ -837,6 +845,7 @@ pub(crate) fn update_item(
             item.author_id,
             item.archived_at,
             item.has_conflicts,
+            i64::from(item.is_fork),
         ],
     );
 
@@ -861,12 +870,19 @@ pub(crate) fn update_item(
         wakeups.extend(wake_conflicting_author(&tx, &item)?);
     }
 
+    let checks_changed = if emit_checks {
+        detect_pr_checks_transition(&item, previous_checks_status, previous_head_sha.as_deref())
+    } else {
+        None
+    };
+
     tx.commit()
         .map_err(|err| map_sqlite_err("commit update_item tx", &err))?;
     Ok(ItemMutationOutcome {
         item,
         auto_completed,
         wakeups,
+        checks_changed,
     })
 }
 
@@ -930,6 +946,30 @@ pub(crate) fn find_item_by_pr(
     .optional()
     .map_err(|err| map_sqlite_err("query work item by pr", &err))?
     .transpose()
+}
+
+/// Returns `true` when any work item in `project_slug` has a non-empty `checks_status`.
+pub(crate) fn project_has_observed_ci_checks(
+    conn: &Connection,
+    project_slug: &str,
+) -> BridgeResult<bool> {
+    let slug = project_slug.trim();
+    if slug.is_empty() {
+        return Ok(false);
+    }
+    let exists: i64 = conn
+        .query_row(
+            "SELECT EXISTS(
+                SELECT 1 FROM work_items
+                WHERE project_slug = ?1
+                  AND checks_status IS NOT NULL
+                  AND trim(checks_status) != ''
+             )",
+            params![slug],
+            |row| row.get(0),
+        )
+        .map_err(|err| map_sqlite_err("query project_has_observed_ci_checks", &err))?;
+    Ok(exists != 0)
 }
 
 /// Lists work items matching `filter` in deterministic `(priority, created_at, id)` order.
@@ -1136,5 +1176,6 @@ pub(crate) fn release_item(
         item,
         auto_completed,
         wakeups,
+        checks_changed: None,
     })
 }

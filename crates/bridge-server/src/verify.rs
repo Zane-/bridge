@@ -1,7 +1,8 @@
 //! Hub-side runner for `bridge_verify` verification runs.
 //!
-//! One job = one commit + the admin-defined suites requested for it. Jobs are serialized by a
-//! semaphore so verification never competes with itself for CPU. Each job:
+//! One job = one commit + the admin-defined suites requested for it. Each suite acquires a
+//! [`crate::build_lease::BuildLeaseGuard`] from the Hub's priority build-lease pool so
+//! verification coordinates CPU capacity fairly with agent builds. Each job:
 //! 1. makes sure the exact commit exists locally (`git fetch origin <sha>` if missing);
 //! 2. checks it out in a throwaway **detached** worktree under the system temp dir;
 //! 3. records a suite as `skipped` when it has `paths` filters and the commit changes nothing
@@ -19,20 +20,23 @@
 //! *what* runs is fixed by a human admin (never read from the commit), that the environment does
 //! not leak hub secrets via env vars, and that the result is pinned to an exact SHA.
 
+use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use bridge_core::{
-    BridgeStore, MAX_VERIFY_TIMEOUT_SECS, UpdateVerificationRun, VERIFY_LOG_TAIL_BYTES,
-    VerificationRun, VerificationState, VerifySuite, is_full_commit_sha, tail_utf8,
+    AcquireBuildLeaseRequest, BridgeStore, BuildPriority, MAX_VERIFY_TIMEOUT_SECS,
+    UpdateVerificationRun, VERIFY_LOG_TAIL_BYTES, VerificationRun, VerificationState, VerifySuite,
+    is_full_commit_sha, tail_utf8,
 };
 use sha2::{Digest, Sha256};
 use tokio::io::{AsyncRead, AsyncReadExt};
 use tokio::process::Command;
-use tokio::sync::Semaphore;
 use tracing::{info, warn};
+
+use crate::build_lease::BuildLeaseService;
 
 /// How often new output of a running suite is published as a live log snapshot.
 const LIVE_LOG_INTERVAL: Duration = Duration::from_secs(2);
@@ -41,7 +45,7 @@ const DRAIN_GRACE: Duration = Duration::from_secs(5);
 /// Upper bound for the git plumbing commands (fetch/worktree) run around a job.
 const GIT_TIMEOUT: Duration = Duration::from_secs(300);
 /// Host environment variables passed through to suites (everything else is cleared).
-pub(crate) const PASSTHROUGH_ENV: [&str; 8] = [
+pub(crate) const PASSTHROUGH_ENV: [&str; 9] = [
     "PATH",
     "HOME",
     "USER",
@@ -50,11 +54,15 @@ pub(crate) const PASSTHROUGH_ENV: [&str; 8] = [
     "TMPDIR",
     "CARGO_HOME",
     "RUSTUP_HOME",
+    "DEVELOPER_DIR",
 ];
 
 /// A scheduled verification job for one commit.
 pub(crate) struct VerifyJob {
     pub store: Arc<dyn BridgeStore>,
+    pub project_slug: String,
+    pub priority: BuildPriority,
+    pub build_leases: Arc<BuildLeaseService>,
     pub repo_dir: PathBuf,
     pub sha: String,
     /// Default branch that path filters are evaluated against.
@@ -62,6 +70,31 @@ pub(crate) struct VerifyJob {
     /// Root of the hub's dependency cache.
     pub cache_dir: PathBuf,
     pub runs: Vec<(VerificationRun, VerifySuite)>,
+}
+
+/// Build-lease execution bounds applied to a spawned verification suite process.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct SuiteLeaseExec {
+    pub granted_units: usize,
+    pub nice_level: i32,
+}
+
+/// Sizes build-lease units based on a verification suite's executable command.
+#[must_use]
+pub(crate) fn units_for_suite_command(command: &[String]) -> usize {
+    let Some(program) = command.first() else {
+        return 2;
+    };
+    let bin = Path::new(program)
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or(program)
+        .to_ascii_lowercase();
+    match bin.as_str() {
+        "xcodebuild" | "swift" | "cargo" | "rustc" | "clang" | "clang++" | "gcc" | "g++"
+        | "cmake" | "ninja" | "make" | "bazel" | "gradle" => 4,
+        _ => 2,
+    }
 }
 
 /// Terminal outcome of one suite execution.
@@ -73,13 +106,9 @@ pub(crate) struct SuiteOutcome {
     pub log: String,
 }
 
-/// Runs `job` to completion, holding `gate` for its whole duration. Never panics; every run in
-/// the job ends in a terminal state.
-pub(crate) async fn run_job(gate: Arc<Semaphore>, job: VerifyJob) {
-    let Ok(_permit) = gate.acquire_owned().await else {
-        finish_all(&job, "hub verification runner is shutting down").await;
-        return;
-    };
+/// Runs `job` to completion, acquiring a Hub build lease per executed suite. Never panics; every
+/// run in the job ends in a terminal state.
+pub(crate) async fn run_job(job: VerifyJob) {
     let Some((first, _)) = job.runs.first() else {
         return;
     };
@@ -123,6 +152,36 @@ async fn skip_run(store: &dyn BridgeStore, run: &VerificationRun, suite: &Verify
 
 async fn run_one(job: &VerifyJob, worktree: &Path, run: &VerificationRun, suite: &VerifySuite) {
     let store = job.store.as_ref();
+    let lease_guard = match job
+        .build_leases
+        .acquire_blocking(AcquireBuildLeaseRequest {
+            project_slug: job.project_slug.clone(),
+            holder: "hub-verify".to_string(),
+            label: format!("verify: {}", suite.name),
+            units: Some(units_for_suite_command(&suite.command)),
+            priority: Some(job.priority),
+            pid: Some(std::process::id()),
+            ttl_secs: None,
+        })
+        .await
+    {
+        Ok(guard) => guard,
+        Err(err) => {
+            let update = UpdateVerificationRun {
+                state: VerificationState::Error,
+                log_tail: Some(format!("[bridge] failed to acquire build lease: {err}")),
+                ..UpdateVerificationRun::default()
+            };
+            if let Err(rec_err) = store.update_verification_run(&run.id, update).await {
+                warn!(run = %run.id, error = %rec_err, "failed to record verification lease error");
+            }
+            return;
+        }
+    };
+    let exec_lease = SuiteLeaseExec {
+        granted_units: lease_guard.granted_units(),
+        nice_level: lease_guard.nice_level(),
+    };
     let running = UpdateVerificationRun {
         state: VerificationState::Running,
         ..UpdateVerificationRun::default()
@@ -140,6 +199,7 @@ async fn run_one(job: &VerifyJob, worktree: &Path, run: &VerificationRun, suite:
             dir,
             staging_tag: &run.id,
             install_command: &NPM_INSTALL,
+            lease: Some(exec_lease),
         };
         match modules.provide(suite).await {
             Ok(note) => prefix.push_str(&note),
@@ -158,8 +218,9 @@ async fn run_one(job: &VerifyJob, worktree: &Path, run: &VerificationRun, suite:
             run_id: &run.id,
             prefix: &prefix,
         };
-        execute_suite(worktree, suite, Some(&live)).await
+        execute_suite_with_lease(worktree, suite, Some(&live), Some(exec_lease)).await
     };
+    drop(lease_guard);
     let update = UpdateVerificationRun {
         state: outcome.state,
         exit_code: outcome.exit_code,
@@ -393,6 +454,7 @@ struct NodeModules<'a> {
     /// Makes the staging directory unique.
     staging_tag: &'a str,
     install_command: &'a [&'a str],
+    lease: Option<SuiteLeaseExec>,
 }
 
 fn install_error(started: Instant, message: &str) -> SuiteOutcome {
@@ -501,7 +563,7 @@ impl NodeModules<'_> {
                 .collect(),
             ..suite.clone()
         };
-        let outcome = execute_suite(staging, &install, None).await;
+        let outcome = execute_suite_with_lease(staging, &install, None, self.lease).await;
         if outcome.state != VerificationState::Passed {
             return Err(SuiteOutcome {
                 log: format!(
@@ -704,13 +766,65 @@ async fn wait_publishing_live(
     }
 }
 
-/// Executes one suite in `dir` and returns its outcome. Never fails: spawn errors map to
-/// [`VerificationState::Error`]. With `live`, new output is published every
-/// [`LIVE_LOG_INTERVAL`] while the suite runs.
+fn build_suite_command(
+    dir: &Path,
+    program: &str,
+    args: &[String],
+    suite_env: &BTreeMap<String, String>,
+    lease: Option<SuiteLeaseExec>,
+) -> Command {
+    #[cfg(unix)]
+    let use_nice = lease.is_some_and(|l| l.nice_level > 0) && Path::new("/usr/bin/nice").exists();
+    #[cfg(not(unix))]
+    let use_nice = false;
+
+    let mut cmd = if use_nice && let Some(lease) = lease {
+        let mut nice_cmd = Command::new("/usr/bin/nice");
+        nice_cmd
+            .arg("-n")
+            .arg(lease.nice_level.to_string())
+            .arg(program)
+            .args(args);
+        nice_cmd
+    } else {
+        let mut direct_cmd = Command::new(program);
+        direct_cmd.args(args);
+        direct_cmd
+    };
+
+    cmd.current_dir(dir).env_clear().envs(base_env());
+    if let Some(lease) = lease {
+        cmd.env("CARGO_BUILD_JOBS", lease.granted_units.to_string())
+            .env("MAKEFLAGS", format!("-j{}", lease.granted_units));
+    }
+    cmd.envs(suite_env)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .kill_on_drop(true);
+    #[cfg(unix)]
+    cmd.process_group(0);
+    cmd
+}
+
+/// Executes one suite in `dir` without a build lease.
+#[cfg(test)]
 pub(crate) async fn execute_suite(
     dir: &Path,
     suite: &VerifySuite,
     live: Option<&LiveLog<'_>>,
+) -> SuiteOutcome {
+    execute_suite_with_lease(dir, suite, live, None).await
+}
+
+/// Executes one suite in `dir` under an optional [`SuiteLeaseExec`] and returns its outcome.
+/// Never fails: spawn errors map to [`VerificationState::Error`]. With `live`, new output is
+/// published every [`LIVE_LOG_INTERVAL`] while the suite runs.
+pub(crate) async fn execute_suite_with_lease(
+    dir: &Path,
+    suite: &VerifySuite,
+    live: Option<&LiveLog<'_>>,
+    lease: Option<SuiteLeaseExec>,
 ) -> SuiteOutcome {
     let started = Instant::now();
     let elapsed_ms = |at: Instant| u64::try_from(at.elapsed().as_millis()).unwrap_or(u64::MAX);
@@ -722,18 +836,7 @@ pub(crate) async fn execute_suite(
             log: "suite has an empty command".to_string(),
         };
     };
-    let mut cmd = Command::new(program);
-    cmd.args(args)
-        .current_dir(dir)
-        .env_clear()
-        .envs(base_env())
-        .envs(&suite.env)
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .kill_on_drop(true);
-    #[cfg(unix)]
-    cmd.process_group(0);
+    let mut cmd = build_suite_command(dir, program, args, &suite.env, lease);
     let mut child = match cmd.spawn() {
         Ok(child) => child,
         Err(err) => {
@@ -868,6 +971,7 @@ mod tests {
                 dir: "app",
                 staging_tag: name,
                 install_command: &install,
+                lease: None,
             };
             let note = modules.provide(&suite(&["true"], None)).await;
             notes.push(note.expect("provide"));
@@ -884,6 +988,7 @@ mod tests {
             dir: "app",
             staging_tag: "again",
             install_command: &install,
+            lease: None,
         };
         let note = again.provide(&suite(&["true"], None)).await;
         assert!(note.expect("provide twice").contains("cache hit"));
@@ -897,6 +1002,7 @@ mod tests {
             dir: "app",
             staging_tag: "d",
             install_command: &["sh", "-c", "echo lock out of sync; exit 1"],
+            lease: None,
         };
         let outcome = failing
             .provide(&suite(&["true"], None))
@@ -955,6 +1061,7 @@ mod tests {
             dir: "app",
             staging_tag: "x",
             install_command: &["true"],
+            lease: None,
         };
         let outcome = modules
             .provide(&suite(&["true"], None))
@@ -1002,6 +1109,7 @@ mod tests {
             dir: "app",
             staging_tag: "preset",
             install_command: &NPM_INSTALL,
+            lease: None,
         };
         let provided = modules.provide(&preset).await;
         let clean = execute_suite(&worktree, &preset, None).await;
@@ -1084,5 +1192,46 @@ mod tests {
             buf.push(&[b'x'; 4096]);
         }
         assert!(buf.bytes.len() <= VERIFY_LOG_TAIL_BYTES * 2);
+    }
+
+    #[test]
+    fn suite_unit_sizing_matches_heavy_and_light_commands() {
+        assert_eq!(units_for_suite_command(&["cargo".into(), "test".into()]), 4);
+        assert_eq!(
+            units_for_suite_command(&["/usr/bin/xcodebuild".into(), "test".into()]),
+            4
+        );
+        assert_eq!(
+            units_for_suite_command(&["swift".into(), "build".into()]),
+            4
+        );
+        assert_eq!(units_for_suite_command(&["npm".into(), "test".into()]), 2);
+        assert_eq!(units_for_suite_command(&["pytest".into()]), 2);
+        assert_eq!(units_for_suite_command(&["sh".into(), "-c".into()]), 2);
+        assert_eq!(units_for_suite_command(&[]), 2);
+    }
+
+    #[tokio::test]
+    async fn execute_suite_with_lease_injects_job_env_and_runs_under_nice() {
+        let out = execute_suite_with_lease(
+            &std::env::temp_dir(),
+            &suite(
+                &[
+                    "sh",
+                    "-c",
+                    "echo jobs=[$CARGO_BUILD_JOBS] make=[$MAKEFLAGS]",
+                ],
+                None,
+            ),
+            None,
+            Some(SuiteLeaseExec {
+                granted_units: 3,
+                nice_level: 10,
+            }),
+        )
+        .await;
+        assert_eq!(out.state, VerificationState::Passed, "{}", out.log);
+        assert!(out.log.contains("jobs=[3]"), "{}", out.log);
+        assert!(out.log.contains("make=[-j3]"), "{}", out.log);
     }
 }

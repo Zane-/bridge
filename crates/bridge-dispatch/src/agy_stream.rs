@@ -113,6 +113,7 @@ pub struct AgyTranscriptParser {
     skip_results_until_next_planner: bool,
     usage: AgyUsageAccumulator,
     synthetic_step: u64,
+    denied_commands: Vec<String>,
 }
 
 impl AgyTranscriptParser {
@@ -125,6 +126,7 @@ impl AgyTranscriptParser {
             skip_results_until_next_planner: false,
             usage: AgyUsageAccumulator::default(),
             synthetic_step: 0,
+            denied_commands: Vec::new(),
         }
     }
 
@@ -169,6 +171,12 @@ impl AgyTranscriptParser {
     #[must_use]
     pub fn usage(&self) -> Option<RunUsage> {
         self.usage.clone().into_run_usage()
+    }
+
+    /// Raw command lines whose execution was denied by the CLI permission policy during this turn.
+    #[must_use]
+    pub fn denied_commands(&self) -> Vec<String> {
+        self.denied_commands.clone()
     }
 
     fn parse_planner_response(&mut self, val: &Value, step_index: u64) -> Vec<RunEventData> {
@@ -222,6 +230,12 @@ impl AgyTranscriptParser {
             .get("error")
             .and_then(Value::as_str)
             .and_then(first_meaningful_line);
+        if let Some(raw_err) = val.get("error").and_then(Value::as_str)
+            && let Some(cmd) = extract_agy_denied_command(raw_err)
+            && !self.denied_commands.contains(&cmd)
+        {
+            self.denied_commands.push(cmd);
+        }
         let ok = status.eq_ignore_ascii_case("DONE")
             && error_line.is_none()
             && exit_code.is_none_or(|c| c == 0);
@@ -282,6 +296,17 @@ fn first_meaningful_line(text: &str) -> Option<&str> {
             && !line.starts_with("Completed At:")
             && !line.starts_with("Command output:")
     })
+}
+
+/// Extracts the raw command string from Agy's permission-denial error format:
+/// `permission check failed for command "<cmd>": user denied permission to run command...`
+fn extract_agy_denied_command(error_text: &str) -> Option<String> {
+    const MARKER: &str = "permission check failed for command \"";
+    let start = error_text.find(MARKER)? + MARKER.len();
+    let rest = &error_text[start..];
+    let end = rest.find("\":").or_else(|| rest.find('"'))?;
+    let cmd = rest[..end].trim();
+    (!cmd.is_empty()).then(|| cmd.to_string())
 }
 
 fn summarize_agy_subagent_tool(tool_name: &str, args: &Value) -> Option<(String, String)> {
@@ -607,10 +632,17 @@ pub fn prompt_fingerprint(prompt: &str, scope_key: &str) -> String {
         .map_or_default(|l| l.chars().take(48).collect())
 }
 
+/// Final telemetry drained when an [`AgyTranscriptTailer`] finishes.
+#[derive(Debug, Default)]
+pub(crate) struct AgyTailerOutcome {
+    pub(crate) usage: Option<RunUsage>,
+    pub(crate) denied_commands: Vec<String>,
+}
+
 /// Background task tailing an in-flight Agy turn's `transcript.jsonl`.
 pub(crate) struct AgyTranscriptTailer {
     stop_tx: Option<oneshot::Sender<Option<String>>>,
-    task: JoinHandle<Option<RunUsage>>,
+    task: JoinHandle<Option<AgyTailerOutcome>>,
 }
 
 impl AgyTranscriptTailer {
@@ -652,11 +684,13 @@ impl AgyTranscriptTailer {
             tokio::task::spawn_blocking(move || {
                 r.bind_session_if_unset(confirmed_sid.as_deref());
                 r.drain_all();
-                r.parser.usage()
+                AgyTailerOutcome {
+                    usage: r.parser.usage(),
+                    denied_commands: r.parser.denied_commands(),
+                }
             })
             .await
             .ok()
-            .flatten()
         });
         Self {
             stop_tx: Some(stop_tx),
@@ -665,8 +699,9 @@ impl AgyTranscriptTailer {
     }
 
     /// Stops the tailer, drains any remaining transcript lines (using `confirmed_session_id`
-    /// if a fast cold-start turn exited before discovery), and returns accumulated token usage.
-    pub(crate) async fn finish(mut self, confirmed_session_id: Option<&str>) -> Option<RunUsage> {
+    /// if a fast cold-start turn exited before discovery), and returns accumulated token usage
+    /// plus any permission-denied commands observed in the transcript.
+    pub(crate) async fn finish(mut self, confirmed_session_id: Option<&str>) -> AgyTailerOutcome {
         if let Some(tx) = self.stop_tx.take() {
             let _ = tx.send(confirmed_session_id.map(ToString::to_string));
         }
@@ -675,6 +710,7 @@ impl AgyTranscriptTailer {
             .ok()
             .and_then(Result::ok)
             .flatten()
+            .unwrap_or_default()
     }
 }
 
@@ -814,7 +850,11 @@ mod tests {
         .unwrap();
         f.flush().unwrap();
 
-        let usage = tailer.finish(Some(sid)).await.expect("new turn usage");
+        let usage = tailer
+            .finish(Some(sid))
+            .await
+            .usage
+            .expect("new turn usage");
         assert_eq!(usage.input_tokens, Some(100));
         assert_eq!(usage.output_tokens, Some(25));
 
@@ -874,7 +914,7 @@ mod tests {
         )
         .unwrap();
 
-        let usage = tailer.finish(Some("conv-mine")).await.expect("usage");
+        let usage = tailer.finish(Some("conv-mine")).await.usage.expect("usage");
         assert_eq!(usage.input_tokens, Some(250));
         assert_eq!(usage.output_tokens, Some(40));
 
@@ -946,8 +986,12 @@ mod tests {
             model: None,
             effort: None,
             allowed_tools: Vec::new(),
+            toolchains: Vec::new(),
+            extra_allowed_commands: Vec::new(),
             extra_args: Vec::new(),
-            shared_cargo_target_dir: None,
+            cargo_target_dir: None,
+            nice_level: None,
+            lease_env: None,
             hooks: TurnHooks {
                 cancel: None,
                 stdout_lines: None,
@@ -1032,7 +1076,11 @@ mod tests {
         .unwrap();
         f.flush().unwrap();
 
-        let usage = tailer.finish(Some(sid)).await.expect("usage from step 3");
+        let usage = tailer
+            .finish(Some(sid))
+            .await
+            .usage
+            .expect("usage from step 3");
         assert_eq!(usage.input_tokens, Some(77));
         assert_eq!(usage.output_tokens, Some(12));
 
@@ -1100,6 +1148,7 @@ mod tests {
         let usage = tailer
             .finish(Some("conv-confirmed"))
             .await
+            .usage
             .expect("confirmed usage");
         assert_eq!(usage.input_tokens, Some(55));
         assert_eq!(usage.output_tokens, Some(9));

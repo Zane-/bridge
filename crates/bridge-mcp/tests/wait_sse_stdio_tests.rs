@@ -160,12 +160,14 @@ async fn bridge_wait_wakes_on_review_item_and_thread_events() {
             head_sha: Some("deadbeef".to_string()),
             checks_status: None,
             is_draft: false,
+            is_fork: false,
             parent_id: None,
             blocked_by: Vec::new(),
             acceptance_criteria: Vec::new(),
             external_readonly: false,
             milestone_id: None,
             from_github_sync: false,
+            allow_checks_event: false,
         })
         .await
         .unwrap();

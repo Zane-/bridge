@@ -7,9 +7,10 @@ use std::collections::BTreeSet;
 
 use bridge_core::{
     AgentRole, BridgeError, BridgeResult, CloseHandout, HandOutTask, HandoutState, ItemKind,
-    ItemStatus, MessageSource, Origin, PostMessage, SYSTEM_AUTHOR_ID,
+    ItemStatus, MessageSource, MilestoneStatus, Origin, PostMessage, SYSTEM_AUTHOR_ID,
     WORK_QUEUE_EXTERNAL_REF_PREFIX, WorkItem, WorkQueueAgentOptIn, WorkQueueHandout,
-    WorkQueueShift, format_timestamp, is_expired, now_rfc3339, now_utc, rfc3339_after_secs_from,
+    WorkQueueShift, format_timestamp, is_expired, milestone_auto_drive_shift_id, now_rfc3339,
+    now_utc, rfc3339_after_secs_from,
 };
 use rusqlite::{Connection, OptionalExtension, Row, TransactionBehavior, params};
 use uuid::Uuid;
@@ -57,28 +58,64 @@ fn row_to_handout(row: &Row<'_>) -> rusqlite::Result<(WorkQueueHandout, String)>
     ))
 }
 
-pub(crate) fn get_shift(conn: &Connection) -> BridgeResult<Option<WorkQueueShift>> {
+fn normalize_project_slug(project_slug: &str) -> BridgeResult<String> {
+    Ok(require_non_empty("project_slug", project_slug)?.to_ascii_lowercase())
+}
+
+pub(crate) fn get_shift(
+    conn: &Connection,
+    project_slug: &str,
+) -> BridgeResult<Option<WorkQueueShift>> {
+    let project_slug = normalize_project_slug(project_slug)?;
     conn.query_row(
-        "SELECT shift_id, stop_at, started_at, started_by FROM work_queue_shift WHERE id = 1",
-        [],
+        "SELECT project_slug, shift_id, stop_at, started_at, started_by
+         FROM work_queue_project_shifts
+         WHERE LOWER(project_slug) = LOWER(?1)",
+        params![project_slug],
         |row| {
             Ok(WorkQueueShift {
-                id: row.get(0)?,
-                stop_at: row.get(1)?,
-                started_at: row.get(2)?,
-                started_by: row.get(3)?,
+                project_slug: row.get(0)?,
+                id: row.get(1)?,
+                stop_at: row.get(2)?,
+                started_at: row.get(3)?,
+                started_by: row.get(4)?,
             })
         },
     )
     .optional()
-    .map_err(|err| map_sqlite_err("query work_queue_shift", &err))
+    .map_err(|err| map_sqlite_err("query work_queue_project_shifts", &err))
+}
+
+pub(crate) fn list_shifts(conn: &Connection) -> BridgeResult<Vec<WorkQueueShift>> {
+    let mut stmt = conn
+        .prepare(
+            "SELECT project_slug, shift_id, stop_at, started_at, started_by
+             FROM work_queue_project_shifts
+             ORDER BY LOWER(project_slug) ASC",
+        )
+        .map_err(|err| map_sqlite_err("prepare list_work_queue_shifts", &err))?;
+    let rows = stmt
+        .query_map([], |row| {
+            Ok(WorkQueueShift {
+                project_slug: row.get(0)?,
+                id: row.get(1)?,
+                stop_at: row.get(2)?,
+                started_at: row.get(3)?,
+                started_by: row.get(4)?,
+            })
+        })
+        .and_then(Iterator::collect)
+        .map_err(|err| map_sqlite_err("list work_queue_project_shifts", &err))?;
+    Ok(rows)
 }
 
 pub(crate) fn start_shift(
     conn: &mut Connection,
+    project_slug: &str,
     stop_at: &str,
     started_by: &str,
 ) -> BridgeResult<WorkQueueShift> {
+    let project_slug = normalize_project_slug(project_slug)?;
     let stop_at = require_non_empty("stop_at", stop_at)?.to_string();
     let actor = require_non_empty("started_by", started_by)?.to_string();
     let now = format_timestamp(now_utc());
@@ -90,9 +127,10 @@ pub(crate) fn start_shift(
     let tx = conn
         .transaction_with_behavior(TransactionBehavior::Immediate)
         .map_err(|err| map_sqlite_err("begin start_work_queue_shift tx", &err))?;
-    let shift = match get_shift(&tx)?.filter(|shift| shift.is_active(&now)) {
+    let shift = match get_shift(&tx, &project_slug)?.filter(|shift| shift.is_active(&now)) {
         Some(running) => WorkQueueShift { stop_at, ..running },
         None => WorkQueueShift {
+            project_slug: project_slug.clone(),
             id: Uuid::new_v4().to_string(),
             stop_at,
             started_at: now,
@@ -100,60 +138,88 @@ pub(crate) fn start_shift(
         },
     };
     tx.execute(
-        "INSERT OR REPLACE INTO work_queue_shift (id, shift_id, stop_at, started_at, started_by)
-         VALUES (1, ?1, ?2, ?3, ?4)",
-        params![shift.id, shift.stop_at, shift.started_at, shift.started_by],
+        "INSERT INTO work_queue_project_shifts
+             (project_slug, shift_id, stop_at, started_at, started_by)
+         VALUES (?1, ?2, ?3, ?4, ?5)
+         ON CONFLICT(project_slug) DO UPDATE SET
+             shift_id = excluded.shift_id,
+             stop_at = excluded.stop_at,
+             started_at = excluded.started_at,
+             started_by = excluded.started_by",
+        params![
+            shift.project_slug,
+            shift.id,
+            shift.stop_at,
+            shift.started_at,
+            shift.started_by
+        ],
     )
-    .map_err(|err| map_sqlite_err("save work_queue_shift", &err))?;
+    .map_err(|err| map_sqlite_err("save work_queue_project_shifts", &err))?;
     tx.commit()
         .map_err(|err| map_sqlite_err("commit start_work_queue_shift tx", &err))?;
     Ok(shift)
 }
 
-pub(crate) fn stop_shift(conn: &Connection) -> BridgeResult<()> {
-    conn.execute("DELETE FROM work_queue_shift", [])
-        .map_err(|err| map_sqlite_err("delete work_queue_shift", &err))?;
+pub(crate) fn stop_shift(conn: &Connection, project_slug: &str) -> BridgeResult<()> {
+    let project_slug = normalize_project_slug(project_slug)?;
+    conn.execute(
+        "DELETE FROM work_queue_project_shifts WHERE LOWER(project_slug) = LOWER(?1)",
+        params![project_slug],
+    )
+    .map_err(|err| map_sqlite_err("delete work_queue_project_shifts", &err))?;
     Ok(())
 }
 
-pub(crate) fn list_agent_opt_ins(conn: &Connection) -> BridgeResult<Vec<WorkQueueAgentOptIn>> {
+pub(crate) fn list_agent_opt_ins(
+    conn: &Connection,
+    project_slug: &str,
+) -> BridgeResult<Vec<WorkQueueAgentOptIn>> {
+    let project_slug = normalize_project_slug(project_slug)?;
     let mut stmt = conn
         .prepare(
-            "SELECT agent_id, opted_in, opted_in_by, opted_in_member_id, updated_at
-             FROM work_queue_agents
+            "SELECT project_slug, agent_id, opted_in, opted_in_by, opted_in_member_id, updated_at
+             FROM work_queue_project_agents
+             WHERE LOWER(project_slug) = LOWER(?1)
              ORDER BY LOWER(agent_id) ASC",
         )
         .map_err(|err| map_sqlite_err("prepare list_work_queue_agent_opt_ins", &err))?;
     let rows = stmt
-        .query_map([], |row| {
+        .query_map(params![project_slug], |row| {
             Ok(WorkQueueAgentOptIn {
-                agent_id: row.get(0)?,
-                opted_in: i64_to_bool(row.get::<_, i64>(1)?),
-                opted_in_by: row.get(2)?,
-                opted_in_member_id: row.get(3)?,
-                updated_at: row.get(4)?,
+                project_slug: row.get(0)?,
+                agent_id: row.get(1)?,
+                opted_in: i64_to_bool(row.get::<_, i64>(2)?),
+                opted_in_by: row.get(3)?,
+                opted_in_member_id: row.get(4)?,
+                updated_at: row.get(5)?,
             })
         })
         .and_then(Iterator::collect)
-        .map_err(|err| map_sqlite_err("list work_queue_agents", &err))?;
+        .map_err(|err| map_sqlite_err("list work_queue_project_agents", &err))?;
     Ok(rows)
 }
 
-/// Whether `agent_id` is currently opted in to receive work queue tasks.
+/// Whether `agent_id` is currently opted in to receive work queue tasks for `project_slug`.
 ///
-/// On a hub with members, agents must be explicitly opted in by their own human counterpart.
-/// On a solo hub with no members, agents without a saved preference default to opted in so
-/// existing single-owner workflows keep working, while explicit opt-outs are honored.
-pub(crate) fn is_agent_opted_in(conn: &Connection, agent_id: &str) -> BridgeResult<bool> {
+/// On a hub with members, agents must be explicitly opted in per project by their own human
+/// counterpart. On a solo hub with no members, agents without a saved preference for this project
+/// default to opted in so single-owner workflows keep working, while explicit per-project opt-outs
+/// are honored.
+pub(crate) fn is_agent_opted_in(
+    conn: &Connection,
+    project_slug: &str,
+    agent_id: &str,
+) -> BridgeResult<bool> {
+    let project_slug = normalize_project_slug(project_slug)?;
     let row: Option<(i64, Option<String>)> = conn
         .query_row(
-            "SELECT opted_in, opted_in_member_id FROM work_queue_agents
-             WHERE LOWER(agent_id) = LOWER(?1)",
-            params![agent_id],
+            "SELECT opted_in, opted_in_member_id FROM work_queue_project_agents
+             WHERE LOWER(project_slug) = LOWER(?1) AND LOWER(agent_id) = LOWER(?2)",
+            params![project_slug, agent_id],
             |r| Ok((r.get(0)?, r.get(1)?)),
         )
         .optional()
-        .map_err(|err| map_sqlite_err("query work_queue_agents opt-in", &err))?;
+        .map_err(|err| map_sqlite_err("query work_queue_project_agents opt-in", &err))?;
     let owner = member_of(conn, agent_id)?;
     match row {
         Some((opted_in, opted_in_member_id)) => {
@@ -171,15 +237,18 @@ fn is_member_sign_in_handle(conn: &Connection, handle: &str) -> BridgeResult<boo
         .any(|h| h == &lower))
 }
 
-/// Sets whether `agent_id` is opted in to the work queue. Enforces that `actor_member_id` matches
-/// the agent's human counterpart (`None` for hub-owner agents, `Some(member_id)` for member agents).
+/// Sets whether `agent_id` is opted in to the work queue for `project_slug`. Enforces that
+/// `actor_member_id` matches the agent's human counterpart (`None` for hub-owner agents,
+/// `Some(member_id)` for member agents) and that members can contribute to `project_slug`.
 pub(crate) fn set_agent_opt_in(
     conn: &mut Connection,
+    project_slug: &str,
     agent_id: &str,
     opted_in: bool,
     actor_id: &str,
     actor_member_id: Option<&str>,
 ) -> BridgeResult<WorkQueueAgentOptIn> {
+    let project_slug = normalize_project_slug(project_slug)?;
     let agent_id = require_non_empty("agent_id", agent_id)?
         .trim()
         .to_ascii_lowercase();
@@ -205,6 +274,9 @@ pub(crate) fn set_agent_opt_in(
         return Err(BridgeError::Forbidden);
     }
     if let Some(member_id) = actor_member_id {
+        if !can_contribute(&tx, member_id, &project_slug)? {
+            return Err(BridgeError::Forbidden);
+        }
         let has_active_token: bool = tx
             .query_row(
                 "SELECT EXISTS(
@@ -224,15 +296,16 @@ pub(crate) fn set_agent_opt_in(
 
     let now = now_rfc3339();
     tx.execute(
-        "INSERT INTO work_queue_agents
-             (agent_id, opted_in, opted_in_by, opted_in_member_id, updated_at)
-         VALUES (?1, ?2, ?3, ?4, ?5)
-         ON CONFLICT(agent_id) DO UPDATE SET
+        "INSERT INTO work_queue_project_agents
+             (project_slug, agent_id, opted_in, opted_in_by, opted_in_member_id, updated_at)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6)
+         ON CONFLICT(project_slug, agent_id) DO UPDATE SET
              opted_in = excluded.opted_in,
              opted_in_by = excluded.opted_in_by,
              opted_in_member_id = excluded.opted_in_member_id,
              updated_at = excluded.updated_at",
         params![
+            project_slug,
             agent_id,
             bool_to_i64(opted_in),
             actor_id,
@@ -240,12 +313,13 @@ pub(crate) fn set_agent_opt_in(
             now
         ],
     )
-    .map_err(|err| map_sqlite_err("save work_queue_agents opt-in", &err))?;
+    .map_err(|err| map_sqlite_err("save work_queue_project_agents opt-in", &err))?;
 
     tx.commit()
         .map_err(|err| map_sqlite_err("commit set_work_queue_agent_opt_in tx", &err))?;
 
     Ok(WorkQueueAgentOptIn {
+        project_slug,
         agent_id,
         opted_in,
         opted_in_by: actor_id,
@@ -256,17 +330,23 @@ pub(crate) fn set_agent_opt_in(
 
 pub(crate) fn list_handouts(
     conn: &Connection,
+    project_slug: Option<&str>,
     shift_id: Option<&str>,
 ) -> BridgeResult<Vec<WorkQueueHandout>> {
+    let clean_project = project_slug
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_ascii_lowercase);
     let mut stmt = conn
         .prepare(&format!(
             "SELECT {HANDOUT_COLUMNS} FROM work_queue_handouts
-             WHERE shift_id = ?1 OR state = 'open'
+             WHERE (?1 IS NULL OR LOWER(project_slug) = LOWER(?1))
+               AND (shift_id = ?2 OR state = 'open')
              ORDER BY created_at ASC, rowid ASC"
         ))
         .map_err(|err| map_sqlite_err("prepare list_work_queue_handouts", &err))?;
     let rows: Vec<(WorkQueueHandout, String)> = stmt
-        .query_map(params![shift_id], row_to_handout)
+        .query_map(params![clean_project, shift_id], row_to_handout)
         .and_then(Iterator::collect)
         .map_err(|err| map_sqlite_err("list work_queue_handouts", &err))?;
     rows.into_iter()
@@ -356,6 +436,113 @@ fn handout_body(agent: &str, item: &WorkItem, stop_at: &str) -> String {
     )
 }
 
+fn milestone_handout_body(agent: &str, item: &WorkItem, milestone_title: &str) -> String {
+    let synced = if item.external_readonly {
+        "\nThis task is synced from the repository's task files, so change its status there, in \
+         your pull request."
+    } else {
+        ""
+    };
+    let clean_milestone = defang_mentions(&milestone_title.replace(['\r', '\n'], " "));
+    format!(
+        "@{agent} [Milestone Auto-Drive] {title}\nItem: {id} · Priority: {priority} · Milestone: {clean_milestone}\n\
+         This task is claimed for you under milestone autonomous drive; check it still is before \
+         you start. Do the work on your own branch, open a pull request and report here. If you \
+         cannot do it, release the claim and say why.{synced}",
+        title = defang_mentions(&item.title),
+        id = item.id,
+        priority = item.priority.as_str(),
+    )
+}
+
+enum HandoutSource {
+    Shift {
+        shift_id: String,
+        stop_at: String,
+    },
+    MilestoneAutoDrive {
+        shift_id: String,
+        milestone_title: String,
+    },
+}
+
+impl HandoutSource {
+    fn shift_id(&self) -> &str {
+        match self {
+            Self::Shift { shift_id, .. } | Self::MilestoneAutoDrive { shift_id, .. } => shift_id,
+        }
+    }
+
+    const fn lease_note(&self) -> &'static str {
+        match self {
+            Self::Shift { .. } => "Handed out by the work queue",
+            Self::MilestoneAutoDrive { .. } => "Handed out by milestone auto-drive",
+        }
+    }
+
+    fn body(&self, agent: &str, item: &WorkItem) -> String {
+        match self {
+            Self::Shift { stop_at, .. } => handout_body(agent, item, stop_at),
+            Self::MilestoneAutoDrive {
+                milestone_title, ..
+            } => milestone_handout_body(agent, item, milestone_title),
+        }
+    }
+}
+
+fn resolve_handout_source(
+    tx: &Connection,
+    input: &HandOutTask,
+    item: &WorkItem,
+    now_str: &str,
+) -> BridgeResult<Option<HandoutSource>> {
+    if let Some(shift) = get_shift(tx, &item.project_slug)?
+        .filter(|s| s.id == input.shift_id && s.is_active(now_str))
+    {
+        return Ok(Some(HandoutSource::Shift {
+            shift_id: shift.id,
+            stop_at: shift.stop_at,
+        }));
+    }
+    if !input.allow_milestone_auto_drive {
+        return Ok(None);
+    }
+    let Some(milestone_id) = item
+        .milestone_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    else {
+        return Ok(None);
+    };
+    let expected_shift_id = milestone_auto_drive_shift_id(milestone_id);
+    let requested_shift = input.shift_id.trim();
+    if !requested_shift.is_empty() && requested_shift != expected_shift_id {
+        return Ok(None);
+    }
+    let row: Option<(String, String, i64)> = tx
+        .query_row(
+            "SELECT title, status, auto_drive
+             FROM milestones
+             WHERE id = ?1 AND LOWER(project_slug) = LOWER(?2)",
+            params![milestone_id, item.project_slug],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+        )
+        .optional()
+        .map_err(|err| map_sqlite_err("query auto_drive milestone for handout", &err))?;
+    let Some((milestone_title, status_raw, auto_drive_raw)) = row else {
+        return Ok(None);
+    };
+    let status = parse_stored_enum::<MilestoneStatus>("milestones.status", &status_raw)?;
+    if status != MilestoneStatus::Active || auto_drive_raw == 0 {
+        return Ok(None);
+    }
+    Ok(Some(HandoutSource::MilestoneAutoDrive {
+        shift_id: expected_shift_id,
+        milestone_title,
+    }))
+}
+
 /// Resolves the authorized origin for a handout on a hub with members, returning `Ok(None)` when
 /// delegation or project membership refuses the handout.
 fn resolve_member_handout_origin(
@@ -395,7 +582,7 @@ fn resolve_member_handout_origin(
 
 fn claim_and_record_handout(
     tx: &rusqlite::Transaction<'_>,
-    shift: &WorkQueueShift,
+    source: &HandoutSource,
     mut item: WorkItem,
     agent: String,
     now_str: String,
@@ -410,7 +597,7 @@ fn claim_and_record_handout(
     item.assignee_id = Some(agent.clone());
     item.claimed_at = Some(now_str.clone());
     item.lease_expires_at = Some(lease_expires_at);
-    item.lease_note = Some("Handed out by the work queue".to_string());
+    item.lease_note = Some(source.lease_note().to_string());
     item.updated_at.clone_from(&now_str);
     tx.execute(
         "UPDATE work_items
@@ -437,7 +624,7 @@ fn claim_and_record_handout(
             author_id: SYSTEM_AUTHOR_ID.to_string(),
             author_display: Some("Bridge".to_string()),
             author_role: Some(AgentRole::Agent),
-            body: handout_body(&agent, &item, &shift.stop_at),
+            body: source.body(&agent, &item),
             mentions: vec![agent.clone()],
             source: MessageSource::System,
             external_ref: Some(format!("{WORK_QUEUE_EXTERNAL_REF_PREFIX}{id}")),
@@ -453,7 +640,7 @@ fn claim_and_record_handout(
     }
     let handout = WorkQueueHandout {
         id,
-        shift_id: shift.id.clone(),
+        shift_id: source.shift_id().to_string(),
         item_id: item.id.clone(),
         agent_id: agent,
         project_slug: item.project_slug.clone(),
@@ -497,19 +684,19 @@ pub(crate) fn hand_out(
         .transaction_with_behavior(TransactionBehavior::Immediate)
         .map_err(|err| map_sqlite_err("begin hand_out_task tx", &err))?;
 
-    // Checked again here: since planning, the owner may have stopped the shift or paused
-    // dispatch, or the agent's human counterpart may have opted it out.
-    let Some(shift) = get_shift(&tx)?.filter(|s| s.id == input.shift_id && s.is_active(&now_str))
-    else {
-        return Ok(None);
-    };
-    if get_dispatch_control(&tx)?.paused || !is_agent_opted_in(&tx, &agent)? {
-        return Ok(None);
-    }
+    // Checked again here: since planning, the owner may have stopped this project's shift,
+    // disabled milestone auto-drive, paused dispatch, or the agent's human counterpart may have
+    // opted it out of this project.
     let Some(item) = fetch_item_by_id(&tx, &input.item_id)? else {
         return Ok(None);
     };
-    if !is_free_to_take(&tx, &item)? || already_offered(&tx, &shift.id, &item.id)? {
+    let Some(source) = resolve_handout_source(&tx, input, &item, &now_str)? else {
+        return Ok(None);
+    };
+    if get_dispatch_control(&tx)?.paused || !is_agent_opted_in(&tx, &item.project_slug, &agent)? {
+        return Ok(None);
+    }
+    if !is_free_to_take(&tx, &item)? || already_offered(&tx, source.shift_id(), &item.id)? {
         return Ok(None);
     }
 
@@ -525,7 +712,7 @@ pub(crate) fn hand_out(
     let lease_expires_at = rfc3339_after_secs_from(now, input.lease_secs)?;
     let outcome = claim_and_record_handout(
         &tx,
-        &shift,
+        &source,
         item,
         agent,
         now_str,

@@ -4,7 +4,8 @@
 use std::path::PathBuf;
 
 use bridge_core::{
-    BridgeStore, MessageSource, PostMessage, ReadMessagesFilter, RegisterAgent, UpsertProject,
+    BridgeStore, CreateMilestone, MessageSource, MilestoneStatus, PostMessage, ReadMessagesFilter,
+    RegisterAgent, THREAD_CATEGORY_MILESTONES, ThreadFilter, UpdateMilestone, UpsertProject,
 };
 use bridge_store::SqliteStore;
 use rusqlite::{Connection, params};
@@ -202,4 +203,153 @@ async fn post_message_resolves_display_name_mentions_to_canonical_agent_ids() {
         .expect("read for neon-mac");
     assert_eq!(for_neon.len(), 1);
     assert_eq!(for_neon[0].seq, msg.seq);
+}
+
+fn seed_legacy_milestones_db(path: &std::path::Path) -> rusqlite::Result<()> {
+    let conn = Connection::open(path)?;
+    conn.execute_batch(
+        "CREATE TABLE projects (
+            id TEXT PRIMARY KEY NOT NULL,
+            slug TEXT NOT NULL UNIQUE,
+            name TEXT NOT NULL,
+            repo TEXT,
+            default_branch TEXT NOT NULL DEFAULT 'main',
+            created_at TEXT NOT NULL
+        );
+        CREATE TABLE milestones (
+            id TEXT PRIMARY KEY,
+            project_slug TEXT NOT NULL,
+            title TEXT NOT NULL,
+            description TEXT NOT NULL DEFAULT '',
+            status TEXT NOT NULL DEFAULT 'planned',
+            target_date TEXT,
+            sort_order INTEGER NOT NULL DEFAULT 0,
+            created_by TEXT NOT NULL,
+            created_at TEXT NOT NULL,
+            updated_at TEXT NOT NULL
+        );
+        INSERT INTO projects (id, slug, name, default_branch, created_at)
+        VALUES ('proj-alpha', 'alpha', 'Alpha', 'main', '2026-12-01T00:00:00Z');
+        INSERT INTO milestones (id, project_slug, title, description, status, target_date, sort_order, created_by, created_at, updated_at)
+        VALUES ('ms-legacy', 'alpha', 'Legacy Milestone', 'Ship core', 'active', '2026-12-31', 0, 'zane', '2026-12-01T00:00:00Z', '2026-12-01T00:00:00Z');",
+    )
+}
+
+#[tokio::test]
+async fn sqlite_open_backfills_legacy_milestone_threads_idempotently() {
+    let guard = TempDbGuard::new("milestone-backfill");
+    std::fs::create_dir_all(guard.0.parent().expect("parent")).expect("create dir");
+    seed_legacy_milestones_db(&guard.0).expect("seed legacy milestones db");
+
+    let first_thread_id = {
+        let store = SqliteStore::open(&guard.0).expect("open migrated store");
+        let legacy = store
+            .get_milestone("ms-legacy")
+            .await
+            .expect("get legacy milestone")
+            .expect("legacy milestone exists");
+        assert!(!legacy.auto_drive);
+        let tid = legacy
+            .thread_id
+            .clone()
+            .expect("legacy milestone thread backfilled");
+        let thread = store.get_thread(&tid).await.expect("get backfilled thread");
+        assert_eq!(thread.project_slug, "alpha");
+        assert_eq!(thread.title, "Legacy Milestone");
+        assert_eq!(thread.category, THREAD_CATEGORY_MILESTONES);
+        assert_eq!(thread.author_id, "zane");
+        assert!(thread.body.contains("Ship core") && thread.body.contains("2026-12-31"));
+        tid
+    };
+
+    // Re-opening the same DB must be idempotent: zero duplicate threads.
+    let reopened = SqliteStore::open(&guard.0).expect("reopen migrated store");
+    let threads = reopened
+        .list_threads(ThreadFilter {
+            project_slug: Some("alpha".to_string()),
+            category: Some(THREAD_CATEGORY_MILESTONES.to_string()),
+            ..Default::default()
+        })
+        .await
+        .expect("list milestone threads");
+    assert_eq!(
+        threads.len(),
+        1,
+        "reopening must not create duplicate threads"
+    );
+    let legacy_again = reopened
+        .get_milestone("ms-legacy")
+        .await
+        .expect("get legacy milestone after reopen")
+        .expect("legacy milestone exists");
+    assert_eq!(
+        legacy_again.thread_id.as_deref(),
+        Some(first_thread_id.as_str())
+    );
+}
+
+#[tokio::test]
+async fn milestone_auto_drive_persists_across_create_update_and_reopen() {
+    let guard = TempDbGuard::new("milestone-auto-drive");
+    std::fs::create_dir_all(guard.0.parent().expect("parent")).expect("create dir");
+    seed_legacy_milestones_db(&guard.0).expect("seed legacy milestones db");
+
+    let created_id = {
+        let store = SqliteStore::open(&guard.0).expect("open store");
+        let created = store
+            .create_milestone(CreateMilestone {
+                project_slug: "alpha".to_string(),
+                title: "Auto-driven Release".to_string(),
+                description: "Hands out ready tasks".to_string(),
+                status: Some(MilestoneStatus::Active),
+                target_date: None,
+                sort_order: None,
+                auto_drive: true,
+                created_by: "zane".to_string(),
+            })
+            .await
+            .expect("create auto_drive milestone");
+        assert!(created.auto_drive);
+        assert!(created.thread_id.is_some());
+
+        let off = store
+            .update_milestone(
+                &created.id,
+                UpdateMilestone {
+                    auto_drive: Some(false),
+                    ..Default::default()
+                },
+            )
+            .await
+            .expect("disable auto_drive");
+        assert!(!off.auto_drive);
+
+        let on = store
+            .update_milestone(
+                &created.id,
+                UpdateMilestone {
+                    auto_drive: Some(true),
+                    ..Default::default()
+                },
+            )
+            .await
+            .expect("re-enable auto_drive");
+        assert!(on.auto_drive);
+        created.id
+    };
+
+    let reopened = SqliteStore::open(&guard.0).expect("reopen store");
+    let reloaded = reopened
+        .get_milestone(&created_id)
+        .await
+        .expect("get milestone")
+        .expect("milestone exists");
+    assert!(reloaded.auto_drive);
+    let listed = reopened
+        .list_milestones("alpha")
+        .await
+        .expect("list milestones");
+    assert_eq!(listed.len(), 2);
+    assert!(!listed[0].auto_drive);
+    assert!(listed[1].auto_drive);
 }

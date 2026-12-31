@@ -14,7 +14,10 @@ mod inputs;
 #[cfg(test)]
 mod tests;
 
-pub use inputs::{MaskCredentials, is_typed_by_person, mask_agent_text, masked, typed_by_person};
+pub use inputs::{
+    MaskCredentials, is_typed_by_person, mask_agent_text, masked, request_by_person,
+    typed_by_person,
+};
 
 const REDACTED: &str = "***";
 
@@ -34,6 +37,7 @@ const TOKEN_PREFIXES: &[&str] = &[
     "xoxs-",
     "xapp-",
     "brg_",
+    "bcall_",
     "sk-ant-",
     "sk-proj-",
     "sk_live_",

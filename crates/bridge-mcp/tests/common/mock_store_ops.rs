@@ -1,13 +1,14 @@
 //! State-mutation and query helpers backing [`super::MockStore`].
 
 use bridge_core::{
-    AcquireLock, AgentPresence, BridgeError, BridgeResult, ClaimItem, CreateItem, CreateThread,
-    DEFAULT_AGENT_ONLINE_TTL_SECS, DEFAULT_LEASE_SECS, DEFAULT_LOCK_TTL_SECS,
+    AcquireLock, AgentPresence, BridgeError, BridgeResult, ClaimItem, CreateItem, CreateMilestone,
+    CreateThread, DEFAULT_AGENT_ONLINE_TTL_SECS, DEFAULT_LEASE_SECS, DEFAULT_LOCK_TTL_SECS,
     DEFAULT_MESSAGE_LIMIT, DEFAULT_THREAD_CATEGORY, ForumThread, HubEvent, ItemFilter, ItemKind,
-    ItemStatus, Message, PostMessage, Project, ReadMessagesFilter, RegisterAgent, ReleaseItem,
-    ReleaseLock, ResourceLock, ReviewQueueFilter, ReviewRecord, ReviewVerdict, SubmitReview,
-    ThreadFilter, UpdateItem, UpdateThread, UpsertProject, WorkItem, extract_mentions,
-    format_timestamp, is_expired, now_rfc3339, now_utc, parse_timestamp,
+    ItemStatus, MAX_MESSAGE_LIMIT, Message, Milestone, MilestoneCounts, MilestoneStatus,
+    PostMessage, Project, ReadMessagesFilter, RegisterAgent, ReleaseItem, ReleaseLock,
+    ResourceLock, ReviewQueueFilter, ReviewRecord, ReviewVerdict, SUBAGENT_CHANNEL_PREFIX,
+    SubmitReview, ThreadFilter, UpdateItem, UpdateMilestone, UpdateThread, UpsertProject, WorkItem,
+    extract_mentions, format_timestamp, is_expired, now_rfc3339, now_utc, parse_timestamp,
     resolve_mentions_against_agents, rfc3339_after_secs, validate_discord_webhook_url,
     validate_http_url,
 };
@@ -44,6 +45,7 @@ impl MockStore {
                 conventions: String::new(),
                 discord_channel_id: None,
                 discord_webhook_url: None,
+                icon_url: None,
                 created_at: now,
             });
         entry.name = input.name;
@@ -202,6 +204,7 @@ impl MockStore {
             head_sha: input.head_sha,
             checks_status: input.checks_status,
             is_draft: input.is_draft,
+            is_fork: input.is_fork,
             has_conflicts: None,
             parent_id: input.parent_id,
             blocked_by: input.blocked_by,
@@ -263,6 +266,15 @@ impl MockStore {
         if let Some(v) = patch.is_draft {
             item.is_draft = v;
         }
+        if let Some(v) = patch.is_fork {
+            item.is_fork = v;
+        }
+        if let Some(v) = patch.checks_status {
+            item.checks_status = Some(v);
+        }
+        if let Some(v) = patch.has_conflicts {
+            item.has_conflicts = Some(v);
+        }
         item.updated_at = now_rfc3339();
         let cloned = item.clone();
         let _ = self.tx.send(HubEvent::ItemUpdated(cloned.clone()));
@@ -284,6 +296,13 @@ impl MockStore {
                     && f.assignee_id
                         .as_deref()
                         .is_none_or(|a| it.assignee_id.as_deref() == Some(a))
+                    && f.milestone_id.as_deref().is_none_or(|mid| {
+                        if mid.eq_ignore_ascii_case("none") {
+                            it.milestone_id.is_none()
+                        } else {
+                            it.milestone_id.as_deref() == Some(mid)
+                        }
+                    })
             })
             .cloned()
             .collect();
@@ -291,6 +310,75 @@ impl MockStore {
             out.truncate(limit);
         }
         Ok(out)
+    }
+
+    pub(super) fn op_create_milestone(&self, input: CreateMilestone) -> BridgeResult<Milestone> {
+        let mut data = self.lock_data()?;
+        let now = now_rfc3339();
+        let next_order = data
+            .milestones
+            .values()
+            .filter(|m| m.project_slug == input.project_slug)
+            .map(|m| m.sort_order + 1)
+            .max()
+            .unwrap_or(0);
+        let milestone = Milestone {
+            id: format!("ms-{}", Uuid::new_v4()),
+            project_slug: input.project_slug,
+            title: input.title,
+            description: input.description,
+            status: input.status.unwrap_or(MilestoneStatus::Planned),
+            target_date: input.target_date,
+            sort_order: input.sort_order.unwrap_or(next_order),
+            auto_drive: input.auto_drive,
+            thread_id: None,
+            created_by: input.created_by,
+            created_at: now.clone(),
+            updated_at: now,
+            counts: MilestoneCounts::default(),
+        };
+        data.milestones
+            .insert(milestone.id.clone(), milestone.clone());
+        drop(data);
+        let _ = self.tx.send(HubEvent::MilestoneUpdated(milestone.clone()));
+        Ok(milestone)
+    }
+
+    pub(super) fn op_update_milestone(
+        &self,
+        id: &str,
+        patch: UpdateMilestone,
+    ) -> BridgeResult<Milestone> {
+        let mut data = self.lock_data()?;
+        let milestone = data
+            .milestones
+            .get_mut(id)
+            .ok_or_else(|| BridgeError::NotFound(format!("milestone '{id}'")))?;
+        if let Some(title) = patch.title {
+            milestone.title = title;
+        }
+        if let Some(description) = patch.description {
+            milestone.description = description;
+        }
+        if let Some(status) = patch.status {
+            milestone.status = status;
+        }
+        if patch.clear_target_date {
+            milestone.target_date = None;
+        } else if let Some(target_date) = patch.target_date {
+            milestone.target_date = Some(target_date);
+        }
+        if let Some(sort_order) = patch.sort_order {
+            milestone.sort_order = sort_order;
+        }
+        if let Some(auto_drive) = patch.auto_drive {
+            milestone.auto_drive = auto_drive;
+        }
+        milestone.updated_at = now_rfc3339();
+        let cloned = milestone.clone();
+        drop(data);
+        let _ = self.tx.send(HubEvent::MilestoneUpdated(cloned.clone()));
+        Ok(cloned)
     }
 
     pub(super) fn op_claim_item(&self, input: ClaimItem) -> BridgeResult<WorkItem> {
@@ -579,6 +667,7 @@ impl MockStore {
             source: input.source,
             external_ref: input.external_ref,
             pinned: false,
+            quiet: !wake,
             reads: Vec::new(),
             not_started: Vec::new(),
             created_at: now_rfc3339(),
@@ -591,8 +680,11 @@ impl MockStore {
 
     pub(super) fn op_read_messages(&self, f: &ReadMessagesFilter) -> BridgeResult<Vec<Message>> {
         let data = self.lock_data()?;
-        let limit = f.limit.unwrap_or(DEFAULT_MESSAGE_LIMIT);
-        Ok(data
+        let limit = f
+            .limit
+            .unwrap_or(DEFAULT_MESSAGE_LIMIT)
+            .min(MAX_MESSAGE_LIMIT);
+        let mut matched: Vec<Message> = data
             .messages
             .iter()
             .filter(|m| {
@@ -600,6 +692,8 @@ impl MockStore {
                     .as_deref()
                     .is_none_or(|p| m.project_slug == p)
                     && f.channel.as_deref().is_none_or(|c| m.channel == c)
+                    && (!f.exclude_subagent_channels
+                        || !m.channel.trim().starts_with(SUBAGENT_CHANNEL_PREFIX))
                     && f.since.is_none_or(|s| m.seq > s)
                     && f.before.is_none_or(|b| m.seq < b)
                     && f.mention.as_deref().is_none_or(|t| {
@@ -608,9 +702,16 @@ impl MockStore {
                             .any(|x| x.eq_ignore_ascii_case(t) || x.eq_ignore_ascii_case("all"))
                     })
             })
-            .take(limit)
             .cloned()
-            .collect())
+            .collect();
+        matched.sort_by_key(|m| m.seq);
+        if f.since.is_some() {
+            matched.truncate(limit);
+        } else {
+            let excess = matched.len().saturating_sub(limit);
+            matched.drain(..excess);
+        }
+        Ok(matched)
     }
 
     pub(super) fn op_create_thread(&self, req: CreateThread) -> BridgeResult<ForumThread> {
@@ -628,6 +729,7 @@ impl MockStore {
             pinned: req.pinned,
             locked: false,
             archived_at: None,
+            wake_mode: bridge_core::ThreadWakeMode::DirectMentions,
             tags: req.tags,
             reply_count: 0,
             last_activity_at: now.clone(),

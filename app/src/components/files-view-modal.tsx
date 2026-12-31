@@ -944,6 +944,7 @@ export function FilesViewModal({
     setTotal(0);
     setArchivedTotal(0);
     setServerCounts({});
+    setStorage(null);
     setError(null);
     setLoadMoreError(null);
     setLoading(false);
@@ -1495,6 +1496,7 @@ export function FilesViewModal({
           ) : null}
 
           {storage && storage.limit_bytes > 0 ? (() => {
+            const projectBytes = storage.project_used_bytes ?? 0;
             const pct = Math.min(100, Math.max(0, (storage.used_bytes / storage.limit_bytes) * 100));
             const fillColor =
               pct >= 95 ? colors.danger : pct >= 80 ? colors.warning : colors.accent;
@@ -1520,11 +1522,11 @@ export function FilesViewModal({
                     gap: spacing.xs,
                   }}
                 >
-                  <Text style={[typography.caption, { color: colors.textMuted, fontWeight: '600' }]}>
-                    Hub storage · {formatFileSize(storage.used_bytes)} / {formatFileSize(storage.limit_bytes)}
+                  <Text style={[typography.caption, { color: colors.text, fontWeight: '600' }]}>
+                    {`Project files · ${formatFileSize(projectBytes)}`}
                   </Text>
                   <Text style={[typography.caption, { color: colors.textMuted, fontSize: 11 }]}>
-                    Max {formatFileSize(storage.max_file_bytes)} per file
+                    {`Hub ${formatFileSize(storage.used_bytes)} / ${formatFileSize(storage.limit_bytes)} · Max ${formatFileSize(storage.max_file_bytes)}/file`}
                   </Text>
                 </View>
                 <View

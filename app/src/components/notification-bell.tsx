@@ -47,8 +47,12 @@ export function NotificationBellButton() {
 
   const needsYouItems = useMemo(
     () =>
-      items.filter((item) => itemNeedsOperator(item, reviewSummaries[item.id], itemStatusById)),
-    [items, reviewSummaries, itemStatusById],
+      items.filter(
+        (item) =>
+          (!projectSlug || item.project_slug === projectSlug) &&
+          itemNeedsOperator(item, reviewSummaries[item.id], itemStatusById),
+      ),
+    [items, projectSlug, reviewSummaries, itemStatusById],
   );
 
   const needsInputRoutes = useMemo(

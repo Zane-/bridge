@@ -90,6 +90,7 @@ impl BridgeStore for InMemoryStore {
             conventions: input.conventions.unwrap_or_default(),
             discord_channel_id: input.discord_channel_id,
             discord_webhook_url: input.discord_webhook_url,
+            icon_url: None,
             created_at: now_rfc3339(),
         };
         g.projects.insert(input.slug, project.clone());
@@ -177,7 +178,7 @@ impl BridgeStore for InMemoryStore {
         g.next_id += 1;
         let now = now_rfc3339();
         let item = WorkItem {
-            id: format!("item-{}", g.next_id),
+            id: format!("{:08x}-0000-4000-8000-000000000000", g.next_id),
             project_slug: input.project_slug,
             external_id: input.external_id,
             title: input.title,
@@ -197,6 +198,7 @@ impl BridgeStore for InMemoryStore {
             head_sha: input.head_sha,
             checks_status: input.checks_status,
             is_draft: input.is_draft,
+            is_fork: input.is_fork,
             has_conflicts: None,
             parent_id: input.parent_id,
             blocked_by: input.blocked_by,
@@ -266,6 +268,9 @@ impl BridgeStore for InMemoryStore {
         if let Some(v) = patch.is_draft {
             item.is_draft = v;
         }
+        if let Some(v) = patch.is_fork {
+            item.is_fork = v;
+        }
         if let Some(v) = patch.has_conflicts {
             item.has_conflicts = Some(v);
         }
@@ -273,6 +278,9 @@ impl BridgeStore for InMemoryStore {
             item.parent_id = None;
         } else if let Some(v) = patch.parent_id {
             item.parent_id = Some(v);
+        }
+        if let Some(v) = patch.acceptance_criteria {
+            item.acceptance_criteria = v;
         }
         item.updated_at = now_rfc3339();
         let cloned = item.clone();
@@ -297,6 +305,15 @@ impl BridgeStore for InMemoryStore {
             .cloned())
     }
 
+    async fn record_pr_task_refs(
+        &self,
+        _project_slug: &str,
+        _pr_number: u64,
+        _task_refs: &[String],
+    ) -> BridgeResult<()> {
+        Ok(())
+    }
+
     async fn list_items(&self, filter: ItemFilter) -> BridgeResult<Vec<WorkItem>> {
         let mut items: Vec<WorkItem> = self
             .lock()
@@ -317,9 +334,23 @@ impl BridgeStore for InMemoryStore {
     }
 
     async fn claim_item(&self, input: ClaimItem) -> BridgeResult<WorkItem> {
-        self.get_item(&input.item_id)
-            .await?
-            .ok_or(BridgeError::NotFound(input.item_id))
+        let mut g = self.lock();
+        let item = g
+            .items
+            .get_mut(&input.item_id)
+            .ok_or_else(|| BridgeError::NotFound(input.item_id.clone()))?;
+        let now = now_rfc3339();
+        if matches!(item.status, ItemStatus::Backlog | ItemStatus::Ready) && !item.external_readonly
+        {
+            item.status = ItemStatus::InProgress;
+        }
+        item.assignee_id = Some(input.agent_id);
+        item.claimed_at = Some(now.clone());
+        item.lease_note = input.note;
+        item.updated_at = now;
+        let cloned = item.clone();
+        let _ = self.tx.send(HubEvent::ItemUpdated(cloned.clone()));
+        Ok(cloned)
     }
 
     async fn release_item(&self, input: ReleaseItem) -> BridgeResult<WorkItem> {
@@ -401,6 +432,21 @@ impl BridgeStore for InMemoryStore {
 
     async fn post_message(&self, input: PostMessage) -> BridgeResult<Message> {
         let mut g = self.lock();
+        if let Some(ref ext_ref) = input.external_ref
+            && let Some(existing) = g
+                .messages
+                .iter()
+                .find(|m| m.external_ref.as_deref() == Some(ext_ref.as_str()))
+                .cloned()
+        {
+            if existing.source == input.source {
+                return Ok(existing);
+            }
+            return Err(BridgeError::InvalidInput(format!(
+                "external_ref '{ext_ref}' already exists for source '{}'",
+                existing.source
+            )));
+        }
         g.next_seq += 1;
         let mut raw_mentions = extract_mentions(&input.body);
         for m in input.mentions {
@@ -423,6 +469,7 @@ impl BridgeStore for InMemoryStore {
             source: input.source,
             external_ref: input.external_ref,
             pinned: false,
+            quiet: false,
             reads: Vec::new(),
             not_started: Vec::new(),
             created_at: now_rfc3339(),
@@ -443,6 +490,11 @@ impl BridgeStore for InMemoryStore {
                     .as_deref()
                     .is_none_or(|slug| m.project_slug == slug)
                     && filter.channel.as_deref().is_none_or(|ch| m.channel == ch)
+                    && (!filter.exclude_subagent_channels
+                        || !m
+                            .channel
+                            .to_ascii_lowercase()
+                            .starts_with(bridge_core::SUBAGENT_CHANNEL_PREFIX))
                     && filter.since.is_none_or(|since| m.seq > since)
                     && filter.before.is_none_or(|before| m.seq < before)
             })
@@ -485,6 +537,7 @@ impl BridgeStore for InMemoryStore {
             pinned: req.pinned,
             locked: false,
             archived_at: None,
+            wake_mode: bridge_core::ThreadWakeMode::DirectMentions,
             tags: req.tags,
             reply_count: 0,
             last_activity_at: now.clone(),

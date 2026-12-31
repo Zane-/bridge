@@ -45,6 +45,8 @@ pub struct BridgeConfig {
     pub discord: DiscordConfig,
     /// GitHub bridge settings.
     pub github: GitHubConfig,
+    /// Voice call settings.
+    pub voice: VoiceConfig,
 }
 
 impl Default for BridgeConfig {
@@ -57,6 +59,7 @@ impl Default for BridgeConfig {
             dev_no_auth: false,
             discord: DiscordConfig::default(),
             github: GitHubConfig::default(),
+            voice: VoiceConfig::default(),
         }
     }
 }
@@ -147,7 +150,48 @@ impl BridgeConfig {
             ));
         }
 
+        if self.voice.enabled {
+            let url = self.voice.livekit_url.as_deref().unwrap_or_default().trim();
+            if !(url.starts_with("ws://") || url.starts_with("wss://")) {
+                return Err(BridgeError::InvalidInput(
+                    "voice.livekit_url must be a ws:// or wss:// URL when voice.enabled = true"
+                        .to_string(),
+                ));
+            }
+        }
+
         Ok(())
+    }
+}
+
+/// Configuration for voice calls. Calls are off unless enabled and every secret is set.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct VoiceConfig {
+    /// Whether voice calls are turned on.
+    pub enabled: bool,
+    /// `LiveKit` server URL that clients and the voice worker connect to (`ws://` or `wss://`).
+    pub livekit_url: Option<String>,
+    /// `LiveKit` server URL for the hub's own API calls; derived from `livekit_url` when unset.
+    pub livekit_api_url: Option<String>,
+    /// Environment variable holding the `LiveKit` API key.
+    pub api_key_env: String,
+    /// Environment variable holding the `LiveKit` API secret.
+    pub api_secret_env: String,
+    /// Environment variable holding the secret the voice worker signs in with.
+    pub worker_token_env: String,
+}
+
+impl Default for VoiceConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            livekit_url: None,
+            livekit_api_url: None,
+            api_key_env: "BRIDGE_LIVEKIT_API_KEY".to_string(),
+            api_secret_env: "BRIDGE_LIVEKIT_API_SECRET".to_string(),
+            worker_token_env: "BRIDGE_VOICE_WORKER_TOKEN".to_string(),
+        }
     }
 }
 

@@ -5,24 +5,29 @@ mod assign;
 mod attachments;
 mod autopilots;
 mod board;
+mod calls;
 mod dispatch;
 mod dispatch_config;
-mod events;
+pub(crate) mod events;
 mod files;
 mod findings;
 mod goals;
 mod handoff;
 mod item_diff;
 mod items;
+mod leases;
 mod me;
 mod members;
 mod milestones;
 mod notifications;
+mod proposals;
 mod releases;
 mod repos;
 mod runs;
 mod search;
 mod skills;
+mod stalled;
+mod subagents;
 mod task_sync;
 mod telemetry;
 mod verifications;
@@ -61,15 +66,26 @@ pub fn api_router() -> Router<AppState> {
         )
         .merge(repos::routes())
         .merge(runs::routes())
+        .merge(subagents::routes())
         .merge(milestones::routes())
+        .merge(stalled::routes())
+        .merge(calls::routes())
+        .merge(proposals::routes())
         .merge(members::routes())
         .merge(me::routes())
         .merge(verifications::routes())
+        .merge(leases::routes())
         .merge(autopilots::routes())
         .merge(skills::routes())
         .merge(files::routes())
         .merge(goals::routes())
         .route("/api/projects/{slug}", get(workspace::get_project))
+        .route(
+            "/api/projects/{slug}/icon",
+            get(workspace::get_project_icon)
+                .put(workspace::set_project_icon)
+                .layer(DefaultBodyLimit::max(MAX_PROFILE_AVATAR_BODY_BYTES)),
+        )
         .route(
             "/api/agents",
             get(workspace::list_agents).post(workspace::register_agent),

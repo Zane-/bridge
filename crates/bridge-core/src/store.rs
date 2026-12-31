@@ -16,7 +16,7 @@ use crate::types::{
     MilestoneStatus, NotificationPreferences, PermissionProfile, Priority, Project, ProjectChannel,
     ProjectDispatchSettings, PushDevice, ReleaseSeen, ResourceLock, ReviewFinding, ReviewRecord,
     ReviewVerdict, SearchScope, SessionRoute, SessionState, StoredAttachment, ThreadFollow,
-    TokenRecord, TypingIndicator, WorkItem,
+    ThreadWakeMode, TokenRecord, TypingIndicator, WorkItem,
 };
 use crate::work_queue::{
     CloseHandout, HandOutTask, WorkQueueAgentOptIn, WorkQueueHandout, WorkQueueShift,
@@ -45,6 +45,10 @@ pub const WAKEUP_EXTERNAL_REF_PREFIX: &str = "wakeup:";
 
 /// Prefix for `[Auto-Completed]` audit messages posted when all linked work finishes.
 pub const AUTOCLOSE_EXTERNAL_REF_PREFIX: &str = "autoclose:";
+
+/// Prefix for `[Open ACs Remaining]` system notes posted when a PR merges or children resolve
+/// while a task still has unchecked acceptance criteria.
+pub const AC_OPEN_ON_MERGE_EXTERNAL_REF_PREFIX: &str = "ac-open-on-merge:";
 
 /// Prefix for daily report announcements: `daily-report:<project_slug>:<date>`. Only the hub may
 /// post it, so nobody can take a day's ref and block that report.
@@ -200,6 +204,7 @@ pub struct RegisterAgent {
 }
 
 /// Input for [`BridgeStore::create_item`].
+#[allow(clippy::struct_excessive_bools)] // Independent item creation flags
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CreateItem {
     /// Owning project slug.
@@ -243,6 +248,10 @@ pub struct CreateItem {
     /// Whether an associated PR is currently a draft.
     #[serde(default)]
     pub is_draft: bool,
+    /// Whether an associated GitHub PR originates from a fork / cross-repository branch;
+    /// server-derived from GitHub sync and never deserialized from external API payloads.
+    #[serde(skip)]
+    pub is_fork: bool,
     /// Optional parent work item ID (strictly 1-level hierarchy within the same project).
     #[serde(default)]
     pub parent_id: Option<String>,
@@ -261,6 +270,11 @@ pub struct CreateItem {
     /// Internal server-only marker set by GitHub sync; never deserialized from external API payloads.
     #[serde(skip)]
     pub from_github_sync: bool,
+    /// Whether a GitHub-synced PR item may emit [`HubEvent::PrChecksChanged`] (set only for
+    /// same-repository PRs where `isCrossRepository == Some(false)`); never deserialized from
+    /// external API payloads.
+    #[serde(skip)]
+    pub allow_checks_event: bool,
 }
 
 /// Server-side update action for `WorkItem::author_model`.
@@ -317,6 +331,10 @@ pub struct UpdateItem {
     /// Updated PR draft flag.
     #[serde(default)]
     pub is_draft: Option<bool>,
+    /// Whether an associated GitHub PR originates from a fork / cross-repository branch;
+    /// server-derived from GitHub sync and never deserialized from external API payloads.
+    #[serde(skip)]
+    pub is_fork: Option<bool>,
     /// Whether the PR conflicts with its base branch, as GitHub reports it; never deserialized
     /// from external API payloads.
     #[serde(skip)]
@@ -357,6 +375,11 @@ pub struct UpdateItem {
     /// Internal server-only marker set by GitHub sync; never deserialized from external API payloads.
     #[serde(skip)]
     pub from_github_sync: bool,
+    /// Whether a GitHub-synced PR update may emit [`HubEvent::PrChecksChanged`] (set only for
+    /// same-repository PRs where `isCrossRepository == Some(false)`); never deserialized from
+    /// external API payloads.
+    #[serde(skip)]
+    pub allow_checks_event: bool,
     /// The session making the change, so wakeups it causes are counted against whoever it acts
     /// for; never deserialized from external API payloads.
     #[serde(skip)]
@@ -382,6 +405,9 @@ pub struct CreateMilestone {
     /// Optional display order (defaults to after the last milestone in the project).
     #[serde(default)]
     pub sort_order: Option<i64>,
+    /// Whether autonomous drive is enabled for this milestone.
+    #[serde(default)]
+    pub auto_drive: bool,
     /// Creator handle.
     pub created_by: String,
 }
@@ -407,6 +433,9 @@ pub struct UpdateMilestone {
     /// Updated display order.
     #[serde(default)]
     pub sort_order: Option<i64>,
+    /// Updated autonomous drive opt-in flag.
+    #[serde(default)]
+    pub auto_drive: Option<bool>,
 }
 
 /// Validates a milestone `target_date` as a real `YYYY-MM-DD` calendar date.
@@ -926,6 +955,15 @@ pub struct ProjectDispatchSettingsPatch {
     #[serde(default, deserialize_with = "tri_state")]
     pub model_overrides:
         Option<Option<std::collections::BTreeMap<String, crate::AgentPhaseModelOverrides>>>,
+    /// Per-project toolchain presets (`null` resets to `dispatch.toml` / auto-detect).
+    #[serde(default, deserialize_with = "tri_state")]
+    pub toolchains: Option<Option<Vec<crate::toolchains::ToolchainPreset>>>,
+    /// Extra validated project-level command prefixes (`null` clears all custom commands).
+    #[serde(default, deserialize_with = "tri_state")]
+    pub allowed_commands: Option<Option<Vec<String>>>,
+    /// Build-lease queue priority override (`null` clears to inherit `dispatch.toml` / `normal`).
+    #[serde(default, deserialize_with = "tri_state")]
+    pub build_priority: Option<Option<crate::build_lease::BuildPriority>>,
 }
 
 impl ProjectDispatchSettingsPatch {
@@ -958,6 +996,15 @@ impl ProjectDispatchSettingsPatch {
         }
         if let Some(v) = self.model_overrides {
             current.model_overrides = v;
+        }
+        if let Some(v) = self.toolchains {
+            current.toolchains = v;
+        }
+        if let Some(v) = self.allowed_commands {
+            current.allowed_commands = v;
+        }
+        if let Some(v) = self.build_priority {
+            current.build_priority = v;
         }
         current
     }
@@ -1055,6 +1102,10 @@ pub struct ReadMessagesFilter {
     /// Restrict to messages mentioning this handle (or `"all"`).
     #[serde(default)]
     pub mention: Option<String>,
+    /// When `true`, excludes `subagent:*` channels in SQL before applying `limit` so pagination
+    /// (`limit + 1` / `has_more`) counts only visible rows.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub exclude_subagent_channels: bool,
     /// Maximum number of messages to return (defaults to [`DEFAULT_MESSAGE_LIMIT`]).
     #[serde(default)]
     pub limit: Option<usize>,
@@ -1112,6 +1163,9 @@ pub struct UpdateThread {
     /// Soft-archive (`Some(true)`) or restore (`Some(false)`) the thread.
     #[serde(default)]
     pub archived: Option<bool>,
+    /// Updated per-thread agent wake mode (`direct_mentions` or `all_messages`).
+    #[serde(default)]
+    pub wake_mode: Option<ThreadWakeMode>,
 }
 
 /// Query filter for [`BridgeStore::list_threads`].
@@ -1321,6 +1375,13 @@ pub trait BridgeStore: Send + Sync {
         pr_number: u64,
     ) -> BridgeResult<Option<WorkItem>>;
 
+    /// Returns `true` when at least one work item in `project_slug` has a non-empty
+    /// `checks_status` recorded (indicating the project has observed CI/presubmit checks).
+    async fn project_has_observed_ci_checks(&self, project_slug: &str) -> BridgeResult<bool> {
+        let _ = project_slug;
+        Ok(false)
+    }
+
     /// Lists work items matching `filter`.
     async fn list_items(&self, filter: ItemFilter) -> BridgeResult<Vec<WorkItem>>;
 
@@ -1521,36 +1582,50 @@ pub trait BridgeStore: Send + Sync {
         ))
     }
 
-    /// The current shift, which may already have reached its stop time.
-    async fn get_work_queue_shift(&self) -> BridgeResult<Option<WorkQueueShift>> {
+    /// The current shift for one project, which may already have reached its stop time.
+    async fn get_work_queue_shift(
+        &self,
+        project_slug: &str,
+    ) -> BridgeResult<Option<WorkQueueShift>> {
+        let _ = project_slug;
         Ok(None)
     }
 
-    /// Starts a shift that stops at `stop_at`, or moves the stop time of the one running.
+    /// All recorded project shifts (active or expired).
+    async fn list_work_queue_shifts(&self) -> BridgeResult<Vec<WorkQueueShift>> {
+        Ok(Vec::new())
+    }
+
+    /// Starts a shift for `project_slug` that stops at `stop_at`, or moves the stop time of the
+    /// one running.
     async fn start_work_queue_shift(
         &self,
+        project_slug: &str,
         stop_at: &str,
         started_by: &str,
     ) -> BridgeResult<WorkQueueShift> {
-        let _ = (stop_at, started_by);
+        let _ = (project_slug, stop_at, started_by);
         Err(crate::BridgeError::Storage(
             "start_work_queue_shift is not implemented for this store".to_string(),
         ))
     }
 
-    /// Ends the shift. Turns already handed out still finish.
-    async fn stop_work_queue_shift(&self) -> BridgeResult<()> {
+    /// Ends the shift for `project_slug`. Turns already handed out still finish.
+    async fn stop_work_queue_shift(&self, project_slug: &str) -> BridgeResult<()> {
+        let _ = project_slug;
         Err(crate::BridgeError::Storage(
             "stop_work_queue_shift is not implemented for this store".to_string(),
         ))
     }
 
     /// The handouts of `shift_id` and any still open from earlier ones, oldest first.
+    /// When `project_slug` is `Some`, only handouts belonging to that project are returned.
     async fn list_work_queue_handouts(
         &self,
+        project_slug: Option<&str>,
         shift_id: Option<&str>,
     ) -> BridgeResult<Vec<WorkQueueHandout>> {
-        let _ = shift_id;
+        let _ = (project_slug, shift_id);
         Ok(Vec::new())
     }
 
@@ -1571,23 +1646,28 @@ pub trait BridgeStore: Send + Sync {
         ))
     }
 
-    /// Lists per-agent work queue opt-in records.
-    async fn list_work_queue_agent_opt_ins(&self) -> BridgeResult<Vec<WorkQueueAgentOptIn>> {
+    /// Lists per-agent work queue opt-in records for one project.
+    async fn list_work_queue_agent_opt_ins(
+        &self,
+        project_slug: &str,
+    ) -> BridgeResult<Vec<WorkQueueAgentOptIn>> {
+        let _ = project_slug;
         Ok(Vec::new())
     }
 
-    /// Sets whether `agent_id` is opted in to receive work queue tasks.
+    /// Sets whether `agent_id` is opted in to receive work queue tasks in `project_slug`.
     ///
     /// Enforces that `actor_member_id` matches the agent's human counterpart (`None` for the hub
     /// owner's agents, `Some(member_id)` for a member's own agents).
     async fn set_work_queue_agent_opt_in(
         &self,
+        project_slug: &str,
         agent_id: &str,
         opted_in: bool,
         actor_id: &str,
         actor_member_id: Option<&str>,
     ) -> BridgeResult<WorkQueueAgentOptIn> {
-        let _ = (agent_id, opted_in, actor_id, actor_member_id);
+        let _ = (project_slug, agent_id, opted_in, actor_id, actor_member_id);
         Err(crate::BridgeError::Storage(
             "set_work_queue_agent_opt_in is not implemented for this store".to_string(),
         ))
@@ -1924,6 +2004,17 @@ pub trait BridgeStore: Send + Sync {
         Ok((Vec::new(), false))
     }
 
+    /// Lists up to `limit` newest events for `run_id` in ascending `seq` order, returning
+    /// `(events, has_earlier)` where `has_earlier` is `true` when older events precede the tail.
+    async fn list_run_events_tail(
+        &self,
+        run_id: &str,
+        limit: usize,
+    ) -> BridgeResult<(Vec<RunEvent>, bool)> {
+        let _ = (run_id, limit);
+        Ok((Vec::new(), false))
+    }
+
     /// Records an operator's cancel request on an unfinished run (idempotent). Finished runs
     /// return [`crate::BridgeError::Conflict`].
     async fn request_run_cancel(
@@ -2207,6 +2298,27 @@ pub trait BridgeStore: Send + Sync {
         Err(crate::BridgeError::Storage(
             "cancel_approval is not implemented for this store".to_string(),
         ))
+    }
+
+    /// System-cancels a still-pending approval card with a human-readable `note` (e.g. when the
+    /// target PR was already merged or closed). Returns `Ok(None)` if no longer pending.
+    async fn auto_cancel_approval(
+        &self,
+        id: &str,
+        note: &str,
+    ) -> BridgeResult<Option<ApprovalRequest>> {
+        let _ = (id, note);
+        Ok(None)
+    }
+
+    /// Cancels any pending PR-merge approval cards whose target PR is already marked `merged` or
+    /// `closed` in Bridge's work-item table, returning the updated cards.
+    async fn reconcile_stale_merge_approvals(
+        &self,
+        project_slug: Option<&str>,
+    ) -> BridgeResult<Vec<ApprovalRequest>> {
+        let _ = project_slug;
+        Ok(Vec::new())
     }
 
     // --- Push notifications & per-user preferences ---
@@ -3092,6 +3204,193 @@ pub trait BridgeStore: Send + Sync {
         ))
     }
 
+    /// Fetches raw icon image bytes for a project slug, if a custom icon is stored.
+    async fn get_project_icon(&self, slug: &str) -> BridgeResult<Option<crate::StoredProjectIcon>> {
+        let _ = slug;
+        Ok(None)
+    }
+
+    /// Sets (`Some(bytes)`) or clears (`None`) a project's custom raster icon and broadcasts
+    /// [`HubEvent::ProjectUpdated`].
+    async fn set_project_icon(&self, slug: &str, icon: Option<Vec<u8>>) -> BridgeResult<Project> {
+        let _ = (slug, icon);
+        Err(crate::BridgeError::Storage(
+            "set_project_icon is not implemented for this store".to_string(),
+        ))
+    }
+
+    // --- Voice calls ---
+
+    /// Starts a call, or returns the project's running one. The flag says whether it is new.
+    async fn start_call(
+        &self,
+        project_slug: &str,
+        title: &str,
+        started_by: &str,
+    ) -> BridgeResult<(crate::Call, bool)> {
+        let _ = (project_slug, title, started_by);
+        Err(calls_unsupported())
+    }
+
+    /// Fetches one call with its participants.
+    async fn get_call(&self, id: &str) -> BridgeResult<Option<crate::Call>> {
+        let _ = id;
+        Ok(None)
+    }
+
+    /// Calls newest first, for one project or (`None`) every project.
+    async fn list_calls(
+        &self,
+        project_slug: Option<&str>,
+        active_only: bool,
+        limit: u32,
+    ) -> BridgeResult<Vec<crate::Call>> {
+        let _ = (project_slug, active_only, limit);
+        Ok(Vec::new())
+    }
+
+    /// Puts someone in a running call and broadcasts [`HubEvent::CallUpdated`].
+    async fn join_call(
+        &self,
+        id: &str,
+        handle: &str,
+        kind: crate::ParticipantKind,
+    ) -> BridgeResult<crate::Call> {
+        let _ = (id, handle, kind);
+        Err(calls_unsupported())
+    }
+
+    /// Takes someone out of a call, ending it when its last person leaves.
+    async fn leave_call(
+        &self,
+        id: &str,
+        handle: &str,
+        kind: crate::ParticipantKind,
+    ) -> BridgeResult<crate::Call> {
+        let _ = (id, handle, kind);
+        Err(calls_unsupported())
+    }
+
+    /// Ends a running call.
+    async fn end_call(&self, id: &str, ended_by: &str) -> BridgeResult<crate::Call> {
+        let _ = (id, ended_by);
+        Err(calls_unsupported())
+    }
+
+    /// Takes what the voice worker heard a person say, masks it, sends it as a caption and saves
+    /// it once it is final. `None` when the utterance was already over.
+    async fn heard_call_line(
+        &self,
+        call_id: &str,
+        heard: crate::HeardLine,
+    ) -> BridgeResult<Option<crate::CallLine>> {
+        let _ = (call_id, heard);
+        Err(calls_unsupported())
+    }
+
+    /// Masks an agent's reply and sends it to the voice worker to speak.
+    async fn request_speech(
+        &self,
+        call_id: &str,
+        agent_id: &str,
+        text: &str,
+    ) -> BridgeResult<crate::Speech> {
+        let _ = (call_id, agent_id, text);
+        Err(calls_unsupported())
+    }
+
+    /// Takes the voice worker's report on a speech, saving what was played. `None` when the report
+    /// changed nothing.
+    async fn report_speech(
+        &self,
+        call_id: &str,
+        speech_id: &str,
+        report: crate::SpeechReport,
+    ) -> BridgeResult<Option<crate::CallLine>> {
+        let _ = (call_id, speech_id, report);
+        Err(calls_unsupported())
+    }
+
+    /// A call's saved transcript in order, starting after the line `after`.
+    async fn list_call_lines(
+        &self,
+        call_id: &str,
+        after: i64,
+        limit: u32,
+    ) -> BridgeResult<Vec<crate::CallLine>> {
+        let _ = (call_id, after, limit);
+        Ok(Vec::new())
+    }
+
+    /// Adds a proposal to a running call, masked, and broadcasts
+    /// [`HubEvent::ProposalUpdated`].
+    async fn add_call_proposal(
+        &self,
+        call_id: &str,
+        proposal: crate::NewProposal,
+    ) -> BridgeResult<crate::CallProposal> {
+        let _ = (call_id, proposal);
+        Err(calls_unsupported())
+    }
+
+    /// A call's proposals in the order they were made.
+    async fn list_call_proposals(&self, call_id: &str) -> BridgeResult<Vec<crate::CallProposal>> {
+        let _ = call_id;
+        Ok(Vec::new())
+    }
+
+    /// Changes or decides a proposal as of `version`, the one the caller saw, on behalf of `actor`.
+    /// Approving files the work item in the same transaction. Approving an approved proposal, or
+    /// denying a denied one, returns it unchanged.
+    ///
+    /// The caller checks that a decision is a person's.
+    async fn change_call_proposal(
+        &self,
+        call_id: &str,
+        proposal_id: &str,
+        version: i64,
+        actor: &str,
+        change: crate::ProposalChange,
+    ) -> BridgeResult<crate::CallProposal> {
+        let _ = (call_id, proposal_id, version, actor, change);
+        Err(calls_unsupported())
+    }
+
+    /// Subscribes to captions. They are kept off [`Self::subscribe`] so that a talkative call
+    /// cannot crowd out other events, and nothing that wakes agents or mirrors messages ever sees
+    /// them.
+    fn subscribe_captions(&self) -> broadcast::Receiver<crate::CallLine> {
+        broadcast::channel(1).1
+    }
+
+    /// Subscribes to what the voice worker is to say and stop saying. It is apart from
+    /// [`Self::subscribe_captions`] so that captions cannot push one of these out.
+    fn subscribe_speech(&self) -> broadcast::Receiver<crate::SpeechCommand> {
+        broadcast::channel(1).1
+    }
+
+    /// Records that a voice worker's events stream is open, until the returned guard is dropped.
+    /// Running calls show the worker as down while there is none.
+    fn connect_voice_worker(&self) -> Box<dyn std::any::Any + Send + Sync> {
+        Box::new(())
+    }
+
+    /// Whether a voice worker's events stream is open.
+    fn voice_worker_connected(&self) -> bool {
+        false
+    }
+
+    /// Takes the voice worker's report on its speech vendors in a running call, and broadcasts
+    /// [`HubEvent::CallUpdated`] when it changes what the call shows.
+    async fn report_voice_status(
+        &self,
+        call_id: &str,
+        status: crate::VendorStatus,
+    ) -> BridgeResult<()> {
+        let _ = (call_id, status);
+        Err(calls_unsupported())
+    }
+
     // --- User profiles ---
 
     /// Fetches a human user's customized profile by handle (case-insensitive), if any.
@@ -3125,8 +3424,88 @@ pub trait BridgeStore: Send + Sync {
         ))
     }
 
+    // --- Cross-model subagents ---
+
+    /// Creates a new subagent task record in `queued` status and broadcasts
+    /// [`HubEvent::SubagentUpdated`].
+    async fn create_subagent(
+        &self,
+        input: crate::CreateSubagentTask,
+    ) -> BridgeResult<crate::SubagentTask> {
+        let _ = input;
+        Err(crate::BridgeError::Storage(
+            "create_subagent is not implemented for this store".to_string(),
+        ))
+    }
+
+    /// Fetches a single subagent task by ID.
+    async fn get_subagent(&self, id: &str) -> BridgeResult<Option<crate::SubagentTask>> {
+        let _ = id;
+        Ok(None)
+    }
+
+    /// Fetches a single subagent task by its dedicated channel (`"subagent:<id>"`).
+    async fn get_subagent_by_channel(
+        &self,
+        channel: &str,
+    ) -> BridgeResult<Option<crate::SubagentTask>> {
+        let _ = channel;
+        Ok(None)
+    }
+
+    /// Lists subagent tasks matching `filter`, newest first.
+    async fn list_subagents(
+        &self,
+        filter: crate::SubagentFilter,
+    ) -> BridgeResult<Vec<crate::SubagentTask>> {
+        let _ = filter;
+        Ok(Vec::new())
+    }
+
+    /// Applies a partial update to an existing subagent task and broadcasts
+    /// [`HubEvent::SubagentUpdated`].
+    async fn update_subagent(
+        &self,
+        id: &str,
+        patch: crate::UpdateSubagentTask,
+    ) -> BridgeResult<crate::SubagentTask> {
+        let _ = (id, patch);
+        Err(crate::BridgeError::Storage(
+            "update_subagent is not implemented for this store".to_string(),
+        ))
+    }
+
+    /// Atomically cancels a non-terminal subagent task and, when a non-terminal child dispatch run
+    /// is linked, records a cancel request on that run inside the same transaction.
+    async fn cancel_subagent(
+        &self,
+        id: &str,
+        cancelled_by: &str,
+        reason: Option<&str>,
+    ) -> BridgeResult<crate::SubagentTask> {
+        let _ = (id, cancelled_by, reason);
+        Err(crate::BridgeError::Storage(
+            "cancel_subagent is not implemented for this store".to_string(),
+        ))
+    }
+
+    /// Counts active (`queued` or `running`) subagents spawned by a parent run (when
+    /// `parent_run_id` is `Some` and non-empty) or by `parent_agent_id` otherwise.
+    async fn count_active_subagents_for_parent(
+        &self,
+        parent_run_id: Option<&str>,
+        parent_agent_id: &str,
+    ) -> BridgeResult<usize> {
+        let _ = (parent_run_id, parent_agent_id);
+        Ok(0)
+    }
+
     // --- Live event stream ---
 
     /// Subscribes to live [`HubEvent`] notifications for SSE streams and `bridge_wait`.
     fn subscribe(&self) -> broadcast::Receiver<HubEvent>;
+}
+
+fn calls_unsupported() -> crate::BridgeError {
+    crate::BridgeError::Storage("voice calls are not implemented for this store".to_string())
 }

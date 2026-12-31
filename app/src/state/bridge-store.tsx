@@ -32,7 +32,12 @@ import {
 import { composerDrafts } from '@/lib/composer-drafts';
 import { sameNotStarted } from '@/lib/not-started';
 import { readPref, writePref } from '@/lib/prefs-storage';
-import { reconcileAuthoritativeRuns } from '@/lib/run-lifecycle';
+import {
+  isSubagentActiveStatus,
+  mergeSubagentList,
+  reconcileAuthoritativeRuns,
+  sortSubagents,
+} from '@/lib/run-lifecycle';
 import { startWebSseStream } from '@/lib/sse';
 import { reconcileAgentProfilesMap } from '@/lib/thread-window';
 import type {
@@ -49,11 +54,13 @@ import type {
   AutopilotRun,
   BootstrapResponse,
   BridgesStatusResponse,
+  BuildLeaseSnapshot,
   CallerInfo,
   ConnectionState,
   CreateAutopilotRuleInput,
   CreateGithubRepoProjectInput,
   CreateGithubRepoProjectResponse,
+  CreateMilestoneInput,
   DecideApprovalInput,
   DispatchControl,
   WorkQueueStatus,
@@ -67,7 +74,6 @@ import type {
   Message,
   MessageReadEvent,
   Milestone,
-  MilestoneStatus,
   NotificationPreferences,
   PendingChatJump,
   Priority,
@@ -87,11 +93,15 @@ import type {
   RunEvent,
   SendMessageToResponse,
   SessionRoute,
+  SetProjectIconInput,
   SteerMode,
+  SubagentTask,
   TestPushReport,
+  ThreadWakeMode,
   TriggerVerificationsResponse,
   TypingIndicator,
   UpdateAutopilotRuleInput,
+  UpdateMilestoneInput,
   UpdateMyProfileInput,
   UpsertProjectInput,
   UserProfile,
@@ -152,6 +162,8 @@ interface BridgeStoreValue {
   verifications: VerificationRun[];
   autopilots: AutopilotRule[];
   agentTelemetry: AgentTelemetry[];
+  buildLeases: BuildLeaseSnapshot | null;
+  subagents: SubagentTask[];
   latestSeq: number;
   bridges: BridgesStatusResponse;
   connectionState: ConnectionState;
@@ -214,7 +226,12 @@ interface BridgeStoreValue {
   sendTestPush: () => Promise<TestPushReport>;
   updateThread: (
     id: string,
-    patch: { pinned?: boolean; locked?: boolean; archived?: boolean },
+    patch: {
+      pinned?: boolean;
+      locked?: boolean;
+      archived?: boolean;
+      wake_mode?: ThreadWakeMode;
+    },
   ) => Promise<ForumThread>;
   deleteThread: (id: string) => Promise<void>;
   setThreadFollow: (threadId: string, following: boolean) => Promise<boolean>;
@@ -228,16 +245,21 @@ interface BridgeStoreValue {
   cancelApproval: (id: string) => Promise<ApprovalRequest>;
   syncGitHub: (projectSlug?: string) => Promise<void>;
   upsertProject: (payload: UpsertProjectInput) => Promise<Project>;
+  setProjectIcon: (slug: string, payload: SetProjectIconInput) => Promise<Project>;
   getGithubRepoOptions: () => Promise<GithubRepoOptionsResponse>;
   createProjectWithGithubRepo: (
     payload: CreateGithubRepoProjectInput,
   ) => Promise<CreateGithubRepoProjectResponse>;
   setDispatchPaused: (paused: boolean) => Promise<DispatchControl>;
-  getWorkQueue: () => Promise<WorkQueueStatus>;
-  /** Starts a shift that stops at `stopAt`, or ends the running one when it is null. */
-  setWorkQueueShift: (stopAt: string | null) => Promise<WorkQueueStatus>;
-  /** Opts an agent in or out of the work queue (enforced to the agent's human counterpart). */
-  setWorkQueueAgentOptIn: (agentId: string, optedIn: boolean) => Promise<WorkQueueStatus>;
+  getWorkQueue: (projectSlug?: string) => Promise<WorkQueueStatus>;
+  /** Starts a project shift that stops at `stopAt`, or ends the running one when it is null. */
+  setWorkQueueShift: (stopAt: string | null, projectSlug?: string) => Promise<WorkQueueStatus>;
+  /** Opts an agent in or out of a project's work queue (enforced to the agent's human counterpart). */
+  setWorkQueueAgentOptIn: (
+    agentId: string,
+    optedIn: boolean,
+    projectSlug?: string,
+  ) => Promise<WorkQueueStatus>;
   resetSessionRoute: (routeId: string) => Promise<SessionRoute>;
   updateAgentDispatchSettings: (
     agentId: string,
@@ -288,24 +310,8 @@ interface BridgeStoreValue {
     },
   ) => Promise<WorkItem>;
   deleteItem: (id: string) => Promise<void>;
-  createMilestone: (payload: {
-    title: string;
-    description?: string;
-    status?: MilestoneStatus;
-    target_date?: string;
-    sort_order?: number;
-  }) => Promise<Milestone>;
-  updateMilestone: (
-    id: string,
-    patch: {
-      title?: string;
-      description?: string;
-      status?: MilestoneStatus;
-      target_date?: string;
-      clear_target_date?: boolean;
-      sort_order?: number;
-    },
-  ) => Promise<Milestone>;
+  createMilestone: (payload: CreateMilestoneInput) => Promise<Milestone>;
+  updateMilestone: (id: string, patch: UpdateMilestoneInput) => Promise<Milestone>;
   deleteMilestone: (id: string) => Promise<{ unscheduled_items: number }>;
   copyHandoff: (params: {
     project?: string;
@@ -340,6 +346,16 @@ interface BridgeStoreValue {
   openWhatsNew: (version?: string) => void;
   closeWhatsNew: (markSeen?: boolean, version?: string) => Promise<void>;
   refreshAgentTelemetry: () => Promise<void>;
+  refreshBuildLeases: () => Promise<BuildLeaseSnapshot | null>;
+  releaseBuildLease: (
+    id: string,
+  ) => Promise<{ released: boolean; snapshot: BuildLeaseSnapshot }>;
+  refreshSubagents: (params?: {
+    project?: string;
+    active_only?: boolean;
+    limit?: number;
+  }) => Promise<SubagentTask[]>;
+  cancelSubagent: (id: string, reason?: string) => Promise<SubagentTask>;
   openRunInspector: (runId: string) => void;
   closeRunInspector: () => void;
   openedFileAttachment: OpenedFileAttachment | null;
@@ -380,10 +396,18 @@ interface BridgeStoreValue {
   deleteAutopilot: (id: string) => Promise<void>;
   runAutopilotNow: (id: string) => Promise<{ run: AutopilotRun; rule: AutopilotRule }>;
   listAutopilotRuns: (id: string, limit?: number) => Promise<AutopilotRun[]>;
+  subscribeHubEvents: (listener: (event: HubEvent) => void) => () => void;
 }
 
 const EMPTY_BRIDGES: BridgesStatusResponse = {
-  github: { enabled: false, connected: false, repo: null, last_sync_at: null, error: null },
+  github: {
+    enabled: false,
+    connected: false,
+    repo: null,
+    last_sync_at: null,
+    error: null,
+    main_checks: null,
+  },
   discord: { enabled: false, connected: false, channel_id: null, last_sync_at: null, error: null },
 };
 
@@ -412,6 +436,7 @@ interface BridgeMediaValue {
   caller: CallerInfo | null;
   agentProfilesById: Map<string, AgentPresence>;
   humanMembersById: Map<string, ProjectMemberProfile>;
+  projectIconUrlBySlug: Map<string, string>;
   setQuickRef: (target: QuickRefTarget) => void;
   openFileAttachment: (target: OpenedFileAttachment) => void;
   copyText: (text: string, label?: string) => Promise<void>;
@@ -690,12 +715,16 @@ function mergeSingleMessage(prev: Message | undefined, incoming: Message): Messa
   return sameMessage(prev, candidate) ? prev : candidate;
 }
 
+function isHiddenInternalMessage(msg: Message): boolean {
+  return isHiddenSendToMessage(msg) || msg.channel.startsWith('subagent:');
+}
+
 function mergeMessages(existing: Message[], incoming: Message[]): Message[] {
-  const visibleIncoming = incoming.filter((m) => !isHiddenSendToMessage(m));
+  const visibleIncoming = incoming.filter((m) => !isHiddenInternalMessage(m));
   if (visibleIncoming.length === 0) return existing;
   const bySeq = new Map<number, Message>();
   for (const m of existing) {
-    if (!isHiddenSendToMessage(m)) bySeq.set(m.seq, m);
+    if (!isHiddenInternalMessage(m)) bySeq.set(m.seq, m);
   }
   for (const m of visibleIncoming) {
     bySeq.set(m.seq, mergeSingleMessage(bySeq.get(m.seq), m));
@@ -711,22 +740,26 @@ function reconcileBootstrapMessages(
 ): Message[] {
   const existingBySeq = new Map<number, Message>();
   for (const m of existing) {
-    if (!isHiddenSendToMessage(m)) existingBySeq.set(m.seq, m);
+    if (!isHiddenInternalMessage(m)) existingBySeq.set(m.seq, m);
   }
 
   const bySeq = new Map<number, Message>();
-  let minIncomingSeq = Number.POSITIVE_INFINITY;
+  const minIncomingByChannel = new Map<string, number>();
   for (const m of incoming) {
-    if (isHiddenSendToMessage(m)) continue;
-    if (m.seq < minIncomingSeq) minIncomingSeq = m.seq;
+    if (isHiddenInternalMessage(m)) continue;
+    const prevMin = minIncomingByChannel.get(m.channel);
+    if (prevMin === undefined || m.seq < prevMin) {
+      minIncomingByChannel.set(m.channel, m.seq);
+    }
     bySeq.set(m.seq, mergeSingleMessage(existingBySeq.get(m.seq), m));
   }
 
   if (preserveOlderForProject !== null) {
     for (const m of existing) {
+      const chMin = minIncomingByChannel.get(m.channel);
       if (
         m.project_slug === preserveOlderForProject &&
-        (incoming.length === 0 || m.seq < minIncomingSeq) &&
+        (chMin === undefined || m.seq < chMin) &&
         !bySeq.has(m.seq)
       ) {
         bySeq.set(m.seq, m);
@@ -863,6 +896,13 @@ export function BridgeStoreProvider({ children }: { children: React.ReactNode })
   const [runEventsByRunId, setRunEventsByRunId] = useState<Record<string, RunEvent[]>>({});
   const [inspectedRunId, setInspectedRunId] = useState<string | null>(null);
   const [inspectedRunNonce, setInspectedRunNonce] = useState<number>(0);
+  const hubEventListenersRef = useRef<Set<(event: HubEvent) => void>>(new Set());
+  const subscribeHubEvents = useCallback((listener: (event: HubEvent) => void) => {
+    hubEventListenersRef.current.add(listener);
+    return () => {
+      hubEventListenersRef.current.delete(listener);
+    };
+  }, []);
   const [verifications, setVerifications] = useState<VerificationRun[]>([]);
   const [autopilots, setAutopilots] = useState<AutopilotRule[]>([]);
   const activeRunsRef = useRef<DispatchRun[]>(activeRuns);
@@ -870,6 +910,12 @@ export function BridgeStoreProvider({ children }: { children: React.ReactNode })
   const inspectedRunIdRef = useRef<string | null>(inspectedRunId);
   inspectedRunIdRef.current = inspectedRunId;
   const [agentTelemetry, setAgentTelemetry] = useState<AgentTelemetry[]>([]);
+  const [buildLeases, setBuildLeases] = useState<BuildLeaseSnapshot | null>(null);
+  const buildLeasesRef = useRef<BuildLeaseSnapshot | null>(buildLeases);
+  buildLeasesRef.current = buildLeases;
+  const [subagents, setSubagents] = useState<SubagentTask[]>([]);
+  const subagentsRef = useRef<SubagentTask[]>(subagents);
+  subagentsRef.current = subagents;
   const [latestSeq, setLatestSeq] = useState<number>(0);
   const [bridges, setBridges] = useState<BridgesStatusResponse>(EMPTY_BRIDGES);
 
@@ -1030,12 +1076,15 @@ export function BridgeStoreProvider({ children }: { children: React.ReactNode })
         latestReadAtRef.current = newestMsgCreated;
       }
       setMessages((prev) =>
-        reconcileBootstrapMessages(prev, incomingMessages, sameProject ? resolvedProject : null),
+        reconcileBootstrapMessages(prev, incomingMessages, resolvedProject || null),
       );
 
-      if (resolvedProject && incomingMessages.length < BOOTSTRAP_FULL_THRESHOLD) {
+      if (resolvedProject) {
+        const exhausted = incomingMessages.length < BOOTSTRAP_FULL_THRESHOLD;
         setProjectHistoryExhausted((prev) =>
-          prev[resolvedProject] ? prev : { ...prev, [resolvedProject]: true },
+          Boolean(prev[resolvedProject]) === exhausted
+            ? prev
+            : { ...prev, [resolvedProject]: exhausted },
         );
       }
 
@@ -1060,17 +1109,20 @@ export function BridgeStoreProvider({ children }: { children: React.ReactNode })
           return reconcileByJson(prev, merged);
         });
       }
-      const incomingPending =
+      const rawIncomingPending =
         data.pending_approvals ??
         (data.approvals ? data.approvals.filter((a) => a.state === 'pending') : null);
+      const incomingPending = rawIncomingPending
+        ? rawIncomingPending.filter(
+            (a) => a.state === 'pending' && (!resolvedProject || a.project_slug === resolvedProject),
+          )
+        : null;
       if (incomingPending) {
         setPendingApprovals((prev) => reconcileByJson(prev, incomingPending));
         pendingApprovalIdsRef.current = new Set(incomingPending.map((a) => a.id));
-      }
-      if (typeof data.pending_approvals_total === 'number') {
-        setPendingApprovalsTotal(data.pending_approvals_total);
-      } else if (incomingPending) {
         setPendingApprovalsTotal(incomingPending.length);
+      } else if (typeof data.pending_approvals_total === 'number') {
+        setPendingApprovalsTotal(data.pending_approvals_total);
       }
       if (data.followed_thread_ids) {
         setFollowedThreadIds((prev) => reconcileByJson(prev, data.followed_thread_ids ?? []));
@@ -1116,6 +1168,15 @@ export function BridgeStoreProvider({ children }: { children: React.ReactNode })
       if (data.agent_telemetry) {
         setAgentTelemetry((prev) => reconcileByJson(prev, data.agent_telemetry ?? []));
       }
+      if (data.build_leases !== undefined) {
+        setBuildLeases((prev) => reconcileByJson(prev, data.build_leases ?? null));
+      }
+      if (data.subagents !== undefined) {
+        const nextSubagents = sortSubagents(data.subagents ?? []);
+        setSubagents((prev) => reconcileByJson(prev, nextSubagents));
+      } else if (!sameProject) {
+        setSubagents([]);
+      }
       const seq = Number(data.latest_seq ?? 0);
       setLatestSeq((prev) => (prev === seq ? prev : seq));
       latestSeqRef.current = seq;
@@ -1154,6 +1215,9 @@ export function BridgeStoreProvider({ children }: { children: React.ReactNode })
               setMilestones(sortMilestones(boot.milestones));
             }
             setReviewsByItem(groupReviewsByItem(boot.reviews ?? []));
+            if (boot.bridges) {
+              setBridges((prev) => reconcileByJson(prev, boot.bridges));
+            }
             setLastSyncedAt(Date.now());
           })
           .catch(() => {
@@ -1257,6 +1321,18 @@ export function BridgeStoreProvider({ children }: { children: React.ReactNode })
   // Apply one live HubEvent
   const applyHubEvent = useCallback(
     (event: HubEvent) => {
+      if (hubEventListenersRef.current.size > 0) {
+        for (const listener of hubEventListenersRef.current) {
+          listener(event);
+        }
+      }
+      if (
+        event.type === 'caption' ||
+        event.type === 'call_updated' ||
+        event.type === 'proposal_updated'
+      ) {
+        return;
+      }
       markSynced(false);
       switch (event.type) {
         case 'message_posted': {
@@ -1266,8 +1342,13 @@ export function BridgeStoreProvider({ children }: { children: React.ReactNode })
             latestSeqRef.current = msg.seq;
             setLatestSeq(msg.seq);
           }
-          // Synthetic "Send To..." wakeups wake agents on the hub without cluttering human chat.
-          if (isHiddenSendToMessage(msg)) {
+          // Synthetic "Send To..." wakeups and internal subagent channels stay out of human chat.
+          if (isHiddenInternalMessage(msg)) {
+            return;
+          }
+          const sameProject =
+            !activeProjectRef.current || msg.project_slug === activeProjectRef.current;
+          if (!sameProject) {
             return;
           }
           setMessages((prev) => mergeMessages(prev, [msg]));
@@ -1285,14 +1366,16 @@ export function BridgeStoreProvider({ children }: { children: React.ReactNode })
             return next.length === prev.length ? prev : next;
           });
 
-          const sameProject =
-            !activeProjectRef.current || msg.project_slug === activeProjectRef.current;
           if (sameProject) {
             const joinedMember = parseMemberJoinAnnouncement(msg);
             if (joinedMember) {
               setProjectMembers((prev) => mergeProjectMembers(prev, [joinedMember]));
             }
-            if (!msg.channel.startsWith('item:') && !msg.channel.startsWith('thread:')) {
+            if (
+              !msg.channel.startsWith('item:') &&
+              !msg.channel.startsWith('thread:') &&
+              !msg.channel.startsWith('subagent:')
+            ) {
               const isViewing =
                 viewingChatRef.current && activeChannelRef.current === msg.channel;
               if (!isViewing) {
@@ -1319,12 +1402,19 @@ export function BridgeStoreProvider({ children }: { children: React.ReactNode })
                 ),
               );
             }
+            if (
+              msg.external_ref?.startsWith('main-ci-red:') ||
+              msg.external_ref?.startsWith('main-ci-green:')
+            ) {
+              void refreshReviewSummaries(activeProjectRef.current);
+            }
           }
           break;
         }
         case 'message_updated': {
           const msg = event.data;
-          if (!msg) return;
+          if (!msg || isHiddenInternalMessage(msg)) return;
+          if (activeProjectRef.current && msg.project_slug !== activeProjectRef.current) return;
           setMessages((prev) => mergeMessages(prev, [msg]));
           break;
         }
@@ -1367,6 +1457,7 @@ export function BridgeStoreProvider({ children }: { children: React.ReactNode })
         }
         case 'lock_changed': {
           const { project_slug, resource, lock } = event.data;
+          if (activeProjectRef.current && project_slug !== activeProjectRef.current) return;
           setLocks((prev) => {
             const filtered = prev.filter(
               (l) => !(l.project_slug === project_slug && l.resource === resource),
@@ -1448,15 +1539,17 @@ export function BridgeStoreProvider({ children }: { children: React.ReactNode })
         case 'approval_updated': {
           const approval = event.data;
           if (!approval?.id) return;
-          if (!activeProjectRef.current || approval.project_slug === activeProjectRef.current) {
-            setApprovals((prev) => upsertByKey(prev, approval, (x) => x.id));
+          if (activeProjectRef.current && approval.project_slug !== activeProjectRef.current) {
+            return;
           }
-          // Track cross-project pending approvals so Now and the approval-first guard never miss another project.
+          setApprovals((prev) => upsertByKey(prev, approval, (x) => x.id));
           if (approval.state === 'pending') {
             setPendingApprovals((prev) => upsertByKey(prev, approval, (x) => x.id));
             if (!pendingApprovalIdsRef.current.has(approval.id)) {
               pendingApprovalIdsRef.current.add(approval.id);
-              setPendingApprovalsTotal((prev) => Math.max(prev + 1, pendingApprovalIdsRef.current.size));
+              setPendingApprovalsTotal((prev) =>
+                Math.max(prev + 1, pendingApprovalIdsRef.current.size),
+              );
             }
           } else {
             setPendingApprovals((prev) => {
@@ -1467,10 +1560,17 @@ export function BridgeStoreProvider({ children }: { children: React.ReactNode })
             if (had) {
               setPendingApprovalsTotal((prev) => Math.max(0, prev - 1));
             }
-            // Re-sync exact global count from server after any decision/cancel/expiry.
+            const proj = activeProjectRef.current || undefined;
             void api
-              .getReleases()
+              .getReleases(proj)
               .then((res) => {
+                if (
+                  proj &&
+                  activeProjectRef.current &&
+                  activeProjectRef.current !== proj
+                ) {
+                  return;
+                }
                 if (typeof res.pending_approvals_total === 'number') {
                   setPendingApprovalsTotal(res.pending_approvals_total);
                 }
@@ -1482,6 +1582,7 @@ export function BridgeStoreProvider({ children }: { children: React.ReactNode })
         case 'run_updated': {
           const run = event.data;
           if (!run?.id) return;
+          if (activeProjectRef.current && run.project_slug !== activeProjectRef.current) return;
           setActiveRuns((prev) => mergeRunList(prev, [run]));
           break;
         }
@@ -1548,6 +1649,25 @@ export function BridgeStoreProvider({ children }: { children: React.ReactNode })
           if (!activeProjectRef.current || project_slug === activeProjectRef.current) {
             setAutopilots((prev) => prev.filter((r) => r.id !== rule_id));
           }
+          break;
+        }
+        case 'project_updated': {
+          const updated = event.data;
+          if (!updated?.slug) return;
+          setProjects((prev) => upsertByKey(prev, updated, (p) => p.slug.toLowerCase()));
+          break;
+        }
+        case 'build_leases_updated': {
+          const snapshot = event.data;
+          if (!snapshot) return;
+          setBuildLeases((prev) => reconcileByJson(prev, snapshot));
+          break;
+        }
+        case 'subagent_updated': {
+          const subagent = event.data;
+          if (!subagent?.id) return;
+          if (activeProjectRef.current && subagent.project_slug !== activeProjectRef.current) return;
+          setSubagents((prev) => reconcileByJson(prev, mergeSubagentList(prev, [subagent])));
           break;
         }
         case 'user_profile_updated': {
@@ -1637,8 +1757,24 @@ export function BridgeStoreProvider({ children }: { children: React.ReactNode })
         } else {
           const proj = activeProjectRef.current || undefined;
           const hasLiveRuns = activeRunsRef.current.some((r) => isRunActiveState(r.state));
+          const hasActiveBuilds =
+            (buildLeasesRef.current?.active.length ?? 0) > 0 ||
+            (buildLeasesRef.current?.queued.length ?? 0) > 0;
+          const hasActiveSubagents = subagentsRef.current.some((s) =>
+            isSubagentActiveStatus(s.status),
+          );
           const shouldPollRuns = hasLiveRuns || tickCount % 2 === 0;
-          const [newMsgs, newReads, activeTyping, liveRunsRes, recentRunsRes] = await Promise.all([
+          const shouldPollLeases = hasActiveBuilds || tickCount % 4 === 0;
+          const shouldPollSubagents = hasActiveSubagents || shouldPollRuns;
+          const [
+            newMsgs,
+            newReads,
+            activeTyping,
+            liveRunsRes,
+            recentRunsRes,
+            leasesRes,
+            subagentsRes,
+          ] = await Promise.all([
             api.listMessages({
               project: proj,
               since_seq: latestSeqRef.current,
@@ -1660,9 +1796,21 @@ export function BridgeStoreProvider({ children }: { children: React.ReactNode })
             shouldPollRuns
               ? api.listRuns({ project: proj, limit: 20 }).catch(() => null)
               : Promise.resolve(null),
+            shouldPollLeases ? api.getBuildLeases().catch(() => null) : Promise.resolve(null),
+            shouldPollSubagents
+              ? api.listSubagents({ project: proj, limit: 50 }).catch(() => null)
+              : Promise.resolve(null),
           ]);
           if (cancelled) return;
           setConnectionState((prev) => (prev === 'live' ? prev : 'live'));
+          if (leasesRes !== null) {
+            setBuildLeases((prev) => reconcileByJson(prev, leasesRes));
+          }
+          if (subagentsRes !== null && (!proj || activeProjectRef.current === proj)) {
+            setSubagents((prev) =>
+              reconcileByJson(prev, sortSubagents(subagentsRes.subagents ?? [])),
+            );
+          }
           if (activeTyping !== null) {
             setTypingIndicators((prev) => pruneAndReconcileTyping(prev, activeTyping));
           }
@@ -1805,6 +1953,8 @@ export function BridgeStoreProvider({ children }: { children: React.ReactNode })
       account: callerRef.current?.agent_id ?? '',
     });
     setCaller(null);
+    setBuildLeases(null);
+    setSubagents([]);
     setTypingIndicators([]);
     setPushDevices([]);
     setAuthPhase('unauthenticated');
@@ -1815,9 +1965,28 @@ export function BridgeStoreProvider({ children }: { children: React.ReactNode })
 
   const selectProject = useCallback(
     async (slug: string) => {
+      setLoading(true);
       setActiveProjectSlug(slug);
       activeProjectRef.current = slug;
       latestReadAtRef.current = '';
+      pendingApprovalIdsRef.current = new Set();
+      setItems([]);
+      setMilestones([]);
+      setReviewsByItem({});
+      setReviewSummaries({});
+      setLocks([]);
+      setMessages([]);
+      setThreads([]);
+      setApprovals([]);
+      setPendingApprovals([]);
+      setPendingApprovalsTotal(0);
+      setFollowedThreadIds([]);
+      setCustomChannels([]);
+      setSessionRoutes([]);
+      setActiveRuns([]);
+      setSubagents([]);
+      setAgentTelemetry([]);
+      setOpenedFileAttachment(null);
       setUnreadByChannel({});
       setHasMoreByChannel({});
       setTypingIndicators([]);
@@ -2246,7 +2415,15 @@ export function BridgeStoreProvider({ children }: { children: React.ReactNode })
   }, [authPhase, pendingApprovalsTotal]);
 
   const updateThread = useCallback(
-    async (id: string, patch: { pinned?: boolean; locked?: boolean; archived?: boolean }) => {
+    async (
+      id: string,
+      patch: {
+        pinned?: boolean;
+        locked?: boolean;
+        archived?: boolean;
+        wake_mode?: ThreadWakeMode;
+      },
+    ) => {
       const updated = await api.updateThread(id, patch);
       applyHubEvent({ type: 'thread_updated', data: updated });
       return updated;
@@ -2301,6 +2478,21 @@ export function BridgeStoreProvider({ children }: { children: React.ReactNode })
     [api, showToast],
   );
 
+  const setProjectIconAction = useCallback(
+    async (slug: string, payload: SetProjectIconInput) => {
+      const updated = await api.setProjectIcon(slug, payload);
+      setProjects((prev) => upsertByKey(prev, updated, (p) => p.slug.toLowerCase()));
+      showToast(
+        payload.remove_icon
+          ? `Removed custom icon for "${updated.name}"`
+          : `Updated icon for "${updated.name}"`,
+        'success',
+      );
+      return updated;
+    },
+    [api, showToast],
+  );
+
   const getGithubRepoOptionsAction = useCallback(async () => {
     return api.getGithubRepoOptions();
   }, [api]);
@@ -2313,6 +2505,16 @@ export function BridgeStoreProvider({ children }: { children: React.ReactNode })
         showToast(
           `Created ${res.repo.full_name}, but local clone failed: ${res.clone_error}`,
           'warning',
+        );
+      } else if (res.dispatch_error) {
+        showToast(
+          `Created ${res.repo.full_name}, but agent routing needs setup: ${res.dispatch_error}`,
+          'warning',
+        );
+      } else if (res.dispatch_enrolled) {
+        showToast(
+          `Created ${res.repo.full_name} & enabled agents for "${res.project.name}"`,
+          'success',
         );
       } else {
         showToast(`Created ${res.repo.full_name} & project "${res.project.name}"`, 'success');
@@ -2388,13 +2590,7 @@ export function BridgeStoreProvider({ children }: { children: React.ReactNode })
   );
 
   const createMilestoneAction = useCallback(
-    async (payload: {
-      title: string;
-      description?: string;
-      status?: MilestoneStatus;
-      target_date?: string;
-      sort_order?: number;
-    }) => {
+    async (payload: CreateMilestoneInput) => {
       const slug = activeProjectRef.current || 'bridge';
       const created = await api.createMilestone(slug, payload);
       applyHubEvent({ type: 'milestone_updated', data: created });
@@ -2405,17 +2601,7 @@ export function BridgeStoreProvider({ children }: { children: React.ReactNode })
   );
 
   const updateMilestoneAction = useCallback(
-    async (
-      id: string,
-      patch: {
-        title?: string;
-        description?: string;
-        status?: MilestoneStatus;
-        target_date?: string;
-        clear_target_date?: boolean;
-        sort_order?: number;
-      },
-    ) => {
+    async (id: string, patch: UpdateMilestoneInput) => {
       const updated = await api.updateMilestone(id, patch);
       applyHubEvent({ type: 'milestone_updated', data: updated });
       showToast(`Updated milestone: ${updated.title}`, 'success');
@@ -2578,10 +2764,23 @@ export function BridgeStoreProvider({ children }: { children: React.ReactNode })
       try {
         const res = await api.decideApproval(id, decisionOrInput, note);
         applyHubEvent({ type: 'approval_updated', data: res.approval });
+        if (res.applied_project_settings) {
+          void api
+            .listProjectDispatchSettings()
+            .then((rows) => {
+              if (rows) setProjectDispatchSettings(rows);
+            })
+            .catch(() => {});
+        }
         if (Platform.OS === 'ios') {
           void Haptics.notificationAsync(Haptics.NotificationFeedbackType.Success);
         }
-        showToast(`Decision recorded: ${res.approval.decision ?? res.approval.state}`, 'success');
+        showToast(
+          res.applied_project_settings
+            ? 'Saved to project settings · resuming agent'
+            : `Decision recorded: ${res.approval.decision ?? res.approval.state}`,
+          'success',
+        );
         return res.approval;
       } catch (err) {
         // Reconcile immediately if the card was already decided/expired elsewhere.
@@ -2626,15 +2825,30 @@ export function BridgeStoreProvider({ children }: { children: React.ReactNode })
     [api, showToast],
   );
 
-  const getWorkQueueAction = useCallback(() => api.getWorkQueue(), [api]);
+  const getWorkQueueAction = useCallback(
+    (projectSlug?: string) => {
+      const slug = (projectSlug ?? activeProjectRef.current).trim();
+      if (!slug) return Promise.reject(new Error('No active project selected'));
+      return api.getWorkQueue(slug);
+    },
+    [api],
+  );
 
   const setWorkQueueShiftAction = useCallback(
-    (stopAt: string | null) => (stopAt ? api.startWorkQueue(stopAt) : api.stopWorkQueue()),
+    (stopAt: string | null, projectSlug?: string) => {
+      const slug = (projectSlug ?? activeProjectRef.current).trim();
+      if (!slug) return Promise.reject(new Error('No active project selected'));
+      return stopAt ? api.startWorkQueue(slug, stopAt) : api.stopWorkQueue(slug);
+    },
     [api],
   );
 
   const setWorkQueueAgentOptInAction = useCallback(
-    (agentId: string, optedIn: boolean) => api.setWorkQueueAgentOptIn(agentId, optedIn),
+    (agentId: string, optedIn: boolean, projectSlug?: string) => {
+      const slug = (projectSlug ?? activeProjectRef.current).trim();
+      if (!slug) return Promise.reject(new Error('No active project selected'));
+      return api.setWorkQueueAgentOptIn(slug, agentId, optedIn);
+    },
     [api],
   );
 
@@ -2952,6 +3166,14 @@ export function BridgeStoreProvider({ children }: { children: React.ReactNode })
       setProjectDispatchSettings((prev) =>
         upsertByKey(prev, updated, (x) => x.project_slug.toLowerCase()),
       );
+      if (patch.allowed_agents !== undefined) {
+        try {
+          const freshAgents = await api.listAgentDispatchSettings();
+          setAgentDispatchSettings(freshAgents);
+        } catch {
+          // Best-effort sync; next bootstrap reconciles.
+        }
+      }
       showToast('Saved project permissions (applied live)', 'success');
       return updated;
     },
@@ -3045,7 +3267,8 @@ export function BridgeStoreProvider({ children }: { children: React.ReactNode })
     void (async () => {
       const localSeen = await readPref(releasePrefKey(actorId));
       try {
-        const res = await api.getReleases();
+        const scopedProject = activeProjectRef.current || undefined;
+        const res = await api.getReleases(scopedProject);
         if (!active) return;
         const incomingReleases = res.releases?.length ? res.releases : BUNDLED_RELEASES;
         const latestVer = res.latest_version || incomingReleases[0]?.version || BUNDLED_LATEST_VERSION;
@@ -3055,7 +3278,10 @@ export function BridgeStoreProvider({ children }: { children: React.ReactNode })
           mergedSeen.add(localSeen);
           void api.markReleaseSeen(localSeen).catch(() => {});
         }
-        if (typeof res.pending_approvals_total === 'number') {
+        if (
+          typeof res.pending_approvals_total === 'number' &&
+          (!scopedProject || activeProjectRef.current === scopedProject)
+        ) {
           setPendingApprovalsTotal(res.pending_approvals_total);
         }
         setReleases(incomingReleases);
@@ -3079,10 +3305,16 @@ export function BridgeStoreProvider({ children }: { children: React.ReactNode })
     };
   }, [api, authPhase, caller?.agent_id, releasePrefKey]);
 
-  // Approval-first guard covers ALL projects via server count + active-project local list.
+  // Approval-first guard is scoped strictly to the active project.
   const hasPendingApproval = useMemo(
-    () => pendingApprovalsTotal > 0 || approvals.some((a) => a.state === 'pending'),
-    [approvals, pendingApprovalsTotal],
+    () =>
+      pendingApprovals.some(
+        (a) => a.state === 'pending' && (!activeProjectSlug || a.project_slug === activeProjectSlug),
+      ) ||
+      approvals.some(
+        (a) => a.state === 'pending' && (!activeProjectSlug || a.project_slug === activeProjectSlug),
+      ),
+    [activeProjectSlug, approvals, pendingApprovals],
   );
 
   // If an approval arrives while an auto-opened slideshow is showing, dismiss it immediately
@@ -3173,6 +3405,95 @@ export function BridgeStoreProvider({ children }: { children: React.ReactNode })
     }
   }, [api]);
 
+  const refreshBuildLeases = useCallback(async (): Promise<BuildLeaseSnapshot | null> => {
+    try {
+      const snapshot = await api.getBuildLeases();
+      setBuildLeases((prev) => reconcileByJson(prev, snapshot));
+      return snapshot;
+    } catch {
+      // Non-fatal; older hubs without /api/leases or transient failures degrade gracefully.
+      return null;
+    }
+  }, [api]);
+
+  const releaseBuildLeaseAction = useCallback(
+    async (id: string): Promise<{ released: boolean; snapshot: BuildLeaseSnapshot }> => {
+      const res = await api.releaseBuildLease(id);
+      if (res.snapshot) {
+        setBuildLeases((prev) => reconcileByJson(prev, res.snapshot));
+      }
+      if (Platform.OS === 'ios') {
+        void Haptics.impactAsync(Haptics.ImpactFeedbackStyle.Light);
+      }
+      showToast(
+        res.released ? 'Released build lease' : 'Build lease already completed',
+        'info',
+      );
+      return res;
+    },
+    [api, showToast],
+  );
+
+  const refreshSubagents = useCallback(
+    async (params?: {
+      project?: string;
+      active_only?: boolean;
+      limit?: number;
+    }): Promise<SubagentTask[]> => {
+      const startedProject = activeProjectRef.current;
+      const targetProject = (params?.project ?? startedProject) || undefined;
+      try {
+        const res = await api.listSubagents({
+          project: targetProject,
+          active_only: params?.active_only,
+          limit: params?.limit ?? 50,
+        });
+        const fetched = res.subagents ?? [];
+        if (
+          activeProjectRef.current &&
+          (targetProject
+            ? activeProjectRef.current !== targetProject
+            : startedProject !== activeProjectRef.current)
+        ) {
+          return fetched;
+        }
+        if (params?.active_only) {
+          setSubagents((prev) => reconcileByJson(prev, mergeSubagentList(prev, fetched)));
+        } else {
+          setSubagents((prev) => reconcileByJson(prev, sortSubagents(fetched)));
+        }
+        return fetched;
+      } catch {
+        // Non-fatal; older hubs without /api/subagents or transient failures degrade gracefully.
+        return [];
+      }
+    },
+    [api],
+  );
+
+  const cancelSubagentAction = useCallback(
+    async (id: string, reason?: string): Promise<SubagentTask> => {
+      const res = await api.cancelSubagent(id, reason);
+      const updated = res.subagent;
+      if (updated?.id) {
+        if (!activeProjectRef.current || updated.project_slug === activeProjectRef.current) {
+          setSubagents((prev) => reconcileByJson(prev, mergeSubagentList(prev, [updated])));
+        }
+      }
+      if (Platform.OS === 'ios') {
+        void Haptics.impactAsync(Haptics.ImpactFeedbackStyle.Medium);
+      }
+      showToast(
+        updated?.status === 'cancelled'
+          ? 'Subagent cancelled'
+          : 'Cancel requested — stopping subagent…',
+        'info',
+      );
+      return updated;
+    },
+    [api, showToast],
+  );
+
   const humanMembersById = useMemo(() => {
     const map = new Map<string, ProjectMemberProfile>();
     for (const m of projectMembers) {
@@ -3220,6 +3541,8 @@ export function BridgeStoreProvider({ children }: { children: React.ReactNode })
       verifications,
       autopilots,
       agentTelemetry,
+      buildLeases,
+      subagents,
       latestSeq,
       bridges,
       connectionState,
@@ -3268,6 +3591,7 @@ export function BridgeStoreProvider({ children }: { children: React.ReactNode })
       cancelApproval: cancelApprovalAction,
       syncGitHub,
       upsertProject: upsertProjectAction,
+      setProjectIcon: setProjectIconAction,
       getGithubRepoOptions: getGithubRepoOptionsAction,
       createProjectWithGithubRepo: createProjectWithGithubRepoAction,
       setDispatchPaused: setDispatchPausedAction,
@@ -3301,6 +3625,10 @@ export function BridgeStoreProvider({ children }: { children: React.ReactNode })
       openWhatsNew,
       closeWhatsNew,
       refreshAgentTelemetry,
+      refreshBuildLeases,
+      releaseBuildLease: releaseBuildLeaseAction,
+      refreshSubagents,
+      cancelSubagent: cancelSubagentAction,
       openRunInspector,
       closeRunInspector,
       openedFileAttachment,
@@ -3319,6 +3647,7 @@ export function BridgeStoreProvider({ children }: { children: React.ReactNode })
       deleteAutopilot: deleteAutopilotAction,
       runAutopilotNow: runAutopilotNowAction,
       listAutopilotRuns: listAutopilotRunsAction,
+      subscribeHubEvents,
     }),
     [
       api,
@@ -3358,6 +3687,8 @@ export function BridgeStoreProvider({ children }: { children: React.ReactNode })
       verifications,
       autopilots,
       agentTelemetry,
+      buildLeases,
+      subagents,
       latestSeq,
       bridges,
       connectionState,
@@ -3404,6 +3735,7 @@ export function BridgeStoreProvider({ children }: { children: React.ReactNode })
       cancelApprovalAction,
       syncGitHub,
       upsertProjectAction,
+      setProjectIconAction,
       getGithubRepoOptionsAction,
       createProjectWithGithubRepoAction,
       setDispatchPausedAction,
@@ -3437,6 +3769,10 @@ export function BridgeStoreProvider({ children }: { children: React.ReactNode })
       openWhatsNew,
       closeWhatsNew,
       refreshAgentTelemetry,
+      refreshBuildLeases,
+      releaseBuildLeaseAction,
+      refreshSubagents,
+      cancelSubagentAction,
       openRunInspector,
       closeRunInspector,
       openedFileAttachment,
@@ -3455,6 +3791,7 @@ export function BridgeStoreProvider({ children }: { children: React.ReactNode })
       deleteAutopilotAction,
       runAutopilotNowAction,
       listAutopilotRunsAction,
+      subscribeHubEvents,
     ],
   );
 
@@ -3545,6 +3882,16 @@ export function BridgeStoreProvider({ children }: { children: React.ReactNode })
     return next;
   }, [agents]);
 
+  const projectIconUrlBySlug = useMemo(() => {
+    const map = new Map<string, string>();
+    for (const p of projects) {
+      if (p.icon_url) {
+        map.set(p.slug.toLowerCase(), p.icon_url);
+      }
+    }
+    return map;
+  }, [projects]);
+
   const mediaValue = useMemo<BridgeMediaValue>(
     () => ({
       serverUrl,
@@ -3552,6 +3899,7 @@ export function BridgeStoreProvider({ children }: { children: React.ReactNode })
       caller,
       agentProfilesById,
       humanMembersById,
+      projectIconUrlBySlug,
       setQuickRef,
       openFileAttachment,
       copyText,
@@ -3571,6 +3919,7 @@ export function BridgeStoreProvider({ children }: { children: React.ReactNode })
       decideApprovalAction,
       humanMembersById,
       openFileAttachment,
+      projectIconUrlBySlug,
       resolveBridgeTarget,
       sendMessageTo,
       sendThreadTo,

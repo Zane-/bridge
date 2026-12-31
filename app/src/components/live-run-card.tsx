@@ -6,7 +6,11 @@ import { Badge, type BadgeTone } from '@/components/badge';
 import { BridgeLoader } from '@/components/bridge-loader';
 import { Icon, type IconName } from '@/components/icon';
 import { RelativeTime } from '@/components/relative-time';
-import { resolveRunScopeLabel } from '@/lib/run-lifecycle';
+import {
+  findSubagentForScope,
+  resolveAgentDisplayName,
+  resolveRunScopeLabel,
+} from '@/lib/run-lifecycle';
 import { resolveRunContext, summarizeRunTimeline } from '@/lib/run-summary';
 import { useBridgeStore, useRunEvents } from '@/state/bridge-store';
 import { radius, spacing, typography, useAppTheme } from '@/theme';
@@ -83,6 +87,7 @@ export function formatRunScope(scopeKey: string): string {
   if (scopeKey.startsWith('channel:')) return `#${scopeKey.slice(8)}`;
   if (scopeKey.startsWith('thread:')) return `Thread ${scopeKey.slice(7, 15)}`;
   if (scopeKey.startsWith('item:')) return `Item ${scopeKey.slice(5, 13)}`;
+  if (scopeKey.startsWith('subagent:')) return 'Subagent';
   return scopeKey;
 }
 
@@ -122,10 +127,12 @@ export function LiveRunCard({
   const { colors } = useAppTheme();
   const {
     agents,
+    humanMembersById,
     caller,
     threads,
     items,
     sessionRoutes,
+    subagents,
     openRunInspector,
     cancelRun,
     showToast,
@@ -151,6 +158,18 @@ export function LiveRunCard({
   const scopeLabel = useMemo(
     () => resolveRunScopeLabel(run.scope_key, threads, items),
     [items, run.scope_key, threads],
+  );
+  const isSubagentRun = run.scope_key.startsWith('subagent:');
+  const matchedSubagent = useMemo(
+    () => (isSubagentRun ? findSubagentForScope(run.scope_key, subagents, run.id) : undefined),
+    [isSubagentRun, run.id, run.scope_key, subagents],
+  );
+  const subagentParentDisplay = useMemo(
+    () =>
+      matchedSubagent
+        ? resolveAgentDisplayName(matchedSubagent.parent_agent_id, agents, humanMembersById)
+        : null,
+    [agents, humanMembersById, matchedSubagent],
   );
 
   const canCancel =
@@ -266,12 +285,32 @@ export function LiveRunCard({
                 flexWrap: 'wrap',
               }}
             >
-              <Text
-                numberOfLines={1}
-                style={[typography.caption, { color: colors.textSecondary, fontWeight: '600', flexShrink: 1 }]}
-              >
-                {scopeLabel}
-              </Text>
+              {isSubagentRun ? (
+                <>
+                  <Badge label="Subagent" tone="accent" icon="code-branch" />
+                  {subagentParentDisplay ? (
+                    <Text
+                      numberOfLines={1}
+                      style={[
+                        typography.caption,
+                        { color: colors.textSecondary, fontWeight: '600', flexShrink: 1 },
+                      ]}
+                    >
+                      {`from ${subagentParentDisplay}`}
+                    </Text>
+                  ) : null}
+                </>
+              ) : (
+                <Text
+                  numberOfLines={1}
+                  style={[
+                    typography.caption,
+                    { color: colors.textSecondary, fontWeight: '600', flexShrink: 1 },
+                  ]}
+                >
+                  {scopeLabel}
+                </Text>
+              )}
               <Text style={[typography.caption, { color: colors.textMuted }]}>·</Text>
               <Text style={[typography.caption, { color: colors.textMuted }]}>
                 {run.permission_profile === 'worktree_edit' ? 'Worktree Edit' : 'Read-only'}

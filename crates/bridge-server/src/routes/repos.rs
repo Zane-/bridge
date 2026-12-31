@@ -17,6 +17,7 @@ use tracing::{info, warn};
 
 use crate::auth::require_admin;
 use crate::error::{ApiError, ApiResult};
+use crate::routes::dispatch_config::{DispatchEnrollOutcome, enroll_new_project_in_dispatch};
 use crate::routes::extract_caller;
 use crate::state::AppState;
 
@@ -86,6 +87,12 @@ pub struct CreateGitHubRepoProjectResponse {
     pub local_path: Option<String>,
     /// Why the optional clone failed (the repo and project were still created).
     pub clone_error: Option<String>,
+    /// Whether the project was automatically enrolled in `dispatch.toml` and hot-reloaded.
+    #[serde(default)]
+    pub dispatch_enrolled: bool,
+    /// Why optional dispatch enrollment failed (the repo and project were still created).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub dispatch_error: Option<String>,
 }
 
 fn projects_root() -> Option<PathBuf> {
@@ -253,6 +260,28 @@ pub async fn create_github_repo_project(
         })
         .await?;
 
+    let (dispatch_enrolled, dispatch_error) = match local_path.as_deref() {
+        Some(cwd) => {
+            match enroll_new_project_in_dispatch(&state, &project.slug, std::path::Path::new(cwd))
+                .await
+            {
+                Ok(DispatchEnrollOutcome::Enrolled | DispatchEnrollOutcome::AlreadyConfigured) => {
+                    (true, None)
+                }
+                Ok(DispatchEnrollOutcome::Skipped) => (false, None),
+                Err(err) => {
+                    warn!(
+                        slug = %project.slug,
+                        error = %err,
+                        "auto-enrolling new GitHub project in dispatch.toml failed"
+                    );
+                    (false, Some(err))
+                }
+            }
+        }
+        None => (false, None),
+    };
+
     Ok((
         StatusCode::CREATED,
         Json(CreateGitHubRepoProjectResponse {
@@ -260,6 +289,8 @@ pub async fn create_github_repo_project(
             repo,
             local_path,
             clone_error,
+            dispatch_enrolled,
+            dispatch_error,
         }),
     ))
 }

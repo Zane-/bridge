@@ -47,12 +47,14 @@ async fn item(store: &SqliteStore, parent: Option<&str>, pr: Option<u64>) -> Wor
             head_sha: None,
             checks_status: None,
             is_draft: false,
+            is_fork: false,
             parent_id: parent.map(ToString::to_string),
             blocked_by: Vec::new(),
             acceptance_criteria: Vec::new(),
             external_readonly: false,
             milestone_id: None,
             from_github_sync: false,
+            allow_checks_event: false,
         })
         .await
         .expect("item")
@@ -189,8 +191,16 @@ async fn goal_scope_keys_cover_linked_items_their_children_and_prs() {
         .record_pr_task_refs("bridge", 96, std::slice::from_ref(&child_task.id))
         .await
         .unwrap();
+    // Every goal gets its own thread, and turns there count against it too.
+    let thread_id = store
+        .get_goal(&goal_id)
+        .await
+        .unwrap()
+        .and_then(|goal| goal.thread_id)
+        .expect("the goal's thread");
 
     let mut expected = vec![
+        format!("thread:{thread_id}"),
         format!("item:{}", parent.id),
         format!("item:{}", child_pr.id),
         format!("item:{}", child_task.id),

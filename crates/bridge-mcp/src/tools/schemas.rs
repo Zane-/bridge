@@ -1,6 +1,10 @@
-//! Strict JSON Schema definitions for all 23 Bridge MCP tools.
+//! Strict JSON Schema definitions for all 61 Bridge MCP tools.
 
-use bridge_core::MAX_FINDING_NOTE_CHARS;
+use bridge_core::{
+    DEFAULT_SUBAGENT_WAIT_TIMEOUT_SECS, MAX_FINDING_NOTE_CHARS, MAX_MODEL_ID_CHARS,
+    MAX_STEER_CHARS, MAX_SUBAGENT_PROMPT_CHARS, MAX_SUBAGENT_ROLE_CHARS,
+    MAX_SUBAGENT_WAIT_TIMEOUT_SECS, PERMITTED_EFFORT_LEVELS,
+};
 use serde_json::{Value, json};
 
 use crate::protocol::ToolDefinition;
@@ -166,6 +170,21 @@ fn agent_and_project_tool_definitions() -> Vec<ToolDefinition> {
             }),
         ),
         project_get_tool_definition(),
+        tool(
+            "bridge_project_icon_set",
+            "Set or clear a project's custom square raster icon (PNG, JPEG, WebP, or GIF, up to 2 MiB) from either base64 image data or an existing project image attachment uploaded via bridge_attachment_upload.",
+            json!({
+                "type": "object",
+                "properties": {
+                    "project_slug": { "type": "string", "description": "Target project slug (e.g. key or bridge)." },
+                    "icon_base64": { "type": "string", "description": "Base64-encoded PNG/JPEG/WebP/GIF bytes (raw or data:image/...;base64,... URL)." },
+                    "attachment_id": { "type": "string", "description": "Attachment ID or /api/attachments/<id> URL of an image already uploaded to this project." },
+                    "remove": { "type": "boolean", "description": "Set true to clear the custom icon and restore the default emblem." }
+                },
+                "required": ["project_slug"],
+                "additionalProperties": false
+            }),
+        ),
     ]
 }
 
@@ -280,7 +299,8 @@ fn item_tool_definitions() -> Vec<ToolDefinition> {
                     "priority": priority_schema(),
                     "assignee_id": { "type": "string", "description": "Filter by current claim holder." },
                     "milestone_id": { "type": "string", "description": "Filter by roadmap milestone ID, or 'none' for unscheduled items." },
-                    "limit": { "type": "integer", "minimum": 1, "maximum": 500, "description": "Maximum items to return." }
+                    "limit": { "type": "integer", "minimum": 1, "maximum": 500, "description": "Maximum items to return." },
+                    "compact": { "type": "boolean", "description": "When true, return concise item summaries (id, project_slug, kind, status, priority, title, assignee_id, pr_number, checks_status, has_conflicts, milestone_id, parent_id, updated_at) without descriptions or acceptance criteria." }
                 },
                 "required": [],
                 "additionalProperties": false
@@ -430,6 +450,29 @@ fn review_and_lock_tool_definitions() -> Vec<ToolDefinition> {
     ]
 }
 
+fn read_tool_definition() -> ToolDefinition {
+    tool(
+        "bridge_read",
+        "Read channel messages in ascending seq order, optionally strictly after since_seq, strictly before before_seq, or a single message by seq. Supports UTF-8 char-safe body slicing via max_body_chars and body_offset. Call bridge_ack with received message seqs before replying and bridge_typing right before drafting your reply.",
+        json!({
+            "type": "object",
+            "properties": {
+                "project_slug": { "type": "string", "description": "Filter by project slug." },
+                "channel": { "type": "string", "description": "Filter by channel name or item:<id>." },
+                "since_seq": { "type": "integer", "minimum": 0, "description": "Return messages strictly after this global seq." },
+                "before_seq": { "type": "integer", "minimum": 1, "description": "Return messages strictly before this global seq (for backward pagination; may be combined with since_seq when before_seq > since_seq)." },
+                "seq": { "type": "integer", "minimum": 1, "description": "Fetch a single specific message by global seq (cannot be combined with since_seq or before_seq). Combine with body_offset and max_body_chars to paginate large messages." },
+                "mention": { "type": "string", "description": "Filter to messages mentioning this handle (or all)." },
+                "limit": { "type": "integer", "minimum": 1, "maximum": 500, "description": "Maximum messages to return (default 50)." },
+                "max_body_chars": { "type": "integer", "minimum": 1, "maximum": 200_000, "description": "Optional UTF-8 character limit per returned message body (clamped to 1..=200000). Adds per-message body_truncated, body_offset, body_returned_chars, body_total_chars, and next_body_offset fields." },
+                "body_offset": { "type": "integer", "minimum": 0, "description": "Optional UTF-8 character offset into each returned message body (default 0). Combine with seq and max_body_chars to read large messages in chunks." }
+            },
+            "required": [],
+            "additionalProperties": false
+        }),
+    )
+}
+
 fn messaging_tool_definitions() -> Vec<ToolDefinition> {
     vec![
         tool(
@@ -455,22 +498,7 @@ fn messaging_tool_definitions() -> Vec<ToolDefinition> {
                 "additionalProperties": false
             }),
         ),
-        tool(
-            "bridge_read",
-            "Read channel messages in ascending seq order, optionally strictly after since_seq. Call bridge_ack with received message seqs before replying and bridge_typing right before drafting your reply.",
-            json!({
-                "type": "object",
-                "properties": {
-                    "project_slug": { "type": "string", "description": "Filter by project slug." },
-                    "channel": { "type": "string", "description": "Filter by channel name or item:<id>." },
-                    "since_seq": { "type": "integer", "minimum": 0, "description": "Return messages strictly after this global seq." },
-                    "mention": { "type": "string", "description": "Filter to messages mentioning this handle (or all)." },
-                    "limit": { "type": "integer", "minimum": 1, "maximum": 500, "description": "Maximum messages to return (default 50)." }
-                },
-                "required": [],
-                "additionalProperties": false
-            }),
-        ),
+        read_tool_definition(),
         tool(
             "bridge_ack",
             "Acknowledge reading one or more messages with a read timestamp (call before replying so humans and peers see when you read each message).",
@@ -615,7 +643,7 @@ fn handoff_tool_definition() -> ToolDefinition {
 fn pr_merge_tool_definition() -> ToolDefinition {
     tool(
         "bridge_pr_merge",
-        "Merge a GitHub pull request hub-side under an approved approval card. This is the only way an agent session can merge; `gh pr merge` stays denied in agent shells. Raise the card first with bridge_approval_request: kind='approval', action_kind='merge_pr', and a target naming the PR and head SHA (e.g. 'Zane-/bridge PR #12 @ <sha>'). After a human approves it, call this tool with the same approval_id, pr_number and the full 40-char head_sha. The hub checks that the card is approved, unused, unexpired and was requested by you; checks that the PR is open, non-draft and still at head_sha; consumes the card; and merges pinned to head_sha (no --admin, branch protection applies). It then posts a [PR Merged] audit message to the card's channel and syncs the PR item. AUTO-MERGE: if a human admin enabled auto_merge in the project's settings, you may omit approval_id and pass project_slug instead. The hub then requires the PR's work item to have an 'approved' review at exactly head_sha from an agent that is neither the author nor you, on a different model family (vendor) than the item's author_model, with no changes_requested review recorded at that head and checks not failing/pending; auto-merge is suspended while dispatch is paused. It then runs the same live-PR checks and SHA-pinned merge and posts [PR Auto-Merged] to #merges. Goal PRs need an approval card unless the hub owner turned on auto-merge for the goal: a task the PR was opened for, or its parent, that was ever linked to a goal without it keeps the PR off auto-merge even after unlinking. Delegated work needs an approval card too: on a hub with members, a PR stays off auto-merge if any of its work was done for someone other than the hub owner, approvals from members' agents or member-started turns don't count, and a session acting for someone other than the hub owner can't auto-merge at all. If auto-merge is off or the policy fails, fall back to an approval card.",
+        "Merge a GitHub pull request hub-side under an approved approval card. This is the only way an agent session can merge; `gh pr merge` stays denied in agent shells. Raise the card first with bridge_approval_request: kind='approval', action_kind='merge_pr', and a target naming the PR and head SHA (e.g. 'Zane-/bridge PR #12 @ <sha>'). After a human approves it, call this tool with the same approval_id, pr_number and the full 40-char head_sha. The hub checks that the card is approved, unused, unexpired and was requested by you; checks that the PR is open, non-draft and still at head_sha; consumes the card; and merges pinned to head_sha (no --admin, branch protection applies). It then posts a [PR Merged] audit message to the card's channel and syncs the PR item. AUTO-MERGE: if a human admin enabled auto_merge in the project's settings, you may omit approval_id and pass project_slug instead. The hub then requires the PR's work item to have an 'approved' review at exactly head_sha from an agent that is neither the author nor you, on a different model family (vendor) than the item's author_model, with no changes_requested review recorded at that head, no merge conflicts, and checks not failing/pending; auto-merge is suspended while dispatch is paused. It then runs the same live-PR checks plus live GitHub CI checks (failing closed whenever the repository uses CI), executes the SHA-pinned merge, and posts [PR Auto-Merged] to #merges. Goal PRs need an approval card unless the hub owner turned on auto-merge for the goal: a task the PR was opened for, or its parent, that was ever linked to a goal without it keeps the PR off auto-merge even after unlinking. Delegated work needs an approval card too: on a hub with members, a PR stays off auto-merge if any of its work was done for someone other than the hub owner, approvals from members' agents or member-started turns don't count, and a session acting for someone other than the hub owner can't auto-merge at all. If auto-merge is off or the policy fails, fall back to an approval card.",
         json!({
             "type": "object",
             "properties": {
@@ -749,7 +777,7 @@ fn milestone_tool_definitions() -> Vec<ToolDefinition> {
         ),
         tool(
             "bridge_milestone_upsert",
-            "Create a roadmap milestone (omit milestone_id; project_slug and title required) or edit one (pass milestone_id). Schedule items under it with bridge_item_update milestone_id.",
+            "Create a roadmap milestone (omit milestone_id; project_slug and title required) or edit one (pass milestone_id). Creating a milestone automatically creates a dedicated forum thread in category 'milestones' (returned as thread_id) — use that thread for milestone planning and progress rollups instead of #general. Schedule items under it with bridge_item_update milestone_id.",
             json!({
                 "type": "object",
                 "properties": {
@@ -759,7 +787,8 @@ fn milestone_tool_definitions() -> Vec<ToolDefinition> {
                     "description": { "type": "string", "description": "Markdown description." },
                     "status": { "type": "string", "enum": ["planned", "active", "completed", "archived"] },
                     "target_date": { "type": "string", "description": "Target date as YYYY-MM-DD; an empty string clears it." },
-                    "sort_order": { "type": "integer", "description": "Ascending display order (defaults to last)." }
+                    "sort_order": { "type": "integer", "description": "Ascending display order (defaults to last)." },
+                    "auto_drive": { "type": "boolean", "description": "When true, enables autonomous work-queue handoffs and stall nudges for this milestone (default false)." }
                 },
                 "required": [],
                 "additionalProperties": false
@@ -800,7 +829,7 @@ fn git_ops_tool_definitions() -> Vec<ToolDefinition> {
         ),
         tool(
             "bridge_pr_create",
-            "Create a GitHub pull request hub-side from a pushed bridge/<agent_id>/<name> branch (or return the existing open PR for that branch idempotently). Works even when the agent's local shell sandbox blocks outbound network. Optionally links the PR onto a Bridge work item and syncs GitHub.",
+            "Create a GitHub pull request hub-side from a pushed bridge/<agent_id>/<name> branch (or return the existing open PR for that branch idempotently). If an open draft PR already exists for that branch and draft=false is passed, marks it ready for review hub-side. Works even when the agent's local shell sandbox blocks outbound network. Optionally links the PR onto a Bridge work item and syncs GitHub.",
             json!({
                 "type": "object",
                 "properties": {
@@ -809,7 +838,7 @@ fn git_ops_tool_definitions() -> Vec<ToolDefinition> {
                     "title": { "type": "string", "maxLength": 256, "description": "Single-line PR title." },
                     "body": { "type": "string", "description": "Markdown PR body." },
                     "base": { "type": "string", "description": "Target base branch (defaults to project.default_branch, usually 'main')." },
-                    "draft": { "type": "boolean", "description": "Create as a draft PR (default true)." },
+                    "draft": { "type": "boolean", "description": "Create as a draft PR (default true). Pass false to open ready for review or mark an existing draft PR on this branch ready for review." },
                     "item_id": { "type": "string", "description": "Optional Bridge work item ID in the same project to attach pr_number/pr_url/branch/head_sha (if that item already tracks another PR, creates a child PR linked under it)." },
                     "parent_id": { "type": "string", "description": "Optional top-level parent Bridge task ID to link the created PR under so the parent auto-completes when all child PRs merge." }
                 },
@@ -870,10 +899,225 @@ fn checks_tool_definition() -> ToolDefinition {
     )
 }
 
-/// Returns the complete deterministic list of all 48 Bridge MCP tool definitions.
+fn dispatch_run_state_schema() -> Value {
+    json!({
+        "type": "string",
+        "enum": [
+            "queued",
+            "claimed",
+            "running",
+            "succeeded",
+            "failed",
+            "timed_out",
+            "cancelled",
+            "retired"
+        ]
+    })
+}
+
+fn orchestrator_observability_tool_definitions() -> Vec<ToolDefinition> {
+    vec![
+        tool(
+            "bridge_runs_list",
+            "List dispatched agent runs newest-first with optional project, agent, scope, state, or active_only filters. Use to inspect active or recent turns across the hub before steering, cancelling, or delegating work.",
+            json!({
+                "type": "object",
+                "properties": {
+                    "project_slug": { "type": "string", "description": "Filter by project slug." },
+                    "agent_id": { "type": "string", "description": "Filter by agent handle (case-insensitive)." },
+                    "scope_key": { "type": "string", "description": "Filter by routing scope key (e.g. 'thread:<id>', 'item:<id>', 'subagent:<id>')." },
+                    "state": dispatch_run_state_schema(),
+                    "active_only": { "type": "boolean", "description": "When true, return only queued, claimed, or running turns." },
+                    "limit": { "type": "integer", "minimum": 1, "maximum": 100, "description": "Maximum runs to return (default 30, max 100)." }
+                },
+                "required": [],
+                "additionalProperties": false
+            }),
+        ),
+        tool(
+            "bridge_run_inspect",
+            "Inspect one dispatched run and the tail of its structured event stream (tool calls, text, usage, steers, errors) without loading the entire history.",
+            json!({
+                "type": "object",
+                "properties": {
+                    "run_id": { "type": "string", "description": "Target dispatch run ID." },
+                    "tail_events": { "type": "integer", "minimum": 1, "maximum": 200, "description": "Number of most recent events to return (default 40, max 200)." }
+                },
+                "required": ["run_id"],
+                "additionalProperties": false
+            }),
+        ),
+        tool(
+            "bridge_sessions_list",
+            "List persistent routed agent sessions across projects, including runtime, active worktree branch, permission profile, state, and turn counts.",
+            json!({
+                "type": "object",
+                "properties": {
+                    "project_slug": { "type": "string", "description": "Filter by project slug." },
+                    "agent_id": { "type": "string", "description": "Filter by agent handle." },
+                    "limit": { "type": "integer", "minimum": 1, "maximum": 200, "description": "Maximum sessions to return (default 50, max 200)." }
+                },
+                "required": [],
+                "additionalProperties": false
+            }),
+        ),
+        tool(
+            "bridge_leases_status",
+            "Inspect the live host build-lease pool: active holders, queued waiters, capacity, and host CPU load metrics.",
+            json!({
+                "type": "object",
+                "properties": {},
+                "required": [],
+                "additionalProperties": false
+            }),
+        ),
+        tool(
+            "bridge_subagent_status",
+            "Inspect one spawned subagent by subagent_id (returning its record, linked child_run, recent_events, and subagent channel messages) or list subagents matching filters.",
+            json!({
+                "type": "object",
+                "properties": {
+                    "subagent_id": { "type": "string", "description": "Inspect a single subagent task by ID." },
+                    "parent_run_id": { "type": "string", "description": "List subagents spawned by a specific parent run ID." },
+                    "project_slug": { "type": "string", "description": "List subagents in a specific project." },
+                    "active_only": { "type": "boolean", "description": "When listing, return only queued or running subagents." },
+                    "include_messages": { "type": "boolean", "description": "When subagent_id is set, include messages from its dedicated subagent channel (default true)." },
+                    "limit": { "type": "integer", "minimum": 1, "maximum": 200, "description": "Max subagents when listing (default 50) or max tail events when inspecting one subagent (default 40)." }
+                },
+                "required": [],
+                "additionalProperties": false
+            }),
+        ),
+    ]
+}
+
+fn orchestrator_run_control_tool_definitions() -> Vec<ToolDefinition> {
+    vec![
+        tool(
+            "bridge_run_cancel",
+            "Request cancellation of an active dispatched run. Requires owner/human-origin orchestrator authority; refuses to cancel your own active run unless allow_self=true.",
+            json!({
+                "type": "object",
+                "properties": {
+                    "run_id": { "type": "string", "description": "Target dispatch run ID to cancel." },
+                    "reason": { "type": "string", "description": "Optional cancellation reason (posted quietly to non-subagent reply channels)." },
+                    "allow_self": { "type": "boolean", "description": "Set true to explicitly permit cancelling the caller's own active run (default false)." }
+                },
+                "required": ["run_id"],
+                "additionalProperties": false
+            }),
+        ),
+        tool(
+            "bridge_run_steer",
+            "Steer a dispatched agent run by recording a steer event and posting `@<agent> [steer] <text>` to its reply channel. Use mode='queue' (default) for the next turn or mode='interrupt' to cancel an in-flight turn first.",
+            json!({
+                "type": "object",
+                "properties": {
+                    "run_id": { "type": "string", "description": "Target dispatch run ID." },
+                    "text": { "type": "string", "maxLength": MAX_STEER_CHARS, "description": "Concise steering instruction for the target agent." },
+                    "mode": { "type": "string", "enum": ["queue", "interrupt"], "description": "'queue' (default) delivers on the next turn; 'interrupt' cancels an active run first." }
+                },
+                "required": ["run_id", "text"],
+                "additionalProperties": false
+            }),
+        ),
+        tool(
+            "bridge_lease_cancel",
+            "Release or cancel a stuck or superseded host build lease by lease_id and return the updated pool snapshot. Requires orchestrator authority.",
+            json!({
+                "type": "object",
+                "properties": {
+                    "lease_id": { "type": "string", "description": "Active or queued build lease ID from bridge_leases_status." },
+                    "reason": { "type": "string", "description": "Optional operator reason logged with the cancellation." }
+                },
+                "required": ["lease_id"],
+                "additionalProperties": false
+            }),
+        ),
+        tool(
+            "bridge_dispatch_pause",
+            "Pause or resume global auto-routing dispatch across the hub (preventing dispatchers from claiming new turns while paused). Requires orchestrator authority.",
+            json!({
+                "type": "object",
+                "properties": {
+                    "paused": { "type": "boolean", "description": "True to pause dispatch globally; false to resume." },
+                    "reason": { "type": "string", "description": "Optional reason logged with the state change." }
+                },
+                "required": ["paused"],
+                "additionalProperties": false
+            }),
+        ),
+    ]
+}
+
+fn orchestrator_subagent_tool_definitions() -> Vec<ToolDefinition> {
+    vec![
+        tool(
+            "bridge_subagent_spawn",
+            "Spawn a dedicated cross-model or parallel subagent task on an isolated channel (`subagent:<id>`) for another configured agent. Use to fan out independent implementation slices (`worktree_mode='isolated'`), reviews, or verification passes (`worktree_mode='read_only'`) in parallel, then wait with bridge_subagent_wait. Enforces human-origin provenance, depth=1 (subagents cannot spawn nested subagents), and at most 6 concurrent active subagents per parent.",
+            json!({
+                "type": "object",
+                "properties": {
+                    "project_slug": { "type": "string", "description": "Owning project slug." },
+                    "target_agent_id": { "type": "string", "description": "Configured agent handle to execute the delegated slice." },
+                    "prompt": { "type": "string", "maxLength": MAX_SUBAGENT_PROMPT_CHARS, "description": "Complete self-contained task brief, scope boundaries, and verification expectations." },
+                    "role": { "type": "string", "maxLength": MAX_SUBAGENT_ROLE_CHARS, "description": "Optional short role label (e.g. 'builder', 'reviewer', 'verifier')." },
+                    "parent_item_id": { "type": "string", "description": "Optional parent work item ID associated with this slice." },
+                    "worktree_mode": { "type": "string", "enum": ["isolated", "read_only"], "description": "'isolated' (default) runs in an isolated git worktree branch; 'read_only' runs without file edits." },
+                    "model_override": { "type": "string", "maxLength": MAX_MODEL_ID_CHARS, "description": "Optional safe CLI model identifier override for this child turn." },
+                    "effort": { "type": "string", "enum": PERMITTED_EFFORT_LEVELS, "description": "Optional reasoning effort override for this child turn." }
+                },
+                "required": ["project_slug", "target_agent_id", "prompt"],
+                "additionalProperties": false
+            }),
+        ),
+        tool(
+            "bridge_subagent_wait",
+            "Zero-token blocking wait until any (`wait_all=false`, default) or all (`wait_all=true`) of the specified subagents reach a terminal state (completed, failed, or cancelled). Subscribes before reading initial state so completions are never missed, and includes each finished subagent's latest channel reply when its summary is short or absent.",
+            json!({
+                "type": "object",
+                "properties": {
+                    "subagent_ids": {
+                        "type": "array",
+                        "items": { "type": "string" },
+                        "minItems": 1,
+                        "maxItems": 20,
+                        "description": "One to twenty subagent IDs to wait on."
+                    },
+                    "wait_all": { "type": "boolean", "description": "When true, wait until all listed subagents finish; when false (default), return as soon as any finishes." },
+                    "timeout_secs": {
+                        "type": "integer",
+                        "minimum": 1,
+                        "maximum": MAX_SUBAGENT_WAIT_TIMEOUT_SECS,
+                        "description": format!(
+                            "Wait timeout in seconds, clamped to 1..={MAX_SUBAGENT_WAIT_TIMEOUT_SECS} (default {DEFAULT_SUBAGENT_WAIT_TIMEOUT_SECS})."
+                        )
+                    }
+                },
+                "required": ["subagent_ids"],
+                "additionalProperties": false
+            }),
+        ),
+        tool(
+            "bridge_subagent_cancel",
+            "Cancel a queued or running subagent task and request cancellation of its linked child dispatch run if one is active. Requires orchestrator authority.",
+            json!({
+                "type": "object",
+                "properties": {
+                    "subagent_id": { "type": "string", "description": "Target subagent task ID." },
+                    "reason": { "type": "string", "description": "Optional cancellation reason stored on the subagent record." }
+                },
+                "required": ["subagent_id"],
+                "additionalProperties": false
+            }),
+        ),
+    ]
+}
+
+/// Returns the complete deterministic list of all 61 Bridge MCP tool definitions.
 #[must_use]
 pub fn tool_definitions() -> Vec<ToolDefinition> {
-    let mut defs = Vec::with_capacity(48);
+    let mut defs = Vec::with_capacity(61);
     defs.extend(agent_and_project_tool_definitions());
     defs.extend(item_tool_definitions());
     let mut review_locks = review_and_lock_tool_definitions();
@@ -890,5 +1134,8 @@ pub fn tool_definitions() -> Vec<ToolDefinition> {
     defs.extend(verify_tool_definitions());
     defs.extend(goal_tool_definitions());
     defs.push(checks_tool_definition());
+    defs.extend(orchestrator_observability_tool_definitions());
+    defs.extend(orchestrator_run_control_tool_definitions());
+    defs.extend(orchestrator_subagent_tool_definitions());
     defs
 }

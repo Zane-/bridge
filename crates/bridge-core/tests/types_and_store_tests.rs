@@ -3,12 +3,14 @@
 use std::str::FromStr;
 
 use bridge_core::{
-    AcquireLock, AgentPresence, AgentRole, ClaimItem, CreateItem, CreateThread, CreateToken,
-    CreatedToken, DEFAULT_THREAD_CATEGORY, FindingSeverity, ForumThread, HubEvent, ItemFilter,
-    ItemKind, ItemStatus, Message, MessageSource, PostMessage, Priority, Project,
+    AcceptanceCriterion, AcquireLock, AgentPresence, AgentRole, ClaimItem, CreateItem,
+    CreateMilestone, CreateThread, CreateToken, CreatedToken, DEFAULT_THREAD_CATEGORY,
+    FindingSeverity, ForumThread, HubEvent, ItemFilter, ItemKind, ItemStatus, Message,
+    MessageSource, Milestone, MilestoneCounts, MilestoneStatus, PostMessage, Priority, Project,
     ReadMessagesFilter, RegisterAgent, ReleaseItem, ReleaseLock, ResourceLock, ReviewFinding,
-    ReviewQueueFilter, ReviewRecord, ReviewVerdict, SubmitReview, ThreadFilter, TokenRecord,
-    UpdateItem, UpdateThread, UpsertProject, WorkItem, thread_channel,
+    ReviewQueueFilter, ReviewRecord, ReviewVerdict, StallKind, StalledItem, SubmitReview,
+    ThreadFilter, TokenRecord, UpdateItem, UpdateMilestone, UpdateThread, UpsertProject, WorkItem,
+    has_unchecked_acceptance_criteria, thread_channel,
 };
 
 #[test]
@@ -144,6 +146,7 @@ fn sample_item() -> WorkItem {
         head_sha: Some("deadbeef".to_string()),
         checks_status: Some("passing".to_string()),
         is_draft: false,
+        is_fork: false,
         has_conflicts: None,
         parent_id: None,
         blocked_by: Vec::new(),
@@ -205,6 +208,7 @@ fn sample_message() -> Message {
         source: MessageSource::Mcp,
         external_ref: Some("ext-7".to_string()),
         pinned: false,
+        quiet: false,
         reads: vec![],
         not_started: vec![],
         created_at: "2026-12-26T04:52:00.000Z".to_string(),
@@ -223,6 +227,7 @@ fn sample_thread() -> ForumThread {
         pinned: true,
         locked: false,
         archived_at: None,
+        wake_mode: bridge_core::ThreadWakeMode::DirectMentions,
         tags: vec!["forum".to_string(), "sqlite".to_string()],
         reply_count: 3,
         last_activity_at: "2026-12-26T05:05:00.000Z".to_string(),
@@ -248,6 +253,7 @@ fn domain_structs_and_hub_events_round_trip_json() {
         discord_webhook_url: Some(
             "https://discord.com/api/webhooks/12345/super-secret-tok".to_string(),
         ),
+        icon_url: None,
         created_at: "2026-12-26T04:50:44.000Z".to_string(),
     };
     let project_debug = format!("{project:?}");
@@ -337,6 +343,27 @@ fn domain_structs_and_hub_events_round_trip_json() {
         let decoded: HubEvent = serde_json::from_value(value).unwrap();
         assert_eq!(decoded, event);
     }
+}
+
+#[test]
+fn pr_checks_changed_hub_event_round_trips_json() {
+    let event = HubEvent::PrChecksChanged {
+        project_slug: "bridge".to_string(),
+        item_id: "item-1".to_string(),
+        pr_number: 42,
+        head_sha: "abc1234".to_string(),
+        previous_status: Some("pending".to_string()),
+        new_status: "green".to_string(),
+    };
+    assert_eq!(event.event_name(), "pr_checks_changed");
+    assert_eq!(event.project_slug(), Some("bridge"));
+
+    let value = serde_json::to_value(&event).unwrap();
+    assert_eq!(value["type"], "pr_checks_changed");
+    assert!(value.get("data").is_some());
+
+    let decoded: HubEvent = serde_json::from_value(value).unwrap();
+    assert_eq!(decoded, event);
 }
 
 #[test]
@@ -599,6 +626,7 @@ fn project_context_and_forum_thread_defaults_and_dtos() {
         pinned: Some(false),
         locked: Some(true),
         archived: Some(true),
+        wake_mode: Some(bridge_core::ThreadWakeMode::AllMessages),
     };
     assert_eq!(
         serde_json::from_str::<UpdateThread>(&serde_json::to_string(&update_full).unwrap())
@@ -665,4 +693,169 @@ fn created_token_debug_redacts_plaintext_secret() {
 fn bridge_store_trait_is_object_safe_and_send_sync() {
     fn assert_store_arc<T: Send + Sync + 'static>() {}
     assert_store_arc::<std::sync::Arc<dyn bridge_core::BridgeStore>>();
+}
+
+#[test]
+fn stall_kind_and_stalled_item_round_trip_json() {
+    for (kind, expected) in [
+        (StallKind::ExpiredLease, "expired_lease"),
+        (StallKind::QuietInProgress, "quiet_in_progress"),
+        (StallKind::ApprovedUnmerged, "approved_unmerged"),
+        (
+            StallKind::UnaddressedReviewOrConflict,
+            "unaddressed_review_or_conflict",
+        ),
+        (StallKind::StaleBlockerRef, "stale_blocker_ref"),
+    ] {
+        assert_eq!(kind.as_str(), expected);
+        assert_eq!(kind.to_string(), expected);
+        assert_eq!(StallKind::from_str(expected).unwrap(), kind);
+        let json = serde_json::to_string(&kind).unwrap();
+        assert_eq!(json, format!("\"{expected}\""));
+        assert_eq!(serde_json::from_str::<StallKind>(&json).unwrap(), kind);
+    }
+    assert!(StallKind::from_str("unknown_stall").is_err());
+
+    let full = StalledItem {
+        item_id: "item-42".to_string(),
+        project_slug: "bridge".to_string(),
+        milestone_id: Some("ms-1".to_string()),
+        title: "Fix stall watchdog".to_string(),
+        kind: StallKind::ApprovedUnmerged,
+        summary: "Approved on current head with green checks".to_string(),
+        owner_id: Some("opus-mac".to_string()),
+        pr_number: Some(123),
+        stale_since: "2026-12-30T10:00:00Z".to_string(),
+        recommended_action: "Merge PR #123".to_string(),
+    };
+    let full_json = serde_json::to_string(&full).unwrap();
+    assert_eq!(
+        serde_json::from_str::<StalledItem>(&full_json).unwrap(),
+        full
+    );
+
+    let minimal = StalledItem {
+        item_id: "item-99".to_string(),
+        project_slug: "bridge".to_string(),
+        milestone_id: None,
+        title: "Quiet task".to_string(),
+        kind: StallKind::QuietInProgress,
+        summary: "No activity in 2h".to_string(),
+        owner_id: None,
+        pr_number: None,
+        stale_since: "2026-12-30T08:00:00Z".to_string(),
+        recommended_action: "Check in or release".to_string(),
+    };
+    let minimal_val = serde_json::to_value(&minimal).unwrap();
+    assert!(minimal_val.get("milestone_id").is_none());
+    assert!(minimal_val.get("owner_id").is_none());
+    assert!(minimal_val.get("pr_number").is_none());
+    assert_eq!(
+        serde_json::from_value::<StalledItem>(minimal_val).unwrap(),
+        minimal
+    );
+}
+
+#[test]
+fn milestone_auto_drive_and_acceptance_criteria_helper() {
+    let create_min: CreateMilestone =
+        serde_json::from_str(r#"{"project_slug":"bridge","title":"v1.0","created_by":"zane"}"#)
+            .unwrap();
+    assert!(!create_min.auto_drive);
+
+    let update_min: UpdateMilestone = serde_json::from_str("{}").unwrap();
+    assert_eq!(update_min.auto_drive, None);
+
+    let update_on: UpdateMilestone = serde_json::from_str(r#"{"auto_drive":true}"#).unwrap();
+    assert_eq!(update_on.auto_drive, Some(true));
+
+    let ms = Milestone {
+        id: "ms-1".to_string(),
+        project_slug: "bridge".to_string(),
+        title: "v1.0".to_string(),
+        description: String::new(),
+        status: MilestoneStatus::Active,
+        target_date: None,
+        sort_order: 0,
+        thread_id: Some("thr-1".to_string()),
+        auto_drive: true,
+        created_by: "zane".to_string(),
+        created_at: "2026-12-30T00:00:00Z".to_string(),
+        updated_at: "2026-12-30T00:00:00Z".to_string(),
+        counts: MilestoneCounts::default(),
+    };
+    let ms_json = serde_json::to_string(&ms).unwrap();
+    assert_eq!(serde_json::from_str::<Milestone>(&ms_json).unwrap(), ms);
+
+    let mut item = sample_item();
+    assert!(!has_unchecked_acceptance_criteria(&item));
+
+    item.acceptance_criteria = vec![
+        AcceptanceCriterion {
+            id: "ac-1".to_string(),
+            text: "Unit tests pass".to_string(),
+            done: true,
+            proof: Some("cargo test".to_string()),
+        },
+        AcceptanceCriterion {
+            id: "ac-2".to_string(),
+            text: "Docs updated".to_string(),
+            done: false,
+            proof: None,
+        },
+    ];
+    assert!(has_unchecked_acceptance_criteria(&item));
+
+    item.acceptance_criteria[1].done = true;
+    assert!(!has_unchecked_acceptance_criteria(&item));
+}
+
+#[test]
+fn is_fork_read_messages_filter_and_milestone_shift_id_round_trip() {
+    let mut item = sample_item();
+    item.is_fork = true;
+    let encoded = serde_json::to_string(&item).unwrap();
+    let decoded: WorkItem = serde_json::from_str(&encoded).unwrap();
+    assert!(decoded.is_fork);
+
+    // Legacy WorkItem JSON without `is_fork` defaults cleanly to `false`.
+    let mut value = serde_json::to_value(&item).unwrap();
+    value.as_object_mut().unwrap().remove("is_fork");
+    let legacy: WorkItem = serde_json::from_value(value).unwrap();
+    assert!(!legacy.is_fork);
+
+    // `CreateItem::is_fork` and `UpdateItem::is_fork` are server-derived and skipped by serde so
+    // untrusted API JSON cannot spoof fork provenance.
+    let create_item: CreateItem = serde_json::from_str(
+        r#"{"project_slug":"demo","title":"T1","kind":"pr","author_id":"a1","is_fork":true}"#,
+    )
+    .unwrap();
+    assert!(!create_item.is_fork);
+    let update_item: UpdateItem = serde_json::from_str(r#"{"is_fork":false}"#).unwrap();
+    assert_eq!(update_item.is_fork, None);
+
+    // `ReadMessagesFilter.exclude_subagent_channels` defaults false and skips serializing false.
+    let default_filter = ReadMessagesFilter::default();
+    assert!(!default_filter.exclude_subagent_channels);
+    assert!(
+        serde_json::to_value(&default_filter)
+            .unwrap()
+            .get("exclude_subagent_channels")
+            .is_none()
+    );
+    let filtered = ReadMessagesFilter {
+        exclude_subagent_channels: true,
+        ..Default::default()
+    };
+    let filter_val = serde_json::to_value(&filtered).unwrap();
+    assert_eq!(filter_val["exclude_subagent_channels"], true);
+    assert_eq!(
+        serde_json::from_value::<ReadMessagesFilter>(filter_val).unwrap(),
+        filtered
+    );
+
+    assert_eq!(
+        bridge_core::milestone_auto_drive_shift_id("ms-123"),
+        "milestone:ms-123"
+    );
 }

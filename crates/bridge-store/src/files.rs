@@ -20,24 +20,24 @@ type Source = (String, Option<i64>, String, String, String);
 
 const MESSAGE_SOURCES: &str = "
     SELECT channel, seq, author_id, created_at, body FROM messages
-    WHERE project_slug = ?1
+    WHERE LOWER(project_slug) = LOWER(?1)
       AND body LIKE '%/api/attachments/%'
       AND COALESCE(external_ref, '') NOT LIKE 'sendto:%'
     ORDER BY seq";
 
 const THREAD_SOURCES: &str = "
     SELECT id, NULL, author_id, created_at, body FROM forum_threads
-    WHERE project_slug = ?1 AND body LIKE '%/api/attachments/%'
+    WHERE LOWER(project_slug) = LOWER(?1) AND body LIKE '%/api/attachments/%'
     ORDER BY created_at, id";
 
 const ITEM_SOURCES: &str = "
     SELECT id, NULL, author_id, created_at, description FROM work_items
-    WHERE project_slug = ?1 AND description LIKE '%/api/attachments/%'
+    WHERE LOWER(project_slug) = LOWER(?1) AND description LIKE '%/api/attachments/%'
     ORDER BY created_at, id";
 
 const APPROVAL_SOURCES: &str = "
     SELECT channel, message_seq, requester_id, created_at, details FROM approvals
-    WHERE project_slug = ?1 AND details LIKE '%/api/attachments/%'
+    WHERE LOWER(project_slug) = LOWER(?1) AND details LIKE '%/api/attachments/%'
     ORDER BY created_at, id";
 
 const METADATA_COLUMNS: &str =
@@ -143,7 +143,7 @@ fn load_files(
     if !channel_only {
         let mut stmt = conn
             .prepare(&format!(
-                "SELECT {METADATA_COLUMNS} FROM attachments WHERE project_slug = ?1"
+                "SELECT {METADATA_COLUMNS} FROM attachments WHERE LOWER(project_slug) = LOWER(?1)"
             ))
             .map_err(|err| map_sqlite_err("prepare project files", &err))?;
         let rows = stmt
@@ -159,7 +159,7 @@ fn load_files(
     let mut by_id = conn
         .prepare(&format!(
             "SELECT {METADATA_COLUMNS} FROM attachments
-             WHERE id = ?1 AND (?2 IS NULL OR project_slug = ?2)"
+             WHERE id = ?1 AND (?2 IS NULL OR LOWER(project_slug) = LOWER(?2))"
         ))
         .map_err(|err| map_sqlite_err("prepare linked file", &err))?;
     let owner = same_project_only.then_some(project);

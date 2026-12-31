@@ -78,6 +78,39 @@ const BUILTIN_RECIPES: AutopilotRecipe[] = [
     },
   },
   {
+    key: 'wake-author-ci-fail',
+    label: 'Wake Author on GitHub CI Failure',
+    badge: 'CI failed → @author',
+    spec: {
+      name: 'Wake Author on GitHub CI Failure',
+      description:
+        'Notify the PR author in the item thread whenever GitHub CI checks transition to a failing state.',
+      enabled: true,
+      trigger: 'checks_failed',
+      action: 'post_wakeup',
+      target_agent: 'author',
+      channel: 'item',
+      prompt_template:
+        'GitHub CI checks failed on {pr} ({title}) @ {sha}. Inspect the failing checks and push a fix.\n{details}',
+      cooldown_secs: 120,
+    },
+  },
+  {
+    key: 'auto-merge-ci-green',
+    label: 'Auto-Merge When GitHub CI Passes',
+    badge: 'CI green → Auto-Merge',
+    spec: {
+      name: 'Auto-Merge When GitHub CI Passes',
+      description:
+        'Attempt hub-executed auto-merge when GitHub CI passes on an open PR — enforcing cross-model approval, live green CI, conflict-free, goal, delegation, and global pause gates.',
+      enabled: true,
+      trigger: 'checks_passed',
+      action: 'auto_merge',
+      channel: 'merges',
+      cooldown_secs: 60,
+    },
+  },
+  {
     key: 'wake-author-changes',
     label: 'Wake Author on Changes Requested',
     badge: 'Review → @author',
@@ -114,16 +147,58 @@ const BUILTIN_RECIPES: AutopilotRecipe[] = [
 
 const TRIGGER_OPTIONS: { value: AutopilotTrigger; label: string }[] = [
   { value: 'pr_head_updated', label: 'PR head updated' },
+  { value: 'checks_passed', label: 'GitHub CI passed' },
+  { value: 'checks_failed', label: 'GitHub CI failed' },
   { value: 'verification_passed', label: 'Verification passed' },
   { value: 'verification_failed', label: 'Verification failed' },
   { value: 'changes_requested', label: 'Changes requested' },
   { value: 'schedule', label: 'Schedule' },
 ];
 
+const ACTION_PICKER_LABELS: Record<AutopilotAction, string> = {
+  run_verify: 'Run Hub Verify Suites',
+  post_wakeup: 'Post System Wakeup',
+  health_check: 'Deterministic Health Audit',
+  auto_merge: 'Auto-Merge PR',
+};
+
+function allowedActionsForTrigger(trigger: AutopilotTrigger): readonly AutopilotAction[] {
+  switch (trigger) {
+    case 'pr_head_updated':
+      return ['run_verify', 'post_wakeup', 'auto_merge'];
+    case 'checks_passed':
+      return ['auto_merge', 'post_wakeup'];
+    case 'verification_passed':
+      return ['post_wakeup', 'auto_merge'];
+    case 'schedule':
+      return ['health_check', 'post_wakeup'];
+    case 'checks_failed':
+    case 'verification_failed':
+    case 'changes_requested':
+      return ['post_wakeup'];
+  }
+}
+
+function defaultActionForTrigger(trigger: AutopilotTrigger): AutopilotAction {
+  return allowedActionsForTrigger(trigger)[0] ?? 'post_wakeup';
+}
+
+function resolveActionForTrigger(
+  trigger: AutopilotTrigger,
+  action: AutopilotAction,
+): AutopilotAction {
+  const allowed = allowedActionsForTrigger(trigger);
+  return allowed.includes(action) ? action : defaultActionForTrigger(trigger);
+}
+
 function triggerLabel(trigger: AutopilotTrigger, intervalMins?: number | null): string {
   switch (trigger) {
     case 'pr_head_updated':
       return 'PR Head Updated';
+    case 'checks_failed':
+      return 'GitHub CI failed';
+    case 'checks_passed':
+      return 'GitHub CI passed';
     case 'verification_failed':
       return 'Verify Failed';
     case 'verification_passed':
@@ -147,11 +222,25 @@ function actionLabel(action: AutopilotAction): string {
   switch (action) {
     case 'run_verify':
       return 'Run Hub Verify';
+    case 'auto_merge':
+      return 'Auto-Merge PR';
     case 'health_check':
       return 'Health Audit';
     case 'post_wakeup':
-    default:
       return 'Post System Wakeup';
+  }
+}
+
+function actionBadgeMeta(action: AutopilotAction): { tone: BadgeTone; icon: IconName } {
+  switch (action) {
+    case 'run_verify':
+      return { tone: 'success', icon: 'shield' };
+    case 'auto_merge':
+      return { tone: 'success', icon: 'code-branch' };
+    case 'health_check':
+      return { tone: 'accent', icon: 'shield' };
+    case 'post_wakeup':
+      return { tone: 'neutral', icon: 'message' };
   }
 }
 
@@ -365,16 +454,7 @@ export function AutopilotsView({ projectSlug, embedded = false }: AutopilotsView
       setFormError('Enter a rule name.');
       return;
     }
-    const resolvedAction: AutopilotAction =
-      trigger === 'pr_head_updated'
-        ? action === 'health_check'
-          ? 'run_verify'
-          : action
-        : trigger === 'schedule'
-          ? action === 'run_verify'
-            ? 'health_check'
-            : action
-          : 'post_wakeup';
+    const resolvedAction = resolveActionForTrigger(trigger, action);
     let parsedSchedule: number | null = null;
     if (trigger === 'schedule') {
       const m = Number(scheduleMins.trim());
@@ -390,6 +470,13 @@ export function AutopilotsView({ projectSlug, embedded = false }: AutopilotsView
       return;
     }
     const cleanTarget = targetAgent.trim().replace(/^@+/, '').toLowerCase();
+    const resolvedChannel =
+      resolvedAction === 'auto_merge'
+        ? 'merges'
+        : resolvedAction === 'run_verify'
+          ? 'reviews'
+          : channel.trim().replace(/^#+/, '').toLowerCase() ||
+            (resolvedAction === 'health_check' ? 'general' : 'reviews');
     setFormError(null);
     setSavingCustom(true);
     try {
@@ -403,8 +490,8 @@ export function AutopilotsView({ projectSlug, embedded = false }: AutopilotsView
         action: resolvedAction,
         target_agent:
           resolvedAction === 'post_wakeup' && cleanTarget ? cleanTarget : null,
-        channel: channel.trim().replace(/^#+/, '').toLowerCase() || 'reviews',
-        prompt_template: promptTemplate.trim(),
+        channel: resolvedChannel,
+        prompt_template: resolvedAction === 'post_wakeup' ? promptTemplate.trim() : '',
         cooldown_secs: cd,
       });
       setName('');
@@ -417,6 +504,9 @@ export function AutopilotsView({ projectSlug, embedded = false }: AutopilotsView
       setSavingCustom(false);
     }
   };
+
+  const allowedActions = allowedActionsForTrigger(trigger);
+  const effectiveAction = resolveActionForTrigger(trigger, action);
 
   const inputStyle = {
     minHeight: 38,
@@ -505,7 +595,7 @@ export function AutopilotsView({ projectSlug, embedded = false }: AutopilotsView
         </View>
 
         <Text style={[typography.caption, { color: colors.textMuted, lineHeight: 17 }]}>
-          Event-driven and scheduled rules executed by the Hub. Autopilots can queue hub verification suites or post read-only system wakeups — merges always stay behind cross-model auto-merge or human approval cards.
+          Event-driven and scheduled rules executed by the Hub. Autopilots can queue hub verification suites, post system wakeups, run health audits, or trigger policy-gated auto-merge — merges always enforce cross-model auto-merge gates or human approval cards.
         </Text>
 
         {dispatchControl.paused ? (
@@ -581,9 +671,7 @@ export function AutopilotsView({ projectSlug, embedded = false }: AutopilotsView
                     key={opt.value}
                     onPress={() => {
                       setTrigger(opt.value);
-                      if (opt.value === 'pr_head_updated') setAction('run_verify');
-                      else if (opt.value === 'schedule') setAction('health_check');
-                      else setAction('post_wakeup');
+                      setAction(defaultActionForTrigger(opt.value));
                     }}
                     style={{
                       paddingHorizontal: spacing.sm + 2,
@@ -611,21 +699,16 @@ export function AutopilotsView({ projectSlug, embedded = false }: AutopilotsView
             </View>
           </View>
 
-          {trigger === 'pr_head_updated' ? (
+          {allowedActions.length > 1 ? (
             <View style={{ gap: 6 }}>
               <Text style={[typography.caption, { color: colors.textMuted }]}>Action</Text>
               <View style={{ flexDirection: 'row', flexWrap: 'wrap', gap: 6 }}>
-                {(
-                  [
-                    { value: 'run_verify', label: 'Run Hub Verify Suites' },
-                    { value: 'post_wakeup', label: 'Post System Wakeup' },
-                  ] as const
-                ).map((opt) => {
-                  const active = action === opt.value;
+                {allowedActions.map((opt) => {
+                  const active = effectiveAction === opt;
                   return (
                     <Pressable
-                      key={opt.value}
-                      onPress={() => setAction(opt.value)}
+                      key={opt}
+                      onPress={() => setAction(opt)}
                       style={{
                         paddingHorizontal: spacing.sm + 2,
                         paddingVertical: 6,
@@ -644,89 +727,78 @@ export function AutopilotsView({ projectSlug, embedded = false }: AutopilotsView
                           },
                         ]}
                       >
-                        {opt.label}
+                        {ACTION_PICKER_LABELS[opt]}
                       </Text>
                     </Pressable>
                   );
                 })}
               </View>
             </View>
-          ) : trigger === 'schedule' ? (
-            <View style={{ gap: spacing.sm }}>
-              <View style={{ gap: 6 }}>
-                <Text style={[typography.caption, { color: colors.textMuted }]}>Action</Text>
-                <View style={{ flexDirection: 'row', flexWrap: 'wrap', gap: 6 }}>
-                  {(
-                    [
-                      { value: 'health_check', label: 'Deterministic Health Audit' },
-                      { value: 'post_wakeup', label: 'Post System Wakeup' },
-                    ] as const
-                  ).map((opt) => {
-                    const active = action === opt.value;
-                    return (
-                      <Pressable
-                        key={opt.value}
-                        onPress={() => setAction(opt.value)}
-                        style={{
-                          paddingHorizontal: spacing.sm + 2,
-                          paddingVertical: 6,
-                          borderRadius: radius.sm,
-                          borderWidth: 1,
-                          borderColor: active ? colors.accentBorder : colors.border,
-                          backgroundColor: active ? colors.accentSoft : colors.canvas,
-                        }}
-                      >
-                        <Text
-                          style={[
-                            typography.caption,
-                            {
-                              color: active ? colors.accent : colors.textSecondary,
-                              fontWeight: active ? '700' : '500',
-                            },
-                          ]}
-                        >
-                          {opt.label}
-                        </Text>
-                      </Pressable>
-                    );
-                  })}
-                </View>
+          ) : null}
+
+          {trigger === 'schedule' ? (
+            <View style={{ flexDirection: 'row', gap: spacing.sm, flexWrap: 'wrap' }}>
+              <View style={{ flex: 1, minWidth: 150, gap: 4 }}>
+                <Text style={[typography.caption, { color: colors.textMuted }]}>
+                  Schedule Interval (minutes, 5–10080)
+                </Text>
+                <BridgeTextInput
+                  value={scheduleMins}
+                  onChangeText={setScheduleMins}
+                  keyboardType="number-pad"
+                  placeholder="1440"
+                  placeholderTextColor={colors.textMuted}
+                  style={[typography.mono, inputStyle]}
+                />
               </View>
-              <View style={{ flexDirection: 'row', gap: spacing.sm, flexWrap: 'wrap' }}>
-                <View style={{ flex: 1, minWidth: 150, gap: 4 }}>
+              {effectiveAction === 'health_check' ? (
+                <View style={{ width: 130, gap: 4 }}>
                   <Text style={[typography.caption, { color: colors.textMuted }]}>
-                    Schedule Interval (minutes, 5–10080)
+                    Report Channel
                   </Text>
                   <BridgeTextInput
-                    value={scheduleMins}
-                    onChangeText={setScheduleMins}
-                    keyboardType="number-pad"
-                    placeholder="1440"
+                    value={channel}
+                    onChangeText={setChannel}
+                    autoCapitalize="none"
+                    autoCorrect={false}
+                    placeholder="general"
                     placeholderTextColor={colors.textMuted}
                     style={[typography.mono, inputStyle]}
                   />
                 </View>
-                {action === 'health_check' ? (
-                  <View style={{ width: 130, gap: 4 }}>
-                    <Text style={[typography.caption, { color: colors.textMuted }]}>
-                      Report Channel
-                    </Text>
-                    <BridgeTextInput
-                      value={channel}
-                      onChangeText={setChannel}
-                      autoCapitalize="none"
-                      autoCorrect={false}
-                      placeholder="general"
-                      placeholderTextColor={colors.textMuted}
-                      style={[typography.mono, inputStyle]}
-                    />
-                  </View>
-                ) : null}
-              </View>
+              ) : null}
             </View>
           ) : null}
 
-          {((trigger !== 'pr_head_updated' && trigger !== 'schedule') || action === 'post_wakeup') ? (
+          {effectiveAction === 'auto_merge' ? (
+            <View
+              style={{
+                flexDirection: 'row',
+                alignItems: 'flex-start',
+                gap: spacing.xs,
+                paddingHorizontal: spacing.sm,
+                paddingVertical: 8,
+                borderRadius: radius.sm,
+                backgroundColor: colors.accentSoft,
+                borderWidth: 1,
+                borderColor: colors.accentBorder,
+              }}
+            >
+              <View style={{ paddingTop: 2 }}>
+                <Icon name="shield" size={14} color={colors.accent} />
+              </View>
+              <Text
+                style={[
+                  typography.caption,
+                  { color: colors.textSecondary, lineHeight: 17, flex: 1 },
+                ]}
+              >
+                Hub-executed auto-merge enforces the exact same cross-model approval, live green CI, conflict-free, goal, delegation, and global pause gates as bridge_pr_merge.
+              </Text>
+            </View>
+          ) : null}
+
+          {effectiveAction === 'post_wakeup' ? (
             <>
               <View style={{ flexDirection: 'row', gap: spacing.sm, flexWrap: 'wrap' }}>
                 <View style={{ flex: 1, minWidth: 150, gap: 4 }}>
@@ -761,7 +833,7 @@ export function AutopilotsView({ projectSlug, embedded = false }: AutopilotsView
 
               <View style={{ gap: 4 }}>
                 <Text style={[typography.caption, { color: colors.textMuted }]}>
-                  Message Template (optional; supports {'{pr} {title} {sha} {suite} {project}'})
+                  Message Template (optional; supports {'{pr} {title} {sha} {suite} {agent} {project} {details}'})
                 </Text>
                 <BridgeTextInput
                   value={promptTemplate}
@@ -921,6 +993,7 @@ export function AutopilotsView({ projectSlug, embedded = false }: AutopilotsView
             const isExpanded = expandedRuleId === rule.id;
             const ruleRuns = runsByRule[rule.id] ?? [];
             const busy = busyId === rule.id;
+            const actionBadge = actionBadgeMeta(rule.action);
 
             return (
               <View
@@ -977,18 +1050,8 @@ export function AutopilotsView({ projectSlug, embedded = false }: AutopilotsView
                   />
                   <Badge
                     label={actionLabel(rule.action)}
-                    tone={
-                      rule.action === 'run_verify'
-                        ? 'success'
-                        : rule.action === 'health_check'
-                          ? 'accent'
-                          : 'neutral'
-                    }
-                    icon={
-                      rule.action === 'run_verify' || rule.action === 'health_check'
-                        ? 'shield'
-                        : 'message'
-                    }
+                    tone={actionBadge.tone}
+                    icon={actionBadge.icon}
                   />
                   {rule.action === 'post_wakeup' && rule.target_agent ? (
                     <Badge label={`@${rule.target_agent}`} tone="neutral" mono />

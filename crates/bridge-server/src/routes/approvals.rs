@@ -7,7 +7,10 @@ use axum::extract::{Extension, Path, Query, State};
 use axum::http::HeaderMap;
 use bridge_core::{
     AgentRole, ApprovalFilter, ApprovalKind, ApprovalOptionInput, ApprovalRequest, ApprovalState,
-    BridgeError, CreateApproval, DecideApproval, MemberRole, MessageSource, ThreadFollow,
+    BridgeError, CreateApproval, DecideApproval, MemberRole, MessageSource,
+    ProjectDispatchSettingsPatch, TOOL_APPROVAL_ALLOW_ALWAYS_PREFIX,
+    TOOL_COMMAND_APPROVAL_ACTION_KIND, ThreadFollow, ToolchainPreset, normalize_toolchains,
+    validate_allowed_command,
 };
 use bridge_mcp::{McpCaller, reach};
 use serde::Deserialize;
@@ -189,16 +192,87 @@ pub async fn decide_approval(
             selected_options: body.selected_options,
             other_text: body.other_text,
             note: body.note,
-            decided_by: caller.agent_id,
+            decided_by: caller.agent_id.clone(),
             decided_by_role: Some(caller.role),
             source: MessageSource::Web,
         })
         .await?;
 
+    let mut applied_project_settings = false;
+    if caller.member.is_none()
+        && decided.action_kind == TOOL_COMMAND_APPROVAL_ACTION_KIND
+        && decided.decision_approved == Some(true)
+        && decided
+            .decision
+            .as_deref()
+            .is_some_and(|d| d.starts_with(TOOL_APPROVAL_ALLOW_ALWAYS_PREFIX))
+    {
+        apply_permanent_tool_command_approval(&state, &decided, &caller.agent_id).await?;
+        applied_project_settings = true;
+    }
+
     Ok(Json(json!({
         "approval": decided,
         "audit_message_seq": audit_msg.seq,
+        "applied_project_settings": applied_project_settings,
     })))
+}
+
+/// Applies an "Allow always" tool-command approval card to the project's live dispatch settings
+/// (enabling the matching toolchain preset when chosen, or appending the validated command prefix to
+/// `allowed_commands`) and marks the card consumed so it is not reused as a one-time grant.
+async fn apply_permanent_tool_command_approval(
+    state: &AppState,
+    card: &ApprovalRequest,
+    actor_id: &str,
+) -> ApiResult<()> {
+    let command = validate_allowed_command(&card.target)?;
+    let decision = card.decision.as_deref().unwrap_or("");
+    let current = state
+        .store
+        .list_project_dispatch_settings()
+        .await?
+        .into_iter()
+        .find(|row| row.project_slug.eq_ignore_ascii_case(&card.project_slug));
+
+    let matched_preset = ToolchainPreset::for_command(&command).filter(|preset| {
+        decision.eq_ignore_ascii_case(&format!(
+            "{TOOL_APPROVAL_ALLOW_ALWAYS_PREFIX} ({})",
+            preset.label()
+        ))
+    });
+
+    let patch = if let Some(preset) = matched_preset {
+        let mut next = state
+            .dispatch_baseline
+            .effective_toolchains_for(&card.project_slug, current.as_ref());
+        next.push(preset);
+        ProjectDispatchSettingsPatch {
+            toolchains: Some(Some(normalize_toolchains(next))),
+            ..Default::default()
+        }
+    } else {
+        let mut next = current
+            .and_then(|row| row.allowed_commands)
+            .unwrap_or_default();
+        if !next.iter().any(|existing| existing == &command) {
+            next.push(command);
+        }
+        ProjectDispatchSettingsPatch {
+            allowed_commands: Some(Some(next)),
+            ..Default::default()
+        }
+    };
+
+    state
+        .store
+        .patch_project_dispatch_settings(&card.project_slug, patch, actor_id)
+        .await?;
+    let _ = state
+        .store
+        .consume_approval(&card.id, &card.requester_id)
+        .await;
+    Ok(())
 }
 
 /// `POST /api/approvals/{id}/consume` — atomically marks an approved card as used (one-time).

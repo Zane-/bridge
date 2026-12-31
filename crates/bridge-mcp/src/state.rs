@@ -15,6 +15,15 @@ use crate::member::MemberScope;
 use crate::reach::ProjectReach;
 use crate::tools::WAIT_PRESENCE_HEARTBEAT_INTERVAL;
 
+/// The one call and project a call session's credential opens.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CallScope {
+    /// The voice call being served.
+    pub call_id: String,
+    /// The call's project, the only one the session may read.
+    pub project_slug: String,
+}
+
 /// Authenticated caller identity injected into Axum request extensions by auth middleware.
 ///
 /// When auth middleware is absent (e.g. dev-no-auth mode), handlers fall back to
@@ -41,6 +50,8 @@ pub struct McpCaller {
     /// Set for a dispatched session serving a turn the hub owner didn't start: the only projects
     /// it may reach.
     pub held_to: Option<Arc<BTreeSet<String>>>,
+    /// Set for an agent's session in a voice call, which only reads the call's project.
+    pub call: Option<Arc<CallScope>>,
 }
 
 impl McpCaller {
@@ -56,6 +67,19 @@ impl McpCaller {
             model: None,
             member: None,
             held_to: None,
+            call: None,
+        }
+    }
+
+    /// An agent's session in a voice call: read-only, held to the call's project, and limited to
+    /// the tools in [`crate::tools::CALL_SESSION_TOOLS`]. Nothing the request says widens it.
+    #[must_use]
+    pub fn call_session(agent_id: impl Into<String>, scope: CallScope) -> Self {
+        Self {
+            dispatched: true,
+            dispatched_profile: Some(PermissionProfile::ReadReviewReply),
+            call: Some(Arc::new(scope)),
+            ..Self::new(agent_id, AgentRole::ReadOnly)
         }
     }
 
@@ -133,6 +157,7 @@ impl Default for McpCaller {
             model: None,
             member: None,
             held_to: None,
+            call: None,
         }
     }
 }

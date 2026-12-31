@@ -14,7 +14,9 @@ use axum::http::{Method, StatusCode};
 use axum::response::{IntoResponse, Response};
 use bridge_core::access::MemberAccess;
 use bridge_core::{BridgeError, BridgeStore};
-use bridge_mcp::{ITEM_GITHUB_FIELDS, McpCaller, authorize_held_turn, authorize_member};
+use bridge_mcp::{
+    ITEM_GITHUB_FIELDS, MILESTONE_ADMIN_FIELDS, McpCaller, authorize_held_turn, authorize_member,
+};
 use serde_json::{Value, json};
 
 use crate::access::route_access;
@@ -147,7 +149,6 @@ pub(crate) async fn authorize_request(
     if path == "/mcp" {
         return Ok(req);
     }
-
     let access = route_access(&method, &path);
     if caller.member.is_some() && access == MemberAccess::OwnerOnly {
         return Err(refuse(BridgeError::Forbidden));
@@ -189,11 +190,13 @@ pub(crate) async fn authorize_request(
         } else {
             fields.clone()
         };
-        let writes_item = matches!(
-            (&method, path.as_str()),
-            (&Method::POST, "/api/items") | (&Method::PATCH, "/api/items/{id}")
-        );
-        let locked = if writes_item { ITEM_GITHUB_FIELDS } else { &[] };
+        let locked = match (&method, path.as_str()) {
+            (&Method::POST, "/api/items") | (&Method::PATCH, "/api/items/{id}") => {
+                ITEM_GITHUB_FIELDS
+            }
+            (&Method::PATCH, "/api/milestones/{id}") => MILESTONE_ADMIN_FIELDS,
+            _ => &[],
+        };
         authorize_member(
             store,
             &caller.agent_id,

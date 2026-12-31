@@ -105,12 +105,17 @@ test('unified composer + menu, mode pill, and live dictation capsule work end to
 }) => {
   await openChatWithMockSpeech(page, hub);
 
-  // '+' menu consolidates Photo, Files, and Format text without duplicating '@'.
+  // '+' menu holds Photo & Files without duplicating '@' or 'Aa' from the bottom row.
   await page.getByRole('button', { name: 'Add to message' }).click();
   await expect(page.getByRole('button', { name: 'Attach photo' })).toBeVisible();
   await expect(page.getByRole('button', { name: 'Attach files' })).toBeVisible();
-  await expect(page.getByRole('button', { name: 'Formatting options' })).toBeVisible();
   await expect(page.getByRole('button', { name: 'Insert @mention' })).toHaveCount(1);
+  await expect(page.getByRole('button', { name: 'Formatting options' })).toHaveCount(1);
+  await page.getByRole('button', { name: 'Dismiss menu' }).click();
+
+  // Dedicated 'Aa' glyph button opens the formatting popover cleanly.
+  await page.getByRole('button', { name: 'Formatting options' }).click();
+  await expect(page.getByRole('checkbox', { name: 'Toggle bold formatting' })).toBeVisible();
   await page.getByRole('button', { name: 'Dismiss menu' }).click();
 
   // Mode pill switches turn mode cleanly.

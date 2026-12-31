@@ -1311,35 +1311,31 @@ export const MentionComposer = forwardRef<MentionComposerHandle, MentionComposer
       }
     }, [formatMenuId, formatMenuItems, isFormatMenuOpen, updateMenuItems]);
 
-    const handleToggleFormatMenu = useCallback(
-      (anchorRef: React.RefObject<React.ComponentRef<typeof View> | null> = formatButtonRef) => {
-        if (Platform.OS === 'ios') {
-          void Haptics.impactAsync(Haptics.ImpactFeedbackStyle.Light);
-        }
-        if (isFormatMenuOpen) {
-          closeMenu(formatMenuId);
-          return;
-        }
-        const resolvedRef = anchorRef.current ? anchorRef : attachButtonRef;
-        measureAnchor(resolvedRef, (anchor) => {
-          openMenu({
-            id: formatMenuId,
-            anchor,
-            preferredWidth: 212,
-            keepOpenOnSelect: true,
-            items: formatMenuItems,
-          });
+    const handleToggleFormatMenu = useCallback(() => {
+      if (Platform.OS === 'ios') {
+        void Haptics.impactAsync(Haptics.ImpactFeedbackStyle.Light);
+      }
+      if (isFormatMenuOpen) {
+        closeMenu(formatMenuId);
+        return;
+      }
+      measureAnchor(formatButtonRef, (anchor) => {
+        openMenu({
+          id: formatMenuId,
+          anchor,
+          preferredWidth: 212,
+          keepOpenOnSelect: true,
+          items: formatMenuItems,
         });
-      },
-      [
-        closeMenu,
-        formatMenuId,
-        formatMenuItems,
-        isFormatMenuOpen,
-        measureAnchor,
-        openMenu,
-      ],
-    );
+      });
+    }, [
+      closeMenu,
+      formatMenuId,
+      formatMenuItems,
+      isFormatMenuOpen,
+      measureAnchor,
+      openMenu,
+    ]);
 
     const handleToggleAttachMenu = useCallback(() => {
       if (Platform.OS === 'ios') {
@@ -1353,7 +1349,7 @@ export const MentionComposer = forwardRef<MentionComposerHandle, MentionComposer
         openMenu({
           id: attachMenuId,
           anchor,
-          preferredWidth: 248,
+          preferredWidth: 232,
           items: [
             {
               key: 'photo',
@@ -1377,29 +1373,14 @@ export const MentionComposer = forwardRef<MentionComposerHandle, MentionComposer
                 void handlePickFile();
               },
             },
-            {
-              key: 'format',
-              label: 'Format text',
-              hint: activeFormatBadge ? `Active: ${activeFormatBadge}` : 'Bold, italic, code, or quote',
-              glyph: 'Aa',
-              glyphStyle: { fontWeight: '700' },
-              active: Boolean(activeFormatBadge),
-              accessibilityRole: 'button',
-              accessibilityLabel: 'Formatting options',
-              onPress: () => {
-                requestAnimationFrame(() => handleToggleFormatMenu(attachButtonRef));
-              },
-            },
           ],
         });
       });
     }, [
-      activeFormatBadge,
       attachMenuId,
       closeMenu,
       handlePickFile,
       handlePickPhoto,
-      handleToggleFormatMenu,
       isAttachMenuOpen,
       measureAnchor,
       openMenu,
@@ -2091,63 +2072,77 @@ export const MentionComposer = forwardRef<MentionComposerHandle, MentionComposer
                   </Pressable>
                 </View>
 
-                {/* Quick '@' Mention button (collapses on narrow phones while dictation capsule expands) */}
+                {/* Quick '@' Mention & 'Aa' Formatting buttons (collapse on narrow phones while dictation capsule expands) */}
                 {!(isNarrowViewport && isDictating) ? (
-                  <Pressable
-                    accessibilityRole="button"
-                    accessibilityLabel="Insert @mention"
-                    hitSlop={4}
-                    onPress={() => applyRichFormat('mention')}
-                    style={({ pressed }) => ({
-                      width: 32,
-                      height: 32,
-                      borderRadius: radius.full,
-                      alignItems: 'center',
-                      justifyContent: 'center',
-                      backgroundColor: pressed ? colors.accentSoft : 'transparent',
-                    })}
-                  >
-                    <Text
-                      style={[
-                        typography.subhead,
-                        { color: colors.textMuted, fontWeight: '700', fontSize: 14.5 },
-                      ]}
-                    >
-                      @
-                    </Text>
-                  </Pressable>
-                ) : null}
-
-                {/* Compact active formatting indicator (hidden on narrow phones while dictation capsule expands) */}
-                {!(isNarrowViewport && isDictating) && (activeFormatBadge || isFormatMenuOpen) ? (
-                  <View ref={formatButtonRef} collapsable={false}>
+                  <>
                     <Pressable
                       accessibilityRole="button"
-                      accessibilityLabel="Formatting options"
-                      accessibilityState={{ expanded: isFormatMenuOpen }}
+                      accessibilityLabel="Insert @mention"
                       hitSlop={4}
-                      onPress={() => handleToggleFormatMenu(formatButtonRef)}
+                      onPress={() => applyRichFormat('mention')}
                       style={({ pressed }) => ({
-                        height: 30,
-                        flexDirection: 'row',
-                        alignItems: 'center',
-                        gap: 4,
-                        paddingHorizontal: 9,
+                        width: 32,
+                        height: 32,
                         borderRadius: radius.full,
-                        backgroundColor: colors.accentSoft,
-                        borderWidth: 1,
-                        borderColor: colors.accentBorder,
-                        opacity: pressed ? 0.78 : 1,
+                        alignItems: 'center',
+                        justifyContent: 'center',
+                        backgroundColor: pressed ? colors.accentSoft : 'transparent',
                       })}
                     >
                       <Text
-                        numberOfLines={1}
-                        style={[typography.caption, { color: colors.accent, fontWeight: '700' }]}
+                        style={[
+                          typography.subhead,
+                          { color: colors.textMuted, fontWeight: '700', fontSize: 14.5 },
+                        ]}
                       >
-                        {activeFormatBadge ? `Aa · ${activeFormatBadge}` : 'Aa'}
+                        @
                       </Text>
                     </Pressable>
-                  </View>
+
+                    <View ref={formatButtonRef} collapsable={false}>
+                      <Pressable
+                        accessibilityRole="button"
+                        accessibilityLabel="Formatting options"
+                        accessibilityState={{ expanded: isFormatMenuOpen }}
+                        hitSlop={4}
+                        onPress={handleToggleFormatMenu}
+                        style={({ pressed }) => ({
+                          minWidth: 32,
+                          height: 32,
+                          paddingHorizontal: activeFormatBadge ? 8 : 5,
+                          borderRadius: radius.full,
+                          alignItems: 'center',
+                          justifyContent: 'center',
+                          backgroundColor:
+                            isFormatMenuOpen || activeFormatBadge || pressed
+                              ? colors.accentSoft
+                              : 'transparent',
+                          borderWidth: isFormatMenuOpen || activeFormatBadge ? 1 : 0,
+                          borderColor:
+                            isFormatMenuOpen || activeFormatBadge
+                              ? colors.accentBorder
+                              : 'transparent',
+                        })}
+                      >
+                        <Text
+                          numberOfLines={1}
+                          style={[
+                            typography.subhead,
+                            {
+                              color:
+                                isFormatMenuOpen || activeFormatBadge
+                                  ? colors.accent
+                                  : colors.textMuted,
+                              fontWeight: '700',
+                              fontSize: activeFormatBadge ? 12.5 : 14,
+                            },
+                          ]}
+                        >
+                          {activeFormatBadge ? `Aa · ${activeFormatBadge}` : 'Aa'}
+                        </Text>
+                      </Pressable>
+                    </View>
+                  </>
                 ) : null}
               </View>
 

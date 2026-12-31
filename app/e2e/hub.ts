@@ -46,24 +46,6 @@ function voiceSetup(dir: string): { args: string[]; env: Record<string, string> 
 }
 
 /**
- * Turns calls on against a LiveKit address nothing listens on: everything about a call but its
- * audio works.
- */
-function voiceSetup(dir: string): { args: string[]; env: Record<string, string> } {
-  const config = path.join(dir, 'bridge.toml');
-  writeFileSync(config, '[voice]\nenabled = true\nlivekit_url = "ws://127.0.0.1:1"\n');
-  const secret = 'e2e-only-not-a-secret-'.padEnd(48, 'x');
-  return {
-    args: ['--config', config],
-    env: {
-      BRIDGE_LIVEKIT_API_KEY: secret,
-      BRIDGE_LIVEKIT_API_SECRET: secret,
-      BRIDGE_VOICE_WORKER_TOKEN: secret,
-    },
-  };
-}
-
-/**
  * Starts a hub on a free loopback port with its database and HOME in a new temporary
  * directory, then seeds one project with a task, a pull request and a thread.
  */

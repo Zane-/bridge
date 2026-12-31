@@ -127,6 +127,9 @@ pub const ROUTE_ACCESS: &[(Method, &str, MemberAccess)] = &[
     (Method::GET, "/api/items/{id}/diff", Project(Item, Viewer)),
     // CI logs can say more than the diff does, so viewers don't get them.
     (Method::GET, "/api/items/{id}/checks", Project(Item, Contributor)),
+    // Acts on GitHub with the hub's login, like approving a merge card. The handler also refuses
+    // anything but a person signed in as themselves.
+    (Method::POST, "/api/items/{id}/pr-actions", Project(Item, Admin)),
     (Method::GET, "/api/review-queue", MemberProjects(Viewer)),
 
     // Locks, messages, channels, threads and attachments

@@ -15,6 +15,7 @@ use serde_json::{Value, json};
 
 /// Live GitHub state of one pull request, used to gate approval-bound merges.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[allow(clippy::struct_excessive_bools)] // Independent facts GitHub reports about a PR
 pub struct PullRequestState {
     /// GitHub repository (`owner/repo`).
     pub repo: String,
@@ -26,6 +27,9 @@ pub struct PullRequestState {
     pub merged: bool,
     /// `true` while the PR is a draft.
     pub is_draft: bool,
+    /// `true` unless GitHub says the head branch is in this repository, not a fork.
+    #[serde(default)]
+    pub is_fork: bool,
     /// Current head commit SHA on GitHub.
     pub head_sha: String,
     /// IDs (or 8+ character prefixes) of the work items the live branch name and body name.
@@ -194,6 +198,27 @@ pub trait BridgeHooks: Send + Sync {
         method: PrMergeMethod,
     ) -> BridgeResult<PullRequestState> {
         let _ = (project, pr_number, head_sha, method);
+        Err(github_not_configured())
+    }
+
+    /// Closes `pr_number` in `project`'s repository without merging it.
+    ///
+    /// Callers are responsible for authorization and for checking that the PR is open.
+    async fn close_github_pr(&self, project: &str, pr_number: u64) -> BridgeResult<()> {
+        let _ = (project, pr_number);
+        Err(github_not_configured())
+    }
+
+    /// Marks `pr_number` ready for review (`draft == false`) or turns it back into a draft.
+    ///
+    /// Callers are responsible for authorization and for checking that the PR is open.
+    async fn set_github_pr_draft(
+        &self,
+        project: &str,
+        pr_number: u64,
+        draft: bool,
+    ) -> BridgeResult<()> {
+        let _ = (project, pr_number, draft);
         Err(github_not_configured())
     }
 

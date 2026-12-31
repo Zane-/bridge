@@ -644,6 +644,21 @@ impl BridgeHooks for GitHubBridgeHooks {
         Ok(to_hook_state(state))
     }
 
+    async fn close_github_pr(&self, project: &str, pr_number: u64) -> BridgeResult<()> {
+        let repo = self.require_project_repo(project).await?;
+        self.bridge.close_pr(&repo, pr_number).await
+    }
+
+    async fn set_github_pr_draft(
+        &self,
+        project: &str,
+        pr_number: u64,
+        draft: bool,
+    ) -> BridgeResult<()> {
+        let repo = self.require_project_repo(project).await?;
+        self.bridge.set_pr_draft(&repo, pr_number, draft).await
+    }
+
     async fn create_github_repo(&self, spec: CreateGitHubRepo) -> BridgeResult<GitHubRepoInfo> {
         self.bridge.create_repo(spec).await
     }
@@ -988,6 +1003,7 @@ fn to_hook_state(state: PrMergeState) -> PullRequestState {
         open: state.open,
         merged: state.merged,
         is_draft: state.is_draft,
+        is_fork: state.is_fork,
         head_sha: state.head_sha,
         task_refs: state.task_refs,
         head_branch: state.head_branch,
@@ -1060,6 +1076,7 @@ mod tests {
             open: true,
             merged: false,
             is_draft: false,
+            is_fork: false,
             head_sha: "a".repeat(40),
             task_refs: vec!["task-1".to_string()],
             head_branch: "bridge/neon-mac/ci-gate".to_string(),
@@ -1076,6 +1093,7 @@ mod tests {
             open: true,
             merged: false,
             is_draft: false,
+            is_fork: false,
             head_sha: "b".repeat(40),
             task_refs: Vec::new(),
             head_branch: "bridge/opus-mac/docs".to_string(),

@@ -1,4 +1,4 @@
-//! Strict JSON Schema definitions for all 67 Bridge MCP tools.
+//! Strict JSON Schema definitions for all 68 Bridge MCP tools.
 
 use bridge_core::{
     DEFAULT_SUBAGENT_WAIT_TIMEOUT_SECS, MAX_FINDING_NOTE_CHARS, MAX_MODEL_ID_CHARS,
@@ -660,6 +660,23 @@ fn pr_merge_tool_definition() -> ToolDefinition {
     )
 }
 
+fn pr_update_tool_definition() -> ToolDefinition {
+    tool(
+        "bridge_pr_update",
+        "Close a pull request, mark a draft ready for review, or turn it back into a draft, hub-side. This never merges (use bridge_pr_merge). Non-admin agents may only change PRs whose head branch is under their own bridge/<agent_id>/ namespace, and a session acting for someone other than the hub owner can't use it. Fails if the PR is already merged or closed. Posts an audit message to the PR item's channel and syncs the item.",
+        json!({
+            "type": "object",
+            "properties": {
+                "project_slug": { "type": "string", "description": "Owning project slug." },
+                "pr_number": { "type": "integer", "minimum": 1, "description": "Pull request number." },
+                "action": { "type": "string", "enum": ["close", "ready", "draft"], "description": "'close' without merging, 'ready' for review, or back to 'draft'." }
+            },
+            "required": ["project_slug", "pr_number", "action"],
+            "additionalProperties": false
+        }),
+    )
+}
+
 fn approval_tool_definitions() -> Vec<ToolDefinition> {
     vec![
         tool(
@@ -747,6 +764,7 @@ fn approval_tool_definitions() -> Vec<ToolDefinition> {
             }),
         ),
         pr_merge_tool_definition(),
+        pr_update_tool_definition(),
         tool(
             "bridge_approval_cancel",
             "Cancel a still-pending approval card (allowed only for its requester or an admin).",
@@ -1115,10 +1133,10 @@ fn orchestrator_subagent_tool_definitions() -> Vec<ToolDefinition> {
     ]
 }
 
-/// Returns the complete deterministic list of all 67 Bridge MCP tool definitions.
+/// Returns the complete deterministic list of all 68 Bridge MCP tool definitions.
 #[must_use]
 pub fn tool_definitions() -> Vec<ToolDefinition> {
-    let mut defs = Vec::with_capacity(67);
+    let mut defs = Vec::with_capacity(68);
     defs.extend(agent_and_project_tool_definitions());
     defs.extend(item_tool_definitions());
     let mut review_locks = review_and_lock_tool_definitions();

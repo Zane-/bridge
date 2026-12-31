@@ -123,6 +123,7 @@ fn live_pr(checks_status: Option<&str>, checks_count: usize) -> PullRequestState
         open: true,
         merged: false,
         is_draft: false,
+        is_fork: false,
         head_sha: SHA.to_string(),
         task_refs: vec!["task-12345678".to_string()],
         head_branch: "bridge/neon-mac/feature".to_string(),

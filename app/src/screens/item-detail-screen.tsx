@@ -38,6 +38,7 @@ import { LiveRunCard } from '@/components/live-run-card';
 import { MentionComposer, type MentionComposerHandle } from '@/components/mention-composer';
 import { buildSendToCandidates, MessageActions } from '@/components/message-actions';
 import { InlineApprovalAuditChip } from '@/components/message-row';
+import { PrActionsBar } from '@/components/pr-actions-bar';
 import { PrDiffViewer } from '@/components/pr-diff-viewer';
 import {
   type DiffStaleInfo,
@@ -103,7 +104,9 @@ import type {
   ApprovalRequest,
   ItemStatus,
   Message,
+  PrAction,
   Priority,
+  PrMergeMethod,
   ReviewRecord,
   WorkItem,
 } from '@/types/bridge';
@@ -595,6 +598,36 @@ function ItemDetailContent({ itemId }: { itemId: string }) {
     id ? agents.find((a) => a.agent_id.toLowerCase() === id.toLowerCase()) : undefined;
 
   const isReadOnly = Boolean(item?.external_readonly) || caller?.role === 'read_only';
+  // PR actions use the hub's GitHub login: the owner, or a member who is Admin on the project.
+  const canActOnPr = Boolean(
+    item?.pr_number &&
+      item.status !== 'merged' &&
+      item.status !== 'closed' &&
+      (caller?.role === 'admin' || caller?.approves_in?.includes(item.project_slug)),
+  );
+  // Reload either way: a refusal usually means GitHub moved on and the hub has just caught up.
+  const handlePrAction = async (action: PrAction, mergeMethod?: PrMergeMethod, headSha?: string) => {
+    if (!item) return;
+    try {
+      await api.prAction(item.id, {
+        action,
+        head_sha: headSha,
+        merge_method: mergeMethod,
+      });
+      showToast(
+        {
+          close: 'PR closed',
+          ready: 'Marked ready for review',
+          draft: 'Converted to draft',
+          merge: 'PR merged',
+        }[action],
+        'success',
+      );
+    } finally {
+      await loadItem();
+      setDiffRefreshNonce((n) => n + 1);
+    }
+  };
   // Same rule as the board: no run is offered on items mirrored from elsewhere.
   const canAssignRun = Boolean(
     item && !isReadOnly && item.status !== 'merged' && item.status !== 'closed',
@@ -1600,6 +1633,10 @@ function ItemDetailContent({ itemId }: { itemId: string }) {
                   </Pressable>
                 ) : null}
               </View>
+            ) : null}
+
+            {canActOnPr ? (
+              <PrActionsBar key={item.id} item={item} reviews={reviews} onAction={handlePrAction} />
             ) : null}
 
             {/* 4-Tab Segmented Switcher */}

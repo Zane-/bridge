@@ -69,6 +69,8 @@ import type {
   ItemChecks,
   ItemDiffResponse,
   ItemKind,
+  PrAction,
+  PrMergeMethod,
   ItemStatus,
   MarkReleaseSeenResponse,
   MemoryExportResponse,
@@ -599,6 +601,12 @@ export function createBridgeApi(config: ApiClientConfig) {
 
     getItemChecks: (id: string) =>
       request<ItemChecks>('GET', `/api/items/${encodeURIComponent(id)}/checks`),
+
+    prAction: (
+      id: string,
+      body: { action: PrAction; head_sha?: string; merge_method?: PrMergeMethod },
+    ) =>
+      request<{ changed: boolean }>('POST', `/api/items/${encodeURIComponent(id)}/pr-actions`, body),
 
     updateItem: (
       id: string,

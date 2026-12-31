@@ -297,7 +297,7 @@ fn check_pr_ready(pr: &PullRequestState, pr_number: u64, head_sha: &str) -> Brid
     Ok(())
 }
 
-fn validate_merge_target(pr_number: u64, head_sha: &str) -> BridgeResult<String> {
+pub(super) fn validate_merge_target(pr_number: u64, head_sha: &str) -> BridgeResult<String> {
     let head_sha = require_non_empty("head_sha", head_sha)?.to_ascii_lowercase();
     if !is_full_sha(&head_sha) {
         return Err(BridgeError::InvalidInput(
@@ -812,7 +812,7 @@ async fn auto_merge(
     }))
 }
 
-async fn sync_after_merge(state: &McpState, project: &str, pr_number: u64) -> Value {
+pub(super) async fn sync_after_merge(state: &McpState, project: &str, pr_number: u64) -> Value {
     let report = match state
         .hooks
         .sync_github(project, Some(vec![pr_number]))
@@ -834,7 +834,7 @@ async fn sync_after_merge(state: &McpState, project: &str, pr_number: u64) -> Va
     report
 }
 
-async fn post_audit(
+pub(super) async fn post_audit(
     state: &McpState,
     caller: &McpCaller,
     project_slug: &str,
@@ -1246,6 +1246,7 @@ mod tests {
             open: true,
             merged: false,
             is_draft: false,
+            is_fork: false,
             head_sha: SHA.to_uppercase(),
             task_refs: Vec::new(),
             head_branch: "feature".to_string(),

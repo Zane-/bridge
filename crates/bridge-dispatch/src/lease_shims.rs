@@ -421,6 +421,23 @@ mod tests {
         cmd.env("BRIDGE_LEASE_PROJECT", "demo");
         cmd.env("BRIDGE_LEASE_AGENT", "agent-1");
         cmd.env("BRIDGE_LEASE_SKIP_NICE", "1");
+        output_when_ready(&mut cmd)
+    }
+
+    /// Runs `cmd`, trying again while Linux says a script is busy. A child another test has just
+    /// forked can still hold the descriptor that wrote it, until that child execs. The busy script
+    /// may be `cmd` itself or one the shim runs.
+    fn output_when_ready(cmd: &mut Command) -> std::process::Output {
+        for _ in 0..200 {
+            match cmd.output() {
+                Ok(out) if !String::from_utf8_lossy(&out.stderr).contains("Text file busy") => {
+                    return out;
+                }
+                // Any other failure to start is real: the run below reports it.
+                Err(err) if err.kind() != std::io::ErrorKind::ExecutableFileBusy => break,
+                _ => std::thread::sleep(std::time::Duration::from_millis(10)),
+            }
+        }
         cmd.output().expect("spawn shim")
     }
 
@@ -583,15 +600,15 @@ mod tests {
             shim_dir.display(),
             real_bin_dir.display()
         );
-        let sock_out = Command::new(shim_dir.join("cargo"))
-            .env_clear()
-            .env("PATH", path_val)
-            .env("BRIDGE_LEASE_BIN", &fake_bridge)
-            .env("BRIDGE_LEASE_SOCK", "/tmp/bridge/lease.sock")
-            .env("BRIDGE_LEASE_TOKEN", "blt_sock_only")
-            .args(["build"])
-            .output()
-            .expect("spawn cargo shim with socket");
+        let sock_out = output_when_ready(
+            Command::new(shim_dir.join("cargo"))
+                .env_clear()
+                .env("PATH", path_val)
+                .env("BRIDGE_LEASE_BIN", &fake_bridge)
+                .env("BRIDGE_LEASE_SOCK", "/tmp/bridge/lease.sock")
+                .env("BRIDGE_LEASE_TOKEN", "blt_sock_only")
+                .args(["build"]),
+        );
         assert!(sock_out.status.success());
         let sock_stdout = String::from_utf8_lossy(&sock_out.stdout);
         assert!(sock_stdout.contains("LEASE_BIN:lease run --units 4 --label cargo build -- "));
@@ -635,24 +652,24 @@ mod tests {
     fn missing_real_binary_exits_127_without_recursion() {
         let tmp = TestDir::new("missing-real");
         let shim_dir = ensure_lease_shims(&tmp.path().join("shims")).unwrap();
-        let out = Command::new(shim_dir.join("cargo"))
-            .env_clear()
-            .env("PATH", format!("{}:/usr/bin:/bin", shim_dir.display()))
-            .arg("--version")
-            .output()
-            .expect("spawn shim");
+        let out = output_when_ready(
+            Command::new(shim_dir.join("cargo"))
+                .env_clear()
+                .env("PATH", format!("{}:/usr/bin:/bin", shim_dir.display()))
+                .arg("--version"),
+        );
         // Only if `/usr/bin/cargo` and `/bin/cargo` do not exist (standard on macOS/Linux).
         if !Path::new("/usr/bin/cargo").exists() && !Path::new("/bin/cargo").exists() {
             assert_eq!(out.status.code(), Some(127));
         }
 
         // With ONLY shim_dir in PATH, must always exit 127 cleanly (zero recursion).
-        let out_only_shim = Command::new(shim_dir.join("cargo"))
-            .env_clear()
-            .env("PATH", shim_dir.as_os_str())
-            .arg("test")
-            .output()
-            .expect("spawn shim with only shim_dir");
+        let out_only_shim = output_when_ready(
+            Command::new(shim_dir.join("cargo"))
+                .env_clear()
+                .env("PATH", shim_dir.as_os_str())
+                .arg("test"),
+        );
         assert_eq!(out_only_shim.status.code(), Some(127));
     }
 

@@ -3705,9 +3705,15 @@ pub fn build_tool_command_approval_options(
     let mut options = Vec::with_capacity(4);
     match preset {
         Some(tc) => {
+            let candidate_label = format!("{TOOL_APPROVAL_ALLOW_ALWAYS_PREFIX}: {prefix}");
+            let granular_label = if candidate_label.chars().count() <= 80 {
+                candidate_label
+            } else {
+                TOOL_APPROVAL_ALLOW_ALWAYS_PREFIX.to_string()
+            };
             options.push(ApprovalOptionInput::Structured(
                 bridge_core::ApprovalOptionSpec {
-                    label: format!("{TOOL_APPROVAL_ALLOW_ALWAYS_PREFIX}: {prefix}"),
+                    label: granular_label,
                     approves: Some(true),
                     description: Some(format!(
                         "Adds `{prefix}` to {project_name}'s allowed commands and resumes this session"

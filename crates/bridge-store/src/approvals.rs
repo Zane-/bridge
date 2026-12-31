@@ -25,7 +25,7 @@ const APPROVAL_COLUMNS: &str = "
 ";
 
 const MAX_APPROVAL_OPTIONS: usize = 6;
-const MAX_OPTION_LABEL_CHARS: usize = 160;
+const MAX_OPTION_LABEL_CHARS: usize = 80;
 const MAX_OPTION_DESCRIPTION_CHARS: usize = 500;
 const MAX_ACTION_KIND_CHARS: usize = 80;
 const MAX_TITLE_CHARS: usize = 200;

@@ -22,6 +22,7 @@ mod milestones;
 mod notifications;
 mod proposals;
 mod releases;
+mod reports;
 mod repos;
 mod runs;
 mod search;
@@ -78,6 +79,7 @@ pub fn api_router() -> Router<AppState> {
         .merge(autopilots::routes())
         .merge(skills::routes())
         .merge(files::routes())
+        .merge(reports::routes())
         .merge(goals::routes())
         .route("/api/projects/{slug}", get(workspace::get_project))
         .route(

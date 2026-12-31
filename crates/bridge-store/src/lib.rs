@@ -28,6 +28,7 @@ mod profiles;
 mod projects;
 mod proposals;
 mod releases;
+mod reports;
 mod reviews;
 mod runs;
 mod schema;

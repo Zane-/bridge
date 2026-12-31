@@ -200,6 +200,8 @@ pub(super) async fn run_serve(args: ServeArgs) -> Result<()> {
     .with_voice_config(cfg.voice.clone())
     .with_shutdown(shutdown_rx.clone())
     .with_dispatch_baseline(dispatch_baseline.clone())
+    .with_daily_report_hour(args.daily_report_hour)
+    .with_daily_report_enabled(!args.no_daily_report)
     .with_build_leases(Arc::clone(&build_leases));
     let state_for_autopilots = state.clone();
     let state_for_goal_checkins = state.clone();

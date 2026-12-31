@@ -36,6 +36,15 @@ pub const ROUTE_ACCESS: &[(Method, &str, MemberAccess)] = &[
     (Method::POST, "/api/projects/github-repo", OwnerOnly),
     (Method::GET, "/api/projects/github-repo/options", OwnerOnly),
     (Method::GET, "/api/projects/{slug}/files", Project(Named, Viewer)),
+    // Report endpoints withhold agent run and goal turn reports from Viewers (including rows
+    // written before a Viewer joined). Pre-upgrade/superseded Files & attachment gating is tracked
+    // separately. Generating posts to the project and settings steer the hub, so stay owner-only.
+    (Method::GET, "/api/projects/{slug}/reports", Project(Named, Viewer)),
+    (Method::POST, "/api/projects/{slug}/reports", OwnerOnly),
+    (Method::GET, "/api/projects/{slug}/reports/{date}", Project(Named, Viewer)),
+    (Method::GET, "/api/projects/{slug}/reports/{date}/download", Project(Named, Viewer)),
+    (Method::GET, "/api/projects/{slug}/report-settings", OwnerOnly),
+    (Method::PATCH, "/api/projects/{slug}/report-settings", OwnerOnly),
     (Method::GET, "/api/agents", MemberProjects(Viewer)),
     (Method::POST, "/api/agents", OwnData),
     (Method::GET, "/api/agents/{id}/stats", OwnerOnly),

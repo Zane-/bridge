@@ -281,6 +281,30 @@ pub(crate) fn count_daily_goal_turns(
     scope_keys: &[String],
     since_iso: &str,
 ) -> BridgeResult<u64> {
+    count_goal_turns_impl(conn, project_slug, scope_keys, since_iso, None, false)
+}
+
+/// Counts dispatched turns (excluding `queued` and `retired`) in `[since_iso, until_iso)` for
+/// matching scope keys, aligned with `project_agent_activity`.
+pub(crate) fn count_goal_turns_between(
+    conn: &Connection,
+    project_slug: &str,
+    scope_keys: &[String],
+    since_iso: &str,
+    until_iso: &str,
+) -> BridgeResult<u64> {
+    let until = require_non_empty("until_iso", until_iso)?;
+    count_goal_turns_impl(conn, project_slug, scope_keys, since_iso, Some(until), true)
+}
+
+fn count_goal_turns_impl(
+    conn: &Connection,
+    project_slug: &str,
+    scope_keys: &[String],
+    since_iso: &str,
+    until_iso: Option<&str>,
+    exclude_queued: bool,
+) -> BridgeResult<u64> {
     let project = require_non_empty("project_slug", project_slug)?;
     let since = require_non_empty("since_iso", since_iso)?;
     let unique: BTreeSet<String> = scope_keys
@@ -291,26 +315,38 @@ pub(crate) fn count_daily_goal_turns(
     if unique.is_empty() {
         return Ok(0);
     }
-    let placeholders = (0..unique.len())
-        .map(|i| format!("?{}", i + 3))
-        .collect::<Vec<_>>()
-        .join(", ");
-    let sql = format!(
-        "SELECT COUNT(*) FROM dispatch_runs
-         WHERE project_slug = ?1
-           AND started_at >= ?2
-           AND state != 'retired'
-           AND scope_key IN ({placeholders})"
-    );
-    let mut values = Vec::with_capacity(unique.len() + 2);
+    let mut values = Vec::with_capacity(unique.len() + 3);
     values.push(Value::Text(project.to_string()));
     values.push(Value::Text(since.to_string()));
+    let upper_clause = if let Some(until) = until_iso {
+        values.push(Value::Text(until.to_string()));
+        format!(" AND started_at < ?{}", values.len())
+    } else {
+        String::new()
+    };
+    let state_clause = if exclude_queued {
+        "state NOT IN ('queued', 'retired')"
+    } else {
+        "state != 'retired'"
+    };
+    let base = values.len();
+    let placeholders = (0..unique.len())
+        .map(|i| format!("?{}", base + i + 1))
+        .collect::<Vec<_>>()
+        .join(", ");
     for key in unique {
         values.push(Value::Text(key));
     }
+    let sql = format!(
+        "SELECT COUNT(*) FROM dispatch_runs
+         WHERE project_slug = ?1
+           AND started_at >= ?2{upper_clause}
+           AND {state_clause}
+           AND scope_key IN ({placeholders})"
+    );
     let count: i64 = conn
         .query_row(&sql, params_from_iter(values), |row| row.get(0))
-        .map_err(|err| map_sqlite_err("count daily goal turns", &err))?;
+        .map_err(|err| map_sqlite_err("count goal turns", &err))?;
     Ok(u64::try_from(count.max(0)).unwrap_or(0))
 }
 

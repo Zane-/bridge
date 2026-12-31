@@ -325,6 +325,26 @@ fn write_worktree_edit_contract(out: &mut String, input: &TurnPromptInput<'_>) {
     );
 }
 
+fn write_throttling_directive(out: &mut String) {
+    let _ = writeln!(out);
+    let _ = writeln!(out, "Throttling & exponential backoff:");
+    let _ = writeln!(
+        out,
+        "- If any Bridge MCP tool rejects a call with `code: \"throttled\"` (`reason: \
+         \"memory_overloaded\"`, `retryable: true`), do NOT abort your turn or retry in a tight \
+         loop. Wait at least `details.retry_after_secs` (default 5s), then retry using exponential \
+         backoff with jitter (doubling each attempt up to 60s, e.g. 5s -> 10s -> 20s -> 40s -> \
+         60s, honoring any larger server `retry_after_secs`) for up to 5 attempts so work keeps \
+         moving while host memory recovers."
+    );
+    let _ = writeln!(
+        out,
+        "- Lock-release, cancel, ack, and status tools (`bridge_release`, `bridge_lock_release`, \
+         `bridge_ack`, `bridge_run_cancel`, `bridge_lease_cancel`, `bridge_dispatch_pause`) stay \
+         exempt during overload so you can always release locks or relieve host load."
+    );
+}
+
 fn write_execution_contract(out: &mut String, input: &TurnPromptInput<'_>) {
     let _ = writeln!(out, "Execution contract:");
     match input.permission_profile {
@@ -335,6 +355,7 @@ fn write_execution_contract(out: &mut String, input: &TurnPromptInput<'_>) {
     if input.subagent.is_none() && !input.collaborator {
         write_orchestrator_directive(out, input.permission_profile);
     }
+    write_throttling_directive(out);
 }
 
 fn write_project_context(out: &mut String, proj: &Project, collaborator: bool) {

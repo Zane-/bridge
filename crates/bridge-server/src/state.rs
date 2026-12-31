@@ -10,7 +10,7 @@ use bridge_core::{
     detect_toolchains_in_dir, normalize_toolchains,
 };
 use bridge_dispatch::{DispatchConfig, DispatchReloader};
-use bridge_mcp::{BridgeHooks, McpState};
+use bridge_mcp::{BridgeHooks, McpState, MemoryThrottler};
 use tokio::sync::{Notify, watch};
 
 use crate::auth::AuthConfig;
@@ -56,6 +56,8 @@ pub struct AppState {
     pub voice_config: Arc<VoiceConfig>,
     /// Hub build-lease priority queue service coordinating concurrent builds across projects.
     pub build_leases: Arc<BuildLeaseService>,
+    /// Host memory-pressure admission controller shared with the MCP server.
+    pub memory_throttler: Arc<MemoryThrottler>,
 }
 
 #[derive(Debug, Default)]
@@ -289,6 +291,7 @@ impl AppState {
             voice: None,
             voice_config: Arc::default(),
             build_leases: Arc::new(BuildLeaseService::new()),
+            memory_throttler: Arc::new(MemoryThrottler::disabled()),
         }
     }
 
@@ -310,6 +313,13 @@ impl AppState {
     #[must_use]
     pub fn with_build_leases(mut self, build_leases: Arc<BuildLeaseService>) -> Self {
         self.build_leases = build_leases;
+        self
+    }
+
+    /// Attaches a host memory-pressure [`MemoryThrottler`] enforced on MCP `tools/call` requests.
+    #[must_use]
+    pub fn with_memory_throttler(mut self, throttler: Arc<MemoryThrottler>) -> Self {
+        self.memory_throttler = throttler;
         self
     }
 
@@ -355,13 +365,13 @@ impl AppState {
         self
     }
 
-    /// Builds the [`McpState`] sharing this server's `store` and `hooks`.
+    /// Builds the [`McpState`] sharing this server's `store`, `hooks`, and `memory_throttler`.
     #[must_use]
     pub fn mcp_state(&self) -> Arc<McpState> {
-        Arc::new(McpState::with_hooks(
-            Arc::clone(&self.store),
-            Arc::clone(&self.hooks),
-        ))
+        Arc::new(
+            McpState::with_hooks(Arc::clone(&self.store), Arc::clone(&self.hooks))
+                .with_throttler(Arc::clone(&self.memory_throttler)),
+        )
     }
 }
 

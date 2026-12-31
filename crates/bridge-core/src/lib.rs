@@ -59,7 +59,12 @@ pub use build_lease::{
     default_load_high_watermark, default_pool_capacity,
 };
 pub use checks::{FailedCheck, ItemChecks, PullRequestChecks, failure_log_tail};
-pub use config::{BridgeConfig, DiscordConfig, GitHubConfig, VoiceConfig};
+pub use config::{
+    BridgeConfig, DEFAULT_MEMORY_THROTTLE_BASE_RETRY_SECS,
+    DEFAULT_MEMORY_THROTTLE_HIGH_WATERMARK_PERCENT, DEFAULT_MEMORY_THROTTLE_MAX_RETRY_SECS,
+    DEFAULT_MEMORY_THROTTLE_MIN_AVAILABLE_MIB, DEFAULT_MEMORY_THROTTLE_SAMPLE_CACHE_MS,
+    DiscordConfig, GitHubConfig, MemoryThrottleConfig, VoiceConfig,
+};
 pub use diff::{
     DIFF_MAX_FILES, DIFF_MAX_LINE_CHARS, DIFF_MAX_LINES_PER_FILE, DIFF_MAX_TOTAL_BYTES, DiffFile,
     DiffFileStatus, DiffHunk, DiffLimits, DiffLine, DiffLineKind, DiffSource, ItemDiffResponse,

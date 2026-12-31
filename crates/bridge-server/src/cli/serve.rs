@@ -10,6 +10,7 @@ use anyhow::{Context, Result};
 use bridge_connectors::{DiscordBridge, GitHubBridge};
 use bridge_core::{AgentDispatchSettings, BridgeConfig, BridgeStore};
 use bridge_dispatch::{DispatchConfig, DispatcherRunner, RunOptions};
+use bridge_mcp::MemoryThrottler;
 use bridge_store::SqliteStore;
 use tokio::net::TcpListener;
 use tokio::sync::watch;
@@ -25,8 +26,9 @@ use crate::build_lease_sock::{
 use crate::cli::{
     CLI_DEFAULT_DISCORD_TOKEN_ENV, CLI_DEFAULT_HOST, CLI_DEFAULT_PORT,
     CLI_FALLBACK_DISCORD_TOKEN_ENV, ENV_BRIDGE_DB, ENV_BRIDGE_MAX_ATTACHMENT_STORAGE_BYTES,
-    ServeArgs, default_data_db_path, default_dispatch_config_path, non_empty_env,
-    resolve_discord_bot_token, resolve_project_slug,
+    ENV_BRIDGE_MEMORY_THROTTLE_ENABLED, ENV_BRIDGE_MEMORY_THROTTLE_HIGH_WATERMARK_PERCENT,
+    ENV_BRIDGE_MEMORY_THROTTLE_MIN_AVAILABLE_MIB, ServeArgs, default_data_db_path,
+    default_dispatch_config_path, non_empty_env, resolve_discord_bot_token, resolve_project_slug,
 };
 use crate::hooks::{
     BridgeRuntimeStatus, DiscordBridgeStatus, GitHubBridgeHooks, GitHubBridgeStatus,
@@ -84,6 +86,23 @@ pub fn resolve_serve_config(args: &ServeArgs) -> Result<BridgeConfig> {
     if let Some(ref repo) = args.github_repo {
         cfg.github.default_repo = Some(repo.clone());
         cfg.github.enabled = true;
+    }
+    if let Some(raw) = non_empty_env(ENV_BRIDGE_MEMORY_THROTTLE_ENABLED) {
+        match raw.to_ascii_lowercase().as_str() {
+            "1" | "true" | "yes" | "on" => cfg.memory_throttle.enabled = true,
+            "0" | "false" | "no" | "off" => cfg.memory_throttle.enabled = false,
+            _ => {}
+        }
+    }
+    if let Some(raw) = non_empty_env(ENV_BRIDGE_MEMORY_THROTTLE_HIGH_WATERMARK_PERCENT)
+        && let Ok(pct) = raw.parse::<u8>()
+    {
+        cfg.memory_throttle.high_watermark_percent = pct;
+    }
+    if let Some(raw) = non_empty_env(ENV_BRIDGE_MEMORY_THROTTLE_MIN_AVAILABLE_MIB)
+        && let Ok(mib) = raw.parse::<u64>()
+    {
+        cfg.memory_throttle.min_available_mib = mib;
     }
 
     validate_startup_security(&cfg.host, cfg.allow_remote, cfg.dev_no_auth)?;
@@ -188,6 +207,19 @@ pub(super) async fn run_serve(args: ServeArgs) -> Result<()> {
         .parent()
         .map_or_else(|| PathBuf::from("."), PathBuf::from);
     let push_service = Arc::new(PushService::from_env(&data_dir));
+    let memory_throttler = Arc::new(MemoryThrottler::new(cfg.memory_throttle.clone()));
+    if cfg.memory_throttle.enabled {
+        info!(
+            high_watermark_percent = cfg.memory_throttle.high_watermark_percent,
+            min_available_mib = cfg.memory_throttle.min_available_mib,
+            respect_os_pressure = cfg.memory_throttle.respect_os_pressure,
+            base_retry_after_secs = cfg.memory_throttle.base_retry_after_secs,
+            max_retry_after_secs = cfg.memory_throttle.max_retry_after_secs,
+            "MCP host memory throttling enabled"
+        );
+    } else {
+        info!("MCP host memory throttling disabled");
+    }
     let state = AppState::new(
         Arc::clone(&store_dyn),
         hooks,
@@ -202,7 +234,8 @@ pub(super) async fn run_serve(args: ServeArgs) -> Result<()> {
     .with_dispatch_baseline(dispatch_baseline.clone())
     .with_daily_report_hour(args.daily_report_hour)
     .with_daily_report_enabled(!args.no_daily_report)
-    .with_build_leases(Arc::clone(&build_leases));
+    .with_build_leases(Arc::clone(&build_leases))
+    .with_memory_throttler(memory_throttler);
     let state_for_autopilots = state.clone();
     let state_for_goal_checkins = state.clone();
     let state_for_work_queue = state.clone();

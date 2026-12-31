@@ -1,0 +1,45 @@
+# proto-file: ../../schema/context_test.proto
+# proto-message: TestSuite
+
+cases {
+  name: "cache.entries_survive_a_graceful_restart"
+  description: "Entries saved at shutdown are readable after startup."
+  interface: INTERFACE_CACHE
+  steps { call { cache_put { key: "k" value: "v" ttl_ms: 60000 } } }
+  steps { call { restart { graceful: true } } }
+  steps { call { cache_get { key: "k" } } expect { cache_value { value: "v" } } }
+}
+
+cases {
+  name: "cache.expiry_keeps_counting_while_down"
+  description: "Downtime counts against the TTL; a restart never renews it."
+  interface: INTERFACE_CACHE
+  steps { call { cache_put { key: "short" value: "a" ttl_ms: 1000 } } }
+  steps { call { cache_put { key: "long" value: "b" ttl_ms: 10000 } } }
+  steps { call { restart { graceful: true } } }
+  steps { advance_ms: 5000 }
+  steps { call { cache_get { key: "short" } } expect { cache_value {} } }
+  steps { call { cache_get { key: "long" } } expect { cache_value { value: "b" } } }
+  steps { advance_ms: 5000 }
+  steps { call { cache_get { key: "long" } } expect { cache_value {} } }
+}
+
+cases {
+  name: "cache.crash_starts_empty"
+  description: "A crash saves nothing."
+  interface: INTERFACE_CACHE
+  steps { call { cache_put { key: "k" value: "v" ttl_ms: 60000 } } }
+  steps { call { restart { graceful: false } } }
+  steps { call { cache_get { key: "k" } } expect { cache_value {} } }
+}
+
+cases {
+  name: "cache.crash_does_not_reload_an_old_snapshot"
+  description: "A snapshot is used once, so a later crash cannot bring back stale values."
+  interface: INTERFACE_CACHE
+  steps { call { cache_put { key: "k" value: "old" ttl_ms: 60000 } } }
+  steps { call { restart { graceful: true } } }
+  steps { call { cache_put { key: "k" value: "new" ttl_ms: 60000 } } }
+  steps { call { restart { graceful: false } } }
+  steps { call { cache_get { key: "k" } } expect { cache_value {} } }
+}

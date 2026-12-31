@@ -42,8 +42,9 @@ impl Ask {
             Self::Draft => {
                 "Nobody has called on you. If you have something worth raising that hasn't been \
                  said, make the first line `PREVIEW: ` and at most ten words on what it is, then \
-                 what you would say. You are heard only if a person calls on you. If you have \
-                 nothing to add, reply with exactly PASS."
+                 what you would say. You are heard only if a person calls on you. A draft files \
+                 nothing, so add no <bridge-proposal> blocks and don't say you have proposed \
+                 anything; you may offer to. If you have nothing to add, reply with exactly PASS."
             }
             Self::Named => "You were named. Reply with only what you would say.",
             Self::CalledOn => "A person called on you. Reply with only what you would say.",

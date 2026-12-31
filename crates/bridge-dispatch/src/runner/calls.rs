@@ -19,7 +19,7 @@ use std::time::{Duration, Instant};
 use anyhow::Result;
 use bridge_core::{
     Call, CallAgentState, CallHand, CallProposal, DispatchControl, HandReason, HandState,
-    MAX_CALL_AGENT_REPLIES, MAX_CALL_LINE_CHARS, ParticipantKind, ProposalState, now_utc,
+    MAX_CALL_AGENT_REPLIES, ParticipantKind, ProposalState, now_utc,
 };
 use tokio::sync::watch;
 use tokio::task::JoinHandle;
@@ -31,7 +31,6 @@ use super::usage_limit::UsageLimits;
 use super::{
     AgentRuntimeHandle, RunnerConfigSnapshot, effective_agent_config, utc_day_start_rfc3339,
 };
-use crate::call_output::{ProposalAction, extract_proposals, parse_draft, sanitize_for_speech};
 use crate::call_session::{CallReply, CallSessionConfig, ClaudeCallSession};
 use crate::call_session_agy::AgyCallSession;
 use crate::config::{DispatchConfig, DriverRuntime, EffectiveProjectPolicy};
@@ -65,17 +64,17 @@ pub(super) struct CallHost {
 
 /// One agent's place in one call. Being taken out and invited again is a new place.
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
-struct Place {
-    call_id: String,
-    agent_id: String,
+pub(super) struct Place {
+    pub(super) call_id: String,
+    pub(super) agent_id: String,
     joined_at: String,
 }
 
 /// What an agent's session is started with.
-struct Seat {
-    place: Place,
+pub(super) struct Seat {
+    pub(super) place: Place,
     project_slug: String,
-    agent: Arc<AgentRuntimeHandle>,
+    pub(super) agent: Arc<AgentRuntimeHandle>,
     runtime: DriverRuntime,
     /// What people call the agent beyond its handle.
     names: Vec<String>,
@@ -491,6 +490,9 @@ impl CallHost {
             let wanted = hand.filter(|hand| {
                 heard.caught_up
                     && wants_turn(hand)
+                    // A request is written for once. If the hub never took the reply, its hand
+                    // lapses there.
+                    && conversation.answered_request.as_ref() != Some(&hand.request_id)
                     // Feedback waits for as long as its agent is held.
                     && !(held_now && hand.reason == HandReason::Feedback)
                     && retry.as_ref().is_none_or(|r| r.ready(&hand.request_id, Instant::now()))
@@ -571,26 +573,9 @@ impl CallHost {
         std::future::pending().await
     }
 
-    /// Takes the agent's hand down without saying anything.
-    async fn pass(&self, seat: &Seat, request_id: &str) {
-        if let Err(err) = seat
-            .agent
-            .client
-            .submit_call_hand(&seat.place.call_id, request_id, "", None)
-            .await
-        {
-            debug!(
-                agent = %seat.place.agent_id,
-                call = %seat.place.call_id,
-                error = %err,
-                "could not pass on a request"
-            );
-        }
-    }
-
-    /// Takes one turn for a hand, submits any proposals/revisions, hands the cleaned reply to the
-    /// hub, and then records usage so the final reply in the budget is accepted before the hub
-    /// marks it spent.
+    /// Takes one turn for a hand, hands the cleaned reply to the hub with any
+    /// proposals/revisions, and then records usage so the final reply in the budget is accepted
+    /// before the hub marks it spent.
     async fn take_turn(
         &self,
         seat: &Seat,
@@ -640,6 +625,7 @@ impl CallHost {
             Ok(reply) => {
                 let session_id = conversation.id.clone();
                 conversation.answered(live);
+                conversation.answered_request = Some(hand.request_id.clone());
                 heard.lines.clear();
                 if conversation.replies < seat.reply_budget {
                     self.report_state(seat, conversation, CallAgentState::Active, None)
@@ -696,95 +682,6 @@ impl CallHost {
                 warn!(agent = %agent_id, call = %call_id, error = %err, "call turn failed");
                 conversation.failed(seat.runtime);
                 TurnOutcome::Failed
-            }
-        }
-    }
-
-    /// Gives the hub what an agent wrote: a draft to hold, or a reply it was called on for.
-    async fn deliver(&self, seat: &Seat, hand: &CallHand, reply: &str) {
-        let (call_id, agent_id) = (&seat.place.call_id, &seat.place.agent_id);
-        let (raw_spoken, actions) = extract_proposals(reply);
-        let drafting = hand.state == HandState::Drafting;
-        let (preview, raw_spoken) = if drafting {
-            parse_draft(&raw_spoken).unwrap_or_default()
-        } else {
-            (String::new(), raw_spoken)
-        };
-        let spoken: String = sanitize_for_speech(&raw_spoken)
-            .chars()
-            .take(MAX_CALL_LINE_CHARS)
-            .collect();
-        // A draft that was passed on files nothing.
-        if !(drafting && spoken.is_empty()) {
-            self.submit_proposals(seat, actions).await;
-        }
-        let client = &seat.agent.client;
-        let delivered = if spoken.is_empty() {
-            client
-                .submit_call_hand(call_id, &hand.request_id, "", None)
-                .await
-        } else if drafting {
-            let preview = sanitize_for_speech(&preview);
-            client
-                .submit_call_hand(call_id, &hand.request_id, &preview, Some(&spoken))
-                .await
-        } else {
-            client.say_in_call(call_id, &hand.request_id, &spoken).await
-        };
-        if let Err(err) = delivered {
-            // Also how it ends when the hand is dismissed just as the reply is ready.
-            warn!(agent = %agent_id, call = %call_id, error = %err, "the hub did not take a reply");
-        }
-    }
-
-    async fn submit_proposals(&self, seat: &Seat, actions: Vec<ProposalAction>) {
-        let (call_id, agent_id) = (&seat.place.call_id, &seat.place.agent_id);
-        for action in actions {
-            match action {
-                ProposalAction::Propose {
-                    kind,
-                    title,
-                    description,
-                } => {
-                    if let Err(err) = seat
-                        .agent
-                        .client
-                        .propose_in_call(call_id, kind, &title, &description)
-                        .await
-                    {
-                        warn!(agent = %agent_id, call = %call_id, error = %err, "could not submit call proposal");
-                    }
-                }
-                ProposalAction::Revise {
-                    proposal_id,
-                    version,
-                    kind,
-                    title,
-                    description,
-                } => {
-                    if let Err(err) = seat
-                        .agent
-                        .client
-                        .revise_call_proposal(
-                            call_id,
-                            &proposal_id,
-                            version,
-                            kind,
-                            title.as_deref(),
-                            description.as_deref(),
-                        )
-                        .await
-                    {
-                        warn!(
-                            agent = %agent_id,
-                            call = %call_id,
-                            proposal = %proposal_id,
-                            version,
-                            error = %err,
-                            "could not revise call proposal"
-                        );
-                    }
-                }
             }
         }
     }
@@ -851,6 +748,8 @@ struct Conversation {
     /// Whether the live conversation already holds prior turns.
     has_history: bool,
     replies: u32,
+    /// The last request a turn wrote a reply for.
+    answered_request: Option<String>,
     /// Turns that failed since the last answer.
     failures: u32,
     /// Last availability state pushed to the hub, to avoid redundant writes.
@@ -864,6 +763,7 @@ impl Conversation {
             session: None,
             has_history: false,
             replies,
+            answered_request: None,
             failures: 0,
             reported_state,
         }

@@ -345,7 +345,11 @@ No other line starts a turn.
 - A speech that was interrupted or failed also puts waiting replies back up. One interrupted before
   any of it was played gets its hand back.
 - A request the runner never answers lapses after 3 minutes, except proposal feedback, which waits.
-- Every turn, a draft included, counts towards the agent's 40 replies.
+- Every turn, a draft included, counts towards the agent's 40 replies. With none left, a draft
+  already raised can still be called on, but a stale one can't (`409`), and hands still waiting for
+  a reply are taken down.
+- A draft files no proposals. A reply that was asked for has its proposals filed once the hub has
+  taken it. The runner sends a reply the hub failed to take again, without a second turn.
 
 ### Router
 

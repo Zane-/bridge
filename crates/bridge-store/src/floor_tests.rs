@@ -1,9 +1,9 @@
 //! The floor of a call: who may speak, when a draft goes stale and what the router may pick.
 
 use bridge_core::{
-    BridgeError, BridgeStore, Call, CallHand, HandReason, HandReply, HandState, HeardLine,
-    MAX_UNPROMPTED_DRAFTS, ParticipantKind, RouteAsk, RouteDecision, Speech, SpeechCommand,
-    SpeechReport, SpeechState, UpsertProject,
+    AgentCallUsage, BridgeError, BridgeStore, Call, CallHand, HandReason, HandReply, HandState,
+    HeardLine, MAX_UNPROMPTED_DRAFTS, ParticipantKind, RouteAsk, RouteDecision, Speech,
+    SpeechCommand, SpeechReport, SpeechState, UpsertProject,
 };
 use rusqlite::params;
 use tokio::sync::broadcast::Receiver;
@@ -312,6 +312,125 @@ async fn a_dismissed_request_takes_no_reply() {
         .request_speech(&room.call, "builder", "Too late.", Some(&request_id))
         .await;
     assert!(matches!(late, Err(BridgeError::Conflict(_))), "{late:?}");
+}
+
+/// Spends `builder`'s reply budget without its runner recording usage.
+async fn spend(room: &Room) {
+    room.sql(
+        "UPDATE call_participants SET replies_used = reply_budget WHERE agent_id = ?1",
+        "builder".to_string(),
+    )
+    .await;
+}
+
+fn usage(replies_used: u32) -> AgentCallUsage {
+    AgentCallUsage {
+        session_id: "s1".to_string(),
+        session_cost_usd: None,
+        replies_used,
+        reply_budget: 1,
+    }
+}
+
+#[tokio::test]
+async fn an_agent_with_no_reply_left_cannot_speak_through_its_hand() {
+    let mut room = room().await;
+    room.store
+        .call_on_agent(&room.call, "builder")
+        .await
+        .unwrap();
+    spend(&room).await;
+    let reply = HandReply {
+        request_id: room.hand("builder").await.unwrap().request_id,
+        preview: String::new(),
+        text: Some("One more.".to_string()),
+    };
+    let sent = room
+        .store
+        .submit_call_hand(&room.call, "builder", reply.clone())
+        .await;
+    assert!(matches!(sent, Err(BridgeError::Conflict(_))), "{sent:?}");
+    assert!(room.spoken().is_empty(), "nothing was released");
+
+    // Passing takes the hand down instead of asking again.
+    let pass = HandReply {
+        text: None,
+        ..reply
+    };
+    room.store
+        .submit_call_hand(&room.call, "builder", pass)
+        .await
+        .unwrap();
+    assert_eq!(room.hand("builder").await, None);
+}
+
+#[tokio::test]
+async fn calling_on_a_stale_hand_with_no_reply_left_says_why() {
+    let room = room().await;
+    room.raise().await;
+    room.sql("UPDATE call_hands SET raised_at = ?1", ago(600))
+        .await;
+    room.store.tick_voice_floors().await.unwrap();
+    spend(&room).await;
+    let called = room.store.call_on_agent(&room.call, "builder").await;
+    assert!(
+        matches!(called, Err(BridgeError::Conflict(_))),
+        "{called:?}"
+    );
+}
+
+#[tokio::test]
+async fn recording_the_last_reply_takes_down_a_hand_nothing_will_answer() {
+    let room = room().await;
+    room.raise().await;
+    room.store
+        .record_agent_call_usage(&room.call, "builder", usage(1))
+        .await
+        .unwrap();
+    // A draft already paid for stays, and can still be called on.
+    assert!(room.hand("builder").await.unwrap().ready);
+
+    // Called on mid-draft, then passing before its usage is recorded, asks once more.
+    let call = room.call.clone();
+    room.store
+        .with_conn(move |conn| super::request_draft(conn, &call, "scout"))
+        .await
+        .unwrap();
+    room.store.call_on_agent(&room.call, "scout").await.unwrap();
+    room.submit("scout", "", None).await;
+    assert!(!room.hand("scout").await.unwrap().ready);
+    room.store
+        .record_agent_call_usage(&room.call, "scout", usage(1))
+        .await
+        .unwrap();
+    assert_eq!(room.hand("scout").await, None);
+}
+
+#[tokio::test]
+async fn an_unsettled_speech_does_not_keep_interrupt_from_stopping_writers() {
+    let mut room = room().await;
+    room.store
+        .call_on_agent(&room.call, "builder")
+        .await
+        .unwrap();
+    room.store
+        .request_speech(&room.call, "builder", "Stuck.", None)
+        .await
+        .unwrap();
+    let stuck = room.spoken().remove(0);
+    room.sql("UPDATE call_speeches SET created_at = ?1", ago(600))
+        .await;
+    room.store.call_on_agent(&room.call, "scout").await.unwrap();
+
+    room.store.interrupt_call(&room.call).await.unwrap();
+    assert_eq!(room.hand("scout").await, None);
+    // It may only be very long, so it is still told to stop.
+    assert_eq!(
+        room.sent(),
+        [SpeechCommand::Stop {
+            speech_id: stuck.speech_id
+        }]
+    );
 }
 
 #[tokio::test]

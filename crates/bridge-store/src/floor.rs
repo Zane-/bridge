@@ -148,6 +148,19 @@ pub(crate) fn drop_hand(conn: &Connection, call_id: &str, agent_id: &str) -> Bri
     .map_err(|err| map_sqlite_err("drop call hand", &err))
 }
 
+/// Takes down hands still waiting on an agent that has no reply left to give them. A reply already
+/// written stays.
+pub(crate) fn drop_spent(conn: &Connection, call_id: &str) -> BridgeResult<()> {
+    conn.execute(
+        "DELETE FROM call_hands WHERE call_id = ?1 AND draft IS NULL AND agent_id IN \
+         (SELECT agent_id FROM call_participants WHERE call_id = ?1 AND kind = 'agent' \
+          AND reply_budget > 0 AND replies_used >= reply_budget)",
+        params![call_id],
+    )
+    .map_err(|err| map_sqlite_err("drop hands of spent agents", &err))?;
+    Ok(())
+}
+
 /// Starts an agent's cooldown, during which the router leaves it alone.
 fn cool(conn: &Connection, call_id: &str, agent_id: &str) -> BridgeResult<()> {
     conn.execute(
@@ -466,7 +479,11 @@ pub(crate) fn call_on(
 ) -> BridgeResult<(Call, bool)> {
     change(conn, events, call_id, |tx, call| {
         let agent = require_present(call, agent_id)?;
-        if !has_replies_left(agent) && hand(tx, &call.id, &agent.handle)?.is_none() {
+        // With no reply left, only a hand that needs no new turn can be called on.
+        if !has_replies_left(agent)
+            && !hand(tx, &call.id, &agent.handle)?
+                .is_some_and(|h| h.state != HandState::Raised || !h.stale)
+        {
             return Err(BridgeError::Conflict(format!(
                 "agent '{}' has reached its reply budget for this call",
                 agent.handle
@@ -525,7 +542,8 @@ pub(crate) fn interrupt(
             .query_map(params![call.id], |row| row.get::<_, String>(0))
             .and_then(Iterator::collect)
             .map_err(|err| map_sqlite_err("read unfinished speech", &err))?;
-        if stop.is_empty() {
+        // A speech the worker never settled is still told to stop, but doesn't count as speaking.
+        if speaking(tx, &call.id)?.is_none() {
             for hand in hands(tx, &call.id)? {
                 if hand.state == HandState::Called && hand.draft.is_none() {
                     changed |= drop_hand(tx, &call.id, &hand.agent_id)?;
@@ -624,7 +642,10 @@ pub(crate) fn submit(
         };
         let Some(text) = text else {
             // Called on while it was deciding whether to speak: now it is asked outright.
-            if waiting.state == HandState::Called && waiting.wants == WANTS_DRAFT {
+            if waiting.state == HandState::Called
+                && waiting.wants == WANTS_DRAFT
+                && has_replies_left(agent)
+            {
                 request(
                     tx,
                     &call.id,
@@ -637,6 +658,11 @@ pub(crate) fn submit(
             }
             return Ok(true);
         };
+        if !has_replies_left(agent) {
+            return Err(BridgeError::Conflict(format!(
+                "agent '{agent_id}' has reached its reply budget for this call"
+            )));
+        }
         let preview = redact_secrets(reply.preview.trim());
         waiting.preview = Some(
             preview

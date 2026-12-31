@@ -519,6 +519,8 @@ pub(crate) fn record_agent_usage(
             ],
         )
         .map_err(|err| map_sqlite_err("update call agent reply count", &err))?;
+        // A runner stops once its budget is spent, so nothing else would answer these.
+        crate::floor::drop_spent(&tx, &call.id)?;
     }
     if cost_delta > 0 || turn_delta > 0 {
         ensure_usage_row(&tx, &call.id)?;

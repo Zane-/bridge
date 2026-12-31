@@ -5,6 +5,8 @@
 #![cfg(unix)]
 
 mod common;
+#[path = "voice_call_runner/delivery.rs"]
+mod delivery;
 
 use std::collections::BTreeMap;
 use std::os::unix::fs::PermissionsExt;
@@ -162,12 +164,22 @@ impl Call {
     }
 
     fn dispatcher_with(&self, dir: &Path, runtime: &str, script: &str) -> Result<DispatcherRunner> {
+        self.dispatcher_at(&self.server.base_url, dir, runtime, script)
+    }
+
+    fn dispatcher_at(
+        &self,
+        hub_url: &str,
+        dir: &Path,
+        runtime: &str,
+        script: &str,
+    ) -> Result<DispatcherRunner> {
         let bin = dir.join(runtime);
         std::fs::write(&bin, script)?;
         std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o755))?;
         let config: DispatchConfig = serde_json::from_value(json!({
             "enabled": true,
-            "hub_url": self.server.base_url,
+            "hub_url": hub_url,
             "projects": { "alpha": { "enabled": true, "cwd": dir } },
             "agents": [{
                 "agent_id": "builder-mac",
@@ -836,19 +848,12 @@ done
         "{first_spoken}"
     );
     let proposals_path = format!("/api/calls/{}/proposals", call.id);
-    let (_, proposals) = send(
-        &call.server,
-        Method::GET,
-        &proposals_path,
-        &call.person,
-        json!({}),
-    )
-    .await?;
-    let pid = proposals[0]["id"]
+    let proposal = wait_for_proposal(&call, |p| p["version"] == 1).await?;
+    let pid = proposal["id"]
         .as_str()
         .context("no proposal id")?
         .to_string();
-    assert_eq!(proposals[0]["proposed_by"], "builder-mac");
+    assert_eq!(proposal["proposed_by"], "builder-mac");
     let fb_path = format!("{proposals_path}/{pid}/feedback");
     let fb = json!({ "version": 1, "feedback": "Include the 30s timeout" });
     let (status, res) = send(&call.server, Method::POST, &fb_path, &call.person, fb).await?;
@@ -866,23 +871,10 @@ done
             .context("no feedback turn")?
             .contains("Include the 30s timeout")
     );
-    let (_, updated) = send(
-        &call.server,
-        Method::GET,
-        &proposals_path,
-        &call.person,
-        json!({}),
-    )
-    .await?;
+    let updated = wait_for_proposal(&call, |p| p["version"] == 3).await?;
+    assert_eq!(updated["id"].as_str(), Some(pid.as_str()));
     assert_eq!(
-        (updated[0]["id"].as_str(), updated[0]["version"].as_i64()),
-        (Some(pid.as_str()), Some(3))
-    );
-    assert_eq!(
-        (
-            updated[0]["state"].as_str(),
-            updated[0]["description"].as_str()
-        ),
+        (updated["state"].as_str(), updated["description"].as_str()),
         (Some("proposed"), Some("Use 30s timeout"))
     );
     let call_json = wait_for_agent_turns(&call, 2).await?;
@@ -972,6 +964,22 @@ async fn an_interrupted_reply_marks_cut_off_and_limits_show_on_the_call() -> Res
     Ok(())
 }
 
+/// The call's first proposal, once `wanted` accepts it. It is filed just after the hub takes the
+/// reply it came with.
+async fn wait_for_proposal(call: &Call, wanted: impl Fn(&Value) -> bool) -> Result<Value> {
+    let path = format!("/api/calls/{}/proposals", call.id);
+    timeout(WAIT, async {
+        loop {
+            let (_, body) = send(&call.server, Method::GET, &path, &call.person, json!({})).await?;
+            if wanted(&body[0]) {
+                return anyhow::Ok(body[0].clone());
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    })
+    .await?
+}
+
 /// The first hand on the call's floor, once `wanted` accepts it.
 async fn wait_for_hand(call: &Call, wanted: impl Fn(&Value) -> bool) -> Result<Value> {
     let path = format!("/api/calls/{}", call.id);
@@ -993,7 +1001,7 @@ async fn a_draft_the_router_asked_for_is_heard_only_when_called_on() -> Result<(
 printf '%s\n' '{"type":"system","subtype":"init","tools":["Read","Grep","Glob"]}'
 while IFS= read -r line; do
   printf '%s\n' "$line" >> turns.jsonl
-  printf '%s\n' '{"type":"result","is_error":false,"result":"PREVIEW: About the nightly release\nThe mac runner is out of disk."}'
+  printf '%s\n' '{"type":"result","is_error":false,"result":"PREVIEW: About the nightly release\nThe mac runner is out of disk.<bridge-proposal>{\"action\":\"propose\",\"kind\":\"task\",\"title\":\"Free disk\",\"description\":\"D\"}</bridge-proposal>"}'
 done
 "#;
     let call = call_with_an_agent().await?;
@@ -1047,6 +1055,16 @@ done
         speech.try_recv().is_err(),
         "it spoke without being called on"
     );
+    let proposals = format!("/api/calls/{}/proposals", call.id);
+    let (_, filed) = send(
+        &call.server,
+        Method::GET,
+        &proposals,
+        &call.person,
+        json!({}),
+    )
+    .await?;
+    assert_eq!(filed, json!([]), "a draft filed a proposal");
 
     let call_on = format!("/api/calls/{}/agents/builder-mac/call-on", call.id);
     let (status, body) = send(
@@ -1202,15 +1220,8 @@ done
     call.hear("u1", "Builder, propose a retry fix.").await?;
     spoken(&call, &mut speech).await?;
     let proposals_path = format!("/api/calls/{}/proposals", call.id);
-    let (_, proposals) = send(
-        &call.server,
-        Method::GET,
-        &proposals_path,
-        &call.person,
-        json!({}),
-    )
-    .await?;
-    let pid = proposals[0]["id"].as_str().context("no proposal id")?;
+    let proposal = wait_for_proposal(&call, |p| p["version"] == 1).await?;
+    let pid = proposal["id"].as_str().context("no proposal id")?;
     let fb_path = format!("{proposals_path}/{pid}/feedback");
     let fb = json!({ "version": 1, "feedback": "Tighten the wording" });
     let (status, body) = send(&call.server, Method::POST, &fb_path, &call.person, fb).await?;

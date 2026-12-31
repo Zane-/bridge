@@ -9,10 +9,11 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use bridge_core::{
-    AC_OPEN_ON_MERGE_EXTERNAL_REF_PREFIX, AgentRole, BridgeError, BridgeResult, BridgeStore,
-    CreateGitHubRepo, CreateItem, DefaultBranchChecks, FailedCheck, GitHubRepoInfo, ItemFilter,
-    ItemKind, ItemStatus, MessageSource, PostMessage, PrMergeMethod, Priority, PullRequestChecks,
-    ReviewRecord, ReviewVerdict, SYSTEM_AUTHOR_ID, SubmitReview, UpdateItem, WorkItem,
+    AgentRole, BridgeError, BridgeResult, BridgeStore, CreateGitHubRepo, CreateItem,
+    DefaultBranchChecks, FailedCheck, GitHubRepoInfo, ItemFilter, ItemKind, ItemStatus,
+    MessageSource, PostMessage, PrMergeMethod, Priority, PullRequestChecks, ReviewRecord,
+    ReviewVerdict, SYSTEM_AUTHOR_ID, SubmitReview, UpdateItem, WorkItem,
+    ac_open_on_merge_children_external_ref, ac_open_on_merge_pr_external_ref,
     checks::MAX_CHECK_LOGS, failure_log_tail, has_unchecked_acceptance_criteria, now_rfc3339,
     parse_timestamp, redact_secrets,
 };
@@ -1853,10 +1854,7 @@ impl GitHubBridge {
                 self.post_open_acs_remaining_note(
                     parent,
                     "All linked child items resolved",
-                    format!(
-                        "{AC_OPEN_ON_MERGE_EXTERNAL_REF_PREFIX}{}:children",
-                        parent.id
-                    ),
+                    ac_open_on_merge_children_external_ref(&parent.id),
                 )
                 .await?;
                 continue;
@@ -2587,7 +2585,7 @@ const fn is_reviewing(status: ItemStatus) -> bool {
 }
 
 fn open_acs_pr_external_ref(item_id: &str, pr_number: u64) -> String {
-    format!("{AC_OPEN_ON_MERGE_EXTERNAL_REF_PREFIX}{item_id}:pr:{pr_number}")
+    ac_open_on_merge_pr_external_ref(item_id, pr_number)
 }
 
 fn item_has_open_blockers(item: &WorkItem, project_items: &[WorkItem]) -> bool {

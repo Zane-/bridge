@@ -3,9 +3,8 @@
 This turns on voice calls for a Bridge hub, using a self-hosted LiveKit server that other devices
 reach over Tailscale.
 
-> **What works so far.** The hub can run calls and hand out LiveKit sign-ins. The app has no call
-> screen yet, and no speech vendor is built into the voice worker, so there are no real captions or
-> agent voices. Setting this up now lets you check the hub side.
+> **Speech is local.** The voice worker transcribes with `mlx-whisper` and speaks with
+> `kokoro-onnx` on your own Apple Silicon Mac. No speech vendor, account or key is involved.
 
 You need [Tailscale](https://tailscale.com) on the hub machine and on every device that will join.
 Run the commands on the hub machine.
@@ -109,14 +108,22 @@ to look at.
 
 ## 6. The voice worker
 
-The worker is a separate process. Until a speech vendor is built in, it runs only with stand-ins,
-which is enough to check that it connects:
+The worker is a separate process, and needs [`uv`](https://docs.astral.sh/uv/). Download
+`kokoro-v1.0.onnx` and `voices-v1.0.bin` from the
+[kokoro-onnx model files](https://github.com/thewh1teagle/kokoro-onnx/releases/tag/model-files-v1.0)
+into `~/.local/share/bridge/voice/`, then:
 
 ```bash
 cd voice-worker
+uv venv --python 3.12
 BRIDGE_VOICE_WORKER_TOKEN="$(sed -n 's/^BRIDGE_VOICE_WORKER_TOKEN=//p' ~/.local/share/bridge/.env)" \
-  uv run --extra livekit bridge-voice-worker --hub-url http://127.0.0.1:7777 --fake-vendors
+  uv run --extra livekit --extra local bridge-voice-worker --hub-url http://127.0.0.1:7777
 ```
+
+The first start also downloads the Whisper model. If a package or model is missing, the worker says
+which and stops. To check only that it connects, add `--fake-vendors`: nothing is then really
+transcribed or spoken, and `bridge doctor` says so. [The worker's README](../voice-worker/README.md)
+lists its settings.
 
 Give it the worker secret only. It has no use for the LiveKit key or secret, so don't load the whole
 `.env` into it.
@@ -129,5 +136,8 @@ Give it the worker secret only. It has no use for the LiveKit key or secret, so 
 | LiveKit refused the API key and secret | Make `keys` in `livekit.yaml` match the two variables, then restart both. |
 | no answer from LiveKit | Start `livekit-server`. |
 | the address does not answer from the hub machine | Check `tailscale serve status` and the name in `livekit_url`. |
-| no voice worker is connected | Start the worker. |
+| no voice worker is connected | Start the worker. If it stops at once, its output says why. |
+| the voice worker runs stand-ins | Start it without `--fake-vendors`. |
+| speech to text, or text to speech, is down in a running call | Read the worker's output. It also reports both down while it cannot join the call's LiveKit room. |
+| the voice worker does not say which speech engines it runs | Update the worker and restart it. |
 | calls are off, but you added `[voice]` | The hub didn't read `hub.toml`: check the `--config` argument in step 4. |

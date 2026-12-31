@@ -61,7 +61,7 @@ async fn voices_of(state: &AppState) -> ApiResult<Voices> {
     let agents = state.store.list_agents().await?;
     let ids = agents.iter().map(|agent| agent.agent_id.clone()).collect();
     let assigned = state.store.agent_voices(catalog.clone(), ids).await?;
-    let worker_connected = state.store.voice_worker_connected();
+    let worker_connected = state.store.voice_speech_status().is_some();
     Ok(Voices {
         worker_connected,
         offered: catalog.voices,
@@ -162,7 +162,7 @@ async fn preview(
             .and_then(|voice| voice.voice_id)
             .ok_or_else(|| refused("the voice worker has not said which voices it has"))?,
     };
-    if !state.store.voice_worker_connected() {
+    if state.store.voice_speech_status().is_none() {
         return Err(refused("the voice worker is not running"));
     }
     let mut sample = runtime

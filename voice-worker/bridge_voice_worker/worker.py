@@ -151,7 +151,10 @@ async def connect_call_room(
         _publication: Any,
         participant: Any,
     ) -> None:
-        if track.kind != rtc_module.TrackKind.TRACK_KIND_AUDIO:
+        audio_kind = getattr(rtc_module.TrackKind, "KIND_AUDIO", None)
+        if audio_kind is None:
+            audio_kind = rtc_module.TrackKind.TRACK_KIND_AUDIO
+        if track.kind != audio_kind:
             return
         own_id = room.local_participant.identity
         kind = str(participant.attributes.get("bridge_kind", "human"))
@@ -281,7 +284,12 @@ async def _run_hub_worker(
         voice_map=effective_voice_map,
         default_voice_id=effective_default_voice,
     )
-    hub = HubClient(config.hub_url, config.worker_token, sse_read_timeout_secs=config.sse_read_timeout_secs)
+    hub = HubClient(
+        config.hub_url,
+        config.worker_token,
+        sse_read_timeout_secs=config.sse_read_timeout_secs,
+        speech_engine="stand_ins" if fake_vendors else "local",
+    )
     runtime = VoiceWorkerRuntime(
         config,
         hub,

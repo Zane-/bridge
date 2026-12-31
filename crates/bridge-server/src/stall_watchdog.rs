@@ -12,8 +12,9 @@ use bridge_core::{
     DispatchRouteFilter, DispatchRun, DispatchRunFilter, ItemFilter, ItemStatus, MAX_MESSAGE_LIMIT,
     Message, MessageSource, MilestoneStatus, PermissionProfile, PostMessage,
     ProjectDispatchSettings, ReadMessagesFilter, ReviewRecord, ReviewVerdict, SYSTEM_AUTHOR_ID,
-    SessionRoute, StallKind, StalledItem, WorkItem, classify_checks_status, extract_pr_numbers,
-    format_timestamp, is_expired, is_full_commit_sha, model_family, parse_timestamp, utc_date_key,
+    SessionRoute, StallKind, StalledItem, WorkItem, ac_open_on_merge_pr_external_ref,
+    classify_checks_status, extract_pr_numbers, format_timestamp, is_expired, is_full_commit_sha,
+    model_family, parse_timestamp, utc_date_key,
 };
 use jiff::{Timestamp, ToSpan};
 use tokio::sync::watch;
@@ -469,6 +470,18 @@ async fn check_pr_stalls(
     let Some(pr_number) = item.pr_number.filter(|&n| n > 0) else {
         return Ok(());
     };
+    // A task kept open after its PR merged (because acceptance criteria remain unchecked) must
+    // not emit PR lifecycle stalls for that already-merged PR. A newer `pr_number` attached to
+    // the same task later has a distinct ref and is still watched normally.
+    if store
+        .message_exists_by_external_ref(
+            MessageSource::System,
+            &ac_open_on_merge_pr_external_ref(&item.id, pr_number),
+        )
+        .await?
+    {
+        return Ok(());
+    }
     let owner_id = resolve_item_author_handle(agents, item)
         .or_else(|| non_empty_trimmed(&item.author_id).map(ToString::to_string));
 

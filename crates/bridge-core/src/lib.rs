@@ -234,8 +234,8 @@ pub use store::{
     SENDTO_EXTERNAL_REF_PREFIX, SYSTEM_AUTHOR_ID, SetTyping, SubmitReview, TALK_ONLY_CLAIM_REASON,
     THREAD_OP_EXTERNAL_REF_PREFIX, ThreadFilter, UpdateDispatchRunWorkspace, UpdateFinding,
     UpdateItem, UpdateMilestone, UpdateNotificationPreferences, UpdateThread, UpsertProject,
-    UpsertUserProfile, WAKEUP_EXTERNAL_REF_PREFIX, thread_channel, thread_op_external_ref,
-    validate_target_date,
+    UpsertUserProfile, WAKEUP_EXTERNAL_REF_PREFIX, ac_open_on_merge_children_external_ref,
+    ac_open_on_merge_pr_external_ref, thread_channel, thread_op_external_ref, validate_target_date,
 };
 pub use store::{GOAL_BUDGET_CLAIM_REASON, MEMBER_LIMIT_CLAIM_REASON, WORK_BUSY_CLAIM_REASON};
 pub use subagent::{
@@ -300,7 +300,8 @@ pub use voice::{
     MAX_PROPOSAL_DESCRIPTION_CHARS, MAX_PROPOSAL_FEEDBACK_CHARS, MAX_PROPOSAL_TITLE_CHARS,
     MAX_UTTERANCE_ID_CHARS, MAX_WORKER_USAGE_AUDIO_MS, NewProposal, ParticipantKind,
     ProposalChange, ProposalKind, ProposalState, ServiceHealth, Speech, SpeechCommand,
-    SpeechReport, SpeechState, VendorStatus, WorkerCallUsage, WorkerUsageKind,
+    SpeechEngine, SpeechReport, SpeechState, SpeechStatus, VendorStatus, WorkerCallUsage,
+    WorkerUsageKind,
 };
 pub use work_queue::{
     CloseHandout, HandOutTask, HandoutState, MAX_AUTO_DRIVE_FINISHED_ATTEMPTS,

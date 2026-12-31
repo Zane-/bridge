@@ -198,6 +198,15 @@ def _open_audio_stream(
     return audio_stream_cls(track, sample_rate=sample_rate_hz, num_channels=num_channels)
 
 
+def _audio_track_kind(rtc_module: Any) -> Any:
+    """Return the LiveKit audio TrackKind enum value (KIND_AUDIO in livekit 1.x)."""
+    track_kind = rtc_module.TrackKind
+    kind = getattr(track_kind, "KIND_AUDIO", None)
+    if kind is not None:
+        return kind
+    return track_kind.TRACK_KIND_AUDIO
+
+
 def _is_duplicate_identity_reason(reason: Any, rtc_module: Any) -> bool:
     if reason is None:
         return False
@@ -234,7 +243,7 @@ class LiveKitCallRoom:
         return any(getattr(p, "identity", None) == identity for p in remotes.values())
 
     def _subscribe_if_human_audio(self, publication: Any, participant: Any) -> None:
-        if getattr(publication, "kind", None) != self._rtc.TrackKind.TRACK_KIND_AUDIO:
+        if getattr(publication, "kind", None) != _audio_track_kind(self._rtc):
             return
         own_id = self._room.local_participant.identity
         attrs = getattr(participant, "attributes", None) or {}
@@ -260,7 +269,7 @@ class LiveKitCallRoom:
             _publication: Any,
             participant: Any,
         ) -> None:
-            if track.kind != self._rtc.TrackKind.TRACK_KIND_AUDIO:
+            if track.kind != _audio_track_kind(self._rtc):
                 return
             own_id = self._room.local_participant.identity
             attrs = getattr(participant, "attributes", None) or {}

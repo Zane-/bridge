@@ -315,6 +315,10 @@ pub struct TurnHooks {
     /// Receives structured [`RunEventData`] directly (used by drivers that tail transcripts,
     /// such as [`AgyDriver`]).
     pub run_events: Option<tokio::sync::mpsc::UnboundedSender<RunEventData>>,
+    /// Optional handle to the active exclusive [`crate::worktree::WorktreeLock`] so the driver
+    /// records the live CLI process group ID and OS start time while running and clears them once
+    /// the entire process group has exited.
+    pub worktree_lock: Option<crate::worktree::WorktreeLockHandle>,
 }
 
 /// Structured result of one completed driver turn.
@@ -1232,6 +1236,7 @@ impl AgentDriver for AgyDriver {
             cancel: req.hooks.cancel.clone(),
             stdout_lines: None,
             run_events: None,
+            worktree_lock: req.hooks.worktree_lock.clone(),
         };
         let raw = match execute_command_spec_with_hooks(&spec, req.timeout_secs, &cmd_hooks).await {
             Ok(raw) => raw,
@@ -1952,10 +1957,76 @@ pub(crate) async fn terminate_process_group(child: &mut tokio::process::Child, p
             .status()
             .await;
     }
-    #[cfg(not(unix))]
-    let _ = pgid;
     let _ = child.kill().await;
     let _ = child.wait().await;
+    #[cfg(unix)]
+    if let Some(pid) = pgid {
+        let _ = tokio::task::spawn_blocking(move || {
+            let _ = crate::worktree::terminate_and_wait_process_group(
+                pid,
+                Duration::ZERO,
+                Duration::from_secs(2),
+            );
+        })
+        .await;
+    }
+    #[cfg(not(unix))]
+    let _ = pgid;
+}
+
+/// Sweeps any background processes left in `pgid` after the leader exited on its own.
+async fn sweep_process_group_after_exit(pgid: Option<u32>, leader_lstart: Option<&str>) {
+    #[cfg(unix)]
+    if let Some(pid) = pgid {
+        let expected = leader_lstart.map(ToString::to_string);
+        let _ = tokio::task::spawn_blocking(move || {
+            if crate::worktree::process_group_matches_recorded(pid, expected.as_deref()) {
+                let _ = crate::worktree::terminate_and_wait_process_group(
+                    pid,
+                    Duration::from_millis(200),
+                    Duration::from_secs(2),
+                );
+            }
+        })
+        .await;
+    }
+    #[cfg(not(unix))]
+    let _ = (pgid, leader_lstart);
+}
+
+/// Best-effort kills the entire spawned process group if the turn future is aborted/dropped before
+/// normal waiting or explicit termination runs (`tokio::process::Child::kill_on_drop` only kills
+/// the direct child PID, which can leave grandchild commands editing a worktree).
+struct ProcessGroupKillGuard {
+    pgid: Option<u32>,
+    armed: bool,
+}
+
+impl ProcessGroupKillGuard {
+    const fn new(pgid: Option<u32>) -> Self {
+        Self { pgid, armed: true }
+    }
+
+    const fn disarm(&mut self) {
+        self.armed = false;
+    }
+}
+
+impl Drop for ProcessGroupKillGuard {
+    fn drop(&mut self) {
+        if !self.armed {
+            return;
+        }
+        #[cfg(unix)]
+        if let Some(pid) = self.pgid {
+            let _ = std::process::Command::new("/bin/kill")
+                .args(["-KILL", "--", &format!("-{pid}")])
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .status();
+        }
+    }
 }
 
 /// Minimal non-secret environment variables forwarded to spawned CLI driver processes.
@@ -2043,6 +2114,38 @@ pub(crate) fn build_spawn_command(spec: &CommandSpec) -> Command {
     cmd
 }
 
+fn spawn_sanitized_process_group(
+    spec: &CommandSpec,
+) -> Result<(tokio::process::Child, ProcessGroupKillGuard), DriverError> {
+    let mut cmd = build_spawn_command(spec);
+    let child = cmd.spawn().map_err(|source| DriverError::Io {
+        context: format!("spawn '{}'", spec.program.display()),
+        source,
+    })?;
+    let pg_guard = ProcessGroupKillGuard::new(child.id());
+    Ok((child, pg_guard))
+}
+
+fn spawn_record_worktree_lock_pgid(
+    pgid: Option<u32>,
+    worktree_lock: Option<crate::worktree::WorktreeLockHandle>,
+) -> tokio::task::JoinHandle<Option<String>> {
+    tokio::task::spawn_blocking(move || {
+        let group_id = pgid?;
+        let leader_lstart = crate::worktree::process_start_time(group_id);
+        if let Some(lock) = worktree_lock {
+            lock.record_process_group(group_id, leader_lstart.as_deref());
+        }
+        leader_lstart
+    })
+}
+
+fn clear_worktree_lock_pgid(hooks: &TurnHooks) {
+    if let Some(lock) = hooks.worktree_lock.as_ref() {
+        lock.clear_process_group();
+    }
+}
+
 /// [`execute_command_spec`] plus live hooks: each stdout line is forwarded to
 /// `hooks.stdout_lines`, and when `hooks.cancel` flips to `true` the process group gets SIGTERM,
 /// then SIGKILL after a short grace period, and the call returns [`DriverError::Cancelled`].
@@ -2055,12 +2158,7 @@ pub async fn execute_command_spec_with_hooks(
     timeout_secs: u64,
     hooks: &TurnHooks,
 ) -> Result<String, DriverError> {
-    let mut cmd = build_spawn_command(spec);
-
-    let mut child = cmd.spawn().map_err(|source| DriverError::Io {
-        context: format!("spawn '{}'", spec.program.display()),
-        source,
-    })?;
+    let (mut child, mut pg_guard) = spawn_sanitized_process_group(spec)?;
     let pgid = child.id();
 
     let stdin_pipe = child.stdin.take();
@@ -2081,6 +2179,7 @@ pub async fn execute_command_spec_with_hooks(
             None => String::new(),
         }
     });
+    let lstart_task = spawn_record_worktree_lock_pgid(pgid, hooks.worktree_lock.clone());
 
     let prompt_bytes = spec.stdin_prompt.as_bytes();
     let full_turn = async {
@@ -2113,20 +2212,35 @@ pub async fn execute_command_spec_with_hooks(
     };
     let Some(outcome) = outcome else {
         graceful_terminate(&mut child, pgid).await;
+        pg_guard.disarm();
+        let _ = lstart_task.await;
+        clear_worktree_lock_pgid(hooks);
         stdout_task.abort();
         stderr_task.abort();
         return Err(DriverError::Cancelled);
     };
     let (status, stdout, stderr, written) = match outcome {
-        Ok(Ok(res)) => res,
+        Ok(Ok(res)) => {
+            let leader_lstart = lstart_task.await.ok().flatten();
+            sweep_process_group_after_exit(pgid, leader_lstart.as_deref()).await;
+            pg_guard.disarm();
+            clear_worktree_lock_pgid(hooks);
+            res
+        }
         Ok(Err(err)) => {
             terminate_process_group(&mut child, pgid).await;
+            pg_guard.disarm();
+            let _ = lstart_task.await;
+            clear_worktree_lock_pgid(hooks);
             stdout_task.abort();
             stderr_task.abort();
             return Err(err);
         }
         Err(_) => {
             terminate_process_group(&mut child, pgid).await;
+            pg_guard.disarm();
+            let _ = lstart_task.await;
+            clear_worktree_lock_pgid(hooks);
             stdout_task.abort();
             stderr_task.abort();
             return Err(DriverError::TimedOut { timeout_secs });

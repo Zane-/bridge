@@ -614,14 +614,16 @@ pub(crate) fn cancel_subagent(
     Ok((updated, cancelled_run, subagent_changed))
 }
 
-/// Marks non-terminal subagents linked to stale retired runs as `failed` on dispatcher recovery.
+/// Marks non-terminal subagents linked to retired runs as `failed` (on dispatcher recovery,
+/// session route reset, or manual route state change).
 pub(crate) fn sync_on_runs_retired(
     conn: &Connection,
-    stale_runs: &[(String, String)],
+    retired_runs: &[(String, String)],
+    reason: &str,
     now: &str,
 ) -> BridgeResult<Vec<SubagentTask>> {
     let mut updated = Vec::new();
-    for (run_id, scope_key) in stale_runs {
+    for (run_id, scope_key) in retired_runs {
         let Some(subagent_id) = subagent_id_from_channel(scope_key) else {
             continue;
         };
@@ -640,14 +642,9 @@ pub(crate) fn sync_on_runs_retired(
             "UPDATE subagents
              SET status = ?1, error = ?2, updated_at = ?3, finished_at = ?3
              WHERE id = ?4",
-            params![
-                SubagentStatus::Failed.as_str(),
-                "retired on dispatcher recovery",
-                now,
-                existing.id,
-            ],
+            params![SubagentStatus::Failed.as_str(), reason, now, existing.id],
         )
-        .map_err(|err| map_sqlite_err("sync subagent on stale run retire", &err))?;
+        .map_err(|err| map_sqlite_err("sync subagent on retired run", &err))?;
         if let Some(sub) = get_subagent(conn, &existing.id)? {
             updated.push(sub);
         }
@@ -1505,6 +1502,139 @@ mod tests {
         assert!(after.finished_at.is_some());
         let events = drain_subagent_events(&mut rx);
         assert_eq!(events.len(), 1);
+        assert_eq!(events[0].status, SubagentStatus::Failed);
+    }
+
+    #[tokio::test]
+    async fn reset_session_route_fails_running_subagent_and_emits_event() {
+        let store = SqliteStore::open_in_memory().expect("open store");
+        let mut rx = store.subscribe();
+        let sub = store
+            .create_subagent(sample_create("alpha", "worker-1"))
+            .await
+            .expect("create subagent");
+        let claim = store
+            .claim_dispatch(sample_claim(
+                "worker-1",
+                &sub.channel,
+                302,
+                PermissionProfile::WorktreeEdit,
+            ))
+            .await
+            .expect("claim");
+        assert!(claim.claimed);
+        let route = claim.route.expect("route");
+        let run = claim.run.expect("run");
+        let _ = drain_subagent_events(&mut rx);
+
+        let reset = store
+            .reset_session_route(&route.id)
+            .await
+            .expect("reset route");
+        assert_eq!(reset.state, SessionState::Idle);
+
+        let after = store
+            .get_subagent(&sub.id)
+            .await
+            .expect("get")
+            .expect("exists");
+        assert_eq!(after.status, SubagentStatus::Failed);
+        assert_eq!(
+            after.error.as_deref(),
+            Some("abandoned on session route reset")
+        );
+        assert!(after.finished_at.is_some());
+
+        let events = drain_subagent_events(&mut rx);
+        assert_eq!(events.len(), 1);
+        assert_eq!(events[0].id, sub.id);
+        assert_eq!(events[0].status, SubagentStatus::Failed);
+
+        // A late completion report from the abandoned worker must not revive the subagent.
+        let _ = store
+            .complete_dispatch_run(CompleteDispatchRun {
+                run_id: run.id,
+                run_state: DispatchRunState::Succeeded,
+                session_state: SessionState::Idle,
+                session_id: Some("sess-late".to_string()),
+                clear_session_id: false,
+                last_dispatched_seq: None,
+                human_triggered: false,
+                summary: Some("late finish".to_string()),
+                error: None,
+                expected_agent_id: None,
+                expected_worker_id: None,
+                worktree_branch: None,
+                usage: None,
+            })
+            .await
+            .expect("late completion");
+        let after_late = store
+            .get_subagent(&sub.id)
+            .await
+            .expect("get")
+            .expect("exists");
+        assert_eq!(after_late.status, SubagentStatus::Failed);
+        assert_eq!(
+            after_late.error.as_deref(),
+            Some("abandoned on session route reset")
+        );
+    }
+
+    #[tokio::test]
+    async fn set_session_route_state_out_of_working_fails_running_subagent_and_emits_event() {
+        let store = SqliteStore::open_in_memory().expect("open store");
+        let mut rx = store.subscribe();
+        let sub = store
+            .create_subagent(sample_create("alpha", "worker-1"))
+            .await
+            .expect("create subagent");
+        let claim = store
+            .claim_dispatch(sample_claim(
+                "worker-1",
+                &sub.channel,
+                303,
+                PermissionProfile::WorktreeEdit,
+            ))
+            .await
+            .expect("claim");
+        assert!(claim.claimed);
+        let route = claim.route.expect("route");
+        let _ = drain_subagent_events(&mut rx);
+
+        // Keeping the route in `working` leaves the running subagent untouched.
+        store
+            .set_session_route_state(&route.id, SessionState::Working, Some("still active"))
+            .await
+            .expect("keep working");
+        let still_running = store
+            .get_subagent(&sub.id)
+            .await
+            .expect("get")
+            .expect("exists");
+        assert_eq!(still_running.status, SubagentStatus::Running);
+        assert_eq!(drain_subagent_events(&mut rx).len(), 0);
+
+        // Moving the route out of `working` retires the run, fails the subagent, and emits an event.
+        store
+            .set_session_route_state(&route.id, SessionState::Idle, Some("manual clear"))
+            .await
+            .expect("set idle");
+        let after = store
+            .get_subagent(&sub.id)
+            .await
+            .expect("get")
+            .expect("exists");
+        assert_eq!(after.status, SubagentStatus::Failed);
+        assert_eq!(
+            after.error.as_deref(),
+            Some("abandoned on session route state change")
+        );
+        assert!(after.finished_at.is_some());
+
+        let events = drain_subagent_events(&mut rx);
+        assert_eq!(events.len(), 1);
+        assert_eq!(events[0].id, sub.id);
         assert_eq!(events[0].status, SubagentStatus::Failed);
     }
 

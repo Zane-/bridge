@@ -922,7 +922,7 @@ pub(crate) fn get_session_route(
 pub(crate) fn reset_session_route(
     conn: &mut Connection,
     route_id: &str,
-) -> BridgeResult<SessionRoute> {
+) -> BridgeResult<(SessionRoute, Vec<SubagentTask>)> {
     let id = require_non_empty("route_id", route_id)?.to_string();
     let now = now_rfc3339();
     let tx = conn
@@ -943,11 +943,38 @@ pub(crate) fn reset_session_route(
         return Err(BridgeError::NotFound(format!("session route '{id}'")));
     }
 
+    let subagent_runs = select_stale_subagent_runs(
+        &tx,
+        "route_id = ? AND state IN ('claimed', 'running')",
+        &[Value::Text(id.clone())],
+    )?;
+
+    // Retire any still-in-flight runs atomically so their live workers notice via `watch_run`
+    // and terminate before another turn reuses the route's worktree. Setting
+    // `cancel_requested_at` prevents `may_requeue` from auto-replaying the reset message.
+    tx.execute(
+        "UPDATE dispatch_runs
+         SET state = 'retired',
+             error = 'abandoned on session route reset',
+             finished_at = ?1,
+             cancel_requested_at = COALESCE(cancel_requested_at, ?1)
+         WHERE route_id = ?2 AND state IN ('claimed', 'running')",
+        params![now, id],
+    )
+    .map_err(|err| map_sqlite_err("retire runs on session_route reset", &err))?;
+
+    let updated_subagents = crate::subagents::sync_on_runs_retired(
+        &tx,
+        &subagent_runs,
+        "abandoned on session route reset",
+        &now,
+    )?;
+
     let route = fetch_route_by_id(&tx, &id)?
         .ok_or_else(|| BridgeError::NotFound(format!("session route '{id}'")))?;
     tx.commit()
         .map_err(|err| map_sqlite_err("commit reset_session_route tx", &err))?;
-    Ok(route)
+    Ok((route, updated_subagents))
 }
 
 pub(crate) fn set_session_route_state(
@@ -955,7 +982,7 @@ pub(crate) fn set_session_route_state(
     route_id: &str,
     state: SessionState,
     note: Option<&str>,
-) -> BridgeResult<SessionRoute> {
+) -> BridgeResult<(SessionRoute, Vec<SubagentTask>)> {
     let id = require_non_empty("route_id", route_id)?.to_string();
     let now = now_rfc3339();
     let cleaned_note = note
@@ -975,12 +1002,37 @@ pub(crate) fn set_session_route_state(
     if updated == 0 {
         return Err(BridgeError::NotFound(format!("session route '{id}'")));
     }
+    let updated_subagents = if state == SessionState::Working {
+        Vec::new()
+    } else {
+        let subagent_runs = select_stale_subagent_runs(
+            &tx,
+            "route_id = ? AND state IN ('claimed', 'running')",
+            &[Value::Text(id.clone())],
+        )?;
+        tx.execute(
+            "UPDATE dispatch_runs
+             SET state = 'retired',
+                 error = 'abandoned on session route state change',
+                 finished_at = ?1,
+                 cancel_requested_at = COALESCE(cancel_requested_at, ?1)
+             WHERE route_id = ?2 AND state IN ('claimed', 'running')",
+            params![now, id],
+        )
+        .map_err(|err| map_sqlite_err("retire runs on session_route state change", &err))?;
+        crate::subagents::sync_on_runs_retired(
+            &tx,
+            &subagent_runs,
+            "abandoned on session route state change",
+            &now,
+        )?
+    };
 
     let route = fetch_route_by_id(&tx, &id)?
         .ok_or_else(|| BridgeError::NotFound(format!("session route '{id}'")))?;
     tx.commit()
         .map_err(|err| map_sqlite_err("commit set_session_route_state tx", &err))?;
-    Ok(route)
+    Ok((route, updated_subagents))
 }
 
 struct NormalizedClaim {
@@ -1752,8 +1804,10 @@ pub(crate) fn complete_dispatch_run(
         BridgeError::NotFound(format!("session route '{}'", existing_run.route_id))
     })?;
 
-    // The run's own record is complete; an overtaken run changes nothing on the route.
-    if overtaken(&tx, &route.id, &run_id)? {
+    // The run's own record is complete; an overtaken or already-retired run (e.g. from a route
+    // reset, manual state change, or stale-run recovery) must never write its old session or state
+    // back onto the route.
+    if overtaken(&tx, &route.id, &run_id)? || existing_run.state == DispatchRunState::Retired {
         let updated_run = fetch_run_by_id(&tx, &run_id)?
             .ok_or_else(|| BridgeError::Storage("completed dispatch_run missing".to_string()))?;
         tx.commit()
@@ -2007,8 +2061,12 @@ pub(crate) fn retire_stale_dispatch_runs(
         }
     }
 
-    let updated_subagents =
-        crate::subagents::sync_on_runs_retired(&tx, &stale_subagent_runs, &now)?;
+    let updated_subagents = crate::subagents::sync_on_runs_retired(
+        &tx,
+        &stale_subagent_runs,
+        "retired on dispatcher recovery",
+        &now,
+    )?;
 
     tx.commit()
         .map_err(|err| map_sqlite_err("commit retire_stale_dispatch_runs tx", &err))?;

@@ -70,9 +70,12 @@ pub use runner::{
 };
 pub use worktree::{
     CARGO_TARGET_LAST_USED_MARKER, PruneReport, WorktreeError, WorktreeInfo, WorktreeLocation,
-    cargo_target_dir_for_worktree_path, cleanup_worktree_if_clean, default_worktree_root,
-    ensure_worktree, ensure_worktree_cargo_target_dir, ensure_worktree_for_branch,
-    existing_worktree, prune_merged_ephemeral_worktrees, resolve_git_common_dir,
+    WorktreeLock, WorktreeLockHandle, cargo_target_dir_for_worktree_path,
+    cleanup_worktree_if_clean, default_worktree_root, ensure_worktree,
+    ensure_worktree_cargo_target_dir, ensure_worktree_for_branch, existing_worktree,
+    process_group_has_live_members, process_group_matches_recorded, process_start_time,
+    prune_merged_ephemeral_worktrees, read_worktree_lock_holder, resolve_git_common_dir,
     resolve_symlinked_node_modules_dirs, resolve_worktree_cargo_target_dir,
-    resolve_worktree_location,
+    resolve_worktree_location, resolve_worktree_lock_path, terminate_and_wait_process_group,
+    try_acquire_worktree_lock, try_acquire_worktree_lock_at, worktree_lock_path_for_scope,
 };

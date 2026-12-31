@@ -107,6 +107,9 @@ function readAsDataUri(blob: Blob): Promise<string> {
   });
 }
 
+/** The image types the hub takes as a screenshot. */
+const SCREENSHOT_TYPES = ['image/png', 'image/jpeg', 'image/gif', 'image/webp'];
+
 /** Lets a person in a running call share a screenshot, by picking one or, on the web, pasting it. */
 export function ShareScreenshotBar({ call }: { call: Call }) {
   const { colors } = useAppTheme();
@@ -150,10 +153,16 @@ export function ShareScreenshotBar({ call }: { call: Call }) {
       const onPaste = (e: ClipboardEvent) => {
         // Text that happens to carry a picture too is still a text paste.
         if (e.clipboardData?.getData('text/plain')) return;
-        const files = Array.from(e.clipboardData?.items ?? [])
-          .filter((item) => item.type.startsWith('image/'))
-          .map((item) => item.getAsFile());
-        for (const file of files) {
+        const images = Array.from(e.clipboardData?.items ?? []).filter((item) =>
+          item.type.startsWith('image/'),
+        );
+        for (const image of images) {
+          // Refused here, before an upload leaves a file nothing points at.
+          if (!SCREENSHOT_TYPES.includes(image.type)) {
+            showToast('Share a PNG, JPEG, GIF or WebP screenshot', 'warning');
+            continue;
+          }
+          const file = image.getAsFile();
           if (!file) continue;
           e.preventDefault();
           void shareFile(file);
@@ -161,7 +170,7 @@ export function ShareScreenshotBar({ call }: { call: Call }) {
       };
       win.addEventListener?.('paste', onPaste);
       return () => win.removeEventListener?.('paste', onPaste);
-    }, [shareFile]),
+    }, [shareFile, showToast]),
   );
 
   const pick = async () => {
@@ -170,7 +179,7 @@ export function ShareScreenshotBar({ call }: { call: Call }) {
       if (!doc) return;
       const input = doc.createElement('input');
       input.type = 'file';
-      input.accept = 'image/png,image/jpeg,image/gif,image/webp';
+      input.accept = SCREENSHOT_TYPES.join(',');
       input.onchange = () => {
         const file = input.files?.[0];
         if (file) void shareFile(file);

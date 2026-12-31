@@ -187,3 +187,5 @@ export function countNeedsYou({
   }
   return { activity: approvals + routes + blocked, reviews };
 }
+
+export * from './needs-you-filters';

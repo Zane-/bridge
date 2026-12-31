@@ -25,6 +25,7 @@ pub use models::{
     ReviewFinding, ReviewRecord, SearchHitKind, SearchScope, SessionRoute, StallKind, StalledItem,
     StoredAttachment, StoredProjectIcon, StoredUserAvatar, THREAD_CATEGORY_GOALS,
     THREAD_CATEGORY_MILESTONES, ThreadFollow, ThreadWakeMode, TokenRecord, TypingIndicator,
-    UserProfile, WorkItem, extract_merge_approval_pr_number, has_unchecked_acceptance_criteria,
-    is_merge_approval_action_kind,
+    UserProfile, WorkItem, extract_merge_approval_pr_number, extract_pr_number_from_target,
+    has_unchecked_acceptance_criteria, is_merge_approval_action_kind,
+    is_pr_close_or_merge_decision, reconcilable_pr_number,
 };

@@ -5,7 +5,7 @@ import { BridgeTextInput } from '@/components/bridge-text-input';
 import { Avatar } from '@/components/avatar';
 import { Badge, type BadgeTone } from '@/components/badge';
 import { BridgeLoader } from '@/components/bridge-loader';
-import { Icon } from '@/components/icon';
+import { Icon, type IconName } from '@/components/icon';
 import { RichText } from '@/components/rich-text';
 import {
   approvalDraftKey,
@@ -15,6 +15,11 @@ import {
   updateApprovalDraft,
 } from '@/lib/approval-drafts';
 import { formatRelativeTime } from '@/lib/format';
+import {
+  formatResolvedApprovalOutcome,
+  getApprovalDisplayTimestamp,
+  type ResolvedApprovalOutcome,
+} from '@/lib/needs-you-filters';
 import { useBridgeMedia } from '@/state/bridge-store';
 import { MIN_TOUCH_TARGET, radius, spacing, typography, useAppTheme } from '@/theme';
 import type { ApprovalOption, ApprovalRequest } from '@/types/bridge';
@@ -32,55 +37,33 @@ function resolveOptionSpecs(approval: ApprovalRequest): ApprovalOption[] {
   }));
 }
 
-function approvalBadgeInfo(approval: ApprovalRequest): {
+function approvalBadgeInfo(
+  approval: ApprovalRequest,
+  resolvedOutcome: ResolvedApprovalOutcome | null,
+): {
   label: string;
   tone: BadgeTone;
-  icon?: 'alert' | 'check' | 'sparkles';
+  icon?: IconName;
 } {
-  const isDecision = approval.kind === 'decision';
-  switch (approval.state) {
-    case 'pending':
-      if (isDecision) {
-        return {
-          label: approval.multi_select ? 'Choose options' : 'Decision needed',
-          tone: 'accent',
-          icon: 'sparkles',
-        };
-      }
-      if (approval.action_kind === 'tool_command') {
-        return { label: 'Command permission', tone: 'warning', icon: 'alert' };
-      }
-      return { label: 'Needs approval', tone: 'warning', icon: 'alert' };
-    case 'approved':
-      return {
-        label: approval.decision || 'Approved',
-        tone: 'success',
-        icon: 'check',
-      };
-    case 'rejected':
-      return {
-        label: approval.decision || 'Rejected',
-        tone: 'danger',
-      };
-    case 'decided':
-      if (isDecision) {
-        return {
-          label: 'Decided',
-          tone: 'accent',
-          icon: 'check',
-        };
-      }
-      // Legacy neutral decided approval cards never show green/check so a non-approving choice
-      // cannot be mistaken for an approval.
-      return {
-        label: approval.decision || 'Decided',
-        tone: 'neutral',
-      };
-    case 'cancelled':
-      return { label: 'Cancelled', tone: 'neutral' };
-    case 'expired':
-      return { label: 'Expired', tone: 'neutral' };
+  if (resolvedOutcome) {
+    return {
+      label: resolvedOutcome.badgeLabel,
+      tone: resolvedOutcome.badgeTone,
+      icon: resolvedOutcome.badgeIcon,
+    };
   }
+  const isDecision = approval.kind === 'decision';
+  if (isDecision) {
+    return {
+      label: approval.multi_select ? 'Choose options' : 'Decision needed',
+      tone: 'accent',
+      icon: 'sparkles',
+    };
+  }
+  if (approval.action_kind === 'tool_command') {
+    return { label: 'Command permission', tone: 'warning', icon: 'alert' };
+  }
+  return { label: 'Needs approval', tone: 'warning', icon: 'alert' };
 }
 
 function selectionLimitHint(
@@ -150,7 +133,12 @@ export const ApprovalCard = React.memo(function ApprovalCard({
         caller.agent_id.toLowerCase() === approval.requester_id.toLowerCase()));
 
   const optionSpecs = useMemo(() => resolveOptionSpecs(approval), [approval]);
-  const badge = useMemo(() => approvalBadgeInfo(approval), [approval]);
+  const displayTimestamp = useMemo(() => getApprovalDisplayTimestamp(approval), [approval]);
+  const resolvedOutcome = useMemo(() => formatResolvedApprovalOutcome(approval), [approval]);
+  const badge = useMemo(
+    () => approvalBadgeInfo(approval, resolvedOutcome),
+    [approval, resolvedOutcome],
+  );
 
   const minSelections = isDecision ? Math.max(1, approval.min_selections ?? 1) : 1;
   const maxSelections =
@@ -259,10 +247,21 @@ export const ApprovalCard = React.memo(function ApprovalCard({
       : colors.warningBorder
     : colors.border;
 
-  const decidedSelections =
-    approval.selected_options && approval.selected_options.length > 0
-      ? approval.selected_options
-      : [];
+  const outcomePalette = useMemo(() => {
+    switch (resolvedOutcome?.badgeTone) {
+      case 'success':
+        return { bg: colors.successSoft, border: colors.successBorder, fg: colors.success };
+      case 'accent':
+        return { bg: colors.accentSoft, border: colors.accentBorder, fg: colors.accent };
+      case 'danger':
+        return { bg: colors.dangerSoft, border: colors.dangerBorder, fg: colors.danger };
+      case 'warning':
+        return { bg: colors.warningSoft, border: colors.warningBorder, fg: colors.warning };
+      case 'neutral':
+      default:
+        return { bg: colors.neutralSoft, border: colors.neutralBorder, fg: colors.textSecondary };
+    }
+  }, [colors, resolvedOutcome?.badgeTone]);
 
   return (
     <View
@@ -371,7 +370,7 @@ export const ApprovalCard = React.memo(function ApprovalCard({
             size={20}
           />
           <Text style={[typography.caption, { color: colors.textMuted, flexShrink: 1 }]}>
-            {`${requester?.display_name || approval.requester_id} · ${formatRelativeTime(approval.created_at)} · ${approval.id.slice(0, 12)}`}
+            {`${requester?.display_name || approval.requester_id} · ${formatRelativeTime(displayTimestamp)} · ${approval.id.slice(0, 12)}`}
           </Text>
         </View>
         {onNavigate ? (
@@ -784,20 +783,40 @@ export const ApprovalCard = React.memo(function ApprovalCard({
             </Pressable>
           ) : null}
         </View>
-      ) : isDecision ? (
-        <View style={{ gap: 6 }}>
-          {decidedSelections.length > 0 ? (
+      ) : resolvedOutcome ? (
+        <View
+          style={{
+            backgroundColor: outcomePalette.bg,
+            borderRadius: radius.sm,
+            borderCurve: 'continuous',
+            borderWidth: 1,
+            borderColor: outcomePalette.border,
+            paddingHorizontal: spacing.md,
+            paddingVertical: spacing.sm,
+            gap: 6,
+          }}
+        >
+          <View style={{ flexDirection: 'row', alignItems: 'flex-start', gap: spacing.xs + 2 }}>
+            <View style={{ marginTop: 2 }}>
+              <Icon name={resolvedOutcome.badgeIcon} size={14} color={outcomePalette.fg} />
+            </View>
+            <Text
+              style={[
+                typography.subhead,
+                { color: colors.text, fontWeight: '600', flex: 1, minWidth: 0 },
+              ]}
+            >
+              {resolvedOutcome.summaryLine}
+            </Text>
+          </View>
+          {resolvedOutcome.chosenOptions.length > 1 ? (
             <View style={{ flexDirection: 'row', flexWrap: 'wrap', gap: 6 }}>
-              {decidedSelections.map((choice) => (
+              {resolvedOutcome.chosenOptions.map((choice) => (
                 <Badge key={choice} label={choice} tone="accent" icon="check" />
               ))}
             </View>
-          ) : approval.decision ? (
-            <Text style={[typography.caption, { color: colors.text, fontWeight: '600' }]}>
-              {`Selected: ${approval.decision}`}
-            </Text>
           ) : null}
-          {approval.decision_text ? (
+          {resolvedOutcome.customAnswer ? (
             <View
               style={{
                 backgroundColor: colors.canvas,
@@ -809,38 +828,22 @@ export const ApprovalCard = React.memo(function ApprovalCard({
               }}
             >
               <Text style={[typography.caption, { color: colors.textSecondary }]}>
-                {`Other: ${approval.decision_text}`}
+                {`Other: ${resolvedOutcome.customAnswer}`}
               </Text>
             </View>
           ) : null}
-          <Text style={[typography.caption, { color: colors.textMuted }]}>
-            {`${approval.decided_by ? `Decided by ${approval.decided_by}` : badge.label}${approval.decided_at ? ` · ${formatRelativeTime(approval.decided_at)}` : ''}`}
-          </Text>
-          {approval.decision_note ? (
-            <Text style={[typography.caption, { color: colors.textMuted }]}>
-              {`Note: ${approval.decision_note}`}
+          {resolvedOutcome.note ? (
+            <Text style={[typography.caption, { color: colors.textSecondary }]}>
+              {`Note: ${resolvedOutcome.note}`}
             </Text>
           ) : null}
-        </View>
-      ) : (
-        <View style={{ gap: 2 }}>
-          <Text style={[typography.caption, { color: colors.textSecondary }]}>
-            {approval.decision
-              ? `Decision: ${approval.decision} (${approval.decision_approved ? 'approves' : 'does not approve'})${approval.decided_by ? ` by ${approval.decided_by}` : ''}`
-              : badge.label}
-          </Text>
-          {approval.used_at ? (
+          {!isDecision && approval.used_at ? (
             <Text style={[typography.caption, { color: colors.textMuted }]}>
               {`Consumed${approval.used_by ? ` by ${approval.used_by}` : ''} · ${formatRelativeTime(approval.used_at)}`}
             </Text>
           ) : null}
-          {approval.decision_note ? (
-            <Text style={[typography.caption, { color: colors.textMuted }]}>
-              {`Note: ${approval.decision_note}`}
-            </Text>
-          ) : null}
         </View>
-      )}
+      ) : null}
     </View>
   );
 });

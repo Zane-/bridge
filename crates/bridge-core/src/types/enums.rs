@@ -775,9 +775,9 @@ impl FromStr for ApprovalState {
         match s.trim().to_ascii_lowercase().as_str() {
             "pending" => Ok(Self::Pending),
             "approved" => Ok(Self::Approved),
-            "rejected" => Ok(Self::Rejected),
+            "rejected" | "denied" => Ok(Self::Rejected),
             "decided" => Ok(Self::Decided),
-            "cancelled" => Ok(Self::Cancelled),
+            "cancelled" | "canceled" => Ok(Self::Cancelled),
             "expired" => Ok(Self::Expired),
             other => Err(BridgeError::InvalidInput(format!(
                 "unknown approval state: '{other}'"

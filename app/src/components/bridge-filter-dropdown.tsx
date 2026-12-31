@@ -620,9 +620,13 @@ export function BridgeFilterDropdown({
 export function BridgeFilterActiveTags({
   sections,
   onResetAll,
+  clearAllLabel = 'Clear all',
+  showResetWhenSingle = false,
 }: {
   sections: BridgeFilterSection[];
   onResetAll?: () => void;
+  clearAllLabel?: string;
+  showResetWhenSingle?: boolean;
 }) {
   const { colors } = useAppTheme();
   const active = useMemo(
@@ -682,7 +686,7 @@ export function BridgeFilterActiveTags({
           </Pressable>
         );
       })}
-      {active.length > 1 ? (
+      {active.length > 1 || (showResetWhenSingle && active.length > 0) ? (
         <Pressable
           accessibilityRole="button"
           onPress={() => {
@@ -698,7 +702,7 @@ export function BridgeFilterActiveTags({
           })}
         >
           <Text style={[typography.caption, { color: colors.textMuted, fontWeight: '600', fontSize: 11.5 }]}>
-            Clear all
+            {clearAllLabel}
           </Text>
         </Pressable>
       ) : null}

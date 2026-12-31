@@ -440,3 +440,330 @@ async fn approvals_security_validation_no_orphan_messages_and_semantic_no() -> R
 
     Ok(())
 }
+
+#[tokio::test]
+#[allow(clippy::too_many_lines)]
+async fn list_approvals_filters_by_state_kind_project_rbac_and_orders_recent_activity() -> Result<()>
+{
+    use bridge_core::{CreateToken, MemberRole};
+
+    let server = TestServer::spawn(AuthConfig::fail_closed(), vec![]).await?;
+    let (_, admin_tok) = server.mint_token("owner", AgentRole::Admin).await?;
+    let (_, agent_tok) = server.mint_token("worker-bot", AgentRole::Agent).await?;
+
+    for (slug, name) in [("alpha", "Alpha"), ("beta", "Beta")] {
+        server
+            .post_expect_json(
+                "/api/projects",
+                Some(&admin_tok),
+                json!({ "slug": slug, "name": name }),
+                StatusCode::OK,
+            )
+            .await?;
+    }
+
+    // Create cards covering all 6 states in `alpha` (decided, approved, rejected, cancelled,
+    // expired, pending) plus one card in `beta` for project/RBAC isolation verification.
+    let older_dec = server
+        .post_expect_json(
+            "/api/approvals",
+            Some(&agent_tok),
+            json!({
+                "project_slug": "alpha",
+                "channel": "general",
+                "kind": "decision",
+                "title": "Older decision decided most recently",
+                "options": ["Option A", "Option B"]
+            }),
+            StatusCode::OK,
+        )
+        .await?;
+    let older_dec_id = older_dec["id"].as_str().unwrap().to_string();
+
+    let approved_apr = server
+        .post_expect_json(
+            "/api/approvals",
+            Some(&agent_tok),
+            json!({
+                "project_slug": "alpha",
+                "channel": "general",
+                "kind": "approval",
+                "action_kind": "deploy",
+                "title": "Approved deploy",
+                "target": "alpha:prod"
+            }),
+            StatusCode::OK,
+        )
+        .await?;
+    let approved_id = approved_apr["id"].as_str().unwrap().to_string();
+
+    let rejected_apr = server
+        .post_expect_json(
+            "/api/approvals",
+            Some(&agent_tok),
+            json!({
+                "project_slug": "alpha",
+                "channel": "general",
+                "kind": "approval",
+                "action_kind": "deploy",
+                "title": "Denied deploy",
+                "target": "alpha:staging"
+            }),
+            StatusCode::OK,
+        )
+        .await?;
+    let rejected_id = rejected_apr["id"].as_str().unwrap().to_string();
+
+    let cancelled_dec = server
+        .post_expect_json(
+            "/api/approvals",
+            Some(&agent_tok),
+            json!({
+                "project_slug": "alpha",
+                "channel": "general",
+                "kind": "decision",
+                "title": "Cancelled decision",
+                "options": ["Yes", "No"]
+            }),
+            StatusCode::OK,
+        )
+        .await?;
+    let cancelled_id = cancelled_dec["id"].as_str().unwrap().to_string();
+
+    let pending_dec = server
+        .post_expect_json(
+            "/api/approvals",
+            Some(&agent_tok),
+            json!({
+                "project_slug": "alpha",
+                "channel": "general",
+                "kind": "decision",
+                "title": "Pending decision",
+                "options": ["Now", "Later"]
+            }),
+            StatusCode::OK,
+        )
+        .await?;
+    let pending_id = pending_dec["id"].as_str().unwrap().to_string();
+
+    let beta_dec = server
+        .post_expect_json(
+            "/api/approvals",
+            Some(&agent_tok),
+            json!({
+                "project_slug": "beta",
+                "channel": "general",
+                "kind": "decision",
+                "title": "Secret beta decision",
+                "options": ["Keep", "Drop"]
+            }),
+            StatusCode::OK,
+        )
+        .await?;
+    let beta_id = beta_dec["id"].as_str().unwrap().to_string();
+
+    // Decide earlier cards first, then sleep briefly and decide `older_dec` LAST so its
+    // `decided_at` is strictly newer than `approved_id` and `rejected_id` even though its
+    // `created_at` is older.
+    server
+        .post_expect_json(
+            &format!("/api/approvals/{approved_id}/decide"),
+            Some(&admin_tok),
+            json!({ "decision": "Approve" }),
+            StatusCode::OK,
+        )
+        .await?;
+    server
+        .post_expect_json(
+            &format!("/api/approvals/{rejected_id}/decide"),
+            Some(&admin_tok),
+            json!({ "decision": "Reject" }),
+            StatusCode::OK,
+        )
+        .await?;
+    server
+        .post_expect_json(
+            &format!("/api/approvals/{cancelled_id}/cancel"),
+            Some(&agent_tok),
+            json!({}),
+            StatusCode::OK,
+        )
+        .await?;
+    tokio::time::sleep(std::time::Duration::from_millis(15)).await;
+    server
+        .post_expect_json(
+            &format!("/api/approvals/{older_dec_id}/decide"),
+            Some(&admin_tok),
+            json!({ "selected_options": ["Option A"] }),
+            StatusCode::OK,
+        )
+        .await?;
+
+    // 1. Omitting `state` returns ALL present states for `alpha`, with `pending` first and
+    //    `older_dec` (most recently decided) ahead of `approved_id` (newer created_at, older decided_at).
+    let all: Vec<Value> = serde_json::from_value(
+        server
+            .get_json(
+                "/api/approvals?project_slug=alpha&limit=50",
+                Some(&admin_tok),
+            )
+            .await?,
+    )?;
+    assert_eq!(all.len(), 5);
+    assert!(all.iter().all(|c| c["project_slug"] == "alpha"));
+    assert_eq!(all[0]["id"], pending_id, "pending card stays first");
+    let states: std::collections::BTreeSet<&str> =
+        all.iter().filter_map(|c| c["state"].as_str()).collect();
+    assert_eq!(
+        states,
+        std::collections::BTreeSet::from([
+            "pending",
+            "approved",
+            "rejected",
+            "decided",
+            "cancelled",
+        ])
+    );
+    let pos = |id: &str| all.iter().position(|c| c["id"] == id).unwrap();
+    assert!(
+        pos(&older_dec_id) < pos(&approved_id),
+        "older decision decided most recently must sort ahead of earlier-decided approval"
+    );
+
+    // 2. Every state filter works cleanly, including `state=denied` alias for `rejected` and
+    //    `state=expired`.
+    for (query_state, expected_id, expected_wire_state) in [
+        ("pending", pending_id.as_str(), "pending"),
+        ("approved", approved_id.as_str(), "approved"),
+        ("decided", older_dec_id.as_str(), "decided"),
+        ("rejected", rejected_id.as_str(), "rejected"),
+        ("denied", rejected_id.as_str(), "rejected"),
+        ("cancelled", cancelled_id.as_str(), "cancelled"),
+    ] {
+        let rows: Vec<Value> = serde_json::from_value(
+            server
+                .get_json(
+                    &format!("/api/approvals?project_slug=alpha&state={query_state}&limit=50"),
+                    Some(&admin_tok),
+                )
+                .await?,
+        )?;
+        assert_eq!(rows.len(), 1, "state={query_state} returned {rows:?}");
+        assert_eq!(rows[0]["id"], expected_id);
+        assert_eq!(rows[0]["state"], expected_wire_state);
+    }
+    let expired_rows: Vec<Value> = serde_json::from_value(
+        server
+            .get_json(
+                "/api/approvals?project_slug=alpha&state=expired&limit=50",
+                Some(&admin_tok),
+            )
+            .await?,
+    )?;
+    assert_eq!(expired_rows.len(), 0);
+
+    // 3. `kind` filter works cleanly (`decision` vs `approval`), and invalid state/kind return 400.
+    let decisions_only: Vec<Value> = serde_json::from_value(
+        server
+            .get_json(
+                "/api/approvals?project_slug=alpha&kind=decision&limit=50",
+                Some(&admin_tok),
+            )
+            .await?,
+    )?;
+    assert_eq!(decisions_only.len(), 3);
+    assert!(decisions_only.iter().all(|c| c["kind"] == "decision"));
+
+    let approvals_only: Vec<Value> = serde_json::from_value(
+        server
+            .get_json(
+                "/api/approvals?project_slug=alpha&kind=approval&limit=50",
+                Some(&admin_tok),
+            )
+            .await?,
+    )?;
+    assert_eq!(approvals_only.len(), 2);
+    assert!(approvals_only.iter().all(|c| c["kind"] == "approval"));
+
+    assert_eq!(
+        server
+            .get(
+                "/api/approvals?project_slug=alpha&state=unknown",
+                Some(&admin_tok),
+            )
+            .await?
+            .status(),
+        StatusCode::BAD_REQUEST
+    );
+    assert_eq!(
+        server
+            .get(
+                "/api/approvals?project_slug=alpha&kind=unknown",
+                Some(&admin_tok),
+            )
+            .await?
+            .status(),
+        StatusCode::BAD_REQUEST
+    );
+
+    // 4. Member RBAC & project isolation remain 100% intact across unscoped and kind-filtered calls.
+    let member = server.store.create_member("Viewer").await?;
+    server
+        .store
+        .set_project_membership(&member.id, "alpha", MemberRole::Viewer)
+        .await?;
+    let member_tok = server
+        .store
+        .create_member_token(
+            &member.id,
+            CreateToken {
+                name: "viewer-alpha".to_string(),
+                agent_id: "viewer-alpha".to_string(),
+                role: AgentRole::Agent,
+                model: None,
+            },
+        )
+        .await?
+        .plaintext;
+
+    let member_all: Vec<Value> = serde_json::from_value(
+        server
+            .get_json("/api/approvals?limit=50", Some(&member_tok))
+            .await?,
+    )?;
+    assert_eq!(member_all.len(), 5);
+    assert!(member_all.iter().all(|c| c["project_slug"] == "alpha"));
+    assert!(!member_all.iter().any(|c| c["id"] == beta_id));
+    let mpos = |id: &str| member_all.iter().position(|c| c["id"] == id).unwrap();
+    assert!(
+        mpos(&older_dec_id) < mpos(&approved_id),
+        "member view must also sort recently decided cards ahead of earlier decisions"
+    );
+
+    let member_decisions: Vec<Value> = serde_json::from_value(
+        server
+            .get_json("/api/approvals?kind=decision&limit=50", Some(&member_tok))
+            .await?,
+    )?;
+    assert_eq!(member_decisions.len(), 3);
+    assert!(
+        member_decisions
+            .iter()
+            .all(|c| c["project_slug"] == "alpha" && c["kind"] == "decision")
+    );
+    assert!(!member_decisions.iter().any(|c| c["id"] == beta_id));
+
+    assert_eq!(
+        server
+            .get(
+                "/api/approvals?project_slug=beta&kind=decision",
+                Some(&member_tok),
+            )
+            .await?
+            .status(),
+        StatusCode::FORBIDDEN,
+        "member without beta role must be forbidden from querying beta directly"
+    );
+
+    Ok(())
+}

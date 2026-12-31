@@ -837,6 +837,14 @@ pub(crate) fn list_approvals(
     conn: &Connection,
     filter: &ApprovalFilter,
 ) -> BridgeResult<Vec<ApprovalRequest>> {
+    list_approvals_with_kind(conn, filter, None)
+}
+
+pub(crate) fn list_approvals_with_kind(
+    conn: &Connection,
+    filter: &ApprovalFilter,
+    kind: Option<ApprovalKind>,
+) -> BridgeResult<Vec<ApprovalRequest>> {
     expire_due_approvals(conn)?;
     let limit = filter.limit.unwrap_or(50).clamp(1, 200);
     let mut sql = format!("SELECT {APPROVAL_COLUMNS} FROM approvals WHERE 1 = 1");
@@ -863,8 +871,14 @@ pub(crate) fn list_approvals(
         sql.push_str(" AND state = ?");
         values.push(Value::Text(state.as_str().to_string()));
     }
+    if let Some(kind) = kind {
+        sql.push_str(" AND kind = ?");
+        values.push(Value::Text(kind.as_str().to_string()));
+    }
     sql.push_str(
-        " ORDER BY CASE WHEN state = 'pending' THEN 0 ELSE 1 END, created_at DESC, id DESC LIMIT ?",
+        " ORDER BY CASE WHEN state = 'pending' THEN 0 ELSE 1 END, \
+         COALESCE(NULLIF(decided_at, ''), NULLIF(updated_at, ''), created_at) DESC, \
+         created_at DESC, id DESC LIMIT ?",
     );
     values.push(Value::Integer(usize_to_i64("limit", limit)?));
 
@@ -1357,33 +1371,33 @@ fn fetch_pending_approval_rows(
         Some(s) => (
             format!(
                 "SELECT {APPROVAL_COLUMNS} FROM approvals
-                 WHERE state = 'pending' AND kind = 'approval' AND project_slug = ?1"
+                 WHERE state = 'pending' AND project_slug = ?1"
             ),
             Some(s.to_string()),
         ),
         None => (
             format!(
                 "SELECT {APPROVAL_COLUMNS} FROM approvals
-                 WHERE state = 'pending' AND kind = 'approval'"
+                 WHERE state = 'pending'"
             ),
             None,
         ),
     };
     let mut stmt = tx
         .prepare(&sql)
-        .map_err(|err| map_sqlite_err("prepare pending merge approvals", &err))?;
+        .map_err(|err| map_sqlite_err("prepare pending PR lifecycle approvals", &err))?;
     let mut out = Vec::new();
     if let Some(ref s) = arg {
         let rows = stmt
             .query_map(params![s], |row| Ok(row_to_approval(row)))
-            .map_err(|err| map_sqlite_err("query pending merge approvals", &err))?;
+            .map_err(|err| map_sqlite_err("query pending PR lifecycle approvals", &err))?;
         for row in rows {
             out.push(row.map_err(|err| map_sqlite_err("read pending approval", &err))??);
         }
     } else {
         let rows = stmt
             .query_map([], |row| Ok(row_to_approval(row)))
-            .map_err(|err| map_sqlite_err("query pending merge approvals", &err))?;
+            .map_err(|err| map_sqlite_err("query pending PR lifecycle approvals", &err))?;
         for row in rows {
             out.push(row.map_err(|err| map_sqlite_err("read pending approval", &err))??);
         }
@@ -1391,9 +1405,9 @@ fn fetch_pending_approval_rows(
     Ok(out)
 }
 
-/// Inspects pending PR-merge approval cards (optionally scoped to `project_slug`) and auto-cancels
-/// any whose target PR is already marked `merged` or `closed` (with no open item remaining for
-/// that PR number).
+/// Inspects pending PR-merge approval cards and qualifying PR-close/merge decision cards
+/// (optionally scoped to `project_slug`) and auto-cancels any whose target PR is already marked
+/// `merged` or `closed` (with no open item remaining for that PR number).
 pub(crate) fn reconcile_stale_merge_approvals(
     conn: &mut Connection,
     project_slug: Option<&str>,
@@ -1407,12 +1421,7 @@ pub(crate) fn reconcile_stale_merge_approvals(
     let pending = fetch_pending_approval_rows(&tx, slug)?;
     let mut cancelled = Vec::new();
     for card in pending {
-        if !bridge_core::is_merge_approval_action_kind(&card.action_kind) {
-            continue;
-        }
-        let Some(pr_number) =
-            bridge_core::extract_merge_approval_pr_number(&card.target, &card.title)
-        else {
+        let Some(pr_number) = bridge_core::reconcilable_pr_number(&card) else {
             continue;
         };
         let statuses: Vec<String> = {
@@ -1445,7 +1454,7 @@ pub(crate) fn reconcile_stale_merge_approvals(
         } else {
             "closed"
         };
-        let note = format!("Auto-closed: PR #{pr_number} is already {terminal}.");
+        let note = format!("Auto-closed: PR #{pr_number} is already {terminal} on GitHub.");
         tx.execute(
             "UPDATE approvals
              SET state = 'cancelled',
@@ -2021,6 +2030,216 @@ mod tests {
         assert_eq!(
             audit.message.mentions,
             vec!["argon-mac", "neon-mac", "opus-mac"]
+        );
+    }
+
+    fn insert_pr_item(conn: &mut Connection, pr_number: u64, status: bridge_core::ItemStatus) {
+        crate::items::create_item(
+            conn,
+            bridge_core::CreateItem {
+                project_slug: "bridge".to_string(),
+                external_id: None,
+                title: format!("PR #{pr_number}"),
+                kind: bridge_core::ItemKind::Pr,
+                status: Some(status),
+                priority: bridge_core::Priority::P2,
+                description: String::new(),
+                author_id: "worker-bot".to_string(),
+                author_model: None,
+                pr_number: Some(pr_number),
+                pr_url: None,
+                branch: None,
+                head_sha: None,
+                checks_status: None,
+                is_draft: false,
+                is_fork: false,
+                parent_id: None,
+                blocked_by: Vec::new(),
+                acceptance_criteria: Vec::new(),
+                external_readonly: false,
+                milestone_id: None,
+                from_github_sync: true,
+                allow_checks_event: false,
+            },
+        )
+        .unwrap();
+    }
+
+    #[test]
+    fn reconcile_cancels_closed_or_merged_pr_decisions_and_preserves_unrelated_ones() {
+        let mut conn = db();
+        insert_pr_item(&mut conn, 108, bridge_core::ItemStatus::Closed);
+        insert_pr_item(&mut conn, 221, bridge_core::ItemStatus::Merged);
+        insert_pr_item(&mut conn, 222, bridge_core::ItemStatus::InReview);
+
+        // 1. PR-close Decision targeting `owner/repo PR #108` -> auto-cancels (closed).
+        let mut close_108 = decision_input(vec![opt("Closed on GitHub"), opt("Keep open")]);
+        close_108.title = "Please close PR #108 on GitHub (replaced by merged #111)".to_string();
+        close_108.target = "org/repo PR #108".to_string();
+        let (close_108_card, _) = create_approval(&mut conn, &close_108).unwrap();
+
+        // 2. PR-close Decision targeting `owner/repo#221` -> auto-cancels (merged).
+        let mut close_221 = decision_input(vec![opt("Closed on GitHub"), opt("Keep open")]);
+        close_221.title = "Close superseded PR #221 on GitHub (landed via PR #227)".to_string();
+        close_221.target = "org/repo#221".to_string();
+        let (close_221_card, _) = create_approval(&mut conn, &close_221).unwrap();
+
+        // 3. PR-close Decision for still-open PR #222 -> stays pending.
+        let mut close_open = decision_input(vec![opt("Closed on GitHub"), opt("Keep open")]);
+        close_open.title = "Close superseded PR #222 on GitHub".to_string();
+        close_open.target = "org/repo#222".to_string();
+        let (close_open_card, _) = create_approval(&mut conn, &close_open).unwrap();
+
+        // 4. Unrelated architecture Decision targeting closed PR #108 -> stays pending!
+        let mut unrelated_pr_decision = decision_input(vec![opt("SQLite"), opt("Postgres")]);
+        unrelated_pr_decision.title =
+            "Architecture decision for PR #108: storage engine".to_string();
+        unrelated_pr_decision.target = "org/repo PR #108".to_string();
+        let (unrelated_pr_card, _) = create_approval(&mut conn, &unrelated_pr_decision).unwrap();
+
+        // 5. Item-targeted Decision with close-PR title -> stays pending!
+        let mut item_targeted = decision_input(vec![opt("Done"), opt("Keep")]);
+        item_targeted.title = "Please close PR #108 on GitHub".to_string();
+        item_targeted.target = "item:abc-123".to_string();
+        let (item_targeted_card, _) = create_approval(&mut conn, &item_targeted).unwrap();
+
+        // 6. Standard `merge_pr` Approval for merged PR #221 -> still auto-cancels!
+        let mut merge_221 = decision_input(Vec::new());
+        merge_221.kind = ApprovalKind::Approval;
+        merge_221.action_kind = "merge_pr".to_string();
+        merge_221.title = "Merge PR #221".to_string();
+        merge_221.target = "org/repo#221".to_string();
+        let (merge_221_card, _) = create_approval(&mut conn, &merge_221).unwrap();
+
+        let cancelled = reconcile_stale_merge_approvals(&mut conn, Some("bridge")).unwrap();
+        let cancelled_ids: std::collections::BTreeSet<&str> =
+            cancelled.iter().map(|c| c.id.as_str()).collect();
+        assert_eq!(cancelled.len(), 3);
+        assert!(cancelled_ids.contains(close_108_card.id.as_str()));
+        assert!(cancelled_ids.contains(close_221_card.id.as_str()));
+        assert!(cancelled_ids.contains(merge_221_card.id.as_str()));
+
+        let after_108 = get_approval(&conn, &close_108_card.id).unwrap().unwrap();
+        assert_eq!(after_108.state, ApprovalState::Cancelled);
+        assert_eq!(after_108.decided_by.as_deref(), Some("bridge"));
+        assert_eq!(
+            after_108.decision_note.as_deref(),
+            Some("Auto-closed: PR #108 is already closed on GitHub.")
+        );
+
+        let after_221 = get_approval(&conn, &close_221_card.id).unwrap().unwrap();
+        assert_eq!(after_221.state, ApprovalState::Cancelled);
+        assert_eq!(
+            after_221.decision_note.as_deref(),
+            Some("Auto-closed: PR #221 is already merged on GitHub.")
+        );
+
+        for kept_id in [
+            &close_open_card.id,
+            &unrelated_pr_card.id,
+            &item_targeted_card.id,
+        ] {
+            let kept = get_approval(&conn, kept_id).unwrap().unwrap();
+            assert_eq!(
+                kept.state,
+                ApprovalState::Pending,
+                "card {kept_id} ({}) must remain pending",
+                kept.title
+            );
+        }
+    }
+
+    #[test]
+    fn list_approvals_orders_recent_activity_first_and_filters_by_kind() {
+        let mut conn = db();
+        let make_approval = |target: &str, title: &str| {
+            let mut input = decision_input(Vec::new());
+            input.kind = ApprovalKind::Approval;
+            input.action_kind = "deploy".to_string();
+            input.target = target.to_string();
+            input.title = title.to_string();
+            input
+        };
+        let bridge_filter = |state| ApprovalFilter {
+            project_slug: Some("bridge".to_string()),
+            channel: None,
+            state,
+            limit: Some(50),
+        };
+
+        // Older decision decided MOST recently, newer approval decided earlier, expired approval,
+        // and a pending decision card.
+        let (older_dec, _) =
+            create_approval(&mut conn, &decision_input(vec![opt("A"), opt("B")])).unwrap();
+        let (newer_apr, _) =
+            create_approval(&mut conn, &make_approval("hub", "Deploy hub")).unwrap();
+        let (pending_dec, _) =
+            create_approval(&mut conn, &decision_input(vec![opt("X"), opt("Y")])).unwrap();
+        let (expired_apr, _) =
+            create_approval(&mut conn, &make_approval("hub:dev", "Expired deploy")).unwrap();
+
+        decide(&mut conn, &newer_apr.id, &["Approve"], None).unwrap();
+        decide(&mut conn, &older_dec.id, &["A"], None).unwrap();
+
+        // Pin deterministic timestamps so `older_dec` has an older `created_at` but a newer
+        // `decided_at`, and `expired_apr` has a mid-timeline `updated_at` with `decided_at = NULL`.
+        for (sql, id) in [
+            (
+                "UPDATE approvals SET created_at = '2026-01-01T00:00:00.000Z', decided_at = '2026-01-03T12:00:00.000Z', updated_at = '2026-01-03T12:00:00.000Z' WHERE id = ?1",
+                &older_dec.id,
+            ),
+            (
+                "UPDATE approvals SET created_at = '2026-01-02T00:00:00.000Z', decided_at = '2026-01-02T01:00:00.000Z', updated_at = '2026-01-02T01:00:00.000Z' WHERE id = ?1",
+                &newer_apr.id,
+            ),
+            (
+                "UPDATE approvals SET created_at = '2026-01-01T06:00:00.000Z', updated_at = '2026-01-01T06:00:00.000Z' WHERE id = ?1",
+                &pending_dec.id,
+            ),
+            (
+                "UPDATE approvals SET state = 'expired', created_at = '2026-01-01T00:00:00.000Z', decided_at = NULL, updated_at = '2026-01-02T12:00:00.000Z' WHERE id = ?1",
+                &expired_apr.id,
+            ),
+        ] {
+            conn.execute(sql, params![id]).unwrap();
+        }
+
+        let all = list_approvals(&conn, &bridge_filter(None)).unwrap();
+        let ids: Vec<&str> = all.iter().map(|c| c.id.as_str()).collect();
+        assert_eq!(
+            ids,
+            vec![
+                pending_dec.id.as_str(),
+                older_dec.id.as_str(),
+                expired_apr.id.as_str(),
+                newer_apr.id.as_str(),
+            ],
+            "pending card stays first, then resolved cards sort newest activity first"
+        );
+
+        let expired_only =
+            list_approvals(&conn, &bridge_filter(Some(ApprovalState::Expired))).unwrap();
+        assert_eq!(expired_only.len(), 1);
+        assert_eq!(expired_only[0].id, expired_apr.id);
+
+        let decisions_only =
+            list_approvals_with_kind(&conn, &bridge_filter(None), Some(ApprovalKind::Decision))
+                .unwrap();
+        assert_eq!(decisions_only.len(), 2);
+        assert!(
+            decisions_only
+                .iter()
+                .all(|c| c.kind == ApprovalKind::Decision)
+        );
+
+        let approvals_only =
+            list_approvals_with_kind(&conn, &bridge_filter(None), Some(ApprovalKind::Approval))
+                .unwrap();
+        assert_eq!(approvals_only.len(), 2);
+        assert!(
+            approvals_only
+                .iter()
+                .all(|c| c.kind == ApprovalKind::Approval)
         );
     }
 }

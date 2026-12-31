@@ -2295,6 +2295,19 @@ pub trait BridgeStore: Send + Sync {
         Ok(Vec::new())
     }
 
+    /// Lists [`ApprovalRequest`] records matching `filter` and an optional [`ApprovalKind`].
+    async fn list_approvals_with_kind(
+        &self,
+        filter: ApprovalFilter,
+        kind: Option<ApprovalKind>,
+    ) -> BridgeResult<Vec<ApprovalRequest>> {
+        let mut cards = self.list_approvals(filter).await?;
+        if let Some(kind) = kind {
+            cards.retain(|card| card.kind == kind);
+        }
+        Ok(cards)
+    }
+
     /// Returns the exact count of unexpired `pending` approvals across all projects.
     async fn count_pending_approvals(&self) -> BridgeResult<usize> {
         Ok(0)
@@ -2346,8 +2359,9 @@ pub trait BridgeStore: Send + Sync {
         Ok(None)
     }
 
-    /// Cancels any pending PR-merge approval cards whose target PR is already marked `merged` or
-    /// `closed` in Bridge's work-item table, returning the updated cards.
+    /// Cancels any pending PR-merge approval cards or PR-close/merge decision cards whose target
+    /// PR is already marked `merged` or `closed` in Bridge's work-item table, returning the
+    /// updated cards.
     async fn reconcile_stale_merge_approvals(
         &self,
         project_slug: Option<&str>,

@@ -742,9 +742,9 @@ async fn run_github_sync_once(
     synced_projects
 }
 
-/// Reconciles pending `merge_pr` approval cards for `project_slug`: first against Bridge's
-/// synced work items, then live-checking up to 10 remaining PR numbers against GitHub so cards
-/// for externally merged/closed PRs never linger in Needs You.
+/// Reconciles pending `merge_pr` approval cards and qualifying PR-close/merge decision cards for
+/// `project_slug`: first against Bridge's synced work items, then live-checking up to 10 remaining
+/// PR numbers against GitHub so cards for externally merged/closed PRs never linger in Needs You.
 async fn reconcile_project_merge_approvals(
     store: &dyn BridgeStore,
     bridge: &GitHubBridge,
@@ -759,7 +759,7 @@ async fn reconcile_project_merge_approvals(
             info!(
                 project = project_slug,
                 cancelled = cancelled.len(),
-                "auto-closed stale pending merge approval cards after GitHub sync"
+                "auto-closed stale pending PR lifecycle cards after GitHub sync"
             );
         }
         Ok(_) => {}
@@ -767,7 +767,7 @@ async fn reconcile_project_merge_approvals(
             warn!(
                 project = project_slug,
                 error = %err,
-                "failed to reconcile stale merge approvals from store"
+                "failed to reconcile stale PR lifecycle cards from store"
             );
         }
     }
@@ -776,7 +776,7 @@ async fn reconcile_project_merge_approvals(
         .list_approvals(bridge_core::ApprovalFilter {
             project_slug: Some(project_slug.to_string()),
             state: Some(bridge_core::ApprovalState::Pending),
-            limit: Some(50),
+            limit: Some(200),
             ..Default::default()
         })
         .await
@@ -787,14 +787,7 @@ async fn reconcile_project_merge_approvals(
     let mut probed_prs: std::collections::BTreeMap<u64, Option<&'static str>> =
         std::collections::BTreeMap::new();
     for card in pending {
-        if card.kind != bridge_core::ApprovalKind::Approval
-            || !bridge_core::is_merge_approval_action_kind(&card.action_kind)
-        {
-            continue;
-        }
-        let Some(pr_number) =
-            bridge_core::extract_merge_approval_pr_number(&card.target, &card.title)
-        else {
+        let Some(pr_number) = bridge_core::reconcilable_pr_number(&card) else {
             continue;
         };
         let terminal = if let Some(cached) = probed_prs.get(&pr_number) {
@@ -817,9 +810,10 @@ async fn reconcile_project_merge_approvals(
                 info!(
                     project = project_slug,
                     approval_id = %card.id,
+                    kind = %card.kind,
                     pr = pr_number,
                     status = status_word,
-                    "auto-closed stale merge approval card via live GitHub state"
+                    "auto-closed stale PR lifecycle card via live GitHub state"
                 );
             }
         }
@@ -1521,5 +1515,185 @@ batch_size = 8
         assert_eq!(overlaid.model, "nomic-embed-text");
         assert_eq!(overlaid.batch_size, 24);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    struct FakeGhPrStateRunner;
+
+    #[async_trait::async_trait]
+    impl bridge_connectors::github::CommandRunner for FakeGhPrStateRunner {
+        async fn run(
+            &self,
+            _program: &str,
+            args: &[String],
+            _stdin: Option<&str>,
+        ) -> bridge_core::BridgeResult<bridge_connectors::github::CommandOutput> {
+            let pr_num = args.get(2).map_or("", String::as_str);
+            let stdout = match pr_num {
+                "108" => {
+                    r#"{"number":108,"state":"CLOSED","mergedAt":null,"headRefOid":"aaa111","isDraft":false,"headRefName":"feat/old","body":"","statusCheckRollup":[]}"#
+                }
+                "221" => {
+                    r#"{"number":221,"state":"MERGED","mergedAt":"2026-01-01T00:00:00Z","headRefOid":"bbb222","isDraft":false,"headRefName":"feat/dup","body":"","statusCheckRollup":[]}"#
+                }
+                "222" => {
+                    r#"{"number":222,"state":"OPEN","mergedAt":null,"headRefOid":"ccc333","isDraft":false,"headRefName":"feat/live","body":"","statusCheckRollup":[]}"#
+                }
+                _ => {
+                    return Ok(bridge_connectors::github::CommandOutput {
+                        status_code: 1,
+                        stdout: String::new(),
+                        stderr: "not found".to_string(),
+                    });
+                }
+            };
+            Ok(bridge_connectors::github::CommandOutput {
+                status_code: 0,
+                stdout: stdout.to_string(),
+                stderr: String::new(),
+            })
+        }
+    }
+
+    fn test_pr_lifecycle_card(
+        kind: bridge_core::ApprovalKind,
+        action_kind: &str,
+        title: &str,
+        target: &str,
+    ) -> bridge_core::CreateApproval {
+        bridge_core::CreateApproval {
+            project_slug: "demo".to_string(),
+            channel: "reviews".to_string(),
+            requester_id: "worker-bot".to_string(),
+            requester_role: Some(bridge_core::AgentRole::Agent),
+            kind,
+            action_kind: action_kind.to_string(),
+            title: title.to_string(),
+            target: target.to_string(),
+            multi_select: false,
+            min_selections: None,
+            max_selections: None,
+            allow_other: false,
+            details: String::new(),
+            options: if kind == bridge_core::ApprovalKind::Decision {
+                vec![
+                    bridge_core::ApprovalOptionInput::Label("Close on GitHub".to_string()),
+                    bridge_core::ApprovalOptionInput::Label("Keep open".to_string()),
+                ]
+            } else {
+                Vec::new()
+            },
+            ttl_secs: None,
+            post_message: false,
+            source: bridge_core::MessageSource::Mcp,
+            session_run_id: None,
+        }
+    }
+
+    #[tokio::test]
+    async fn reconcile_project_merge_approvals_live_closes_pr_decisions_and_keeps_unrelated_ones() {
+        use std::sync::Arc;
+
+        use bridge_core::{ApprovalKind, ApprovalState, BridgeStore, UpsertProject};
+        use bridge_store::SqliteStore;
+
+        let store = Arc::new(SqliteStore::open_in_memory().unwrap());
+        store
+            .upsert_project(UpsertProject {
+                slug: "demo".to_string(),
+                name: "Demo".to_string(),
+                repo: Some("org/repo".to_string()),
+                default_branch: Some("main".to_string()),
+                goal: None,
+                codepaths: None,
+                conventions: None,
+                discord_channel_id: None,
+                discord_webhook_url: None,
+            })
+            .await
+            .unwrap();
+
+        // None of these PRs exist in `work_items`, so reconciliation MUST happen via live GitHub probe.
+        let closed_decision = store
+            .create_approval(test_pr_lifecycle_card(
+                ApprovalKind::Decision,
+                "decision",
+                "Please close PR #108 on GitHub (replaced by merged #111)",
+                "org/repo PR #108",
+            ))
+            .await
+            .unwrap();
+        let merged_decision = store
+            .create_approval(test_pr_lifecycle_card(
+                ApprovalKind::Decision,
+                "decision",
+                "Close superseded PR #221 on GitHub (landed via PR #227)",
+                "org/repo#221",
+            ))
+            .await
+            .unwrap();
+        let open_decision = store
+            .create_approval(test_pr_lifecycle_card(
+                ApprovalKind::Decision,
+                "decision",
+                "Close superseded PR #222 on GitHub",
+                "org/repo#222",
+            ))
+            .await
+            .unwrap();
+        let unrelated_decision = store
+            .create_approval(test_pr_lifecycle_card(
+                ApprovalKind::Decision,
+                "decision",
+                "Architecture decision for PR #108: keep old format?",
+                "org/repo PR #108",
+            ))
+            .await
+            .unwrap();
+        let merged_approval = store
+            .create_approval(test_pr_lifecycle_card(
+                ApprovalKind::Approval,
+                "merge_pr",
+                "Merge PR #221",
+                "org/repo#221",
+            ))
+            .await
+            .unwrap();
+
+        let bridge = GitHubBridge::new(
+            Arc::clone(&store) as Arc<dyn BridgeStore>,
+            Arc::new(FakeGhPrStateRunner),
+        );
+        super::reconcile_project_merge_approvals(store.as_ref(), &bridge, "demo", "org/repo").await;
+
+        let check = |id: String| {
+            let store = Arc::clone(&store);
+            async move { store.get_approval(&id).await.unwrap().unwrap() }
+        };
+        let after_closed = check(closed_decision.id).await;
+        assert_eq!(after_closed.state, ApprovalState::Cancelled);
+        assert_eq!(
+            after_closed.decision_note.as_deref(),
+            Some("Auto-closed: PR #108 is already closed on GitHub.")
+        );
+
+        let after_merged = check(merged_decision.id).await;
+        assert_eq!(after_merged.state, ApprovalState::Cancelled);
+        assert_eq!(
+            after_merged.decision_note.as_deref(),
+            Some("Auto-closed: PR #221 is already merged on GitHub.")
+        );
+
+        let after_merge_approval = check(merged_approval.id).await;
+        assert_eq!(after_merge_approval.state, ApprovalState::Cancelled);
+        assert_eq!(
+            after_merge_approval.decision_note.as_deref(),
+            Some("Auto-closed: PR #221 is already merged on GitHub.")
+        );
+
+        assert_eq!(check(open_decision.id).await.state, ApprovalState::Pending);
+        assert_eq!(
+            check(unrelated_decision.id).await.state,
+            ApprovalState::Pending
+        );
     }
 }

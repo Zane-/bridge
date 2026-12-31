@@ -342,7 +342,10 @@ async fn fire_checks_passed_rules(
                             .await
                             .unwrap_or(false)))
             }
-            AutopilotAction::RunVerify | AutopilotAction::HealthCheck => false,
+            AutopilotAction::RunVerify
+            | AutopilotAction::HealthCheck
+            | AutopilotAction::CleanupWorktrees
+            | AutopilotAction::CleanupCaches => false,
         };
         if rule_handled {
             handled = true;

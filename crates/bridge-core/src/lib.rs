@@ -3,6 +3,7 @@
 pub mod access;
 pub mod auth;
 pub mod autopilot;
+pub mod autopilot_recipes;
 pub mod build_lease;
 pub mod checks;
 pub mod config;
@@ -49,6 +50,11 @@ pub use autopilot::{
     MIN_SCHEDULE_INTERVAL_MINS, RecordAutopilotRun, UpdateAutopilotRule, ValidatedAutopilotSpec,
     all_required_suites_passed_for_sha, classify_checks_status, render_autopilot_prompt,
     validate_autopilot_spec,
+};
+pub use autopilot_recipes::{
+    AutopilotRecipe, AutopilotRecipeCatalog, AutopilotRecipeCategory, AutopilotRecipeSpec,
+    OnboardAutopilotsRequest, OnboardAutopilotsResponse, parse_cache_cleanup_toolchain_filter,
+    recommended_autopilot_recipes,
 };
 pub use build_lease::{
     AcquireBuildLeaseRequest, AcquireBuildLeaseResponse, ActiveBuildLease,

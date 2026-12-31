@@ -27,6 +27,7 @@ use crate::autopilot_checks::{execute_auto_merge, on_pr_checks_changed, on_revie
 use crate::autopilot_health::{
     execute_health_check, resolve_item_author_handle, resolve_opposite_reviewer_from_agents,
 };
+use crate::autopilot_maintenance::{execute_cleanup_caches, execute_cleanup_worktrees};
 use crate::state::AppState;
 
 const SCHEDULE_TICK_INTERVAL: Duration = Duration::from_secs(30);
@@ -459,6 +460,13 @@ pub(crate) async fn evaluate_and_fire(
             execute_health_check(state, rule, &ctx.project_slug, &ctx.trigger_ref, manual).await
         }
         AutopilotAction::AutoMerge => execute_auto_merge(state, ctx).await,
+        AutopilotAction::CleanupWorktrees => {
+            execute_cleanup_worktrees(state, rule, &ctx.project_slug, &ctx.trigger_ref, manual)
+                .await
+        }
+        AutopilotAction::CleanupCaches => {
+            execute_cleanup_caches(state, rule, &ctx.project_slug, &ctx.trigger_ref, manual).await
+        }
     };
 
     if !manual && outcome != AutopilotRunOutcome::Fired && outcome != AutopilotRunOutcome::Error {

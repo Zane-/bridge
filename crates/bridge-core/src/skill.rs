@@ -816,4 +816,23 @@ Check stale PRs and open approvals.
         assert_eq!(zero.dropped_count, 3);
         assert_eq!(zero.prompt_section, "");
     }
+
+    #[test]
+    fn repo_create_autopilot_skill_parses_within_prompt_budget() {
+        let raw = include_str!("../../../.bridge/skills/create-autopilot/SKILL.md");
+        let parsed = parse_skill_markdown(raw, Some(".bridge/skills/create-autopilot/SKILL.md"))
+            .expect("create-autopilot SKILL.md should parse cleanly");
+        assert_eq!(parsed.name, "create-autopilot");
+        assert!(parsed.enabled);
+        assert_eq!(
+            parsed.modes,
+            vec![SkillMode::Build, SkillMode::Review, SkillMode::Plan]
+        );
+        assert!(
+            parsed.body.chars().count() <= DEFAULT_SKILLS_PROMPT_CHAR_BUDGET,
+            "skill body ({} chars) should fit inside default prompt budget ({})",
+            parsed.body.chars().count(),
+            DEFAULT_SKILLS_PROMPT_CHAR_BUDGET
+        );
+    }
 }

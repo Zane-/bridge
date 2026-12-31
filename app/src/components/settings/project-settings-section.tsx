@@ -4,6 +4,11 @@ import { Pressable, Text, View } from 'react-native';
 import { AutopilotsView } from '@/components/autopilots-view';
 import { Icon } from '@/components/icon';
 import { ProjectIcon } from '@/components/project-icon';
+import {
+  DEFAULT_PROJECT_DETAIL_TAB,
+  resolveDetailTabForProject,
+  type ProjectDetailTabKey,
+} from '@/lib/project-detail-tabs';
 import { useBridgeStore } from '@/state/bridge-store';
 import { MIN_TOUCH_TARGET, radius, spacing, typography, useAppTheme } from '@/theme';
 import type { Project, ProjectDispatchSettings } from '@/types/bridge';
@@ -76,6 +81,18 @@ export function ProjectSettingsSection({
   const { colors } = useAppTheme();
   const { projects, activeProjectSlug, projectDispatchSettings } = useBridgeStore();
   const [subView, setSubView] = useState<ProjectsSubView>({ kind: 'list' });
+  const [detailTabState, setDetailTabState] = useState<{
+    slug: string | null;
+    tab: ProjectDetailTabKey;
+  }>({ slug: null, tab: DEFAULT_PROJECT_DETAIL_TAB });
+
+  const openProjectDetail = (slug: string) => {
+    setDetailTabState((prev) => ({
+      slug,
+      tab: resolveDetailTabForProject(prev.slug, slug, prev.tab),
+    }));
+    setSubView({ kind: 'detail', slug });
+  };
 
   const settingsBySlug = useMemo(() => {
     const map = new Map<string, ProjectDispatchSettings>();
@@ -97,7 +114,7 @@ export function ProjectSettingsSection({
     return (
       <ProjectCreateForm
         onBack={() => setSubView({ kind: 'list' })}
-        onCreated={(created) => setSubView({ kind: 'detail', slug: created.slug })}
+        onCreated={(created) => openProjectDetail(created.slug)}
       />
     );
   }
@@ -208,6 +225,12 @@ export function ProjectSettingsSection({
         <ProjectDetailView
           project={selectedProject}
           settings={settingsBySlug.get(selectedProject.slug.toLowerCase())}
+          activeTab={resolveDetailTabForProject(
+            detailTabState.slug,
+            selectedProject.slug,
+            detailTabState.tab,
+          )}
+          onSelectTab={(tab) => setDetailTabState({ slug: selectedProject.slug, tab })}
           onBack={() => setSubView({ kind: 'list' })}
           onOpenAutopilots={() =>
             setSubView({ kind: 'autopilots', slug: selectedProject.slug })
@@ -305,7 +328,7 @@ export function ProjectSettingsSection({
                 subtitle={buildProjectSubtitle(project, settings)}
                 badge={badge}
                 showChevron
-                onPress={() => setSubView({ kind: 'detail', slug: project.slug })}
+                onPress={() => openProjectDetail(project.slug)}
                 accessibilityLabel={`Open settings for ${project.name}`}
               />
             );

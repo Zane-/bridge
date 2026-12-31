@@ -23,7 +23,9 @@ use bridge_mcp::{VerifyRequest, start_verifications};
 use tokio::sync::{broadcast, watch};
 use tracing::{debug, warn};
 
-use crate::autopilot_checks::{execute_auto_merge, on_pr_checks_changed, on_review_approved};
+use crate::autopilot_checks::{
+    execute_auto_merge, on_pr_checks_changed, on_review_approved, pr_already_merged_open_for_acs,
+};
 use crate::autopilot_health::{
     execute_health_check, resolve_item_author_handle, resolve_opposite_reviewer_from_agents,
 };
@@ -263,6 +265,13 @@ async fn on_review_changes_requested(state: &AppState, review: ReviewRecord) {
     };
     // Nothing is left to push once the work is merged or closed.
     if matches!(item.status, ItemStatus::Merged | ItemStatus::Closed) {
+        return;
+    }
+    // Also skip when the item's attached PR already merged and the task is only kept open
+    // for remaining unchecked acceptance criteria (`ac-open-on-merge:<id>:pr:<num>`).
+    if let Some(pr_number) = item.pr_number.filter(|&n| n > 0)
+        && pr_already_merged_open_for_acs(state.store.as_ref(), &item.id, pr_number).await
+    {
         return;
     }
     let rules = load_enabled_rules(
@@ -2604,5 +2613,213 @@ mod tests {
                 .any(|m| m.body.contains("[Ready to Merge] PR #206")),
             "expected Ready to Merge on approve-then-green even with opposite_reviewer rule: {msgs_f:?}"
         );
+    }
+
+    #[tokio::test]
+    async fn ac_open_on_merge_suppresses_checks_and_review_wakeups_until_new_pr() {
+        let state = test_state().await;
+        let sha_old = "8".repeat(40);
+        let sha_new = "9".repeat(40);
+        let task = create_test_pr(&state, 301, "Merged PR with open ACs", sha_old.clone()).await;
+
+        state
+            .store
+            .post_message(PostMessage {
+                project_slug: "bridge".to_string(),
+                channel: format!("item:{}", task.id),
+                author_id: SYSTEM_AUTHOR_ID.to_string(),
+                author_display: Some("Bridge".to_string()),
+                author_role: Some(AgentRole::Agent),
+                body: "[Open ACs Remaining] PR #301 merged.".to_string(),
+                mentions: vec![],
+                source: MessageSource::System,
+                external_ref: Some(bridge_core::ac_open_on_merge_pr_external_ref(&task.id, 301)),
+            })
+            .await
+            .unwrap();
+
+        state
+            .store
+            .update_item(
+                &task.id,
+                UpdateItem {
+                    checks_status: Some("passing".to_string()),
+                    ..UpdateItem::default()
+                },
+            )
+            .await
+            .unwrap();
+        let rev = submit_opus_approval(&state, &task.id, &sha_old).await;
+        handle_hub_event(
+            &state,
+            HubEvent::PrChecksChanged {
+                project_slug: "bridge".to_string(),
+                item_id: task.id.clone(),
+                pr_number: 301,
+                head_sha: sha_old,
+                previous_status: None,
+                new_status: "passing".to_string(),
+            },
+        )
+        .await;
+        handle_hub_event(&state, HubEvent::ReviewSubmitted(rev)).await;
+
+        let msgs_before = state
+            .store
+            .read_messages(ReadMessagesFilter {
+                project_slug: Some("bridge".to_string()),
+                channel: Some(format!("item:{}", task.id)),
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        assert_eq!(
+            msgs_before.len(),
+            1,
+            "only ac-open-on-merge marker expected"
+        );
+
+        // Attaching a newer follow-up PR #302 on the same task resumes green-CI review wakeups.
+        state
+            .store
+            .update_item(
+                &task.id,
+                UpdateItem {
+                    pr_number: Some(302),
+                    head_sha: Some(sha_new.clone()),
+                    checks_status: Some("passing".to_string()),
+                    ..UpdateItem::default()
+                },
+            )
+            .await
+            .unwrap();
+        handle_hub_event(
+            &state,
+            HubEvent::PrChecksChanged {
+                project_slug: "bridge".to_string(),
+                item_id: task.id.clone(),
+                pr_number: 302,
+                head_sha: sha_new,
+                previous_status: None,
+                new_status: "passing".to_string(),
+            },
+        )
+        .await;
+        let msgs_after = state
+            .store
+            .read_messages(ReadMessagesFilter {
+                project_slug: Some("bridge".to_string()),
+                channel: Some(format!("item:{}", task.id)),
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        assert_eq!(msgs_after.len(), 2);
+        assert!(msgs_after[1].body.contains("[Review Requested] PR #302"));
+    }
+
+    async fn submit_opus_changes_requested(
+        state: &AppState,
+        item_id: &str,
+        sha: &str,
+        summary: &str,
+    ) -> ReviewRecord {
+        state
+            .store
+            .submit_review(SubmitReview {
+                item_id: item_id.to_string(),
+                reviewer_id: "opus-mac".to_string(),
+                reviewer_model: Some("claude-opus-4-6".to_string()),
+                head_sha: sha.to_string(),
+                verdict: ReviewVerdict::ChangesRequested,
+                summary: summary.to_string(),
+                findings: vec![],
+                github_comment_url: None,
+                from_github_sync: false,
+            })
+            .await
+            .unwrap()
+    }
+
+    #[tokio::test]
+    async fn ac_open_on_merge_suppresses_changes_requested_rule_until_new_pr() {
+        let state = test_state().await;
+        let sha_old = "a".repeat(40);
+        let sha_new = "b".repeat(40);
+        state
+            .store
+            .create_autopilot_rule(CreateAutopilotRule {
+                project_slug: "bridge".to_string(),
+                name: "Wake author on changes requested".to_string(),
+                description: String::new(),
+                enabled: true,
+                trigger: AutopilotTrigger::ChangesRequested,
+                schedule_interval_mins: None,
+                action: AutopilotAction::PostWakeup,
+                target_agent: Some("item_author".to_string()),
+                channel: Some("item".to_string()),
+                prompt_template: "Address review on PR {pr}.".to_string(),
+                cooldown_secs: Some(60),
+                created_by: "owner".to_string(),
+            })
+            .await
+            .unwrap();
+
+        let task = create_test_pr(&state, 303, "Merged PR with open ACs", sha_old.clone()).await;
+        state
+            .store
+            .post_message(PostMessage {
+                project_slug: "bridge".to_string(),
+                channel: format!("item:{}", task.id),
+                author_id: SYSTEM_AUTHOR_ID.to_string(),
+                author_display: Some("Bridge".to_string()),
+                author_role: Some(AgentRole::Agent),
+                body: "[Open ACs Remaining] PR #303 merged.".to_string(),
+                mentions: vec![],
+                source: MessageSource::System,
+                external_ref: Some(bridge_core::ac_open_on_merge_pr_external_ref(&task.id, 303)),
+            })
+            .await
+            .unwrap();
+
+        let rev_old =
+            submit_opus_changes_requested(&state, &task.id, &sha_old, "Late review on merged PR")
+                .await;
+        handle_hub_event(&state, HubEvent::ReviewSubmitted(rev_old)).await;
+        let filter = ReadMessagesFilter {
+            project_slug: Some("bridge".to_string()),
+            channel: Some(format!("item:{}", task.id)),
+            ..Default::default()
+        };
+        assert_eq!(
+            state
+                .store
+                .read_messages(filter.clone())
+                .await
+                .unwrap()
+                .len(),
+            1,
+            "merged PR must not fire ChangesRequested"
+        );
+
+        // Attaching follow-up PR #304 resumes ChangesRequested wakeup rules.
+        state
+            .store
+            .update_item(
+                &task.id,
+                UpdateItem {
+                    pr_number: Some(304),
+                    head_sha: Some(sha_new.clone()),
+                    ..UpdateItem::default()
+                },
+            )
+            .await
+            .unwrap();
+        let rev_new =
+            submit_opus_changes_requested(&state, &task.id, &sha_new, "Fix follow-up PR").await;
+        handle_hub_event(&state, HubEvent::ReviewSubmitted(rev_new)).await;
+        let msgs_after = state.store.read_messages(filter).await.unwrap();
+        assert_eq!(msgs_after.len(), 2);
+        assert!(msgs_after[1].body.contains("Address review on PR #304"));
     }
 }

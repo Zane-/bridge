@@ -50,6 +50,20 @@ pub const AUTOCLOSE_EXTERNAL_REF_PREFIX: &str = "autoclose:";
 /// while a task still has unchecked acceptance criteria.
 pub const AC_OPEN_ON_MERGE_EXTERNAL_REF_PREFIX: &str = "ac-open-on-merge:";
 
+/// Canonical `messages.external_ref` written by GitHub sync when `pr_number` merges while `item_id`
+/// remains open due to unchecked acceptance criteria.
+#[must_use]
+pub fn ac_open_on_merge_pr_external_ref(item_id: &str, pr_number: u64) -> String {
+    format!("{AC_OPEN_ON_MERGE_EXTERNAL_REF_PREFIX}{item_id}:pr:{pr_number}")
+}
+
+/// Canonical `messages.external_ref` written when all linked children of `item_id` resolve while
+/// `item_id` remains open due to unchecked acceptance criteria.
+#[must_use]
+pub fn ac_open_on_merge_children_external_ref(item_id: &str) -> String {
+    format!("{AC_OPEN_ON_MERGE_EXTERNAL_REF_PREFIX}{item_id}:children")
+}
+
 /// Prefix for daily report announcements: `daily-report:<project_slug>:<date>`. Only the hub may
 /// post it, so nobody can take a day's ref and block that report.
 pub const DAILY_REPORT_EXTERNAL_REF_PREFIX: &str = "daily-report:";
@@ -3742,14 +3756,19 @@ pub trait BridgeStore: Send + Sync {
     }
 
     /// Records that a voice worker's events stream is open, until the returned guard is dropped.
-    /// Running calls show the worker as down while there is none.
-    fn connect_voice_worker(&self) -> Box<dyn std::any::Any + Send + Sync> {
+    /// Running calls show the worker as down while there is none. `engine` is what the worker
+    /// says it runs.
+    fn connect_voice_worker(
+        &self,
+        engine: Option<crate::SpeechEngine>,
+    ) -> Box<dyn std::any::Any + Send + Sync> {
+        let _ = engine;
         Box::new(())
     }
 
-    /// Whether a voice worker's events stream is open.
-    fn voice_worker_connected(&self) -> bool {
-        false
+    /// What the voice worker says of speech, or `None` while no events stream is open.
+    fn voice_speech_status(&self) -> Option<crate::SpeechStatus> {
+        None
     }
 
     /// Takes the voice worker's report on its speech vendors in a running call, and broadcasts

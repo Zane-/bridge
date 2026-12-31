@@ -884,6 +884,66 @@ async fn a_call_shows_a_missing_worker_and_vendor_outages() -> Result<()> {
 }
 
 #[tokio::test]
+async fn the_setup_says_what_speech_the_worker_runs_and_what_is_down() -> Result<()> {
+    let hub = hub().await?;
+    let id = start(&hub).await?;
+    let speech = async || -> Result<Value> {
+        let (status, setup) = send(
+            &hub.server,
+            Method::GET,
+            "/api/voice/setup",
+            Some(&hub.person),
+            None,
+        )
+        .await?;
+        ensure!(status == StatusCode::OK, "{status}: {setup}");
+        Ok(setup["speech"].clone())
+    };
+    assert_eq!(speech().await?, Value::Null);
+
+    let local = listen(&hub, "/api/voice/worker/events?speech=local", WORKER).await?;
+    let fine = json!({ "engine": "local", "stt": "ok", "tts": "ok" });
+    assert_eq!(speech().await?, fine);
+
+    let path = format!("/api/voice/worker/calls/{id}/status");
+    let (status, body) = post(&hub, &path, WORKER, json!({ "stt": "ok", "tts": "down" })).await?;
+    assert_eq!(status, StatusCode::NO_CONTENT, "{body}");
+    let mute = json!({ "engine": "local", "stt": "ok", "tts": "down" });
+    assert_eq!(speech().await?, mute);
+
+    // An ended call's outage is no longer reported.
+    let (status, _) = post(
+        &hub,
+        &format!("/api/calls/{id}/end"),
+        &hub.person,
+        json!({}),
+    )
+    .await?;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(speech().await?, fine);
+
+    // One stand-in among the workers is enough to say so.
+    let _stand_in = listen(&hub, "/api/voice/worker/events?speech=stand_ins", WORKER).await?;
+    assert_eq!(speech().await?["engine"], "stand_ins");
+
+    // A worker that does not say is taken, and leaves the engines unknown.
+    let hub_of_old = self::hub().await?;
+    let _old = listen(&hub_of_old, "/api/voice/worker/events?speech=other", WORKER).await?;
+    let (_, setup) = send(
+        &hub_of_old.server,
+        Method::GET,
+        "/api/voice/setup",
+        Some(&hub_of_old.person),
+        None,
+    )
+    .await?;
+    assert_eq!(setup["speech"]["engine"], Value::Null, "{setup}");
+    assert_eq!(setup["worker_connected"], true);
+    drop(local);
+    Ok(())
+}
+
+#[tokio::test]
 async fn the_worker_secret_opens_the_worker_routes_and_nothing_else() -> Result<()> {
     let hub = hub().await?;
     let id = start(&hub).await?;

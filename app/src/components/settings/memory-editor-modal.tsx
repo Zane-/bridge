@@ -1,5 +1,5 @@
 import * as Haptics from 'expo-haptics';
-import React, { useEffect, useMemo, useState } from 'react';
+import React, { useEffect, useMemo, useRef, useState } from 'react';
 import {
   KeyboardAvoidingView,
   Modal,
@@ -17,14 +17,19 @@ import { Icon } from '@/components/icon';
 import { ModalHeader } from '@/components/modal-header';
 import { formatSkillModeLabel } from '@/components/settings/project-skills-view';
 import {
+  applyMemoryKindTemplate,
   BUILTIN_MEMORY_KINDS,
   canDeleteMemory,
   canEditMemory,
   canPinMemory,
   canWriteMemories,
   createEmptyMemoryDraft,
-  formatMemoryKindLabel,
+  estimateMemoryTokens,
+  extractStagedBudgetDecision,
+  formatMemoryKindMeta,
   formatRecallModeMeta,
+  formatTokenCount,
+  getMemoryKindTemplate,
   isRepoManagedMemory,
   MEMORY_LIMITS,
   MEMORY_RECALL_MODES,
@@ -38,6 +43,7 @@ import {
   renderMemoryMarkdown,
   slugifyMemoryText,
   type MemoryDraft,
+  type StagedBudgetDecisionInfo,
 } from '@/lib/project-memory';
 import { useBridgeStore } from '@/state/bridge-store';
 import { MIN_TOUCH_TARGET, radius, spacing, typography, useAppTheme } from '@/theme';
@@ -115,10 +121,12 @@ export function MemoryEditorModal({
   const [linksList, setLinksList] = useState<MemoryDraft['links']>([]);
 
   const [formError, setFormError] = useState<string | null>(null);
+  const [stagedDecision, setStagedDecision] = useState<StagedBudgetDecisionInfo | null>(null);
   const [parseWarnings, setParseWarnings] = useState<string[]>([]);
   const [saving, setSaving] = useState(false);
   const [confirmDelete, setConfirmDelete] = useState(false);
   const [deleting, setDeleting] = useState(false);
+  const scrollRef = useRef<React.ComponentRef<typeof ScrollView>>(null);
 
   const applyDraftToForm = (draft: MemoryDraft) => {
     setSlug(draft.slug);
@@ -154,6 +162,7 @@ export function MemoryEditorModal({
     setRawMarkdown(renderMemoryMarkdown(baseDraft));
     setEditorTab('form');
     setFormError(null);
+    setStagedDecision(null);
     setParseWarnings([]);
     setSaving(false);
     setConfirmDelete(false);
@@ -261,8 +270,9 @@ export function MemoryEditorModal({
   };
 
   const handleSave = async () => {
-    if (saving || deleting || !canWrite) return;
+    if (saving || deleting || !canWrite || stagedDecision) return;
     setFormError(null);
+    setStagedDecision(null);
     setParseWarnings([]);
 
     const targetProjectSlug = (projectSlug || memory?.project_slug || '').trim();
@@ -335,6 +345,15 @@ export function MemoryEditorModal({
               meta: draft.meta,
             };
         saved = await api.updateProjectMemory(memory.id, patch);
+        const staged = extractStagedBudgetDecision(saved);
+        if (staged) {
+          bumpMemoryRevision();
+          setStagedDecision(staged);
+          scrollRef.current?.scrollTo({ y: 0, animated: true });
+          showToast('Pinned budget full — Needs You Decision Card raised', 'warning');
+          if (staged.memory) onSaved?.(staged.memory);
+          return;
+        }
         showToast(`Updated memory "${saved.title}"`, 'success');
       } else {
         const input: CreateProjectMemoryInput = {
@@ -352,13 +371,32 @@ export function MemoryEditorModal({
           meta: draft.meta,
         };
         saved = await api.createProjectMemory(targetProjectSlug, input);
+        const staged = extractStagedBudgetDecision(saved);
+        if (staged) {
+          bumpMemoryRevision();
+          setStagedDecision(staged);
+          scrollRef.current?.scrollTo({ y: 0, animated: true });
+          showToast('Pinned budget full — Needs You Decision Card raised', 'warning');
+          if (staged.memory) onSaved?.(staged.memory);
+          return;
+        }
         showToast(`Saved memory "${saved.title}"`, 'success');
       }
       bumpMemoryRevision();
       onSaved?.(saved);
       onClose();
     } catch (err) {
-      setFormError(err instanceof Error ? err.message : 'Failed to save memory');
+      const staged = extractStagedBudgetDecision(err);
+      if (staged) {
+        bumpMemoryRevision();
+        setStagedDecision(staged);
+        scrollRef.current?.scrollTo({ y: 0, animated: true });
+        showToast('Pinned budget full — Needs You Decision Card raised', 'warning');
+        if (staged.memory) onSaved?.(staged.memory);
+      } else {
+        setFormError(err instanceof Error ? err.message : 'Failed to save memory');
+        scrollRef.current?.scrollTo({ y: 0, animated: true });
+      }
     } finally {
       setSaving(false);
     }
@@ -403,6 +441,8 @@ export function MemoryEditorModal({
   const headerTitle =
     modalTitle || (isEdit ? (canWrite ? 'Edit Memory' : 'View Memory') : 'New Memory');
   const bodyLength = Array.from(body).length;
+  const bodyEstTokens = estimateMemoryTokens(title.trim().length + bodyLength);
+  const availableKindTemplate = getMemoryKindTemplate(effectiveKind);
 
   return (
     <Modal
@@ -457,7 +497,7 @@ export function MemoryEditorModal({
               </Pressable>
             }
             right={
-              canWrite ? (
+              canWrite && !stagedDecision ? (
                 <Pressable
                   accessibilityRole="button"
                   accessibilityLabel={isEdit ? 'Save memory changes' : 'Create memory'}
@@ -605,6 +645,7 @@ export function MemoryEditorModal({
           </View>
 
           <ScrollView
+            ref={scrollRef}
             contentContainerStyle={{ padding: spacing.lg, gap: spacing.md }}
             keyboardShouldPersistTaps="handled"
           >
@@ -696,6 +737,53 @@ export function MemoryEditorModal({
                     ? `Loaded from repository file${memory?.repo_path ? ` (${memory.repo_path})` : ''}. Edit recall mode or priority override here, or update the file in the default branch to change its text.`
                     : `Loaded from repository file${memory?.repo_path ? ` (${memory.repo_path})` : ''}. Only hub admins can override recall mode or priority; update the file in the default branch to change its text.`}
                 </Text>
+              </View>
+            ) : null}
+
+            {stagedDecision ? (
+              <View
+                style={{
+                  gap: spacing.xs + 2,
+                  padding: spacing.md,
+                  borderRadius: radius.md,
+                  backgroundColor: colors.warningSoft,
+                  borderWidth: 1,
+                  borderColor: colors.warningBorder,
+                }}
+              >
+                <View style={{ flexDirection: 'row', alignItems: 'center', flexWrap: 'wrap', gap: 6 }}>
+                  <Icon name="alert" size={15} color={colors.warning} />
+                  <Text style={[typography.subhead, { color: colors.warning, fontWeight: '700', flex: 1 }]}>
+                    Pinned budget full — Needs You Decision Card raised
+                  </Text>
+                  {stagedDecision.approvalId ? (
+                    <Badge label={`Card ${stagedDecision.approvalId.slice(0, 8)}`} tone="warning" mono />
+                  ) : null}
+                </View>
+                <Text style={[typography.caption, { color: colors.textSecondary, lineHeight: 17 }]}>
+                  {stagedDecision.message}
+                </Text>
+                <Text style={[typography.caption, { color: colors.textMuted, lineHeight: 16 }]}>
+                  Resolve from the Needs You feed or tap Resolve Overflow… in Project Memory to evict, compact, keep ambient, or discard.
+                </Text>
+                <Pressable
+                  accessibilityRole="button"
+                  accessibilityLabel="Close editor and review staged decision"
+                  onPress={onClose}
+                  style={({ pressed }) => ({
+                    alignSelf: 'flex-start',
+                    minHeight: 34,
+                    paddingHorizontal: spacing.md,
+                    borderRadius: radius.sm,
+                    justifyContent: 'center',
+                    backgroundColor: colors.accent,
+                    opacity: pressed ? 0.82 : 1,
+                  })}
+                >
+                  <Text style={[typography.caption, { color: colors.onAccent, fontWeight: '700' }]}>
+                    Close &amp; Review
+                  </Text>
+                </Pressable>
               </View>
             ) : null}
 
@@ -906,6 +994,7 @@ export function MemoryEditorModal({
                   <View style={{ flexDirection: 'row', flexWrap: 'wrap', gap: 6 }}>
                     {BUILTIN_MEMORY_KINDS.map((k) => {
                       const active = kindMode === k;
+                      const kindMeta = formatMemoryKindMeta(k);
                       return (
                         <Pressable
                           key={k}
@@ -915,8 +1004,14 @@ export function MemoryEditorModal({
                           onPress={() => {
                             triggerHaptic();
                             setKindMode(k);
+                            if (getMemoryKindTemplate(k)) {
+                              setBody((prev) => applyMemoryKindTemplate(prev, k, 'prefill'));
+                            }
                           }}
                           style={({ pressed }) => ({
+                            flexDirection: 'row',
+                            alignItems: 'center',
+                            gap: 5,
                             paddingHorizontal: spacing.sm + 4,
                             paddingVertical: 6,
                             borderRadius: radius.full,
@@ -930,6 +1025,11 @@ export function MemoryEditorModal({
                             opacity: !canWrite || isRepoMemory ? 0.55 : 1,
                           })}
                         >
+                          <Icon
+                            name={kindMeta.icon}
+                            size={12}
+                            color={active ? colors.accent : colors.textSecondary}
+                          />
                           <Text
                             style={[
                               typography.caption,
@@ -939,7 +1039,7 @@ export function MemoryEditorModal({
                               },
                             ]}
                           >
-                            {formatMemoryKindLabel(k)}
+                            {kindMeta.label}
                           </Text>
                         </Pressable>
                       );
@@ -1240,10 +1340,40 @@ export function MemoryEditorModal({
                       flexDirection: 'row',
                       alignItems: 'center',
                       justifyContent: 'space-between',
+                      flexWrap: 'wrap',
                       gap: spacing.xs,
                     }}
                   >
-                    <Text style={labelStyle}>BODY (MARKDOWN)</Text>
+                    <View style={{ flexDirection: 'row', alignItems: 'center', flexWrap: 'wrap', gap: 6 }}>
+                      <Text style={labelStyle}>BODY (MARKDOWN)</Text>
+                      {availableKindTemplate && canWrite && !isRepoMemory && !saving ? (
+                        <Pressable
+                          accessibilityRole="button"
+                          accessibilityLabel={`Insert ${formatMemoryKindMeta(effectiveKind).label} template`}
+                          onPress={() => {
+                            triggerHaptic();
+                            setBody((prev) => applyMemoryKindTemplate(prev, effectiveKind, 'insert'));
+                          }}
+                          style={({ pressed }) => ({
+                            flexDirection: 'row',
+                            alignItems: 'center',
+                            gap: 4,
+                            paddingHorizontal: spacing.sm,
+                            paddingVertical: 3,
+                            borderRadius: radius.full,
+                            borderWidth: 1,
+                            borderColor: colors.accentBorder,
+                            backgroundColor: colors.accentSoft,
+                            opacity: pressed ? 0.78 : 1,
+                          })}
+                        >
+                          <Icon name="sparkles" size={11} color={colors.accent} />
+                          <Text style={[typography.caption, { color: colors.accent, fontWeight: '700', fontSize: 11.5 }]}>
+                            Insert template
+                          </Text>
+                        </Pressable>
+                      ) : null}
+                    </View>
                     <Text
                       style={[
                         typography.caption,
@@ -1254,7 +1384,7 @@ export function MemoryEditorModal({
                         },
                       ]}
                     >
-                      {`${bodyLength.toLocaleString()} / ${MEMORY_LIMITS.bodyMax.toLocaleString()}`}
+                      {`${formatTokenCount(bodyEstTokens)} · ${bodyLength.toLocaleString()} / ${MEMORY_LIMITS.bodyMax.toLocaleString()}`}
                     </Text>
                   </View>
                   <BridgeTextInput

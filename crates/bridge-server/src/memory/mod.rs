@@ -2,6 +2,7 @@
 //! hybrid `RRF` (`k = 60`) recall & dedup, trusted default-branch `.bridge/memory/` loader,
 //! optional atomic disk mirror, and background embedder worker.
 
+pub mod budget;
 pub mod embeddings;
 pub mod index;
 pub mod mirror;
@@ -12,6 +13,15 @@ pub mod worker;
 
 #[cfg(test)]
 mod tests;
+
+pub use budget::{
+    AUTO_CAPTURED_META_KEY, PINNED_BUDGET_APPROVAL_ID_META_KEY, PINNED_BUDGET_BLOCKED_META_KEY,
+    PinnedBudgetAction, PinnedBudgetOutcome, REQUESTED_RECALL_META_KEY,
+    ResolvePinnedBudgetResponse, StagedBudgetDecision, auto_cancel_pinned_budget_approvals,
+    clear_pinned_staging_meta, enforce_pinned_budget_or_stage, evaluate_project_pinned_budget,
+    mark_pinned_budget_staged_meta, reconcile_pinned_budget_decision,
+    resolve_pinned_budget_overflow, stage_memory_for_budget_decision,
+};
 
 pub use embeddings::{
     DEFAULT_EMBEDDING_BATCH_SIZE, DEFAULT_EMBEDDING_DIMENSIONS, DEFAULT_EMBEDDING_PROVIDER,
@@ -27,8 +37,8 @@ pub use embeddings::{
 pub use index::{ProjectVectorCache, ProjectVectorIndex, VectorEntry, dot_product_normalized};
 pub use mirror::{
     MemoryImportOutcome, MirrorSyncSummary, export_memories_to_files, export_project_memories,
-    import_project_memories, mirror_file_path, project_mirror_dir, remove_mirrored_memory,
-    sync_project_mirror, write_mirrored_memory,
+    import_project_memories, import_project_memories_with_budget, mirror_file_path,
+    project_mirror_dir, remove_mirrored_memory, sync_project_mirror, write_mirrored_memory,
 };
 pub use recall::{
     EffectiveMemoriesResult, MemoryEngine, NOMIC_EMBED_TEXT_DEFAULT_MIN_SIMILARITY,

@@ -152,10 +152,10 @@ async fn extract_request_fields(
 /// Resolves the set of projects a dispatched request is held to, or `None` when unrestricted.
 ///
 /// A Hub-owner dispatcher running with a shared Admin `hub_token` (whose handle differs from
-/// `run.agent_id`) attaches `X-Bridge-Dispatched*` on `POST /context/post-turn` so the Hub
-/// derives `trusted_origin` from the active run. Resolve that run's held-project scope under
-/// `run.agent_id` so owner-only runs pass cleanly while member-started runs stay held to their
-/// own project and unknown run IDs remain rejected.
+/// `run.agent_id`) attaches `X-Bridge-Dispatched*` on `POST /context/post-turn` and
+/// `POST /context/session-event` so the Hub derives `trusted_origin` from the active run.
+/// Resolve that run's held-project scope under `run.agent_id` so owner-only runs pass cleanly
+/// while member-started runs stay held to their own project and unknown run IDs remain rejected.
 async fn resolve_held_projects(
     store: &dyn BridgeStore,
     caller: &McpCaller,
@@ -172,7 +172,11 @@ async fn resolve_held_projects(
     if held_projects.as_ref().is_some_and(BTreeSet::is_empty)
         && matches!(
             (method, path),
-            (&Method::POST, "/api/projects/{slug}/context/post-turn")
+            (
+                &Method::POST,
+                "/api/projects/{slug}/context/post-turn"
+                    | "/api/projects/{slug}/context/session-event"
+            )
         )
         && caller.member.is_none()
         && caller.role.is_admin()

@@ -101,6 +101,7 @@ pub const ROUTE_ACCESS: &[(Method, &str, MemberAccess)] = &[
     (Method::DELETE, "/api/memories/{id}", OwnerOnly),
     (Method::GET, "/api/projects/{slug}/memories/settings", Project(Named, Viewer)),
     (Method::PATCH, "/api/projects/{slug}/memories/settings", OwnerOnly),
+    (Method::POST, "/api/projects/{slug}/memories/pinned-budget/resolve", OwnerOnly),
     (Method::POST, "/api/projects/{slug}/memories/recall", Project(Named, Viewer)),
     (Method::POST, "/api/projects/{slug}/memories/reindex", OwnerOnly),
     (Method::GET, "/api/projects/{slug}/memories/export", Project(Named, Viewer)),
@@ -566,6 +567,10 @@ mod tests {
         for (method, path) in [
             (Method::GET, "/api/cache/stats"),
             (Method::POST, "/api/verifications"),
+            (
+                Method::POST,
+                "/api/projects/{slug}/memories/pinned-budget/resolve",
+            ),
             (Method::POST, "/api/approvals/{id}/consume"),
             (Method::DELETE, "/api/milestones/{id}"),
             (Method::DELETE, "/api/goals/{id}"),

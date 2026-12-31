@@ -7,12 +7,13 @@ use std::fmt::Write as _;
 
 use bridge_core::{
     BridgeError, BridgeResult, CreateProjectMemory, MAX_MEMORY_PRIORITY,
-    MAX_MEMORY_RECALL_LOG_PER_PROJECT, MemoryConfidence, MemoryEmbeddingRecord, MemoryFilter,
-    MemoryLink, MemoryLinkRel, MemoryRecallLogEntry, MemoryRecallMode, MemoryScope, MemorySource,
-    ProjectMemory, ProjectMemorySettings, RecordMemoryRecall, RepoMemoryOverride, SkillMode,
-    UpdateProjectMemory, UpdateProjectMemorySettings, UpsertRepoMemoryOverride,
-    ValidatedMemorySpec, apply_memory_settings_patch, decode_vector_f32, encode_vector_f32,
-    now_rfc3339, slugify_memory_title, validate_memory_spec,
+    MAX_MEMORY_RECALL_LOG_PER_PROJECT, MemoryAutoCapturePolicy, MemoryConfidence,
+    MemoryEmbeddingRecord, MemoryFilter, MemoryLink, MemoryLinkRel, MemoryRecallLogEntry,
+    MemoryRecallMode, MemoryScope, MemorySource, ProjectMemory, ProjectMemorySettings,
+    RecordMemoryRecall, RepoMemoryOverride, SkillMode, UpdateProjectMemory,
+    UpdateProjectMemorySettings, UpsertRepoMemoryOverride, ValidatedMemorySpec,
+    apply_memory_settings_patch, decode_vector_f32, encode_vector_f32, now_rfc3339,
+    slugify_memory_title, validate_memory_spec,
 };
 use rusqlite::{Connection, OptionalExtension, Row, TransactionBehavior, params, types::Value};
 use serde_json::Value as JsonValue;
@@ -1153,17 +1154,35 @@ fn row_to_settings(row: &Row<'_>) -> BridgeResult<ProjectMemorySettings> {
     let require_pin_i64: i64 = row
         .get(5)
         .map_err(|err| map_sqlite_err("read project_memory_settings.require_pin_approval", &err))?;
-    let mirror_i64: i64 = row
+    let policy_raw: String = row
         .get(6)
+        .map_err(|err| map_sqlite_err("read project_memory_settings.auto_capture_policy", &err))?;
+    let auto_capture_policy = parse_stored_enum::<MemoryAutoCapturePolicy>(
+        "project_memory_settings.auto_capture_policy",
+        &policy_raw,
+    )?;
+    let max_per_turn_i64: i64 = row.get(7).map_err(|err| {
+        map_sqlite_err(
+            "read project_memory_settings.auto_capture_max_per_turn",
+            &err,
+        )
+    })?;
+    let auto_capture_max_per_turn = u8::try_from(max_per_turn_i64).map_err(|_| {
+        BridgeError::Storage(format!(
+            "invalid stored auto_capture_max_per_turn: {max_per_turn_i64}"
+        ))
+    })?;
+    let mirror_i64: i64 = row
+        .get(8)
         .map_err(|err| map_sqlite_err("read project_memory_settings.mirror_to_disk", &err))?;
     let embedding_provider: Option<String> = row
-        .get(7)
+        .get(9)
         .map_err(|err| map_sqlite_err("read project_memory_settings.embedding_provider", &err))?;
     let embedding_model: Option<String> = row
-        .get(8)
+        .get(10)
         .map_err(|err| map_sqlite_err("read project_memory_settings.embedding_model", &err))?;
     let updated_at: String = row
-        .get(9)
+        .get(11)
         .map_err(|err| map_sqlite_err("read project_memory_settings.updated_at", &err))?;
 
     Ok(ProjectMemorySettings {
@@ -1181,6 +1200,8 @@ fn row_to_settings(row: &Row<'_>) -> BridgeResult<ProjectMemorySettings> {
             BridgeError::Storage(format!("invalid stored min_similarity_bps: {sim_i64}"))
         })?,
         require_pin_approval: i64_to_bool(require_pin_i64),
+        auto_capture_policy,
+        auto_capture_max_per_turn,
         mirror_to_disk: i64_to_bool(mirror_i64),
         embedding_provider,
         embedding_model,
@@ -1196,7 +1217,8 @@ pub(crate) fn get_memory_settings(
     let stored = conn
         .query_row(
             "SELECT project_slug, pinned_char_budget, ambient_char_budget, ambient_top_k,
-                    min_similarity_bps, require_pin_approval, mirror_to_disk,
+                    min_similarity_bps, require_pin_approval, auto_capture_policy,
+                    auto_capture_max_per_turn, mirror_to_disk,
                     embedding_provider, embedding_model, updated_at
              FROM project_memory_settings
              WHERE project_slug = ?1",
@@ -1227,15 +1249,18 @@ pub(crate) fn upsert_memory_settings(
     tx.execute(
         "INSERT INTO project_memory_settings (
             project_slug, pinned_char_budget, ambient_char_budget, ambient_top_k,
-            min_similarity_bps, require_pin_approval, mirror_to_disk,
+            min_similarity_bps, require_pin_approval, auto_capture_policy,
+            auto_capture_max_per_turn, mirror_to_disk,
             embedding_provider, embedding_model, updated_at
-         ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)
+         ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)
          ON CONFLICT(project_slug) DO UPDATE SET
             pinned_char_budget = excluded.pinned_char_budget,
             ambient_char_budget = excluded.ambient_char_budget,
             ambient_top_k = excluded.ambient_top_k,
             min_similarity_bps = excluded.min_similarity_bps,
             require_pin_approval = excluded.require_pin_approval,
+            auto_capture_policy = excluded.auto_capture_policy,
+            auto_capture_max_per_turn = excluded.auto_capture_max_per_turn,
             mirror_to_disk = excluded.mirror_to_disk,
             embedding_provider = excluded.embedding_provider,
             embedding_model = excluded.embedding_model,
@@ -1247,6 +1272,8 @@ pub(crate) fn upsert_memory_settings(
             usize_to_i64("ambient_top_k", next.ambient_top_k)?,
             i64::from(next.min_similarity_bps),
             bool_to_i64(next.require_pin_approval),
+            next.auto_capture_policy.as_str(),
+            i64::from(next.auto_capture_max_per_turn),
             bool_to_i64(next.mirror_to_disk),
             next.embedding_provider,
             next.embedding_model,

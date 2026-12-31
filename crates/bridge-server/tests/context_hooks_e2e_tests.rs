@@ -21,7 +21,10 @@ use bridge_core::{
     UpdateProjectHookSetting, UpdateProjectMemorySettings, UpsertProject, l2_normalize,
 };
 use bridge_server::AuthConfig;
-use bridge_server::context::{ContextHookRegistry, MEMORY_RECALL_HOOK_ID, MemoryRecallHook};
+use bridge_server::context::{
+    AUTO_CAPTURE_HOOK_ID, CHECKPOINT_HOOK_ID, ContextHookRegistry, MEMORY_RECALL_HOOK_ID,
+    MemoryRecallHook,
+};
 use bridge_server::memory::{EmbeddingConfig, EmbeddingHealth, EmbeddingProvider, MemoryEngine};
 use bridge_store::SqliteStore;
 use common::TestServer;
@@ -636,6 +639,7 @@ async fn registry_ordering_timeouts_fail_open_truncation_and_overrides_e2e() -> 
             agent_id: None,
             run_id: None,
             reason: Some("project shutdown while disabled".to_string()),
+            trusted_origin: true,
         })
         .await?;
     assert_eq!(
@@ -653,6 +657,7 @@ async fn registry_ordering_timeouts_fail_open_truncation_and_overrides_e2e() -> 
             agent_id: None,
             run_id: None,
             reason: Some("graceful stop".to_string()),
+            trusted_origin: true,
         })
         .await?;
     assert_eq!(shutdown_count, 1);
@@ -1018,14 +1023,22 @@ async fn hook_settings_rbac_post_turn_trusted_origin_and_session_event_http_e2e(
         .iter()
         .map(|h| h.hook_id.as_str())
         .collect();
-    assert_eq!(ids, vec![MEMORY_RECALL_HOOK_ID, "fake.observer"]);
+    assert_eq!(
+        ids,
+        vec![
+            MEMORY_RECALL_HOOK_ID,
+            CHECKPOINT_HOOK_ID,
+            AUTO_CAPTURE_HOOK_ID,
+            "fake.observer"
+        ]
+    );
 
     let settings_viewer: ProjectHooksSettingsResponse = serde_json::from_value(
         server
             .get_json("/api/projects/alpha/hooks/settings", Some(&viewer_tok))
             .await?,
     )?;
-    assert_eq!(settings_viewer.hooks.len(), 2);
+    assert_eq!(settings_viewer.hooks.len(), 4);
 
     // PATCH RBAC & validation: 403 for member, 404 for unknown hook, 400 for out-of-range patch.
     assert_eq!(
@@ -1141,8 +1154,14 @@ async fn hook_settings_rbac_post_turn_trusted_origin_and_session_event_http_e2e(
             .await?,
     )?;
     assert!(post_member.accepted);
-    assert_eq!(post_member.reports.len(), 1);
-    assert_eq!(post_member.reports[0].captures_staged, 0);
+    assert_eq!(post_member.reports.len(), 2);
+    assert!(
+        post_member
+            .reports
+            .iter()
+            .all(|report| report.captures_staged == 0),
+        "untrusted member turn must stage 0 captures across all post-turn hooks"
+    );
     assert!(
         !observer
             .recorded_post_contexts()
@@ -1584,17 +1603,22 @@ async fn hook_settings_rbac_post_turn_trusted_origin_and_session_event_http_e2e(
                 "kind": "rotated",
                 "session_id": "sess-99",
                 "reason": "idle rotation",
+                "trusted_origin": true,
             }),
             StatusCode::OK,
         )
         .await?;
     assert_eq!(sess_resp["accepted"].as_bool(), Some(true));
-    assert_eq!(sess_resp["dispatched_hooks"].as_u64(), Some(2));
+    assert_eq!(sess_resp["dispatched_hooks"].as_u64(), Some(3));
     let events = observer.recorded_session_events();
     assert_eq!(events.len(), 1);
     assert_eq!(events[0].project_slug, "alpha");
     assert_eq!(events[0].kind, SessionLifecycleKind::Rotated);
     assert_eq!(events[0].session_id.as_deref(), Some("sess-99"));
+    assert!(
+        !events[0].trusted_origin,
+        "invited member session-event must derive trusted_origin == false even when spoofed true"
+    );
 
     // SessionLifecycleKind::Shutdown via HTTP is strictly Hub owner/admin only (403 for
     // Contributors/members and non-admin agents), AND project-scoped shutdown respects disabled
@@ -1640,8 +1664,8 @@ async fn hook_settings_rbac_post_turn_trusted_origin_and_session_event_http_e2e(
     assert_eq!(admin_shutdown["accepted"].as_bool(), Some(true));
     assert_eq!(
         admin_shutdown["dispatched_hooks"].as_u64(),
-        Some(1),
-        "only enabled memory.recall should run; disabled fake.observer must be skipped"
+        Some(2),
+        "only enabled memory.recall and memory.checkpoint should run; disabled fake.observer must be skipped"
     );
     assert_eq!(
         observer.recorded_session_events().len(),
@@ -1966,5 +1990,214 @@ async fn memory_recall_hook_cache_hit_is_per_call_under_concurrent_requests() ->
     );
 
     let _ = std::fs::remove_dir_all(&data_dir);
+    Ok(())
+}
+
+// ---------------------------------------------------------------------------
+// Test 6: Dispatched `/context/session-event` with shared-Admin `hub_token` on a member-enabled Hub
+// ---------------------------------------------------------------------------
+
+async fn post_dispatched_session_event(
+    server: &TestServer,
+    slug: &str,
+    token: &str,
+    run_id: &str,
+    kind: &str,
+    trusted_origin: bool,
+) -> Result<reqwest::Response> {
+    server
+        .client
+        .post(server.url(&format!("/api/projects/{slug}/context/session-event")))
+        .bearer_auth(token)
+        .header(DISPATCHED_SESSION_HEADER, "1")
+        .header(DISPATCHED_PROFILE_HEADER, "worktree_edit")
+        .header(DISPATCHED_RUN_HEADER, run_id)
+        .json(&json!({
+            "kind": kind,
+            "run_id": run_id,
+            "agent_id": "worker-agent",
+            "session_id": "sess-dispatched-1",
+            "reason": "subagent_handoff scope=channel:owner-edit",
+            "trusted_origin": trusted_origin,
+        }))
+        .send()
+        .await
+        .map_err(Into::into)
+}
+
+async fn assert_member_held_dispatched_session_events(
+    server: &TestServer,
+    observer: &FakeHook,
+    admin: &str,
+    contrib_member_id: &str,
+) -> Result<()> {
+    server
+        .store
+        .set_delegation_grant(contrib_member_id, "alpha")
+        .await?;
+    let member_run_id = claim_run_with(
+        server,
+        ClaimRunSpec {
+            project_slug: "alpha",
+            agent_id: "worker-agent",
+            scope_key: "channel:member-edit",
+            source: MessageSource::Web,
+            author_id: "pat-contrib",
+            author_role: Some(AgentRole::Agent),
+            profile: PermissionProfile::WorktreeEdit,
+        },
+    )
+    .await?;
+    let member_resp =
+        post_dispatched_session_event(server, "alpha", admin, &member_run_id, "rotated", true)
+            .await?;
+    assert_eq!(member_resp.status(), StatusCode::OK);
+    let last_member = observer
+        .recorded_session_events()
+        .last()
+        .cloned()
+        .context("member dispatched session event")?;
+    assert_eq!(last_member.kind, SessionLifecycleKind::Rotated);
+    assert!(
+        !last_member.trusted_origin,
+        "member-started shared-admin session-event must be held and derive trusted_origin == false"
+    );
+
+    let cross_project_resp =
+        post_dispatched_session_event(server, "beta", admin, &member_run_id, "rotated", true)
+            .await?;
+    assert_eq!(
+        cross_project_resp.status(),
+        StatusCode::FORBIDDEN,
+        "member-started shared-admin session-event must remain held to its own project"
+    );
+
+    let held_shutdown_resp =
+        post_dispatched_session_event(server, "alpha", admin, &member_run_id, "shutdown", true)
+            .await?;
+    assert_eq!(
+        held_shutdown_resp.status(),
+        StatusCode::FORBIDDEN,
+        "held member-started shared-admin session-event must not trigger owner-only shutdown"
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn session_event_dispatched_shared_admin_on_member_enabled_hub() -> Result<()> {
+    let observer = Arc::new(FakeHook::full_lifecycle(
+        "fake.observer",
+        "OBSERVER",
+        "observer active",
+    ));
+    let observer_for_state = Arc::clone(&observer);
+
+    let server = TestServer::spawn_with(AuthConfig::fail_closed(), Vec::new(), move |state| {
+        let _ = state
+            .context_hooks
+            .register(observer_for_state as Arc<dyn ContextHook>);
+        state
+    })
+    .await?;
+
+    let (_, admin) = server.mint_token("owner-admin", AgentRole::Admin).await?;
+    let (_, hub_agent) = server.mint_token("worker-agent", AgentRole::Agent).await?;
+    seed_project(&server, &admin, "alpha").await?;
+    seed_project(&server, &admin, "beta").await?;
+    let (contrib_member_id, _contrib_tok) = mint_member_token(
+        &server,
+        "Pat Contrib",
+        "pat-contrib",
+        &[("alpha", MemberRole::Contributor)],
+    )
+    .await?;
+
+    // 1) Owner-started active WorktreeEdit run dispatched via shared-Admin `hub_token` (and
+    //    scoped agent token) -> 200 OK + server derives `trusted_origin == true` even when
+    //    body sends `false`.
+    let owner_run_id = claim_run_with(
+        &server,
+        ClaimRunSpec {
+            project_slug: "alpha",
+            agent_id: "worker-agent",
+            scope_key: "channel:owner-edit",
+            source: MessageSource::Web,
+            author_id: "owner-admin",
+            author_role: Some(AgentRole::Admin),
+            profile: PermissionProfile::WorktreeEdit,
+        },
+    )
+    .await?;
+    for (label, tok) in [("shared-admin", &admin), ("scoped-agent", &hub_agent)] {
+        let resp =
+            post_dispatched_session_event(&server, "alpha", tok, &owner_run_id, "handoff", false)
+                .await?;
+        assert_eq!(resp.status(), StatusCode::OK, "{label} owner session-event");
+        let last = observer
+            .recorded_session_events()
+            .last()
+            .cloned()
+            .context("owner dispatched session event")?;
+        assert_eq!(last.kind, SessionLifecycleKind::Handoff);
+        assert!(
+            last.trusted_origin,
+            "{label} active owner-only WorktreeEdit session-event must derive trusted_origin == true"
+        );
+    }
+
+    // 2) Member-started active WorktreeEdit run (with delegation grant) dispatched via
+    //    shared-Admin `hub_token` -> 200 OK on `alpha`, held by `member_gate` (`trusted_origin == false`,
+    //    cross-project `beta` -> 403, owner-only `shutdown` -> 403).
+    assert_member_held_dispatched_session_events(&server, &observer, &admin, &contrib_member_id)
+        .await?;
+
+    // 3) Unknown run ID with shared-Admin `hub_token` + dispatched headers -> 403 Forbidden.
+    let unknown_resp = post_dispatched_session_event(
+        &server,
+        "alpha",
+        &admin,
+        "drun-unknown-session-event",
+        "rotated",
+        true,
+    )
+    .await?;
+    assert_eq!(
+        unknown_resp.status(),
+        StatusCode::FORBIDDEN,
+        "unknown dispatched run ID must remain rejected on member-enabled Hub"
+    );
+
+    // 4) Terminal (`Succeeded`) owner-started run -> 200 OK but `trusted_origin == false`.
+    let _ = server
+        .store
+        .complete_dispatch_run(CompleteDispatchRun {
+            run_id: owner_run_id.clone(),
+            run_state: DispatchRunState::Succeeded,
+            session_state: SessionState::Idle,
+            session_id: None,
+            clear_session_id: false,
+            last_dispatched_seq: None,
+            human_triggered: true,
+            summary: Some("finished".to_string()),
+            error: None,
+            expected_agent_id: None,
+            expected_worker_id: Some("test-worker".to_string()),
+            worktree_branch: None,
+            usage: None,
+        })
+        .await?;
+    let terminal_resp =
+        post_dispatched_session_event(&server, "alpha", &admin, &owner_run_id, "handoff", true)
+            .await?;
+    assert_eq!(terminal_resp.status(), StatusCode::OK);
+    assert!(
+        !observer
+            .recorded_session_events()
+            .last()
+            .context("terminal session event")?
+            .trusted_origin,
+        "terminal run must derive trusted_origin == false on session-event"
+    );
+
     Ok(())
 }

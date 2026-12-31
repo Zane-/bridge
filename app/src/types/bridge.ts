@@ -1319,6 +1319,10 @@ export type MemoryConfidence = 'confirmed' | 'inferred' | 'needs_review';
 
 export type MemoryLinkRel = 'relates_to' | 'supersedes' | 'contradicts' | 'evidence';
 
+export type MemoryAutoCapturePolicy = 'agent_discretion' | 'require_approval' | 'disabled';
+
+export type PinnedBudgetResolutionAction = 'evict' | 'compact' | 'keep_ambient' | 'discard';
+
 export interface MemoryLink {
   rel: MemoryLinkRel;
   target: string;
@@ -1394,6 +1398,8 @@ export interface ProjectMemorySettings {
   min_similarity_bps: number;
   require_pin_approval: boolean;
   mirror_to_disk: boolean;
+  auto_capture_policy?: MemoryAutoCapturePolicy;
+  auto_capture_max_per_turn?: number;
   embedding_provider?: string | null;
   embedding_model?: string | null;
   updated_at: string;
@@ -1406,9 +1412,13 @@ export interface UpdateProjectMemorySettingsInput {
   min_similarity_bps?: number;
   require_pin_approval?: boolean;
   mirror_to_disk?: boolean;
+  auto_capture_policy?: MemoryAutoCapturePolicy;
+  auto_capture_max_per_turn?: number;
   embedding_provider?: string | null;
   embedding_model?: string | null;
 }
+
+export type UpdateProjectMemorySettings = UpdateProjectMemorySettingsInput;
 
 export interface MemoryEmbeddingStatus {
   provider: string;
@@ -1432,6 +1442,9 @@ export interface ProjectMemoriesResponse {
   settings: ProjectMemorySettings;
   counts: ProjectMemoriesCounts;
   pinned_chars_used: number;
+  pinned_token_count?: number;
+  pinned_token_budget?: number;
+  pinned_budget_overflow?: boolean;
   embedding_status: MemoryEmbeddingStatus;
   repo_ref?: string | null;
   repo_commit_sha?: string | null;
@@ -1460,6 +1473,8 @@ export interface MemoryRecallResponse {
   pinned: ProjectMemory[];
   pinned_chars: number;
   pinned_budget: number;
+  pinned_token_count?: number;
+  pinned_token_budget?: number;
   pinned_dropped: number;
   pinned_revision: string;
   ambient: MemoryRecallHit[];
@@ -1471,6 +1486,29 @@ export interface MemoryRecallResponse {
   embedding_provider: string;
   embedding_model?: string | null;
   prompt_section: string;
+}
+
+export interface ResolvePinnedBudgetOverflowInput {
+  memory_id: string;
+  action: PinnedBudgetResolutionAction;
+  evict_memory_ids?: string[];
+}
+
+export interface ResolvePinnedBudgetOverflowResponse {
+  action: string;
+  memory?: ProjectMemory | null;
+  evicted_ids: string[];
+  note: string;
+}
+
+export interface StagedBudgetDecisionPayload {
+  status: 'staged_for_budget_decision';
+  memory?: ProjectMemory | null;
+  approval_id?: string | null;
+  message?: string | null;
+  note?: string | null;
+  pinned_token_count?: number;
+  pinned_token_budget?: number;
 }
 
 export interface MemoryRecallLogEntry {

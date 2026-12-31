@@ -13,7 +13,8 @@ use bridge_core::{
     MemoryConfidence, MemoryEmbeddingRecord, MemoryEmbeddingStatus, MemoryFilter,
     MemoryPromptInput, MemoryRecallHit, MemoryRecallMode, MemoryRecallResponse, MemorySource,
     ProjectMemory, ProjectMemorySettings, RecordMemoryRecall, RepoMemoryOverride, SkillMode,
-    SystemClock, format_memory_prompt_section, l2_normalize, now_rfc3339, redact_secrets,
+    SystemClock, estimate_tokens, format_memory_prompt_section, l2_normalize, now_rfc3339,
+    redact_secrets,
 };
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -2112,6 +2113,8 @@ fn assemble_recall_response(
         pinned: emitted_pinned,
         pinned_chars: formatted.pinned_chars,
         pinned_budget: settings.pinned_char_budget,
+        pinned_token_count: estimate_tokens(formatted.pinned_chars),
+        pinned_token_budget: estimate_tokens(settings.pinned_char_budget),
         pinned_dropped: formatted.pinned_dropped,
         pinned_revision: formatted.pinned_revision,
         ambient: formatted.included_ambient,

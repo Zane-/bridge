@@ -413,6 +413,9 @@ async fn post_session_event(
     )
     .await?;
 
+    let trusted_origin =
+        derive_post_turn_trusted_origin(&state, &caller, &clean_slug, run_id.as_deref()).await?;
+
     let event = SessionLifecycleEvent {
         kind: body.kind,
         project_slug: clean_slug.clone(),
@@ -420,6 +423,7 @@ async fn post_session_event(
         agent_id,
         run_id,
         reason: clean_opt(body.reason),
+        trusted_origin,
     };
     let dispatched_hooks = state.context_hooks.dispatch_session_event(&event).await?;
     Ok(Json(SessionEventResponse {

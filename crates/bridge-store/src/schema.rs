@@ -1056,11 +1056,13 @@ CREATE INDEX IF NOT EXISTS idx_memory_recall_log_project_memory_created
 
 CREATE TABLE IF NOT EXISTS project_memory_settings (
     project_slug TEXT PRIMARY KEY NOT NULL,
-    pinned_char_budget INTEGER NOT NULL DEFAULT 4000,
+    pinned_char_budget INTEGER NOT NULL DEFAULT 40000,
     ambient_char_budget INTEGER NOT NULL DEFAULT 4000,
     ambient_top_k INTEGER NOT NULL DEFAULT 5,
     min_similarity_bps INTEGER NOT NULL DEFAULT 3500,
     require_pin_approval INTEGER NOT NULL DEFAULT 1,
+    auto_capture_policy TEXT NOT NULL DEFAULT 'agent_discretion',
+    auto_capture_max_per_turn INTEGER NOT NULL DEFAULT 2,
     mirror_to_disk INTEGER NOT NULL DEFAULT 0,
     embedding_provider TEXT,
     embedding_model TEXT,
@@ -1160,6 +1162,7 @@ pub(crate) fn init_schema(conn: &Connection) -> BridgeResult<()> {
     ensure_member_columns(conn)?;
     ensure_milestone_columns(conn)?;
     ensure_forum_threads_columns(conn)?;
+    ensure_memory_settings_columns(conn)?;
     ensure_search_fts(conn)?;
     ensure_memories_fts(conn)?;
     crate::milestones::backfill_milestone_threads(conn)?;
@@ -1196,6 +1199,34 @@ fn ensure_forum_threads_columns(conn: &Connection) -> BridgeResult<()> {
             [],
         )
         .map_err(|err| map_sqlite_err("migrate forum_threads.wake_mode", &err))?;
+    }
+    Ok(())
+}
+
+/// Ensures `project_memory_settings` tables written before M3 gain `auto_capture_policy` and
+/// `auto_capture_max_per_turn` columns without altering existing customized rows.
+fn ensure_memory_settings_columns(conn: &Connection) -> BridgeResult<()> {
+    let columns = table_columns(conn, "project_memory_settings")?;
+    if !columns.contains("auto_capture_policy") {
+        conn.execute(
+            "ALTER TABLE project_memory_settings ADD COLUMN auto_capture_policy TEXT NOT NULL DEFAULT 'agent_discretion'",
+            [],
+        )
+        .map_err(|err| {
+            map_sqlite_err("migrate project_memory_settings.auto_capture_policy", &err)
+        })?;
+    }
+    if !columns.contains("auto_capture_max_per_turn") {
+        conn.execute(
+            "ALTER TABLE project_memory_settings ADD COLUMN auto_capture_max_per_turn INTEGER NOT NULL DEFAULT 2",
+            [],
+        )
+        .map_err(|err| {
+            map_sqlite_err(
+                "migrate project_memory_settings.auto_capture_max_per_turn",
+                &err,
+            )
+        })?;
     }
     Ok(())
 }
@@ -2631,5 +2662,55 @@ mod tests {
         init_schema(&conn).unwrap();
         assert_eq!(thread_count(), 3);
         assert_eq!(thread_id_of("ms-1"), ms1_tid);
+    }
+
+    #[test]
+    fn init_schema_migrates_legacy_project_memory_settings_idempotently() {
+        let conn = Connection::open_in_memory().unwrap();
+        conn.execute_batch(
+            "CREATE TABLE project_memory_settings (
+                project_slug TEXT PRIMARY KEY NOT NULL,
+                pinned_char_budget INTEGER NOT NULL DEFAULT 4000,
+                ambient_char_budget INTEGER NOT NULL DEFAULT 4000,
+                ambient_top_k INTEGER NOT NULL DEFAULT 5,
+                min_similarity_bps INTEGER NOT NULL DEFAULT 3500,
+                require_pin_approval INTEGER NOT NULL DEFAULT 1,
+                mirror_to_disk INTEGER NOT NULL DEFAULT 0,
+                embedding_provider TEXT,
+                embedding_model TEXT,
+                updated_at TEXT NOT NULL
+            );
+            INSERT INTO project_memory_settings (
+                project_slug, pinned_char_budget, ambient_char_budget, ambient_top_k,
+                min_similarity_bps, require_pin_approval, mirror_to_disk,
+                embedding_provider, embedding_model, updated_at
+            ) VALUES (
+                'alpha', 6500, 4000, 5, 3500, 1, 0, NULL, NULL, '2026-12-30T00:00:00Z'
+            );",
+        )
+        .unwrap();
+
+        init_schema(&conn).unwrap();
+        init_schema(&conn).unwrap();
+
+        let cols = table_columns(&conn, "project_memory_settings").unwrap();
+        assert!(cols.contains("auto_capture_policy"));
+        assert!(cols.contains("auto_capture_max_per_turn"));
+
+        let (pinned, policy, max_per_turn): (i64, String, i64) = conn
+            .query_row(
+                "SELECT pinned_char_budget, auto_capture_policy, auto_capture_max_per_turn
+                 FROM project_memory_settings
+                 WHERE project_slug = 'alpha'",
+                [],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+            )
+            .unwrap();
+        assert_eq!(
+            pinned, 6500,
+            "existing customized pinned_char_budget must be preserved"
+        );
+        assert_eq!(policy, "agent_discretion");
+        assert_eq!(max_per_turn, 2);
     }
 }

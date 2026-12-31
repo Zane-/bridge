@@ -4,10 +4,13 @@ use std::cmp::Ordering;
 use std::collections::{BTreeMap, BTreeSet};
 
 use bridge_core::{
-    AgentRole, BridgeError, BridgeResult, DispatchRunState, MAX_MEMORY_PRIORITY,
-    MAX_MEMORY_SLUG_CHARS, MemberRole, MemoryConfidence, MemoryFilter, MemoryLink, MemoryLinkRel,
-    MemoryRecallHit, MemoryRecallMode, MemorySource, MessageSource, Origin, PermissionProfile,
-    ProjectMemory, SUBAGENT_CHANNEL_PREFIX, UpsertRepoMemoryOverride,
+    AgentRole, ApprovalFilter, ApprovalKind, ApprovalState, BridgeError, BridgeResult,
+    DispatchRunState, MAX_MEMORY_PRIORITY, MAX_MEMORY_SLUG_CHARS, MemberRole, MemoryConfidence,
+    MemoryFilter, MemoryLink, MemoryLinkRel, MemoryRecallHit, MemoryRecallMode, MemoryScope,
+    MemorySource, MessageSource, Origin, PINNED_BUDGET_DECISION_ACTION_KIND, PermissionProfile,
+    PinnedBudgetCheck, ProjectMemory, SUBAGENT_CHANNEL_PREFIX, UpdateProjectMemory,
+    UpsertRepoMemoryOverride, build_pinned_budget_decision_request,
+    build_pinned_budget_decision_target, estimate_memory_pinned_chars, evaluate_pinned_budget,
 };
 use serde_json::{Value, json};
 
@@ -15,6 +18,9 @@ use crate::state::{McpCaller, McpState};
 
 pub(super) const MAX_SIMILAR_RESULTS: usize = 5;
 pub(super) const REQUESTED_RECALL_META_KEY: &str = "requested_recall_mode";
+pub(super) const PINNED_BUDGET_BLOCKED_META_KEY: &str = "pinned_budget_blocked";
+pub(super) const PINNED_BUDGET_APPROVAL_ID_META_KEY: &str = "pinned_budget_approval_id";
+pub(super) const PINNED_BUDGET_STAGED_NOTE: &str = "Pinned memory budget (~10K tokens) exceeded; staged for review and raised a Needs You decision card (Evict / Compact / Keep Ambient / Discard).";
 
 const LEXICAL_STOPWORDS: &[&str] = &[
     "a", "an", "and", "are", "as", "at", "be", "by", "for", "from", "has", "have", "in", "is",
@@ -241,6 +247,155 @@ pub(super) fn can_mutate_hub_memory(
     true
 }
 
+pub(super) fn clear_staging_meta(meta: &mut BTreeMap<String, Value>) {
+    meta.remove(REQUESTED_RECALL_META_KEY);
+    meta.remove(PINNED_BUDGET_BLOCKED_META_KEY);
+    meta.remove(PINNED_BUDGET_APPROVAL_ID_META_KEY);
+}
+
+pub(super) fn mark_pinned_budget_staged_meta(meta: &mut BTreeMap<String, Value>) {
+    meta.insert(
+        REQUESTED_RECALL_META_KEY.to_string(),
+        Value::String("pinned".to_string()),
+    );
+    meta.insert(
+        PINNED_BUDGET_BLOCKED_META_KEY.to_string(),
+        Value::Bool(true),
+    );
+}
+
+pub(super) fn extract_pinned_budget_staging_info(
+    meta: &BTreeMap<String, Value>,
+) -> (Option<String>, bool) {
+    let approval_id = meta
+        .get(PINNED_BUDGET_APPROVAL_ID_META_KEY)
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToString::to_string);
+    let was_blocked = meta.get(PINNED_BUDGET_BLOCKED_META_KEY) == Some(&Value::Bool(true));
+    (approval_id, was_blocked)
+}
+
+pub(super) fn is_still_pinned_budget_blocked(memory: &ProjectMemory) -> bool {
+    memory.confidence == MemoryConfidence::NeedsReview
+        && memory.meta.get(PINNED_BUDGET_BLOCKED_META_KEY) == Some(&Value::Bool(true))
+}
+
+/// Returns `true` when `existing` is already an active `Pinned` memory and the edited
+/// `(next_title, next_body)` does not grow its estimated pinned character footprint, allowing
+/// compaction edits even while a project is currently over budget.
+pub(super) fn is_shrinking_active_pinned_edit(
+    existing: &ProjectMemory,
+    next_title: &str,
+    next_body: &str,
+) -> bool {
+    existing.recall == MemoryRecallMode::Pinned
+        && existing.confidence != MemoryConfidence::NeedsReview
+        && estimate_memory_pinned_chars(next_title, next_body)
+            <= estimate_memory_pinned_chars(&existing.title, &existing.body)
+}
+
+/// Evaluates pinned budget overflow for an update to an existing Hub memory, skipping the check
+/// when the memory is already active `Pinned` and its rendered footprint is not growing.
+pub(super) async fn check_pinned_budget_for_existing_update(
+    state: &McpState,
+    existing: &ProjectMemory,
+    next_title: &str,
+    next_body: &str,
+    demoted_ids: &[String],
+    budget_chars: usize,
+) -> BridgeResult<Option<PinnedBudgetCheck>> {
+    if is_shrinking_active_pinned_edit(existing, next_title, next_body) {
+        return Ok(None);
+    }
+    check_pinned_budget_for_write(
+        state,
+        &existing.project_slug,
+        Some(&existing.id),
+        next_title,
+        next_body,
+        demoted_ids,
+        budget_chars,
+    )
+    .await
+}
+
+/// Auto-cancels any linked pending `memory_pinned_budget` Decision Cards when a memory that was
+/// previously budget-staged is no longer blocked after an MCP update/merge/checkpoint.
+pub(super) async fn maybe_cancel_resolved_pinned_budget_approvals(
+    state: &McpState,
+    project_slug: &str,
+    previous_meta: &BTreeMap<String, Value>,
+    updated: &ProjectMemory,
+    note: &str,
+) {
+    let (existing_approval_id, was_budget_blocked) =
+        extract_pinned_budget_staging_info(previous_meta);
+    if (existing_approval_id.is_some() || was_budget_blocked)
+        && !is_still_pinned_budget_blocked(updated)
+    {
+        cancel_pending_pinned_budget_approvals(
+            state,
+            project_slug,
+            &updated.id,
+            existing_approval_id.as_deref(),
+            note,
+        )
+        .await;
+    }
+}
+
+/// Best-effort auto-cancellation of pending `memory_pinned_budget` Decision Cards targeting
+/// `(project_slug, memory_id)` once an MCP mutation resolves, demotes, or deletes the memory.
+pub(super) async fn cancel_pending_pinned_budget_approvals(
+    state: &McpState,
+    project_slug: &str,
+    memory_id: &str,
+    hint_approval_id: Option<&str>,
+    note: &str,
+) {
+    let clean_slug = project_slug.trim().to_ascii_lowercase();
+    let target = build_pinned_budget_decision_target(&clean_slug, memory_id);
+    let mut ids = BTreeSet::new();
+
+    if let Some(hint_id) = hint_approval_id.map(str::trim).filter(|s| !s.is_empty())
+        && let Ok(Some(card)) = state.store.get_approval(hint_id).await
+        && card.state == ApprovalState::Pending
+        && card.project_slug.eq_ignore_ascii_case(&clean_slug)
+        && card.action_kind == PINNED_BUDGET_DECISION_ACTION_KIND
+        && card.target.eq_ignore_ascii_case(&target)
+    {
+        ids.insert(card.id);
+    }
+
+    if let Ok(pending) = state
+        .store
+        .list_approvals_with_kind(
+            ApprovalFilter {
+                project_slug: Some(clean_slug),
+                channel: None,
+                state: Some(ApprovalState::Pending),
+                limit: Some(200),
+            },
+            Some(ApprovalKind::Decision),
+        )
+        .await
+    {
+        for card in pending {
+            if card.action_kind == PINNED_BUDGET_DECISION_ACTION_KIND
+                && card.target.eq_ignore_ascii_case(&target)
+            {
+                ids.insert(card.id);
+            }
+        }
+    }
+
+    for card_id in ids {
+        let _ = state.store.auto_cancel_approval(&card_id, note).await;
+    }
+}
+
 /// Resolves effective `(recall_mode, confidence, staged, meta)` for a requested recall mode.
 pub(super) fn apply_pin_governance(
     requested: MemoryRecallMode,
@@ -254,14 +409,14 @@ pub(super) fn apply_pin_governance(
     BTreeMap<String, Value>,
 )> {
     if requested != MemoryRecallMode::Pinned {
-        if ctx.is_human_admin_turn {
-            meta.remove(REQUESTED_RECALL_META_KEY);
+        if ctx.default_confidence != MemoryConfidence::NeedsReview {
+            clear_staging_meta(&mut meta);
         }
         return Ok((requested, ctx.default_confidence, false, meta));
     }
 
     if ctx.is_human_admin_turn {
-        meta.remove(REQUESTED_RECALL_META_KEY);
+        clear_staging_meta(&mut meta);
         return Ok((
             MemoryRecallMode::Pinned,
             MemoryConfidence::Confirmed,
@@ -275,6 +430,8 @@ pub(super) fn apply_pin_governance(
             REQUESTED_RECALL_META_KEY.to_string(),
             Value::String("pinned".to_string()),
         );
+        meta.remove(PINNED_BUDGET_BLOCKED_META_KEY);
+        meta.remove(PINNED_BUDGET_APPROVAL_ID_META_KEY);
         return Ok((
             MemoryRecallMode::Hidden,
             MemoryConfidence::NeedsReview,
@@ -287,12 +444,209 @@ pub(super) fn apply_pin_governance(
         return Err(BridgeError::Forbidden);
     }
 
+    clear_staging_meta(&mut meta);
     Ok((
         MemoryRecallMode::Pinned,
         ctx.default_confidence,
         false,
         meta,
     ))
+}
+
+/// Evaluates the project's pinned memory budget before a direct `Pinned` write.
+///
+/// Returns `Ok(Some(check))` when saving/promoting the candidate would exceed `budget_chars`.
+/// When `demoted_ids` are superseded in the same write, checks whether demoting them frees enough
+/// room; if the candidate still overflows (and will therefore be staged as `Hidden` without
+/// demoting anything), returns the live check against all currently active pinned memories.
+pub(super) async fn check_pinned_budget_for_write(
+    state: &McpState,
+    project_slug: &str,
+    candidate_id: Option<&str>,
+    candidate_title: &str,
+    candidate_body: &str,
+    demoted_ids: &[String],
+    budget_chars: usize,
+) -> BridgeResult<Option<PinnedBudgetCheck>> {
+    let filter = MemoryFilter {
+        project_slug: Some(project_slug.to_string()),
+        recall: Some(MemoryRecallMode::Pinned),
+        exclude_hidden: true,
+        ..Default::default()
+    };
+    let mut existing = list_effective_or_store(state, project_slug, &filter).await?;
+    existing.retain(|m| m.project_slug == project_slug);
+
+    if !demoted_ids.is_empty() {
+        let demoted_set: BTreeSet<&str> = demoted_ids.iter().map(String::as_str).collect();
+        let after_demote: Vec<ProjectMemory> = existing
+            .iter()
+            .filter(|m| !demoted_set.contains(m.id.as_str()))
+            .cloned()
+            .collect();
+        let check_after_demote = evaluate_pinned_budget(
+            &after_demote,
+            candidate_id,
+            candidate_title,
+            candidate_body,
+            budget_chars,
+        );
+        if !check_after_demote.exceeds_budget {
+            return Ok(None);
+        }
+    }
+
+    let check = evaluate_pinned_budget(
+        &existing,
+        candidate_id,
+        candidate_title,
+        candidate_body,
+        budget_chars,
+    );
+    Ok(check.exceeds_budget.then_some(check))
+}
+
+/// Ensures a single deduplicated pending `memory_pinned_budget` Decision Card exists for `saved`
+/// and persists `meta.pinned_budget_approval_id` on the staged memory record.
+pub(super) async fn ensure_pinned_budget_decision_card(
+    state: &McpState,
+    project_slug: &str,
+    requester_id: &str,
+    saved: ProjectMemory,
+    check: &PinnedBudgetCheck,
+) -> BridgeResult<(ProjectMemory, String)> {
+    let target = build_pinned_budget_decision_target(project_slug, &saved.id);
+    let pending = state
+        .store
+        .list_approvals_with_kind(
+            ApprovalFilter {
+                project_slug: Some(project_slug.to_string()),
+                state: Some(ApprovalState::Pending),
+                limit: Some(200),
+                ..Default::default()
+            },
+            Some(ApprovalKind::Decision),
+        )
+        .await?;
+
+    let approval_id = if let Some(existing) = pending.into_iter().find(|apr| {
+        apr.project_slug.eq_ignore_ascii_case(project_slug)
+            && apr.state == ApprovalState::Pending
+            && apr.action_kind == PINNED_BUDGET_DECISION_ACTION_KIND
+            && apr.target == target
+    }) {
+        existing.id
+    } else {
+        let req = build_pinned_budget_decision_request(project_slug, requester_id, &saved, check);
+        state.store.create_approval(req).await?.id
+    };
+
+    let already_linked = saved
+        .meta
+        .get(PINNED_BUDGET_APPROVAL_ID_META_KEY)
+        .and_then(Value::as_str)
+        == Some(approval_id.as_str())
+        && saved
+            .meta
+            .get(PINNED_BUDGET_BLOCKED_META_KEY)
+            .and_then(Value::as_bool)
+            == Some(true)
+        && saved
+            .meta
+            .get(REQUESTED_RECALL_META_KEY)
+            .and_then(Value::as_str)
+            == Some("pinned");
+
+    let final_memory = if already_linked {
+        saved
+    } else {
+        let mut next_meta = saved.meta.clone();
+        mark_pinned_budget_staged_meta(&mut next_meta);
+        next_meta.insert(
+            PINNED_BUDGET_APPROVAL_ID_META_KEY.to_string(),
+            Value::String(approval_id.clone()),
+        );
+        state
+            .store
+            .update_memory(
+                &saved.id,
+                UpdateProjectMemory {
+                    meta: Some(next_meta),
+                    ..Default::default()
+                },
+            )
+            .await?
+    };
+
+    Ok((final_memory, approval_id))
+}
+
+/// Merges optional incoming scope vectors over an existing [`MemoryScope`], keeping the existing
+/// list whenever the incoming list is empty.
+pub(super) fn merge_memory_scope(
+    existing: &MemoryScope,
+    agents: Vec<String>,
+    modes: Vec<bridge_core::SkillMode>,
+) -> MemoryScope {
+    MemoryScope {
+        agents: if agents.is_empty() {
+            existing.agents.clone()
+        } else {
+            agents
+        },
+        modes: if modes.is_empty() {
+            existing.modes.clone()
+        } else {
+            modes
+        },
+    }
+}
+
+/// Ensures the deduplicated pinned-budget Decision Card exists, persists its ID on `saved`,
+/// notifies mutation hooks, and builds the structured `staged_for_budget_decision` response.
+pub(super) async fn finalize_staged_budget_decision(
+    state: &McpState,
+    project_slug: &str,
+    requester_id: &str,
+    saved: ProjectMemory,
+    check: &PinnedBudgetCheck,
+    merged_into: Option<&str>,
+) -> BridgeResult<Value> {
+    let (staged_mem, approval_id) =
+        ensure_pinned_budget_decision_card(state, project_slug, requester_id, saved, check).await?;
+    notify_memory_mutations(state, project_slug, &staged_mem.id, &[]).await;
+    Ok(staged_budget_decision_response(
+        &staged_mem,
+        &approval_id,
+        check,
+        merged_into,
+    ))
+}
+
+/// Builds the structured MCP response returned when a direct `Pinned` write overflows the pinned
+/// token budget and is staged with a Needs You Decision Card.
+pub(super) fn staged_budget_decision_response(
+    memory: &ProjectMemory,
+    approval_id: &str,
+    check: &PinnedBudgetCheck,
+    merged_into: Option<&str>,
+) -> Value {
+    let mut payload = json!({
+        "status": "staged_for_budget_decision",
+        "memory": memory,
+        "approval_id": approval_id,
+        "budget": check,
+        "note": PINNED_BUDGET_STAGED_NOTE,
+    });
+    if let Some(target_id) = merged_into
+        && let Some(obj) = payload.as_object_mut()
+    {
+        obj.insert(
+            "merged_into".to_string(),
+            Value::String(target_id.to_string()),
+        );
+    }
+    payload
 }
 
 pub(super) struct SupersedesCheck<'a> {
@@ -477,6 +831,28 @@ pub(super) async fn handle_repo_memory_override(
         .ok_or_else(|| {
             BridgeError::InvalidInput("repository memory is missing repo_path".to_string())
         })?;
+
+    let was_active_pinned =
+        mem.recall == MemoryRecallMode::Pinned && mem.confidence != MemoryConfidence::NeedsReview;
+    if recall_mode == Some(MemoryRecallMode::Pinned) && !was_active_pinned {
+        let settings = state.store.get_memory_settings(project_slug).await?;
+        if let Some(check) = check_pinned_budget_for_write(
+            state,
+            project_slug,
+            Some(&mem.id),
+            &mem.title,
+            &mem.body,
+            &[],
+            settings.pinned_char_budget,
+        )
+        .await?
+        {
+            return Err(BridgeError::Conflict(format!(
+                "pinning repository memory '{}' would exceed the pinned memory budget (~{} / {} tokens); demote or compact existing pinned memories first",
+                mem.slug, check.projected_tokens, check.budget_tokens
+            )));
+        }
+    }
 
     let ov = state
         .store

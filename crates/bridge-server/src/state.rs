@@ -16,7 +16,10 @@ use tokio::sync::{Notify, watch};
 use crate::auth::AuthConfig;
 use crate::build_lease::BuildLeaseService;
 use crate::cache::CacheLifecycleRegistry;
-use crate::context::{ContextHookRegistry, MemoryRecallHook};
+use crate::context::{
+    AutoCaptureHook, CheckpointHook, ContextHookRegistry, MemoryRecallHook,
+    register_builtin_context_hooks,
+};
 use crate::hooks::BridgeRuntimeStatus;
 use crate::item_diff::GithubDiffCache;
 use crate::memory::{EmbeddingConfig, MemoryEngine};
@@ -306,7 +309,7 @@ impl AppState {
             .with_repo_root_resolver(move |slug| baseline_for_memory.repo_path_for(slug)),
         );
         let context_hooks = ContextHookRegistry::new(Arc::clone(&store), Arc::new(SystemClock));
-        let _ = context_hooks.register(Arc::new(MemoryRecallHook::new(Arc::clone(&memory_engine))));
+        register_builtin_context_hooks(&context_hooks, Arc::clone(&memory_engine));
         let context_hooks = Arc::new(context_hooks);
         Self {
             store,
@@ -361,15 +364,19 @@ impl AppState {
     }
 
     /// Attaches a configured [`MemoryEngine`] (e.g. production `EmbeddingConfig::from_env()` or a
-    /// test double provider) and rebinds the built-in `memory.recall` context hook to it.
+    /// test double provider) and rebinds the built-in memory context hooks to it.
     #[must_use]
     pub fn with_memory_engine(mut self, memory_engine: Arc<MemoryEngine>) -> Self {
         self.memory_engine = Arc::clone(&memory_engine);
-        if let Ok(rebound) = self
+        let rebound = self
             .context_hooks
-            .clone_with_replaced(Arc::new(MemoryRecallHook::new(memory_engine)))
-        {
-            self.context_hooks = Arc::new(rebound);
+            .clone_with_replaced(Arc::new(MemoryRecallHook::new(Arc::clone(&memory_engine))))
+            .and_then(|reg| {
+                reg.clone_with_replaced(Arc::new(CheckpointHook::new(Arc::clone(&memory_engine))))
+            })
+            .and_then(|reg| reg.clone_with_replaced(Arc::new(AutoCaptureHook::new(memory_engine))));
+        if let Ok(reg) = rebound {
+            self.context_hooks = Arc::new(reg);
         }
         self
     }

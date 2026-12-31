@@ -34,7 +34,7 @@ use crate::cli::{
     ENV_BRIDGE_MEMORY_THROTTLE_MIN_AVAILABLE_MIB, ServeArgs, default_data_db_path,
     default_dispatch_config_path, non_empty_env, resolve_discord_bot_token, resolve_project_slug,
 };
-use crate::context::{ContextHookRegistry, MemoryRecallHook};
+use crate::context::{ContextHookRegistry, register_builtin_context_hooks};
 use crate::hooks::{
     BridgeRuntimeStatus, DiscordBridgeStatus, GitHubBridgeHooks, GitHubBridgeStatus,
     check_gh_available,
@@ -291,14 +291,7 @@ pub(super) async fn run_serve(args: ServeArgs) -> Result<()> {
         Arc::clone(&store_dyn),
         Arc::clone(&system_clock),
     ));
-    if let Err(err) =
-        context_hooks.register(Arc::new(MemoryRecallHook::new(Arc::clone(&memory_engine))))
-    {
-        warn!(
-            error = %err,
-            "failed to register built-in memory.recall context hook"
-        );
-    }
+    register_builtin_context_hooks(&context_hooks, Arc::clone(&memory_engine));
     let github_bridge = Arc::new(GitHubBridge::with_system_gh(Arc::clone(&store_dyn)));
     let hooks = Arc::new(
         GitHubBridgeHooks::new(
@@ -537,6 +530,7 @@ pub(super) async fn run_serve(args: ServeArgs) -> Result<()> {
         agent_id: None,
         run_id: None,
         reason: Some("hub graceful shutdown".to_string()),
+        trusted_origin: true,
     };
     if let Err(err) = context_hooks.dispatch_session_event(&shutdown_event).await {
         warn!(

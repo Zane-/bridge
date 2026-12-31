@@ -417,71 +417,114 @@ fn vector_encode_decode_l2_normalize_and_cosine_similarity() {
 fn settings_patch_enforces_bounds_and_defaults() {
     let defaults = ProjectMemorySettings::default_for_project("Bridge");
     assert_eq!(defaults.project_slug, "bridge");
-    assert_eq!(defaults.pinned_char_budget, 4_000);
+    assert_eq!(defaults.pinned_char_budget, DEFAULT_PINNED_CHAR_BUDGET);
+    assert_eq!(defaults.pinned_char_budget, 40_000);
+    assert_eq!(defaults.pinned_token_budget(), DEFAULT_PINNED_TOKEN_BUDGET);
     assert_eq!(defaults.ambient_char_budget, 4_000);
     assert_eq!(defaults.ambient_top_k, 5);
     assert_eq!(defaults.min_similarity_bps, 3_500);
     assert!(defaults.require_pin_approval);
+    assert_eq!(
+        defaults.auto_capture_policy,
+        MemoryAutoCapturePolicy::AgentDiscretion
+    );
+    assert_eq!(
+        defaults.auto_capture_max_per_turn,
+        DEFAULT_AUTO_CAPTURE_MAX_PER_TURN
+    );
     assert!(!defaults.mirror_to_disk);
 
     let updated = apply_memory_settings_patch(
         defaults.clone(),
         &UpdateProjectMemorySettings {
-            pinned_char_budget: Some(6_000),
+            pinned_char_budget: Some(50_000),
             ambient_char_budget: Some(5_000),
             ambient_top_k: Some(8),
             min_similarity_bps: Some(4_200),
             require_pin_approval: Some(false),
+            auto_capture_policy: Some(MemoryAutoCapturePolicy::RequireApproval),
+            auto_capture_max_per_turn: Some(4),
             mirror_to_disk: Some(true),
             embedding_provider: Some(Some("Ollama".to_string())),
             embedding_model: Some(Some("nomic-embed-text".to_string())),
         },
     )
     .unwrap();
-    assert_eq!(updated.pinned_char_budget, 6_000);
+    assert_eq!(updated.pinned_char_budget, 50_000);
+    assert_eq!(updated.pinned_token_budget(), 12_500);
+    assert_eq!(
+        updated.auto_capture_policy,
+        MemoryAutoCapturePolicy::RequireApproval
+    );
+    assert_eq!(updated.auto_capture_max_per_turn, 4);
     assert_eq!(updated.embedding_provider.as_deref(), Some("ollama"));
     assert_eq!(updated.embedding_model.as_deref(), Some("nomic-embed-text"));
     assert!(!updated.require_pin_approval);
     assert!(updated.mirror_to_disk);
 
-    // Clearing provider/model via JSON null works cleanly.
     let clear_patch: UpdateProjectMemorySettings =
         serde_json::from_str(r#"{"embedding_provider": null, "embedding_model": ""}"#).unwrap();
     let cleared = apply_memory_settings_patch(updated, &clear_patch).unwrap();
     assert_eq!(cleared.embedding_provider, None);
     assert_eq!(cleared.embedding_model, None);
 
-    // Out-of-range values fail validation.
-    assert!(
-        apply_memory_settings_patch(
-            defaults.clone(),
-            &UpdateProjectMemorySettings {
-                pinned_char_budget: Some(499),
-                ..Default::default()
-            }
-        )
-        .is_err()
+    for bad in [
+        UpdateProjectMemorySettings {
+            pinned_char_budget: Some(499),
+            ..Default::default()
+        },
+        UpdateProjectMemorySettings {
+            pinned_char_budget: Some(MAX_PINNED_CHAR_BUDGET + 1),
+            ..Default::default()
+        },
+        UpdateProjectMemorySettings {
+            auto_capture_max_per_turn: Some(0),
+            ..Default::default()
+        },
+        UpdateProjectMemorySettings {
+            auto_capture_max_per_turn: Some(MAX_AUTO_CAPTURE_MAX_PER_TURN + 1),
+            ..Default::default()
+        },
+        UpdateProjectMemorySettings {
+            ambient_top_k: Some(21),
+            ..Default::default()
+        },
+        UpdateProjectMemorySettings {
+            min_similarity_bps: Some(9_600),
+            ..Default::default()
+        },
+    ] {
+        assert!(apply_memory_settings_patch(defaults.clone(), &bad).is_err());
+    }
+}
+
+#[test]
+fn legacy_memory_json_payloads_deserialize_with_m3_defaults() {
+    let legacy_settings: ProjectMemorySettings = serde_json::from_str(
+        r#"{"project_slug":"legacy","pinned_char_budget":8000,"ambient_char_budget":4000,"ambient_top_k":5,"min_similarity_bps":3500,"require_pin_approval":true,"mirror_to_disk":false,"updated_at":""}"#,
+    )
+    .unwrap();
+    assert_eq!(legacy_settings.pinned_char_budget, 8_000);
+    assert_eq!(legacy_settings.pinned_token_budget(), 2_000);
+    assert_eq!(
+        legacy_settings.auto_capture_policy,
+        MemoryAutoCapturePolicy::AgentDiscretion
     );
-    assert!(
-        apply_memory_settings_patch(
-            defaults.clone(),
-            &UpdateProjectMemorySettings {
-                ambient_top_k: Some(21),
-                ..Default::default()
-            }
-        )
-        .is_err()
-    );
-    assert!(
-        apply_memory_settings_patch(
-            defaults,
-            &UpdateProjectMemorySettings {
-                min_similarity_bps: Some(9_600),
-                ..Default::default()
-            }
-        )
-        .is_err()
-    );
+    assert_eq!(legacy_settings.auto_capture_max_per_turn, 2);
+
+    let legacy_list: ProjectMemoriesResponse = serde_json::from_str(
+        r#"{"project_slug":"legacy","settings":{"project_slug":"legacy"},"counts":{"pinned":0,"ambient":0,"indexed":0,"hidden":0,"needs_review":0},"pinned_chars_used":0,"embedding_status":{"provider":"none","available":false,"embedded_count":0,"total_embeddable":0,"mode":"lexical_fallback"}}"#,
+    )
+    .unwrap();
+    assert_eq!(legacy_list.pinned_token_count, 0);
+    assert_eq!(legacy_list.pinned_token_budget, 0);
+
+    let legacy_recall: MemoryRecallResponse = serde_json::from_str(
+        r#"{"project_slug":"legacy","pinned_chars":0,"pinned_budget":4000,"pinned_dropped":0,"pinned_revision":"abc","ambient_chars":0,"ambient_budget":4000,"indexed_count":0,"retrieval_mode":"lexical_fallback","embedding_provider":"none","prompt_section":""}"#,
+    )
+    .unwrap();
+    assert_eq!(legacy_recall.pinned_token_count, 0);
+    assert_eq!(legacy_recall.pinned_token_budget, 0);
 }
 
 #[test]
@@ -573,4 +616,548 @@ fn prompt_formatter_budgets_sections_skips_unchanged_pinned_and_caps_index() {
     assert!(!refreshed.pinned_skipped);
     assert_ne!(refreshed.pinned_revision, first.pinned_revision);
     assert!(refreshed.prompt_section.contains("[PINNED MEMORIES]"));
+}
+
+#[test]
+fn auto_capture_policy_and_builtin_checkpoint_playbook_kinds() {
+    for policy in MemoryAutoCapturePolicy::ALL {
+        let s = policy.to_string();
+        assert_eq!(s, policy.as_str());
+        assert_eq!(MemoryAutoCapturePolicy::from_str(&s).unwrap(), policy);
+        assert_eq!(
+            MemoryAutoCapturePolicy::from_str(&s.to_ascii_uppercase()).unwrap(),
+            policy
+        );
+        let json = serde_json::to_string(&policy).unwrap();
+        let parsed: MemoryAutoCapturePolicy = serde_json::from_str(&json).unwrap();
+        assert_eq!(parsed, policy);
+    }
+    assert_eq!(
+        MemoryAutoCapturePolicy::from_str("agent-discretion").unwrap(),
+        MemoryAutoCapturePolicy::AgentDiscretion
+    );
+    assert_eq!(
+        MemoryAutoCapturePolicy::from_str("require-approval").unwrap(),
+        MemoryAutoCapturePolicy::RequireApproval
+    );
+    assert!(MemoryAutoCapturePolicy::from_str("auto").is_err());
+
+    assert!(BUILTIN_MEMORY_KINDS.contains(&"checkpoint"));
+    assert!(BUILTIN_MEMORY_KINDS.contains(&"playbook"));
+    assert_eq!(validate_memory_kind("checkpoint").unwrap(), "checkpoint");
+    assert_eq!(validate_memory_kind("  PLAYBOOK ").unwrap(), "playbook");
+
+    let md = "---\nschema: bridge-memory/v1\ntitle: M3 Workstream\nkind: checkpoint\n---\n## Goal\nShip M3\n";
+    let parsed = parse_memory_markdown(md, None).unwrap();
+    assert_eq!(parsed.kind, "checkpoint");
+}
+
+#[test]
+fn normalize_checkpoint_and_playbook_slugs() {
+    assert_eq!(
+        normalize_checkpoint_slug("Milestone M3 / Auto-Capture").unwrap(),
+        "checkpoint-milestone-m3-auto-capture"
+    );
+    assert_eq!(
+        normalize_checkpoint_slug("checkpoint-milestone-m3").unwrap(),
+        "checkpoint-milestone-m3"
+    );
+    assert_eq!(
+        normalize_checkpoint_slug("CHECKPOINT: auth_flow").unwrap(),
+        "checkpoint-auth-flow"
+    );
+    assert_eq!(
+        normalize_checkpoint_slug("../unsafe/path:name!!").unwrap(),
+        "checkpoint-unsafe-path-name"
+    );
+    assert!(normalize_checkpoint_slug("   ").is_err());
+    assert!(normalize_checkpoint_slug("!!!---///").is_err());
+
+    let long_ws = format!("milestone-{}", "segment-".repeat(20));
+    let long_slug = normalize_checkpoint_slug(&long_ws).unwrap();
+    assert!(long_slug.starts_with("checkpoint-"));
+    assert!(long_slug.len() <= MAX_MEMORY_SLUG_CHARS);
+    assert!(!long_slug.ends_with('-'));
+    assert!(validate_memory_slug(&long_slug).is_ok());
+
+    assert_eq!(
+        normalize_playbook_slug("SQLite WAL SQLITE_BUSY").unwrap(),
+        "playbook-sqlite-wal-sqlite-busy"
+    );
+    assert_eq!(
+        normalize_playbook_slug("playbook-sqlite-wal").unwrap(),
+        "playbook-sqlite-wal"
+    );
+    assert!(normalize_playbook_slug("").is_err());
+}
+
+#[test]
+fn checkpoint_and_playbook_sections_format_parse_round_trip() {
+    let checkpoint = CheckpointSections {
+        goal: "Ship deterministic M3 checkpointing & 10K token pinned budget.".to_string(),
+        current_state: "Core types implemented.\n\n```bash\n# Next Steps\necho ok\n```".to_string(),
+        key_decisions: vec![
+            "Default pinned budget set to 10,000 tokens (40,000 chars)".to_string(),
+            "Evict lowest-priority non-repo memories first".to_string(),
+        ],
+        touched_files: vec![
+            "crates/bridge-core/src/memory.rs".to_string(),
+            "crates/bridge-core/src/memory/checkpoint.rs".to_string(),
+        ],
+        open_risks: vec!["Legacy SQLite DBs must preserve customized budgets".to_string()],
+        next_steps: vec!["Wire MCP checkpoint tool in Wave M3-B".to_string()],
+    };
+    assert!(!checkpoint.is_empty());
+    let rendered = format_checkpoint_body(&checkpoint);
+    assert!(rendered.contains("## Goal"));
+    assert!(rendered.contains("## Touched Files"));
+    let parsed = parse_checkpoint_sections(&rendered);
+    assert_eq!(parsed, checkpoint);
+
+    // Partial checkpoint omits empty sections and round-trips cleanly.
+    let partial = CheckpointSections {
+        goal: "Fix race".to_string(),
+        ..Default::default()
+    };
+    let partial_md = format_checkpoint_body(&partial);
+    assert_eq!(partial_md, "## Goal\nFix race");
+    assert_eq!(parse_checkpoint_sections(&partial_md), partial);
+    assert!(CheckpointSections::default().is_empty());
+
+    // Alias headings and numbered lists parse cleanly.
+    let alias_md = "\
+### Objective:\nShip handoff\n\n\
+## Touched Files & Symbols\n1. crates/bridge-core/src/memory.rs\n* crates/bridge-store/src/schema.rs\n\n\
+## Open Risks & Blockers\n- Pending review\n";
+    let parsed_alias = parse_checkpoint_sections(alias_md);
+    assert_eq!(parsed_alias.goal, "Ship handoff");
+    assert_eq!(
+        parsed_alias.touched_files,
+        vec![
+            "crates/bridge-core/src/memory.rs",
+            "crates/bridge-store/src/schema.rs"
+        ]
+    );
+    assert_eq!(parsed_alias.open_risks, vec!["Pending review"]);
+
+    let playbook = PlaybookSections {
+        symptom: "SQLITE_BUSY under concurrent writes".to_string(),
+        root_cause: "Connection opened without WAL mode and busy_timeout.".to_string(),
+        diagnostic_steps: vec![
+            "Run PRAGMA journal_mode;".to_string(),
+            "Inspect PRAGMA busy_timeout;".to_string(),
+        ],
+        fix_pattern: "Enable WAL and set busy_timeout = 5000 before transactions.".to_string(),
+        regression_tests: vec!["cargo test -p bridge-store memories_tests".to_string()],
+    };
+    assert!(!playbook.is_empty());
+    let pb_md = format_playbook_body(&playbook);
+    assert_eq!(parse_playbook_sections(&pb_md), playbook);
+    assert!(PlaybookSections::default().is_empty());
+
+    // Secrets are scrubbed during formatting.
+    let secret = "ghp_1234567890abcdefghijklmnopqrstuvwxyzABCD";
+    let leaky = CheckpointSections {
+        goal: format!("Rotate token {secret}"),
+        ..Default::default()
+    };
+    assert!(!format_checkpoint_body(&leaky).contains(secret));
+}
+
+#[test]
+fn build_checkpoint_triggers_dedupes_bounds_and_redacts_secrets() {
+    let secret = "ghp_1234567890abcdefghijklmnopqrstuvwxyzABCD";
+    let long_path = format!(
+        "crates/very-long-workspace-subdir/{}/src/memory/checkpoint.rs",
+        "nested/".repeat(12)
+    );
+    let mut touched = vec![
+        "./crates\\bridge-core\\src\\memory.rs".to_string(),
+        "crates/bridge-core/src/memory.rs".to_string(), // duplicate after normalization
+        long_path,
+    ];
+    for i in 0..30 {
+        touched.push(format!("crates/mod-{i:02}/src/file_{i:02}.rs"));
+    }
+
+    let triggers = build_checkpoint_triggers(
+        "Milestone M3",
+        &touched,
+        Some("ms-3"),
+        Some("item:it-9"),
+        Some("th-42"),
+        &[
+            format!("error with {secret}"),
+            "MILESTONE M3".to_string(), // duplicate case-insensitively
+            "SQLITE_BUSY\nline2".to_string(),
+        ],
+    );
+
+    assert!(triggers.len() <= MAX_MEMORY_TRIGGERS);
+    assert!(triggers.contains(&"Milestone M3".to_string()));
+    assert!(triggers.contains(&"checkpoint-milestone-m3".to_string()));
+    assert!(triggers.contains(&"milestone:ms-3".to_string()));
+    assert!(triggers.contains(&"item:it-9".to_string()));
+    assert!(triggers.contains(&"thread:th-42".to_string()));
+    assert!(triggers.contains(&"crates/bridge-core/src/memory.rs".to_string()));
+    assert!(triggers.contains(&"SQLITE_BUSY line2".to_string()));
+    assert!(
+        triggers
+            .iter()
+            .any(|t| t.starts_with("**/") && t.ends_with("src/memory/checkpoint.rs")),
+        "long path should preserve trailing glob: {triggers:?}"
+    );
+    assert!(
+        !triggers.iter().any(|t| t.contains(secret)),
+        "secret leaked in triggers"
+    );
+    assert!(
+        triggers
+            .iter()
+            .all(|t| t.chars().count() <= MAX_MEMORY_TRIGGER_CHARS)
+    );
+    // Must pass canonical trigger validation cleanly.
+    assert!(normalize_memory_triggers(&triggers).is_ok());
+}
+
+#[test]
+fn token_estimation_and_pinned_budget_consistency() {
+    assert_eq!(estimate_tokens(0), 0);
+    assert_eq!(estimate_tokens(1), 1);
+    assert_eq!(estimate_tokens(4), 1);
+    assert_eq!(estimate_tokens(5), 2);
+    assert_eq!(
+        estimate_tokens(DEFAULT_PINNED_CHAR_BUDGET),
+        DEFAULT_PINNED_TOKEN_BUDGET
+    );
+    assert_eq!(estimate_memory_pinned_chars("", "   "), 0);
+    assert_eq!(estimate_memory_pinned_tokens("", ""), 0);
+
+    let mem = sample_memory(
+        "m-est",
+        "always-run-fmt",
+        "Always run fmt",
+        &"Rule body text. ".repeat(40),
+    );
+    let est = estimate_memory_pinned_chars(&mem.title, &mem.body);
+    assert_eq!(
+        estimate_memory_pinned_tokens(&mem.title, &mem.body),
+        estimate_tokens(est)
+    );
+
+    // Verify consistency with format_memory_prompt_section's rendered pinned item size.
+    let formatted = format_memory_prompt_section(&MemoryPromptInput {
+        pinned: &[mem],
+        ambient: &[],
+        indexed_concepts: &[],
+        indexed_count: 0,
+        pinned_char_budget: DEFAULT_PINNED_CHAR_BUDGET,
+        ambient_char_budget: DEFAULT_AMBIENT_CHAR_BUDGET,
+        skip_pinned_if_revision: None,
+    });
+    let section_header_len = "[PINNED MEMORIES]\nAlways follow these project rules:\n\n"
+        .chars()
+        .count();
+    let rendered_item_chars = formatted.pinned_chars.saturating_sub(section_header_len);
+    let diff = est.abs_diff(rendered_item_chars);
+    assert!(
+        diff <= 16,
+        "estimate ({est}) should closely match rendered pinned item size ({rendered_item_chars})"
+    );
+}
+
+fn pinned_mem(
+    id: &str,
+    slug: &str,
+    priority: u8,
+    updated_at: &str,
+    body_len: usize,
+    source: MemorySource,
+) -> ProjectMemory {
+    let mut m = sample_memory(id, slug, slug, &"x".repeat(body_len));
+    m.recall = MemoryRecallMode::Pinned;
+    m.confidence = MemoryConfidence::Confirmed;
+    m.priority = priority;
+    m.updated_at = updated_at.to_string();
+    m.source = source;
+    m
+}
+
+fn sample_pinned_pool() -> Vec<ProjectMemory> {
+    let m_high = pinned_mem(
+        "m-high",
+        "rule-high",
+        90,
+        "2026-12-30T10:00:00Z",
+        200,
+        MemorySource::Human,
+    );
+    let m_low_old = pinned_mem(
+        "m-low-old",
+        "rule-low-old",
+        20,
+        "2026-12-28T10:00:00Z",
+        180,
+        MemorySource::Human,
+    );
+    let m_low_new = pinned_mem(
+        "m-low-new",
+        "rule-low-new",
+        20,
+        "2026-12-29T10:00:00Z",
+        220,
+        MemorySource::Agent,
+    );
+    let m_repo = pinned_mem(
+        "repo:alpha:fixed",
+        "fixed",
+        10,
+        "2026-12-20T00:00:00Z",
+        200,
+        MemorySource::Repo,
+    );
+    let mut m_needs_review = pinned_mem(
+        "m-pending",
+        "pending-rule",
+        10,
+        "2026-12-21T00:00:00Z",
+        500,
+        MemorySource::Agent,
+    );
+    m_needs_review.confidence = MemoryConfidence::NeedsReview;
+    let mut m_ambient = pinned_mem(
+        "m-amb",
+        "amb-rule",
+        10,
+        "2026-12-21T00:00:00Z",
+        500,
+        MemorySource::Human,
+    );
+    m_ambient.recall = MemoryRecallMode::Ambient;
+    vec![
+        m_high,
+        m_low_old,
+        m_low_new,
+        m_repo,
+        m_needs_review,
+        m_ambient,
+    ]
+}
+
+#[test]
+fn evaluate_pinned_budget_exact_fit_and_update_exclusion() {
+    let existing = sample_pinned_pool();
+    let m_high = &existing[0];
+    let sum_active: usize = existing[..4]
+        .iter()
+        .map(|m| estimate_memory_pinned_chars(&m.title, &m.body))
+        .sum();
+    let c_high = estimate_memory_pinned_chars(&m_high.title, &m_high.body);
+
+    let cand_body = "y".repeat(250);
+    let c_cand = estimate_memory_pinned_chars("New rule", &cand_body);
+    let exact =
+        evaluate_pinned_budget(&existing, None, "New rule", &cand_body, sum_active + c_cand);
+    assert_eq!(exact.current_chars, sum_active);
+    assert_eq!(exact.existing_pinned.len(), 4);
+    assert!(!exact.exceeds_budget);
+    assert_eq!(exact.overflow_tokens, 0);
+    assert_eq!(exact.recommended_eviction_ids, Vec::<String>::new());
+
+    let update_check = evaluate_pinned_budget(
+        &existing,
+        Some(&m_high.id),
+        &m_high.title,
+        &m_high.body,
+        sum_active,
+    );
+    assert_eq!(update_check.current_chars, sum_active - c_high);
+    assert_eq!(update_check.projected_chars, sum_active);
+    assert!(!update_check.exceeds_budget);
+    assert!(
+        !update_check
+            .existing_pinned
+            .iter()
+            .any(|e| e.id == m_high.id)
+    );
+}
+
+#[test]
+fn evaluate_pinned_budget_greedy_eviction_and_repo_protection() {
+    let existing = sample_pinned_pool();
+    let m_low_old = &existing[1];
+    let m_repo = &existing[3];
+    let sum_active: usize = existing[..4]
+        .iter()
+        .map(|m| estimate_memory_pinned_chars(&m.title, &m.body))
+        .sum();
+    let c_low_old = estimate_memory_pinned_chars(&m_low_old.title, &m_low_old.body);
+    let c_repo = estimate_memory_pinned_chars(&m_repo.title, &m_repo.body);
+
+    let cand_body = "y".repeat(250);
+    let c_cand = estimate_memory_pinned_chars("New rule", &cand_body);
+
+    // Overflow of 100 chars skips repo memory (prio 10) and picks m-low-old (prio 20, older).
+    let overflow_1 = evaluate_pinned_budget(
+        &existing,
+        None,
+        "New rule",
+        &cand_body,
+        sum_active + c_cand - 100,
+    );
+    assert!(overflow_1.exceeds_budget);
+    assert_eq!(overflow_1.overflow_tokens, estimate_tokens(100));
+    assert_eq!(overflow_1.recommended_eviction_ids, vec!["m-low-old"]);
+    assert!(
+        overflow_1
+            .existing_pinned
+            .iter()
+            .find(|e| e.id == m_repo.id)
+            .unwrap()
+            .is_repo
+    );
+
+    // Larger overflow selects both m-low-old and m-low-new (still never repo).
+    let overflow_2 = evaluate_pinned_budget(
+        &existing,
+        None,
+        "New rule",
+        &cand_body,
+        sum_active + c_cand - (c_low_old + 50),
+    );
+    assert!(overflow_2.exceeds_budget);
+    assert_eq!(
+        overflow_2.recommended_eviction_ids,
+        vec!["m-low-old", "m-low-new"]
+    );
+
+    // Repo-only pinned memories cannot be evicted -> empty eviction list.
+    let repo_only = evaluate_pinned_budget(
+        std::slice::from_ref(m_repo),
+        None,
+        "New rule",
+        &cand_body,
+        c_repo + c_cand - 10,
+    );
+    assert!(repo_only.exceeds_budget);
+    assert_eq!(repo_only.recommended_eviction_ids, Vec::<String>::new());
+
+    // Single proposed memory exceeding entire budget -> empty eviction list.
+    let single_too_big = evaluate_pinned_budget(&existing, None, "Huge", &"z".repeat(600), 400);
+    assert!(single_too_big.exceeds_budget);
+    assert_eq!(
+        single_too_big.recommended_eviction_ids,
+        Vec::<String>::new()
+    );
+}
+
+#[test]
+fn pinned_budget_decision_target_round_trip() {
+    let target = build_pinned_budget_decision_target("Alpha", "mem-123");
+    assert_eq!(target, "memory:alpha:mem-123");
+    assert_eq!(
+        parse_pinned_budget_decision_target(&target),
+        Some(("alpha", "mem-123"))
+    );
+    assert_eq!(
+        parse_pinned_budget_decision_target("memory:alpha:repo:alpha:my-rule"),
+        Some(("alpha", "repo:alpha:my-rule"))
+    );
+    assert_eq!(parse_pinned_budget_decision_target("goal:123"), None);
+    assert_eq!(parse_pinned_budget_decision_target("memory:alpha:"), None);
+    assert_eq!(parse_pinned_budget_decision_target("memory::mem-1"), None);
+    assert_eq!(parse_pinned_budget_decision_target("memory:alpha"), None);
+}
+
+#[test]
+fn pinned_budget_decision_card_with_and_without_evictions() {
+    let m_low = pinned_mem(
+        "m-low",
+        "legacy-lint-rule",
+        20,
+        "2026-12-20T00:00:00Z",
+        400,
+        MemorySource::Human,
+    );
+    let m_repo = pinned_mem(
+        "repo:alpha:core",
+        "core-rule",
+        80,
+        "2026-12-25T00:00:00Z",
+        400,
+        MemorySource::Repo,
+    );
+    let candidate = pinned_mem(
+        "m-new",
+        "new-deploy-rule",
+        90,
+        "2026-12-30T00:00:00Z",
+        300,
+        MemorySource::Agent,
+    );
+
+    let budget = estimate_memory_pinned_chars(&m_low.title, &m_low.body)
+        + estimate_memory_pinned_chars(&m_repo.title, &m_repo.body)
+        + 100;
+    let check = evaluate_pinned_budget(
+        &[m_low, m_repo.clone()],
+        None,
+        &candidate.title,
+        &candidate.body,
+        budget,
+    );
+    assert_eq!(check.recommended_eviction_ids, vec!["m-low"]);
+
+    let card = build_pinned_budget_decision_request("Alpha", "claude-mac", &candidate, &check);
+    assert_eq!(card.project_slug, "alpha");
+    assert_eq!(card.channel, "general");
+    assert_eq!(card.requester_id, "claude-mac");
+    assert_eq!(card.kind, crate::ApprovalKind::Decision);
+    assert_eq!(card.action_kind, PINNED_BUDGET_DECISION_ACTION_KIND);
+    assert_eq!(card.target, "memory:alpha:m-new");
+    assert_eq!(card.options.len(), 4);
+
+    let option_specs: Vec<&crate::ApprovalOptionSpec> = card
+        .options
+        .iter()
+        .map(|o| match o {
+            crate::ApprovalOptionInput::Structured(spec) => Some(spec),
+            crate::ApprovalOptionInput::Label(_) => None,
+        })
+        .map(|opt| opt.expect("expected structured option"))
+        .collect();
+    assert_eq!(option_specs[0].label, PINNED_BUDGET_OPT_EVICT);
+    assert!(option_specs[0].recommended);
+    let evict_desc = option_specs[0].description.as_deref().unwrap();
+    assert!(evict_desc.contains("legacy-lint-rule"));
+    assert!(evict_desc.contains("tokens"));
+    assert_eq!(option_specs[1].label, PINNED_BUDGET_OPT_COMPACT);
+    assert_eq!(option_specs[2].label, PINNED_BUDGET_OPT_KEEP_AMBIENT);
+    assert_eq!(option_specs[3].label, PINNED_BUDGET_OPT_DISCARD);
+    assert_eq!(option_specs.iter().filter(|s| s.recommended).count(), 1);
+    assert!(card.details.contains("legacy-lint-rule"));
+    assert!(card.details.contains("core-rule"));
+    assert!(card.details.contains("evict to ambient"));
+
+    let huge_check =
+        evaluate_pinned_budget(&[m_repo], None, &candidate.title, &candidate.body, 100);
+    assert_eq!(huge_check.recommended_eviction_ids, Vec::<String>::new());
+    let no_evict_card = build_pinned_budget_decision_request("alpha", "", &candidate, &huge_check);
+    assert_eq!(no_evict_card.requester_id, crate::SYSTEM_AUTHOR_ID);
+    let labels: Vec<&str> = no_evict_card
+        .options
+        .iter()
+        .map(|o| match o {
+            crate::ApprovalOptionInput::Structured(spec) => spec.label.as_str(),
+            crate::ApprovalOptionInput::Label(l) => l.as_str(),
+        })
+        .collect();
+    assert_eq!(
+        labels,
+        vec![
+            PINNED_BUDGET_OPT_COMPACT,
+            PINNED_BUDGET_OPT_KEEP_AMBIENT,
+            PINNED_BUDGET_OPT_DISCARD
+        ]
+    );
 }

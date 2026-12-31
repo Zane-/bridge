@@ -82,6 +82,10 @@ async fn readonly_caller_rejected_on_all_writes_and_allowed_on_reads() {
             "bridge_memory_forget",
             json!({ "project": "x", "id": "mem-1" }),
         ),
+        (
+            "bridge_memory_checkpoint",
+            json!({ "project": "x", "workstream": "m3", "title": "T", "body": "B" }),
+        ),
     ];
 
     for (tool_name, args) in write_calls {
@@ -213,6 +217,10 @@ async fn dispatched_session_posts_are_marked_and_it_cannot_act_for_the_agent() {
         (
             "bridge_memory_forget",
             json!({ "project": "x", "id": "mem-1" }),
+        ),
+        (
+            "bridge_memory_checkpoint",
+            json!({ "project": "x", "workstream": "m3", "title": "T", "body": "B" }),
         ),
     ] {
         let (is_err, body) = call_tool(&dispatched, &base, tool, args).await.unwrap();

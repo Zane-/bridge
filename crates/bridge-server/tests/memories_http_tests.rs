@@ -427,7 +427,16 @@ async fn full_crud_filters_supersedes_pinned_budget_and_repo_memory_override() -
         .await?;
     assert_eq!(del_repo, StatusCode::BAD_REQUEST);
 
-    // Pinned budget overflow indicator turns true when pinned chars exceed configured budget.
+    // Pinned budget overflow indicator turns true when configured budget is lowered below existing
+    // pinned content (while default budget allows expanding the body first).
+    let grow_resp = server
+        .patch_json(
+            &format!("/api/memories/{pinned_id}"),
+            Some(&admin),
+            json!({ "body": "Rule detail. ".repeat(60) }),
+        )
+        .await?;
+    assert_eq!(grow_resp.status(), StatusCode::OK);
     let _ = server
         .patch_json(
             "/api/projects/alpha/memories/settings",
@@ -435,17 +444,15 @@ async fn full_crud_filters_supersedes_pinned_budget_and_repo_memory_override() -
             json!({ "pinned_char_budget": 500 }),
         )
         .await?;
-    let _ = server
-        .patch_json(
-            &format!("/api/memories/{pinned_id}"),
-            Some(&admin),
-            json!({ "body": "Rule detail. ".repeat(60) }),
-        )
-        .await?;
     let overflowed = server
         .get_json("/api/projects/alpha/memories", Some(&admin))
         .await?;
     assert_eq!(overflowed["pinned_budget_overflow"], true);
+    assert_eq!(overflowed["pinned_token_budget"], 125);
+    assert!(
+        overflowed["pinned_token_count"].as_u64().unwrap_or(0) > 125,
+        "expected pinned_token_count > 125 when over budget: {overflowed}"
+    );
 
     // Delete a hub memory cleanly.
     let deleted = server

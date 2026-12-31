@@ -7,12 +7,21 @@ use std::io::Write as _;
 use std::path::{Path, PathBuf};
 
 use bridge_core::{
-    BridgeError, BridgeResult, BridgeStore, MemoryExportFile, MemoryFilter, MemorySource,
-    ProjectMemory, UpdateProjectMemory, is_valid_project_slug, parse_memory_markdown,
+    BridgeError, BridgeResult, BridgeStore, MemoryConfidence, MemoryExportFile, MemoryFilter,
+    MemoryRecallMode, MemorySource, ProjectMemory, UpdateProjectMemory,
+    estimate_memory_pinned_chars, is_valid_project_slug, parse_memory_markdown,
     render_memory_markdown, validate_memory_slug,
 };
 use serde::{Deserialize, Serialize};
+use serde_json::Value;
 use uuid::Uuid;
+
+use crate::memory::budget::{
+    PINNED_BUDGET_APPROVAL_ID_META_KEY, PINNED_BUDGET_BLOCKED_META_KEY,
+    auto_cancel_pinned_budget_approvals, clear_pinned_staging_meta, evaluate_project_pinned_budget,
+    mark_pinned_budget_staged_meta, stage_memory_for_budget_decision,
+};
+use crate::state::AppState;
 
 /// Summary returned by [`sync_project_mirror`].
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -32,6 +41,10 @@ pub struct MemoryImportOutcome {
     pub updated: Vec<ProjectMemory>,
     /// Slugs skipped because they already existed and `overwrite_existing == false`.
     pub skipped: Vec<String>,
+    /// Deduplicated `memory_pinned_budget` Decision Card IDs created/reused when imported pinned
+    /// entries exceeded the project's pinned token budget.
+    #[serde(default)]
+    pub staged_approval_ids: Vec<String>,
     /// Per-file validation or parse errors.
     pub errors: Vec<String>,
 }
@@ -318,6 +331,227 @@ pub async fn import_project_memories(
             input.source = MemorySource::Import;
             match store.create_memory(input).await {
                 Ok(created) => outcome.created.push(created),
+                Err(err) => outcome.errors.push(format!("{label}: {err}")),
+            }
+        }
+    }
+
+    Ok(outcome)
+}
+
+async fn overwrite_imported_memory(
+    state: &AppState,
+    clean_project: &str,
+    clean_author: &str,
+    existing: &ProjectMemory,
+    doc: bridge_core::ParsedMemoryDocument,
+    overflow_check: Option<bridge_core::PinnedBudgetCheck>,
+) -> BridgeResult<(ProjectMemory, Option<String>)> {
+    let existing_approval_id = existing
+        .meta
+        .get(PINNED_BUDGET_APPROVAL_ID_META_KEY)
+        .and_then(Value::as_str)
+        .map(ToString::to_string);
+    let was_budget_blocked =
+        existing.meta.get(PINNED_BUDGET_BLOCKED_META_KEY) == Some(&Value::Bool(true));
+
+    let mut next_meta = doc.meta;
+    let (next_recall, next_confidence) = if overflow_check.is_some() {
+        mark_pinned_budget_staged_meta(&mut next_meta);
+        if let Some(ref apr_id) = existing_approval_id {
+            next_meta.insert(
+                PINNED_BUDGET_APPROVAL_ID_META_KEY.to_string(),
+                Value::String(apr_id.clone()),
+            );
+        }
+        (MemoryRecallMode::Hidden, MemoryConfidence::NeedsReview)
+    } else {
+        if doc.confidence != MemoryConfidence::NeedsReview {
+            clear_pinned_staging_meta(&mut next_meta);
+        }
+        (doc.recall, doc.confidence)
+    };
+
+    let patch = UpdateProjectMemory {
+        title: Some(doc.title),
+        body: Some(doc.body),
+        recall: Some(next_recall),
+        kind: Some(doc.kind),
+        concepts: Some(doc.concepts),
+        triggers: Some(doc.triggers),
+        scope: Some(doc.scope),
+        priority: Some(doc.priority),
+        source: Some(MemorySource::Import),
+        confidence: Some(next_confidence),
+        links: Some(doc.links),
+        meta: Some(next_meta),
+        ..UpdateProjectMemory::default()
+    };
+    let updated = state.store.update_memory(&existing.id, patch).await?;
+    if let Some(check) = overflow_check {
+        let decision =
+            stage_memory_for_budget_decision(state, clean_project, clean_author, updated, check)
+                .await?;
+        return Ok((decision.memory, Some(decision.approval_id)));
+    }
+    state
+        .memory_engine
+        .on_memory_mutated(clean_project, &updated.id, false)
+        .await;
+    if (existing_approval_id.is_some() || was_budget_blocked)
+        && updated.confidence != MemoryConfidence::NeedsReview
+    {
+        auto_cancel_pinned_budget_approvals(
+            state,
+            clean_project,
+            &updated.id,
+            existing_approval_id.as_deref(),
+            "Resolved via POST /api/projects/{slug}/memories/import",
+        )
+        .await;
+    }
+    Ok((updated, None))
+}
+
+async fn create_imported_memory(
+    state: &AppState,
+    clean_project: &str,
+    clean_author: &str,
+    doc: bridge_core::ParsedMemoryDocument,
+    overflow_check: Option<bridge_core::PinnedBudgetCheck>,
+) -> BridgeResult<(ProjectMemory, Option<String>)> {
+    let mut input = doc.into_create_input(clean_project, MemorySource::Import, clean_author, None);
+    // Enforce strict project binding and import provenance.
+    input.project_slug = clean_project.to_string();
+    input.source = MemorySource::Import;
+    if overflow_check.is_some() {
+        input.recall = MemoryRecallMode::Hidden;
+        input.confidence = MemoryConfidence::NeedsReview;
+        mark_pinned_budget_staged_meta(&mut input.meta);
+    } else if input.confidence != MemoryConfidence::NeedsReview {
+        clear_pinned_staging_meta(&mut input.meta);
+    }
+    let created = state.store.create_memory(input).await?;
+    if let Some(check) = overflow_check {
+        let decision =
+            stage_memory_for_budget_decision(state, clean_project, clean_author, created, check)
+                .await?;
+        return Ok((decision.memory, Some(decision.approval_id)));
+    }
+    state
+        .memory_engine
+        .on_memory_mutated(clean_project, &created.id, false)
+        .await;
+    Ok((created, None))
+}
+
+/// Imports portable Open-Knowledge Markdown files into `project_slug` while strictly enforcing
+/// the project's pinned token budget per file against effective memories (Hub SQLite + trusted
+/// `.bridge/memory/`).
+///
+/// Any imported `Pinned` memory that would exceed `settings.pinned_char_budget` (excluding
+/// shrinking overwrites of an already-active `Pinned` memory) is staged via
+/// [`stage_memory_for_budget_decision`] (`Hidden` + `NeedsReview` + deduplicated Decision Card)
+/// instead of activating directly as `Pinned` + `Confirmed`.
+///
+/// # Errors
+/// Returns [`BridgeError::InvalidInput`] if `project_slug` or `author_id` is blank, or any
+/// fatal storage lookup error.
+pub async fn import_project_memories_with_budget(
+    state: &AppState,
+    project_slug: &str,
+    files: &[MemoryExportFile],
+    author_id: &str,
+    overwrite_existing: bool,
+) -> BridgeResult<MemoryImportOutcome> {
+    let clean_project = project_slug.trim().to_ascii_lowercase();
+    if clean_project.is_empty() {
+        return Err(BridgeError::InvalidInput(
+            "project_slug must not be empty".to_string(),
+        ));
+    }
+    let clean_author = author_id.trim();
+    if clean_author.is_empty() {
+        return Err(BridgeError::InvalidInput(
+            "author_id must not be empty".to_string(),
+        ));
+    }
+
+    let mut outcome = MemoryImportOutcome::default();
+    for (idx, file) in files.iter().enumerate() {
+        let label = if file.path.trim().is_empty() {
+            format!("file[{idx}]")
+        } else {
+            file.path.trim().to_string()
+        };
+        let fallback = (!file.path.trim().is_empty()).then_some(file.path.as_str());
+        let doc = match parse_memory_markdown(&file.content, fallback) {
+            Ok(parsed) => parsed,
+            Err(err) => {
+                outcome.errors.push(format!("{label}: {err}"));
+                continue;
+            }
+        };
+
+        let existing = state
+            .store
+            .get_memory_by_slug(&clean_project, &doc.slug)
+            .await?;
+        if existing.is_some() && !overwrite_existing {
+            outcome.skipped.push(doc.slug);
+            continue;
+        }
+
+        let is_shrinking_active_pinned = existing.as_ref().is_some_and(|e| {
+            e.recall == MemoryRecallMode::Pinned
+                && e.confidence != MemoryConfidence::NeedsReview
+                && estimate_memory_pinned_chars(&doc.title, &doc.body)
+                    <= estimate_memory_pinned_chars(&e.title, &e.body)
+        });
+        let overflow_check =
+            if doc.recall == MemoryRecallMode::Pinned && !is_shrinking_active_pinned {
+                let (_, check) = evaluate_project_pinned_budget(
+                    state,
+                    &clean_project,
+                    existing.as_ref().map(|e| e.id.as_str()),
+                    &doc.title,
+                    &doc.body,
+                )
+                .await?;
+                check.exceeds_budget.then_some(check)
+            } else {
+                None
+            };
+
+        if let Some(existing) = existing {
+            match overwrite_imported_memory(
+                state,
+                &clean_project,
+                clean_author,
+                &existing,
+                doc,
+                overflow_check,
+            )
+            .await
+            {
+                Ok((mem, staged_apr)) => {
+                    if let Some(apr_id) = staged_apr {
+                        outcome.staged_approval_ids.push(apr_id);
+                    }
+                    outcome.updated.push(mem);
+                }
+                Err(err) => outcome.errors.push(format!("{label}: {err}")),
+            }
+        } else {
+            match create_imported_memory(state, &clean_project, clean_author, doc, overflow_check)
+                .await
+            {
+                Ok((mem, staged_apr)) => {
+                    if let Some(apr_id) = staged_apr {
+                        outcome.staged_approval_ids.push(apr_id);
+                    }
+                    outcome.created.push(mem);
+                }
                 Err(err) => outcome.errors.push(format!("{label}: {err}")),
             }
         }

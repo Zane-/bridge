@@ -8,6 +8,7 @@ mod forum;
 mod git_ops;
 mod goals;
 mod memory;
+mod memory_checkpoint;
 mod memory_helpers;
 mod memory_schemas;
 mod merge;
@@ -45,8 +46,8 @@ pub use work::{
     authorize_project_codepaths, authorize_project_default_branch, authorize_project_repo,
 };
 
-/// All supported MCP tool names in deterministic order (69 tools).
-pub const TOOL_NAMES: [&str; 69] = [
+/// All supported MCP tool names in deterministic order (70 tools).
+pub const TOOL_NAMES: [&str; 70] = [
     "bridge_register",
     "bridge_agent_avatar_set",
     "bridge_who",
@@ -116,6 +117,7 @@ pub const TOOL_NAMES: [&str; 69] = [
     "bridge_memory_index",
     "bridge_memory_update",
     "bridge_memory_forget",
+    "bridge_memory_checkpoint",
 ];
 
 pub use bridge_core::CALL_SESSION_TOOLS;
@@ -172,6 +174,7 @@ pub fn is_mutating_tool(tool_name: &str) -> bool {
             | "bridge_memory_remember"
             | "bridge_memory_update"
             | "bridge_memory_forget"
+            | "bridge_memory_checkpoint"
     )
 }
 
@@ -234,6 +237,7 @@ pub fn is_dispatched_session_tool_for_profile(tool_name: &str, profile: Permissi
                 | "bridge_memory_remember"
                 | "bridge_memory_update"
                 | "bridge_memory_forget"
+                | "bridge_memory_checkpoint"
         ),
     }
 }
@@ -466,6 +470,9 @@ async fn invoke_json_tool(
         "bridge_memory_index" => memory::handle_memory_index(state, caller, raw_args).await,
         "bridge_memory_update" => memory::handle_memory_update(state, caller, raw_args).await,
         "bridge_memory_forget" => memory::handle_memory_forget(state, caller, raw_args).await,
+        "bridge_memory_checkpoint" => {
+            memory_checkpoint::handle_memory_checkpoint(state, caller, raw_args).await
+        }
         _ => return Err((ERR_INVALID_PARAMS, format!("unknown tool: '{name}'"))),
     })
 }

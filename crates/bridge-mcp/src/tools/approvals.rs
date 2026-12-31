@@ -8,7 +8,7 @@ use std::str::FromStr;
 
 use bridge_core::{
     AgentRole, ApprovalFilter, ApprovalKind, ApprovalOptionInput, ApprovalState, BridgeError,
-    CreateApproval, MemberRole,
+    CreateApproval, MemberRole, PINNED_BUDGET_DECISION_ACTION_KIND,
 };
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -68,6 +68,12 @@ pub(super) async fn handle_approval_request(
         ),
         ApprovalKind::Decision => (args.action_kind, args.target),
     };
+    if action_kind
+        .trim()
+        .eq_ignore_ascii_case(PINNED_BUDGET_DECISION_ACTION_KIND)
+    {
+        return Err(BridgeError::Forbidden);
+    }
 
     let created = state
         .store

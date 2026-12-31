@@ -3,11 +3,17 @@
 use std::collections::BTreeMap;
 
 use bridge_core::{
-    BridgeError, BridgeStore, CreateProjectMemory, HubEvent, MemoryConfidence,
-    MemoryEmbeddingRecord, MemoryFilter, MemoryLink, MemoryLinkRel, MemoryRecallMode, MemoryScope,
-    MemorySource, RecordMemoryRecall, SkillMode, UpdateProjectMemory, UpdateProjectMemorySettings,
-    UpsertRepoMemoryOverride, cosine_similarity, l2_normalize, parse_memory_markdown,
-    render_memory_markdown,
+    ApprovalKind, BridgeError, BridgeStore, CheckpointSections, CreateProjectMemory,
+    DEFAULT_AUTO_CAPTURE_MAX_PER_TURN, DEFAULT_PINNED_CHAR_BUDGET, DEFAULT_PINNED_TOKEN_BUDGET,
+    HubEvent, MAX_AUTO_CAPTURE_MAX_PER_TURN, MAX_PINNED_CHAR_BUDGET, MemoryAutoCapturePolicy,
+    MemoryConfidence, MemoryEmbeddingRecord, MemoryFilter, MemoryLink, MemoryLinkRel,
+    MemoryRecallMode, MemoryScope, MemorySource, PINNED_BUDGET_DECISION_ACTION_KIND,
+    PlaybookSections, RecordMemoryRecall, SkillMode, UpdateProjectMemory,
+    UpdateProjectMemorySettings, UpsertRepoMemoryOverride, build_checkpoint_triggers,
+    build_pinned_budget_decision_request, cosine_similarity, evaluate_pinned_budget,
+    format_checkpoint_body, format_playbook_body, l2_normalize, normalize_checkpoint_slug,
+    normalize_playbook_slug, parse_checkpoint_sections, parse_memory_markdown,
+    parse_playbook_sections, render_memory_markdown,
 };
 use bridge_store::SqliteStore;
 use serde_json::json;
@@ -795,11 +801,20 @@ async fn settings_defaults_persistence_validation_and_repo_overrides() {
 
     let defaults = store.get_memory_settings("Alpha").await.unwrap();
     assert_eq!(defaults.project_slug, "alpha");
-    assert_eq!(defaults.pinned_char_budget, 4_000);
+    assert_eq!(defaults.pinned_char_budget, DEFAULT_PINNED_CHAR_BUDGET);
+    assert_eq!(defaults.pinned_token_budget(), DEFAULT_PINNED_TOKEN_BUDGET);
     assert_eq!(defaults.ambient_char_budget, 4_000);
     assert_eq!(defaults.ambient_top_k, 5);
     assert_eq!(defaults.min_similarity_bps, 3_500);
     assert!(defaults.require_pin_approval);
+    assert_eq!(
+        defaults.auto_capture_policy,
+        MemoryAutoCapturePolicy::AgentDiscretion
+    );
+    assert_eq!(
+        defaults.auto_capture_max_per_turn,
+        DEFAULT_AUTO_CAPTURE_MAX_PER_TURN
+    );
     assert!(!defaults.mirror_to_disk);
     assert_eq!(defaults.embedding_provider, None);
     assert_eq!(defaults.embedding_model, None);
@@ -808,11 +823,13 @@ async fn settings_defaults_persistence_validation_and_repo_overrides() {
         .upsert_memory_settings(
             "alpha",
             UpdateProjectMemorySettings {
-                pinned_char_budget: Some(6_500),
+                pinned_char_budget: Some(50_000),
                 ambient_char_budget: Some(5_500),
                 ambient_top_k: Some(8),
                 min_similarity_bps: Some(4_000),
                 require_pin_approval: Some(false),
+                auto_capture_policy: Some(MemoryAutoCapturePolicy::RequireApproval),
+                auto_capture_max_per_turn: Some(4),
                 mirror_to_disk: Some(true),
                 embedding_provider: Some(Some("ollama".to_string())),
                 embedding_model: Some(Some("nomic-embed-text".to_string())),
@@ -821,7 +838,14 @@ async fn settings_defaults_persistence_validation_and_repo_overrides() {
         .await
         .expect("upsert settings");
     assert_ne!(saved.updated_at, "");
+    assert_eq!(saved.pinned_char_budget, 50_000);
+    assert_eq!(saved.pinned_token_budget(), 12_500);
     assert!(!saved.require_pin_approval);
+    assert_eq!(
+        saved.auto_capture_policy,
+        MemoryAutoCapturePolicy::RequireApproval
+    );
+    assert_eq!(saved.auto_capture_max_per_turn, 4);
     assert!(saved.mirror_to_disk);
 
     let loaded = store.get_memory_settings("alpha").await.unwrap();
@@ -829,22 +853,222 @@ async fn settings_defaults_persistence_validation_and_repo_overrides() {
 
     // Other projects remain unaffected at defaults.
     let beta_defaults = store.get_memory_settings("beta").await.unwrap();
+    assert_eq!(beta_defaults.pinned_char_budget, DEFAULT_PINNED_CHAR_BUDGET);
     assert!(beta_defaults.require_pin_approval);
+    assert_eq!(
+        beta_defaults.auto_capture_policy,
+        MemoryAutoCapturePolicy::AgentDiscretion
+    );
+    assert_eq!(
+        beta_defaults.auto_capture_max_per_turn,
+        DEFAULT_AUTO_CAPTURE_MAX_PER_TURN
+    );
     assert!(!beta_defaults.mirror_to_disk);
 
     // Out-of-bounds settings rejected.
-    assert!(matches!(
-        store
+    for bad in [
+        UpdateProjectMemorySettings {
+            pinned_char_budget: Some(100),
+            ..Default::default()
+        },
+        UpdateProjectMemorySettings {
+            pinned_char_budget: Some(MAX_PINNED_CHAR_BUDGET + 1),
+            ..Default::default()
+        },
+        UpdateProjectMemorySettings {
+            auto_capture_max_per_turn: Some(MAX_AUTO_CAPTURE_MAX_PER_TURN + 1),
+            ..Default::default()
+        },
+    ] {
+        assert!(matches!(
+            store.upsert_memory_settings("alpha", bad).await,
+            Err(BridgeError::InvalidInput(_))
+        ));
+    }
+}
+
+#[tokio::test]
+async fn legacy_memory_settings_schema_migrates_idempotently_via_store_open() {
+    let db_path = std::env::temp_dir().join(format!(
+        "bridge-m3-legacy-settings-{}.db",
+        uuid::Uuid::new_v4()
+    ));
+
+    {
+        let conn = rusqlite::Connection::open(&db_path).expect("open raw sqlite");
+        conn.execute_batch(
+            "CREATE TABLE project_memory_settings (
+                project_slug TEXT PRIMARY KEY NOT NULL,
+                pinned_char_budget INTEGER NOT NULL DEFAULT 4000,
+                ambient_char_budget INTEGER NOT NULL DEFAULT 4000,
+                ambient_top_k INTEGER NOT NULL DEFAULT 5,
+                min_similarity_bps INTEGER NOT NULL DEFAULT 3500,
+                require_pin_approval INTEGER NOT NULL DEFAULT 1,
+                mirror_to_disk INTEGER NOT NULL DEFAULT 0,
+                embedding_provider TEXT,
+                embedding_model TEXT,
+                updated_at TEXT NOT NULL
+            );
+            INSERT INTO project_memory_settings (
+                project_slug, pinned_char_budget, ambient_char_budget, ambient_top_k,
+                min_similarity_bps, require_pin_approval, mirror_to_disk,
+                embedding_provider, embedding_model, updated_at
+            ) VALUES (
+                'alpha', 8000, 4000, 5, 3500, 1, 0, NULL, NULL, '2026-12-30T00:00:00Z'
+            );",
+        )
+        .expect("seed legacy schema");
+    }
+
+    {
+        let store = SqliteStore::open(&db_path).expect("migrate legacy store");
+        let alpha = store.get_memory_settings("alpha").await.unwrap();
+        assert_eq!(alpha.pinned_char_budget, 8_000);
+        assert_eq!(
+            alpha.auto_capture_policy,
+            MemoryAutoCapturePolicy::AgentDiscretion
+        );
+        assert_eq!(alpha.auto_capture_max_per_turn, 2);
+
+        assert!(matches!(
+            store
+                .upsert_memory_settings(
+                    "alpha",
+                    UpdateProjectMemorySettings {
+                        auto_capture_max_per_turn: Some(0),
+                        ..Default::default()
+                    },
+                )
+                .await,
+            Err(BridgeError::InvalidInput(_))
+        ));
+
+        let updated = store
             .upsert_memory_settings(
                 "alpha",
                 UpdateProjectMemorySettings {
-                    pinned_char_budget: Some(100),
+                    auto_capture_policy: Some(MemoryAutoCapturePolicy::Disabled),
+                    auto_capture_max_per_turn: Some(1),
                     ..Default::default()
-                }
+                },
             )
-            .await,
-        Err(BridgeError::InvalidInput(_))
-    ));
+            .await
+            .unwrap();
+        assert_eq!(updated.pinned_char_budget, 8_000);
+        assert_eq!(
+            updated.auto_capture_policy,
+            MemoryAutoCapturePolicy::Disabled
+        );
+        assert_eq!(updated.auto_capture_max_per_turn, 1);
+
+        let fresh_beta = store.get_memory_settings("beta").await.unwrap();
+        assert_eq!(fresh_beta.pinned_char_budget, DEFAULT_PINNED_CHAR_BUDGET);
+    }
+
+    // Second open must be idempotent and preserve updated M3 settings.
+    {
+        let reopened = SqliteStore::open(&db_path).expect("reopen migrated store");
+        let alpha = reopened.get_memory_settings("alpha").await.unwrap();
+        assert_eq!(alpha.pinned_char_budget, 8_000);
+        assert_eq!(alpha.auto_capture_policy, MemoryAutoCapturePolicy::Disabled);
+        assert_eq!(alpha.auto_capture_max_per_turn, 1);
+    }
+
+    let _ = std::fs::remove_file(&db_path);
+    let _ = std::fs::remove_file(db_path.with_extension("db-wal"));
+    let _ = std::fs::remove_file(db_path.with_extension("db-shm"));
+}
+
+#[tokio::test]
+async fn checkpoint_playbook_persistence_and_pinned_budget_decision_card() {
+    let store = SqliteStore::open_in_memory().expect("open store");
+
+    let cp_sections = CheckpointSections {
+        goal: "Deliver M3 checkpoints".to_string(),
+        current_state: "Core store ready".to_string(),
+        key_decisions: vec!["10K token pinned budget".to_string()],
+        touched_files: vec!["crates/bridge-core/src/memory.rs".to_string()],
+        open_risks: vec!["Keep legacy DBs compatible".to_string()],
+        next_steps: vec!["Wire MCP checkpoint tool".to_string()],
+    };
+    let mut cp_in = mk_create(
+        "alpha",
+        Some(&normalize_checkpoint_slug("Milestone M3").unwrap()),
+        "Checkpoint: Milestone M3",
+        &format_checkpoint_body(&cp_sections),
+    );
+    cp_in.kind = "checkpoint".to_string();
+    cp_in.triggers = build_checkpoint_triggers(
+        "Milestone M3",
+        &cp_sections.touched_files,
+        Some("ms-3"),
+        None,
+        Some("th-1"),
+        &[],
+    );
+    let cp_saved = store.create_memory(cp_in).await.expect("create checkpoint");
+    assert_eq!(cp_saved.kind, "checkpoint");
+    assert_eq!(cp_saved.slug, "checkpoint-milestone-m3");
+    assert_eq!(parse_checkpoint_sections(&cp_saved.body), cp_sections);
+
+    let pb_sections = PlaybookSections {
+        symptom: "Lock contention error".to_string(),
+        root_cause: "Missing WAL pragma".to_string(),
+        diagnostic_steps: vec!["Check PRAGMA journal_mode".to_string()],
+        fix_pattern: "Set WAL + busy_timeout".to_string(),
+        regression_tests: vec!["memories_tests".to_string()],
+    };
+    let mut pb_in = mk_create(
+        "alpha",
+        Some(&normalize_playbook_slug("SQLite Lock Contention").unwrap()),
+        "Playbook: SQLite Lock Contention",
+        &format_playbook_body(&pb_sections),
+    );
+    pb_in.kind = "playbook".to_string();
+    let pb_saved = store.create_memory(pb_in).await.expect("create playbook");
+    assert_eq!(pb_saved.kind, "playbook");
+    assert_eq!(parse_playbook_sections(&pb_saved.body), pb_sections);
+
+    // Verify decision card built by build_pinned_budget_decision_request persists cleanly.
+    let mut existing_in = mk_create(
+        "alpha",
+        Some("existing-low"),
+        "Existing low priority rule",
+        &"Rule detail ".repeat(50),
+    );
+    existing_in.recall = MemoryRecallMode::Pinned;
+    existing_in.priority = 20;
+    let existing = store.create_memory(existing_in).await.unwrap();
+
+    let mut cand_in = mk_create(
+        "alpha",
+        Some("new-high"),
+        "New high priority rule",
+        &"Important rule ".repeat(40),
+    );
+    cand_in.recall = MemoryRecallMode::Ambient;
+    cand_in.confidence = MemoryConfidence::NeedsReview;
+    cand_in.priority = 95;
+    let candidate = store.create_memory(cand_in).await.unwrap();
+
+    let check = evaluate_pinned_budget(
+        std::slice::from_ref(&existing),
+        None,
+        &candidate.title,
+        &candidate.body,
+        800,
+    );
+    assert!(check.exceeds_budget);
+    assert_eq!(check.recommended_eviction_ids, vec![existing.id.clone()]);
+
+    let req = build_pinned_budget_decision_request("alpha", "claude-mac", &candidate, &check);
+    let created_card = store
+        .create_approval(req)
+        .await
+        .expect("persist pinned budget decision card");
+    assert_eq!(created_card.kind, ApprovalKind::Decision);
+    assert_eq!(created_card.action_kind, PINNED_BUDGET_DECISION_ACTION_KIND);
+    assert_eq!(created_card.options.len(), 4);
 }
 
 #[tokio::test]

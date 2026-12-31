@@ -1,5 +1,6 @@
 import type {
   AgentRole,
+  MemoryAutoCapturePolicy,
   MemoryConfidence,
   MemoryEmbeddingStatus,
   MemoryExportFile,
@@ -31,10 +32,13 @@ export type MemoryIconName =
   | 'code-branch'
   | 'file'
   | 'check'
+  | 'check-circle'
   | 'info'
   | 'alert'
   | 'shield'
-  | 'clock';
+  | 'clock'
+  | 'terminal'
+  | 'lock';
 
 export type MemoryFilterMode = 'all' | MemoryRecallMode | 'needs_review';
 
@@ -45,6 +49,12 @@ export const MEMORY_RECALL_MODES: readonly MemoryRecallMode[] = [
   'hidden',
 ];
 
+export const MEMORY_AUTO_CAPTURE_POLICIES: readonly MemoryAutoCapturePolicy[] = [
+  'agent_discretion',
+  'require_approval',
+  'disabled',
+];
+
 export const BUILTIN_MEMORY_KINDS = [
   'preference',
   'decision',
@@ -53,6 +63,8 @@ export const BUILTIN_MEMORY_KINDS = [
   'gotcha',
   'glossary',
   'person',
+  'checkpoint',
+  'playbook',
 ] as const;
 
 export type BuiltinMemoryKind = (typeof BUILTIN_MEMORY_KINDS)[number];
@@ -71,6 +83,12 @@ export const MEMORY_SKILL_MODES: readonly SkillMode[] = [
   'health_check',
 ];
 
+export const CHARS_PER_ESTIMATED_TOKEN = 4;
+export const DEFAULT_PINNED_TOKEN_BUDGET = 10_000;
+export const DEFAULT_PINNED_CHAR_BUDGET = 40_000;
+export const DEFAULT_AUTO_CAPTURE_POLICY: MemoryAutoCapturePolicy = 'agent_discretion';
+export const DEFAULT_AUTO_CAPTURE_MAX_PER_TURN = 2;
+
 export const MEMORY_LIMITS = {
   titleMax: 160,
   slugMax: 80,
@@ -79,22 +97,26 @@ export const MEMORY_LIMITS = {
   maxConceptLen: 48,
   maxTriggers: 24,
   pinnedBudgetMin: 500,
-  pinnedBudgetMax: 12_000,
+  pinnedBudgetMax: 60_000,
   ambientBudgetMin: 500,
   ambientBudgetMax: 12_000,
   topKMin: 1,
   topKMax: 20,
   minSimBpsMin: 1_000,
   minSimBpsMax: 9_500,
+  autoCaptureMaxPerTurnMin: 1,
+  autoCaptureMaxPerTurnMax: 5,
 } as const;
 
 export const DEFAULT_MEMORY_SETTINGS: Omit<ProjectMemorySettings, 'project_slug' | 'updated_at'> = {
-  pinned_char_budget: 4_000,
+  pinned_char_budget: DEFAULT_PINNED_CHAR_BUDGET,
   ambient_char_budget: 4_000,
   ambient_top_k: 5,
   min_similarity_bps: 3_500,
   require_pin_approval: true,
   mirror_to_disk: false,
+  auto_capture_policy: DEFAULT_AUTO_CAPTURE_POLICY,
+  auto_capture_max_per_turn: DEFAULT_AUTO_CAPTURE_MAX_PER_TURN,
   embedding_provider: null,
   embedding_model: null,
 };
@@ -202,21 +224,157 @@ export function formatMemoryConfidenceMeta(
   return MEMORY_CONFIDENCE_META.confirmed;
 }
 
-const KIND_LABELS: Record<string, string> = {
-  preference: 'Preference',
-  decision: 'Decision',
-  architecture: 'Architecture',
-  workflow: 'Workflow',
-  gotcha: 'Gotcha',
-  glossary: 'Glossary',
-  person: 'Person',
+export interface MemoryKindMeta {
+  kind: string;
+  label: string;
+  tone: MemoryBadgeTone;
+  icon: MemoryIconName;
+  description: string;
+}
+
+const BUILTIN_KIND_META: Record<BuiltinMemoryKind, MemoryKindMeta> = {
+  preference: {
+    kind: 'preference',
+    label: 'Preference',
+    tone: 'neutral',
+    icon: 'user',
+    description: 'Team and owner workflow or style preferences.',
+  },
+  decision: {
+    kind: 'decision',
+    label: 'Decision',
+    tone: 'neutral',
+    icon: 'check-circle',
+    description: 'Durable technical or product decision and its rationale.',
+  },
+  architecture: {
+    kind: 'architecture',
+    label: 'Architecture',
+    tone: 'neutral',
+    icon: 'layers',
+    description: 'System boundaries, invariants, and component contracts.',
+  },
+  workflow: {
+    kind: 'workflow',
+    label: 'Workflow',
+    tone: 'neutral',
+    icon: 'code-branch',
+    description: 'Build, release, review, or repository process rules.',
+  },
+  gotcha: {
+    kind: 'gotcha',
+    label: 'Gotcha',
+    tone: 'warning',
+    icon: 'alert',
+    description: 'Known pitfall, edge case, or subtle footgun to avoid.',
+  },
+  glossary: {
+    kind: 'glossary',
+    label: 'Glossary',
+    tone: 'neutral',
+    icon: 'file',
+    description: 'Project-specific terminology and canonical definitions.',
+  },
+  person: {
+    kind: 'person',
+    label: 'Person',
+    tone: 'neutral',
+    icon: 'user',
+    description: 'Ownership, contacts, and review responsibility.',
+  },
+  checkpoint: {
+    kind: 'checkpoint',
+    label: 'Checkpoint',
+    tone: 'accent',
+    icon: 'clock',
+    description: 'Living compacted workstream state for seamless cross-session handoff.',
+  },
+  playbook: {
+    kind: 'playbook',
+    label: 'Playbook',
+    tone: 'success',
+    icon: 'terminal',
+    description: 'Verified root-cause debugging steps, fix pattern, and regression checks.',
+  },
 };
+
+export const MEMORY_KIND_TEMPLATES: Partial<Record<BuiltinMemoryKind, string>> = {
+  checkpoint: [
+    '## Goal',
+    '- ',
+    '',
+    '## Current State',
+    '- ',
+    '',
+    '## Key Decisions',
+    '- ',
+    '',
+    '## Touched Files & Symbols',
+    '- ',
+    '',
+    '## Open Risks',
+    '- ',
+    '',
+    '## Next Steps',
+    '- ',
+  ].join('\n'),
+  playbook: [
+    '## Symptom & Error Signatures',
+    '- ',
+    '',
+    '## Verified Root Cause',
+    '- ',
+    '',
+    '## Diagnostic Steps',
+    '1. ',
+    '',
+    '## Fix Pattern',
+    '- ',
+    '',
+    '## Regression Tests',
+    '- ',
+  ].join('\n'),
+};
+
+export function getMemoryKindTemplate(kind: string | null | undefined): string | null {
+  const lower = (kind ?? '').trim().toLowerCase();
+  if (lower in MEMORY_KIND_TEMPLATES) {
+    return MEMORY_KIND_TEMPLATES[lower as BuiltinMemoryKind] ?? null;
+  }
+  return null;
+}
+
+export function isMemoryKindTemplateBody(body: string): boolean {
+  const trimmed = body.trim();
+  if (!trimmed) return false;
+  for (const tpl of Object.values(MEMORY_KIND_TEMPLATES)) {
+    if (tpl && trimmed === tpl.trim()) return true;
+  }
+  return false;
+}
+
+export function applyMemoryKindTemplate(
+  currentBody: string,
+  kind: string | null | undefined,
+  mode: 'prefill' | 'insert',
+): string {
+  const template = getMemoryKindTemplate(kind);
+  if (!template) return currentBody;
+  if (!currentBody.trim()) return template;
+  if (mode === 'prefill') {
+    return isMemoryKindTemplateBody(currentBody) ? template : currentBody;
+  }
+  if (currentBody.trim() === template.trim()) return currentBody;
+  return `${currentBody.trimEnd()}\n\n${template}`;
+}
 
 export function formatMemoryKindLabel(kind: string | null | undefined): string {
   const raw = (kind ?? '').trim();
   if (!raw) return 'Note';
   const lower = raw.toLowerCase();
-  if (KIND_LABELS[lower]) return KIND_LABELS[lower];
+  if (lower in BUILTIN_KIND_META) {
+    return BUILTIN_KIND_META[lower as BuiltinMemoryKind].label;
+  }
   const stripped = lower.startsWith('custom:') ? raw.slice('custom:'.length).trim() : raw;
   if (!stripped) return 'Custom';
   return stripped
@@ -224,6 +382,151 @@ export function formatMemoryKindLabel(kind: string | null | undefined): string {
     .filter(Boolean)
     .map((part) => part.charAt(0).toUpperCase() + part.slice(1))
     .join(' ');
+}
+
+export function formatMemoryKindMeta(kind: string | null | undefined): MemoryKindMeta {
+  const raw = (kind ?? '').trim();
+  const lower = raw.toLowerCase();
+  if (lower in BUILTIN_KIND_META) {
+    return BUILTIN_KIND_META[lower as BuiltinMemoryKind];
+  }
+  return {
+    kind: raw || 'note',
+    label: formatMemoryKindLabel(raw),
+    tone: 'neutral',
+    icon: 'file',
+    description: 'Custom project memory category.',
+  };
+}
+
+export interface AutoCapturePolicyMeta {
+  policy: MemoryAutoCapturePolicy;
+  label: string;
+  shortLabel: string;
+  description: string;
+  tone: MemoryBadgeTone;
+  icon: MemoryIconName;
+}
+
+const AUTO_CAPTURE_POLICY_META: Record<MemoryAutoCapturePolicy, AutoCapturePolicyMeta> = {
+  agent_discretion: {
+    policy: 'agent_discretion',
+    label: 'Agent Discretion',
+    shortLabel: 'Agent Discretion',
+    description: 'Agents auto-save ambient facts, checkpoints, and playbooks at turn end.',
+    tone: 'success',
+    icon: 'sparkles',
+  },
+  require_approval: {
+    policy: 'require_approval',
+    label: 'Require Approval',
+    shortLabel: 'Require Approval',
+    description: 'Even ambient auto-captures stage in Needs Review until an admin approves.',
+    tone: 'warning',
+    icon: 'shield',
+  },
+  disabled: {
+    policy: 'disabled',
+    label: 'Disabled',
+    shortLabel: 'Disabled',
+    description: 'Manual and explicit remember only — post-turn auto-capture is off.',
+    tone: 'muted',
+    icon: 'lock',
+  },
+};
+
+export function normalizeAutoCapturePolicy(raw: unknown): MemoryAutoCapturePolicy {
+  if (typeof raw === 'string') {
+    const clean = raw.trim().toLowerCase();
+    if (clean === 'agent_discretion' || clean === 'require_approval' || clean === 'disabled') {
+      return clean;
+    }
+  }
+  return DEFAULT_AUTO_CAPTURE_POLICY;
+}
+
+export function normalizeAutoCaptureMaxPerTurn(raw: unknown): number {
+  if (typeof raw === 'number' && Number.isFinite(raw)) {
+    return Math.max(
+      MEMORY_LIMITS.autoCaptureMaxPerTurnMin,
+      Math.min(MEMORY_LIMITS.autoCaptureMaxPerTurnMax, Math.round(raw)),
+    );
+  }
+  return DEFAULT_AUTO_CAPTURE_MAX_PER_TURN;
+}
+
+export function formatAutoCapturePolicyMeta(
+  policy: string | null | undefined,
+): AutoCapturePolicyMeta {
+  return AUTO_CAPTURE_POLICY_META[normalizeAutoCapturePolicy(policy)];
+}
+
+export type NeedsReviewReason = 'pinned_budget_blocked' | 'auto_captured' | 'pin_proposal';
+
+export interface NeedsReviewReasonMeta {
+  reason: NeedsReviewReason;
+  label: string;
+  badgeLabel: string;
+  tone: MemoryBadgeTone;
+  icon: MemoryIconName;
+  requestedRecallMode: 'pinned' | 'ambient';
+  approvalId: string | null;
+}
+
+export function classifyNeedsReviewReason(
+  memory: Pick<ProjectMemory, 'meta'> | null | undefined,
+): NeedsReviewReason {
+  const meta = memory?.meta ?? {};
+  if (meta.pinned_budget_blocked === true) {
+    return 'pinned_budget_blocked';
+  }
+  if (meta.auto_captured === true && meta.requested_recall_mode !== 'pinned') {
+    return 'auto_captured';
+  }
+  return 'pin_proposal';
+}
+
+export function formatNeedsReviewReasonMeta(
+  memory: Pick<ProjectMemory, 'meta'> | null | undefined,
+): NeedsReviewReasonMeta {
+  const meta = memory?.meta ?? {};
+  const reason = classifyNeedsReviewReason(memory);
+  const approvalId =
+    typeof meta.pinned_budget_approval_id === 'string' && meta.pinned_budget_approval_id.trim()
+      ? meta.pinned_budget_approval_id.trim()
+      : null;
+
+  if (reason === 'pinned_budget_blocked') {
+    return {
+      reason,
+      label: 'Pinned budget full',
+      badgeLabel: 'Budget Full',
+      tone: 'danger',
+      icon: 'alert',
+      requestedRecallMode: 'pinned',
+      approvalId,
+    };
+  }
+  if (reason === 'auto_captured') {
+    return {
+      reason,
+      label: 'Auto-captured · Needs Approval',
+      badgeLabel: 'Auto-Captured',
+      tone: 'accent',
+      icon: 'sparkles',
+      requestedRecallMode: 'ambient',
+      approvalId: null,
+    };
+  }
+  return {
+    reason,
+    label: 'Pin requested',
+    badgeLabel: 'Pin Request',
+    tone: 'warning',
+    icon: 'pin',
+    requestedRecallMode: 'pinned',
+    approvalId: null,
+  };
 }
 
 export function slugifyMemoryText(input: string, maxLen: number = MEMORY_LIMITS.slugMax): string {
@@ -528,22 +831,67 @@ export function allowedRecallModesForRole(
 }
 
 // ---------------------------------------------------------------------------
-// Budget, summary, and health formatting
+// Budget, token estimation, summary, and health formatting
 // ---------------------------------------------------------------------------
+
+export function estimateMemoryTokens(chars: number): number {
+  if (!Number.isFinite(chars) || chars <= 0) return 0;
+  return Math.ceil(chars / CHARS_PER_ESTIMATED_TOKEN);
+}
+
+export function estimateMemoryItemTokens(
+  memory: Pick<ProjectMemory, 'title' | 'body'> | null | undefined,
+): number {
+  if (!memory) return 0;
+  const titleLen = typeof memory.title === 'string' ? memory.title.length : 0;
+  const bodyLen = typeof memory.body === 'string' ? memory.body.length : 0;
+  return estimateMemoryTokens(titleLen + bodyLen);
+}
+
+function formatShortTokens(tokens: number): string {
+  const safe = Math.max(0, Math.round(Number.isFinite(tokens) ? tokens : 0));
+  if (safe < 1_000) return String(safe);
+  const roundedTenths = Math.round((safe / 1_000) * 10) / 10;
+  const formatted = Number.isInteger(roundedTenths)
+    ? String(roundedTenths)
+    : roundedTenths.toFixed(1).replace(/\.0$/, '');
+  return `${formatted}k`;
+}
+
+export function formatTokenCount(tokens: number, budgetTokens?: number): string {
+  if (budgetTokens !== undefined) {
+    return `~${formatShortTokens(tokens)} / ${formatShortTokens(budgetTokens)} tokens`;
+  }
+  return `~${formatShortTokens(tokens)} tokens`;
+}
 
 export interface PinnedBudgetMetrics {
   used: number;
   budget: number;
+  tokensUsed: number;
+  tokenBudget: number;
+  overflowTokens: number;
   ratio: number;
   percent: number;
   overflowChars: number;
   level: 'ok' | 'warning' | 'overflow';
+  /** Token-first display label, e.g. "~2,400 / 10,000 tokens (24%)" */
+  tokenLabel: string;
+  /** Compact token summary, e.g. "~2.4k / 10k tokens" */
+  compactTokenLabel: string;
+  /** Secondary character count detail, e.g. "9,600 / 40,000 chars (24%)" */
+  charLabel: string;
+  /** Character-level label preserved for backwards compatibility. */
   label: string;
 }
 
 export function computePinnedBudgetMetrics(
   pinnedCharsUsed: number,
   pinnedCharBudget: number,
+  opts?: {
+    pinnedTokenCount?: number | null;
+    pinnedTokenBudget?: number | null;
+  },
 ): PinnedBudgetMetrics {
   const used = Math.max(0, Math.round(Number.isFinite(pinnedCharsUsed) ? pinnedCharsUsed : 0));
   const budget = Math.max(
@@ -554,17 +902,76 @@ export function computePinnedBudgetMetrics(
         : DEFAULT_MEMORY_SETTINGS.pinned_char_budget,
     ),
   );
-  const ratio = used / budget;
-  const percent = Math.round(ratio * 100);
+  const tokensUsed =
+    typeof opts?.pinnedTokenCount === 'number' &&
+    Number.isFinite(opts.pinnedTokenCount) &&
+    opts.pinnedTokenCount >= 0
+      ? Math.round(opts.pinnedTokenCount)
+      : estimateMemoryTokens(used);
+  const tokenBudget =
+    typeof opts?.pinnedTokenBudget === 'number' &&
+    Number.isFinite(opts.pinnedTokenBudget) &&
+    opts.pinnedTokenBudget > 0
+      ? Math.round(opts.pinnedTokenBudget)
+      : estimateMemoryTokens(budget);
+
+  const charRatio = used / budget;
+  const tokenRatio = tokenBudget > 0 ? tokensUsed / tokenBudget : charRatio;
+  const ratio = Math.max(charRatio, tokenRatio);
+  const percent = Math.round(tokenRatio * 100);
   const overflowChars = Math.max(0, used - budget);
+  const overflowTokens = Math.max(0, tokensUsed - tokenBudget);
   const level: PinnedBudgetMetrics['level'] =
-    overflowChars > 0 ? 'overflow' : ratio >= 0.8 ? 'warning' : 'ok';
-  const label =
+    overflowChars > 0 || overflowTokens > 0 ? 'overflow' : ratio >= 0.8 ? 'warning' : 'ok';
+
+  const charPercent = Math.round(charRatio * 100);
+  const charLabel =
     overflowChars > 0
       ? `${used.toLocaleString()} / ${budget.toLocaleString()} chars (+${overflowChars.toLocaleString()} over)`
-      : `${used.toLocaleString()} / ${budget.toLocaleString()} chars (${percent}%)`;
+      : `${used.toLocaleString()} / ${budget.toLocaleString()} chars (${charPercent}%)`;
+  const tokenLabel =
+    overflowTokens > 0
+      ? `~${tokensUsed.toLocaleString()} / ${tokenBudget.toLocaleString()} tokens (+${overflowTokens.toLocaleString()} over)`
+      : `~${tokensUsed.toLocaleString()} / ${tokenBudget.toLocaleString()} tokens (${percent}%)`;
+  const compactTokenLabel = formatTokenCount(tokensUsed, tokenBudget);
 
-  return { used, budget, ratio, percent, overflowChars, level, label };
+  return {
+    used,
+    budget,
+    tokensUsed,
+    tokenBudget,
+    overflowTokens,
+    ratio,
+    percent,
+    overflowChars,
+    level,
+    tokenLabel,
+    compactTokenLabel,
+    charLabel,
+    label: charLabel,
+  };
+}
+
+export function rankPinnedEvictionCandidates(
+  memories: ReadonlyArray<ProjectMemory>,
+  excludeMemoryId?: string | null,
+): ProjectMemory[] {
+  return memories
+    .filter(
+      (m) =>
+        m.recall === 'pinned' &&
+        m.confidence !== 'needs_review' &&
+        (!excludeMemoryId || m.id !== excludeMemoryId),
+    )
+    .sort((a, b) => {
+      const aRepo = isRepoManagedMemory(a) ? 1 : 0;
+      const bRepo = isRepoManagedMemory(b) ? 1 : 0;
+      if (aRepo !== bRepo) return aRepo - bRepo;
+      if (a.priority !== b.priority) return a.priority - b.priority;
+      const updatedCmp = (a.updated_at || '').localeCompare(b.updated_at || '');
+      if (updatedCmp !== 0) return updatedCmp;
+      return estimateMemoryItemTokens(b) - estimateMemoryItemTokens(a);
+    });
 }
 
 export function formatMemorySummaryLine(counts: ProjectMemoriesCounts | null | undefined): string {
@@ -1446,6 +1853,10 @@ export function normalizeProjectMemoriesResponse(
       typeof settingsRaw.mirror_to_disk === 'boolean'
         ? settingsRaw.mirror_to_disk
         : DEFAULT_MEMORY_SETTINGS.mirror_to_disk,
+    auto_capture_policy: normalizeAutoCapturePolicy(settingsRaw.auto_capture_policy),
+    auto_capture_max_per_turn: normalizeAutoCaptureMaxPerTurn(
+      settingsRaw.auto_capture_max_per_turn,
+    ),
     embedding_provider:
       typeof settingsRaw.embedding_provider === 'string' ? settingsRaw.embedding_provider : null,
     embedding_model:
@@ -1496,15 +1907,36 @@ export function normalizeProjectMemoriesResponse(
     mode: typeof embRaw.mode === 'string' ? embRaw.mode : 'lexical_fallback',
   };
 
+  const pinnedCharsUsed =
+    typeof obj.pinned_chars_used === 'number' && Number.isFinite(obj.pinned_chars_used)
+      ? obj.pinned_chars_used
+      : derivedPinnedChars;
+  const pinnedTokenCount =
+    typeof obj.pinned_token_count === 'number' &&
+    Number.isFinite(obj.pinned_token_count) &&
+    obj.pinned_token_count >= 0
+      ? Math.round(obj.pinned_token_count)
+      : estimateMemoryTokens(pinnedCharsUsed);
+  const pinnedTokenBudget =
+    typeof obj.pinned_token_budget === 'number' &&
+    Number.isFinite(obj.pinned_token_budget) &&
+    obj.pinned_token_budget > 0
+      ? Math.round(obj.pinned_token_budget)
+      : estimateMemoryTokens(settings.pinned_char_budget);
+  const pinnedBudgetOverflow =
+    typeof obj.pinned_budget_overflow === 'boolean'
+      ? obj.pinned_budget_overflow
+      : pinnedCharsUsed > settings.pinned_char_budget;
+
   return {
     project_slug:
       typeof obj.project_slug === 'string' && obj.project_slug ? obj.project_slug : projectSlug,
     settings,
     counts,
-    pinned_chars_used:
-      typeof obj.pinned_chars_used === 'number' && Number.isFinite(obj.pinned_chars_used)
-        ? obj.pinned_chars_used
-        : derivedPinnedChars,
+    pinned_chars_used: pinnedCharsUsed,
+    pinned_token_count: pinnedTokenCount,
+    pinned_token_budget: pinnedTokenBudget,
+    pinned_budget_overflow: pinnedBudgetOverflow,
     embedding_status,
     repo_ref: typeof obj.repo_ref === 'string' ? obj.repo_ref : null,
     repo_commit_sha: typeof obj.repo_commit_sha === 'string' ? obj.repo_commit_sha : null,
@@ -1555,15 +1987,33 @@ export function normalizeMemoryRecallResponse(
         .filter((h): h is MemoryRecallHit => h !== null)
     : [];
 
+  const pinnedChars =
+    typeof obj.pinned_chars === 'number' && Number.isFinite(obj.pinned_chars) ? obj.pinned_chars : 0;
+  const pinnedBudget =
+    typeof obj.pinned_budget === 'number' && Number.isFinite(obj.pinned_budget)
+      ? obj.pinned_budget
+      : DEFAULT_MEMORY_SETTINGS.pinned_char_budget;
+  const pinnedTokenCount =
+    typeof obj.pinned_token_count === 'number' &&
+    Number.isFinite(obj.pinned_token_count) &&
+    obj.pinned_token_count >= 0
+      ? Math.round(obj.pinned_token_count)
+      : estimateMemoryTokens(pinnedChars);
+  const pinnedTokenBudget =
+    typeof obj.pinned_token_budget === 'number' &&
+    Number.isFinite(obj.pinned_token_budget) &&
+    obj.pinned_token_budget > 0
+      ? Math.round(obj.pinned_token_budget)
+      : estimateMemoryTokens(pinnedBudget);
+
   return {
     project_slug:
       typeof obj.project_slug === 'string' && obj.project_slug ? obj.project_slug : projectSlug,
     pinned,
-    pinned_chars: typeof obj.pinned_chars === 'number' ? obj.pinned_chars : 0,
-    pinned_budget:
-      typeof obj.pinned_budget === 'number'
-        ? obj.pinned_budget
-        : DEFAULT_MEMORY_SETTINGS.pinned_char_budget,
+    pinned_chars: pinnedChars,
+    pinned_budget: pinnedBudget,
+    pinned_token_count: pinnedTokenCount,
+    pinned_token_budget: pinnedTokenBudget,
     pinned_dropped: typeof obj.pinned_dropped === 'number' ? obj.pinned_dropped : 0,
     pinned_revision: typeof obj.pinned_revision === 'string' ? obj.pinned_revision : '',
     ambient,
@@ -1660,6 +2110,97 @@ export function isUnsupportedMemoriesError(err: unknown): boolean {
   if (!err || typeof err !== 'object') return false;
   const status = (err as { status?: unknown }).status;
   return status === 404 || status === 405 || status === 501;
+}
+
+export interface StagedBudgetDecisionInfo {
+  staged: true;
+  approvalId: string | null;
+  memory: ProjectMemory | null;
+  message: string;
+}
+
+const DEFAULT_STAGED_BUDGET_MESSAGE =
+  'Pinned token budget exceeded — this memory was staged in Needs Review and a Needs You Decision Card was raised.';
+
+export function extractStagedBudgetDecision(input: unknown): StagedBudgetDecisionInfo | null {
+  if (!input || typeof input !== 'object') return null;
+  const obj = input as Record<string, unknown>;
+
+  if (typeof obj.status === 'number') {
+    const body =
+      obj.body && typeof obj.body === 'object' ? (obj.body as Record<string, unknown>) : null;
+    const bodyStatus = typeof body?.status === 'string' ? body.status.toLowerCase() : '';
+    const isStagedBody = bodyStatus === 'staged_for_budget_decision';
+    const isBudget409 =
+      obj.status === 409 &&
+      (isStagedBody ||
+        typeof body?.approval_id === 'string' ||
+        (typeof obj.message === 'string' && /pinned.*budget|staged|decision/i.test(obj.message)) ||
+        (typeof body?.error === 'string' && /pinned.*budget|staged|decision/i.test(body.error)));
+    if (!isStagedBody && !isBudget409) return null;
+
+    const rawMem =
+      body?.memory && typeof body.memory === 'object' ? normalizeMemoryItem(body.memory, '') : null;
+    const approvalId =
+      typeof body?.approval_id === 'string' && body.approval_id.trim()
+        ? body.approval_id.trim()
+        : typeof rawMem?.meta?.pinned_budget_approval_id === 'string' &&
+            rawMem.meta.pinned_budget_approval_id.trim()
+          ? rawMem.meta.pinned_budget_approval_id.trim()
+          : null;
+    const serverMsg =
+      (typeof body?.message === 'string' && body.message.trim()) ||
+      (typeof body?.note === 'string' && body.note.trim()) ||
+      (typeof body?.error === 'string' && body.error.trim()) ||
+      (typeof obj.message === 'string' && obj.message.trim()) ||
+      '';
+    return {
+      staged: true,
+      approvalId,
+      memory: rawMem,
+      message: serverMsg || DEFAULT_STAGED_BUDGET_MESSAGE,
+    };
+  }
+
+  if (typeof obj.status === 'string' && obj.status.toLowerCase() === 'staged_for_budget_decision') {
+    const rawMem =
+      obj.memory && typeof obj.memory === 'object' ? normalizeMemoryItem(obj.memory, '') : null;
+    const approvalId =
+      typeof obj.approval_id === 'string' && obj.approval_id.trim()
+        ? obj.approval_id.trim()
+        : typeof rawMem?.meta?.pinned_budget_approval_id === 'string' &&
+            rawMem.meta.pinned_budget_approval_id.trim()
+          ? rawMem.meta.pinned_budget_approval_id.trim()
+          : null;
+    const serverMsg =
+      (typeof obj.message === 'string' && obj.message.trim()) ||
+      (typeof obj.note === 'string' && obj.note.trim()) ||
+      '';
+    return {
+      staged: true,
+      approvalId,
+      memory: rawMem,
+      message: serverMsg || DEFAULT_STAGED_BUDGET_MESSAGE,
+    };
+  }
+
+  const meta =
+    obj.meta && typeof obj.meta === 'object' ? (obj.meta as Record<string, unknown>) : null;
+  if (obj.confidence === 'needs_review' && meta?.pinned_budget_blocked === true) {
+    const rawMem = normalizeMemoryItem(obj, '');
+    const approvalId =
+      typeof meta.pinned_budget_approval_id === 'string' && meta.pinned_budget_approval_id.trim()
+        ? meta.pinned_budget_approval_id.trim()
+        : null;
+    return {
+      staged: true,
+      approvalId,
+      memory: rawMem,
+      message: DEFAULT_STAGED_BUDGET_MESSAGE,
+    };
+  }
+
+  return null;
 }
 
 export function summarizeRunMemories(entries: ReadonlyArray<MemoryRecallLogEntry>): {

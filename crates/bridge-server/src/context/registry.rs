@@ -84,6 +84,25 @@ impl ContextHookRegistry {
         Ok(())
     }
 
+    /// Registers `hook`, replacing any existing registration that shares its normalized ID
+    /// (preserving slot order), or appending it when absent.
+    ///
+    /// # Errors
+    /// Returns [`BridgeError::InvalidInput`] if `hook.id()` is invalid.
+    pub fn register_or_replace(&self, hook: Arc<dyn ContextHook>) -> BridgeResult<()> {
+        let id = validate_hook_id(hook.id())?;
+        let mut guard = self.hooks.write().unwrap_or_else(PoisonError::into_inner);
+        if let Some(slot) = guard
+            .iter_mut()
+            .find(|existing| existing.id().trim().eq_ignore_ascii_case(&id))
+        {
+            *slot = hook;
+        } else {
+            guard.push(hook);
+        }
+        Ok(())
+    }
+
     /// Returns a cloned registry with `hook` replacing any existing registration that shares its
     /// normalized ID (preserving slot order), or appending it when absent.
     ///

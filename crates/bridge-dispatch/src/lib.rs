@@ -74,8 +74,9 @@ pub use runner::{
     TurnContextOutcome, apply_subagent_model_overrides, build_memory_recall_query,
     build_post_turn_trigger_summary, build_tool_command_approval_options,
     classify_agent_message_progress, effective_agent_config, extract_memory_injection_meta,
-    extract_touched_paths_from_turn, has_fresh_custom_typing, legacy_recall_request_from_pre_turn,
-    post_ack_typing_status, truncate_utf8_summary, validate_token_files,
+    extract_touched_paths_from_turn, format_session_lifecycle_reason, has_fresh_custom_typing,
+    legacy_recall_request_from_pre_turn, post_ack_typing_status, truncate_utf8_summary,
+    validate_token_files,
 };
 pub use worktree::{
     CARGO_TARGET_LAST_USED_MARKER, PruneReport, WorktreeError, WorktreeInfo, WorktreeLocation,

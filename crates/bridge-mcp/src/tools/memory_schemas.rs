@@ -1,4 +1,4 @@
-//! Strict JSON Schema definitions for the 6 Project Memory MCP tools.
+//! Strict JSON Schema definitions for the 7 Project Memory MCP tools.
 
 use bridge_core::{
     BUILTIN_MEMORY_KINDS, DEFAULT_MEMORY_KIND, MAX_MEMORY_BODY_CHARS, MAX_MEMORY_CONCEPTS,
@@ -9,6 +9,7 @@ use serde_json::{Value, json};
 
 use crate::protocol::ToolDefinition;
 use crate::tools::memory::MAX_SEARCH_LIMIT;
+use crate::tools::memory_checkpoint::DEFAULT_CHECKPOINT_PRIORITY;
 
 fn recall_mode_schema() -> Value {
     json!({
@@ -45,7 +46,7 @@ fn memory_link_schema() -> Value {
 fn remember_tool_definition() -> ToolDefinition {
     ToolDefinition {
         name: "bridge_memory_remember".to_string(),
-        description: "Store or smart-merge a durable project memory (strictly isolated to one project; secrets are scrubbed automatically). Runs semantic/lexical duplicate detection first unless merge=true or supersedes_id is provided. Built-in kinds: preference, decision, architecture, workflow, gotcha, glossary, person, or custom:<slug>. When require_pin_approval is enabled on the project, autonomous/non-admin requests for recall_mode='pinned' are staged as hidden + needs_review for admin approval.".to_string(),
+        description: "Store or smart-merge a durable project memory (strictly isolated to one project; secrets are scrubbed automatically). Runs semantic/lexical duplicate detection first unless merge=true or supersedes_id is provided. Built-in kinds: preference, decision, architecture, workflow, gotcha, glossary, person, checkpoint, playbook, or custom:<slug>. When require_pin_approval is enabled on the project, autonomous/non-admin requests for recall_mode='pinned' are staged as hidden + needs_review for admin approval. Direct pinned writes that would exceed the project's ~10K-token pinned budget are staged with a Needs You decision card.".to_string(),
         input_schema: json!({
             "type": "object",
             "properties": {
@@ -126,7 +127,7 @@ fn remember_tool_definition() -> ToolDefinition {
 fn update_tool_definition() -> ToolDefinition {
     ToolDefinition {
         name: "bridge_memory_update".to_string(),
-        description: "Update an existing same-project memory's title, body, recall_mode, kind, concepts, triggers, scope, priority, links, or meta. Rejects editing repository-managed memory content (admins may override recall_mode/priority only) and enforces require_pin_approval when promoting to pinned.".to_string(),
+        description: "Update an existing same-project memory's title, body, recall_mode, kind, concepts, triggers, scope, priority, links, or meta. Rejects editing repository-managed memory content (admins may override recall_mode/priority only), enforces require_pin_approval when promoting to pinned, and enforces the project's ~10K-token pinned budget with a Needs You decision card on overflow.".to_string(),
         input_schema: json!({
             "type": "object",
             "properties": {
@@ -232,13 +233,89 @@ fn forget_tool_definition() -> ToolDefinition {
     }
 }
 
-/// Returns the JSON Schema tool definitions for all 6 Project Memory MCP tools.
+fn checkpoint_tool_definition() -> ToolDefinition {
+    ToolDefinition {
+        name: "bridge_memory_checkpoint".to_string(),
+        description: "Upsert a compacted living workstream checkpoint (kind='checkpoint', default) or debugging/operational runbook (kind='playbook') in a project. In mode='compact' (default) updates the deterministic living snapshot in place; in mode='supersede' creates a fresh suffixed revision linked via supersedes so the prior snapshot auto-demotes to hidden. Auto-extracts triggers from workstream, touched_files, and milestone/item/thread provenance; secrets are scrubbed automatically.".to_string(),
+        input_schema: json!({
+            "type": "object",
+            "properties": {
+                "project": { "type": "string", "description": "Owning project slug (optional if inferable from the current dispatched run or call session; alias: project_slug)." },
+                "workstream": { "type": "string", "description": "Deterministic workstream or topic key (e.g. 'milestone-v0.12', 'arch-context-hooks', 'item-abc123')." },
+                "title": { "type": "string", "maxLength": MAX_MEMORY_TITLE_CHARS, "description": "Concise single-line checkpoint or playbook title." },
+                "kind": {
+                    "type": "string",
+                    "enum": ["checkpoint", "playbook"],
+                    "description": "Structured memory kind: 'checkpoint' (default) or 'playbook'."
+                },
+                "mode": {
+                    "type": "string",
+                    "enum": ["compact", "supersede"],
+                    "description": "'compact' (default) upserts the living snapshot in place; 'supersede' creates a fresh revision superseding the prior living snapshot."
+                },
+                "goal": { "type": "string", "description": "Checkpoint field: high-level workstream objective." },
+                "current_state": { "type": "string", "description": "Checkpoint field: verified progress and current state." },
+                "key_decisions": { "type": "array", "items": { "type": "string" }, "description": "Checkpoint field: key architectural or implementation decisions made." },
+                "touched_files": { "type": "array", "items": { "type": "string" }, "description": "Touched file paths/symbols (included in checkpoint body and auto-extracted into recall triggers)." },
+                "open_risks": { "type": "array", "items": { "type": "string" }, "description": "Checkpoint field: known risks, edge cases, or blockers." },
+                "next_steps": { "type": "array", "items": { "type": "string" }, "description": "Checkpoint field: concrete next steps for the next session or teammate." },
+                "symptom": { "type": "string", "description": "Playbook field: observable failure symptom and error signatures." },
+                "root_cause": { "type": "string", "description": "Playbook field: verified root cause explanation." },
+                "diagnostic_steps": { "type": "array", "items": { "type": "string" }, "description": "Playbook field: ordered steps to reproduce or diagnose the issue." },
+                "fix_pattern": { "type": "string", "description": "Playbook field: proven remediation or fix pattern." },
+                "regression_tests": { "type": "array", "items": { "type": "string" }, "description": "Playbook field: regression tests or verification commands covering the fix." },
+                "body": { "type": "string", "maxLength": MAX_MEMORY_BODY_CHARS, "description": "Optional raw Markdown body fallback/override when structured fields are omitted or supplemented." },
+                "milestone_id": { "type": "string", "description": "Optional linked milestone ID stored in provenance metadata and recall triggers." },
+                "item_id": { "type": "string", "description": "Optional linked work item ID stored in provenance metadata and recall triggers." },
+                "thread_id": { "type": "string", "description": "Optional linked forum thread ID stored in provenance metadata and recall triggers." },
+                "concepts": {
+                    "type": "array",
+                    "items": { "type": "string" },
+                    "maxItems": MAX_MEMORY_CONCEPTS,
+                    "description": "Optional lowercase concept tags for indexing and recall."
+                },
+                "extra_triggers": {
+                    "type": "array",
+                    "items": { "type": "string" },
+                    "maxItems": MAX_MEMORY_TRIGGERS,
+                    "description": "Optional extra keyword, symbol, or error-signature recall triggers."
+                },
+                "scope_agents": {
+                    "type": "array",
+                    "items": { "type": "string" },
+                    "description": "Optional agent handle allow-list (empty = shared across all agents on the project)."
+                },
+                "scope_modes": {
+                    "type": "array",
+                    "items": skill_mode_schema(),
+                    "description": "Optional turn mode filter (empty = all modes)."
+                },
+                "priority": {
+                    "type": "integer",
+                    "minimum": 0,
+                    "maximum": MAX_MEMORY_PRIORITY,
+                    "description": format!("Packing priority 0..={MAX_MEMORY_PRIORITY} (default {DEFAULT_CHECKPOINT_PRIORITY}).")
+                },
+                "recall_mode": {
+                    "type": "string",
+                    "enum": ["ambient", "indexed"],
+                    "description": "Recall tier: 'ambient' (default) or 'indexed'. Direct 'pinned' is disallowed here; promote via bridge_memory_update."
+                }
+            },
+            "required": ["workstream", "title"],
+            "additionalProperties": false
+        }),
+    }
+}
+
+/// Returns the JSON Schema tool definitions for all 7 Project Memory MCP tools.
 #[must_use]
 pub(crate) fn memory_tool_definitions() -> Vec<ToolDefinition> {
-    let mut defs = Vec::with_capacity(6);
+    let mut defs = Vec::with_capacity(7);
     defs.push(remember_tool_definition());
     defs.extend(read_tool_definitions());
     defs.push(update_tool_definition());
     defs.push(forget_tool_definition());
+    defs.push(checkpoint_tool_definition());
     defs
 }

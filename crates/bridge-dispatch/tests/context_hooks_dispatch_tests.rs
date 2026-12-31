@@ -200,7 +200,10 @@ struct ContextMockHubState {
     post_turn_headers: Mutex<Vec<BTreeMap<String, String>>>,
     lifecycle_order: Mutex<Vec<(String, String)>>,
     post_turn_delay: Option<Duration>,
+    session_event_delay: Option<Duration>,
+    record_session_events_in_order: bool,
     session_event_payloads: Mutex<Vec<Value>>,
+    session_event_headers: Mutex<Vec<BTreeMap<String, String>>>,
     turn1_msg: Message,
     turn2_msg: Message,
     turn3_msg: Message,
@@ -218,7 +221,10 @@ impl ContextMockHubState {
             post_turn_headers: Mutex::new(Vec::new()),
             lifecycle_order: Mutex::new(Vec::new()),
             post_turn_delay: None,
+            session_event_delay: None,
+            record_session_events_in_order: false,
             session_event_payloads: Mutex::new(Vec::new()),
+            session_event_headers: Mutex::new(Vec::new()),
             turn1_msg: sample_msg(
                 100,
                 "@worker-1 inspect crates/bridge-dispatch/src/prompt.rs and keep 🚀UTF-8 safe",
@@ -231,6 +237,17 @@ impl ContextMockHubState {
     fn with_post_turn_delay(mode: HubContextMode, turn2_body: &str, delay: Duration) -> Arc<Self> {
         let mut st = Arc::try_unwrap(Self::new(mode, turn2_body)).ok().unwrap();
         st.post_turn_delay = Some(delay);
+        Arc::new(st)
+    }
+
+    fn with_session_event_delay(
+        mode: HubContextMode,
+        turn2_body: &str,
+        delay: Duration,
+    ) -> Arc<Self> {
+        let mut st = Arc::try_unwrap(Self::new(mode, turn2_body)).ok().unwrap();
+        st.session_event_delay = Some(delay);
+        st.record_session_events_in_order = true;
         Arc::new(st)
     }
 }
@@ -377,6 +394,49 @@ fn legacy_recall_body(has_known_revision: bool) -> String {
     }
 }
 
+fn record_context_session_event(
+    headers: &BTreeMap<String, String>,
+    body_str: &str,
+    state: &ContextMockHubState,
+) -> (&'static str, String) {
+    let parsed: Value = serde_json::from_str(body_str).unwrap_or_default();
+    if state.record_session_events_in_order {
+        let kind = parsed
+            .get("kind")
+            .and_then(Value::as_str)
+            .unwrap_or_default();
+        let run_id = parsed
+            .get("run_id")
+            .and_then(Value::as_str)
+            .unwrap_or_default()
+            .to_string();
+        state
+            .lifecycle_order
+            .lock()
+            .unwrap()
+            .push((format!("session_event:{kind}"), run_id));
+    }
+    state
+        .session_event_headers
+        .lock()
+        .unwrap()
+        .push(headers.clone());
+    state.session_event_payloads.lock().unwrap().push(parsed);
+    match state.mode {
+        HubContextMode::M2Hooks => (
+            "200 OK",
+            json!({
+                "accepted": true,
+                "dispatched_hooks": 1,
+                "future_field": "ignored"
+            })
+            .to_string(),
+        ),
+        HubContextMode::Legacy404 => ("404 Not Found", "not found".to_string()),
+        HubContextMode::Transient503 => ("503 Service Unavailable", "overloaded".to_string()),
+    }
+}
+
 fn handle_context_endpoint(
     path: &str,
     headers: &BTreeMap<String, String>,
@@ -447,23 +507,7 @@ fn handle_context_endpoint(
             })
         }
         "/api/projects/demo/context/session-event" => {
-            let parsed: Value = serde_json::from_str(body_str).unwrap_or_default();
-            state.session_event_payloads.lock().unwrap().push(parsed);
-            Some(match state.mode {
-                HubContextMode::M2Hooks => (
-                    "200 OK",
-                    json!({
-                        "accepted": true,
-                        "dispatched_hooks": 1,
-                        "future_field": "ignored"
-                    })
-                    .to_string(),
-                ),
-                HubContextMode::Legacy404 => ("404 Not Found", "not found".to_string()),
-                HubContextMode::Transient503 => {
-                    ("503 Service Unavailable", "overloaded".to_string())
-                }
-            })
+            Some(record_context_session_event(headers, body_str, state))
         }
         _ => None,
     }
@@ -603,6 +647,12 @@ async fn spawn_context_mock_hub(
                 {
                     tokio::time::sleep(delay).await;
                 }
+                if method == "POST"
+                    && path == "/api/projects/demo/context/session-event"
+                    && let Some(delay) = st.session_event_delay
+                {
+                    tokio::time::sleep(delay).await;
+                }
                 let (status, resp_body) = mock_hub_response(method, path, &headers, body, &st);
                 write_http_response(&mut sock, status, "application/json", &resp_body).await;
             });
@@ -719,6 +769,7 @@ fn assert_dispatched_headers_present(
 }
 
 #[tokio::test]
+#[allow(clippy::too_many_lines)]
 async fn hub_client_post_turn_and_session_event_force_untrusted_and_fail_open() {
     let post_resp = json!({
         "project_slug": "demo",
@@ -790,17 +841,25 @@ async fn hub_client_post_turn_and_session_event_force_untrusted_and_fail_open() 
         agent_id: Some("worker-1".to_string()),
         run_id: Some("run-2".to_string()),
         reason: Some("idle_or_turn_rotation".to_string()),
+        trusted_origin: true,
     };
     assert!(
         client
-            .emit_session_lifecycle_event("demo", &event)
+            .emit_session_lifecycle_event(
+                "demo",
+                &event,
+                Some(DispatchedHeaders {
+                    profile: PermissionProfile::WorktreeEdit,
+                    run_id: "run-2",
+                }),
+            )
             .await
             .expect("session event 200")
     );
     for label in ["404", "503", "malformed"] {
         assert!(
             !client
-                .emit_session_lifecycle_event("demo", &event)
+                .emit_session_lifecycle_event("demo", &event, None)
                 .await
                 .expect(label),
             "session event should fail open to Ok(false) on {label}"
@@ -821,10 +880,19 @@ async fn hub_client_post_turn_and_session_event_force_untrusted_and_fail_open() 
         "client must ALWAYS send trusted_origin: false"
     );
     assert!(captured[4].starts_with("POST /api/projects/demo/context/session-event HTTP/1.1"));
+    assert_dispatched_headers_present(&parse_http_headers(&captured[4]), "worktree_edit", "run-2");
+    assert!(
+        !parse_http_headers(&captured[5]).contains_key(DISPATCHED_SESSION_HEADER),
+        "session-event dispatched headers must be omitted when DispatchedHeaders is None"
+    );
     let sess_body: Value =
         serde_json::from_str(captured[4].split("\r\n\r\n").nth(1).unwrap()).unwrap();
     assert_eq!(sess_body["kind"], "rotated");
     assert_eq!(sess_body["session_id"], "sid-2");
+    assert_eq!(
+        sess_body["trusted_origin"], false,
+        "client must ALWAYS send trusted_origin: false on session-event"
+    );
 }
 
 #[test]
@@ -988,11 +1056,11 @@ fn assert_m2_post_turn_and_lifecycle_events(state: &ContextMockHubState) {
     let ev3 = by_run("drun-ctx-3");
     assert_eq!(ev3["kind"], "rotated");
     assert_eq!(ev3["session_id"], "sid-m2-2");
-    assert!(
-        ev3["reason"]
-            .as_str()
-            .is_some_and(|r| r.contains("idle_or_turn_rotation") && r.contains("sid-m2-1"))
-    );
+    assert!(ev3["reason"].as_str().is_some_and(|r| {
+        r.contains("idle_or_turn_rotation")
+            && r.contains("scope=channel:general")
+            && r.contains("previous_session=sid-m2-1")
+    }));
 }
 
 #[tokio::test]
@@ -1184,7 +1252,13 @@ async fn runner_m2_cold_retry_on_session_missing_reruns_pre_turn_and_emits_rotat
             .any(|e| e["run_id"] == "drun-ctx-2" && e["kind"] == "resumed")
     );
     assert!(events.iter().any(|e| {
-        e["run_id"] == "drun-ctx-2" && e["kind"] == "rotated" && e["reason"] == "lost_session"
+        e["run_id"] == "drun-ctx-2"
+            && e["kind"] == "rotated"
+            && e["reason"].as_str().is_some_and(|r| {
+                r.contains("lost_session")
+                    && r.contains("scope=channel:general")
+                    && r.contains("previous_session=sid-m2-1")
+            })
     }));
 }
 
@@ -1394,4 +1468,460 @@ async fn runner_post_turn_awaits_dispatched_headers_before_report_completion() {
             .map(String::as_str),
         Some("drun-ctx-1")
     );
+}
+
+struct SubagentHandoffFixtures {
+    sub_json: String,
+    kickoff_json: String,
+    claim_body: String,
+    run_body: String,
+    complete_body: String,
+    pre_resp_body: String,
+}
+
+fn build_subagent_handoff_fixtures(sub_id: &str, parent_item_id: &str) -> SubagentHandoffFixtures {
+    use bridge_core::{
+        SYSTEM_AUTHOR_ID, SubagentStatus, SubagentTask, SubagentWorktreeMode, subagent_channel,
+        subagent_external_ref,
+    };
+
+    let sub_channel = subagent_channel(sub_id);
+    let sub_task = SubagentTask {
+        id: sub_id.to_string(),
+        project_slug: "demo".to_string(),
+        parent_run_id: Some("drun-parent-1".to_string()),
+        parent_agent_id: "lead-1".to_string(),
+        parent_item_id: Some(parent_item_id.to_string()),
+        target_agent_id: "worker-1".to_string(),
+        role: Some("builder".to_string()),
+        prompt: "Verify checkpoint continuity across handoff".to_string(),
+        worktree_mode: SubagentWorktreeMode::ReadOnly,
+        model_override: None,
+        effort: None,
+        depth: 1,
+        channel: sub_channel.clone(),
+        branch: None,
+        child_run_id: None,
+        status: SubagentStatus::Queued,
+        result_summary: None,
+        error: None,
+        created_at: "2026-12-30T17:00:00Z".to_string(),
+        updated_at: "2026-12-30T17:00:00Z".to_string(),
+        finished_at: None,
+    };
+    let kickoff = Message {
+        seq: 200,
+        project_slug: "demo".to_string(),
+        channel: sub_channel.clone(),
+        author_id: SYSTEM_AUTHOR_ID.to_string(),
+        author_display: None,
+        author_role: Some(AgentRole::Agent),
+        source: MessageSource::System,
+        body: "@worker-1 Continue work from prior checkpoint".to_string(),
+        mentions: vec!["worker-1".to_string()],
+        external_ref: Some(subagent_external_ref(
+            sub_id,
+            SubagentWorktreeMode::ReadOnly,
+        )),
+        pinned: false,
+        quiet: false,
+        created_at: "2026-12-30T17:00:00Z".to_string(),
+        reads: Vec::new(),
+        not_started: Vec::new(),
+    };
+    let cwd = std::env::temp_dir().to_string_lossy().to_string();
+    let now = now_rfc3339();
+    let route = json!({
+        "id": "rt-sub-m3",
+        "agent_id": "worker-1",
+        "project_slug": "demo",
+        "scope_key": sub_channel,
+        "reply_channel": sub_channel,
+        "runtime": "mock",
+        "session_id": "sid-sub-m3",
+        "cwd": cwd,
+        "worktree_branch": null,
+        "state": "working",
+        "permission_profile": "read_review_reply",
+        "turn_count": 1,
+        "consecutive_agent_turns": 1,
+        "last_dispatched_seq": 200,
+        "last_error": null,
+        "created_at": now,
+        "updated_at": now,
+        "reset_at": null,
+    });
+    let run = json!({
+        "id": "drun-sub-m3",
+        "route_id": "rt-sub-m3",
+        "agent_id": "worker-1",
+        "project_slug": "demo",
+        "scope_key": sub_channel,
+        "trigger_seq": 200,
+        "trigger_source": "system",
+        "trigger_author_id": SYSTEM_AUTHOR_ID,
+        "trigger_author_role": "agent",
+        "state": "claimed",
+        "worker_id": "w-test",
+        "started_at": now,
+        "reply_channel": sub_channel,
+        "permission_profile": "read_review_reply",
+        "runtime": "mock",
+    });
+    SubagentHandoffFixtures {
+        sub_json: json!({ "subagent": sub_task }).to_string(),
+        kickoff_json: serde_json::to_string(&vec![kickoff]).unwrap(),
+        claim_body: json!({"claimed": true, "reason": null, "route": route, "run": run})
+            .to_string(),
+        run_body: json!({ "run": run }).to_string(),
+        complete_body: json!({ "run": run, "route": route }).to_string(),
+        pre_resp_body: serde_json::to_string(&build_m2_pre_turn_response(false)).unwrap(),
+    }
+}
+
+struct SubagentHandoffCapture {
+    pre_turn_payloads: Arc<Mutex<Vec<Value>>>,
+    session_events: Arc<Mutex<Vec<Value>>>,
+    session_event_headers: Arc<Mutex<Vec<BTreeMap<String, String>>>>,
+    lifecycle_order: Arc<Mutex<Vec<(String, String)>>>,
+}
+
+fn mock_subagent_handoff_response(
+    method: &str,
+    path: &str,
+    headers: &BTreeMap<String, String>,
+    body: &str,
+    sub_path: &str,
+    fx: &SubagentHandoffFixtures,
+    capture: &SubagentHandoffCapture,
+) -> (&'static str, String) {
+    match (method, path) {
+        ("GET", "/api/me") => ("404 Not Found", "{}".to_string()),
+        ("GET", p) if p.starts_with("/api/dispatch/status") => (
+            "200 OK",
+            r#"{"control":{"paused":false,"cursor_seq":199,"updated_at":"2026-12-30T17:00:00Z"},"waiters":[],"routes":[],"agent_settings":[],"project_settings":[],"teammates":[]}"#
+                .to_string(),
+        ),
+        ("POST", "/api/dispatch/runs/retire-stale") => ("200 OK", r#"{"retired":0}"#.to_string()),
+        ("GET", p) if p == sub_path => ("200 OK", fx.sub_json.clone()),
+        ("GET", p) if p.starts_with("/api/runs/drun-sub-m3") => ("200 OK", fx.run_body.clone()),
+        ("GET", p) if p.starts_with("/api/runs") => ("200 OK", r#"{"runs":[]}"#.to_string()),
+        ("GET", p) if p.starts_with("/api/messages") => ("200 OK", fx.kickoff_json.clone()),
+        ("GET", p) if p.starts_with("/api/dispatch/daily-count") => {
+            ("200 OK", r#"{"count":0}"#.to_string())
+        }
+        ("POST", "/api/dispatch/claim") => ("200 OK", fx.claim_body.clone()),
+        ("GET", "/api/projects") => ("200 OK", "[]".to_string()),
+        ("GET", p) if p.ends_with("/skills") => ("200 OK", r#"{"skills":[]}"#.to_string()),
+        ("POST", "/api/projects/demo/context/pre-turn") => {
+            let parsed: Value = serde_json::from_str(body).unwrap_or_default();
+            capture.pre_turn_payloads.lock().unwrap().push(parsed);
+            ("200 OK", fx.pre_resp_body.clone())
+        }
+        ("POST", "/api/projects/demo/context/post-turn") => {
+            let parsed: Value = serde_json::from_str(body).unwrap_or_default();
+            let run_id = parsed
+                .get("run_id")
+                .and_then(Value::as_str)
+                .unwrap_or_default()
+                .to_string();
+            capture
+                .lifecycle_order
+                .lock()
+                .unwrap()
+                .push(("post_turn".to_string(), run_id));
+            (
+                "200 OK",
+                r#"{"project_slug":"demo","accepted":true,"reports":[],"traces":[]}"#.to_string(),
+            )
+        }
+        ("POST", "/api/projects/demo/context/session-event") => {
+            let parsed: Value = serde_json::from_str(body).unwrap_or_default();
+            let kind = parsed
+                .get("kind")
+                .and_then(Value::as_str)
+                .unwrap_or_default();
+            let run_id = parsed
+                .get("run_id")
+                .and_then(Value::as_str)
+                .unwrap_or_default()
+                .to_string();
+            capture
+                .lifecycle_order
+                .lock()
+                .unwrap()
+                .push((format!("session_event:{kind}"), run_id));
+            capture
+                .session_event_headers
+                .lock()
+                .unwrap()
+                .push(headers.clone());
+            capture.session_events.lock().unwrap().push(parsed);
+            (
+                "200 OK",
+                r#"{"accepted":true,"dispatched_hooks":2}"#.to_string(),
+            )
+        }
+        ("POST", p) if p.ends_with("/events") => ("200 OK", "{}".to_string()),
+        ("POST", p) if p.ends_with("/complete") => {
+            let completed_id = p
+                .trim_end_matches("/complete")
+                .rsplit('/')
+                .next()
+                .unwrap_or("drun-sub-m3")
+                .to_string();
+            capture
+                .lifecycle_order
+                .lock()
+                .unwrap()
+                .push(("complete".to_string(), completed_id));
+            ("200 OK", fx.complete_body.clone())
+        }
+        ("POST", "/api/typing" | "/api/dispatch/not-started") => ("200 OK", "{}".to_string()),
+        ("POST", "/api/dispatch/cursor") => (
+            "200 OK",
+            r#"{"paused":false,"cursor_seq":200,"updated_at":"2026-12-30T17:00:01Z"}"#.to_string(),
+        ),
+        _ => ("404 Not Found", "{}".to_string()),
+    }
+}
+
+async fn spawn_subagent_handoff_hub(
+    sub_id: &str,
+    parent_item_id: &str,
+    session_event_delay: Option<Duration>,
+) -> (
+    SocketAddr,
+    Arc<SubagentHandoffCapture>,
+    tokio::task::JoinHandle<()>,
+) {
+    let fixtures = Arc::new(build_subagent_handoff_fixtures(sub_id, parent_item_id));
+    let sub_path = format!("/api/subagents/{sub_id}");
+    let capture = Arc::new(SubagentHandoffCapture {
+        pre_turn_payloads: Arc::new(Mutex::new(Vec::new())),
+        session_events: Arc::new(Mutex::new(Vec::new())),
+        session_event_headers: Arc::new(Mutex::new(Vec::new())),
+        lifecycle_order: Arc::new(Mutex::new(Vec::new())),
+    });
+    let capture_clone = Arc::clone(&capture);
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+    let addr = listener.local_addr().expect("addr");
+    let server = tokio::spawn(async move {
+        loop {
+            let Ok((mut sock, _)) = listener.accept().await else {
+                break;
+            };
+            let cap = Arc::clone(&capture_clone);
+            let fx = Arc::clone(&fixtures);
+            let sub_path = sub_path.clone();
+            tokio::spawn(async move {
+                let raw = read_http_request(&mut sock).await;
+                if raw.is_empty() {
+                    return;
+                }
+                let first = raw.lines().next().unwrap_or_default();
+                let mut parts = first.split_whitespace();
+                let method = parts.next().unwrap_or_default();
+                let path = parts.next().unwrap_or_default();
+                let headers = parse_http_headers(&raw);
+                let body = raw.split("\r\n\r\n").nth(1).unwrap_or_default();
+                if method == "POST"
+                    && path == "/api/projects/demo/context/session-event"
+                    && let Some(delay) = session_event_delay
+                {
+                    tokio::time::sleep(delay).await;
+                }
+                let (status, resp_body) = mock_subagent_handoff_response(
+                    method, path, &headers, body, &sub_path, &fx, &cap,
+                );
+                write_http_response(&mut sock, status, "application/json", &resp_body).await;
+            });
+        }
+    });
+    (addr, capture, server)
+}
+
+#[tokio::test]
+async fn runner_m3_subagent_enriches_recall_query_and_emits_structured_handoff() {
+    let (addr, capture, server) = spawn_subagent_handoff_hub("sub-m3handoff", "itm-99", None).await;
+
+    let mock_driver = Arc::new(MockDriver::new(true));
+    let mut drivers: BTreeMap<String, Arc<dyn AgentDriver>> = BTreeMap::new();
+    drivers.insert("worker-1".to_string(), mock_driver);
+    let runner = DispatcherRunner::with_tokens_and_drivers(
+        test_runner_config(addr),
+        "tok-hub",
+        &BTreeMap::new(),
+        &drivers,
+        false,
+    )
+    .expect("build runner");
+
+    runner
+        .run(RunOptions {
+            dry_run: false,
+            once: true,
+            since_seq: Some(199),
+        })
+        .await
+        .expect("dispatch subagent turn");
+
+    wait_for_len(&capture.session_events, 2).await;
+    server.abort();
+
+    let pre = capture.pre_turn_payloads.lock().unwrap().clone();
+    assert_eq!(pre.len(), 1);
+    let query = pre[0]["query"].as_str().expect("query str");
+    assert!(
+        query.contains("item:itm-99") && query.contains("item-itm-99"),
+        "expected subagent parent_item_id workstream enrichment in pre-turn query: {query}"
+    );
+    assert!(query.chars().count() <= bridge_dispatch::MAX_MEMORY_RECALL_QUERY_CHARS);
+
+    let events = capture.session_events.lock().unwrap().clone();
+    let handoff = events
+        .iter()
+        .find(|e| e["kind"] == "handoff")
+        .expect("expected SessionLifecycleKind::Handoff on subagent completion");
+    assert_eq!(handoff["run_id"], "drun-sub-m3");
+    assert_eq!(handoff["agent_id"], "worker-1");
+    assert_eq!(handoff["trusted_origin"], false);
+    let reason = handoff["reason"].as_str().expect("handoff reason");
+    assert!(
+        reason.contains("subagent_handoff")
+            && reason.contains("scope=subagent:sub-m3handoff")
+            && reason.contains("workstream=item-itm-99")
+            && reason.contains("target_agent=lead-1"),
+        "unexpected handoff reason: {reason}"
+    );
+}
+
+#[tokio::test]
+async fn runner_completion_handoff_awaits_before_report_completion_under_delay() {
+    // Completion-time `Handoff` (subagent completion) under an 80ms Hub delay on
+    // `POST /context/session-event` must finish BEFORE `report_completion` transitions the run.
+    let (sub_addr, sub_cap, sub_server) = spawn_subagent_handoff_hub(
+        "sub-order-delay",
+        "itm-order",
+        Some(Duration::from_millis(80)),
+    )
+    .await;
+    let sub_driver = Arc::new(MockDriver::new(true));
+    let mut sub_drivers: BTreeMap<String, Arc<dyn AgentDriver>> = BTreeMap::new();
+    sub_drivers.insert("worker-1".to_string(), sub_driver);
+    let sub_runner = DispatcherRunner::with_tokens_and_drivers(
+        test_runner_config(sub_addr),
+        "tok-hub",
+        &BTreeMap::new(),
+        &sub_drivers,
+        false,
+    )
+    .expect("build subagent runner");
+    sub_runner
+        .run(RunOptions {
+            dry_run: false,
+            once: true,
+            since_seq: Some(199),
+        })
+        .await
+        .expect("dispatch delayed subagent turn");
+    sub_server.abort();
+
+    let sub_order = sub_cap.lifecycle_order.lock().unwrap().clone();
+    let handoff_pos = sub_order
+        .iter()
+        .position(|(kind, rid)| kind == "session_event:handoff" && rid == "drun-sub-m3")
+        .expect("expected handoff session event recorded before complete");
+    let sub_post_pos = sub_order
+        .iter()
+        .position(|(kind, rid)| kind == "post_turn" && rid == "drun-sub-m3")
+        .expect("expected post_turn recorded before complete");
+    let sub_complete_pos = sub_order
+        .iter()
+        .position(|(kind, rid)| kind == "complete" && rid == "drun-sub-m3")
+        .expect("expected complete recorded");
+    assert!(
+        handoff_pos < sub_complete_pos && sub_post_pos < sub_complete_pos,
+        "completion-time Handoff and post_turn MUST hit Hub BEFORE report_completion even with 80ms delay (order={sub_order:?})"
+    );
+    let sub_events = sub_cap.session_events.lock().unwrap().clone();
+    let sub_headers = sub_cap.session_event_headers.lock().unwrap().clone();
+    let handoff_idx = sub_events
+        .iter()
+        .position(|e| e["kind"] == "handoff")
+        .expect("handoff payload");
+    assert_eq!(sub_events[handoff_idx]["trusted_origin"], false);
+    assert_dispatched_headers_present(
+        &sub_headers[handoff_idx],
+        "read_review_reply",
+        "drun-sub-m3",
+    );
+}
+
+#[tokio::test]
+async fn runner_completion_rotated_awaits_before_report_completion_under_delay() {
+    // Completion-time `Rotated` (session cleared on non-retryable fresh-run failure) under an
+    // 80ms Hub delay on `POST /context/session-event` must finish BEFORE `report_completion`.
+    let rot_state = ContextMockHubState::with_session_event_delay(
+        HubContextMode::M2Hooks,
+        "@worker-1 unused",
+        Duration::from_millis(80),
+    );
+    let (rot_addr, rot_server) = spawn_context_mock_hub(Arc::clone(&rot_state)).await;
+    let rot_driver = Arc::new(MockDriver::new(true));
+    rot_driver.fail_next("denied actions: fatal test failure");
+    let mut rot_drivers: BTreeMap<String, Arc<dyn AgentDriver>> = BTreeMap::new();
+    rot_drivers.insert("worker-1".to_string(), rot_driver);
+    let rot_runner = DispatcherRunner::with_tokens_and_drivers(
+        test_runner_config(rot_addr),
+        "tok-hub",
+        &BTreeMap::new(),
+        &rot_drivers,
+        false,
+    )
+    .expect("build rotation runner")
+    .with_retry_delays(&[]);
+    rot_runner
+        .run(RunOptions {
+            dry_run: false,
+            once: true,
+            since_seq: Some(99),
+        })
+        .await
+        .expect("dispatch delayed rotation turn");
+    rot_server.abort();
+
+    let rot_order = rot_state.lifecycle_order.lock().unwrap().clone();
+    let rotated_pos = rot_order
+        .iter()
+        .position(|(kind, rid)| kind == "session_event:rotated" && rid == "drun-ctx-1")
+        .expect("expected completion-time rotated session event recorded before complete");
+    let rot_post_pos = rot_order
+        .iter()
+        .position(|(kind, rid)| kind == "post_turn" && rid == "drun-ctx-1")
+        .expect("expected post_turn recorded before complete");
+    let rot_complete_pos = rot_order
+        .iter()
+        .position(|(kind, rid)| kind == "complete" && rid == "drun-ctx-1")
+        .expect("expected complete recorded");
+    assert!(
+        rotated_pos < rot_complete_pos && rot_post_pos < rot_complete_pos,
+        "completion-time Rotated and post_turn MUST hit Hub BEFORE report_completion even with 80ms delay (order={rot_order:?})"
+    );
+    let rot_events = rot_state.session_event_payloads.lock().unwrap().clone();
+    let rot_headers = rot_state.session_event_headers.lock().unwrap().clone();
+    let rotated_idx = rot_events
+        .iter()
+        .position(|e| e["kind"] == "rotated")
+        .expect("rotated payload");
+    assert_eq!(rot_events[rotated_idx]["trusted_origin"], false);
+    assert!(
+        rot_events[rotated_idx]["reason"]
+            .as_str()
+            .is_some_and(|r| r.contains("session_cleared")),
+        "expected session_cleared cause: {:?}",
+        rot_events[rotated_idx]
+    );
+    assert_dispatched_headers_present(&rot_headers[rotated_idx], "read_review_reply", "drun-ctx-1");
 }

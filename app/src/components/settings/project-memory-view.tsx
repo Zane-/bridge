@@ -21,13 +21,18 @@ import {
   canWriteMemories,
   collectMemoryFacets,
   computePinnedBudgetMetrics,
+  DEFAULT_MEMORY_SETTINGS,
+  estimateMemoryItemTokens,
+  extractStagedBudgetDecision,
   filterAndSortMemories,
+  formatAutoCapturePolicyMeta,
   formatEmbeddingStatusDisplay,
-  formatMemoryConfidenceMeta,
-  formatMemoryKindLabel,
+  formatMemoryKindMeta,
   formatMemorySourceMeta,
+  formatNeedsReviewReasonMeta,
   formatRecallModeMeta,
   formatRecallTelemetry,
+  formatTokenCount,
   isRepoManagedMemory,
   isUnsupportedMemoriesError,
   MEMORY_RECALL_MODES,
@@ -36,10 +41,17 @@ import {
 } from '@/lib/project-memory';
 import { useBridgeStore } from '@/state/bridge-store';
 import { MIN_TOUCH_TARGET, radius, spacing, typography, useAppTheme } from '@/theme';
-import type { MemoryRecallMode, Project, ProjectMemoriesResponse, ProjectMemory } from '@/types/bridge';
+import type {
+  MemoryRecallMode,
+  PinnedBudgetResolutionAction,
+  Project,
+  ProjectMemoriesResponse,
+  ProjectMemory,
+} from '@/types/bridge';
 
 import { MemoryEditorModal } from './memory-editor-modal';
 import {
+  MemoryPinnedOverflowModal,
   MemoryRecallTestModal,
   MemorySettingsModal,
   MemoryTransferModal,
@@ -77,6 +89,7 @@ export function ProjectMemoryView({
   const [recallTestOpen, setRecallTestOpen] = useState(false);
   const [settingsOpen, setSettingsOpen] = useState(false);
   const [transferOpen, setTransferOpen] = useState(false);
+  const [overflowTarget, setOverflowTarget] = useState<ProjectMemory | null>(null);
 
   const [reindexing, setReindexing] = useState(false);
   const [mutatingId, setMutatingId] = useState<string | null>(null);
@@ -131,6 +144,7 @@ export function ProjectMemoryView({
     setRecallTestOpen(false);
     setSettingsOpen(false);
     setTransferOpen(false);
+    setOverflowTarget(null);
   }, [project.slug]);
 
   useEffect(() => {
@@ -164,13 +178,32 @@ export function ProjectMemoryView({
     [memories],
   );
 
+  const activePinnedMemories = useMemo(
+    () => memories.filter((m) => m.recall === 'pinned' && m.confidence !== 'needs_review'),
+    [memories],
+  );
+
   const budgetMetrics = useMemo(
     () =>
       computePinnedBudgetMetrics(
         data?.pinned_chars_used ?? 0,
-        data?.settings.pinned_char_budget ?? 4_000,
+        data?.settings.pinned_char_budget ?? DEFAULT_MEMORY_SETTINGS.pinned_char_budget,
+        {
+          pinnedTokenCount: data?.pinned_token_count,
+          pinnedTokenBudget: data?.pinned_token_budget,
+        },
       ),
-    [data?.pinned_chars_used, data?.settings.pinned_char_budget],
+    [
+      data?.pinned_chars_used,
+      data?.pinned_token_budget,
+      data?.pinned_token_count,
+      data?.settings.pinned_char_budget,
+    ],
+  );
+
+  const autoCaptureMeta = useMemo(
+    () => formatAutoCapturePolicyMeta(data?.settings.auto_capture_policy),
+    [data?.settings.auto_capture_policy],
   );
 
   const embeddingDisplay = useMemo(
@@ -208,7 +241,16 @@ export function ProjectMemoryView({
         defaultValue: ['all'],
         options: [
           { id: 'all', label: 'All kinds', count: memories.length },
-          ...facets.kinds.map((k) => ({ id: k.id, label: k.label, count: k.count })),
+          ...facets.kinds.map((k) => {
+            const km = formatMemoryKindMeta(k.id);
+            return {
+              id: k.id,
+              label: k.label,
+              count: k.count,
+              icon: km.icon,
+              tone: km.tone === 'muted' ? ('neutral' as const) : km.tone,
+            };
+          }),
         ],
         onChange: (next) => setKindFilter(next[0] || 'all'),
       },
@@ -251,13 +293,24 @@ export function ProjectMemoryView({
     setMutatingId(memory.id);
     try {
       const patch = buildQuickRecallSwitchPatch(memory, nextMode, canApprove);
-      await api.updateProjectMemory(memory.id, patch);
+      const saved = await api.updateProjectMemory(memory.id, patch);
+      const staged = extractStagedBudgetDecision(saved);
       bumpMemoryRevision();
       if (activeProjectSlugRef.current !== requestSlug) return;
+      if (staged) {
+        showToast('Pinned budget full — Needs You Decision Card raised', 'warning');
+      }
       await loadMemories(true);
     } catch (err) {
       if (activeProjectSlugRef.current === requestSlug) {
-        showToast(err instanceof Error ? err.message : 'Failed to update recall mode', 'danger');
+        const staged = extractStagedBudgetDecision(err);
+        if (staged) {
+          bumpMemoryRevision();
+          showToast('Pinned budget full — Needs You Decision Card raised', 'warning');
+          await loadMemories(true);
+        } else {
+          showToast(err instanceof Error ? err.message : 'Failed to update recall mode', 'danger');
+        }
       }
     } finally {
       if (activeProjectSlugRef.current === requestSlug) {
@@ -268,7 +321,7 @@ export function ProjectMemoryView({
 
   const handleReviewDecision = async (
     memory: ProjectMemory,
-    action: 'approve_pin' | 'keep_ambient' | 'dismiss',
+    action: 'approve_pin' | 'approve_ambient' | 'keep_ambient' | 'dismiss',
   ) => {
     if (!canApprove || mutatingId) return;
     const requestSlug = project.slug;
@@ -276,13 +329,27 @@ export function ProjectMemoryView({
     setMutatingId(memory.id);
     try {
       if (action === 'approve_pin') {
-        await api.updateProjectMemory(memory.id, {
+        const saved = await api.updateProjectMemory(memory.id, {
           approve_pin: true,
           recall: 'pinned',
           confidence: 'confirmed',
         });
+        const staged = extractStagedBudgetDecision(saved);
         if (activeProjectSlugRef.current === requestSlug) {
-          showToast(`Approved & pinned "${memory.title}"`, 'success');
+          showToast(
+            staged
+              ? 'Pinned budget full — use Resolve Overflow… or the Needs You Decision Card'
+              : `Approved & pinned "${memory.title}"`,
+            staged ? 'warning' : 'success',
+          );
+        }
+      } else if (action === 'approve_ambient') {
+        await api.updateProjectMemory(memory.id, {
+          recall: 'ambient',
+          confidence: 'confirmed',
+        });
+        if (activeProjectSlugRef.current === requestSlug) {
+          showToast(`Approved "${memory.title}"`, 'success');
         }
       } else if (action === 'keep_ambient') {
         await api.updateProjectMemory(memory.id, {
@@ -308,7 +375,49 @@ export function ProjectMemoryView({
       await loadMemories(true);
     } catch (err) {
       if (activeProjectSlugRef.current === requestSlug) {
-        showToast(err instanceof Error ? err.message : 'Failed to update review status', 'danger');
+        const staged = extractStagedBudgetDecision(err);
+        if (staged) {
+          bumpMemoryRevision();
+          showToast(
+            'Pinned budget full — use Resolve Overflow… or the Needs You Decision Card',
+            'warning',
+          );
+          await loadMemories(true);
+        } else {
+          showToast(err instanceof Error ? err.message : 'Failed to update review status', 'danger');
+        }
+      }
+    } finally {
+      if (activeProjectSlugRef.current === requestSlug) {
+        setMutatingId(null);
+      }
+    }
+  };
+
+  const handleOverflowQuickResolve = async (
+    memory: ProjectMemory,
+    action: Extract<PinnedBudgetResolutionAction, 'keep_ambient' | 'discard'>,
+  ) => {
+    if (!canApprove || mutatingId) return;
+    const requestSlug = project.slug;
+    triggerHaptic();
+    setMutatingId(memory.id);
+    try {
+      const res = await api.resolvePinnedBudgetOverflow(requestSlug, {
+        memory_id: memory.id,
+        action,
+      });
+      bumpMemoryRevision();
+      if (activeProjectSlugRef.current !== requestSlug) return;
+      const fallback =
+        action === 'keep_ambient'
+          ? `Kept "${memory.title}" as Ambient`
+          : `Discarded "${memory.title}"`;
+      showToast(res?.note?.trim() || fallback, action === 'discard' ? 'info' : 'success');
+      await loadMemories(true);
+    } catch (err) {
+      if (activeProjectSlugRef.current === requestSlug) {
+        showToast(err instanceof Error ? err.message : 'Failed to resolve overflow', 'danger');
       }
     } finally {
       if (activeProjectSlugRef.current === requestSlug) {
@@ -590,7 +699,7 @@ export function ProjectMemoryView({
               })}
             </View>
 
-            {/* Pinned Character Budget Meter */}
+            {/* Pinned Token Budget Meter */}
             <View style={{ gap: 5 }}>
               <View
                 style={{
@@ -601,9 +710,16 @@ export function ProjectMemoryView({
                   gap: spacing.xs,
                 }}
               >
-                <Text style={[typography.caption, { color: colors.textSecondary, fontWeight: '600' }]}>
-                  Pinned prompt budget
-                </Text>
+                <View style={{ flexDirection: 'row', alignItems: 'center', flexWrap: 'wrap', gap: 6 }}>
+                  <Text style={[typography.caption, { color: colors.textSecondary, fontWeight: '600' }]}>
+                    Pinned token budget
+                  </Text>
+                  <Badge
+                    label={`Auto-capture · ${autoCaptureMeta.shortLabel}`}
+                    tone={autoCaptureMeta.tone}
+                    icon={autoCaptureMeta.icon}
+                  />
+                </View>
                 <Text
                   style={[
                     typography.caption,
@@ -614,12 +730,12 @@ export function ProjectMemoryView({
                           ? colors.danger
                           : budgetMetrics.level === 'warning'
                             ? colors.warning
-                            : colors.textMuted,
-                      fontWeight: budgetMetrics.level === 'ok' ? '500' : '700',
+                            : colors.text,
+                      fontWeight: '700',
                     },
                   ]}
                 >
-                  {budgetMetrics.label}
+                  {budgetMetrics.tokenLabel}
                 </Text>
               </View>
               <View
@@ -641,10 +757,60 @@ export function ProjectMemoryView({
                   }}
                 />
               </View>
-              {budgetMetrics.level === 'overflow' ? (
-                <Text style={[typography.caption, { color: colors.danger, lineHeight: 16 }]}>
-                  Pinned memories exceed the character budget — lowest-priority pinned items will be dropped from turn prompts until trimmed or moved to Ambient.
+              <View
+                style={{
+                  flexDirection: 'row',
+                  alignItems: 'center',
+                  justifyContent: 'space-between',
+                  flexWrap: 'wrap',
+                  gap: spacing.xs,
+                }}
+              >
+                <Text style={[typography.caption, typography.tabular, { color: colors.textMuted, fontSize: 11.5 }]}>
+                  {budgetMetrics.charLabel}
                 </Text>
+                <Text style={[typography.caption, typography.tabular, { color: colors.textMuted, fontSize: 11.5 }]}>
+                  {budgetMetrics.compactTokenLabel}
+                </Text>
+              </View>
+              {budgetMetrics.level === 'overflow' ? (
+                <View
+                  style={{
+                    flexDirection: 'row',
+                    alignItems: 'flex-start',
+                    gap: 6,
+                    paddingHorizontal: spacing.sm + 2,
+                    paddingVertical: spacing.xs + 2,
+                    borderRadius: radius.sm,
+                    backgroundColor: colors.dangerSoft,
+                    borderWidth: 1,
+                    borderColor: colors.dangerBorder,
+                  }}
+                >
+                  <Icon name="alert" size={13} color={colors.danger} />
+                  <Text style={[typography.caption, { color: colors.danger, flex: 1, lineHeight: 16 }]}>
+                    Pinned memories exceed the token budget — evict or compact pinned items, or move lower-priority rules to Ambient.
+                  </Text>
+                </View>
+              ) : budgetMetrics.level === 'warning' ? (
+                <View
+                  style={{
+                    flexDirection: 'row',
+                    alignItems: 'flex-start',
+                    gap: 6,
+                    paddingHorizontal: spacing.sm + 2,
+                    paddingVertical: spacing.xs + 2,
+                    borderRadius: radius.sm,
+                    backgroundColor: colors.warningSoft,
+                    borderWidth: 1,
+                    borderColor: colors.warningBorder,
+                  }}
+                >
+                  <Icon name="alert" size={13} color={colors.warning} />
+                  <Text style={[typography.caption, { color: colors.warning, flex: 1, lineHeight: 16 }]}>
+                    Approaching the pinned token cap ({budgetMetrics.percent}%) — new pinned rules that exceed the budget will raise a Needs You Decision Card.
+                  </Text>
+                </View>
               ) : null}
             </View>
 
@@ -764,13 +930,16 @@ export function ProjectMemoryView({
                 </View>
                 <Text style={[typography.caption, { color: colors.textSecondary }]}>
                   {canApprove
-                    ? 'Approve pinned proposals or keep ambient'
-                    : 'Waiting on an admin to approve'}
+                    ? 'Resolve budget blocks, auto-captures, and pin requests'
+                    : 'Waiting on an admin to review'}
                 </Text>
               </View>
 
               {needsReviewMemories.map((mem) => {
                 const busy = mutatingId === mem.id;
+                const reviewMeta = formatNeedsReviewReasonMeta(mem);
+                const kindMeta = formatMemoryKindMeta(mem.kind);
+                const estTokens = estimateMemoryItemTokens(mem);
                 return (
                   <View
                     key={mem.id}
@@ -779,7 +948,10 @@ export function ProjectMemoryView({
                       borderRadius: radius.sm,
                       backgroundColor: colors.surface,
                       borderWidth: 1,
-                      borderColor: colors.border,
+                      borderColor:
+                        reviewMeta.reason === 'pinned_budget_blocked'
+                          ? colors.dangerBorder
+                          : colors.border,
                       gap: spacing.xs,
                     }}
                   >
@@ -787,76 +959,211 @@ export function ProjectMemoryView({
                       <Text style={[typography.subhead, { color: colors.text, fontWeight: '700' }]}>
                         {mem.title}
                       </Text>
-                      <Badge label={formatMemoryKindLabel(mem.kind)} tone="neutral" />
+                      <Badge
+                        label={reviewMeta.badgeLabel}
+                        tone={reviewMeta.tone}
+                        icon={reviewMeta.icon}
+                      />
+                      <Badge label={kindMeta.label} tone={kindMeta.tone} icon={kindMeta.icon} />
+                      {reviewMeta.reason === 'pinned_budget_blocked' ? (
+                        <Badge label={formatTokenCount(estTokens)} tone="muted" mono />
+                      ) : null}
                       {mem.author_id ? (
                         <Text style={[typography.caption, { color: colors.textMuted }]}>
                           {`by @${mem.author_id}`}
                         </Text>
                       ) : null}
                     </View>
+                    <Text
+                      style={[
+                        typography.caption,
+                        {
+                          color:
+                            reviewMeta.reason === 'pinned_budget_blocked'
+                              ? colors.danger
+                              : reviewMeta.reason === 'auto_captured'
+                                ? colors.accent
+                                : colors.warning,
+                          fontWeight: '600',
+                        },
+                      ]}
+                    >
+                      {reviewMeta.label}
+                    </Text>
                     <Text numberOfLines={2} style={[typography.caption, { color: colors.textSecondary, lineHeight: 17 }]}>
                       {mem.body}
                     </Text>
                     {canApprove ? (
                       <View style={{ flexDirection: 'row', flexWrap: 'wrap', gap: 6, paddingTop: 2 }}>
-                        <Pressable
-                          accessibilityRole="button"
-                          disabled={busy}
-                          onPress={() => void handleReviewDecision(mem, 'approve_pin')}
-                          style={({ pressed }) => ({
-                            minHeight: 32,
-                            paddingHorizontal: spacing.sm + 4,
-                            borderRadius: radius.sm,
-                            flexDirection: 'row',
-                            alignItems: 'center',
-                            gap: 4,
-                            backgroundColor: colors.accent,
-                            opacity: busy ? 0.5 : pressed ? 0.82 : 1,
-                          })}
-                        >
-                          <Icon name="pin" size={12} color={colors.onAccent} />
-                          <Text style={[typography.caption, { color: colors.onAccent, fontWeight: '700' }]}>
-                            Approve &amp; Pin
-                          </Text>
-                        </Pressable>
-                        <Pressable
-                          accessibilityRole="button"
-                          disabled={busy}
-                          onPress={() => void handleReviewDecision(mem, 'keep_ambient')}
-                          style={({ pressed }) => ({
-                            minHeight: 32,
-                            paddingHorizontal: spacing.sm + 4,
-                            borderRadius: radius.sm,
-                            justifyContent: 'center',
-                            borderWidth: 1,
-                            borderColor: colors.successBorder,
-                            backgroundColor: colors.successSoft,
-                            opacity: busy ? 0.5 : pressed ? 0.82 : 1,
-                          })}
-                        >
-                          <Text style={[typography.caption, { color: colors.success, fontWeight: '700' }]}>
-                            Keep Ambient
-                          </Text>
-                        </Pressable>
-                        <Pressable
-                          accessibilityRole="button"
-                          disabled={busy}
-                          onPress={() => void handleReviewDecision(mem, 'dismiss')}
-                          style={({ pressed }) => ({
-                            minHeight: 32,
-                            paddingHorizontal: spacing.sm + 4,
-                            borderRadius: radius.sm,
-                            justifyContent: 'center',
-                            borderWidth: 1,
-                            borderColor: colors.border,
-                            backgroundColor: colors.canvas,
-                            opacity: busy ? 0.5 : pressed ? 0.82 : 1,
-                          })}
-                        >
-                          <Text style={[typography.caption, { color: colors.textSecondary, fontWeight: '600' }]}>
-                            Dismiss
-                          </Text>
-                        </Pressable>
+                        {reviewMeta.reason === 'pinned_budget_blocked' ? (
+                          <>
+                            <Pressable
+                              accessibilityRole="button"
+                              accessibilityLabel={`Resolve overflow for ${mem.title}`}
+                              disabled={busy}
+                              onPress={() => {
+                                triggerHaptic();
+                                setOverflowTarget(mem);
+                              }}
+                              style={({ pressed }) => ({
+                                minHeight: 32,
+                                paddingHorizontal: spacing.sm + 4,
+                                borderRadius: radius.sm,
+                                flexDirection: 'row',
+                                alignItems: 'center',
+                                gap: 4,
+                                backgroundColor: colors.danger,
+                                opacity: busy ? 0.5 : pressed ? 0.82 : 1,
+                              })}
+                            >
+                              <Icon name="pin" size={12} color={colors.onAccent} />
+                              <Text style={[typography.caption, { color: colors.onAccent, fontWeight: '700' }]}>
+                                Resolve Overflow…
+                              </Text>
+                            </Pressable>
+                            <Pressable
+                              accessibilityRole="button"
+                              disabled={busy}
+                              onPress={() => void handleOverflowQuickResolve(mem, 'keep_ambient')}
+                              style={({ pressed }) => ({
+                                minHeight: 32,
+                                paddingHorizontal: spacing.sm + 4,
+                                borderRadius: radius.sm,
+                                justifyContent: 'center',
+                                borderWidth: 1,
+                                borderColor: colors.successBorder,
+                                backgroundColor: colors.successSoft,
+                                opacity: busy ? 0.5 : pressed ? 0.82 : 1,
+                              })}
+                            >
+                              <Text style={[typography.caption, { color: colors.success, fontWeight: '700' }]}>
+                                Keep Ambient
+                              </Text>
+                            </Pressable>
+                            <Pressable
+                              accessibilityRole="button"
+                              disabled={busy}
+                              onPress={() => void handleOverflowQuickResolve(mem, 'discard')}
+                              style={({ pressed }) => ({
+                                minHeight: 32,
+                                paddingHorizontal: spacing.sm + 4,
+                                borderRadius: radius.sm,
+                                justifyContent: 'center',
+                                borderWidth: 1,
+                                borderColor: colors.border,
+                                backgroundColor: colors.canvas,
+                                opacity: busy ? 0.5 : pressed ? 0.82 : 1,
+                              })}
+                            >
+                              <Text style={[typography.caption, { color: colors.textSecondary, fontWeight: '600' }]}>
+                                Discard
+                              </Text>
+                            </Pressable>
+                          </>
+                        ) : reviewMeta.reason === 'auto_captured' ? (
+                          <>
+                            <Pressable
+                              accessibilityRole="button"
+                              disabled={busy}
+                              onPress={() => void handleReviewDecision(mem, 'approve_ambient')}
+                              style={({ pressed }) => ({
+                                minHeight: 32,
+                                paddingHorizontal: spacing.sm + 4,
+                                borderRadius: radius.sm,
+                                flexDirection: 'row',
+                                alignItems: 'center',
+                                gap: 4,
+                                backgroundColor: colors.accent,
+                                opacity: busy ? 0.5 : pressed ? 0.82 : 1,
+                              })}
+                            >
+                              <Icon name="check" size={12} color={colors.onAccent} />
+                              <Text style={[typography.caption, { color: colors.onAccent, fontWeight: '700' }]}>
+                                Approve
+                              </Text>
+                            </Pressable>
+                            <Pressable
+                              accessibilityRole="button"
+                              disabled={busy}
+                              onPress={() => void handleReviewDecision(mem, 'dismiss')}
+                              style={({ pressed }) => ({
+                                minHeight: 32,
+                                paddingHorizontal: spacing.sm + 4,
+                                borderRadius: radius.sm,
+                                justifyContent: 'center',
+                                borderWidth: 1,
+                                borderColor: colors.border,
+                                backgroundColor: colors.canvas,
+                                opacity: busy ? 0.5 : pressed ? 0.82 : 1,
+                              })}
+                            >
+                              <Text style={[typography.caption, { color: colors.textSecondary, fontWeight: '600' }]}>
+                                Dismiss
+                              </Text>
+                            </Pressable>
+                          </>
+                        ) : (
+                          <>
+                            <Pressable
+                              accessibilityRole="button"
+                              disabled={busy}
+                              onPress={() => void handleReviewDecision(mem, 'approve_pin')}
+                              style={({ pressed }) => ({
+                                minHeight: 32,
+                                paddingHorizontal: spacing.sm + 4,
+                                borderRadius: radius.sm,
+                                flexDirection: 'row',
+                                alignItems: 'center',
+                                gap: 4,
+                                backgroundColor: colors.accent,
+                                opacity: busy ? 0.5 : pressed ? 0.82 : 1,
+                              })}
+                            >
+                              <Icon name="pin" size={12} color={colors.onAccent} />
+                              <Text style={[typography.caption, { color: colors.onAccent, fontWeight: '700' }]}>
+                                Approve &amp; Pin
+                              </Text>
+                            </Pressable>
+                            <Pressable
+                              accessibilityRole="button"
+                              disabled={busy}
+                              onPress={() => void handleReviewDecision(mem, 'keep_ambient')}
+                              style={({ pressed }) => ({
+                                minHeight: 32,
+                                paddingHorizontal: spacing.sm + 4,
+                                borderRadius: radius.sm,
+                                justifyContent: 'center',
+                                borderWidth: 1,
+                                borderColor: colors.successBorder,
+                                backgroundColor: colors.successSoft,
+                                opacity: busy ? 0.5 : pressed ? 0.82 : 1,
+                              })}
+                            >
+                              <Text style={[typography.caption, { color: colors.success, fontWeight: '700' }]}>
+                                Keep Ambient
+                              </Text>
+                            </Pressable>
+                            <Pressable
+                              accessibilityRole="button"
+                              disabled={busy}
+                              onPress={() => void handleReviewDecision(mem, 'dismiss')}
+                              style={({ pressed }) => ({
+                                minHeight: 32,
+                                paddingHorizontal: spacing.sm + 4,
+                                borderRadius: radius.sm,
+                                justifyContent: 'center',
+                                borderWidth: 1,
+                                borderColor: colors.border,
+                                backgroundColor: colors.canvas,
+                                opacity: busy ? 0.5 : pressed ? 0.82 : 1,
+                              })}
+                            >
+                              <Text style={[typography.caption, { color: colors.textSecondary, fontWeight: '600' }]}>
+                                Dismiss
+                              </Text>
+                            </Pressable>
+                          </>
+                        )}
                       </View>
                     ) : null}
                   </View>
@@ -1049,13 +1356,16 @@ export function ProjectMemoryView({
               {filteredMemories.map((mem) => {
                 const modeMeta = formatRecallModeMeta(mem.recall);
                 const sourceMeta = formatMemorySourceMeta(mem.source);
-                const confMeta = formatMemoryConfidenceMeta(mem.confidence);
+                const kindMeta = formatMemoryKindMeta(mem.kind);
+                const reviewMeta =
+                  mem.confidence === 'needs_review' ? formatNeedsReviewReasonMeta(mem) : null;
                 const busy = mutatingId === mem.id;
                 const telemetry = formatRecallTelemetry(
                   mem.recall_count,
                   mem.last_recalled_at,
                   formatRelativeTime,
                 );
+                const itemTokens = estimateMemoryItemTokens(mem);
 
                 return (
                   <Pressable
@@ -1069,11 +1379,13 @@ export function ProjectMemoryView({
                       borderCurve: 'continuous',
                       borderWidth: 1,
                       borderColor:
-                        mem.confidence === 'needs_review'
-                          ? colors.warningBorder
-                          : mem.recall === 'pinned'
-                            ? colors.accentBorder
-                            : colors.border,
+                        reviewMeta?.reason === 'pinned_budget_blocked'
+                          ? colors.dangerBorder
+                          : mem.confidence === 'needs_review'
+                            ? colors.warningBorder
+                            : mem.recall === 'pinned'
+                              ? colors.accentBorder
+                              : colors.border,
                       padding: spacing.md,
                       gap: spacing.xs + 2,
                       opacity: pressed ? 0.88 : mem.recall === 'hidden' ? 0.72 : 1,
@@ -1107,10 +1419,14 @@ export function ProjectMemoryView({
                         >
                           {mem.title}
                         </Text>
-                        <Badge label={formatMemoryKindLabel(mem.kind)} tone="neutral" />
+                        <Badge label={kindMeta.label} tone={kindMeta.tone} icon={kindMeta.icon} />
                         <Badge label={sourceMeta.label} tone={sourceMeta.tone} icon={sourceMeta.icon} />
-                        {mem.confidence === 'needs_review' ? (
-                          <Badge label={confMeta.label} tone="warning" icon="alert" />
+                        {reviewMeta ? (
+                          <Badge
+                            label={reviewMeta.badgeLabel}
+                            tone={reviewMeta.tone}
+                            icon={reviewMeta.icon}
+                          />
                         ) : null}
                       </View>
                       <Icon name="chevron-right" size={15} color={colors.textMuted} />
@@ -1185,6 +1501,17 @@ export function ProjectMemoryView({
                         <Text style={[typography.caption, { color: colors.textMuted, fontSize: 11.5 }]}>
                           {`· P${mem.priority}`}
                         </Text>
+                        {mem.recall === 'pinned' || reviewMeta?.reason === 'pinned_budget_blocked' ? (
+                          <Text
+                            style={[
+                              typography.caption,
+                              typography.tabular,
+                              { color: colors.textMuted, fontSize: 11.5 },
+                            ]}
+                          >
+                            {`· ${formatTokenCount(itemTokens)}`}
+                          </Text>
+                        ) : null}
                         {mem.embedded ? (
                           <Text style={[typography.caption, { color: colors.success, fontSize: 11 }]}>
                             · indexed
@@ -1286,6 +1613,18 @@ export function ProjectMemoryView({
         projectSlug={project.slug}
         onClose={() => setTransferOpen(false)}
         onImported={() => void loadMemories(true)}
+      />
+
+      {/* Pinned Budget Overflow Resolution Modal */}
+      <MemoryPinnedOverflowModal
+        visible={overflowTarget !== null}
+        projectSlug={project.slug}
+        stagedMemory={overflowTarget}
+        pinnedMemories={activePinnedMemories}
+        pinnedTokensUsed={budgetMetrics.tokensUsed}
+        pinnedTokenBudget={budgetMetrics.tokenBudget}
+        onClose={() => setOverflowTarget(null)}
+        onResolved={() => void loadMemories(true)}
       />
     </View>
   );

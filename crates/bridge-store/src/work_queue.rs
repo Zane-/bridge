@@ -7,9 +7,10 @@ use std::collections::BTreeSet;
 
 use bridge_core::{
     AgentRole, BridgeError, BridgeResult, CloseHandout, HandOutTask, HandoutState, ItemKind,
-    ItemStatus, MessageSource, Origin, PostMessage, SYSTEM_AUTHOR_ID,
+    ItemStatus, MessageSource, MilestoneStatus, Origin, PostMessage, SYSTEM_AUTHOR_ID,
     WORK_QUEUE_EXTERNAL_REF_PREFIX, WorkItem, WorkQueueAgentOptIn, WorkQueueHandout,
-    WorkQueueShift, format_timestamp, is_expired, now_rfc3339, now_utc, rfc3339_after_secs_from,
+    WorkQueueShift, format_timestamp, is_expired, milestone_auto_drive_shift_id, now_rfc3339,
+    now_utc, rfc3339_after_secs_from,
 };
 use rusqlite::{Connection, OptionalExtension, Row, TransactionBehavior, params};
 use uuid::Uuid;
@@ -435,6 +436,113 @@ fn handout_body(agent: &str, item: &WorkItem, stop_at: &str) -> String {
     )
 }
 
+fn milestone_handout_body(agent: &str, item: &WorkItem, milestone_title: &str) -> String {
+    let synced = if item.external_readonly {
+        "\nThis task is synced from the repository's task files, so change its status there, in \
+         your pull request."
+    } else {
+        ""
+    };
+    let clean_milestone = defang_mentions(&milestone_title.replace(['\r', '\n'], " "));
+    format!(
+        "@{agent} [Milestone Auto-Drive] {title}\nItem: {id} · Priority: {priority} · Milestone: {clean_milestone}\n\
+         This task is claimed for you under milestone autonomous drive; check it still is before \
+         you start. Do the work on your own branch, open a pull request and report here. If you \
+         cannot do it, release the claim and say why.{synced}",
+        title = defang_mentions(&item.title),
+        id = item.id,
+        priority = item.priority.as_str(),
+    )
+}
+
+enum HandoutSource {
+    Shift {
+        shift_id: String,
+        stop_at: String,
+    },
+    MilestoneAutoDrive {
+        shift_id: String,
+        milestone_title: String,
+    },
+}
+
+impl HandoutSource {
+    fn shift_id(&self) -> &str {
+        match self {
+            Self::Shift { shift_id, .. } | Self::MilestoneAutoDrive { shift_id, .. } => shift_id,
+        }
+    }
+
+    const fn lease_note(&self) -> &'static str {
+        match self {
+            Self::Shift { .. } => "Handed out by the work queue",
+            Self::MilestoneAutoDrive { .. } => "Handed out by milestone auto-drive",
+        }
+    }
+
+    fn body(&self, agent: &str, item: &WorkItem) -> String {
+        match self {
+            Self::Shift { stop_at, .. } => handout_body(agent, item, stop_at),
+            Self::MilestoneAutoDrive {
+                milestone_title, ..
+            } => milestone_handout_body(agent, item, milestone_title),
+        }
+    }
+}
+
+fn resolve_handout_source(
+    tx: &Connection,
+    input: &HandOutTask,
+    item: &WorkItem,
+    now_str: &str,
+) -> BridgeResult<Option<HandoutSource>> {
+    if let Some(shift) = get_shift(tx, &item.project_slug)?
+        .filter(|s| s.id == input.shift_id && s.is_active(now_str))
+    {
+        return Ok(Some(HandoutSource::Shift {
+            shift_id: shift.id,
+            stop_at: shift.stop_at,
+        }));
+    }
+    if !input.allow_milestone_auto_drive {
+        return Ok(None);
+    }
+    let Some(milestone_id) = item
+        .milestone_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    else {
+        return Ok(None);
+    };
+    let expected_shift_id = milestone_auto_drive_shift_id(milestone_id);
+    let requested_shift = input.shift_id.trim();
+    if !requested_shift.is_empty() && requested_shift != expected_shift_id {
+        return Ok(None);
+    }
+    let row: Option<(String, String, i64)> = tx
+        .query_row(
+            "SELECT title, status, auto_drive
+             FROM milestones
+             WHERE id = ?1 AND LOWER(project_slug) = LOWER(?2)",
+            params![milestone_id, item.project_slug],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+        )
+        .optional()
+        .map_err(|err| map_sqlite_err("query auto_drive milestone for handout", &err))?;
+    let Some((milestone_title, status_raw, auto_drive_raw)) = row else {
+        return Ok(None);
+    };
+    let status = parse_stored_enum::<MilestoneStatus>("milestones.status", &status_raw)?;
+    if status != MilestoneStatus::Active || auto_drive_raw == 0 {
+        return Ok(None);
+    }
+    Ok(Some(HandoutSource::MilestoneAutoDrive {
+        shift_id: expected_shift_id,
+        milestone_title,
+    }))
+}
+
 /// Resolves the authorized origin for a handout on a hub with members, returning `Ok(None)` when
 /// delegation or project membership refuses the handout.
 fn resolve_member_handout_origin(
@@ -474,7 +582,7 @@ fn resolve_member_handout_origin(
 
 fn claim_and_record_handout(
     tx: &rusqlite::Transaction<'_>,
-    shift: &WorkQueueShift,
+    source: &HandoutSource,
     mut item: WorkItem,
     agent: String,
     now_str: String,
@@ -489,7 +597,7 @@ fn claim_and_record_handout(
     item.assignee_id = Some(agent.clone());
     item.claimed_at = Some(now_str.clone());
     item.lease_expires_at = Some(lease_expires_at);
-    item.lease_note = Some("Handed out by the work queue".to_string());
+    item.lease_note = Some(source.lease_note().to_string());
     item.updated_at.clone_from(&now_str);
     tx.execute(
         "UPDATE work_items
@@ -516,7 +624,7 @@ fn claim_and_record_handout(
             author_id: SYSTEM_AUTHOR_ID.to_string(),
             author_display: Some("Bridge".to_string()),
             author_role: Some(AgentRole::Agent),
-            body: handout_body(&agent, &item, &shift.stop_at),
+            body: source.body(&agent, &item),
             mentions: vec![agent.clone()],
             source: MessageSource::System,
             external_ref: Some(format!("{WORK_QUEUE_EXTERNAL_REF_PREFIX}{id}")),
@@ -532,7 +640,7 @@ fn claim_and_record_handout(
     }
     let handout = WorkQueueHandout {
         id,
-        shift_id: shift.id.clone(),
+        shift_id: source.shift_id().to_string(),
         item_id: item.id.clone(),
         agent_id: agent,
         project_slug: item.project_slug.clone(),
@@ -576,20 +684,19 @@ pub(crate) fn hand_out(
         .transaction_with_behavior(TransactionBehavior::Immediate)
         .map_err(|err| map_sqlite_err("begin hand_out_task tx", &err))?;
 
-    // Checked again here: since planning, the owner may have stopped this project's shift or
-    // paused dispatch, or the agent's human counterpart may have opted it out of this project.
+    // Checked again here: since planning, the owner may have stopped this project's shift,
+    // disabled milestone auto-drive, paused dispatch, or the agent's human counterpart may have
+    // opted it out of this project.
     let Some(item) = fetch_item_by_id(&tx, &input.item_id)? else {
         return Ok(None);
     };
-    let Some(shift) = get_shift(&tx, &item.project_slug)?
-        .filter(|s| s.id == input.shift_id && s.is_active(&now_str))
-    else {
+    let Some(source) = resolve_handout_source(&tx, input, &item, &now_str)? else {
         return Ok(None);
     };
     if get_dispatch_control(&tx)?.paused || !is_agent_opted_in(&tx, &item.project_slug, &agent)? {
         return Ok(None);
     }
-    if !is_free_to_take(&tx, &item)? || already_offered(&tx, &shift.id, &item.id)? {
+    if !is_free_to_take(&tx, &item)? || already_offered(&tx, source.shift_id(), &item.id)? {
         return Ok(None);
     }
 
@@ -605,7 +712,7 @@ pub(crate) fn hand_out(
     let lease_expires_at = rfc3339_after_secs_from(now, input.lease_secs)?;
     let outcome = claim_and_record_handout(
         &tx,
-        &shift,
+        &source,
         item,
         agent,
         now_str,

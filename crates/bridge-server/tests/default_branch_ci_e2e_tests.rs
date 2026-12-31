@@ -306,6 +306,7 @@ async fn red_main_posts_one_deduped_sanitized_alert_and_respects_pause_and_recov
             head_sha: Some("4141414141414141414141414141414141414141".to_string()),
             checks_status: Some("passing".to_string()),
             is_draft: false,
+            is_fork: false,
             parent_id: None,
             blocked_by: Vec::new(),
             acceptance_criteria: Vec::new(),

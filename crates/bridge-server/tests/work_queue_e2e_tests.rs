@@ -85,6 +85,7 @@ fn new_task(title: &str, priority: Priority) -> CreateItem {
         head_sha: None,
         checks_status: None,
         is_draft: false,
+        is_fork: false,
         parent_id: None,
         blocked_by: vec![],
         acceptance_criteria: vec![],

@@ -294,6 +294,7 @@ async fn subagent_detail_response(
                     before: None,
                     mention: None,
                     limit: Some(SUBAGENT_DETAIL_MESSAGES_LIMIT),
+                    exclude_subagent_channels: false,
                 })
                 .await?,
         )
@@ -831,6 +832,7 @@ async fn latest_subagent_reply(
             before: None,
             mention: None,
             limit: Some(SUBAGENT_WAIT_REPLY_SCAN_LIMIT),
+            exclude_subagent_channels: false,
         })
         .await?;
     let mut fallback: Option<Message> = None;

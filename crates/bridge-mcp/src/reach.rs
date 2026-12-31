@@ -107,7 +107,7 @@ impl ProjectReach {
 pub async fn read_messages(
     store: &dyn BridgeStore,
     reach: &ProjectReach,
-    filter: ReadMessagesFilter,
+    mut filter: ReadMessagesFilter,
 ) -> BridgeResult<Vec<Message>> {
     if reach.is_all() {
         return store.read_messages(filter).await;
@@ -115,6 +115,7 @@ pub async fn read_messages(
     if filter.channel.as_deref().is_some_and(is_subagent_channel) {
         return Ok(Vec::new());
     }
+    filter.exclude_subagent_channels = true;
     let mut messages = reach
         .gather(filter.project_slug.clone(), |project_slug| {
             store.read_messages(ReadMessagesFilter {

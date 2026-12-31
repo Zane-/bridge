@@ -524,9 +524,17 @@ async fn execute_post_wakeup(
         .map_or_else(String::new, |a| format!("@{a} "));
 
     let channel = if rule.channel == "item" {
-        ctx.item
-            .as_ref()
-            .map_or_else(|| "reviews".to_string(), |it| format!("item:{}", it.id))
+        match ctx.item.as_ref() {
+            Some(it) => {
+                crate::stall_watchdog::resolve_branch_owning_item_channel(
+                    state.store.as_ref(),
+                    it,
+                    resolved_agent.as_deref(),
+                )
+                .await
+            }
+            None => "reviews".to_string(),
+        }
     } else {
         rule.channel.clone()
     };
@@ -966,6 +974,7 @@ mod tests {
                 head_sha: Some(sha.clone()),
                 checks_status: None,
                 is_draft: false,
+                is_fork: false,
                 parent_id: None,
                 blocked_by: vec![],
                 acceptance_criteria: vec![],
@@ -991,6 +1000,7 @@ mod tests {
                 before: None,
                 limit: Some(20),
                 mention: None,
+                exclude_subagent_channels: false,
             })
             .await
             .unwrap();
@@ -1046,6 +1056,7 @@ mod tests {
                 head_sha: Some("b".repeat(40)),
                 checks_status: None,
                 is_draft: false,
+                is_fork: false,
                 parent_id: None,
                 blocked_by: vec![],
                 acceptance_criteria: vec![],
@@ -1208,6 +1219,7 @@ mod tests {
                 head_sha: Some(sha.clone()),
                 checks_status: None,
                 is_draft: false,
+                is_fork: false,
                 parent_id: None,
                 blocked_by: vec![],
                 acceptance_criteria: vec![],
@@ -1267,6 +1279,7 @@ mod tests {
                 before: None,
                 limit: Some(10),
                 mention: None,
+                exclude_subagent_channels: false,
             })
             .await
             .unwrap();
@@ -1298,6 +1311,7 @@ mod tests {
                 head_sha: Some(sha),
                 checks_status: None,
                 is_draft: false,
+                is_fork: false,
                 parent_id: None,
                 blocked_by: vec![],
                 acceptance_criteria: vec![],
@@ -1367,6 +1381,7 @@ mod tests {
                 before: None,
                 limit: Some(20),
                 mention: None,
+                exclude_subagent_channels: false,
             })
             .await
             .unwrap();
@@ -1429,6 +1444,7 @@ mod tests {
                 before: None,
                 limit: Some(20),
                 mention: None,
+                exclude_subagent_channels: false,
             })
             .await
             .unwrap();
@@ -1478,6 +1494,7 @@ mod tests {
                 pr_number: None,
                 pr_url: None,
                 is_draft: false,
+                is_fork: false,
                 branch: None,
                 head_sha: None,
                 checks_status: None,
@@ -1507,6 +1524,7 @@ mod tests {
                 before: None,
                 limit: Some(20),
                 mention: None,
+                exclude_subagent_channels: false,
             })
             .await
             .unwrap();
@@ -1587,6 +1605,7 @@ mod tests {
                 pr_number: Some(56),
                 pr_url: Some("https://github.com/Zane-/bridge/pull/56".to_string()),
                 is_draft: false,
+                is_fork: false,
                 branch: Some("bridge/neon-mac/session-branch-rotation".to_string()),
                 head_sha: Some("c".repeat(40)),
                 checks_status: None,
@@ -1648,6 +1667,7 @@ mod tests {
             before: None,
             limit: Some(10),
             mention: None,
+            exclude_subagent_channels: false,
         };
         let set_status = |status| UpdateItem {
             status: Some(status),
@@ -1711,6 +1731,7 @@ mod tests {
                 pr_number: Some(99),
                 pr_url: None,
                 is_draft: false,
+                is_fork: false,
                 branch: Some("bridge/neon-mac/wakeup-guard".to_string()),
                 head_sha: Some(sha.clone()),
                 checks_status: None,
@@ -1816,6 +1837,7 @@ mod tests {
                 before: None,
                 limit: Some(10),
                 mention: None,
+                exclude_subagent_channels: false,
             })
             .await
             .unwrap();
@@ -1852,6 +1874,7 @@ mod tests {
             before: None,
             limit: Some(20),
             mention: None,
+            exclude_subagent_channels: false,
         };
 
         // Paused dispatch suppresses built-in wakeup.
@@ -2103,6 +2126,7 @@ mod tests {
                 before: None,
                 limit: Some(20),
                 mention: None,
+                exclude_subagent_channels: false,
             })
             .await
             .unwrap();
@@ -2146,6 +2170,7 @@ mod tests {
                 before: None,
                 limit: Some(20),
                 mention: None,
+                exclude_subagent_channels: false,
             })
             .await
             .unwrap();

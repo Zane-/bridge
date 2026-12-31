@@ -186,6 +186,7 @@ pub const ROUTE_ACCESS: &[(Method, &str, MemberAccess)] = &[
     (Method::GET, "/api/milestones/{id}", Project(Milestone, Viewer)),
     (Method::PATCH, "/api/milestones/{id}", Project(Milestone, Contributor)),
     (Method::DELETE, "/api/milestones/{id}", OwnerOnly),
+    (Method::GET, "/api/stalled", MemberProjects(Viewer)),
 
     // Goals. Deleting one already requires the hub admin.
     (Method::GET, "/api/projects/{slug}/goals", Project(Named, Viewer)),

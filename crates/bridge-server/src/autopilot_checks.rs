@@ -19,6 +19,7 @@ use crate::autopilots::{
     FireContext, evaluate_and_fire, is_dispatch_paused, load_enabled_rules,
     sanitize_untrusted_snippet,
 };
+use crate::stall_watchdog::resolve_branch_owning_item_channel;
 use crate::state::AppState;
 
 const FAILED_CHECKS_FETCH_TIMEOUT: Duration = Duration::from_secs(8);
@@ -483,7 +484,8 @@ async fn maybe_post_ci_failed_wakeup(
     sha: &str,
     raw_status: &str,
 ) {
-    if is_dispatch_paused(state).await
+    if item.is_fork
+        || is_dispatch_paused(state).await
         || is_project_dispatch_disabled(state, &item.project_slug).await
     {
         return;
@@ -517,9 +519,11 @@ async fn maybe_post_ci_failed_wakeup(
          Item: {} · Next: inspect the failing checks (call `bridge_pr_checks` for full logs), fix the failure on your branch, and push a new commit.",
         item.id
     );
+    let channel =
+        resolve_branch_owning_item_channel(state.store.as_ref(), item, Some(&author)).await;
     let post = PostMessage {
         project_slug: item.project_slug.clone(),
-        channel: format!("item:{}", item.id),
+        channel,
         author_id: SYSTEM_AUTHOR_ID.to_string(),
         author_display: Some("Bridge".to_string()),
         author_role: Some(AgentRole::Agent),
@@ -606,12 +610,14 @@ pub(crate) async fn maybe_post_ready_to_merge_wakeup(state: &AppState, item: &Wo
     let Some(pr_number) = item.pr_number else {
         return;
     };
-    if is_dispatch_paused(state).await
+    if item.is_fork
+        || is_dispatch_paused(state).await
         || is_project_dispatch_disabled(state, &item.project_slug).await
     {
         return;
     }
     if item.is_draft
+        || item.is_fork
         || item.has_conflicts == Some(true)
         || matches!(
             item.status,
@@ -655,9 +661,11 @@ pub(crate) async fn maybe_post_ready_to_merge_wakeup(state: &AppState, item: &Wo
          Item: {} · Next: merge via `bridge_pr_merge` (or raise a `merge_pr` approval card if project `auto_merge` is off or this PR is goal-held).",
         item.id
     );
+    let channel =
+        resolve_branch_owning_item_channel(state.store.as_ref(), item, Some(&author)).await;
     let post = PostMessage {
         project_slug: item.project_slug.clone(),
-        channel: format!("item:{}", item.id),
+        channel,
         author_id: SYSTEM_AUTHOR_ID.to_string(),
         author_display: Some("Bridge".to_string()),
         author_role: Some(AgentRole::Agent),
@@ -871,6 +879,7 @@ mod tests {
                     head_sha: Some(sha.clone()),
                     checks_status: Some("failed".to_string()),
                     is_draft: false,
+                    is_fork: false,
                     parent_id: None,
                     blocked_by: Vec::new(),
                     acceptance_criteria: Vec::new(),

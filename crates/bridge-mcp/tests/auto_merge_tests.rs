@@ -169,6 +169,7 @@ async fn seed_pr_item(
             head_sha: Some(SHA.to_string()),
             checks_status: item_checks_status.map(str::to_string),
             is_draft: false,
+            is_fork: false,
             parent_id: None,
             blocked_by: Vec::new(),
             acceptance_criteria: Vec::new(),

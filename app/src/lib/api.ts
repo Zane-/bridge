@@ -21,6 +21,7 @@ import type {
   CreateCallProposalInput,
   CreateGithubRepoProjectInput,
   CreateGithubRepoProjectResponse,
+  CreateMilestoneInput,
   CreateProjectSkillInput,
   CreatedAgentToken,
   CreatedInvite,
@@ -68,7 +69,6 @@ import type {
   Message,
   MessageReadEvent,
   Milestone,
-  MilestoneStatus,
   NotificationPreferences,
   NotificationsSettingsResponse,
   Priority,
@@ -93,6 +93,7 @@ import type {
   SessionRoute,
   SessionState,
   SetProjectIconInput,
+  StalledItem,
   SteerMode,
   SubagentTask,
   TestPushReport,
@@ -105,6 +106,7 @@ import type {
   TriggerVerificationsResponse,
   TypingIndicator,
   UpdateAutopilotRuleInput,
+  UpdateMilestoneInput,
   UpdateMyProfileInput,
   UpsertProjectInput,
   UserProfile,
@@ -597,39 +599,26 @@ export function createBridgeApi(config: ApiClientConfig) {
     getMilestone: (id: string) =>
       request<Milestone>('GET', `/api/milestones/${encodeURIComponent(id)}`),
 
-    createMilestone: (
-      projectSlug: string,
-      payload: {
-        title: string;
-        description?: string;
-        status?: MilestoneStatus;
-        target_date?: string;
-        sort_order?: number;
-      },
-    ) =>
+    createMilestone: (projectSlug: string, payload: CreateMilestoneInput) =>
       request<Milestone>(
         'POST',
         `/api/projects/${encodeURIComponent(projectSlug)}/milestones`,
         payload,
       ),
 
-    updateMilestone: (
-      id: string,
-      patch: {
-        title?: string;
-        description?: string;
-        status?: MilestoneStatus;
-        target_date?: string;
-        clear_target_date?: boolean;
-        sort_order?: number;
-      },
-    ) =>
+    updateMilestone: (id: string, patch: UpdateMilestoneInput) =>
       request<Milestone>('PATCH', `/api/milestones/${encodeURIComponent(id)}`, patch),
 
     deleteMilestone: (id: string) =>
       request<{ deleted: boolean; milestone_id: string; unscheduled_items: number }>(
         'DELETE',
         `/api/milestones/${encodeURIComponent(id)}`,
+      ),
+
+    listStalledItems: (projectSlug?: string, milestoneId?: string) =>
+      request<StalledItem[]>(
+        'GET',
+        `/api/stalled${buildQuery({ project: projectSlug, milestone_id: milestoneId })}`,
       ),
 
     listGoals: (projectSlug: string, status?: GoalStatus) =>

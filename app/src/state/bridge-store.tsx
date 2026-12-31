@@ -60,6 +60,7 @@ import type {
   CreateAutopilotRuleInput,
   CreateGithubRepoProjectInput,
   CreateGithubRepoProjectResponse,
+  CreateMilestoneInput,
   DecideApprovalInput,
   DispatchControl,
   WorkQueueStatus,
@@ -73,7 +74,6 @@ import type {
   Message,
   MessageReadEvent,
   Milestone,
-  MilestoneStatus,
   NotificationPreferences,
   PendingChatJump,
   Priority,
@@ -101,6 +101,7 @@ import type {
   TriggerVerificationsResponse,
   TypingIndicator,
   UpdateAutopilotRuleInput,
+  UpdateMilestoneInput,
   UpdateMyProfileInput,
   UpsertProjectInput,
   UserProfile,
@@ -309,24 +310,8 @@ interface BridgeStoreValue {
     },
   ) => Promise<WorkItem>;
   deleteItem: (id: string) => Promise<void>;
-  createMilestone: (payload: {
-    title: string;
-    description?: string;
-    status?: MilestoneStatus;
-    target_date?: string;
-    sort_order?: number;
-  }) => Promise<Milestone>;
-  updateMilestone: (
-    id: string,
-    patch: {
-      title?: string;
-      description?: string;
-      status?: MilestoneStatus;
-      target_date?: string;
-      clear_target_date?: boolean;
-      sort_order?: number;
-    },
-  ) => Promise<Milestone>;
+  createMilestone: (payload: CreateMilestoneInput) => Promise<Milestone>;
+  updateMilestone: (id: string, patch: UpdateMilestoneInput) => Promise<Milestone>;
   deleteMilestone: (id: string) => Promise<{ unscheduled_items: number }>;
   copyHandoff: (params: {
     project?: string;
@@ -2605,13 +2590,7 @@ export function BridgeStoreProvider({ children }: { children: React.ReactNode })
   );
 
   const createMilestoneAction = useCallback(
-    async (payload: {
-      title: string;
-      description?: string;
-      status?: MilestoneStatus;
-      target_date?: string;
-      sort_order?: number;
-    }) => {
+    async (payload: CreateMilestoneInput) => {
       const slug = activeProjectRef.current || 'bridge';
       const created = await api.createMilestone(slug, payload);
       applyHubEvent({ type: 'milestone_updated', data: created });
@@ -2622,17 +2601,7 @@ export function BridgeStoreProvider({ children }: { children: React.ReactNode })
   );
 
   const updateMilestoneAction = useCallback(
-    async (
-      id: string,
-      patch: {
-        title?: string;
-        description?: string;
-        status?: MilestoneStatus;
-        target_date?: string;
-        clear_target_date?: boolean;
-        sort_order?: number;
-      },
-    ) => {
+    async (id: string, patch: UpdateMilestoneInput) => {
       const updated = await api.updateMilestone(id, patch);
       applyHubEvent({ type: 'milestone_updated', data: updated });
       showToast(`Updated milestone: ${updated.title}`, 'success');

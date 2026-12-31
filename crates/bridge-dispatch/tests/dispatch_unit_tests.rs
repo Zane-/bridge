@@ -4505,7 +4505,7 @@ fn subagent_prompt_renders_assignment_without_orchestrator_directive() {
     assert!(sub_prompt.contains("Mode: isolated worktree"));
     assert!(sub_prompt.contains("subagent:sub-a1b2c3d4"));
     assert!(sub_prompt.contains("Do NOT attempt to spawn nested subagents."));
-    assert!(!sub_prompt.contains("8. Orchestrator"));
+    assert!(!sub_prompt.contains("10. Orchestrator"));
 
     let mut ro_sub = sample_subagent_task(
         "sub-read9999",
@@ -4521,7 +4521,7 @@ fn subagent_prompt_renders_assignment_without_orchestrator_directive() {
     ));
     assert!(ro_sub_prompt.contains("Mode: read-only"));
     assert!(!ro_sub_prompt.contains("Role:"));
-    assert!(!ro_sub_prompt.contains("8. Orchestrator"));
+    assert!(!ro_sub_prompt.contains("10. Orchestrator"));
 }
 
 #[test]
@@ -4533,7 +4533,7 @@ fn top_level_prompt_renders_orchestrator_directive_by_profile() {
         None,
     ));
     assert!(!top_edit.contains("[SUBAGENT ASSIGNMENT]"));
-    assert!(top_edit.contains("8. Orchestrator control & multi-model subagents:"));
+    assert!(top_edit.contains("10. Orchestrator control & multi-model subagents:"));
     for tool in [
         "bridge_runs_list",
         "bridge_run_inspect",
@@ -4548,7 +4548,7 @@ fn top_level_prompt_renders_orchestrator_directive_by_profile() {
         "bridge_subagent_status",
         "bridge_subagent_cancel",
     ] {
-        assert!(top_edit.contains(tool), "missing {tool} in directive #8");
+        assert!(top_edit.contains(tool), "missing {tool} in directive #10");
     }
 
     let top_ro = build_turn_prompt(&sample_prompt_input(
@@ -4557,7 +4557,7 @@ fn top_level_prompt_renders_orchestrator_directive_by_profile() {
         PermissionProfile::ReadReviewReply,
         None,
     ));
-    assert!(top_ro.contains("8. Orchestrator observability:"));
+    assert!(top_ro.contains("10. Orchestrator observability:"));
     assert!(top_ro.contains("bridge_runs_list"));
     assert!(top_ro.contains("bridge_subagent_status"));
     assert!(!top_ro.contains("bridge_subagent_spawn"));
@@ -5555,4 +5555,272 @@ fn spoofed_mcp_agent_autopilot_work_ref_cannot_hijack_review_phase() {
         ),
         TurnPhase::Review
     );
+}
+
+#[test]
+fn claude_config_allows_git_merge_tree_only_in_worktree_edit() {
+    use bridge_dispatch::{
+        CLAUDE_WORKTREE_EDIT_CORE_TOOLS, DEFAULT_CLAUDE_READ_REVIEW_TOOLS,
+        DEFAULT_CLAUDE_WORKTREE_EDIT_TOOLS, PERMITTED_READ_REVIEW_TOOLS,
+        PERMITTED_WORKTREE_EDIT_TOOLS,
+    };
+
+    const CLAUDE_RULE: &str = "Bash(git merge-tree:*)";
+
+    // Modern git defaults `git merge-tree` to `--write-tree`, which writes loose objects to
+    // `.git/objects/`; keep it strictly out of ReadReviewReply and allowed only in WorktreeEdit.
+    assert!(!DEFAULT_CLAUDE_READ_REVIEW_TOOLS.contains(&CLAUDE_RULE));
+    assert!(!PERMITTED_READ_REVIEW_TOOLS.contains(&CLAUDE_RULE));
+    assert!(CLAUDE_WORKTREE_EDIT_CORE_TOOLS.contains(&CLAUDE_RULE));
+    assert!(DEFAULT_CLAUDE_WORKTREE_EDIT_TOOLS.contains(&CLAUDE_RULE));
+    assert!(PERMITTED_WORKTREE_EDIT_TOOLS.contains(&CLAUDE_RULE));
+
+    let agent = sample_agent("agent-1", "Agent One");
+    for tools in [
+        agent.effective_allowed_tools_for_profile(PermissionProfile::ReadReviewReply),
+        agent.effective_allowed_tools_for_project(PermissionProfile::ReadReviewReply, &[], &[]),
+    ] {
+        assert!(
+            !tools.iter().any(|t| t.contains("merge-tree")),
+            "merge-tree must not be allowed in ReadReviewReply"
+        );
+    }
+
+    let mut worktree_agent = sample_agent("agent-wt", "Agent Worktree");
+    worktree_agent.permission_profile = PermissionProfile::WorktreeEdit;
+    worktree_agent.allowed_tools = vec!["Bash(git status:*)".to_string(), CLAUDE_RULE.to_string()];
+    let downgraded =
+        worktree_agent.effective_allowed_tools_for_profile(PermissionProfile::ReadReviewReply);
+    assert!(
+        !downgraded.iter().any(|t| t.contains("merge-tree")),
+        "downgraded ReadReviewReply turn must strip merge-tree"
+    );
+
+    for tools in [
+        agent.effective_allowed_tools_for_profile(PermissionProfile::WorktreeEdit),
+        agent.effective_allowed_tools_for_project(PermissionProfile::WorktreeEdit, &[], &[]),
+    ] {
+        assert!(tools.iter().any(|t| t == CLAUDE_RULE));
+    }
+
+    let read_only_toml = format!(
+        "enabled = true\n[[agents]]\nagent_id = \"agent-1\"\nruntime = \"claude\"\n\
+         permission_profile = \"read_review_reply\"\nallowed_tools = [\"{CLAUDE_RULE}\"]\n"
+    );
+    assert!(
+        DispatchConfig::from_toml_str(&read_only_toml).is_err(),
+        "expected config validation to reject {CLAUDE_RULE} in read_review_reply"
+    );
+
+    let worktree_toml = format!(
+        "enabled = true\n[[agents]]\nagent_id = \"agent-1\"\nruntime = \"claude\"\n\
+         permission_profile = \"worktree_edit\"\nallowed_tools = [\"{CLAUDE_RULE}\"]\n"
+    );
+    assert!(
+        DispatchConfig::from_toml_str(&worktree_toml).is_ok(),
+        "expected config validation to allow {CLAUDE_RULE} in worktree_edit"
+    );
+}
+
+#[test]
+fn claude_command_spec_allows_git_merge_tree_only_in_worktree_edit() {
+    const CLAUDE_RULE: &str = "Bash(git merge-tree:*)";
+    const CLAUDE_RTK_RULE: &str = "Bash(rtk git merge-tree:*)";
+
+    let agent = sample_agent("agent-1", "Agent One");
+    let claude = ClaudeDriver::new(Some(PathBuf::from("/usr/local/bin/claude")));
+    for (profile, expect_allowed) in [
+        (PermissionProfile::ReadReviewReply, false),
+        (PermissionProfile::WorktreeEdit, true),
+    ] {
+        let req = DriverTurnRequest {
+            agent_id: "agent-1".to_string(),
+            run_id: "drun-merge-tree".to_string(),
+            project_slug: "demo".to_string(),
+            scope_key: "pr:42".to_string(),
+            reply_channel: "reviews".to_string(),
+            cwd: PathBuf::from("/tmp/wt/demo"),
+            permission_profile: profile,
+            allow_approval_gated_merge: false,
+            hub_url: "http://127.0.0.1:7777".to_string(),
+            bridge_token: "brg_test_token".to_string(),
+            session_id: "sid-merge-tree".to_string(),
+            resume_existing: false,
+            prompt: "check mergeability".to_string(),
+            timeout_secs: 600,
+            model: None,
+            effort: None,
+            allowed_tools: agent.effective_allowed_tools_for_profile(profile),
+            toolchains: vec![],
+            extra_allowed_commands: vec![],
+            extra_args: vec![],
+            cargo_target_dir: None,
+            nice_level: None,
+            lease_env: None,
+            hooks: TurnHooks::default(),
+        };
+        let spec = claude
+            .build_command_spec(&req, Path::new("/tmp/mcp.json"))
+            .expect("build claude command spec");
+        let allowed_idx = spec
+            .args
+            .iter()
+            .position(|a| a == "--allowedTools")
+            .expect("--allowedTools present");
+        let allowed: Vec<&str> = spec.args[allowed_idx + 1].split(',').collect();
+        assert_eq!(
+            allowed.contains(&CLAUDE_RULE),
+            expect_allowed,
+            "unexpected {CLAUDE_RULE} presence in {profile}"
+        );
+        assert_eq!(
+            allowed.contains(&CLAUDE_RTK_RULE),
+            expect_allowed,
+            "unexpected {CLAUDE_RTK_RULE} presence in {profile}"
+        );
+
+        let disallowed_idx = spec
+            .args
+            .iter()
+            .position(|a| a == "--disallowedTools")
+            .expect("--disallowedTools present");
+        if expect_allowed {
+            assert!(
+                !spec.args[disallowed_idx + 1].contains("merge-tree"),
+                "merge-tree must not be disallowed in {profile}"
+            );
+        } else {
+            assert!(
+                !allowed.iter().any(|rule| rule.contains("merge-tree")),
+                "no merge-tree rule may be allowed in {profile}"
+            );
+        }
+    }
+}
+
+#[test]
+fn agy_allows_git_merge_tree_only_in_worktree_edit() {
+    use bridge_dispatch::build_agy_read_only_settings_json;
+
+    const AGY_RULE: &str = "command(git merge-tree)";
+    const AGY_RTK_RULE: &str = "command(rtk git merge-tree)";
+
+    let cwd = Path::new("/tmp/wt/demo");
+    let git_dir = Path::new("/tmp/repo/.git");
+    for (label, raw, expect_allowed) in [
+        (
+            "read_review_reply",
+            build_agy_read_only_settings_json(cwd),
+            false,
+        ),
+        (
+            "read_review_reply_with_git_dir",
+            build_agy_read_only_settings_json_with_git_dir(cwd, Some(git_dir)),
+            false,
+        ),
+        (
+            "worktree_edit",
+            build_agy_worktree_edit_settings_json(cwd),
+            true,
+        ),
+    ] {
+        let parsed: serde_json::Value = serde_json::from_str(&raw).expect("valid agy json");
+        let allow = parsed["permissions"]["allow"]
+            .as_array()
+            .expect("allow array");
+        let deny = parsed["permissions"]["deny"]
+            .as_array()
+            .expect("deny array");
+        assert_eq!(
+            allow.iter().any(|v| v == AGY_RULE),
+            expect_allowed,
+            "unexpected {AGY_RULE} presence in Agy {label} allowlist"
+        );
+        assert_eq!(
+            allow.iter().any(|v| v == AGY_RTK_RULE),
+            expect_allowed,
+            "unexpected {AGY_RTK_RULE} presence in Agy {label} allowlist"
+        );
+        if expect_allowed {
+            assert!(
+                !deny
+                    .iter()
+                    .any(|v| v.as_str().is_some_and(|s| s.contains("merge-tree"))),
+                "merge-tree must not be denied in Agy {label}"
+            );
+        } else {
+            assert!(
+                !allow
+                    .iter()
+                    .any(|v| v.as_str().is_some_and(|s| s.contains("merge-tree"))),
+                "no merge-tree rule may appear in Agy {label} allowlist"
+            );
+        }
+    }
+}
+
+#[test]
+fn rendered_prompts_include_branch_ownership_and_single_command_directives() {
+    use bridge_core::{SubagentStatus, SubagentWorktreeMode};
+
+    let cases = [
+        (
+            "read_review_reply top-level",
+            sample_prompt_input("agent-1", "pr:42", PermissionProfile::ReadReviewReply, None),
+            true,
+        ),
+        (
+            "worktree_edit top-level",
+            sample_prompt_input("agent-1", "pr:42", PermissionProfile::WorktreeEdit, None),
+            true,
+        ),
+        (
+            "worktree_edit collaborator",
+            {
+                let mut input =
+                    sample_prompt_input("agent-1", "pr:42", PermissionProfile::WorktreeEdit, None);
+                input.collaborator = true;
+                input
+            },
+            false,
+        ),
+        (
+            "worktree_edit subagent",
+            sample_prompt_input(
+                "worker-1",
+                "subagent:sub-1234",
+                PermissionProfile::WorktreeEdit,
+                Some(sample_subagent_task(
+                    "sub-1234",
+                    SubagentWorktreeMode::Isolated,
+                    SubagentStatus::Running,
+                )),
+            ),
+            false,
+        ),
+    ];
+
+    for (label, input, expect_orchestrator) in cases {
+        let prompt = build_turn_prompt(&input);
+        assert!(
+            prompt.contains(
+                "8. Branch ownership: Never check out a duplicate fix branch from a secondary PR review \
+                 session unless explicitly handed off; route CI/conflict fixes through the branch-owning \
+                 session/worktree."
+            ),
+            "missing branch-ownership directive in {label}"
+        );
+        assert!(
+            prompt.contains(
+                "9. Single-command tool discipline: Prefer single shell commands over chained `&&`/`|` \
+                 pipelines that can trigger sandbox permission denials."
+            ),
+            "missing single-command tool discipline directive in {label}"
+        );
+        assert_eq!(
+            prompt.contains("10. Orchestrator "),
+            expect_orchestrator,
+            "unexpected orchestrator directive presence in {label}"
+        );
+    }
 }

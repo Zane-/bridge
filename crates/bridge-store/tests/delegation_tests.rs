@@ -4,11 +4,12 @@
 
 use bridge_core::{
     ActingSession, AgentRole, BridgeError, BridgeStore, ClaimDispatch, ClaimDispatchOutcome,
-    CompleteDispatchRun, CreateInvite, CreateItem, CreateToken, DelegationGrant, HUB_OWNER_GRANTEE,
-    HandOutTask, ItemStatus, MEMBER_LIMIT_CLAIM_REASON, MemberRole, MemberWorkGrant, MessageSource,
-    Origin, PermissionProfile, PostMessage, ReadMessagesFilter, RedeemInvite, ReleaseItem,
-    ReviewVerdict, SessionRoute, SessionState, SubmitReview, TALK_ONLY_CLAIM_REASON,
-    UpdateDispatchRunWorkspace, UpdateItem, UpsertProject,
+    CloseHandout, CompleteDispatchRun, CreateInvite, CreateItem, CreateMilestone, CreateToken,
+    DelegationGrant, HUB_OWNER_GRANTEE, HandOutTask, HandoutState, ItemStatus,
+    MEMBER_LIMIT_CLAIM_REASON, MemberRole, MemberWorkGrant, MessageSource, MilestoneStatus, Origin,
+    PermissionProfile, PostMessage, ReadMessagesFilter, RedeemInvite, ReleaseItem, ReviewVerdict,
+    SessionRoute, SessionState, SubmitReview, TALK_ONLY_CLAIM_REASON, UpdateDispatchRunWorkspace,
+    UpdateItem, UpsertProject, WORK_QUEUE_EXTERNAL_REF_PREFIX, milestone_auto_drive_shift_id,
 };
 use bridge_store::SqliteStore;
 use serde_json::json;
@@ -1050,6 +1051,7 @@ async fn a_work_queue_handout_is_the_owners_until_a_member_joins() {
             item_id: item.id,
             agent_id: "opus-mac".to_string(),
             lease_secs: 600,
+            allow_milestone_auto_drive: false,
         })
         .await
         .unwrap()
@@ -1220,4 +1222,270 @@ async fn upgrading_remembers_members_who_were_already_removed() {
     );
     drop(store);
     std::fs::remove_dir_all(dir).unwrap();
+}
+
+async fn create_test_milestone(
+    store: &SqliteStore,
+    title: &str,
+    status: MilestoneStatus,
+    auto_drive: bool,
+) -> bridge_core::Milestone {
+    store
+        .create_milestone(CreateMilestone {
+            project_slug: "bridge".to_string(),
+            title: title.to_string(),
+            description: String::new(),
+            status: Some(status),
+            target_date: None,
+            sort_order: None,
+            auto_drive,
+            created_by: "owner".to_string(),
+        })
+        .await
+        .unwrap()
+}
+
+async fn create_milestone_task(
+    store: &SqliteStore,
+    title: &str,
+    author_id: &str,
+    milestone_id: Option<&str>,
+) -> bridge_core::WorkItem {
+    let input: CreateItem = serde_json::from_value(json!({
+        "project_slug": "bridge",
+        "title": title,
+        "kind": "task",
+        "author_id": author_id,
+        "status": "ready",
+        "milestone_id": milestone_id,
+    }))
+    .unwrap();
+    store.create_item(input).await.unwrap()
+}
+
+async fn try_auto_handout(
+    store: &SqliteStore,
+    shift_id: &str,
+    item_id: &str,
+    allow_milestone_auto_drive: bool,
+) -> Option<bridge_core::WorkQueueHandout> {
+    store
+        .hand_out_task(HandOutTask {
+            shift_id: shift_id.to_string(),
+            item_id: item_id.to_string(),
+            agent_id: "opus-mac".to_string(),
+            lease_secs: 600,
+            allow_milestone_auto_drive,
+        })
+        .await
+        .unwrap()
+}
+
+#[tokio::test]
+async fn milestone_auto_drive_handout_rejects_non_auto_drive_or_invalid_targets() {
+    let store = SqliteStore::open_in_memory().unwrap();
+    project(&store).await;
+
+    let active_auto =
+        create_test_milestone(&store, "Auto Milestone", MilestoneStatus::Active, true).await;
+    let active_manual =
+        create_test_milestone(&store, "Manual Milestone", MilestoneStatus::Active, false).await;
+    let planned_auto =
+        create_test_milestone(&store, "Planned Milestone", MilestoneStatus::Planned, true).await;
+
+    let auto_item =
+        create_milestone_task(&store, "Auto task", "owner", Some(&active_auto.id)).await;
+    let manual_item =
+        create_milestone_task(&store, "Manual task", "owner", Some(&active_manual.id)).await;
+    let planned_item =
+        create_milestone_task(&store, "Planned task", "owner", Some(&planned_auto.id)).await;
+    let unscheduled_item = create_milestone_task(&store, "Unscheduled task", "owner", None).await;
+
+    let expected_shift = milestone_auto_drive_shift_id(&active_auto.id);
+    assert!(
+        try_auto_handout(&store, &expected_shift, &auto_item.id, false)
+            .await
+            .is_none()
+    );
+    for (item_id, shift_id) in [
+        (
+            &manual_item.id,
+            milestone_auto_drive_shift_id(&active_manual.id),
+        ),
+        (
+            &planned_item.id,
+            milestone_auto_drive_shift_id(&planned_auto.id),
+        ),
+        (&unscheduled_item.id, String::new()),
+        (&auto_item.id, "milestone:wrong-id".to_string()),
+    ] {
+        assert!(
+            try_auto_handout(&store, &shift_id, item_id, true)
+                .await
+                .is_none()
+        );
+    }
+}
+
+#[tokio::test]
+async fn milestone_auto_drive_handout_creates_settleable_row_and_enforces_caps() {
+    let store = SqliteStore::open_in_memory().unwrap();
+    project(&store).await;
+
+    let active_auto =
+        create_test_milestone(&store, "Ship @all Milestone", MilestoneStatus::Active, true).await;
+    let auto_item =
+        create_milestone_task(&store, "Auto @all task", "owner", Some(&active_auto.id)).await;
+    let expected_shift = milestone_auto_drive_shift_id(&active_auto.id);
+
+    // Valid milestone auto_drive handout creates a real work_queue_handouts row, claims the item,
+    // and posts a defanged work-queue:<handout_id> wakeup message.
+    let h1 = try_auto_handout(&store, &expected_shift, &auto_item.id, true)
+        .await
+        .expect("milestone auto_drive handout created");
+    assert_eq!(h1.shift_id, expected_shift);
+    assert_eq!(h1.state, HandoutState::Open);
+    let claimed = store.get_item(&auto_item.id).await.unwrap().unwrap();
+    assert_eq!(claimed.status, ItemStatus::InProgress);
+    assert_eq!(claimed.assignee_id.as_deref(), Some("opus-mac"));
+    assert_eq!(
+        claimed.lease_note.as_deref(),
+        Some("Handed out by milestone auto-drive")
+    );
+
+    let msgs = store
+        .read_messages(ReadMessagesFilter {
+            project_slug: Some("bridge".to_string()),
+            channel: Some(format!("item:{}", auto_item.id)),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    assert_eq!(msgs.len(), 1);
+    assert_eq!(msgs[0].seq, h1.message_seq);
+    assert_eq!(
+        msgs[0].external_ref.as_deref(),
+        Some(format!("{WORK_QUEUE_EXTERNAL_REF_PREFIX}{}", h1.id).as_str())
+    );
+    assert_eq!(msgs[0].mentions, vec!["opus-mac".to_string()]);
+    assert_eq!(
+        store.message_origin(h1.message_seq).await.unwrap(),
+        Some(Origin::owner())
+    );
+    assert_eq!(
+        store
+            .list_work_queue_handouts(None, None)
+            .await
+            .unwrap()
+            .len(),
+        1
+    );
+
+    // Settling via close_work_queue_handout(Returned, release=true) releases back to Ready,
+    // allowing up to MAX_RETURNS (2) retries (3 total attempts) before capping out.
+    let close_returned = |id: String| CloseHandout {
+        id,
+        state: HandoutState::Returned,
+        note: Some("turn never started".to_string()),
+        release: true,
+    };
+    store
+        .close_work_queue_handout(close_returned(h1.id))
+        .await
+        .unwrap();
+    let released = store.get_item(&auto_item.id).await.unwrap().unwrap();
+    assert_eq!(released.status, ItemStatus::Ready);
+    assert_eq!(released.assignee_id, None);
+
+    for _ in 0..2 {
+        let retry = try_auto_handout(&store, "", &auto_item.id, true)
+            .await
+            .expect("retry handout within MAX_RETURNS");
+        assert_eq!(retry.shift_id, expected_shift);
+        store
+            .close_work_queue_handout(close_returned(retry.id))
+            .await
+            .unwrap();
+    }
+    assert!(
+        try_auto_handout(&store, &expected_shift, &auto_item.id, true)
+            .await
+            .is_none(),
+        "exceeding MAX_RETURNS must stop re-handing out the task"
+    );
+}
+
+#[tokio::test]
+async fn milestone_auto_drive_handout_enforces_delegation_and_origin_on_shared_project() {
+    let store = SqliteStore::open_in_memory().unwrap();
+    project(&store).await;
+    let sam = join(&store, "sam", MemberRole::Contributor).await;
+
+    let ms =
+        create_test_milestone(&store, "Shared Auto-Drive", MilestoneStatus::Active, true).await;
+    let sam_task = create_milestone_task(&store, "Member task", "sam", Some(&ms.id)).await;
+    let owner_task = create_milestone_task(&store, "Owner task", "owner", Some(&ms.id)).await;
+    let shift_id = milestone_auto_drive_shift_id(&ms.id);
+
+    // On a hub with members, owner's agent must be opted in first.
+    assert!(
+        try_auto_handout(&store, &shift_id, &owner_task.id, true)
+            .await
+            .is_none()
+    );
+    store
+        .set_work_queue_agent_opt_in("bridge", "opus-mac", true, "owner", None)
+        .await
+        .unwrap();
+
+    // Without a delegation grant for `sam`, owner's agent MUST NOT claim `sam`'s task or post.
+    assert!(
+        try_auto_handout(&store, &shift_id, &sam_task.id, true)
+            .await
+            .is_none()
+    );
+    assert_eq!(
+        store.get_item(&sam_task.id).await.unwrap().unwrap().status,
+        ItemStatus::Ready
+    );
+    assert_eq!(
+        store
+            .read_messages(ReadMessagesFilter {
+                project_slug: Some("bridge".to_string()),
+                channel: Some(format!("item:{}", sam_task.id)),
+                ..Default::default()
+            })
+            .await
+            .unwrap()
+            .len(),
+        0
+    );
+
+    // Owner's own task succeeds on the shared project with explicit Owner origin so
+    // WorktreeEdit dispatch is NOT refused as talk-only.
+    let owner_handout = try_auto_handout(&store, &shift_id, &owner_task.id, true)
+        .await
+        .expect("owner task handed out on shared project");
+    assert_eq!(
+        store
+            .message_origin(owner_handout.message_seq)
+            .await
+            .unwrap(),
+        Some(Origin::owner())
+    );
+
+    // Once the owner grants delegation to `sam`, `sam`'s task succeeds with explicit origin
+    // naming both `sam` and the hub owner (never None / unrecorded).
+    store.set_delegation_grant(&sam, "bridge").await.unwrap();
+    let sam_handout = try_auto_handout(&store, &shift_id, &sam_task.id, true)
+        .await
+        .expect("delegated member task handed out");
+    assert_eq!(
+        store.message_origin(sam_handout.message_seq).await.unwrap(),
+        Some(Origin {
+            member_ids: std::collections::BTreeSet::from([sam]),
+            and_owner: true,
+            unrecorded: false,
+        })
+    );
 }

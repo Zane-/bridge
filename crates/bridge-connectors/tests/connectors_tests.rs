@@ -2313,3 +2313,103 @@ async fn failed_checks_read_job_log_notes_too_long_when_capped_and_tier3_empty()
         Some("The log is too long to read here.")
     );
 }
+
+fn fork_test_pr_json(
+    number: u64,
+    title: &str,
+    slug: &str,
+    sha: &str,
+    mergeable: &str,
+    is_cross_repo: Option<bool>,
+) -> serde_json::Value {
+    let mut obj = serde_json::json!({
+        "number": number,
+        "title": title,
+        "url": format!("https://github.com/acme/widget/pull/{number}"),
+        "headRefName": format!("bridge/opus-mac/{slug}"),
+        "headRefOid": sha,
+        "isDraft": false,
+        "body": title,
+        "statusCheckRollup": [],
+        "comments": [],
+        "reviews": [],
+        "mergeable": mergeable
+    });
+    if let Some(cross) = is_cross_repo {
+        obj["isCrossRepository"] = serde_json::json!(cross);
+    }
+    obj
+}
+
+#[tokio::test]
+async fn github_sync_persists_is_fork_for_fork_unknown_and_same_repo_prs() {
+    let store = InMemoryStore::new();
+    let sha1 = "1111111111111111111111111111111111111111";
+    let sha2 = "2222222222222222222222222222222222222222";
+    let sha3 = "3333333333333333333333333333333333333333";
+
+    let first_sync = serde_json::Value::Array(vec![
+        fork_test_pr_json(201, "Fork PR", "evil", sha1, "CONFLICTING", Some(true)),
+        fork_test_pr_json(202, "Same-repo PR", "legit", sha2, "MERGEABLE", Some(false)),
+        fork_test_pr_json(203, "Unknown origin PR", "unknown", sha3, "MERGEABLE", None),
+    ])
+    .to_string();
+    let second_sync = serde_json::Value::Array(vec![
+        fork_test_pr_json(201, "Fork PR", "evil", sha1, "CONFLICTING", Some(true)),
+        fork_test_pr_json(202, "Same-repo PR", "legit", sha2, "MERGEABLE", Some(false)),
+        fork_test_pr_json(
+            203,
+            "Unknown origin PR",
+            "unknown",
+            sha3,
+            "MERGEABLE",
+            Some(false),
+        ),
+    ])
+    .to_string();
+
+    let runner = FakeCommandRunner::new(vec![Ok(ok_out(first_sync)), Ok(ok_out(second_sync))]);
+    let gh = GitHubBridge::new(store.clone(), runner);
+
+    gh.sync_open_prs("demo", "acme/widget", None).await.unwrap();
+    assert!(
+        store
+            .find_item_by_pr("demo", 201)
+            .await
+            .unwrap()
+            .unwrap()
+            .is_fork,
+        "isCrossRepository=true must persist is_fork=true"
+    );
+    assert!(
+        !store
+            .find_item_by_pr("demo", 202)
+            .await
+            .unwrap()
+            .unwrap()
+            .is_fork,
+        "isCrossRepository=false must persist is_fork=false"
+    );
+    assert!(
+        store
+            .find_item_by_pr("demo", 203)
+            .await
+            .unwrap()
+            .unwrap()
+            .is_fork,
+        "missing isCrossRepository must fail closed to is_fork=true"
+    );
+
+    let report2 = gh.sync_open_prs("demo", "acme/widget", None).await.unwrap();
+    assert_eq!(report2.updated, 1);
+    assert_eq!(report2.unchanged, 2);
+    assert!(
+        !store
+            .find_item_by_pr("demo", 203)
+            .await
+            .unwrap()
+            .unwrap()
+            .is_fork,
+        "explicit isCrossRepository=false on update must clear is_fork"
+    );
+}

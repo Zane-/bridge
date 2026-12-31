@@ -8,7 +8,7 @@ use axum::Router;
 use axum::extract::{Extension, Path, State};
 use axum::http::StatusCode;
 use axum::routing::{get, patch};
-use bridge_core::{CreateMilestone, Milestone, MilestoneStatus, UpdateMilestone};
+use bridge_core::{BridgeError, CreateMilestone, Milestone, MilestoneStatus, UpdateMilestone};
 use bridge_mcp::McpCaller;
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -68,6 +68,12 @@ struct CreateMilestoneRequest {
     target_date: Option<String>,
     #[serde(default)]
     sort_order: Option<i64>,
+    #[serde(default)]
+    auto_drive: bool,
+}
+
+const fn is_hub_owner_admin(caller: &McpCaller) -> bool {
+    caller.role.is_admin() && caller.member.is_none()
 }
 
 /// `POST /api/projects/{slug}/milestones`
@@ -79,6 +85,9 @@ async fn create_milestone(
 ) -> ApiResult<(StatusCode, Json<Milestone>)> {
     let caller = extract_caller(caller_ext)?;
     require_write(&caller)?;
+    if body.auto_drive && !is_hub_owner_admin(&caller) {
+        return Err(ApiError(BridgeError::Forbidden));
+    }
     let milestone = state
         .store
         .create_milestone(CreateMilestone {
@@ -88,6 +97,7 @@ async fn create_milestone(
             status: body.status,
             target_date: body.target_date,
             sort_order: body.sort_order,
+            auto_drive: body.auto_drive,
             created_by: caller.agent_id.clone(),
         })
         .await?;
@@ -103,6 +113,9 @@ async fn update_milestone(
 ) -> ApiResult<Json<Milestone>> {
     let caller = extract_caller(caller_ext)?;
     require_write(&caller)?;
+    if patch.auto_drive.is_some() && !is_hub_owner_admin(&caller) {
+        return Err(ApiError(BridgeError::Forbidden));
+    }
     Ok(Json(state.store.update_milestone(id.trim(), patch).await?))
 }
 

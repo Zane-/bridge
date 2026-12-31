@@ -168,12 +168,26 @@ fn format_budgeted_messages(messages: &[Message], char_budget: usize) -> String 
     out
 }
 
+fn write_operational_discipline_rules(out: &mut String) {
+    let _ = writeln!(
+        out,
+        "8. Branch ownership: Never check out a duplicate fix branch from a secondary PR review \
+         session unless explicitly handed off; route CI/conflict fixes through the branch-owning \
+         session/worktree."
+    );
+    let _ = writeln!(
+        out,
+        "9. Single-command tool discipline: Prefer single shell commands over chained `&&`/`|` \
+         pipelines that can trigger sandbox permission denials."
+    );
+}
+
 fn write_orchestrator_directive(out: &mut String, profile: PermissionProfile) {
     match profile {
         PermissionProfile::ReadReviewReply => {
             let _ = writeln!(
                 out,
-                "8. Orchestrator observability: Use `bridge_runs_list`, `bridge_run_inspect`, \
+                "10. Orchestrator observability: Use `bridge_runs_list`, `bridge_run_inspect`, \
                  `bridge_sessions_list`, `bridge_leases_status`, and `bridge_subagent_status` to \
                  inspect active runs, sessions, build leases, and delegated subagents (mutating \
                  control and subagent spawn tools require a human-triggered `worktree_edit` \
@@ -183,7 +197,7 @@ fn write_orchestrator_directive(out: &mut String, profile: PermissionProfile) {
         PermissionProfile::WorktreeEdit => {
             let _ = writeln!(
                 out,
-                "8. Orchestrator control & multi-model subagents: Use `bridge_runs_list`, \
+                "10. Orchestrator control & multi-model subagents: Use `bridge_runs_list`, \
                  `bridge_run_inspect`, `bridge_sessions_list`, `bridge_leases_status`, and \
                  `bridge_subagent_status` for observability; on human-triggered sessions, you \
                  can also control runs, leases, and dispatch with `bridge_run_cancel`, \
@@ -317,6 +331,7 @@ fn write_execution_contract(out: &mut String, input: &TurnPromptInput<'_>) {
         PermissionProfile::ReadReviewReply => write_read_only_contract(out, input),
         PermissionProfile::WorktreeEdit => write_worktree_edit_contract(out, input),
     }
+    write_operational_discipline_rules(out);
     if input.subagent.is_none() && !input.collaborator {
         write_orchestrator_directive(out, input.permission_profile);
     }

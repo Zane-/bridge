@@ -446,6 +446,7 @@ impl Sync<'_> {
                 head_sha: None,
                 checks_status: None,
                 is_draft: false,
+                is_fork: false,
                 parent_id: None,
                 blocked_by: Vec::new(),
                 acceptance_criteria: Vec::new(),

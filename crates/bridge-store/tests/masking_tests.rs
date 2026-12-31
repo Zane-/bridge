@@ -152,6 +152,7 @@ async fn everything_an_agent_writes_is_stored_and_broadcast_masked() {
             status: None,
             target_date: None,
             sort_order: None,
+            auto_drive: false,
             created_by: "agent".into(),
         })
         .await

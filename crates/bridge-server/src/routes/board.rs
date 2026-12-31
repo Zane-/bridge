@@ -153,6 +153,7 @@ pub async fn list_messages(
         before: query.before,
         mention: clean_opt(query.mention),
         limit: query.limit,
+        exclude_subagent_channels: false,
     };
     let reach = caller.reach(MemberRole::Viewer);
     let messages = reach::read_messages(state.store.as_ref(), &reach, filter).await?;

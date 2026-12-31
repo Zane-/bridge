@@ -299,7 +299,8 @@ fn item_tool_definitions() -> Vec<ToolDefinition> {
                     "priority": priority_schema(),
                     "assignee_id": { "type": "string", "description": "Filter by current claim holder." },
                     "milestone_id": { "type": "string", "description": "Filter by roadmap milestone ID, or 'none' for unscheduled items." },
-                    "limit": { "type": "integer", "minimum": 1, "maximum": 500, "description": "Maximum items to return." }
+                    "limit": { "type": "integer", "minimum": 1, "maximum": 500, "description": "Maximum items to return." },
+                    "compact": { "type": "boolean", "description": "When true, return concise item summaries (id, project_slug, kind, status, priority, title, assignee_id, pr_number, checks_status, has_conflicts, milestone_id, parent_id, updated_at) without descriptions or acceptance criteria." }
                 },
                 "required": [],
                 "additionalProperties": false
@@ -449,6 +450,29 @@ fn review_and_lock_tool_definitions() -> Vec<ToolDefinition> {
     ]
 }
 
+fn read_tool_definition() -> ToolDefinition {
+    tool(
+        "bridge_read",
+        "Read channel messages in ascending seq order, optionally strictly after since_seq, strictly before before_seq, or a single message by seq. Supports UTF-8 char-safe body slicing via max_body_chars and body_offset. Call bridge_ack with received message seqs before replying and bridge_typing right before drafting your reply.",
+        json!({
+            "type": "object",
+            "properties": {
+                "project_slug": { "type": "string", "description": "Filter by project slug." },
+                "channel": { "type": "string", "description": "Filter by channel name or item:<id>." },
+                "since_seq": { "type": "integer", "minimum": 0, "description": "Return messages strictly after this global seq." },
+                "before_seq": { "type": "integer", "minimum": 1, "description": "Return messages strictly before this global seq (for backward pagination; may be combined with since_seq when before_seq > since_seq)." },
+                "seq": { "type": "integer", "minimum": 1, "description": "Fetch a single specific message by global seq (cannot be combined with since_seq or before_seq). Combine with body_offset and max_body_chars to paginate large messages." },
+                "mention": { "type": "string", "description": "Filter to messages mentioning this handle (or all)." },
+                "limit": { "type": "integer", "minimum": 1, "maximum": 500, "description": "Maximum messages to return (default 50)." },
+                "max_body_chars": { "type": "integer", "minimum": 1, "maximum": 200_000, "description": "Optional UTF-8 character limit per returned message body (clamped to 1..=200000). Adds per-message body_truncated, body_offset, body_returned_chars, body_total_chars, and next_body_offset fields." },
+                "body_offset": { "type": "integer", "minimum": 0, "description": "Optional UTF-8 character offset into each returned message body (default 0). Combine with seq and max_body_chars to read large messages in chunks." }
+            },
+            "required": [],
+            "additionalProperties": false
+        }),
+    )
+}
+
 fn messaging_tool_definitions() -> Vec<ToolDefinition> {
     vec![
         tool(
@@ -474,22 +498,7 @@ fn messaging_tool_definitions() -> Vec<ToolDefinition> {
                 "additionalProperties": false
             }),
         ),
-        tool(
-            "bridge_read",
-            "Read channel messages in ascending seq order, optionally strictly after since_seq. Call bridge_ack with received message seqs before replying and bridge_typing right before drafting your reply.",
-            json!({
-                "type": "object",
-                "properties": {
-                    "project_slug": { "type": "string", "description": "Filter by project slug." },
-                    "channel": { "type": "string", "description": "Filter by channel name or item:<id>." },
-                    "since_seq": { "type": "integer", "minimum": 0, "description": "Return messages strictly after this global seq." },
-                    "mention": { "type": "string", "description": "Filter to messages mentioning this handle (or all)." },
-                    "limit": { "type": "integer", "minimum": 1, "maximum": 500, "description": "Maximum messages to return (default 50)." }
-                },
-                "required": [],
-                "additionalProperties": false
-            }),
-        ),
+        read_tool_definition(),
         tool(
             "bridge_ack",
             "Acknowledge reading one or more messages with a read timestamp (call before replying so humans and peers see when you read each message).",
@@ -778,7 +787,8 @@ fn milestone_tool_definitions() -> Vec<ToolDefinition> {
                     "description": { "type": "string", "description": "Markdown description." },
                     "status": { "type": "string", "enum": ["planned", "active", "completed", "archived"] },
                     "target_date": { "type": "string", "description": "Target date as YYYY-MM-DD; an empty string clears it." },
-                    "sort_order": { "type": "integer", "description": "Ascending display order (defaults to last)." }
+                    "sort_order": { "type": "integer", "description": "Ascending display order (defaults to last)." },
+                    "auto_drive": { "type": "boolean", "description": "When true, enables autonomous work-queue handoffs and stall nudges for this milestone (default false)." }
                 },
                 "required": [],
                 "additionalProperties": false

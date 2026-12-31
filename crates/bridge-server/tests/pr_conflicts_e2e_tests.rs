@@ -177,6 +177,7 @@ async fn a_mirrored_tasks_pr_wakes_the_agent_that_opened_it_not_the_claim_holder
                 head_sha: None,
                 checks_status: None,
                 is_draft: false,
+                is_fork: false,
                 parent_id: None,
                 blocked_by: Vec::new(),
                 acceptance_criteria: Vec::new(),

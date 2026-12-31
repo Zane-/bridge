@@ -8,7 +8,7 @@ use bridge_core::{
     is_expired, now_rfc3339, now_utc, redact_webhook_url, thread_channel,
     validate_discord_webhook_url, validate_http_url,
 };
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
 use crate::reach;
@@ -456,6 +456,7 @@ pub(crate) async fn handle_item_create(
             head_sha: args.head_sha,
             checks_status: args.checks_status,
             is_draft: false,
+            is_fork: false,
             parent_id: args.parent_id,
             blocked_by: args.blocked_by,
             acceptance_criteria: args.acceptance_criteria,
@@ -528,6 +529,7 @@ pub(crate) async fn handle_item_update(
                 head_sha: args.head_sha,
                 checks_status: args.checks_status,
                 is_draft: None,
+                is_fork: None,
                 has_conflicts: None,
                 wake_author_on_conflicts: false,
                 parent_id: args.parent_id,
@@ -728,6 +730,25 @@ struct ItemListArgs {
     milestone_id: Option<String>,
     #[serde(default)]
     limit: Option<usize>,
+    #[serde(default)]
+    compact: bool,
+}
+
+#[derive(Debug, Serialize)]
+struct CompactWorkItem {
+    id: String,
+    project_slug: String,
+    kind: ItemKind,
+    status: ItemStatus,
+    priority: Priority,
+    title: String,
+    assignee_id: Option<String>,
+    pr_number: Option<u64>,
+    checks_status: Option<String>,
+    has_conflicts: Option<bool>,
+    milestone_id: Option<String>,
+    parent_id: Option<String>,
+    updated_at: String,
 }
 
 pub(crate) async fn handle_item_list(
@@ -747,6 +768,32 @@ pub(crate) async fn handle_item_list(
     };
     let reach = caller.reach(MemberRole::Viewer);
     let items = reach::list_items(state.store.as_ref(), &reach, filter).await?;
+
+    if args.compact {
+        let compact_items: Vec<CompactWorkItem> = items
+            .into_iter()
+            .map(|item| CompactWorkItem {
+                id: item.id,
+                project_slug: item.project_slug,
+                kind: item.kind,
+                status: item.status,
+                priority: item.priority,
+                title: item.title,
+                assignee_id: item.assignee_id,
+                pr_number: item.pr_number,
+                checks_status: item.checks_status,
+                has_conflicts: item.has_conflicts,
+                milestone_id: item.milestone_id,
+                parent_id: item.parent_id,
+                updated_at: item.updated_at,
+            })
+            .collect();
+        return Ok(json!({
+            "count": compact_items.len(),
+            "compact": true,
+            "items": compact_items,
+        }));
+    }
 
     Ok(json!({
         "count": items.len(),
@@ -784,6 +831,7 @@ pub(crate) async fn handle_item_get(state: &McpState, raw: Value) -> BridgeResul
             before: None,
             mention: None,
             limit: Some(limit),
+            exclude_subagent_channels: false,
         })
         .await?;
 
@@ -896,6 +944,8 @@ struct MilestoneUpsertArgs {
     target_date: Option<String>,
     #[serde(default)]
     sort_order: Option<i64>,
+    #[serde(default)]
+    auto_drive: Option<bool>,
 }
 
 pub(crate) async fn handle_milestone_upsert(
@@ -904,6 +954,7 @@ pub(crate) async fn handle_milestone_upsert(
     raw: Value,
 ) -> BridgeResult<Value> {
     let args: MilestoneUpsertArgs = parse_args(raw)?;
+    let is_owner_admin = caller.role.is_admin() && caller.member.is_none();
     let existing_id = args
         .milestone_id
         .as_deref()
@@ -911,6 +962,9 @@ pub(crate) async fn handle_milestone_upsert(
         .filter(|s| !s.is_empty())
         .map(ToString::to_string);
     let milestone = if let Some(id) = existing_id {
+        if args.auto_drive.is_some() && !is_owner_admin {
+            return Err(BridgeError::Forbidden);
+        }
         let clear_target_date = args
             .target_date
             .as_deref()
@@ -926,10 +980,14 @@ pub(crate) async fn handle_milestone_upsert(
                     target_date: args.target_date.filter(|_| !clear_target_date),
                     clear_target_date,
                     sort_order: args.sort_order,
+                    auto_drive: args.auto_drive,
                 },
             )
             .await?
     } else {
+        if args.auto_drive == Some(true) && !is_owner_admin {
+            return Err(BridgeError::Forbidden);
+        }
         let project_slug =
             require_non_empty("project_slug", args.project_slug.as_deref().unwrap_or(""))?;
         let title = require_non_empty("title", args.title.as_deref().unwrap_or(""))?;
@@ -942,6 +1000,7 @@ pub(crate) async fn handle_milestone_upsert(
                 status: args.status,
                 target_date: args.target_date,
                 sort_order: args.sort_order,
+                auto_drive: args.auto_drive.unwrap_or(false),
                 created_by: caller.agent_id.clone(),
             })
             .await?

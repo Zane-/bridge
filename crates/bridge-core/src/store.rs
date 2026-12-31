@@ -3187,6 +3187,13 @@ pub trait BridgeStore: Send + Sync {
         Ok(None)
     }
 
+    /// Returns the latest `window_end` recorded in `daily_reports` for `project_slug` across all
+    /// dates (even if attachments were deleted), if any.
+    async fn latest_daily_report_end(&self, project_slug: &str) -> BridgeResult<Option<String>> {
+        let _ = project_slug;
+        Ok(None)
+    }
+
     /// Lists indexed daily reports whose attachments still exist, newest date first.
     async fn list_daily_reports(
         &self,

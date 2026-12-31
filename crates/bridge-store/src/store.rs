@@ -2963,6 +2963,12 @@ impl BridgeStore for SqliteStore {
             .await
     }
 
+    async fn latest_daily_report_end(&self, project_slug: &str) -> BridgeResult<Option<String>> {
+        let slug = project_slug.to_string();
+        self.with_conn(move |conn| reports::latest_daily_report_end(conn, &slug))
+            .await
+    }
+
     async fn list_daily_reports(
         &self,
         project_slug: &str,

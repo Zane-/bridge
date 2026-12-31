@@ -183,26 +183,30 @@ async fn publish_project_if_due(
     if settled.contains(&settled_key) {
         return Ok(false);
     }
+    // Skip this window if any report for the project (on any date) already covers through
+    // `window.end`, so moving a schedule later never republishes an earlier day.
+    if let Some(latest_end_raw) = store.latest_daily_report_end(&project.slug).await?
+        && parse_timestamp(&latest_end_raw).is_ok_and(|latest_end| latest_end >= window.end)
+    {
+        settled.insert(settled_key);
+        return Ok(false);
+    }
     let lookback_floor = window
         .end
         .checked_sub((MAX_LOOKBACK_DAYS * 24).hours())
         .unwrap_or(window.start);
     let regenerate = if let Some(existing) = store.get_daily_report(&project.slug, &date).await? {
-        let Ok(existing_end) = parse_timestamp(&existing.window_end) else {
-            if existing.message_seq.is_some() {
-                settled.insert(settled_key);
-            }
-            return Ok(false);
-        };
-        if existing_end >= window.end {
+        if parse_timestamp(&existing.window_end).is_err() {
             if existing.message_seq.is_some() {
                 settled.insert(settled_key);
             }
             return Ok(false);
         }
-        // An earlier manual report or schedule change only covered part of this day; continue
-        // from where it stopped and publish a new revision at the scheduled time.
-        window.start = existing_end.max(lookback_floor);
+        // Keep the existing row's `window_start` so the scheduled revision replaces the early
+        // partial entry with the full window through the scheduled cutoff.
+        if let Ok(existing_start) = parse_timestamp(&existing.window_start) {
+            window.start = existing_start.min(window.end).max(lookback_floor);
+        }
         true
     } else {
         // Skip dates already announced by hubs running before the `daily_reports` index existed.

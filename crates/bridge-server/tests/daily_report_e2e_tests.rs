@@ -898,6 +898,7 @@ async fn early_manual_report_does_not_cancel_scheduled_report_or_drop_merges() -
     let zone = TimeZone::UTC;
     let merge_at = Timestamp::now();
     let early_end = merge_at.checked_sub(10.seconds()).expect("early end");
+    let early_start = early_end.checked_sub(24.hours()).expect("early start");
     let scheduled = merge_at.checked_add(24.hours()).expect("tomorrow");
     let scheduled_hour = zone.to_offset(scheduled).to_datetime(scheduled).hour();
     let scheduled_date = zone
@@ -930,6 +931,10 @@ async fn early_manual_report_does_not_cancel_scheduled_report_or_drop_merges() -
         .await?
         .context("penny scheduled report")?;
     assert_eq!(penny_row.revision, 2);
+    assert_eq!(
+        penny_row.window_start,
+        bridge_core::format_timestamp(early_start)
+    );
     assert_eq!(
         penny_row.filename,
         format!("daily-report-{scheduled_date}-r2.md")
@@ -1011,6 +1016,73 @@ async fn scheduled_window_pulls_back_to_previous_early_window_end() -> Result<()
             .data,
     )?;
     assert!(gap_md.contains("Merged during gap"), "{gap_md}");
+    Ok(())
+}
+
+#[tokio::test]
+async fn moving_schedule_later_does_not_republish_yesterday() -> Result<()> {
+    let server = TestServer::spawn(AuthConfig::default(), vec![]).await?;
+    server.store.upsert_project(project("penny")).await?;
+    let (_, owner) = server.mint_token("zane", AgentRole::Admin).await?;
+    let card = json!({
+        "project_slug": "penny",
+        "channel": "general",
+        "title": "Approve release",
+        "action_kind": "deploy",
+        "target": "prod"
+    });
+    server
+        .post_expect_json("/api/approvals", Some(&owner), card, StatusCode::OK)
+        .await?;
+
+    let zone = TimeZone::UTC;
+    let store = server.store.as_ref();
+    let mut settled = BTreeSet::new();
+    let jan10_noon: Timestamp = "2027-01-10T12:00:00Z".parse()?;
+    let jan11_noon: Timestamp = "2027-01-11T12:00:00Z".parse()?;
+    assert_eq!(
+        publish_due_reports(store, jan10_noon, &zone, 7, &mut settled).await,
+        1
+    );
+    assert_eq!(
+        publish_due_reports(store, jan11_noon, &zone, 7, &mut settled).await,
+        1
+    );
+
+    // Move the schedule from 07:00 to 20:00 UTC at noon on Jan 11: the latest due window ends
+    // Jan 10 20:00, which Jan 11's 07:00 report already covers through Jan 11 07:00.
+    server
+        .store
+        .update_report_settings(
+            "penny",
+            UpdateReportSettings {
+                time_utc: Some(Some("20:00".to_string())),
+                ..UpdateReportSettings::default()
+            },
+        )
+        .await?;
+    assert_eq!(
+        publish_due_reports(store, jan11_noon, &zone, 7, &mut settled).await,
+        0
+    );
+    assert_eq!(
+        server
+            .store
+            .get_daily_report("penny", "2027-01-10")
+            .await?
+            .context("jan 10")?
+            .revision,
+        1
+    );
+    assert_eq!(
+        server
+            .store
+            .get_daily_report("penny", "2027-01-11")
+            .await?
+            .context("jan 11")?
+            .revision,
+        1
+    );
     Ok(())
 }
 
@@ -1298,14 +1370,10 @@ async fn verification_failure_is_attributed_by_finished_at() -> Result<()> {
         .get_project("penny")
         .await?
         .context("project")?;
-    let (report, created) = generate_report(
-        server.store.as_ref(),
-        &project,
-        Timestamp::now(),
-        "zane",
-        false,
-    )
-    .await?;
+    // Advance `report_at` by 1s so `finished_at` cannot tie with the exclusive window end.
+    let report_at = Timestamp::now().checked_add(1.second()).expect("report at");
+    let (report, created) =
+        generate_report(server.store.as_ref(), &project, report_at, "zane", false).await?;
     assert!(created);
     let md = String::from_utf8(
         server

@@ -158,6 +158,30 @@ pub(crate) fn get_daily_report_before(
         .map_err(|err| map_sqlite_err("get daily report before", &err))
 }
 
+pub(crate) fn latest_daily_report_end(
+    conn: &Connection,
+    project_slug: &str,
+) -> BridgeResult<Option<String>> {
+    let project = normalize_slug(project_slug)?;
+    let mut stmt = conn
+        .prepare("SELECT window_end FROM daily_reports WHERE project_slug = ?1")
+        .map_err(|err| map_sqlite_err("prepare latest_daily_report_end", &err))?;
+    let rows = stmt
+        .query_map(params![project], |row| row.get::<_, String>(0))
+        .map_err(|err| map_sqlite_err("query latest_daily_report_end", &err))?;
+    let mut latest: Option<(jiff::Timestamp, String)> = None;
+    for row in rows {
+        let raw = row.map_err(|err| map_sqlite_err("read daily report window_end", &err))?;
+        let Ok(ts) = bridge_core::parse_timestamp(&raw) else {
+            continue;
+        };
+        if latest.as_ref().is_none_or(|(best, _)| ts > *best) {
+            latest = Some((ts, raw));
+        }
+    }
+    Ok(latest.map(|(_, raw)| raw))
+}
+
 pub(crate) fn list_daily_reports(
     conn: &Connection,
     project_slug: &str,

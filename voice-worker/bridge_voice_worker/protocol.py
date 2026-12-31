@@ -5,7 +5,7 @@ from __future__ import annotations
 import hmac
 import json
 import math
-from dataclasses import dataclass, field
+from dataclasses import dataclass
 from datetime import datetime, timezone
 from typing import Any, Literal
 from urllib.parse import urlsplit
@@ -180,14 +180,35 @@ class TranscriptDelta:
 
 
 @dataclass(frozen=True)
-class RouteRequest:
-    """Masked, pre-framed batch sent from Hub -> Worker stateless route() call."""
+class RouteLine:
+    """One transcript line in a router question."""
 
+    speaker: str
+    kind: str
+    text: str
+
+
+@dataclass(frozen=True)
+class RouteAgent:
+    """An agent the router may pick, and what people call it."""
+
+    agent_id: str
+    names: tuple[str, ...] = ()
+
+
+@dataclass(frozen=True)
+class RouteRequest:
+    """Hub -> Worker SSE ``route`` payload (lines are already masked)."""
+
+    route_id: str
     call_id: str
-    masked_window: str
-    allowed_agent_ids: tuple[str, ...]
-    agent_specialties: dict[str, str] = field(default_factory=dict)
-    raised_hand_agent_ids: tuple[str, ...] = ()
+    lines: tuple[RouteLine, ...]
+    agents: tuple[RouteAgent, ...]
+    raised_hands: tuple[str, ...] = ()
+
+    @property
+    def agent_ids(self) -> tuple[str, ...]:
+        return tuple(agent.agent_id for agent in self.agents)
 
 
 @dataclass(frozen=True)
@@ -199,6 +220,20 @@ class RouteResponse:
     reason: str
     input_tokens: int = 0
     output_tokens: int = 0
+    cost_usd: float = 0.0
+
+    def to_dict(self) -> dict[str, object]:
+        """Body of ``POST /api/voice/worker/calls/{id}/routes/{route_id}``."""
+        cost_usd = float(self.cost_usd)
+        return {
+            "wake": list(self.wake),
+            "withdraw": list(self.withdraw),
+            "usage": {
+                "input_tokens": max(0, int(self.input_tokens)),
+                "output_tokens": max(0, int(self.output_tokens)),
+            },
+            "cost_usd": max(0.0, cost_usd) if math.isfinite(cost_usd) else 0.0,
+        }
 
 
 @dataclass(frozen=True)
@@ -293,6 +328,7 @@ def validate_route_response(resp: RouteResponse, allowed_agent_ids: set[str]) ->
         reason=resp.reason[:240],
         input_tokens=max(0, resp.input_tokens),
         output_tokens=max(0, resp.output_tokens),
+        cost_usd=resp.cost_usd,
     )
 
 
@@ -389,6 +425,48 @@ def parse_stop_speech_event(raw: str) -> StopSpeechEvent:
     if not isinstance(payload, dict):
         raise ValueError("stop_speech event must be a JSON object")
     return StopSpeechEvent(speech_id=_require_str(payload, "speech_id"))
+
+
+def _require_list(obj: dict[str, Any], key: str) -> list[Any]:
+    value = obj.get(key)
+    if not isinstance(value, list):
+        raise ValueError(f"expected list field {key!r}")
+    return value
+
+
+def parse_route_event(raw: str) -> RouteRequest:
+    payload = json.loads(raw)
+    if not isinstance(payload, dict):
+        raise ValueError("route event must be a JSON object")
+    lines: list[RouteLine] = []
+    for entry in _require_list(payload, "lines"):
+        if not isinstance(entry, dict):
+            raise ValueError("expected line object")
+        lines.append(
+            RouteLine(
+                speaker=_require_str(entry, "speaker"),
+                kind=_require_str(entry, "kind"),
+                text=_require_str(entry, "text", allow_empty=True),
+            )
+        )
+    agents: list[RouteAgent] = []
+    for entry in _require_list(payload, "agents"):
+        if not isinstance(entry, dict):
+            raise ValueError("expected agent object")
+        names = _require_list(entry, "names")
+        agents.append(
+            RouteAgent(
+                agent_id=_require_str(entry, "agent_id"),
+                names=tuple(name for name in names if isinstance(name, str)),
+            )
+        )
+    return RouteRequest(
+        route_id=_require_str(payload, "route_id"),
+        call_id=_require_str(payload, "call_id"),
+        lines=tuple(lines),
+        agents=tuple(agents),
+        raised_hands=tuple(h for h in _require_list(payload, "raised_hands") if isinstance(h, str)),
+    )
 
 
 def parse_ticket(data: dict[str, Any]) -> HubTicket:

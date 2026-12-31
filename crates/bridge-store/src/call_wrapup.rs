@@ -5,15 +5,15 @@ use bridge_core::{
     MAX_CALL_SCREENSHOTS, MAX_CALL_SUMMARY_CHARS, MAX_OPEN_PROPOSALS,
     MAX_PROPOSAL_DESCRIPTION_CHARS, MAX_PROPOSAL_SCREENSHOTS, MAX_SUMMARY_PROPOSALS,
     NewCallSummary, NewProposal, ParticipantKind, SCREENSHOT_LINE, SUMMARY_CLAIM_SECS,
-    SUMMARY_WINDOW_SECS, SummaryProposal, now_rfc3339, now_utc, redact_secrets,
+    SUMMARY_WINDOW_SECS, SpeechCommand, SummaryProposal, now_rfc3339, now_utc, redact_secrets,
 };
 use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
 use tokio::sync::broadcast;
 
 use crate::calls::{ensure_usage_row, require_active_call, require_call};
 use crate::helpers::{map_sqlite_err, require_non_empty};
-use crate::proposals;
 use crate::transcript::{insert_line, millis_into};
+use crate::{floor, proposals};
 
 /// The summary of a call, once written.
 pub(crate) fn load_summary(conn: &Connection, call_id: &str) -> BridgeResult<Option<CallSummary>> {
@@ -74,14 +74,18 @@ fn shared_line(
 
 /// Adds a screenshot to the transcript of a running call. The attachment has to be an image of the
 /// call's own project, so sharing never widens who can open a file.
+///
+/// A caption is said to the room: one that names an agent gets it a turn, as a spoken line would.
+/// The call is returned when that moved the floor.
 pub(crate) fn share_screenshot(
     conn: &mut Connection,
     captions: &broadcast::Sender<CallLine>,
+    commands: &broadcast::Sender<SpeechCommand>,
     call_id: &str,
     handle: &str,
     attachment_id: &str,
     caption: &str,
-) -> BridgeResult<CallLine> {
+) -> BridgeResult<(CallLine, Option<Call>)> {
     let attachment_id = require_non_empty("attachment_id", attachment_id)?;
     let caption = caption.trim();
     if caption.chars().count() > MAX_CALL_LINE_CHARS {
@@ -119,7 +123,7 @@ pub(crate) fn share_screenshot(
         ));
     }
     if let Some(line) = shared_line(&tx, &call, &speaker, attachment_id)? {
-        return Ok(line);
+        return Ok((line, None));
     }
     let shared: i64 = tx
         .query_row(
@@ -152,11 +156,21 @@ pub(crate) fn share_screenshot(
         attachment_id: Some(attachment_id.to_string()),
     };
     line.seq = Some(insert_line(&tx, &line)?);
+    let mut floor_call = None;
+    let mut speech = None;
+    if !caption.is_empty() {
+        let call = require_call(&tx, &line.call_id)?;
+        if floor::heard(&tx, &call, &line.text)? {
+            speech = floor::release(&tx, &call)?;
+            floor_call = Some(require_call(&tx, &call.id)?);
+        }
+    }
     tx.commit()
         .map_err(|err| map_sqlite_err("commit screenshot", &err))?;
     // Nobody listening is fine: the transcript is saved either way.
     let _ = captions.send(line.clone());
-    Ok(line)
+    floor::send(commands, speech);
+    Ok((line, floor_call))
 }
 
 /// `wanted` without repeats, each one a screenshot shared in this call. A proposal so never

@@ -417,8 +417,11 @@ test('getDisclosureSummary reflects call/worker state without Tailscale claims a
   assert.match(unknown.headline, /When connected/);
   assert.match(unknown.servicesDetail, /transcript, call router, and/);
 
-  const routed = getDisclosureSummary({ ended_at: null, health: null, router: 'jarvis' }, true);
-  assert.match(routed.servicesDetail, /call router \(jarvis\)/);
+  const routed = getDisclosureSummary(
+    { ended_at: null, health: null, router: 'small at api.example.com' },
+    true,
+  );
+  assert.match(routed.servicesDetail, /call router \(small at api\.example\.com\)/);
 });
 
 test('proposal version drift and route-specific voice-off status helpers', () => {

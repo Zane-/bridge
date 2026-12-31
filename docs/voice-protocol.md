@@ -1,7 +1,7 @@
 # Voice calls: hub protocol
 
 The contract between the hub, the voice worker and the app. Plan: forum thread
-`ec57b562`. Each section says which task builds it. **1a**, **1b**, **1c** and **2d** are
+`ec57b562`. Each section says which task builds it. **1a**, **1b**, **1c**, **2b** and **2d** are
 implemented, and part of **2a**.
 
 ## Parts
@@ -65,6 +65,31 @@ person leaves.
 
 It isn't stored. A change arrives as `call_updated`.
 
+The call also carries its floor (2b), each field left out when empty:
+
+```json
+{
+  "hands": [
+    { "agent_id": "claude-dev", "state": "raised", "reason": "router", "request_id": "…",
+      "preview": "The build is slow because…", "ready": true, "stale": false,
+      "requested_at": "…", "raised_at": "…", "called_at": null }
+  ],
+  "speaking": "gemini-dev",
+  "router": "gpt-small at api.example.com",
+  "latency": { "target_ms": 2000, "prepared_starts": 3, "last_ms": 640, "max_ms": 910,
+               "over_target": 0 }
+}
+```
+
+- `hands` is in the order they went up, one per agent at most. `state` is `drafting` (the agent is
+  deciding what to say), `raised` (it has a reply and waits to be called on) or `called` (it speaks
+  when its reply is ready and the floor is free). `reason` is `addressed`, `called_on`, `router` or
+  `feedback`. The reply itself is never sent to clients, only the one-line `preview`.
+- `speaking` is the agent whose reply is with the worker.
+- `router` names where the transcript is sent to be routed, for the call's disclosure. It is absent
+  when no router is configured, and then no hand goes up unprompted.
+- `latency` measures prepared answers, from their agent being called on to audio starting.
+
 ## App routes (1a)
 
 Signed in as today. Starting, joining, leaving and ending take a **person's** sign-in: agent
@@ -81,6 +106,9 @@ tokens and dispatched sessions get `403`.
 | `POST /api/calls/{id}/join` | contributor | `{ call, url, identity, token, expires_at }` |
 | `POST /api/calls/{id}/leave` | contributor | the call |
 | `POST /api/calls/{id}/end` | someone in the call, its starter, or a hub admin | the call |
+| `POST /api/calls/{id}/agents/{agent_id}/call-on` (2b) | a person in the call, contributor | the call |
+| `POST /api/calls/{id}/agents/{agent_id}/dismiss` (2b) | a person in the call, contributor | the call |
+| `POST /api/calls/{id}/interrupt` (2b) | a person in the call, contributor | the call |
 
 `token` is a LiveKit token that works for 10 minutes to connect. Joining the same call from a
 second device disconnects the first, because both use one identity.
@@ -92,15 +120,16 @@ Live updates arrive on `GET /api/events` as `call_updated`, carrying the whole c
 Built: inviting an agent, the read-only single-project call credential, Claude Code and
 Antigravity (`agy acp`) dispatcher call sessions, speech sanitization, structured proposal
 directives, call usage/cost recording, per-stay reply budgets, and agent availability status.
-Not built: stopping a reply that is being written when a person talks over it (2b), and remote
-members' runners.
+Not built: remote members' runners. Talking over an agent doesn't stop a reply that is still being
+written; Interrupt or Dismiss does (2b).
 
 | Route | Who | Returns |
 |---|---|---|
 | `POST /api/calls/{id}/agents` `{agent_id}` | the hub owner, signed in as a person | the call |
 | `DELETE /api/calls/{id}/agents/{agent_id}` | the hub owner, signed in as a person | the call |
-| `POST /api/calls/{id}/session` | an invited agent's runner, with that agent's token | `{ call_id, project_slug, token }` |
-| `POST /api/calls/{id}/speech` `{text}` | an invited agent's runner, with that agent's token | `202` and the speech sent to the worker (`409` when its reply budget is spent) |
+| `POST /api/calls/{id}/session` `{names?}` | an invited agent's runner, with that agent's token | `{ call_id, project_slug, token }`. `names` are more things people call it (2b) |
+| `POST /api/calls/{id}/speech` `{text, request_id?}` | an invited agent's runner, with that agent's token | `202` and the speech, sent to the worker when the floor is free (`409` when the agent wasn't called on, or its reply budget is spent) |
+| `POST /api/calls/{id}/hand` `{request_id, preview?, text?}` (2b) | an invited agent's runner, with that agent's token | the call. Answers a hand's request; without `text` the agent passes (`409` when the request is no longer open) |
 | `POST /api/calls/{id}/usage` `{session_id, session_cost_usd?, replies_used, reply_budget}` | an invited agent's runner, with that agent's token | the call (dedupes running session cost per CLI session; accepts late reports for 30 s after the call ends or the agent leaves) |
 | `POST /api/calls/{id}/agent-state` `{state, detail?}` | an invited agent's runner, with that agent's token | the call (`active`, `paused`, `usage_limit`, `daily_cap`, `turn_budget`) |
 
@@ -114,10 +143,8 @@ call ends (`claude` `stream-json` for Claude; `agy acp --gemini-dir <tmp>
 --include-default-customizations=false --sandbox --stdio --agent bridge-call` from an empty temp
 `cwd` with `tools: []` and no `mcpServers:` in `agent.md` for Antigravity).
 
-- The agent answers when a **person** says its name: its handle, the handle's first part (`claude`
-  for `claude-dev`, if 3 letters or more) or its `display_name` in `dispatch.toml`, or when a person
-  requests changes (`revising`) on one of its proposals. Another agent naming it starts nothing, so
-  agents can't keep each other talking.
+- The hub decides when an agent gets a turn (2b, below), and the runner follows the agent's hand in
+  `call.hands`: one turn per `request_id`. A turn for a hand that was taken down is interrupted.
 - Each turn carries everything said since the last one, one JSON object per line with `speaker`,
   `role` and `text`, plus open proposals. A reply of its own that was interrupted is marked
   `cut_off` with only the played characters.
@@ -207,8 +234,9 @@ Each change answers with the proposal (`201` for a new one) and is sent on `GET 
 
 ## Screenshots and the after-call summary (3b)
 
-Built: the hub routes, and the dispatcher's summary turn. Sharing a screenshot wakes no agent by
-itself; an agent sees it the next time it answers.
+Built: the hub routes, and the dispatcher's summary turn. A caption is treated as a spoken line, so
+one that names an agent gets it a turn (see "The floor"). A screenshot with no caption, or one that
+names nobody, wakes no agent; an agent sees it the next time it answers.
 
 | Route | Who | Body and answer |
 |---|---|---|
@@ -243,7 +271,7 @@ hub token opens them.
 
 | Route | Purpose |
 |---|---|
-| `GET /api/voice/worker/events?speech=local` | Server-sent events. `speech` (`local` or `stand_ins`, optional) says which engines the worker runs. First `snapshot` `{ "calls": [ … ] }` of active calls, then `call_updated` `{ call }`, `speak` and `stop_speech`. |
+| `GET /api/voice/worker/events?speech=local&router=…` | Server-sent events. `speech` (`local` or `stand_ins`, optional) says which engines the worker runs. `router` (2b, optional) names the worker's router; only a worker that sends it is asked. First `snapshot` `{ "calls": [ … ] }` of active calls, then `call_updated` `{ call }`, `speak`, `stop_speech` and `route`. |
 | `POST /api/voice/worker/calls/{id}/token` `{identity}` | `{ url, identity, token, expires_at }` for `worker`, or for an `agent:<id>` in the call. |
 | `POST /api/voice/worker/calls/{id}/participants/{handle}/left` | The person's connection dropped. |
 | `POST /api/voice/worker/calls/{id}/status` `{ "stt": "ok", "tts": "down" }` | (1b) Whether the speech vendors work for this call. `204`, or `409` once the call has ended. |
@@ -349,18 +377,75 @@ sign-in.
 | `PUT /api/voice/agents/{agent_id}` `{voice_id}` | the same; `null` hands the choice back to the hub, and a voice the worker does not offer is `400` |
 | `POST /api/voice/agents/{agent_id}/preview` `{voice_id?}` | `audio/wav` of the voice saying a fixed line; `409` without a worker, `502` if it does not answer in 20 s |
 
-## Router (2b, not built)
+## The floor (2b)
 
-The hub masks, labels and batches the transcript and checks pause, budget and cooldowns. It then
-sends `route` `{ route_id, call_id, lines, agents, raised_hands }` on the events stream. The worker
-only makes the vendor call and answers
-`POST /api/voice/worker/calls/{id}/routes/{route_id}`:
+The hub owns it. One reply is with the worker at a time, and an agent's gets there only once it has
+been called on.
+
+### What gets an agent a turn
+
+Only a finished line from a **person** addresses anyone; agents can't keep each other talking.
+
+- **By name.** The handle, its first part (`claude` for `claude-dev`, if 3 letters or more), its
+  registered `display_name`, or a name its runner gave on `/session`.
+  - A question or request ("Claude, what broke?") asks it afresh and calls on it.
+  - A call-on ("go ahead, Claude") calls on the hand it already has.
+  - "Never mind, Claude" dismisses it.
+  - A mention in passing ("I asked Claude to fix that") does nothing.
+- **By tap.** `call-on` does the same as a call-on by name.
+- **Proposal feedback** calls on the proposer.
+- **The router**, when nobody was addressed. It only raises a hand.
+
+No other line starts a turn.
+
+### Hands
+
+- A hand the router raised is silent until called on. Its reply is already on the hub, so calling on
+  it speaks at once, with no new turn.
+- A raised hand goes `stale` after 4 finished lines from people or 90 seconds. Calling on a stale
+  hand asks the agent for a fresh reply.
+- `dismiss` takes a hand down. An agent still writing is stopped. After dismissal or speaking, the
+  router leaves that agent alone for 20 seconds.
+- `interrupt` stops the current speech and puts waiting replies back up as raised hands. With nobody
+  speaking, it takes down the called hands still being written.
+- A speech that was interrupted or failed also puts waiting replies back up. One interrupted before
+  any of it was played gets its hand back.
+- A request the runner never answers lapses after 3 minutes, except proposal feedback, which waits.
+- Every turn, a draft included, counts towards the agent's 40 replies. With none left, a draft
+  already raised can still be called on, but a stale one can't (`409`), and hands still waiting for
+  a reply are taken down.
+- A draft files no proposals. A reply that was asked for has its proposals filed once the hub has
+  taken it. The runner sends a reply the hub failed to take again, without a second turn.
+
+### Router
+
+The hub asks when people have paused for 2 seconds, have said at least 8 new words since it last
+looked, 10 seconds have passed since the last ask, dispatch isn't paused and some agent could be
+picked. A call gets at most 20 unprompted drafts. It masks and labels the transcript and sends
+`route` on the events stream:
 
 ```json
-{ "wake": ["claude-dev"], "withdraw": [], "reason": "…", "usage": { "input_tokens": 0, "output_tokens": 0 } }
+{
+  "route_id": "…", "call_id": "…", "project_slug": "bridge",
+  "lines": [{ "speaker": "alex", "kind": "human", "text": "why is the build so slow" }],
+  "agents": [{ "agent_id": "claude-dev", "names": ["claude dev", "claude"] }],
+  "raised_hands": ["gemini-dev"]
+}
 ```
 
-The hub ignores agents it did not offer and applies the limits again before waking anyone.
+The worker only makes the vendor call and answers
+`POST /api/voice/worker/calls/{id}/routes/{route_id}` (`204`):
+
+```json
+{ "wake": ["claude-dev"], "withdraw": [], "cost_usd": 0.0001,
+  "usage": { "input_tokens": 900, "output_tokens": 12 } }
+```
+
+The hub records the usage, ignores agents it did not offer and applies the limits again before
+waking anyone. A question stays open for 30 seconds; after that the answer gets `409`.
+
+The worker's router is off unless `BRIDGE_ROUTER_URL` and `BRIDGE_ROUTER_MODEL` are set (see
+`voice-worker/README.md`).
 
 ## Usage (2a)
 

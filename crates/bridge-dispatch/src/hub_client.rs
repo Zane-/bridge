@@ -1623,11 +1623,32 @@ impl HubClient {
             .context("decode a call transcript")
     }
 
-    /// The credential an agent's session in a call uses, taken with the agent's own token.
+    /// One call, with the hands on its floor.
     ///
     /// # Errors
     /// Returns an error on HTTP failure or non-2xx status.
-    pub async fn call_credential(&self, call_id: &str) -> Result<String> {
+    pub async fn get_call(&self, call_id: &str) -> Result<Call> {
+        let resp = self
+            .http
+            .get(format!("{}/api/calls/{call_id}", self.base_url))
+            .bearer_auth(&self.token)
+            .timeout(Duration::from_secs(15))
+            .send()
+            .await
+            .context("GET /api/calls/{id}")?;
+        ensure_ok(resp, "GET /api/calls/{id}")
+            .await?
+            .json()
+            .await
+            .context("decode a call")
+    }
+
+    /// The credential an agent's session in a call uses, taken with the agent's own token. `names`
+    /// is what people call the agent beyond its handle.
+    ///
+    /// # Errors
+    /// Returns an error on HTTP failure or non-2xx status.
+    pub async fn call_credential(&self, call_id: &str, names: &[String]) -> Result<String> {
         #[derive(Deserialize)]
         struct Credential {
             token: String,
@@ -1636,7 +1657,7 @@ impl HubClient {
             .http
             .post(format!("{}/api/calls/{call_id}/session", self.base_url))
             .bearer_auth(&self.token)
-            .json(&json!({}))
+            .json(&json!({ "names": names }))
             .timeout(Duration::from_secs(15))
             .send()
             .await
@@ -1649,21 +1670,47 @@ impl HubClient {
         Ok(credential.token)
     }
 
-    /// Has the voice worker say `text` in a call, in the voice of the agent this token belongs to.
+    /// Hands in the reply the agent this token belongs to was called on for. The voice worker says
+    /// it in the agent's voice once the floor is free.
     ///
     /// # Errors
     /// Returns an error on HTTP failure or non-2xx status.
-    pub async fn say_in_call(&self, call_id: &str, text: &str) -> Result<()> {
+    pub async fn say_in_call(&self, call_id: &str, request_id: &str, text: &str) -> Result<()> {
         let resp = self
             .http
             .post(format!("{}/api/calls/{call_id}/speech", self.base_url))
             .bearer_auth(&self.token)
-            .json(&json!({ "text": text }))
+            .json(&json!({ "text": text, "request_id": request_id }))
             .timeout(Duration::from_secs(15))
             .send()
             .await
             .context("POST /api/calls/{id}/speech")?;
         ensure_ok(resp, "POST /api/calls/{id}/speech").await?;
+        Ok(())
+    }
+
+    /// Puts up the hand of the agent this token belongs to with a draft, or passes on the request
+    /// when `text` is `None`.
+    ///
+    /// # Errors
+    /// Returns an error on HTTP failure or non-2xx status.
+    pub async fn submit_call_hand(
+        &self,
+        call_id: &str,
+        request_id: &str,
+        preview: &str,
+        text: Option<&str>,
+    ) -> Result<()> {
+        let resp = self
+            .http
+            .post(format!("{}/api/calls/{call_id}/hand", self.base_url))
+            .bearer_auth(&self.token)
+            .json(&json!({ "request_id": request_id, "preview": preview, "text": text }))
+            .timeout(Duration::from_secs(15))
+            .send()
+            .await
+            .context("POST /api/calls/{id}/hand")?;
+        ensure_ok(resp, "POST /api/calls/{id}/hand").await?;
         Ok(())
     }
 

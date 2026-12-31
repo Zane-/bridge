@@ -10,6 +10,7 @@ use rusqlite::{Connection, OptionalExtension, Row, TransactionBehavior, params};
 use uuid::Uuid;
 
 use crate::call_wrapup;
+use crate::floor;
 use crate::helpers::{map_sqlite_err, require_non_empty};
 
 const CALL_COLUMNS: &str = "id, project_slug, title, started_by, started_at, ended_at, ended_by";
@@ -26,6 +27,10 @@ fn row_to_call(row: &Row<'_>) -> rusqlite::Result<Call> {
         participants: Vec::new(),
         health: None,
         usage: None,
+        hands: Vec::new(),
+        speaking: None,
+        router: None,
+        latency: None,
         summary: None,
     })
 }
@@ -101,6 +106,7 @@ pub(crate) fn get_call(conn: &Connection, id: &str) -> BridgeResult<Option<Call>
     call.map(|mut call| {
         call.participants = participants(conn, &call.id)?;
         call.usage = load_usage(conn, &call.id)?;
+        floor::annotate(conn, &mut call)?;
         call.summary = call_wrapup::load_summary(conn, &call.id)?;
         Ok(call)
     })
@@ -141,6 +147,7 @@ pub(crate) fn list_calls(
     for call in &mut calls {
         call.participants = participants(conn, &call.id)?;
         call.usage = load_usage(conn, &call.id)?;
+        floor::annotate(conn, call)?;
         call.summary = call_wrapup::load_summary(conn, &call.id)?;
     }
     Ok(calls)
@@ -210,7 +217,12 @@ pub(crate) fn join_call(
     let tx = conn
         .transaction_with_behavior(TransactionBehavior::Immediate)
         .map_err(|err| map_sqlite_err("begin call join", &err))?;
-    require_active_call(&tx, id)?;
+    let before = require_active_call(&tx, id)?;
+    // Someone coming back starts with no hand and no cooldown.
+    let returning = kind == ParticipantKind::Agent && !before.has_present(handle, kind);
+    if returning {
+        floor::drop_hand(&tx, id, handle)?;
+    }
     tx.execute(
         "INSERT INTO call_participants \
          (call_id, agent_id, kind, joined_at, state, replies_used, reply_budget) \
@@ -227,6 +239,8 @@ pub(crate) fn join_call(
                  THEN call_participants.replies_used ELSE excluded.replies_used END, \
              reply_budget = CASE WHEN call_participants.left_at IS NULL \
                  THEN call_participants.reply_budget ELSE excluded.reply_budget END, \
+             cooled_at = CASE WHEN call_participants.left_at IS NULL \
+                 THEN call_participants.cooled_at ELSE NULL END, \
              left_at = NULL",
         params![
             id,
@@ -256,6 +270,8 @@ fn finish(conn: &Connection, id: &str, ended_by: &str, now: &str) -> BridgeResul
         params![id, now, ended_by],
     )
     .map_err(|err| map_sqlite_err("end call", &err))?;
+    conn.execute("DELETE FROM call_hands WHERE call_id = ?1", params![id])
+        .map_err(|err| map_sqlite_err("lower the hands of an ended call", &err))?;
     Ok(())
 }
 
@@ -281,6 +297,9 @@ pub(crate) fn leave_call(
         params![id, handle, kind.as_str(), now],
     )
     .map_err(|err| map_sqlite_err("leave call", &err))?;
+    if kind == ParticipantKind::Agent {
+        floor::drop_hand(&tx, id, handle)?;
+    }
     if kind == ParticipantKind::Human {
         let people: i64 = tx
             .query_row(
@@ -504,6 +523,8 @@ pub(crate) fn record_agent_usage(
             ],
         )
         .map_err(|err| map_sqlite_err("update call agent reply count", &err))?;
+        // A runner stops once its budget is spent, so nothing else would answer these.
+        crate::floor::drop_spent(&tx, &call.id)?;
     }
     if cost_delta > 0 || turn_delta > 0 {
         ensure_usage_row(&tx, &call.id)?;

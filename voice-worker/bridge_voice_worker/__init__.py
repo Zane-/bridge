@@ -8,6 +8,8 @@ from .protocol import (
     HubCall,
     HubCallParticipant,
     HubTicket,
+    RouteAgent,
+    RouteLine,
     RouteRequest,
     RouteResponse,
     SpeakEvent,
@@ -22,6 +24,7 @@ from .protocol import (
     is_ticket_valid,
     parse_call,
     parse_call_updated_event,
+    parse_route_event,
     parse_snapshot_event,
     parse_speak_event,
     parse_stop_speech_event,
@@ -33,6 +36,7 @@ from .protocol import (
     verify_worker_token,
 )
 from .room import AgentPublisher, CallRoom, CallRoomFactory, HumanAudioTrack, LiveKitCallRoomFactory
+from .router import OpenAiRouterProvider, RouterConfig, RouterError
 from .runtime import VoiceWorkerConfig, VoiceWorkerRuntime
 from .vendors import (
     FakeRouterProvider,
@@ -60,10 +64,15 @@ __all__ = [
     "HumanAudioTrack",
     "LiveKitCallRoomFactory",
     "MIN_WORKER_TOKEN_CHARS",
+    "OpenAiRouterProvider",
     "PlaybackCutoffTracker",
     "PlaybackReport",
+    "RouteAgent",
+    "RouteLine",
     "RouteRequest",
     "RouteResponse",
+    "RouterConfig",
+    "RouterError",
     "RouterProvider",
     "SpeakEvent",
     "SpeakRequest",
@@ -85,6 +94,7 @@ __all__ = [
     "normalize_tokens",
     "parse_call",
     "parse_call_updated_event",
+    "parse_route_event",
     "parse_snapshot_event",
     "parse_speak_event",
     "parse_sse_lines",

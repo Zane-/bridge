@@ -219,6 +219,10 @@ pub const ROUTE_ACCESS: &[(Method, &str, MemberAccess)] = &[
     (Method::POST, "/api/calls/{id}/leave", Project(Call, Contributor)),
     (Method::POST, "/api/calls/{id}/end", Project(Call, Contributor)),
     (Method::GET, "/api/calls/{id}/transcript", Project(Call, Viewer)),
+    // The floor. The handlers also take a person's sign-in and that they are in the call.
+    (Method::POST, "/api/calls/{id}/agents/{agent_id}/call-on", Project(Call, Contributor)),
+    (Method::POST, "/api/calls/{id}/agents/{agent_id}/dismiss", Project(Call, Contributor)),
+    (Method::POST, "/api/calls/{id}/interrupt", Project(Call, Contributor)),
     // Sharing also takes a person's sign-in. An agent's runner writes the summary.
     (Method::POST, "/api/calls/{id}/screenshots", Project(Call, Contributor)),
     (Method::POST, "/api/calls/{id}/summary/claim", OwnerOnly),
@@ -236,6 +240,7 @@ pub const ROUTE_ACCESS: &[(Method, &str, MemberAccess)] = &[
     (Method::DELETE, "/api/calls/{id}/agents/{agent_id}", OwnerOnly),
     (Method::POST, "/api/calls/{id}/session", OwnerOnly),
     (Method::POST, "/api/calls/{id}/speech", OwnerOnly),
+    (Method::POST, "/api/calls/{id}/hand", OwnerOnly),
     (Method::POST, "/api/calls/{id}/usage", OwnerOnly),
     (Method::POST, "/api/calls/{id}/agent-state", OwnerOnly),
 

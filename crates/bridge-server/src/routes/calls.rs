@@ -345,6 +345,13 @@ struct SessionCredential {
     token: String,
 }
 
+#[derive(Debug, Default, Deserialize)]
+struct SessionRequest {
+    /// What people call the agent, beyond its handle.
+    #[serde(default)]
+    names: Vec<String>,
+}
+
 /// `POST /api/calls/{id}/session`: an invited agent's runner takes the credential its call session
 /// uses, with the agent's own token. It opens less than that token does.
 async fn start_session(
@@ -352,6 +359,7 @@ async fn start_session(
     caller_ext: Option<Extension<McpCaller>>,
     headers: HeaderMap,
     Path(id): Path<String>,
+    body: Option<Json<SessionRequest>>,
 ) -> ApiResult<Json<SessionCredential>> {
     let voice = voice(&state)?;
     let caller = extract_caller(caller_ext)?;
@@ -369,6 +377,14 @@ async fn start_session(
     if !call.has_present(&caller.agent_id, ParticipantKind::Agent) {
         return Err(ApiError(BridgeError::Forbidden));
     }
+    if let Some(Json(SessionRequest { names })) = body
+        && !names.is_empty()
+    {
+        state
+            .store
+            .set_call_agent_names(&call.id, &caller.agent_id, names)
+            .await?;
+    }
     let token = voice.sessions.mint(CallGrant {
         call_id: call.id.clone(),
         project_slug: call.project_slug.clone(),
@@ -385,9 +401,12 @@ async fn start_session(
 #[derive(Debug, Deserialize)]
 struct SayRequest {
     text: String,
+    /// The hand the reply answers. One that was dismissed or asked again takes no reply.
+    #[serde(default)]
+    request_id: Option<String>,
 }
 
-/// `POST /api/calls/{id}/speech`: an invited agent's runner hands in the agent's reply, which the
+/// `POST /api/calls/{id}/speech`: a called-on agent's runner hands in the agent's reply, which the
 /// voice worker speaks. Who is speaking comes from the token, never from the request.
 async fn say(
     State(state): State<AppState>,
@@ -406,7 +425,12 @@ async fn say(
     }
     let speech = state
         .store
-        .request_speech(&id, &caller.agent_id, &body.text)
+        .request_speech(
+            &id,
+            &caller.agent_id,
+            &body.text,
+            body.request_id.as_deref(),
+        )
         .await?;
     Ok((StatusCode::ACCEPTED, Json(speech)))
 }

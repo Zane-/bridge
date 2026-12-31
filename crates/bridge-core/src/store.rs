@@ -3684,15 +3684,81 @@ pub trait BridgeStore: Send + Sync {
         Err(calls_unsupported())
     }
 
-    /// Masks an agent's reply and sends it to the voice worker to speak.
+    /// Masks the reply of an agent that was called on and sends it to the voice worker once the
+    /// floor is free. `request_id`, when given, must still be the hand's. Conflicts for an agent
+    /// that was not called on.
     async fn request_speech(
         &self,
         call_id: &str,
         agent_id: &str,
         text: &str,
+        request_id: Option<&str>,
     ) -> BridgeResult<crate::Speech> {
-        let _ = (call_id, agent_id, text);
+        let _ = (call_id, agent_id, text, request_id);
         Err(calls_unsupported())
+    }
+
+    /// A person calls on an agent: it says its draft, or is asked for a reply.
+    async fn call_on_agent(&self, call_id: &str, agent_id: &str) -> BridgeResult<crate::Call> {
+        let _ = (call_id, agent_id);
+        Err(calls_unsupported())
+    }
+
+    /// A person dismisses an agent's hand, which also stops it writing one.
+    async fn dismiss_call_hand(&self, call_id: &str, agent_id: &str) -> BridgeResult<crate::Call> {
+        let _ = (call_id, agent_id);
+        Err(calls_unsupported())
+    }
+
+    /// A person stops whoever is speaking and holds whoever is waiting to.
+    async fn interrupt_call(&self, call_id: &str) -> BridgeResult<crate::Call> {
+        let _ = call_id;
+        Err(calls_unsupported())
+    }
+
+    /// Takes an agent's answer to a request for a draft, or its pass on a request.
+    async fn submit_call_hand(
+        &self,
+        call_id: &str,
+        agent_id: &str,
+        reply: crate::HandReply,
+    ) -> BridgeResult<crate::Call> {
+        let _ = (call_id, agent_id, reply);
+        Err(calls_unsupported())
+    }
+
+    /// Records what people call an agent in a call, beyond its handle.
+    async fn set_call_agent_names(
+        &self,
+        call_id: &str,
+        agent_id: &str,
+        names: Vec<String>,
+    ) -> BridgeResult<()> {
+        let _ = (call_id, agent_id, names);
+        Err(calls_unsupported())
+    }
+
+    /// Applies what time alone changes on every running call's floor, and asks the router about
+    /// calls that have paused. The hub runs it about once a second.
+    async fn tick_voice_floors(&self) -> BridgeResult<()> {
+        Ok(())
+    }
+
+    /// Takes the router's answer to a question it was sent.
+    async fn answer_call_route(
+        &self,
+        call_id: &str,
+        route_id: &str,
+        decision: crate::RouteDecision,
+    ) -> BridgeResult<crate::Call> {
+        let _ = (call_id, route_id, decision);
+        Err(calls_unsupported())
+    }
+
+    /// Records the router vendor of the connected voice worker, or that it has none. Running
+    /// calls show it, and the router is asked nothing without one.
+    fn set_voice_router(&self, label: Option<String>) {
+        let _ = label;
     }
 
     /// Takes the voice worker's report on a speech, saving what was played. `None` when the report
@@ -3753,7 +3819,8 @@ pub trait BridgeStore: Send + Sync {
     }
 
     /// Adds a screenshot someone in a running call shared to its transcript, and sends it as a
-    /// caption. Sharing the same one again returns its line.
+    /// caption. A caption that names an agent gets it a turn, as a spoken line would. Sharing the
+    /// same one again returns its line.
     async fn share_call_screenshot(
         &self,
         call_id: &str,

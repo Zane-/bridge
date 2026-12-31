@@ -3,6 +3,7 @@
 use serde::{Deserialize, Serialize};
 
 use crate::call_wrapup::CallSummary;
+use crate::floor::{CallHand, CallLatency, RouteAsk};
 use crate::runs::UsdCost;
 
 /// The only tools a voice call session may call. All of them read, and each either names a project
@@ -295,7 +296,8 @@ pub struct SpeechReport {
     pub played_chars: Option<usize>,
 }
 
-/// What the hub tells the voice worker to do with an agent's speech. Each is sent once.
+/// What the hub asks of the voice worker: to speak, to stop, or to have its router look at what
+/// was said. Each is sent once.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum SpeechCommand {
     /// Say this.
@@ -305,6 +307,8 @@ pub enum SpeechCommand {
         /// Speech ID.
         speech_id: String,
     },
+    /// Ask the router which agents, if any, should draft something.
+    Route(RouteAsk),
 }
 
 /// Whether something a call depends on is working.
@@ -556,6 +560,18 @@ pub struct Call {
     /// Accumulated usage and cost across STT, TTS, router, and agent turns.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub usage: Option<CallUsage>,
+    /// Agents' hands, in the order they went up.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub hands: Vec<CallHand>,
+    /// The agent whose reply is with the voice worker.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub speaking: Option<String>,
+    /// Vendor of the worker's router, which is sent the transcript. It is not stored.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub router: Option<String>,
+    /// How fast prepared answers started.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub latency: Option<CallLatency>,
     /// Written after the call ended.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub summary: Option<CallSummary>,

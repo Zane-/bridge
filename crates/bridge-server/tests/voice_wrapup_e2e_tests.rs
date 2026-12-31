@@ -160,6 +160,39 @@ async fn hub() -> Result<Hub> {
 }
 
 #[tokio::test]
+async fn a_screenshot_calls_on_the_agent_its_caption_names() -> Result<()> {
+    let hub = hub().await?;
+    let hands = async || -> Result<Vec<Value>> {
+        let call = hub.get(&hub.path(""), &hub.person).await?;
+        Ok(call["hands"].as_array().cloned().unwrap_or_default())
+    };
+    // Nothing said to anyone, or only about someone, is no call on an agent.
+    for caption in ["", "The log builder printed"] {
+        let shot = hub.upload("alpha", "shot.png").await?;
+        let (status, line) = hub.share(&hub.person, &shot, caption).await?;
+        assert_eq!(status, StatusCode::CREATED, "{line}");
+        assert_eq!(hands().await?, Vec::<Value>::new(), "{caption}");
+    }
+
+    let shot = hub.upload("alpha", "shot.png").await?;
+    let (status, line) = hub
+        .share(&hub.person, &shot, "Builder, what broke here?")
+        .await?;
+    assert_eq!(status, StatusCode::CREATED, "{line}");
+    let asked = hands().await?;
+    assert_eq!(asked.len(), 1, "{asked:?}");
+    assert_eq!(asked[0]["agent_id"], "builder");
+    assert_eq!(asked[0]["state"], "called");
+    assert_eq!(asked[0]["reason"], "addressed");
+
+    // Sharing the same image again asks nothing new.
+    hub.share(&hub.person, &shot, "Builder, what broke here?")
+        .await?;
+    assert_eq!(hands().await?, asked);
+    Ok(())
+}
+
+#[tokio::test]
 async fn a_screenshot_reaches_the_transcript_and_the_task_it_is_attached_to() -> Result<()> {
     let hub = hub().await?;
     let shot = hub.upload("alpha", "shot.png").await?;

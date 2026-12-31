@@ -373,6 +373,7 @@ pub(super) async fn run_serve(args: ServeArgs) -> Result<()> {
     let state_for_goal_checkins = state.clone();
     let state_for_work_queue = state.clone();
     let state_for_task_sync = state.clone();
+    let voice_on = state.voice.is_some();
     let router = build_router(state);
 
     let listener = TcpListener::bind(&bind_addr)
@@ -485,6 +486,13 @@ pub(super) async fn run_serve(args: ServeArgs) -> Result<()> {
         bridge_handles.push(tokio::spawn(async move {
             crate::task_sync::run_task_sync_worker(state_for_task_sync, sync_rx).await;
         }));
+    }
+
+    if voice_on {
+        bridge_handles.push(tokio::spawn(crate::voice::floor_tick::run(
+            Arc::clone(&store_dyn),
+            shutdown_rx.clone(),
+        )));
     }
 
     {

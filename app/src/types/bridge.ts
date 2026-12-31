@@ -2644,13 +2644,13 @@ export interface Call {
   participants: CallParticipant[];
   health?: CallHealth | null;
   usage?: CallUsage | null;
+  /** Where the worker's router sends the transcript; absent without a router. */
+  router?: string | null;
   summary?: CallSummary | null;
   /** Agents with something to say, in queue order (Voice 2b). */
   hands?: CallHand[] | null;
   /** The agent whose reply is with the voice worker. */
   speaking?: string | null;
-  /** The vendor the voice worker's router uses. */
-  router?: string | null;
 }
 
 /** `drafting`: preparing. `raised`: waiting to be called on. `called`: next to speak. */

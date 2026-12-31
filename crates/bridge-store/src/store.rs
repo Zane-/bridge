@@ -43,10 +43,10 @@ use crate::messages::Mentions;
 use crate::voice_health::VoiceHealth;
 use crate::{
     agent_voices, approvals, attachments, autopilots, call_wrapup, calls, claim_guards,
-    context_hooks, delegation, dispatch, files, findings, goal_checkins, goals, invites, items,
-    locks, members, memories, messages, milestones, not_started, notifications, origin, profiles,
-    projects, proposals, releases, reports, reviews, runs, schema, search, skills, subagents,
-    task_sync, threads, tokens, transcript, verifications, work_queue,
+    context_hooks, delegation, dispatch, files, findings, floor, goal_checkins, goals, invites,
+    items, locks, members, memories, messages, milestones, not_started, notifications, origin,
+    profiles, projects, proposals, releases, reports, reviews, routing, runs, schema, search,
+    skills, subagents, task_sync, threads, tokens, transcript, verifications, work_queue,
 };
 
 /// Broadcast channel capacity for live [`HubEvent`] notifications.
@@ -474,8 +474,15 @@ impl BridgeStore for SqliteStore {
         heard: HeardLine,
     ) -> BridgeResult<Option<CallLine>> {
         let (id, captions) = (call_id.to_string(), self.captions.clone());
-        self.with_conn(move |conn| transcript::heard_line(conn, &captions, &id, &heard))
-            .await
+        let this = self.clone();
+        self.with_conn(move |conn| {
+            let (line, call) = transcript::heard_line(conn, &captions, &this.speech, &id, &heard)?;
+            if let Some(call) = call {
+                this.show_call(call, true);
+            }
+            Ok(line)
+        })
+        .await
     }
 
     async fn request_speech(
@@ -483,11 +490,115 @@ impl BridgeStore for SqliteStore {
         call_id: &str,
         agent_id: &str,
         text: &str,
+        request_id: Option<&str>,
     ) -> BridgeResult<Speech> {
         let (id, agent, text) = (call_id.to_string(), agent_id.to_string(), text.to_string());
-        let speech = self.speech.clone();
-        self.with_conn(move |conn| transcript::request_speech(conn, &speech, &id, &agent, &text))
+        let request_id = request_id.map(ToString::to_string);
+        let this = self.clone();
+        self.with_conn(move |conn| {
+            let speech = floor::say(
+                conn,
+                &this.speech,
+                &id,
+                &agent,
+                &text,
+                request_id.as_deref(),
+            )?;
+            this.show_call(calls::require_call(conn, &id)?, true);
+            Ok(speech)
+        })
+        .await
+    }
+
+    async fn call_on_agent(&self, call_id: &str, agent_id: &str) -> BridgeResult<Call> {
+        let (id, agent, this) = (call_id.to_string(), agent_id.to_string(), self.clone());
+        self.with_conn(move |conn| {
+            let (call, changed) = floor::call_on(conn, &this.speech, &id, &agent)?;
+            Ok(this.show_call(call, changed))
+        })
+        .await
+    }
+
+    async fn dismiss_call_hand(&self, call_id: &str, agent_id: &str) -> BridgeResult<Call> {
+        let (id, agent, this) = (call_id.to_string(), agent_id.to_string(), self.clone());
+        self.with_conn(move |conn| {
+            let (call, changed) = floor::dismiss(conn, &this.speech, &id, &agent)?;
+            Ok(this.show_call(call, changed))
+        })
+        .await
+    }
+
+    async fn interrupt_call(&self, call_id: &str) -> BridgeResult<Call> {
+        let (id, this) = (call_id.to_string(), self.clone());
+        self.with_conn(move |conn| {
+            let (call, changed) = floor::interrupt(conn, &this.speech, &id)?;
+            Ok(this.show_call(call, changed))
+        })
+        .await
+    }
+
+    async fn submit_call_hand(
+        &self,
+        call_id: &str,
+        agent_id: &str,
+        reply: bridge_core::HandReply,
+    ) -> BridgeResult<Call> {
+        let (id, agent, this) = (call_id.to_string(), agent_id.to_string(), self.clone());
+        self.with_conn(move |conn| {
+            let (call, changed) = floor::submit(conn, &this.speech, &id, &agent, &reply)?;
+            Ok(this.show_call(call, changed))
+        })
+        .await
+    }
+
+    async fn set_call_agent_names(
+        &self,
+        call_id: &str,
+        agent_id: &str,
+        names: Vec<String>,
+    ) -> BridgeResult<()> {
+        let (id, agent) = (call_id.to_string(), agent_id.to_string());
+        self.with_conn(move |conn| floor::set_spoken_names(conn, &id, &agent, &names))
             .await
+    }
+
+    async fn tick_voice_floors(&self) -> BridgeResult<()> {
+        let this = self.clone();
+        self.with_conn(move |conn| {
+            let router = this.voice_health().router().is_some();
+            for call in calls::list_calls(conn, None, true, u32::MAX)? {
+                let (changed, speech) = floor::age(conn, &call)?;
+                floor::send(&this.speech, speech);
+                if changed {
+                    this.show_call(calls::require_call(conn, &call.id)?, true);
+                }
+                if router {
+                    routing::ask(conn, &this.speech, &call.id)?;
+                }
+            }
+            Ok(())
+        })
+        .await
+    }
+
+    async fn answer_call_route(
+        &self,
+        call_id: &str,
+        route_id: &str,
+        decision: bridge_core::RouteDecision,
+    ) -> BridgeResult<Call> {
+        let (id, route, this) = (call_id.to_string(), route_id.to_string(), self.clone());
+        self.with_conn(move |conn| {
+            let (call, changed) = routing::answer(conn, &id, &route, &decision)?;
+            Ok(this.show_call(call, changed))
+        })
+        .await
+    }
+
+    fn set_voice_router(&self, label: Option<String>) {
+        if self.voice_health().set_router(label) {
+            self.publish_call_health();
+        }
     }
 
     async fn report_speech(
@@ -498,8 +609,16 @@ impl BridgeStore for SqliteStore {
     ) -> BridgeResult<Option<CallLine>> {
         let (id, speech) = (call_id.to_string(), speech_id.to_string());
         let captions = self.captions.clone();
-        self.with_conn(move |conn| transcript::report_speech(conn, &captions, &id, &speech, report))
-            .await
+        let this = self.clone();
+        self.with_conn(move |conn| {
+            let (line, call) =
+                transcript::report_speech(conn, &captions, &this.speech, &id, &speech, report)?;
+            if let Some(call) = call {
+                this.show_call(call, true);
+            }
+            Ok(line)
+        })
+        .await
     }
 
     async fn list_call_lines(
@@ -642,9 +761,15 @@ impl BridgeStore for SqliteStore {
     ) -> BridgeResult<CallProposal> {
         let (call, id) = (call_id.to_string(), proposal_id.to_string());
         let actor = actor.to_string();
+        let this = self.clone();
         let changed = self
             .with_conn(move |conn| {
-                proposals::change_proposal(conn, &call, &id, version, &actor, change)
+                let outcome =
+                    proposals::change_proposal(conn, &call, &id, version, &actor, change)?;
+                if outcome.called {
+                    this.show_call(calls::require_call(conn, &call)?, true);
+                }
+                Ok(outcome)
             })
             .await?;
         if changed.changed {
@@ -665,9 +790,21 @@ impl BridgeStore for SqliteStore {
     ) -> BridgeResult<CallLine> {
         let (id, handle) = (call_id.to_string(), handle.to_string());
         let (attachment, caption) = (attachment_id.to_string(), caption.to_string());
-        let captions = self.captions.clone();
+        let (captions, this) = (self.captions.clone(), self.clone());
         self.with_conn(move |conn| {
-            call_wrapup::share_screenshot(conn, &captions, &id, &handle, &attachment, &caption)
+            let (line, call) = call_wrapup::share_screenshot(
+                conn,
+                &captions,
+                &this.speech,
+                &id,
+                &handle,
+                &attachment,
+                &caption,
+            )?;
+            if let Some(call) = call {
+                this.show_call(call, true);
+            }
+            Ok(line)
         })
         .await
     }

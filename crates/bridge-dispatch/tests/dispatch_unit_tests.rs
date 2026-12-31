@@ -3711,14 +3711,29 @@ fn tool_command_approval_options_include_description_for_recommended_choice() {
     use bridge_core::{ApprovalOptionInput, ToolchainPreset};
     use bridge_dispatch::build_tool_command_approval_options;
 
-    for (prefix, preset) in [("swift", Some(ToolchainPreset::SwiftIos)), ("just", None)] {
+    for (prefix, preset, expected_len, expected_first_label) in [
+        (
+            "python3 scripts/check-filenames.py",
+            Some(ToolchainPreset::Python),
+            4,
+            "Allow always: python3 scripts/check-filenames.py",
+        ),
+        (
+            "swift",
+            Some(ToolchainPreset::SwiftIos),
+            4,
+            "Allow always: swift",
+        ),
+        ("just", None, 3, "Allow always"),
+    ] {
         let options = build_tool_command_approval_options(prefix, "DemoApp", preset);
-        assert_eq!(options.len(), 3);
+        assert_eq!(options.len(), expected_len);
         let first = match &options[0] {
             ApprovalOptionInput::Structured(spec) => Some(spec),
             ApprovalOptionInput::Label(_) => None,
         }
         .expect("expected structured option");
+        assert_eq!(first.label, expected_first_label);
         assert!(first.recommended);
         assert!(
             first
@@ -7514,4 +7529,175 @@ async fn runner_cold_retry_on_session_missing_keeps_recall_telemetry_enabled() {
     assert!(!recorded[2].resume_existing);
     assert!(recorded[2].prompt.contains("[PINNED MEMORIES]"));
     assert!(recorded[2].prompt.contains("[RECALLED MEMORIES]"));
+}
+
+#[test]
+fn registered_dispatch_harnesses_matches_every_non_mock_driver_runtime() {
+    use std::collections::BTreeSet;
+
+    use bridge_core::SUPPORTED_DISPATCH_HARNESSES;
+    use bridge_dispatch::{DriverRuntime, registered_dispatch_harnesses};
+
+    let mut non_mock_runtimes = BTreeSet::new();
+    for runtime in DriverRuntime::ALL {
+        if *runtime == DriverRuntime::Mock {
+            assert!(
+                runtime.harness_descriptor().is_none(),
+                "Mock runtime must not be registered as a production dispatch harness"
+            );
+            continue;
+        }
+        assert!(
+            runtime.harness_descriptor().is_some(),
+            "runtime '{runtime}' must map to a HarnessDescriptor"
+        );
+        let desc = runtime
+            .harness_descriptor()
+            .expect("non-Mock runtime harness descriptor");
+        assert_eq!(desc.runtime, runtime.as_str());
+        assert!(
+            non_mock_runtimes.insert(desc.runtime),
+            "duplicate runtime '{}' in DriverRuntime::ALL",
+            desc.runtime
+        );
+    }
+
+    let registered: BTreeSet<&str> = registered_dispatch_harnesses()
+        .iter()
+        .map(|d| d.runtime)
+        .collect();
+    let core_supported: BTreeSet<&str> = SUPPORTED_DISPATCH_HARNESSES
+        .iter()
+        .map(|d| d.runtime)
+        .collect();
+
+    assert_eq!(
+        registered, non_mock_runtimes,
+        "registered_dispatch_harnesses() must match every non-Mock DriverRuntime"
+    );
+    assert_eq!(
+        core_supported, non_mock_runtimes,
+        "bridge_core::SUPPORTED_DISPATCH_HARNESSES must match every non-Mock DriverRuntime"
+    );
+}
+
+#[test]
+fn harness_descriptors_match_real_driver_mcp_header_contracts() {
+    use std::collections::BTreeMap;
+    use std::path::Path;
+
+    use bridge_core::{
+        DISPATCHED_PROFILE_HEADER, DISPATCHED_RUN_HEADER, DISPATCHED_SESSION_HEADER,
+        HarnessMcpHeaderMode, PermissionProfile,
+    };
+    use bridge_dispatch::{
+        AgentDriver, AgyDriver, ClaudeDriver, DriverRuntime, build_agy_read_only_settings_json,
+        build_agy_worktree_edit_settings_json, build_bridge_only_mcp_json_for_run,
+    };
+
+    // 1. Claude: dynamic per-run `--mcp-config` headers match descriptor verbatim.
+    let claude_desc = DriverRuntime::Claude
+        .harness_descriptor()
+        .expect("Claude harness descriptor");
+    assert_eq!(
+        claude_desc.mcp_header_mode,
+        HarnessMcpHeaderMode::DynamicPerRunConfig
+    );
+    assert!(
+        ClaudeDriver::new(None)
+            .capabilities()
+            .enforces_strict_mcp_isolation
+    );
+    for profile in [
+        PermissionProfile::ReadReviewReply,
+        PermissionProfile::WorktreeEdit,
+    ] {
+        let raw_json = build_bridge_only_mcp_json_for_run(
+            "http://127.0.0.1:7777",
+            "tok-parity-test",
+            profile,
+            "drun-parity-123",
+        );
+        let parsed: serde_json::Value =
+            serde_json::from_str(&raw_json).expect("valid Claude MCP JSON");
+        let headers_obj = parsed["mcpServers"]["bridge"]["headers"]
+            .as_object()
+            .expect("headers object in Claude MCP JSON");
+        assert_eq!(
+            headers_obj
+                .get("Authorization")
+                .and_then(serde_json::Value::as_str),
+            Some("Bearer tok-parity-test")
+        );
+        let actual_dispatch_headers: BTreeMap<String, String> = headers_obj
+            .iter()
+            .filter(|(k, _)| k.as_str() != "Authorization")
+            .map(|(k, v)| {
+                (
+                    k.clone(),
+                    v.as_str().expect("string header value").to_string(),
+                )
+            })
+            .collect();
+        let expected_dispatch_headers: BTreeMap<String, String> = claude_desc
+            .dispatched_mcp_headers(profile, "drun-parity-123")
+            .into_iter()
+            .map(|(k, v)| (k.to_string(), v))
+            .collect();
+        assert_eq!(
+            actual_dispatch_headers, expected_dispatch_headers,
+            "ClaudeDriver MCP JSON headers drifted from HarnessDescriptor for {profile}"
+        );
+        assert_eq!(
+            actual_dispatch_headers
+                .get(DISPATCHED_RUN_HEADER)
+                .map(String::as_str),
+            Some("drun-parity-123")
+        );
+    }
+
+    // 2. Agy: static pre-registered MCP profile (`bridge-dispatched` / `bridge-dispatched-edit`),
+    //    no per-run `X-Bridge-Dispatched-Run` header.
+    let agy_desc = DriverRuntime::Agy
+        .harness_descriptor()
+        .expect("Agy harness descriptor");
+    assert_eq!(
+        agy_desc.mcp_header_mode,
+        HarnessMcpHeaderMode::StaticProfileConfig
+    );
+    let agy_caps = AgyDriver::new(None).capabilities();
+    assert!(!agy_caps.enforces_strict_mcp_isolation);
+    assert_eq!(
+        agy_caps.max_supported_profile,
+        PermissionProfile::WorktreeEdit
+    );
+    assert!(
+        build_agy_read_only_settings_json(Path::new("/tmp/repo"))
+            .contains("mcp(bridge-dispatched/*)")
+    );
+    assert!(
+        build_agy_worktree_edit_settings_json(Path::new("/tmp/repo"))
+            .contains("mcp(bridge-dispatched-edit/*)")
+    );
+    for profile in [
+        PermissionProfile::ReadReviewReply,
+        PermissionProfile::WorktreeEdit,
+    ] {
+        let headers: BTreeMap<&str, String> = agy_desc
+            .dispatched_mcp_headers(profile, "drun-parity-456")
+            .into_iter()
+            .collect();
+        assert_eq!(
+            headers.get(DISPATCHED_SESSION_HEADER).map(String::as_str),
+            Some("1")
+        );
+        assert_eq!(
+            headers.get(DISPATCHED_PROFILE_HEADER).map(String::as_str),
+            Some(profile.as_str())
+        );
+        assert!(
+            !headers.contains_key(DISPATCHED_RUN_HEADER),
+            "Static-MCP Agy profile must not emit {DISPATCHED_RUN_HEADER}"
+        );
+    }
 }

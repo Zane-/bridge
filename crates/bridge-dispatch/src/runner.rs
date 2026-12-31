@@ -17,9 +17,10 @@ use bridge_core::{
     SessionLifecycleKind, SessionRoute, SessionState, SubagentTask, SubagentWorktreeMode,
     TALK_ONLY_CLAIM_REASON, THREAD_OP_EXTERNAL_REF_PREFIX, TOOL_APPROVAL_ALLOW_ALWAYS_PREFIX,
     TOOL_APPROVAL_ALLOW_ONCE, TOOL_APPROVAL_DENY, TOOL_COMMAND_APPROVAL_ACTION_KIND,
-    ThreadWakeMode, ToolchainPreset, TypingIndicator, UpdateDispatchRunWorkspace,
-    WORK_BUSY_CLAIM_REASON, extract_approvable_command, now_rfc3339, now_utc,
-    select_skills_for_mode, subagent_id_from_channel, validate_allowed_command,
+    ThreadWakeMode, ToolCommandApprovalEffect, ToolchainPreset, TypingIndicator,
+    UpdateDispatchRunWorkspace, WORK_BUSY_CLAIM_REASON, extract_approvable_command_scopes,
+    now_rfc3339, now_utc, resolve_tool_command_approval_effect, select_skills_for_mode,
+    subagent_id_from_channel,
 };
 use tokio::sync::{Mutex, Notify, OnceCell, mpsc, watch};
 use tokio::task::JoinSet;
@@ -3099,12 +3100,18 @@ async fn execute_single_trigger(
             if card.action_kind != TOOL_COMMAND_APPROVAL_ACTION_KIND
                 || card.used_at.is_some()
                 || !card.requester_id.eq_ignore_ascii_case(agent_id)
-                || card.decision.as_deref() != Some(TOOL_APPROVAL_ALLOW_ONCE)
             {
                 continue;
             }
-            if let Ok(valid) = validate_allowed_command(&card.target)
-                && agent.client.consume_approval(&card.id).await.is_ok()
+            let Some(decision) = card.decision.as_deref() else {
+                continue;
+            };
+            let Ok(Some(ToolCommandApprovalEffect::AllowCommandOnce(valid))) =
+                resolve_tool_command_approval_effect(&card.target, decision)
+            else {
+                continue;
+            };
+            if agent.client.consume_approval(&card.id).await.is_ok()
                 && !effective_extra_commands.contains(&valid)
             {
                 info!(
@@ -3686,80 +3693,129 @@ const BOUNCE_CAP_REF: &str = "bounce-cap:";
 /// Builds the structured choice list for a Needs You `tool_command` approval card.
 ///
 /// Every option includes a non-empty description (required by Bridge's approval validator whenever
-/// `recommended` is `true`).
+/// `recommended` is `true`). When the command belongs to a built-in toolchain preset, both the
+/// granular command-only option (recommended, least privilege) and the broader toolchain option are
+/// offered.
 #[must_use]
 pub fn build_tool_command_approval_options(
     prefix: &str,
     project_name: &str,
     preset: Option<ToolchainPreset>,
 ) -> Vec<ApprovalOptionInput> {
-    let (allow_always_label, always_desc) = match preset {
-        Some(tc) => (
-            format!("{TOOL_APPROVAL_ALLOW_ALWAYS_PREFIX} ({})", tc.label()),
-            format!(
-                "Enables the {} toolchain for {project_name} and resumes this session",
-                tc.label()
-            ),
-        ),
-        None => (
-            TOOL_APPROVAL_ALLOW_ALWAYS_PREFIX.to_string(),
-            format!(
-                "Adds `{prefix}` to {project_name}'s allowed commands and resumes this session"
-            ),
-        ),
-    };
-    vec![
-        ApprovalOptionInput::Structured(bridge_core::ApprovalOptionSpec {
-            label: allow_always_label,
-            approves: Some(true),
-            description: Some(always_desc),
-            recommended: true,
-        }),
-        ApprovalOptionInput::Structured(bridge_core::ApprovalOptionSpec {
+    let mut options = Vec::with_capacity(4);
+    match preset {
+        Some(tc) => {
+            let candidate_label = format!("{TOOL_APPROVAL_ALLOW_ALWAYS_PREFIX}: {prefix}");
+            let granular_label = if candidate_label.chars().count() <= 80 {
+                candidate_label
+            } else {
+                TOOL_APPROVAL_ALLOW_ALWAYS_PREFIX.to_string()
+            };
+            options.push(ApprovalOptionInput::Structured(
+                bridge_core::ApprovalOptionSpec {
+                    label: granular_label,
+                    approves: Some(true),
+                    description: Some(format!(
+                        "Adds `{prefix}` to {project_name}'s allowed commands and resumes this session"
+                    )),
+                    recommended: true,
+                },
+            ));
+            options.push(ApprovalOptionInput::Structured(
+                bridge_core::ApprovalOptionSpec {
+                    label: format!("{TOOL_APPROVAL_ALLOW_ALWAYS_PREFIX} ({})", tc.label()),
+                    approves: Some(true),
+                    description: Some(format!(
+                        "Enables the {} toolchain for {project_name} and resumes this session",
+                        tc.label()
+                    )),
+                    recommended: false,
+                },
+            ));
+        }
+        None => {
+            options.push(ApprovalOptionInput::Structured(
+                bridge_core::ApprovalOptionSpec {
+                    label: TOOL_APPROVAL_ALLOW_ALWAYS_PREFIX.to_string(),
+                    approves: Some(true),
+                    description: Some(format!(
+                        "Adds `{prefix}` to {project_name}'s allowed commands and resumes this session"
+                    )),
+                    recommended: true,
+                },
+            ));
+        }
+    }
+    options.push(ApprovalOptionInput::Structured(
+        bridge_core::ApprovalOptionSpec {
             label: TOOL_APPROVAL_ALLOW_ONCE.to_string(),
             approves: Some(true),
             description: Some(format!("Permits `{prefix}` for the next resumed turn only")),
             recommended: false,
-        }),
-        ApprovalOptionInput::Structured(bridge_core::ApprovalOptionSpec {
+        },
+    ));
+    options.push(ApprovalOptionInput::Structured(
+        bridge_core::ApprovalOptionSpec {
             label: TOOL_APPROVAL_DENY.to_string(),
             approves: Some(false),
             description: Some(format!("Keeps `{prefix}` blocked and notifies the agent")),
             recommended: false,
-        }),
-    ]
+        },
+    ));
+    options
+}
+
+fn command_covered_by_prefix(command: &str, allowed_prefix: &str) -> bool {
+    if command.eq_ignore_ascii_case(allowed_prefix) {
+        return true;
+    }
+    command.len() > allowed_prefix.len()
+        && command.is_char_boundary(allowed_prefix.len())
+        && command[..allowed_prefix.len()].eq_ignore_ascii_case(allowed_prefix)
+        && command[allowed_prefix.len()..].starts_with(char::is_whitespace)
 }
 
 /// Returns `true` when `command_prefix` is already permitted by core read-only commands or by the
 /// current turn's `allowed_tools` list.
 ///
-/// When an already-allowed command (such as `ls` or `rg`) is denied by the CLI sandbox, the block
-/// came from a path/sandbox guard (for example reading `~/.claude/` outside the worktree) rather
-/// than a missing command allow-list entry — so prompting the user to "Allow `ls`" would be
-/// misleading and cannot unblock that call.
+/// When an already-allowed command (such as `ls` or `rg`, or a script under an already-enabled
+/// binary like `python3`) is denied by the CLI sandbox, the block came from a path/sandbox guard
+/// (for example reading `~/.claude/` outside the worktree) rather than a missing command allow-list
+/// entry — so prompting the user to allow it would be misleading and cannot unblock that call.
 pub(crate) fn is_command_already_allowed(command_prefix: &str, allowed_tools: &[String]) -> bool {
     let trimmed = command_prefix.trim();
     if trimmed.is_empty() {
         return false;
     }
-    if bridge_core::is_core_read_only_command(trimmed) {
+    if let Some(first_tok) = trimmed.split_whitespace().next()
+        && bridge_core::is_core_read_only_command(first_tok)
+    {
         return true;
     }
-    let bash_prefix = format!("Bash({trimmed}:*)");
-    let bash_exact = format!("Bash({trimmed})");
-    let rtk_prefix = format!("Bash(rtk {trimmed}:*)");
-    let rtk_exact = format!("Bash(rtk {trimmed})");
     allowed_tools.iter().any(|rule| {
         let r = rule.trim();
-        r.eq_ignore_ascii_case(&bash_prefix)
-            || r.eq_ignore_ascii_case(&bash_exact)
-            || r.eq_ignore_ascii_case(&rtk_prefix)
-            || r.eq_ignore_ascii_case(&rtk_exact)
+        let Some(inner) = r.strip_prefix("Bash(").and_then(|s| s.strip_suffix(')')) else {
+            return false;
+        };
+        let inner = inner.trim();
+        let inner = if inner.len() >= 4
+            && inner.is_char_boundary(4)
+            && inner[..4].eq_ignore_ascii_case("rtk ")
+        {
+            inner[4..].trim()
+        } else {
+            inner
+        };
+        if let Some(prefix) = inner.strip_suffix(":*") {
+            command_covered_by_prefix(trimmed, prefix.trim())
+        } else {
+            trimmed.eq_ignore_ascii_case(inner)
+        }
     })
 }
 
-/// Surfaces one-tap "Allow always" / "Allow once" / "Deny" approval cards in Needs You for any
-/// safe, approvable commands blocked by the CLI sandbox during a `WorktreeEdit` turn.
+/// Surfaces one-tap granular "Allow always" / "Allow once" / "Deny" approval cards in Needs You
+/// for any safe, approvable commands blocked by the CLI sandbox during a `WorktreeEdit` turn.
 async fn maybe_request_tool_command_approvals(
     client: &HubClient,
     project_slug: &str,
@@ -3769,21 +3825,21 @@ async fn maybe_request_tool_command_approvals(
     raw_denied_commands: &[String],
     allowed_tools: &[String],
 ) {
-    let mut candidates: BTreeMap<String, String> = BTreeMap::new();
+    let mut candidates: BTreeMap<String, (Option<ToolchainPreset>, String)> = BTreeMap::new();
     for raw in raw_denied_commands {
-        if let Some(prefix) = extract_approvable_command(raw) {
-            if is_command_already_allowed(&prefix, allowed_tools) {
+        if let Some(scopes) = extract_approvable_command_scopes(raw) {
+            if is_command_already_allowed(&scopes.granular, allowed_tools) {
                 info!(
                     agent = %agent_id,
                     project = %project_slug,
-                    command = %prefix,
+                    command = %scopes.granular,
                     "skipping tool-command approval card for already-allowed command (blocked by path/sandbox policy)"
                 );
                 continue;
             }
             candidates
-                .entry(prefix)
-                .or_insert_with(|| raw.trim().chars().take(180).collect());
+                .entry(scopes.granular)
+                .or_insert_with(|| (scopes.preset, raw.trim().chars().take(180).collect()));
         }
     }
     if candidates.is_empty() {
@@ -3799,32 +3855,33 @@ async fn maybe_request_tool_command_approvals(
         .map(|a| a.target.trim().to_ascii_lowercase())
         .collect();
 
-    for (prefix, raw_sample) in candidates {
+    for (prefix, (preset, raw_sample)) in candidates {
         if existing_pending.contains(&prefix.to_ascii_lowercase()) {
             continue;
         }
-        let preset = ToolchainPreset::for_command(&prefix);
-        let allow_always_label = match preset {
-            Some(tc) => format!("{TOOL_APPROVAL_ALLOW_ALWAYS_PREFIX} ({})", tc.label()),
-            None => TOOL_APPROVAL_ALLOW_ALWAYS_PREFIX.to_string(),
-        };
         let title = match preset {
-            Some(tc) => format!("Allow `{prefix}` ({}) in {project_name}?", tc.label()),
-            None => format!("Allow `{prefix}` in {project_name}?"),
+            Some(tc) if !prefix.contains(' ') => {
+                format!("Allow `{prefix}` ({}) in {project_name}?", tc.label())
+            }
+            _ => format!("Allow `{prefix}` in {project_name}?"),
         };
-        let always_desc = match preset {
+        let details = match preset {
             Some(tc) => format!(
-                "enables the **{}** toolchain for {project_name}",
+                "@{agent_id} tried to run:\n`{raw_sample}`\n\n\
+                 • **{TOOL_APPROVAL_ALLOW_ALWAYS_PREFIX}: `{prefix}`** — adds `{prefix}` to {project_name}'s allowed commands and resumes this session.\n\
+                 • **{TOOL_APPROVAL_ALLOW_ALWAYS_PREFIX} ({})** — enables the **{}** toolchain for {project_name} and resumes this session.\n\
+                 • **{TOOL_APPROVAL_ALLOW_ONCE}** — permits `{prefix}` for the next resumed turn only.\n\
+                 • **{TOOL_APPROVAL_DENY}** — keeps it blocked and notifies @{agent_id}.",
+                tc.label(),
                 tc.label()
             ),
-            None => format!("adds `{prefix}` to {project_name}'s allowed commands"),
+            None => format!(
+                "@{agent_id} tried to run:\n`{raw_sample}`\n\n\
+                 • **{TOOL_APPROVAL_ALLOW_ALWAYS_PREFIX}** — adds `{prefix}` to {project_name}'s allowed commands and resumes this session.\n\
+                 • **{TOOL_APPROVAL_ALLOW_ONCE}** — permits `{prefix}` for the next resumed turn only.\n\
+                 • **{TOOL_APPROVAL_DENY}** — keeps it blocked and notifies @{agent_id}."
+            ),
         };
-        let details = format!(
-            "@{agent_id} tried to run:\n`{raw_sample}`\n\n\
-             • **{allow_always_label}** — {always_desc} and resumes this session.\n\
-             • **{TOOL_APPROVAL_ALLOW_ONCE}** — permits `{prefix}` for the next resumed turn only.\n\
-             • **{TOOL_APPROVAL_DENY}** — keeps it blocked and notifies @{agent_id}."
-        );
         let options = build_tool_command_approval_options(&prefix, project_name, preset);
         match client
             .create_approval(
@@ -4547,11 +4604,23 @@ mod reloader_tests {
             "Read".to_string(),
             "Bash(xcodebuild:*)".to_string(),
             "Bash(rtk swift:*)".to_string(),
+            "Bash(python3 scripts/check-filenames.py:*)".to_string(),
         ];
         assert!(is_command_already_allowed("ls", &turn_tools));
+        assert!(is_command_already_allowed("ls src", &turn_tools));
         assert!(is_command_already_allowed("jq", &turn_tools));
         assert!(is_command_already_allowed("xcodebuild", &turn_tools));
         assert!(is_command_already_allowed("swift", &turn_tools));
+        assert!(is_command_already_allowed("swift test", &turn_tools));
+        assert!(is_command_already_allowed(
+            "python3 scripts/check-filenames.py",
+            &turn_tools
+        ));
+        assert!(!is_command_already_allowed(
+            "python3 scripts/other.py",
+            &turn_tools
+        ));
+        assert!(!is_command_already_allowed("python3", &turn_tools));
         assert!(!is_command_already_allowed("lilypond", &turn_tools));
         assert!(!is_command_already_allowed("just", &turn_tools));
         assert!(!is_command_already_allowed("", &turn_tools));

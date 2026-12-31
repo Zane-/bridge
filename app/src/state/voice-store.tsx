@@ -36,6 +36,7 @@ import {
   utteranceKey,
   type AudioAttemptState,
   type VoiceIdentity,
+  type CallImage,
 } from '@/lib/voice';
 import {
   voiceMediaAdapter,
@@ -125,6 +126,8 @@ export interface VoiceStoreValue {
   dismissHand: (callId: string, agentId: string) => Promise<Call>;
   /** Cuts off the agent that is speaking. */
   interruptCall: (callId: string) => Promise<Call>;
+  /** Uploads an image and adds it to the running call's transcript. */
+  shareScreenshot: (call: Call, image: CallImage) => Promise<CallLine>;
   createProposal: (callId: string, input: CreateCallProposalInput) => Promise<CallProposal>;
   editProposal: (
     callId: string,
@@ -1250,6 +1253,23 @@ export function VoiceStoreProvider({ children }: { children: React.ReactNode }) 
     [refreshCallProposals],
   );
 
+  const shareScreenshot = useCallback(
+    async (call: Call, image: CallImage): Promise<CallLine> => {
+      const attachment = await api.uploadAttachment({
+        project_slug: call.project_slug,
+        ...image,
+      });
+      const line = await api.shareCallScreenshot(call.id, { attachment_id: attachment.id });
+      // Also sent as a caption; merged here so it shows even while the event stream is down.
+      setLinesByCallId((prev) => ({
+        ...prev,
+        [call.id]: mergeCallCaption(prev[call.id] ?? [], line),
+      }));
+      return line;
+    },
+    [api],
+  );
+
   const createProposal = useCallback(
     async (callId: string, input: CreateCallProposalInput): Promise<CallProposal> => {
       try {
@@ -1419,6 +1439,7 @@ export function VoiceStoreProvider({ children }: { children: React.ReactNode }) 
       callOnAgent,
       dismissHand,
       interruptCall,
+      shareScreenshot,
       createProposal,
       editProposal,
       sendProposalFeedback,
@@ -1464,6 +1485,7 @@ export function VoiceStoreProvider({ children }: { children: React.ReactNode }) 
       callOnAgent,
       dismissHand,
       interruptCall,
+      shareScreenshot,
       createProposal,
       editProposal,
       sendProposalFeedback,

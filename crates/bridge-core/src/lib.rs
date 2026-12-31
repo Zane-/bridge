@@ -7,6 +7,7 @@ pub mod autopilot;
 pub mod autopilot_recipes;
 pub mod build_lease;
 pub mod cache;
+pub mod call_wrapup;
 pub mod checks;
 pub mod config;
 pub mod context_hooks;
@@ -17,6 +18,7 @@ pub mod github_repo;
 pub mod goal;
 pub mod goal_checkin;
 pub mod handoff;
+pub mod harnesses;
 pub mod masking;
 pub mod memory;
 pub mod model_catalog;
@@ -78,6 +80,11 @@ pub use cache::{
     MAX_CACHE_NAMESPACE_CHARS, MAX_CACHE_PROJECT_SLUG_CHARS, PersistedCacheEntry, SystemClock,
     validate_cache_entry, validate_cache_namespace, validate_cache_project_slug,
 };
+pub use call_wrapup::{
+    CallSummary, MAX_CALL_SCREENSHOTS, MAX_CALL_SUMMARY_CHARS, MAX_PROPOSAL_SCREENSHOTS,
+    MAX_SUMMARY_PROPOSALS, NewCallSummary, SCREENSHOT_LINE, SUMMARY_CLAIM_SECS,
+    SUMMARY_WINDOW_SECS, SummaryProposal,
+};
 pub use checks::{FailedCheck, ItemChecks, PullRequestChecks, failure_log_tail};
 pub use config::{
     BridgeConfig, DEFAULT_MEMORY_THROTTLE_BASE_RETRY_SECS,
@@ -134,6 +141,10 @@ pub use goal_checkin::{
 pub use handoff::{
     DEFAULT_HANDOFF_MAX_CHARS, HandoffScope, MAX_HANDOFF_MAX_CHARS, MIN_HANDOFF_MAX_CHARS,
     build_handoff_packet,
+};
+pub use harnesses::{
+    HarnessDescriptor, HarnessMcpHeaderMode, SUPPORTED_DISPATCH_HARNESSES,
+    harness_descriptor_for_runtime, runtime_uses_static_mcp_config,
 };
 pub use masking::{
     MaskCredentials, is_typed_by_person, mask_agent_text, masked, redact_known_credentials,
@@ -256,11 +267,13 @@ pub use time::{
     rfc3339_after_secs_from, start_of_utc_day, utc_date_key,
 };
 pub use toolchains::{
-    CORE_READ_ONLY_COMMANDS, DEFAULT_FALLBACK_TOOLCHAINS, MAX_ALLOWED_COMMAND_CHARS,
-    MAX_PROJECT_ALLOWED_COMMANDS, TOOL_APPROVAL_ALLOW_ALWAYS_PREFIX, TOOL_APPROVAL_ALLOW_ONCE,
-    TOOL_APPROVAL_DENY, TOOL_COMMAND_APPROVAL_ACTION_KIND, ToolchainPreset,
-    detect_toolchains_in_dir, extract_approvable_command, is_core_read_only_command,
-    normalize_allowed_commands, normalize_toolchains, validate_allowed_command,
+    ApprovableCommandScopes, CORE_READ_ONLY_COMMANDS, DEFAULT_FALLBACK_TOOLCHAINS,
+    MAX_ALLOWED_COMMAND_CHARS, MAX_ALLOWED_COMMAND_TOKENS, MAX_PROJECT_ALLOWED_COMMANDS,
+    TOOL_APPROVAL_ALLOW_ALWAYS_PREFIX, TOOL_APPROVAL_ALLOW_ONCE, TOOL_APPROVAL_DENY,
+    TOOL_COMMAND_APPROVAL_ACTION_KIND, ToolCommandApprovalEffect, ToolchainPreset,
+    detect_toolchains_in_dir, extract_approvable_command, extract_approvable_command_scopes,
+    is_core_read_only_command, normalize_allowed_commands, normalize_toolchains,
+    resolve_tool_command_approval_effect, validate_allowed_command,
 };
 pub use turn_reason::{TurnReason, TurnReasonStats, TurnTrigger};
 pub use types::{

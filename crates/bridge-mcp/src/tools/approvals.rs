@@ -15,6 +15,7 @@ use serde_json::{Value, json};
 
 use crate::reach;
 use crate::state::{McpCaller, McpState};
+use crate::tools::dispatched_run::resolve_active_worktree_runs;
 use crate::tools::{parse_args, require_non_empty};
 
 #[derive(Debug, Deserialize)]
@@ -75,6 +76,21 @@ pub(super) async fn handle_approval_request(
         return Err(BridgeError::Forbidden);
     }
 
+    let session_run_id = if caller.dispatched_run_id.is_some() {
+        caller.dispatched_run_id.clone()
+    } else if caller.dispatched {
+        resolve_active_worktree_runs(state, caller, false)
+            .await
+            .ok()
+            .and_then(|resolved| {
+                resolved
+                    .single_run_id_for_project(&project_slug)
+                    .map(str::to_string)
+            })
+    } else {
+        None
+    };
+
     let created = state
         .store
         .create_approval(CreateApproval {
@@ -95,7 +111,7 @@ pub(super) async fn handle_approval_request(
             ttl_secs: args.ttl_secs,
             post_message: true,
             source: caller.message_source(),
-            session_run_id: caller.dispatched_run_id.clone(),
+            session_run_id,
         })
         .await?;
 

@@ -20,8 +20,10 @@ import {
   getCallAgentReplyBudget,
   getCallAgentStateDisplay,
   getCallHealthSummary,
+  getCallSummaryState,
   getCallUsageSummary,
   getDisclosureSummary,
+  getSharedScreenshotIds,
   hasProposalVersionDrift,
   isAudioAttemptCurrent,
   isAudioSpeakerActive,
@@ -85,6 +87,31 @@ function proposal(overrides = {}) {
     ...overrides,
   };
 }
+
+test('screenshots shared in a call are listed once, in the order shared', () => {
+  const lines = [
+    line({ attachment_id: 'b' }),
+    line({ utterance_id: 'u-2' }),
+    line({ utterance_id: 'u-3', attachment_id: 'a' }),
+    line({ utterance_id: 'u-4', attachment_id: 'b' }),
+  ];
+  assert.deepEqual(getSharedScreenshotIds(lines), ['b', 'a']);
+});
+
+test('an ended call waits for a summary only while one can still be written', () => {
+  const ended = '2027-01-01T10:00:00Z';
+  const soon = Date.parse(ended) + 60_000;
+  const agent = (left_at) => ({ handle: 'claude-dev', kind: 'agent', joined_at: ended, left_at });
+  const call = (overrides) => ({ ended_at: ended, participants: [agent(ended)], ...overrides });
+
+  assert.equal(getCallSummaryState(call({ ended_at: null }), soon), 'running');
+  assert.equal(getCallSummaryState(call({}), soon), 'pending');
+  assert.equal(getCallSummaryState(call({ summary: { text: 'Done.' } }), soon), 'written');
+  assert.equal(getCallSummaryState(call({}), Date.parse(ended) + 16 * 60_000), 'none');
+  // Taken out before the end, so it is not the one to write it.
+  const early = [agent('2027-01-01T09:59:00Z')];
+  assert.equal(getCallSummaryState(call({ participants: early }), soon), 'none');
+});
 
 test('default audio capture enables echo cancellation and noise suppression', () => {
   assert.deepEqual(DEFAULT_AUDIO_CAPTURE_OPTIONS, {

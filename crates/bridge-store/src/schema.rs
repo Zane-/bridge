@@ -146,7 +146,8 @@ CREATE TABLE IF NOT EXISTS messages (
     pinned INTEGER NOT NULL DEFAULT 0,
     quiet INTEGER NOT NULL DEFAULT 0,
     created_at TEXT NOT NULL,
-    origin_json TEXT
+    origin_json TEXT,
+    dispatch_run_id TEXT
 );
 
 CREATE UNIQUE INDEX IF NOT EXISTS idx_messages_external_ref
@@ -945,6 +946,7 @@ CREATE TABLE IF NOT EXISTS call_lines (
     started_at_ms INTEGER NOT NULL,
     interrupted INTEGER NOT NULL DEFAULT 0,
     created_at TEXT NOT NULL,
+    attachment_id TEXT,
     UNIQUE (call_id, kind, agent_id, utterance_id)
 );
 
@@ -986,10 +988,20 @@ CREATE TABLE IF NOT EXISTS call_proposals (
     item_id TEXT,
     decided_by TEXT,
     created_at TEXT NOT NULL,
-    updated_at TEXT NOT NULL
+    updated_at TEXT NOT NULL,
+    screenshots_json TEXT NOT NULL DEFAULT '[]'
 );
 
 CREATE INDEX IF NOT EXISTS idx_call_proposals_call ON call_proposals (call_id, seq);
+
+-- Who is writing an ended call's summary, and the summary once written.
+CREATE TABLE IF NOT EXISTS call_summaries (
+    call_id TEXT PRIMARY KEY NOT NULL REFERENCES calls(id) ON DELETE CASCADE,
+    claimed_by TEXT NOT NULL COLLATE NOCASE,
+    claimed_at TEXT NOT NULL,
+    text TEXT,
+    created_at TEXT
+);
 
 CREATE TABLE IF NOT EXISTS subagents (
     id TEXT PRIMARY KEY NOT NULL,
@@ -1215,6 +1227,7 @@ pub(crate) fn init_schema(conn: &Connection) -> BridgeResult<()> {
     ensure_goal_checkin_columns(conn)?;
     ensure_invite_columns(conn)?;
     ensure_call_participant_columns(conn)?;
+    ensure_call_wrapup_columns(conn)?;
     ensure_member_columns(conn)?;
     ensure_milestone_columns(conn)?;
     ensure_forum_threads_columns(conn)?;
@@ -1385,6 +1398,22 @@ fn ensure_call_participant_columns(conn: &Connection) -> BridgeResult<()> {
             )
             .map_err(|err| map_sqlite_err("add call_participants column", &err))?;
         }
+    }
+    Ok(())
+}
+
+/// Ensures call tables written before screenshots carry their columns.
+fn ensure_call_wrapup_columns(conn: &Connection) -> BridgeResult<()> {
+    if !table_columns(conn, "call_lines")?.contains("attachment_id") {
+        conn.execute("ALTER TABLE call_lines ADD COLUMN attachment_id TEXT", [])
+            .map_err(|err| map_sqlite_err("add call_lines.attachment_id", &err))?;
+    }
+    if !table_columns(conn, "call_proposals")?.contains("screenshots_json") {
+        conn.execute(
+            "ALTER TABLE call_proposals ADD COLUMN screenshots_json TEXT NOT NULL DEFAULT '[]'",
+            [],
+        )
+        .map_err(|err| map_sqlite_err("add call_proposals.screenshots_json", &err))?;
     }
     Ok(())
 }
@@ -1892,6 +1921,10 @@ fn ensure_message_role_columns(conn: &Connection) -> BridgeResult<()> {
     if !columns.contains("origin_json") {
         conn.execute("ALTER TABLE messages ADD COLUMN origin_json TEXT", [])
             .map_err(|err| map_sqlite_err("migrate messages.origin_json", &err))?;
+    }
+    if !columns.contains("dispatch_run_id") {
+        conn.execute("ALTER TABLE messages ADD COLUMN dispatch_run_id TEXT", [])
+            .map_err(|err| map_sqlite_err("migrate messages.dispatch_run_id", &err))?;
     }
     Ok(())
 }
@@ -2795,5 +2828,35 @@ mod tests {
         );
         assert_eq!(policy, "agent_discretion");
         assert_eq!(max_per_turn, 2);
+    }
+
+    #[test]
+    fn init_schema_migrates_legacy_messages_dispatch_run_id_idempotently() {
+        let conn = Connection::open_in_memory().unwrap();
+        conn.execute_batch(
+            "CREATE TABLE messages (
+                seq INTEGER PRIMARY KEY AUTOINCREMENT,
+                project_slug TEXT NOT NULL,
+                channel TEXT NOT NULL,
+                author_id TEXT NOT NULL,
+                author_display TEXT,
+                author_role TEXT,
+                body TEXT NOT NULL,
+                mentions_json TEXT NOT NULL DEFAULT '[]',
+                source TEXT NOT NULL,
+                external_ref TEXT,
+                pinned INTEGER NOT NULL DEFAULT 0,
+                quiet INTEGER NOT NULL DEFAULT 0,
+                created_at TEXT NOT NULL,
+                origin_json TEXT
+            );",
+        )
+        .unwrap();
+
+        init_schema(&conn).unwrap();
+        init_schema(&conn).unwrap();
+
+        let cols = table_columns(&conn, "messages").unwrap();
+        assert!(cols.contains("dispatch_run_id"));
     }
 }

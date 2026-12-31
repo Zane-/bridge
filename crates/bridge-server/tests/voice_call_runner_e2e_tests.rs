@@ -336,6 +336,81 @@ async fn what_was_answered_before_a_restart_is_not_answered_again() -> Result<()
     Ok(())
 }
 
+/// Stands in for the session that writes a call's summary.
+const SUMMARIZING_CLAUDE: &str = r#"#!/bin/sh
+printf '%s\n' '{"type":"system","subtype":"init","tools":["Read","Grep","Glob"]}'
+while IFS= read -r line; do
+  printf '%s\n' "$line" >> turns.jsonl
+  printf '%s\n' '{"type":"result","is_error":false,"total_cost_usd":0.02,"result":"We agreed to ship Friday.\n<bridge-proposal>{\"action\":\"propose\",\"kind\":\"task\",\"title\":\"Write the release notes\",\"description\":\"Nobody proposed it.\"}</bridge-proposal>"}'
+done
+"#;
+
+/// Once a call ends, an agent that was in it writes the summary and puts what was missed in front
+/// of a person.
+#[tokio::test]
+async fn the_summary_is_written_when_the_call_ends() -> Result<()> {
+    let call = call_with_an_agent().await?;
+    let dir = std::env::temp_dir().join(format!("bridge-call-runner-{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir_all(&dir)?;
+    call.hear("u1", "We ship on Friday, and someone owes release notes.")
+        .await?;
+    let upload =
+        json!({ "project_slug": "alpha", "filename": "shot.png", "data_base64": "aGVsbG8=" });
+    let path = "/api/attachments";
+    let (status, shot) = send(&call.server, Method::POST, path, &call.person, upload).await?;
+    ensure!(status == StatusCode::CREATED, "{status}: {shot}");
+    let shot = shot["id"].as_str().context("no attachment id")?;
+    let path = format!("/api/calls/{}/screenshots", call.id);
+    let body = json!({ "attachment_id": shot });
+    let (status, body) = send(&call.server, Method::POST, &path, &call.person, body).await?;
+    ensure!(status == StatusCode::CREATED, "{status}: {body}");
+    let end = format!("/api/calls/{}/end", call.id);
+    let (status, body) = send(&call.server, Method::POST, &end, &call.person, json!({})).await?;
+    ensure!(status == StatusCode::OK, "{status}: {body}");
+
+    let runner = call.dispatcher_with(&dir, "claude", SUMMARIZING_CLAUDE)?;
+    let (stop, stopped) = watch::channel(false);
+    let running = tokio::spawn(async move {
+        runner
+            .run_until_shutdown(RunOptions::default(), stopped)
+            .await
+    });
+    let store = &call.server.store;
+    let written = timeout(WAIT, async {
+        loop {
+            let found = store.get_call(&call.id).await?.context("no call")?;
+            if found.summary.is_some() {
+                return anyhow::Ok(found);
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+    })
+    .await??;
+
+    let summary = written.summary.context("no summary")?;
+    assert_eq!(summary.text, "We agreed to ship Friday.");
+    assert_eq!(summary.author, "builder-mac");
+    let proposals = store.list_call_proposals(&call.id).await?;
+    assert_eq!(proposals.len(), 1, "{proposals:?}");
+    assert_eq!(proposals[0].title, "Write the release notes");
+    assert_eq!(proposals[0].item_id, None, "nothing is filed by itself");
+    let turns = std::fs::read_to_string(dir.join("turns.jsonl"))?;
+    assert_eq!(turns.lines().count(), 1, "{turns}");
+    assert!(turns.contains("someone owes release notes"), "{turns}");
+    // The agent is told which image was shared, so that it can open it.
+    let turn: Value = serde_json::from_str(turns.lines().next().context("no turn")?)?;
+    let prompt = turn["message"]["content"].as_str().context("no prompt")?;
+    assert!(
+        prompt.contains(&format!("\"screenshot\":\"{shot}\"")),
+        "{prompt}"
+    );
+
+    stop.send(true)?;
+    timeout(WAIT, running).await???;
+    std::fs::remove_dir_all(&dir)?;
+    Ok(())
+}
+
 /// Being taken out and invited again gives an agent a new session, and the cap set in the hub
 /// while it is in the call holds.
 #[tokio::test]

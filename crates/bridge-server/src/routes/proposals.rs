@@ -56,6 +56,9 @@ struct AddRequest {
     title: String,
     #[serde(default)]
     description: String,
+    /// Screenshots shared in the call, by attachment ID.
+    #[serde(default)]
+    screenshots: Vec<String>,
 }
 
 /// `POST /api/calls/{id}/proposals`: from a person in the call, or an agent in it.
@@ -87,6 +90,7 @@ async fn add(
                 kind: body.kind,
                 title: body.title,
                 description: body.description,
+                screenshots: body.screenshots,
                 proposed_by: caller.agent_id,
                 proposed_by_kind: kind,
             },
@@ -101,6 +105,8 @@ struct ContentRequest {
     kind: Option<ProposalKind>,
     title: Option<String>,
     description: Option<String>,
+    /// A person's edit replaces the attached screenshots with these.
+    screenshots: Option<Vec<String>>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -142,6 +148,7 @@ async fn edit(
         kind: body.kind,
         title: body.title,
         description: body.description,
+        screenshots: body.screenshots,
     };
     change(&state, path, body.version, caller, edit).await
 }

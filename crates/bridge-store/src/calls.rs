@@ -9,6 +9,7 @@ use bridge_core::{
 use rusqlite::{Connection, OptionalExtension, Row, TransactionBehavior, params};
 use uuid::Uuid;
 
+use crate::call_wrapup;
 use crate::helpers::{map_sqlite_err, require_non_empty};
 
 const CALL_COLUMNS: &str = "id, project_slug, title, started_by, started_at, ended_at, ended_by";
@@ -25,6 +26,7 @@ fn row_to_call(row: &Row<'_>) -> rusqlite::Result<Call> {
         participants: Vec::new(),
         health: None,
         usage: None,
+        summary: None,
     })
 }
 
@@ -99,6 +101,7 @@ pub(crate) fn get_call(conn: &Connection, id: &str) -> BridgeResult<Option<Call>
     call.map(|mut call| {
         call.participants = participants(conn, &call.id)?;
         call.usage = load_usage(conn, &call.id)?;
+        call.summary = call_wrapup::load_summary(conn, &call.id)?;
         Ok(call)
     })
     .transpose()
@@ -138,6 +141,7 @@ pub(crate) fn list_calls(
     for call in &mut calls {
         call.participants = participants(conn, &call.id)?;
         call.usage = load_usage(conn, &call.id)?;
+        call.summary = call_wrapup::load_summary(conn, &call.id)?;
     }
     Ok(calls)
 }
@@ -316,7 +320,7 @@ pub(crate) fn end_call(
     Ok((call, true))
 }
 
-fn ensure_usage_row(conn: &Connection, call_id: &str) -> BridgeResult<()> {
+pub(crate) fn ensure_usage_row(conn: &Connection, call_id: &str) -> BridgeResult<()> {
     conn.execute(
         "INSERT OR IGNORE INTO call_usage (call_id) VALUES (?1)",
         params![call_id],

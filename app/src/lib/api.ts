@@ -97,8 +97,14 @@ import type {
   ProjectMemoriesResponse,
   ProjectMemory,
   ProjectMemorySettings,
+  GlobalSkillsResponse,
   ProjectSkill,
+  ProjectSkillOverride,
+  ProjectSkillOverrideInput,
   ProjectSkillsResponse,
+  SkillReindexResponse,
+  SkillTriggerTestInput,
+  SkillTriggerTestResponse,
   RedactedPushDevice,
   ReleasesResponse,
   ResolvePinnedBudgetOverflowInput,
@@ -1039,10 +1045,12 @@ export function createBridgeApi(config: ApiClientConfig) {
         `/api/agents/${encodeURIComponent(agentId)}/stats${buildQuery({ days })}`,
       ),
 
-    listProjectSkills: (slug: string) =>
+    listProjectSkills: (slug: string, opts?: { signal?: AbortSignal }) =>
       request<ProjectSkillsResponse>(
         'GET',
         `/api/projects/${encodeURIComponent(slug)}/skills`,
+        undefined,
+        { signal: opts?.signal },
       ),
 
     createProjectSkill: (slug: string, payload: CreateProjectSkillInput) =>
@@ -1063,6 +1071,45 @@ export function createBridgeApi(config: ApiClientConfig) {
       request<{ deleted: boolean; skill_id: string; project_slug: string }>(
         'DELETE',
         `/api/skills/${encodeURIComponent(id)}`,
+      ),
+
+    listGlobalSkills: (opts?: { signal?: AbortSignal }) =>
+      request<GlobalSkillsResponse>('GET', '/api/skills/global', undefined, {
+        signal: opts?.signal,
+      }),
+
+    createGlobalSkill: (payload: CreateProjectSkillInput) =>
+      request<ProjectSkill>('POST', '/api/skills/global', payload),
+
+    overrideProjectSkill: (
+      slug: string,
+      skillId: string,
+      payload: ProjectSkillOverrideInput,
+    ) =>
+      request<ProjectSkillOverride>(
+        'PATCH',
+        `/api/projects/${encodeURIComponent(slug)}/skills/${encodeURIComponent(skillId)}/override`,
+        payload,
+      ),
+
+    testProjectSkillTriggers: (
+      slug: string,
+      payload: SkillTriggerTestInput,
+      opts?: { signal?: AbortSignal },
+    ) =>
+      request<SkillTriggerTestResponse>(
+        'POST',
+        `/api/projects/${encodeURIComponent(slug)}/skills/test-triggers`,
+        payload,
+        { signal: opts?.signal },
+      ),
+
+    reindexProjectSkills: (slug: string, opts?: { signal?: AbortSignal }) =>
+      request<SkillReindexResponse>(
+        'POST',
+        `/api/projects/${encodeURIComponent(slug)}/skills/reindex`,
+        {},
+        { signal: opts?.signal },
       ),
 
     listProjectMemories: (projectSlug: string) =>

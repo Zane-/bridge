@@ -2,9 +2,9 @@
 
 use bridge_core::{
     AgentPresence, BridgeError, BridgeResult, DEFAULT_AGENT_ONLINE_TTL_SECS,
-    MAX_AGENT_AVATAR_BYTES, MAX_PROJECT_ICON_BYTES, Project, RegisterAgent, StoredAgentAvatar,
-    StoredProjectIcon, UpsertProject, format_timestamp, now_rfc3339, now_utc, parse_timestamp,
-    validate_discord_webhook_url, validate_http_url,
+    HUB_GLOBAL_SKILL_SCOPE, MAX_AGENT_AVATAR_BYTES, MAX_PROJECT_ICON_BYTES, Project, RegisterAgent,
+    StoredAgentAvatar, StoredProjectIcon, UpsertProject, format_timestamp, now_rfc3339, now_utc,
+    parse_timestamp, validate_discord_webhook_url, validate_http_url,
 };
 use jiff::{SignedDuration, Timestamp};
 use rusqlite::{Connection, OptionalExtension, Row, TransactionBehavior, params};
@@ -271,6 +271,11 @@ fn insert_new_project(
 /// Creates or updates a project keyed by `input.slug`.
 pub(crate) fn upsert_project(conn: &mut Connection, input: UpsertProject) -> BridgeResult<Project> {
     let slug = require_non_empty("slug", &input.slug)?.to_string();
+    if slug.eq_ignore_ascii_case(HUB_GLOBAL_SKILL_SCOPE) {
+        return Err(BridgeError::InvalidInput(format!(
+            "project slug '{HUB_GLOBAL_SKILL_SCOPE}' is reserved"
+        )));
+    }
     let name = require_non_empty("name", &input.name)?.to_string();
 
     let tx = conn

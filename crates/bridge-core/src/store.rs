@@ -2870,6 +2870,83 @@ pub trait BridgeStore: Send + Sync {
         ))
     }
 
+    /// Lists Hub-global default skills (`source = hub_global`), shared by every project.
+    async fn list_global_skills(&self) -> BridgeResult<Vec<crate::ProjectSkill>> {
+        Ok(Vec::new())
+    }
+
+    /// Creates a Hub-global default skill (stored under [`crate::HUB_GLOBAL_SKILL_SCOPE`]).
+    /// `input.project_slug` is ignored. Get, update, and delete use the project skill methods.
+    async fn create_global_skill(
+        &self,
+        input: crate::CreateProjectSkill,
+    ) -> BridgeResult<crate::ProjectSkill> {
+        let _ = input;
+        Err(crate::BridgeError::Storage(
+            "create_global_skill is not implemented for this store".to_string(),
+        ))
+    }
+
+    /// Inserts or replaces the skill-only intent embedding for `(project_slug, skill_id)`.
+    async fn upsert_skill_embedding(
+        &self,
+        record: crate::SkillEmbeddingRecord,
+    ) -> BridgeResult<()> {
+        let _ = record;
+        Err(crate::BridgeError::Storage(
+            "upsert_skill_embedding is not implemented for this store".to_string(),
+        ))
+    }
+
+    /// Lists skill intent embeddings cached for one project scope.
+    async fn list_skill_embeddings(
+        &self,
+        project_slug: &str,
+    ) -> BridgeResult<Vec<crate::SkillEmbeddingRecord>> {
+        let _ = project_slug;
+        Ok(Vec::new())
+    }
+
+    /// Deletes one skill intent embedding; returns whether a row was removed.
+    async fn delete_skill_embedding(
+        &self,
+        project_slug: &str,
+        skill_id: &str,
+    ) -> BridgeResult<bool> {
+        let _ = (project_slug, skill_id);
+        Ok(false)
+    }
+
+    /// Inserts or replaces a per-project skill enable/disable override.
+    async fn upsert_project_skill_override(
+        &self,
+        input: crate::UpsertProjectSkillOverride,
+    ) -> BridgeResult<crate::ProjectSkillOverride> {
+        let _ = input;
+        Err(crate::BridgeError::Storage(
+            "upsert_project_skill_override is not implemented for this store".to_string(),
+        ))
+    }
+
+    /// Lists per-project skill overrides.
+    async fn list_project_skill_overrides(
+        &self,
+        project_slug: &str,
+    ) -> BridgeResult<Vec<crate::ProjectSkillOverride>> {
+        let _ = project_slug;
+        Ok(Vec::new())
+    }
+
+    /// Deletes a per-project skill override; returns whether a row was removed.
+    async fn delete_project_skill_override(
+        &self,
+        project_slug: &str,
+        skill_id: &str,
+    ) -> BridgeResult<bool> {
+        let _ = (project_slug, skill_id);
+        Ok(false)
+    }
+
     // --- Goals, many-to-many links, and append-only evidence ---
 
     /// Lists goals for a project (optionally filtered by status), including links and progress.

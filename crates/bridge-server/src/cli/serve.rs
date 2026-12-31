@@ -47,6 +47,7 @@ use crate::memory::{
     run_memory_embedder,
 };
 use crate::push::{PushService, run_push_worker};
+use crate::skill_engine::SkillEngine;
 use crate::state::{AppState, DispatchBaseline};
 
 /// Resolves effective [`BridgeConfig`] by loading `--config` (if given), merging CLI overrides,
@@ -284,14 +285,27 @@ pub(super) async fn run_serve(args: ServeArgs) -> Result<()> {
             .with_cache_persistence(Arc::clone(&system_clock), Arc::clone(&cache_persistence))
             .with_repo_root_resolver(move |slug| baseline_for_memory.repo_path_for(slug)),
     );
+    let skill_engine = {
+        let resolver_engine = Arc::clone(&memory_engine);
+        Arc::new(
+            SkillEngine::new(Arc::clone(&store_dyn), memory_engine.embedding_registry())
+                .with_cache_persistence(Arc::clone(&system_clock), Arc::clone(&cache_persistence))
+                .with_repo_root_resolver(move |slug| resolver_engine.repo_root_for(slug)),
+        )
+    };
     let cache_registry = Arc::new(CacheLifecycleRegistry::new());
     let _ = cache_registry.register(memory_engine.query_embedding_cache());
+    let _ = cache_registry.register(skill_engine.query_embedding_cache());
     let _ = cache_registry.warm_all().await;
     let context_hooks = Arc::new(ContextHookRegistry::new(
         Arc::clone(&store_dyn),
         Arc::clone(&system_clock),
     ));
-    register_builtin_context_hooks(&context_hooks, Arc::clone(&memory_engine));
+    register_builtin_context_hooks(
+        &context_hooks,
+        Arc::clone(&memory_engine),
+        Arc::clone(&skill_engine),
+    );
     let github_bridge = Arc::new(GitHubBridge::with_system_gh(Arc::clone(&store_dyn)));
     let hooks = Arc::new(
         GitHubBridgeHooks::new(
@@ -344,6 +358,7 @@ pub(super) async fn run_serve(args: ServeArgs) -> Result<()> {
     .with_build_leases(Arc::clone(&build_leases))
     .with_memory_throttler(memory_throttler)
     .with_memory_engine(Arc::clone(&memory_engine))
+    .with_skill_engine(Arc::clone(&skill_engine))
     .with_cache_registry(Arc::clone(&cache_registry))
     .with_context_hooks(Arc::clone(&context_hooks));
     let state_for_autopilots = state.clone();

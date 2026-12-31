@@ -24,6 +24,7 @@ use crate::hooks::BridgeRuntimeStatus;
 use crate::item_diff::GithubDiffCache;
 use crate::memory::{EmbeddingConfig, MemoryEngine};
 use crate::push::PushService;
+use crate::skill_engine::{SkillEngine, SkillTriggerHook};
 use crate::task_sync::TaskSyncRunner;
 use crate::voice::VoiceRuntime;
 
@@ -68,8 +69,12 @@ pub struct AppState {
     pub memory_engine: Arc<MemoryEngine>,
     /// Lifecycle registry coordinating persistent TTL caches across Hub startup, sweeps, and shutdown.
     pub cache_registry: Arc<CacheLifecycleRegistry>,
-    /// Generic context lifecycle hook registry (`memory.recall`, future checkpoints & skills).
+    /// Generic context lifecycle hook registry (`skills.trigger`, `memory.recall`,
+    /// `memory.checkpoint`, `memory.auto_capture`).
     pub context_hooks: Arc<ContextHookRegistry>,
+    /// Project-isolated skill trigger engine (dedicated skill vectors, query cache, and
+    /// precision-first trigger matching), sharing the Hub's embedding registry.
+    pub skill_engine: Arc<SkillEngine>,
 }
 
 #[derive(Debug, Default)]
@@ -308,8 +313,15 @@ impl AppState {
             )
             .with_repo_root_resolver(move |slug| baseline_for_memory.repo_path_for(slug)),
         );
+        let skill_engine = Arc::new(build_skill_engine(&store, &memory_engine));
+        let cache_registry = Arc::new(CacheLifecycleRegistry::new());
+        let _ = cache_registry.register(skill_engine.query_embedding_cache());
         let context_hooks = ContextHookRegistry::new(Arc::clone(&store), Arc::new(SystemClock));
-        register_builtin_context_hooks(&context_hooks, Arc::clone(&memory_engine));
+        register_builtin_context_hooks(
+            &context_hooks,
+            Arc::clone(&memory_engine),
+            Arc::clone(&skill_engine),
+        );
         let context_hooks = Arc::new(context_hooks);
         Self {
             store,
@@ -330,8 +342,9 @@ impl AppState {
             build_leases: Arc::new(BuildLeaseService::new()),
             memory_throttler: Arc::new(MemoryThrottler::disabled()),
             memory_engine,
-            cache_registry: Arc::new(CacheLifecycleRegistry::new()),
+            cache_registry,
             context_hooks,
+            skill_engine,
         }
     }
 
@@ -364,10 +377,13 @@ impl AppState {
     }
 
     /// Attaches a configured [`MemoryEngine`] (e.g. production `EmbeddingConfig::from_env()` or a
-    /// test double provider) and rebinds the built-in memory context hooks to it.
+    /// test double provider), rebinds the built-in memory context hooks to it, and rebuilds the
+    /// [`SkillEngine`] on its shared embedding registry and repo-root resolver.
     #[must_use]
     pub fn with_memory_engine(mut self, memory_engine: Arc<MemoryEngine>) -> Self {
         self.memory_engine = Arc::clone(&memory_engine);
+        let skill_engine = Arc::new(build_skill_engine(&self.store, &memory_engine));
+        self = self.with_skill_engine(skill_engine);
         let rebound = self
             .context_hooks
             .clone_with_replaced(Arc::new(MemoryRecallHook::new(Arc::clone(&memory_engine))))
@@ -378,6 +394,23 @@ impl AppState {
         if let Ok(reg) = rebound {
             self.context_hooks = Arc::new(reg);
         }
+        self
+    }
+
+    /// Attaches a configured [`SkillEngine`]: registers its `skills.query_embeddings` cache in
+    /// [`Self::cache_registry`] and rebinds the `skills.trigger` context hook to it.
+    #[must_use]
+    pub fn with_skill_engine(mut self, skill_engine: Arc<SkillEngine>) -> Self {
+        let _ = self
+            .cache_registry
+            .register_or_replace(skill_engine.query_embedding_cache());
+        if let Ok(reg) = self
+            .context_hooks
+            .clone_with_replaced(Arc::new(SkillTriggerHook::new(Arc::clone(&skill_engine))))
+        {
+            self.context_hooks = Arc::new(reg);
+        }
+        self.skill_engine = skill_engine;
         self
     }
 
@@ -446,6 +479,16 @@ impl AppState {
                 .with_throttler(Arc::clone(&self.memory_throttler)),
         )
     }
+}
+
+/// Builds a [`SkillEngine`] sharing `memory_engine`'s embedding registry and repo-root resolver.
+fn build_skill_engine(
+    store: &Arc<dyn BridgeStore>,
+    memory_engine: &Arc<MemoryEngine>,
+) -> SkillEngine {
+    let resolver_engine = Arc::clone(memory_engine);
+    SkillEngine::new(Arc::clone(store), memory_engine.embedding_registry())
+        .with_repo_root_resolver(move |slug| resolver_engine.repo_root_for(slug))
 }
 
 /// Resolves a project's effective [`BuildPriority`]: live `dispatch_project_settings` override,

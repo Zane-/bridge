@@ -189,11 +189,21 @@ pub use runs::{
     SuccessRate, UsdCost,
 };
 pub use skill::{
-    CreateProjectSkill, DEFAULT_SKILLS_PROMPT_CHAR_BUDGET, MAX_SKILL_BODY_CHARS,
-    MAX_SKILL_DESCRIPTION_CHARS, MAX_SKILL_NAME_CHARS, MAX_SKILLS_PER_PROJECT,
-    MAX_SKILLS_PROMPT_CHAR_BUDGET, ProjectSkill, ProjectSkillsResponse, SelectedSkills, SkillMode,
-    SkillSource, UpdateProjectSkill, ValidatedSkillSpec, parse_skill_markdown,
-    select_skills_for_mode, validate_skill_spec,
+    CreateProjectSkill, DEFAULT_SKILL_MIN_SIMILARITY_BPS, DEFAULT_SKILL_PRIORITY,
+    DEFAULT_SKILLS_PROMPT_CHAR_BUDGET, HUB_GLOBAL_SKILL_SCOPE, MAX_SKILL_BODY_CHARS,
+    MAX_SKILL_DESCRIPTION_CHARS, MAX_SKILL_EVAL_CASES, MAX_SKILL_EVAL_QUERY_CHARS,
+    MAX_SKILL_MIN_SIMILARITY_BPS, MAX_SKILL_NAME_CHARS, MAX_SKILL_PRIORITY,
+    MAX_SKILL_SEMANTIC_PHRASES, MAX_SKILL_TRIGGER_CHARS, MAX_SKILL_TRIGGER_PATTERNS,
+    MAX_SKILLS_PER_PROJECT, MAX_SKILLS_PROMPT_CHAR_BUDGET, MAX_TRIGGERED_SKILLS_PER_TURN,
+    MIN_SKILL_MIN_SIMILARITY_BPS, ProjectSkill, ProjectSkillOverride, ProjectSkillsResponse,
+    SKILL_SCHEMA_V1, SKILL_SCHEMA_V2, SelectedSkills, SkillActivationConfig, SkillActivationMode,
+    SkillEmbeddingRecord, SkillEvalCase, SkillEvals, SkillMode, SkillSource, SkillTriggerMatch,
+    SkillTriggerTestRequest, SkillTriggerTestResponse, SkillTriggers, UpdateProjectSkill,
+    UpsertProjectSkillOverride, ValidatedSkillSpec, apply_project_skill_overrides,
+    compute_skill_intent_hash, format_always_skills_prompt_section, format_skill_intent_text,
+    format_skills_prompt_section, format_triggered_skills_prompt_section, parse_skill_markdown,
+    render_skill_markdown, select_skills_for_mode, validate_skill_activation, validate_skill_evals,
+    validate_skill_spec, validate_skill_triggers,
 };
 pub use store::{
     AC_OPEN_ON_MERGE_EXTERNAL_REF_PREFIX, AUTOCLOSE_EXTERNAL_REF_PREFIX, AcquireLock,

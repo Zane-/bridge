@@ -90,6 +90,14 @@ pub const ROUTE_ACCESS: &[(Method, &str, MemberAccess)] = &[
     (Method::POST, "/api/projects/{slug}/skills", OwnerOnly),
     (Method::PATCH, "/api/skills/{id}", OwnerOnly),
     (Method::DELETE, "/api/skills/{id}", OwnerOnly),
+    // Hub-global default skills are readable by anyone signed in (they ship to every project);
+    // creating them, per-project opt-outs, and re-embedding stay with the hub owner. The trigger
+    // tester is a read-only simulation open to project viewers.
+    (Method::GET, "/api/skills/global", MemberProjects(Viewer)),
+    (Method::POST, "/api/skills/global", OwnerOnly),
+    (Method::PATCH, "/api/projects/{slug}/skills/{skill_id}/override", OwnerOnly),
+    (Method::POST, "/api/projects/{slug}/skills/test-triggers", Project(Named, Viewer)),
+    (Method::POST, "/api/projects/{slug}/skills/reindex", OwnerOnly),
 
     // Project memory. Reading, exporting non-hidden entries, and read-only recall testing are open
     // to project viewers; creating or editing own non-pinned memories is open to contributors;
@@ -518,6 +526,8 @@ mod tests {
         assert_eq!(
             writes,
             [
+                // Read-only skill trigger tester simulation for project viewers.
+                "/api/projects/{slug}/skills/test-triggers",
                 // Read-only recall simulator query for project viewers (telemetry writes require Contributor+).
                 "/api/projects/{slug}/memories/recall",
                 // Read-only pre-turn context hook simulator for project viewers (telemetry writes require Contributor+).

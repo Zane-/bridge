@@ -2651,6 +2651,76 @@ impl BridgeStore for SqliteStore {
             .await
     }
 
+    async fn list_global_skills(&self) -> BridgeResult<Vec<bridge_core::ProjectSkill>> {
+        self.with_conn(|conn| skills::list_global_skills(conn))
+            .await
+    }
+
+    async fn create_global_skill(
+        &self,
+        input: bridge_core::CreateProjectSkill,
+    ) -> BridgeResult<bridge_core::ProjectSkill> {
+        let input = mask_agent_text(input);
+        self.with_conn(move |conn| skills::create_global_skill(conn, &input))
+            .await
+    }
+
+    async fn upsert_skill_embedding(
+        &self,
+        record: bridge_core::SkillEmbeddingRecord,
+    ) -> BridgeResult<()> {
+        self.with_conn(move |conn| skills::upsert_skill_embedding(conn, &record))
+            .await
+    }
+
+    async fn list_skill_embeddings(
+        &self,
+        project_slug: &str,
+    ) -> BridgeResult<Vec<bridge_core::SkillEmbeddingRecord>> {
+        let slug = project_slug.to_string();
+        self.with_conn(move |conn| skills::list_skill_embeddings(conn, &slug))
+            .await
+    }
+
+    async fn delete_skill_embedding(
+        &self,
+        project_slug: &str,
+        skill_id: &str,
+    ) -> BridgeResult<bool> {
+        let slug = project_slug.to_string();
+        let id = skill_id.to_string();
+        self.with_conn(move |conn| skills::delete_skill_embedding(conn, &slug, &id))
+            .await
+    }
+
+    async fn upsert_project_skill_override(
+        &self,
+        input: bridge_core::UpsertProjectSkillOverride,
+    ) -> BridgeResult<bridge_core::ProjectSkillOverride> {
+        self.with_conn(move |conn| skills::upsert_project_skill_override(conn, &input))
+            .await
+    }
+
+    async fn list_project_skill_overrides(
+        &self,
+        project_slug: &str,
+    ) -> BridgeResult<Vec<bridge_core::ProjectSkillOverride>> {
+        let slug = project_slug.to_string();
+        self.with_conn(move |conn| skills::list_project_skill_overrides(conn, &slug))
+            .await
+    }
+
+    async fn delete_project_skill_override(
+        &self,
+        project_slug: &str,
+        skill_id: &str,
+    ) -> BridgeResult<bool> {
+        let slug = project_slug.to_string();
+        let id = skill_id.to_string();
+        self.with_conn(move |conn| skills::delete_project_skill_override(conn, &slug, &id))
+            .await
+    }
+
     async fn list_goals(
         &self,
         filter: bridge_core::GoalFilter,

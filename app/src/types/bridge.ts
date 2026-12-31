@@ -1268,7 +1268,38 @@ export type RunEvent =
 
 export type SkillMode = 'build' | 'review' | 'plan' | 'health_check';
 
-export type SkillSource = 'repo' | 'admin';
+/** Where a skill comes from: default-branch `.bridge/skills/`, project admin settings, or Hub-wide defaults. */
+export type SkillSource = 'repo' | 'admin' | 'hub_global';
+
+/** `SKILL.md` v2 activation: `always` (v1 mode matching), `triggered` (deterministic + semantic gate), `manual`. */
+export type SkillActivationMode = 'always' | 'triggered' | 'manual';
+
+export interface SkillActivationConfig {
+  mode: SkillActivationMode;
+  /** Minimum skill-only cosine similarity in basis points (6200 = 0.62). */
+  min_similarity_bps: number;
+  /** 0–100; higher wins when the triggered cap is reached. */
+  priority: number;
+  max_inject_chars?: number | null;
+}
+
+export interface SkillTriggers {
+  paths: string[];
+  keywords: string[];
+  error_patterns: string[];
+  semantic_phrases: string[];
+}
+
+export interface SkillEvalCase {
+  query: string;
+  touched_paths?: string[];
+  mode?: SkillMode | null;
+}
+
+export interface SkillEvals {
+  should_fire: SkillEvalCase[];
+  must_not_fire: SkillEvalCase[];
+}
 
 export interface ProjectSkill {
   id: string;
@@ -1283,6 +1314,70 @@ export interface ProjectSkill {
   created_by?: string | null;
   created_at?: string | null;
   updated_at?: string | null;
+  /** v2 fields — absent on v1 skills (treated as `always` with no triggers). */
+  activation?: SkillActivationConfig;
+  triggers?: SkillTriggers;
+  evals?: SkillEvals;
+  intent_hash?: string;
+  /** True when an admin disabled this Hub-global or repo skill for this project only. */
+  overridden_disabled?: boolean;
+}
+
+export interface GlobalSkillsResponse {
+  skills: ProjectSkill[];
+}
+
+export interface ProjectSkillOverrideInput {
+  enabled: boolean;
+}
+
+export interface ProjectSkillOverride {
+  project_slug: string;
+  skill_id: string;
+  enabled: boolean;
+  updated_by?: string | null;
+  updated_at?: string | null;
+}
+
+export interface SkillTriggerTestInput {
+  query: string;
+  mode?: SkillMode | null;
+  touched_paths?: string[];
+  max_triggered?: number;
+  include_always?: boolean;
+}
+
+export interface SkillTriggerMatch {
+  skill_id: string;
+  name: string;
+  description: string;
+  source: SkillSource;
+  activation_mode: SkillActivationMode;
+  priority: number;
+  score: number;
+  cosine_score?: number | null;
+  matched_paths: string[];
+  matched_keywords: string[];
+  matched_errors: string[];
+  reason: string;
+  estimated_chars: number;
+}
+
+export interface SkillTriggerTestResponse {
+  project_slug: string;
+  active_skills: SkillTriggerMatch[];
+  evaluated_count: number;
+  triggered_count: number;
+  always_count: number;
+  embedding_mode: string;
+  prompt_section?: string | null;
+}
+
+export interface SkillReindexResponse {
+  embedded: number;
+  skipped: number;
+  failed: number;
+  mode: string;
 }
 
 export interface ProjectSkillsResponse {
@@ -1301,6 +1396,9 @@ export interface CreateProjectSkillInput {
   modes: SkillMode[];
   body: string;
   enabled?: boolean;
+  activation?: SkillActivationConfig;
+  triggers?: SkillTriggers;
+  evals?: SkillEvals;
 }
 
 export interface UpdateProjectSkillInput {
@@ -1309,6 +1407,9 @@ export interface UpdateProjectSkillInput {
   modes?: SkillMode[];
   body?: string;
   enabled?: boolean;
+  activation?: SkillActivationConfig;
+  triggers?: SkillTriggers;
+  evals?: SkillEvals;
 }
 
 export type MemoryRecallMode = 'pinned' | 'ambient' | 'indexed' | 'hidden';

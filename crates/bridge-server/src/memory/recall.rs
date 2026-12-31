@@ -745,6 +745,12 @@ impl MemoryEngine {
         self.registry.default_provider()
     }
 
+    /// Returns the Hub's shared [`EmbeddingProviderRegistry`] (shared with the skill engine).
+    #[must_use]
+    pub fn embedding_registry(&self) -> Arc<EmbeddingProviderRegistry> {
+        Arc::clone(&self.registry)
+    }
+
     /// Resolves the active [`EmbeddingProvider`] for a project's [`ProjectMemorySettings`].
     #[must_use]
     pub fn resolve_provider(&self, settings: &ProjectMemorySettings) -> Arc<dyn EmbeddingProvider> {

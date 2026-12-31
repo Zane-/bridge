@@ -16,7 +16,7 @@
         "aps-environment": "development"
       },
       "infoPlist": {
-        "UIBackgroundModes": ["remote-notification"]
+        "UIBackgroundModes": ["remote-notification", "audio"]
       }
     },
     "android": {
@@ -40,6 +40,14 @@
       "expo-router",
       "expo-secure-store",
       "expo-notifications",
+      "@livekit/react-native-expo-plugin",
+      [
+        "@config-plugins/react-native-webrtc",
+        {
+          "microphonePermission": "Bridge uses the microphone so you can talk in voice calls.",
+          "cameraPermission": "Bridge does not record video. The call library it uses requires this message."
+        }
+      ],
       [
         "expo-image-picker",
         {

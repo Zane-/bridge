@@ -1,3 +1,6 @@
+// Native (iPhone) call audio. Web resolves `voice-media.web.ts` instead.
+import { AppState, NativeModules } from 'react-native';
+
 import { DEFAULT_AUDIO_CAPTURE_OPTIONS } from '@/lib/voice';
 
 import {
@@ -9,27 +12,60 @@ import {
 export * from './voice-media-types';
 
 const NATIVE_UNAVAILABLE_REASON =
-  "Audio isn't available in this version yet. Echo cancellation and noise suppression will default on once it is.";
+  "Audio isn't available in this build. Install the latest app to talk and listen.";
 
-const stubState: VoiceMediaSessionState = { ...INITIAL_VOICE_MEDIA_STATE };
+function unavailableAdapter(): VoiceMediaAdapter {
+  const state: VoiceMediaSessionState = { ...INITIAL_VOICE_MEDIA_STATE };
+  return {
+    available: false,
+    unavailableReason: NATIVE_UNAVAILABLE_REASON,
+    defaultCaptureOptions: { ...DEFAULT_AUDIO_CAPTURE_OPTIONS },
+    getState: () => state,
+    subscribe: () => () => {},
+    connect: async () => {
+      throw new Error(NATIVE_UNAVAILABLE_REASON);
+    },
+    disconnect: async () => {},
+    setMicrophoneEnabled: async () => {
+      throw new Error(NATIVE_UNAVAILABLE_REASON);
+    },
+    resumeAudio: async () => false,
+    clearError: () => {},
+  };
+}
 
-/**
- * Native stub media boundary until Voice 3a wires native WebRTC (`@livekit/react-native`).
- * Keeps `livekit-client` out of iOS/Android bundles and never fakes a live microphone.
- */
-export const voiceMediaAdapter: VoiceMediaAdapter = {
-  available: false,
-  unavailableReason: NATIVE_UNAVAILABLE_REASON,
-  defaultCaptureOptions: { ...DEFAULT_AUDIO_CAPTURE_OPTIONS },
-  getState: () => stubState,
-  subscribe: () => () => {},
-  connect: async () => {
-    throw new Error("Audio isn't available in this version yet.");
-  },
-  disconnect: async () => {},
-  setMicrophoneEnabled: async () => {
-    throw new Error("Audio isn't available in this version yet.");
-  },
-  resumeAudio: async () => false,
-  clearError: () => {},
-};
+function nativeAdapter(): VoiceMediaAdapter {
+  // Expo Go and older builds lack these modules, and using LiveKit there would crash.
+  if (!NativeModules.LKRNWebRTCModule || !NativeModules.LivekitReactNativeModule) {
+    return unavailableAdapter();
+  }
+
+  // Loaded here, not imported: the globals must exist before `livekit-client` is used.
+  const { AudioSession, registerGlobals } =
+    require('@livekit/react-native') as typeof import('@livekit/react-native');
+  registerGlobals();
+  const { LiveKitVoiceAdapter } =
+    require('./voice-media-room') as typeof import('./voice-media-room');
+
+  const adapter = new LiveKitVoiceAdapter({
+    assertSupported: () => {},
+    acquire: () => AudioSession.startAudioSession(),
+    release: () => AudioSession.stopAudioSession(),
+    // A phone call leaves the session inactive. iOS counts activations, so activate
+    // again and give the extra count straight back.
+    reclaim: async () => {
+      await AudioSession.startAudioSession();
+      await AudioSession.stopAudioSession();
+    },
+    // React Native WebRTC plays remote tracks by itself.
+    attach: () => null,
+    startPlayback: async () => {},
+  });
+
+  AppState.addEventListener('change', (next) => {
+    if (next === 'active') void adapter.reclaimAudioSession();
+  });
+  return adapter;
+}
+
+export const voiceMediaAdapter: VoiceMediaAdapter = nativeAdapter();

@@ -8,7 +8,7 @@ import React, {
   useState,
 } from 'react';
 
-import { Platform } from 'react-native';
+import { AppState, Platform } from 'react-native';
 
 import { ApiError } from '@/lib/api';
 import {
@@ -381,7 +381,7 @@ export function VoiceStoreProvider({ children }: { children: React.ReactNode }) 
     [runWithMicStarting, setMicMutedDirect, setPttHeldDirect, showToast],
   );
 
-  // Subscribe to the LiveKit media adapter once (web only; no-op on native stub).
+  // Subscribe to the LiveKit media adapter once (no-op when this build has no audio).
   useEffect(() => {
     if (!voiceMediaAdapter.available) return undefined;
     let prevConnected = voiceMediaAdapter.getState().connected;
@@ -972,10 +972,16 @@ export function VoiceStoreProvider({ children }: { children: React.ReactNode }) 
 
   // Safety release so a lost pointerup, tab blur, or backgrounding never leaves PTT stuck hot.
   useEffect(() => {
-    if (Platform.OS !== 'web' || !pttHeld || typeof window === 'undefined') {
-      return undefined;
-    }
+    if (!pttHeld) return undefined;
     const release = () => setPttHeld(false);
+    if (Platform.OS !== 'web') {
+      // Locking the screen or an incoming phone call can swallow the button release.
+      const subscription = AppState.addEventListener('change', (next) => {
+        if (next !== 'active') release();
+      });
+      return () => subscription.remove();
+    }
+    if (typeof window === 'undefined') return undefined;
     const onVisibilityChange = () => {
       if (typeof document !== 'undefined' && document.hidden) {
         release();

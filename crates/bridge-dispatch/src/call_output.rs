@@ -130,6 +130,41 @@ fn parse_directive(payload: &str) -> Option<ProposalAction> {
     }
 }
 
+/// Most words a preview made up from the draft itself holds.
+const PREVIEW_WORDS: usize = 10;
+
+/// Splits an agent's answer to a request for a draft into the one-line preview and what it would
+/// say. `None` when it passed or wrote nothing to say.
+#[must_use]
+pub fn parse_draft(raw: &str) -> Option<(String, String)> {
+    let raw = raw.trim();
+    let (first, rest) = raw.split_once('\n').unwrap_or((raw, ""));
+    let first = first.trim().trim_matches(['*', '`', '"']).trim();
+    if first.trim_end_matches('.').eq_ignore_ascii_case("pass") {
+        return None;
+    }
+    let preview = first
+        .split_once(':')
+        .filter(|(label, _)| label.trim().eq_ignore_ascii_case("preview"))
+        .map(|(_, preview)| preview.trim_matches(['*', ' ']).to_string());
+    let (preview, text) = match preview {
+        Some(preview) => (preview, rest.trim()),
+        None => (String::new(), raw),
+    };
+    if text.is_empty() {
+        return None;
+    }
+    let preview = if preview.is_empty() {
+        text.split_whitespace()
+            .take(PREVIEW_WORDS)
+            .collect::<Vec<_>>()
+            .join(" ")
+    } else {
+        preview
+    };
+    Some((preview, text.to_string()))
+}
+
 /// Converts an agent reply into plain spoken sentences with no code blocks, markdown syntax,
 /// bare links, or raw commit SHAs.
 #[must_use]
@@ -515,6 +550,26 @@ Check https://example.com/logs for details.";
         assert_eq!(sanitize_for_speech(text), text);
         let many = "One. Two. Three. Four. Five. Six.";
         assert_eq!(sanitize_for_speech(many), "One. Two. Three. Four.");
+    }
+
+    #[test]
+    fn a_draft_is_split_into_its_preview_and_words_and_a_pass_is_not_one() {
+        let split = |raw: &str| parse_draft(raw);
+        let pair = |preview: &str, text: &str| Some((preview.to_string(), text.to_string()));
+        assert_eq!(
+            split("**PREVIEW:** The build is red\nIt has failed twice."),
+            pair("The build is red", "It has failed twice.")
+        );
+        assert_eq!(
+            split("The release is blocked on one review."),
+            pair(
+                "The release is blocked on one review.",
+                "The release is blocked on one review."
+            )
+        );
+        for nothing in ["PASS", "pass.", " PASS\nNothing to add.", "", "PREVIEW: Hm"] {
+            assert_eq!(split(nothing), None, "{nothing:?}");
+        }
     }
 
     #[test]

@@ -5,7 +5,7 @@ use std::convert::Infallible;
 use std::future;
 use std::time::Duration;
 
-use axum::extract::{Path, Request, State};
+use axum::extract::{Path, Query, Request, State};
 use axum::http::{StatusCode, header};
 use axum::middleware::{self, Next};
 use axum::response::sse::{Event, KeepAlive, Sse};
@@ -14,8 +14,8 @@ use axum::routing::{get, post};
 use axum::{Json, Router};
 use bridge_core::{
     BridgeError, Call, HeardLine, HubEvent, MAX_WORKER_USAGE_AUDIO_MS, ParticipantKind,
-    SpeechCommand, SpeechReport, SpeechState, UsdCost, VendorStatus, WorkerCallUsage,
-    WorkerUsageKind,
+    RouteDecision, SpeechCommand, SpeechReport, SpeechState, UsdCost, VendorStatus,
+    WorkerCallUsage, WorkerUsageKind,
 };
 use futures_util::stream::{self, PollNext, StreamExt};
 use serde::Deserialize;
@@ -47,6 +47,10 @@ pub fn router(state: AppState) -> Router {
         )
         .route("/api/voice/worker/calls/{id}/status", post(vendor_status))
         .route("/api/voice/worker/calls/{id}/usage", post(worker_usage))
+        .route(
+            "/api/voice/worker/calls/{id}/routes/{route_id}",
+            post(route_answer),
+        )
         .route_layer(middleware::from_fn_with_state(
             state.clone(),
             require_worker,
@@ -80,17 +84,28 @@ fn speech_event(command: &SpeechCommand) -> Event {
     let (name, data) = match command {
         SpeechCommand::Speak(speech) => ("speak", json!(speech)),
         SpeechCommand::Stop { speech_id } => ("stop_speech", json!({ "speech_id": speech_id })),
+        SpeechCommand::Route(ask) => ("route", json!(ask)),
     };
     Event::default().event(name).data(data.to_string())
 }
 
-/// `GET /api/voice/worker/events`: the running calls, then every change, reply to speak and reply
-/// to stop. Calls show the worker as down while no such stream is open.
-async fn events(State(state): State<AppState>) -> ApiResult<Response> {
+#[derive(Debug, Default, Deserialize)]
+struct EventsQuery {
+    /// Vendor of the worker's router, when it has one.
+    router: Option<String>,
+}
+
+/// `GET /api/voice/worker/events`: the running calls, then every change, reply to speak, reply to
+/// stop and question for the router. Calls show the worker as down while no such stream is open.
+async fn events(
+    State(state): State<AppState>,
+    Query(query): Query<EventsQuery>,
+) -> ApiResult<Response> {
     // Subscribe first, so a change made while the snapshot is read is not lost.
     let changes = state.store.subscribe();
     let speech = state.store.subscribe_speech();
     let connection = state.store.connect_voice_worker();
+    state.store.set_voice_router(query.router);
     let calls = state
         .store
         .list_calls(None, true, MAX_SNAPSHOT_CALLS)
@@ -251,6 +266,16 @@ struct UsageRequest {
     cost_usd: Option<f64>,
 }
 
+fn parse_cost(cost_usd: Option<f64>) -> ApiResult<UsdCost> {
+    match cost_usd {
+        None => Ok(UsdCost(0)),
+        Some(usd) if usd.is_finite() && (0.0..=1.0e9).contains(&usd) => Ok(UsdCost::from_usd(usd)),
+        Some(_) => Err(ApiError::bad_request(
+            "cost_usd must be a finite non-negative number",
+        )),
+    }
+}
+
 /// `POST /api/voice/worker/calls/{id}/usage`: adds STT, TTS, or router usage to a call's totals.
 #[allow(clippy::cast_possible_truncation, clippy::cast_precision_loss)]
 async fn worker_usage(
@@ -270,15 +295,7 @@ async fn worker_usage(
             )));
         }
     };
-    let cost_usd = match body.cost_usd {
-        None => UsdCost(0),
-        Some(usd) if usd.is_finite() && (0.0..=1.0e9).contains(&usd) => UsdCost::from_usd(usd),
-        Some(_) => {
-            return Err(ApiError::bad_request(
-                "cost_usd must be a finite non-negative number",
-            ));
-        }
-    };
+    let cost_usd = parse_cost(body.cost_usd)?;
     state
         .store
         .record_worker_call_usage(
@@ -292,6 +309,49 @@ async fn worker_usage(
                 cost_usd,
             },
         )
+        .await?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+#[derive(Debug, Default, Deserialize)]
+struct RouterTokens {
+    #[serde(default)]
+    input_tokens: i64,
+    #[serde(default)]
+    output_tokens: i64,
+}
+
+#[derive(Debug, Deserialize)]
+struct RouteAnswer {
+    #[serde(flatten)]
+    decision: RouteDecision,
+    #[serde(default)]
+    usage: Option<RouterTokens>,
+    #[serde(default)]
+    cost_usd: Option<f64>,
+}
+
+/// `POST /api/voice/worker/calls/{id}/routes/{route_id}`: what the router picked, and what asking
+/// it used.
+async fn route_answer(
+    State(state): State<AppState>,
+    Path((id, route_id)): Path<(String, String)>,
+    Json(body): Json<RouteAnswer>,
+) -> ApiResult<StatusCode> {
+    // Counted whether or not the answer is still wanted: the vendor was asked.
+    let tokens = body.usage.unwrap_or_default();
+    let usage = WorkerCallUsage {
+        kind: WorkerUsageKind::Router,
+        audio_ms: 0,
+        characters: 0,
+        input_tokens: tokens.input_tokens,
+        output_tokens: tokens.output_tokens,
+        cost_usd: parse_cost(body.cost_usd)?,
+    };
+    state.store.record_worker_call_usage(&id, usage).await?;
+    state
+        .store
+        .answer_call_route(&id, &route_id, body.decision)
         .await?;
     Ok(StatusCode::NO_CONTENT)
 }

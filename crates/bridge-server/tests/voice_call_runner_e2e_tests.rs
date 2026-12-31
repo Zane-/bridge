@@ -189,10 +189,25 @@ impl Call {
     }
 }
 
-async fn spoken(speech: &mut broadcast::Receiver<SpeechCommand>) -> Result<(String, String)> {
+/// The next reply the worker is sent, reported as played to the end as the worker would, so that
+/// the floor is free again.
+async fn spoken(
+    call: &Call,
+    speech: &mut broadcast::Receiver<SpeechCommand>,
+) -> Result<(String, String)> {
     match timeout(WAIT, speech.recv()).await?? {
-        SpeechCommand::Speak(speech) => Ok((speech.agent_id, speech.text)),
-        other @ SpeechCommand::Stop { .. } => anyhow::bail!("expected speech, got {other:?}"),
+        SpeechCommand::Speak(speech) => {
+            let report = SpeechReport {
+                state: SpeechState::Finished,
+                played_chars: None,
+            };
+            call.server
+                .store
+                .report_speech(&call.id, &speech.speech_id, report)
+                .await?;
+            Ok((speech.agent_id, speech.text))
+        }
+        other => anyhow::bail!("expected speech, got {other:?}"),
     }
 }
 
@@ -213,7 +228,7 @@ async fn an_invited_agent_answers_when_it_is_named() -> Result<()> {
     call.hear("u1", "Let us look at the release.").await?;
     call.hear("u2", "Builder, is the build green?").await?;
     assert_eq!(
-        spoken(&mut speech).await?,
+        spoken(&call, &mut speech).await?,
         ("builder-mac".to_string(), "The build is green.".to_string())
     );
 
@@ -249,7 +264,7 @@ async fn an_invited_agent_answers_when_it_is_named() -> Result<()> {
     );
     call.pause(false).await?;
     call.hear("u4", "Builder?").await?;
-    spoken(&mut speech).await?;
+    spoken(&call, &mut speech).await?;
     let turns = std::fs::read_to_string(dir.join("turns.jsonl"))?;
     let second = turns.lines().nth(1).context("no second turn")?;
     assert!(second.contains("and the tests?"), "{second}");
@@ -295,7 +310,7 @@ async fn what_was_answered_before_a_restart_is_not_answered_again() -> Result<()
         store.heard_call_line(&call.id, line).await?;
     }
     let answer = store
-        .request_speech(&call.id, "builder-mac", "It is.")
+        .request_speech(&call.id, "builder-mac", "It is.", None)
         .await?;
     let report = SpeechReport {
         state: SpeechState::Finished,
@@ -326,7 +341,7 @@ async fn what_was_answered_before_a_restart_is_not_answered_again() -> Result<()
         "it answered a question from before the restart again"
     );
     call.hear("q2", "Builder, and the tests?").await?;
-    spoken(&mut speech).await?;
+    spoken(&call, &mut speech).await?;
     let turns = std::fs::read_to_string(dir.join("turns.jsonl"))?;
     assert_eq!(turns.lines().count(), 1, "{turns}");
 
@@ -384,7 +399,7 @@ async fn an_agent_invited_again_answers_until_the_cap_is_lowered() -> Result<()>
     })
     .await??;
     call.hear("u2", "Builder, are you back?").await?;
-    spoken(&mut speech).await?;
+    spoken(&call, &mut speech).await?;
 
     // One run today, and a cap of one set after the agent joined.
     store
@@ -543,6 +558,26 @@ async fn only_an_invited_agents_own_token_speaks_for_it() -> Result<()> {
         status == StatusCode::UNAUTHORIZED || status == StatusCode::FORBIDDEN,
         "{status}"
     );
+    // Nor does the agent's own token until a person calls on it.
+    assert_eq!(say(&call.agent).await?.0, StatusCode::CONFLICT);
+    let call_on = format!("/api/calls/{}/agents/builder-mac/call-on", call.id);
+    for token in [&call.agent, &session] {
+        let (status, _) = send(&call.server, Method::POST, &call_on, token, json!({})).await?;
+        assert!(
+            status == StatusCode::UNAUTHORIZED || status == StatusCode::FORBIDDEN,
+            "{status}"
+        );
+    }
+    let (status, body) = send(
+        &call.server,
+        Method::POST,
+        &call_on,
+        &call.person,
+        json!({}),
+    )
+    .await?;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["hands"][0]["state"], "called");
     let (status, body) = say(&call.agent).await?;
     assert_eq!(status, StatusCode::ACCEPTED, "{body}");
     assert_eq!(body["agent_id"], "builder-mac");
@@ -790,7 +825,7 @@ done
             .await
     });
     call.hear("u1", "Builder, check the idle drop.").await?;
-    let (_, first_spoken) = spoken(&mut speech).await?;
+    let (_, first_spoken) = spoken(&call, &mut speech).await?;
     assert!(
         !first_spoken.contains("3517a00") && !first_spoken.contains("fn x()"),
         "{first_spoken}"
@@ -818,7 +853,7 @@ done
     let fb = json!({ "version": 1, "feedback": "Include the 30s timeout" });
     let (status, res) = send(&call.server, Method::POST, &fb_path, &call.person, fb).await?;
     ensure!(status == StatusCode::OK, "{status}: {res}");
-    let (_, revised_spoken) = spoken(&mut speech).await?;
+    let (_, revised_spoken) = spoken(&call, &mut speech).await?;
     assert!(
         revised_spoken.contains("Updated the proposal"),
         "{revised_spoken}"
@@ -893,7 +928,7 @@ async fn an_interrupted_reply_marks_cut_off_and_limits_show_on_the_call() -> Res
     wait_for_agent_state(&call, "paused").await?;
     call.pause(false).await?;
     call.hear("u3", "Builder, go on.").await?;
-    spoken(&mut speech).await?;
+    spoken(&call, &mut speech).await?;
     let turns = std::fs::read_to_string(dir.join("turns.jsonl"))?;
     let second_val: Value =
         serde_json::from_str(turns.lines().nth(1).context("missing second turn")?)?;
@@ -937,6 +972,156 @@ async fn an_interrupted_reply_marks_cut_off_and_limits_show_on_the_call() -> Res
     Ok(())
 }
 
+/// The first hand on the call's floor, once `wanted` accepts it.
+async fn wait_for_hand(call: &Call, wanted: impl Fn(&Value) -> bool) -> Result<Value> {
+    let path = format!("/api/calls/{}", call.id);
+    timeout(WAIT, async {
+        loop {
+            let (_, body) = send(&call.server, Method::GET, &path, &call.person, json!({})).await?;
+            if wanted(&body["hands"][0]) {
+                return anyhow::Ok(body["hands"][0].clone());
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    })
+    .await?
+}
+
+#[tokio::test]
+async fn a_draft_the_router_asked_for_is_heard_only_when_called_on() -> Result<()> {
+    const SCRIPT: &str = r#"#!/bin/sh
+printf '%s\n' '{"type":"system","subtype":"init","tools":["Read","Grep","Glob"]}'
+while IFS= read -r line; do
+  printf '%s\n' "$line" >> turns.jsonl
+  printf '%s\n' '{"type":"result","is_error":false,"result":"PREVIEW: About the nightly release\nThe mac runner is out of disk."}'
+done
+"#;
+    let call = call_with_an_agent().await?;
+    let dir = std::env::temp_dir().join(format!("bridge-call-draft-{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir_all(&dir)?;
+    let store = &call.server.store;
+    let _worker = store.connect_voice_worker();
+    store.set_voice_router(Some("acme".to_string()));
+    let mut speech = store.subscribe_speech();
+    let runner = call.dispatcher_with(&dir, "claude", SCRIPT)?;
+    let (stop, stopped) = watch::channel(false);
+    let running = tokio::spawn(async move {
+        runner
+            .run_until_shutdown(RunOptions::default(), stopped)
+            .await
+    });
+
+    let line = "We need to work out why the nightly release keeps failing on us.";
+    call.hear("u1", line).await?;
+    // The hub asks only once people have paused, which the tick notices.
+    let ask = timeout(WAIT, async {
+        loop {
+            store.tick_voice_floors().await?;
+            if let Ok(command) = speech.try_recv() {
+                return anyhow::Ok(command);
+            }
+            tokio::time::sleep(Duration::from_millis(200)).await;
+        }
+    })
+    .await??;
+    let SpeechCommand::Route(ask) = ask else {
+        anyhow::bail!("expected a router question, got {ask:?}");
+    };
+    assert!(!dir.join("turns.jsonl").exists(), "no turn before the pick");
+
+    let path = format!("/api/voice/worker/calls/{}/routes/{}", call.id, ask.route_id);
+    let answer = json!({
+        "wake": ["builder-mac"],
+        "usage": { "input_tokens": 40, "output_tokens": 5 },
+    });
+    let (status, body) = send(&call.server, Method::POST, &path, &call.worker, answer).await?;
+    ensure!(status == StatusCode::NO_CONTENT, "{status}: {body}");
+
+    let hand = wait_for_hand(&call, |hand| hand["state"] == "raised").await?;
+    assert_eq!(hand["preview"], "About the nightly release");
+    assert_eq!(hand["ready"], true);
+    assert!(speech.try_recv().is_err(), "it spoke without being called on");
+
+    let call_on = format!("/api/calls/{}/agents/builder-mac/call-on", call.id);
+    let (status, body) = send(
+        &call.server,
+        Method::POST,
+        &call_on,
+        &call.person,
+        json!({}),
+    )
+    .await?;
+    ensure!(status == StatusCode::OK, "{status}: {body}");
+    assert_eq!(body["usage"]["router_input_tokens"], 40);
+    assert_eq!(
+        spoken(&call, &mut speech).await?,
+        (
+            "builder-mac".to_string(),
+            "The mac runner is out of disk.".to_string()
+        )
+    );
+    let turns = std::fs::read_to_string(dir.join("turns.jsonl"))?;
+    assert_eq!(turns.lines().count(), 1, "the draft is what it says");
+
+    stop.send(true)?;
+    timeout(WAIT, running).await???;
+    std::fs::remove_dir_all(&dir)?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn dismissing_a_hand_stops_the_agent_writing_its_reply() -> Result<()> {
+    const SCRIPT: &str = r#"#!/bin/sh
+printf '%s\n' '{"type":"system","subtype":"init","tools":["Read","Grep","Glob"]}'
+while IFS= read -r line; do
+  case "$line" in
+    *'"subtype":"interrupt"'*)
+      echo yes > interrupted
+      printf '%s\n' '{"type":"result","subtype":"error_during_execution","is_error":true,"result":"aborted"}' ;;
+    *) printf '%s\n' "$line" >> turns.jsonl ;;
+  esac
+done
+"#;
+    let call = call_with_an_agent().await?;
+    let dir = std::env::temp_dir().join(format!("bridge-call-dismiss-{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir_all(&dir)?;
+    let mut speech = call.server.store.subscribe_speech();
+    let runner = call.dispatcher_with(&dir, "claude", SCRIPT)?;
+    let (stop, stopped) = watch::channel(false);
+    let running = tokio::spawn(async move {
+        runner
+            .run_until_shutdown(RunOptions::default(), stopped)
+            .await
+    });
+
+    call.hear("u1", "Builder, is the build green?").await?;
+    timeout(WAIT, async {
+        while !dir.join("turns.jsonl").exists() {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    })
+    .await?;
+    let dismiss = format!("/api/calls/{}/agents/builder-mac/dismiss", call.id);
+    let (status, body) = send(
+        &call.server,
+        Method::POST,
+        &dismiss,
+        &call.person,
+        json!({}),
+    )
+    .await?;
+    ensure!(status == StatusCode::OK, "{status}: {body}");
+    assert!(body["hands"].is_null(), "{body}");
+    wait_for_replies_used(&call, 1).await?;
+    assert!(dir.join("interrupted").exists());
+    assert!(speech.try_recv().is_err(), "a dismissed reply was spoken");
+
+    stop.send(true)?;
+    timeout(WAIT, running).await???;
+    std::fs::remove_dir_all(&dir)?;
+    Ok(())
+}
+
 #[tokio::test]
 async fn an_invited_agy_agent_runs_an_isolated_acp_session() -> Result<()> {
     const FAKE_AGY: &str = r#"#!/bin/sh
@@ -969,7 +1154,7 @@ done
 
     call.hear("u1", "Builder, are you connected?").await?;
     assert_eq!(
-        spoken(&mut speech).await?,
+        spoken(&call, &mut speech).await?,
         (
             "builder-mac".to_string(),
             "Antigravity is ready.".to_string()
@@ -1009,7 +1194,7 @@ done
             .await
     });
     call.hear("u1", "Builder, propose a retry fix.").await?;
-    spoken(&mut speech).await?;
+    spoken(&call, &mut speech).await?;
     let proposals_path = format!("/api/calls/{}/proposals", call.id);
     let (_, proposals) = send(
         &call.server,
@@ -1070,7 +1255,7 @@ async fn the_last_reply_in_the_budget_is_spoken_and_survives_restart() -> Result
 
     call.hear("u1", "Builder, give me one reply.").await?;
     assert_eq!(
-        spoken(&mut speech).await?,
+        spoken(&call, &mut speech).await?,
         ("builder-mac".to_string(), "The build is green.".to_string())
     );
     wait_for_agent_state(&call, "turn_budget").await?;

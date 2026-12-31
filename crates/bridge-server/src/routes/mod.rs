@@ -13,6 +13,7 @@ pub(crate) mod dispatch_config;
 pub(crate) mod events;
 mod files;
 mod findings;
+mod floor;
 mod goals;
 mod handoff;
 mod item_diff;
@@ -76,6 +77,7 @@ pub fn api_router() -> Router<AppState> {
         .merge(milestones::routes())
         .merge(stalled::routes())
         .merge(calls::routes())
+        .merge(floor::routes())
         .merge(proposals::routes())
         .merge(members::routes())
         .merge(me::routes())

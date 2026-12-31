@@ -26,6 +26,7 @@ from bridge_voice_worker.protocol import (  # noqa: E402
     SpeechReportPayload,
     TranscriptDelta,
     TranscriptPayload,
+    UsagePayload,
     VendorStatusPayload,
     is_ticket_valid,
     parse_call,
@@ -38,6 +39,35 @@ from bridge_voice_worker.runtime import VoiceWorkerConfig, VoiceWorkerRuntime  #
 from bridge_voice_worker.vendors import FakeSttProvider, FakeTtsProvider, TtsChunk  # noqa: E402
 
 WORKER_SECRET = "worker-test-secret-0123456789abcdef"
+
+
+def _first_final_stt(text: str) -> Any:
+    """STT test double that emits one final delta on the first frame, then consumes silently."""
+
+    class _FirstFinalStt:
+        def __init__(self) -> None:
+            self._emitted = False
+
+        async def transcribe(
+            self,
+            call_id: str,
+            speaker_id: str,
+            speaker_kind: str,
+            audio_frames: AsyncIterator[bytes],
+        ) -> AsyncIterator[TranscriptDelta]:
+            async for _ in audio_frames:
+                if not self._emitted:
+                    self._emitted = True
+                    yield TranscriptDelta(
+                        call_id=call_id,
+                        speaker_id=speaker_id,
+                        speaker_kind="human" if speaker_kind == "human" else "agent",
+                        text=text,
+                        is_final=True,
+                        seq=1,
+                    )
+
+    return _FirstFinalStt()
 
 
 def _make_call_dict(
@@ -96,6 +126,7 @@ class _InProcessHub:
         self.transcripts: list[tuple[str, dict[str, Any]]] = []
         self.speech_reports: list[tuple[str, str, dict[str, Any]]] = []
         self.status_reports: list[tuple[str, dict[str, Any]]] = []
+        self.usage_reports: list[tuple[str, dict[str, Any]]] = []
         self.sse_connections = 0
         self.status_code_override: dict[str, int] = {}
         self._snapshot_calls: list[dict[str, Any]] = []
@@ -167,6 +198,12 @@ class _InProcessHub:
         if override is not None:
             raise HubHttpError(override)
         self.status_reports.append((call_id, payload.to_dict()))
+
+    async def post_usage(self, call_id: str, payload: UsagePayload) -> None:
+        override = self.status_code_override.get("usage")
+        if override is not None:
+            raise HubHttpError(override)
+        self.usage_reports.append((call_id, payload.to_dict()))
 
 
 class _FakeAgentPublisher:
@@ -427,8 +464,12 @@ class Voice1bUnitTests(unittest.TestCase):
                 parse_call(_make_call_dict("c1")),
                 HubTicket("wss://lk.local", "worker", "jwt", "2099-01-01T00:00:00Z"),
             )
+            subscribed_rates: list[int | None] = []
             await room.start(
-                on_human_track=lambda track: subscribed.append(track.identity),
+                on_human_track=lambda track: (
+                    subscribed.append(track.identity),
+                    subscribed_rates.append(track.sample_rate_hz),
+                ),
                 on_human_left=lambda _h: None,
             )
             handler = room._room.handlers["track_subscribed"]  # type: ignore[attr-defined]
@@ -436,6 +477,7 @@ class Voice1bUnitTests(unittest.TestCase):
             handler(FakeTrack(), None, FakeParticipant("worker", {"bridge_kind": "human"}))
             handler(FakeTrack(), None, FakeParticipant("user:zane"))
             await room.close()
+            self.assertEqual(subscribed_rates, [16_000])
 
         asyncio.run(_run())
         self.assertEqual(subscribed, ["user:zane"])
@@ -480,6 +522,7 @@ class Voice1bUnitTests(unittest.TestCase):
             FakeResp(401, b'{"error":"unauthorized"}'),
             FakeResp(200, b'{"url":"wss://lk.local:7880","identity":"worker","token":"jwt","expires_at":"2099-01-01T00:00:00Z"}'),
             FakeResp(200, b'event: snapshot\ndata: {"calls":[]}\n\n'),
+            FakeResp(204, b""),
         ]
 
         def _fake_make_conn(base_url: str, timeout_secs: float):
@@ -503,12 +546,53 @@ class Voice1bUnitTests(unittest.TestCase):
             events = asyncio.run(_read_sse())
             self.assertEqual(events, [SseEvent(event="snapshot", data='{"calls":[]}')])
 
+            asyncio.run(
+                client.post_usage(
+                    "call 1",
+                    UsagePayload(kind="stt", audio_seconds=1.5, cost_usd=0.0),
+                )
+            )
+
         self.assertEqual(requests[0][0], "POST")
         self.assertEqual(requests[0][1], "/api/voice/worker/calls/call%201/token")
         self.assertEqual(requests[0][2]["Authorization"], f"Bearer {WORKER_SECRET}")
         self.assertEqual(requests[2][0], "GET")
         self.assertEqual(requests[2][1], "/api/voice/worker/events")
         self.assertEqual(requests[2][2]["Accept"], "text/event-stream")
+        self.assertEqual(requests[3][0], "POST")
+        self.assertEqual(requests[3][1], "/api/voice/worker/calls/call%201/usage")
+        self.assertEqual(requests[3][2]["Authorization"], f"Bearer {WORKER_SECRET}")
+        self.assertEqual(requests[3][2]["Content-Type"], "application/json")
+        self.assertEqual(
+            json.loads((requests[3][3] or b"{}").decode("utf-8")),
+            {
+                "kind": "stt",
+                "audio_seconds": 1.5,
+                "characters": 0,
+                "input_tokens": 0,
+                "output_tokens": 0,
+                "cost_usd": 0.0,
+            },
+        )
+        sanitized = UsagePayload(
+            kind="tts",
+            audio_seconds=float("nan"),
+            characters=-10,
+            input_tokens=-1,
+            output_tokens=-2,
+            cost_usd=float("inf"),
+        ).to_dict()
+        self.assertEqual(
+            sanitized,
+            {
+                "kind": "tts",
+                "audio_seconds": 0.0,
+                "characters": 0,
+                "input_tokens": 0,
+                "output_tokens": 0,
+                "cost_usd": 0.0,
+            },
+        )
 
     def test_livekit_room_auto_subscribe_false_and_duplicate_identity_ignored(self) -> None:
         connect_options: list[object] = []
@@ -1641,6 +1725,677 @@ class Voice1bRuntimeTests(unittest.TestCase):
         chars = [b["played_chars"] for _, sid, b in hub.speech_reports if sid == "st-1"][-1]
         self.assertEqual(line[:chars], "The dispatcher")
 
+    def test_usage_reports_stt_and_tts_without_double_counting_or_cross_call_leak(self) -> None:
+        hub = _InProcessHub()
+        hub.set_snapshot(
+            [
+                _make_call_dict("call-a", humans=("zane",), agents=("neon-mac",)),
+                _make_call_dict("call-b", humans=("kim",), agents=("opus-mac",)),
+            ]
+        )
+        rooms = _FakeRoomFactory()
+        stt = FakeSttProvider(["Checking the usage report."])
+        tts = FakeTtsProvider(ms_per_word=50.0)
+
+        async def _run() -> None:
+            runtime = VoiceWorkerRuntime(self._config(), hub, rooms, stt, tts)  # type: ignore[arg-type]
+            stop = asyncio.Event()
+            task = asyncio.create_task(runtime.run(stop))
+            try:
+                await _wait_until(lambda: {"call-a", "call-b"} <= set(rooms.rooms))
+                room_a = rooms.rooms["call-a"]
+                room_b = rooms.rooms["call-b"]
+
+                async def _ignored() -> AsyncIterator[bytes]:
+                    yield b"\x00" * 640
+
+                async def _split_frames() -> AsyncIterator[bytes]:
+                    # Odd-byte split frames totaling 1000 bytes = 500 samples @ 16 kHz = 0.03125 s.
+                    yield b"\x00" * 321
+                    yield b"\x00" * 679
+
+                async def _frames_b() -> AsyncIterator[bytes]:
+                    # 640 bytes = 320 samples @ 16 kHz = 0.02 s.
+                    yield b"\x00" * 640
+
+                room_a.inject_track("agent:neon-mac", "neon-mac", _ignored())
+                room_a.inject_track("worker", "worker", _ignored())
+                room_a.inject_track("user:zane", "zane", _split_frames())
+                room_b.inject_track("user:kim", "kim", _frames_b())
+
+                hub.push_event(
+                    "speak",
+                    {"speech_id": "sa", "call_id": "call-a", "agent_id": "neon-mac", "text": "alpha beta gamma"},
+                )
+                hub.push_event(
+                    "speak",
+                    {"speech_id": "sb", "call_id": "call-b", "agent_id": "opus-mac", "text": "one two"},
+                )
+
+                await _wait_until(
+                    lambda: (
+                        sum(1 for c, u in hub.usage_reports if c == "call-a" and u["kind"] == "stt") >= 1
+                        and sum(1 for c, u in hub.usage_reports if c == "call-b" and u["kind"] == "stt") >= 1
+                        and sum(1 for c, u in hub.usage_reports if c == "call-a" and u["kind"] == "tts") >= 1
+                        and sum(1 for c, u in hub.usage_reports if c == "call-b" and u["kind"] == "tts") >= 1
+                    )
+                )
+            finally:
+                stop.set()
+                await task
+
+        asyncio.run(_run())
+        stt_a = sum(u["audio_seconds"] for c, u in hub.usage_reports if c == "call-a" and u["kind"] == "stt")
+        stt_b = sum(u["audio_seconds"] for c, u in hub.usage_reports if c == "call-b" and u["kind"] == "stt")
+        tts_a = sum(u["characters"] for c, u in hub.usage_reports if c == "call-a" and u["kind"] == "tts")
+        tts_b = sum(u["characters"] for c, u in hub.usage_reports if c == "call-b" and u["kind"] == "tts")
+        self.assertAlmostEqual(stt_a, 500 / 16_000, places=6)
+        self.assertAlmostEqual(stt_b, 320 / 16_000, places=6)
+        self.assertEqual(tts_a, len("alpha beta gamma"))
+        self.assertEqual(tts_b, len("one two"))
+        self.assertTrue(all(u["cost_usd"] == 0.0 for _, u in hub.usage_reports))
+
+    def test_usage_reports_interrupted_failed_fallback_and_late_after_call_end(self) -> None:
+        hub = _InProcessHub()
+        hub.set_snapshot([_make_call_dict("call-1")])
+        play_gate = asyncio.Event()
+        second_entered = asyncio.Event()
+        gate_active = False
+        played_count = 0
+
+        class GatedPub(_FakeAgentPublisher):
+            async def play_chunk(self, chunk: TtsChunk, cancel_event: asyncio.Event) -> int:
+                nonlocal played_count
+                if not gate_active:
+                    return chunk.pcm_samples
+                played_count += 1
+                if played_count == 1:
+                    return chunk.pcm_samples
+                second_entered.set()
+                return await super().play_chunk(chunk, cancel_event)
+
+        rooms = _FakeRoomFactory(lambda aid: GatedPub(aid, play_gate=play_gate))
+        tts = FakeTtsProvider(ms_per_word=50.0)
+        now = [0.0]
+
+        async def _run() -> None:
+            runtime = VoiceWorkerRuntime(
+                self._config(usage_flush_interval_secs=100.0),
+                hub,
+                rooms,
+                FakeSttProvider(),
+                tts,
+                clock_ms=lambda: now[0],
+            )  # type: ignore[arg-type]
+            stop = asyncio.Event()
+            task = asyncio.create_task(runtime.run(stop))
+            try:
+                await _wait_until(lambda: "call-1" in rooms.rooms)
+                # 1. Fail-before-first-chunk TTS reports zero usage.
+                runtime._tts = _RecordingTts(fail_once=True)  # type: ignore[assignment]
+                hub.push_event(
+                    "speak",
+                    {"speech_id": "s-fail", "call_id": "call-1", "agent_id": "neon-mac", "text": "never synthesized"},
+                )
+                await _wait_until(
+                    lambda: any(sid == "s-fail" and b["state"] == "failed" for _, sid, b in hub.speech_reports)
+                )
+                await asyncio.sleep(0.03)
+                self.assertEqual([u for _, u in hub.usage_reports if u["kind"] == "tts"], [])
+
+                # 2. Provider without per-chunk chars falls back to len(text) once chunks are yielded.
+                runtime._tts = _RecordingTts()  # type: ignore[assignment]
+                hub.push_event(
+                    "speak",
+                    {"speech_id": "s-fb", "call_id": "call-1", "agent_id": "opus-mac", "text": "fallback reply"},
+                )
+                await _wait_until(
+                    lambda: sum(u["characters"] for _, u in hub.usage_reports if u["kind"] == "tts")
+                    == len("fallback reply")
+                )
+
+                # 3. Active FakeTtsProvider speech + active human track both flush late after call ends.
+                runtime._tts = tts
+                nonlocal gate_active, played_count
+                gate_active = True
+                played_count = 0
+                frames_q: asyncio.Queue[bytes | None] = asyncio.Queue()
+
+                async def _open_track() -> AsyncIterator[bytes]:
+                    while True:
+                        item = await frames_q.get()
+                        if item is None:
+                            return
+                        yield item
+
+                frame_consumed = asyncio.Event()
+
+                class QuietStt:
+                    async def transcribe(self, call_id, speaker_id, speaker_kind, audio_frames):
+                        del call_id, speaker_id, speaker_kind
+                        async for _ in audio_frames:
+                            frame_consumed.set()
+                        if False:
+                            yield  # pragma: no cover
+
+                runtime._stt = QuietStt()  # type: ignore[assignment]
+                rooms.rooms["call-1"].inject_track("user:zane", "zane", _open_track())
+                await frames_q.put(b"\x00" * 3200)  # 1600 samples @ 16 kHz = 0.1 s (no final emitted)
+                await asyncio.wait_for(frame_consumed.wait(), timeout=2.0)
+
+                hub.push_event(
+                    "speak",
+                    {"speech_id": "s-late", "call_id": "call-1", "agent_id": "neon-mac", "text": "one two three four"},
+                )
+                await asyncio.wait_for(second_entered.wait(), timeout=2.0)
+                self.assertEqual([u for _, u in hub.usage_reports if u["kind"] == "stt"], [])
+
+                # End the call mid-utterance and mid-speech; late reports drain asynchronously.
+                hub.push_event(
+                    "call_updated",
+                    {"call": _make_call_dict("call-1", ended_at="2026-12-30T06:05:00Z")},
+                )
+                await _wait_until(
+                    lambda: (
+                        not runtime.active_call_ids
+                        and sum(u["audio_seconds"] for _, u in hub.usage_reports if u["kind"] == "stt") > 0
+                        and sum(u["characters"] for _, u in hub.usage_reports if u["kind"] == "tts")
+                        == len("fallback reply") + len("one two")
+                    )
+                )
+                stt_secs = sum(u["audio_seconds"] for _, u in hub.usage_reports if u["kind"] == "stt")
+                tts_total = sum(u["characters"] for _, u in hub.usage_reports if u["kind"] == "tts")
+                self.assertAlmostEqual(stt_secs, 0.1, places=6)
+                self.assertEqual(tts_total, len("fallback reply") + len("one two"))
+            finally:
+                stop.set()
+                await task
+
+        asyncio.run(_run())
+
+    def test_usage_flushes_periodically_and_holds_sub_half_ms_remainder(self) -> None:
+        hub = _InProcessHub()
+        hub.set_snapshot([_make_call_dict("call-1")])
+        rooms = _FakeRoomFactory()
+        now = [0.0]
+
+        class QuietStt:
+            async def transcribe(self, call_id, speaker_id, speaker_kind, audio_frames):
+                del call_id, speaker_id, speaker_kind
+                async for _ in audio_frames:
+                    pass
+                if False:
+                    yield  # pragma: no cover
+
+        async def _run() -> None:
+            runtime = VoiceWorkerRuntime(
+                self._config(usage_flush_interval_secs=1.0),
+                hub,
+                rooms,
+                QuietStt(),  # type: ignore[arg-type]
+                FakeTtsProvider(),
+                clock_ms=lambda: now[0],
+            )
+            stop = asyncio.Event()
+            task = asyncio.create_task(runtime.run(stop))
+            try:
+                await _wait_until(lambda: "call-1" in rooms.rooms)
+                frames_q: asyncio.Queue[bytes | None] = asyncio.Queue()
+
+                async def _stream() -> AsyncIterator[bytes]:
+                    while True:
+                        item = await frames_q.get()
+                        if item is None:
+                            return
+                        yield item
+
+                rooms.rooms["call-1"].inject_track("user:zane", "zane", _stream())
+                now[0] = 2_000.0
+                # 1 sample at 16 kHz = 0.0625 ms (< 0.5 ms) must stay buffered, not post 0 ms.
+                await frames_q.put(b"\x00" * 2)
+                await asyncio.sleep(0.05)
+                self.assertEqual(hub.usage_reports, [])
+
+                # 15 more samples = 16 total = 1.0 ms -> flushes cleanly.
+                await frames_q.put(b"\x00" * 30)
+                await _wait_until(lambda: len(hub.usage_reports) == 1)
+                self.assertAlmostEqual(hub.usage_reports[0][1]["audio_seconds"], 0.001, places=6)
+                await frames_q.put(None)
+            finally:
+                stop.set()
+                await task
+
+        asyncio.run(_run())
+
+    def test_shutdown_drains_scheduled_close_usage_without_cancelling(self) -> None:
+        started = asyncio.Event()
+        delivered = 0
+
+        class SlowUsageHub(_InProcessHub):
+            async def post_usage(self, call_id: str, payload: UsagePayload) -> None:
+                nonlocal delivered
+                started.set()
+                await asyncio.sleep(0.2)
+                delivered += 1
+                self.usage_reports.append((call_id, payload.to_dict()))
+
+        hub = SlowUsageHub()
+        hub.set_snapshot([_make_call_dict("call-1")])
+        rooms = _FakeRoomFactory()
+        frame_consumed = asyncio.Event()
+
+        class QuietStt:
+            async def transcribe(self, call_id, speaker_id, speaker_kind, audio_frames):
+                del call_id, speaker_id, speaker_kind
+                async for _ in audio_frames:
+                    frame_consumed.set()
+                if False:
+                    yield  # pragma: no cover
+
+        async def _run() -> None:
+            runtime = VoiceWorkerRuntime(
+                self._config(usage_flush_interval_secs=100.0, shutdown_usage_drain_secs=2.0),
+                hub,
+                rooms,
+                QuietStt(),  # type: ignore[arg-type]
+                FakeTtsProvider(),
+            )
+            stop = asyncio.Event()
+            task = asyncio.create_task(runtime.run(stop))
+            try:
+                await _wait_until(lambda: "call-1" in rooms.rooms)
+                frames_q: asyncio.Queue[bytes | None] = asyncio.Queue()
+
+                async def _stream() -> AsyncIterator[bytes]:
+                    while True:
+                        item = await frames_q.get()
+                        if item is None:
+                            return
+                        yield item
+
+                rooms.rooms["call-1"].inject_track("user:zane", "zane", _stream())
+                await frames_q.put(b"\x00" * 3200)  # 0.1 s @ 16 kHz
+                await asyncio.wait_for(frame_consumed.wait(), timeout=2.0)
+
+                # Trigger a scheduled close (same path as 409 / expired ticket) and shut down mid-POST.
+                runtime._schedule_close_call("call-1")
+                await asyncio.wait_for(started.wait(), timeout=2.0)
+                stop.set()
+                await task
+            finally:
+                stop.set()
+
+        asyncio.run(_run())
+        self.assertEqual(delivered, 1)
+        self.assertAlmostEqual(hub.usage_reports[0][1]["audio_seconds"], 0.1, places=6)
+
+    def test_ending_one_call_with_slow_usage_does_not_delay_other_call(self) -> None:
+        call1_usage_started = asyncio.Event()
+        call1_usage_release = asyncio.Event()
+
+        class SlowCall1UsageHub(_InProcessHub):
+            async def post_usage(self, call_id: str, payload: UsagePayload) -> None:
+                if call_id == "call-1":
+                    call1_usage_started.set()
+                    await call1_usage_release.wait()
+                self.usage_reports.append((call_id, payload.to_dict()))
+
+        hub = SlowCall1UsageHub()
+        hub.set_snapshot(
+            [
+                _make_call_dict("call-1", humans=("zane",), agents=("neon-mac",)),
+                _make_call_dict("call-2", humans=("kim",), agents=("opus-mac",)),
+            ]
+        )
+        rooms = _FakeRoomFactory()
+        frame_consumed = asyncio.Event()
+
+        class QuietStt:
+            async def transcribe(self, call_id, speaker_id, speaker_kind, audio_frames):
+                del call_id, speaker_id, speaker_kind
+                async for _ in audio_frames:
+                    frame_consumed.set()
+                if False:
+                    yield  # pragma: no cover
+
+        async def _run() -> None:
+            runtime = VoiceWorkerRuntime(
+                self._config(usage_flush_interval_secs=100.0),
+                hub,
+                rooms,
+                QuietStt(),  # type: ignore[arg-type]
+                FakeTtsProvider(ms_per_word=50.0),
+            )
+            stop = asyncio.Event()
+            task = asyncio.create_task(runtime.run(stop))
+            try:
+                await _wait_until(lambda: {"call-1", "call-2"} <= set(rooms.rooms))
+                frames_q: asyncio.Queue[bytes | None] = asyncio.Queue()
+
+                async def _stream() -> AsyncIterator[bytes]:
+                    while True:
+                        item = await frames_q.get()
+                        if item is None:
+                            return
+                        yield item
+
+                rooms.rooms["call-1"].inject_track("user:zane", "zane", _stream())
+                await frames_q.put(b"\x00" * 3200)
+                await asyncio.wait_for(frame_consumed.wait(), timeout=2.0)
+
+                hub.push_event(
+                    "call_updated",
+                    {"call": _make_call_dict("call-1", ended_at="2026-12-30T06:05:00Z")},
+                )
+                await asyncio.wait_for(call1_usage_started.wait(), timeout=2.0)
+                # Even while call-1's usage POST is blocked, call-2 must process speak immediately.
+                hub.push_event(
+                    "speak",
+                    {"speech_id": "s2", "call_id": "call-2", "agent_id": "opus-mac", "text": "fast path"},
+                )
+                await _wait_until(
+                    lambda: any(sid == "s2" and b["state"] == "finished" for _, sid, b in hub.speech_reports),
+                    timeout=0.5,
+                )
+                call1_usage_release.set()
+                await _wait_until(
+                    lambda: any(c == "call-1" and u["kind"] == "stt" for c, u in hub.usage_reports)
+                )
+            finally:
+                call1_usage_release.set()
+                stop.set()
+                await task
+
+        asyncio.run(_run())
+
+    def test_track_sample_rate_overrides_stt_config_rate(self) -> None:
+        hub = _InProcessHub()
+        hub.set_snapshot([_make_call_dict("call-1")])
+        rooms = _FakeRoomFactory()
+
+        class Config48kStt:
+            class _Cfg:
+                sample_rate_hz = 48_000
+
+            config = _Cfg()
+
+            async def transcribe(self, call_id, speaker_id, speaker_kind, audio_frames):
+                del call_id, speaker_id, speaker_kind
+                async for _ in audio_frames:
+                    pass
+                if False:
+                    yield  # pragma: no cover
+
+        async def _run() -> None:
+            runtime = VoiceWorkerRuntime(
+                self._config(usage_flush_interval_secs=100.0),
+                hub,
+                rooms,
+                Config48kStt(),  # type: ignore[arg-type]
+                FakeTtsProvider(),
+            )
+            stop = asyncio.Event()
+            task = asyncio.create_task(runtime.run(stop))
+            try:
+                await _wait_until(lambda: "call-1" in rooms.rooms)
+                room = rooms.rooms["call-1"]
+
+                async def _frames() -> AsyncIterator[bytes]:
+                    # 3200 bytes = 1600 samples -> 0.1 s at 16 kHz (not 0.0333 s at 48 kHz).
+                    yield b"\x00" * 3200
+
+                assert room._on_human_track is not None
+                room._on_human_track(
+                    HumanAudioTrack(
+                        identity="user:zane",
+                        handle="zane",
+                        frames=_frames(),
+                        sample_rate_hz=16_000,
+                    )
+                )
+                await _wait_until(lambda: len(hub.usage_reports) == 1)
+            finally:
+                stop.set()
+                await task
+
+        asyncio.run(_run())
+        self.assertAlmostEqual(hub.usage_reports[0][1]["audio_seconds"], 0.1, places=6)
+
+    def test_usage_404_ignored_and_409_closes_call_cleanly(self) -> None:
+        hub_404 = _InProcessHub()
+        hub_404.set_snapshot([_make_call_dict("call-404")])
+        hub_404.status_code_override["usage"] = 404
+        rooms_404 = _FakeRoomFactory()
+
+        async def _run_404() -> None:
+            runtime = VoiceWorkerRuntime(
+                self._config(), hub_404, rooms_404, FakeSttProvider(), FakeTtsProvider()
+            )  # type: ignore[arg-type]
+            stop = asyncio.Event()
+            task = asyncio.create_task(runtime.run(stop))
+            try:
+                await _wait_until(lambda: "call-404" in rooms_404.rooms)
+                hub_404.push_event(
+                    "speak",
+                    {"speech_id": "s1", "call_id": "call-404", "agent_id": "neon-mac", "text": "hello"},
+                )
+                await _wait_until(
+                    lambda: any(sid == "s1" and b["state"] == "finished" for _, sid, b in hub_404.speech_reports)
+                )
+                await asyncio.sleep(0.05)
+                self.assertIn("call-404", runtime.active_call_ids)
+            finally:
+                stop.set()
+                await task
+
+        asyncio.run(_run_404())
+
+        hub_409 = _InProcessHub()
+        hub_409.set_snapshot([_make_call_dict("call-409")])
+        hub_409.status_code_override["usage"] = 409
+        rooms_409 = _FakeRoomFactory()
+
+        async def _run_409() -> None:
+            runtime = VoiceWorkerRuntime(
+                self._config(), hub_409, rooms_409, FakeSttProvider(), FakeTtsProvider()
+            )  # type: ignore[arg-type]
+            stop = asyncio.Event()
+            task = asyncio.create_task(runtime.run(stop))
+            try:
+                await _wait_until(lambda: "call-409" in rooms_409.rooms)
+                hub_409.push_event(
+                    "speak",
+                    {"speech_id": "s2", "call_id": "call-409", "agent_id": "neon-mac", "text": "hello"},
+                )
+                await _wait_until(lambda: not runtime.active_call_ids and rooms_409.rooms["call-409"].closed)
+            finally:
+                stop.set()
+                await task
+
+        asyncio.run(_run_409())
+
+    def test_runtime_posts_usage_through_hub_client_to_stand_in_hub(self) -> None:
+        from unittest.mock import patch
+
+        lock = threading.Lock()
+        received: list[tuple[str, str, dict[str, Any]]] = []
+        usage_totals = {"stt_audio_ms": 0, "tts_characters": 0, "cost_usd": 0.0}
+        sse_push: list[Callable[[bytes], None]] = []
+
+        class _MemResp:
+            def __init__(self, status: int, body: bytes, stream_chunks: list[bytes] | None = None) -> None:
+                self.status = status
+                self._body = body
+                self._chunks = list(stream_chunks) if stream_chunks is not None else []
+                self._cond: threading.Condition | None = None
+                self._closed = False
+
+            def attach_stream(self, cond: threading.Condition, chunks: list[bytes]) -> None:
+                self._cond = cond
+                self._chunks = chunks
+
+            def read(self) -> bytes:
+                return self._body
+
+            def readline(self) -> bytes:
+                assert self._cond is not None
+                with self._cond:
+                    while not self._chunks and not self._closed:
+                        self._cond.wait(timeout=0.05)
+                    if not self._chunks:
+                        return b""
+                    return self._chunks.pop(0)
+
+            def close_stream(self) -> None:
+                if self._cond is not None:
+                    with self._cond:
+                        self._closed = True
+                        self._cond.notify_all()
+
+        class _MemConn:
+            def __init__(self) -> None:
+                self.sock = None
+                self._resp: _MemResp | None = None
+
+            def request(
+                self,
+                method: str,
+                path: str,
+                body: bytes | None = None,
+                headers: dict[str, str] | None = None,
+            ) -> None:
+                hdrs = headers or {}
+                if not verify_worker_token(WORKER_SECRET, hdrs.get("Authorization")):
+                    self._resp = _MemResp(401, b'{"error":"unauthorized"}')
+                    return
+                if method == "GET" and path == "/api/voice/worker/events":
+                    cond = threading.Condition()
+                    chunks = (
+                        "event: snapshot\ndata: "
+                        + json.dumps({"calls": [_make_call_dict("call-wire")]})
+                        + "\n\n"
+                    ).encode("utf-8").splitlines(keepends=True)
+                    resp = _MemResp(200, b"")
+                    resp.attach_stream(cond, chunks)
+                    self._resp = resp
+
+                    def _emit(chunk: bytes) -> None:
+                        with cond:
+                            chunks.extend(chunk.splitlines(keepends=True))
+                            cond.notify_all()
+
+                    sse_push.append(_emit)
+                    return
+                parsed = json.loads(body.decode("utf-8")) if body else {}
+                with lock:
+                    received.append((method, path, parsed))
+                if path.endswith("/token"):
+                    self._resp = _MemResp(
+                        200,
+                        json.dumps(
+                            {
+                                "url": "wss://lk.local:7880",
+                                "identity": parsed["identity"],
+                                "token": "jwt",
+                                "expires_at": "2099-01-01T00:00:00Z",
+                            }
+                        ).encode("utf-8"),
+                    )
+                    return
+                if path.endswith("/usage"):
+                    with lock:
+                        if parsed["kind"] == "stt":
+                            usage_totals["stt_audio_ms"] += round(parsed["audio_seconds"] * 1000.0)
+                        elif parsed["kind"] == "tts":
+                            usage_totals["tts_characters"] += parsed["characters"]
+                        usage_totals["cost_usd"] += parsed["cost_usd"]
+                    self._resp = _MemResp(204, b"")
+                    return
+                self._resp = _MemResp(204, b"")
+
+            def getresponse(self) -> _MemResp:
+                assert self._resp is not None
+                return self._resp
+
+            def close(self) -> None:
+                if self._resp is not None:
+                    self._resp.close_stream()
+
+        client = HubClient("http://stand-in-hub.local:4100", WORKER_SECRET)
+        rooms = _FakeRoomFactory()
+
+        async def _run() -> None:
+            with patch(
+                "bridge_voice_worker.hub_client._make_connection",
+                side_effect=lambda _u, _t: (_MemConn(), ""),
+            ):
+                runtime = VoiceWorkerRuntime(
+                    self._config(),
+                    client,
+                    rooms,
+                    _first_final_stt("Stand-in hub check."),
+                    FakeTtsProvider(ms_per_word=50.0),
+                )
+                stop = asyncio.Event()
+                task = asyncio.create_task(runtime.run(stop))
+                try:
+                    await _wait_until(lambda: "call-wire" in rooms.rooms and bool(sse_push))
+                    frames_q: asyncio.Queue[bytes | None] = asyncio.Queue()
+
+                    async def _stream() -> AsyncIterator[bytes]:
+                        while True:
+                            item = await frames_q.get()
+                            if item is None:
+                                return
+                            yield item
+
+                    rooms.rooms["call-wire"].inject_track("user:zane", "zane", _stream())
+                    # 1600 samples at 16 kHz = 100 ms.
+                    await frames_q.put(b"\x00" * 3200)
+                    await _wait_until(lambda: usage_totals["stt_audio_ms"] == 100)
+
+                    sse_push[0](
+                        (
+                            "event: speak\ndata: "
+                            + json.dumps(
+                                {
+                                    "speech_id": "sw-1",
+                                    "call_id": "call-wire",
+                                    "agent_id": "neon-mac",
+                                    "text": "Wire check ok.",
+                                }
+                            )
+                            + "\n\n"
+                        ).encode("utf-8")
+                    )
+                    await _wait_until(lambda: usage_totals["tts_characters"] == len("Wire check ok."))
+
+                    # Queue more audio (no final emitted) and end the call so the final STT report arrives late.
+                    await frames_q.put(b"\x00" * 1600)  # +50 ms
+                    await asyncio.sleep(0.05)
+                    self.assertEqual(usage_totals["stt_audio_ms"], 100)
+                    sse_push[0](
+                        (
+                            "event: call_updated\ndata: "
+                            + json.dumps({"call": _make_call_dict("call-wire", ended_at="2026-12-30T06:05:00Z")})
+                            + "\n\n"
+                        ).encode("utf-8")
+                    )
+                    await _wait_until(
+                        lambda: not runtime.active_call_ids and usage_totals["stt_audio_ms"] == 150
+                    )
+                finally:
+                    stop.set()
+                    await task
+
+        asyncio.run(_run())
+        self.assertEqual(usage_totals["stt_audio_ms"], 150)
+        self.assertEqual(usage_totals["tts_characters"], len("Wire check ok."))
+        self.assertEqual(usage_totals["cost_usd"], 0.0)
+        usage_posts = [p for m, p, _ in received if m == "POST" and p.endswith("/usage")]
+        self.assertTrue(all(p == "/api/voice/worker/calls/call-wire/usage" for p in usage_posts))
+        self.assertGreaterEqual(len(usage_posts), 3)
+
 
 @unittest.skipUnless(_loopback_allowed(), "loopback TCP connect blocked in this sandbox")
 class Voice1bLoopbackHttpTests(unittest.TestCase):
@@ -1698,6 +2453,11 @@ class Voice1bLoopbackHttpTests(unittest.TestCase):
                         },
                     )
                     return
+                if self.path.endswith("/usage"):
+                    self.send_response(204)
+                    self.send_header("Content-Length", "0")
+                    self.end_headers()
+                    return
                 self._send_json(200, {"ok": True})
 
         server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
@@ -1727,6 +2487,14 @@ class Voice1bLoopbackHttpTests(unittest.TestCase):
                     "call-http", "s1", SpeechReportPayload("interrupted", 4)
                 )
                 await client.post_status("call-http", VendorStatusPayload("ok", "down"))
+                await client.post_usage(
+                    "call-http",
+                    UsagePayload(kind="stt", audio_seconds=2.5, cost_usd=0.0),
+                )
+                await client.post_usage(
+                    "call-http",
+                    UsagePayload(kind="tts", characters=18, cost_usd=0.0),
+                )
                 await client.report_participant_left("call-http", "zane")
                 return events
 
@@ -1741,9 +2509,193 @@ class Voice1bLoopbackHttpTests(unittest.TestCase):
                     "/api/voice/worker/calls/call-http/transcript",
                     "/api/voice/worker/calls/call-http/speech/s1",
                     "/api/voice/worker/calls/call-http/status",
+                    "/api/voice/worker/calls/call-http/usage",
+                    "/api/voice/worker/calls/call-http/usage",
                     "/api/voice/worker/calls/call-http/participants/zane/left",
                 ],
             )
+            usage_bodies = [body for path, body in seen_posts if path.endswith("/usage")]
+            self.assertEqual(
+                usage_bodies,
+                [
+                    {
+                        "kind": "stt",
+                        "audio_seconds": 2.5,
+                        "characters": 0,
+                        "input_tokens": 0,
+                        "output_tokens": 0,
+                        "cost_usd": 0.0,
+                    },
+                    {
+                        "kind": "tts",
+                        "audio_seconds": 0.0,
+                        "characters": 18,
+                        "input_tokens": 0,
+                        "output_tokens": 0,
+                        "cost_usd": 0.0,
+                    },
+                ],
+            )
+        finally:
+            server.shutdown()
+            server.server_close()
+            thread.join(timeout=2.0)
+
+    def test_runtime_posts_usage_to_stand_in_hub_including_late_after_end(self) -> None:
+        lock = threading.Lock()
+        ended_at: dict[str, float] = {}
+        totals = {"stt_audio_ms": 0, "tts_characters": 0, "cost_usd": 0.0}
+        sse_queues: list[Any] = []
+        import queue as thread_queue
+        import time as _time
+
+        class Handler(BaseHTTPRequestHandler):
+            protocol_version = "HTTP/1.1"
+
+            def log_message(self, format: str, *args: Any) -> None:  # noqa: A002
+                del format, args
+
+            def _send_json(self, status: int, body: dict[str, Any]) -> None:
+                raw = json.dumps(body).encode("utf-8")
+                self.send_response(status)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(raw)))
+                self.end_headers()
+                self.wfile.write(raw)
+
+            def _auth(self) -> bool:
+                if verify_worker_token(WORKER_SECRET, self.headers.get("Authorization")):
+                    return True
+                self._send_json(401, {"error": "unauthorized"})
+                return False
+
+            def do_GET(self) -> None:  # noqa: N802
+                if not self._auth():
+                    return
+                q: thread_queue.Queue[bytes | None] = thread_queue.Queue()
+                sse_queues.append(q)
+                self.send_response(200)
+                self.send_header("Content-Type", "text/event-stream")
+                self.send_header("Connection", "close")
+                self.end_headers()
+                snap = json.dumps({"calls": [_make_call_dict("call-e2e")]})
+                self.wfile.write(f"event: snapshot\ndata: {snap}\n\n".encode("utf-8"))
+                self.wfile.flush()
+                while True:
+                    item = q.get()
+                    if item is None:
+                        break
+                    try:
+                        self.wfile.write(item)
+                        self.wfile.flush()
+                    except OSError:
+                        break
+
+            def do_POST(self) -> None:  # noqa: N802
+                if not self._auth():
+                    return
+                length = int(self.headers.get("Content-Length", "0") or "0")
+                raw = self.rfile.read(length).decode("utf-8") if length > 0 else "{}"
+                body = json.loads(raw) if raw.strip() else {}
+                if self.path.endswith("/token"):
+                    self._send_json(
+                        200,
+                        {
+                            "url": "wss://lk.local:7880",
+                            "identity": body["identity"],
+                            "token": "jwt",
+                            "expires_at": "2099-01-01T00:00:00Z",
+                        },
+                    )
+                    return
+                if self.path == "/api/voice/worker/calls/call-e2e/usage":
+                    with lock:
+                        end_ts = ended_at.get("call-e2e")
+                        if end_ts is not None and (_time.monotonic() - end_ts) > 30.0:
+                            self._send_json(409, {"error": "this call has ended"})
+                            return
+                        if body["kind"] == "stt":
+                            totals["stt_audio_ms"] += round(body["audio_seconds"] * 1000.0)
+                        elif body["kind"] == "tts":
+                            totals["tts_characters"] += body["characters"]
+                        totals["cost_usd"] += body["cost_usd"]
+                    self.send_response(204)
+                    self.send_header("Content-Length", "0")
+                    self.end_headers()
+                    return
+                self.send_response(204)
+                self.send_header("Content-Length", "0")
+                self.end_headers()
+
+        server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+        url = f"http://127.0.0.1:{server.server_address[1]}"
+        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        try:
+            client = HubClient(url, WORKER_SECRET)
+            rooms = _FakeRoomFactory()
+            cfg = VoiceWorkerConfig(hub_url=url, worker_token=WORKER_SECRET, usage_flush_interval_secs=100.0)
+
+            async def _run() -> None:
+                runtime = VoiceWorkerRuntime(
+                    cfg, client, rooms, _first_final_stt("Live hub test."), FakeTtsProvider(ms_per_word=50.0)
+                )
+                stop = asyncio.Event()
+                task = asyncio.create_task(runtime.run(stop))
+                try:
+                    await _wait_until(lambda: "call-e2e" in rooms.rooms and bool(sse_queues))
+                    frames_q: asyncio.Queue[bytes | None] = asyncio.Queue()
+
+                    async def _stream() -> AsyncIterator[bytes]:
+                        while True:
+                            item = await frames_q.get()
+                            if item is None:
+                                return
+                            yield item
+
+                    rooms.rooms["call-e2e"].inject_track("user:zane", "zane", _stream())
+                    await frames_q.put(b"\x00" * 6400)  # 200 ms @ 16 kHz
+                    await _wait_until(lambda: totals["stt_audio_ms"] == 200)
+                    sse_queues[0].put(
+                        (
+                            "event: speak\ndata: "
+                            + json.dumps(
+                                {
+                                    "speech_id": "se-1",
+                                    "call_id": "call-e2e",
+                                    "agent_id": "neon-mac",
+                                    "text": "Stand in ok.",
+                                }
+                            )
+                            + "\n\n"
+                        ).encode("utf-8")
+                    )
+                    await _wait_until(lambda: totals["tts_characters"] == len("Stand in ok."))
+                    await frames_q.put(b"\x00" * 1600)  # +50 ms flushed after call ends
+                    await asyncio.sleep(0.05)
+                    self.assertEqual(totals["stt_audio_ms"], 200)
+                    with lock:
+                        ended_at["call-e2e"] = _time.monotonic()
+                    sse_queues[0].put(
+                        (
+                            "event: call_updated\ndata: "
+                            + json.dumps({"call": _make_call_dict("call-e2e", ended_at="2026-12-30T06:05:00Z")})
+                            + "\n\n"
+                        ).encode("utf-8")
+                    )
+                    await _wait_until(
+                        lambda: not runtime.active_call_ids and totals["stt_audio_ms"] == 250
+                    )
+                finally:
+                    stop.set()
+                    for q in sse_queues:
+                        q.put(None)
+                    await task
+
+            asyncio.run(_run())
+            self.assertEqual(totals["stt_audio_ms"], 250)
+            self.assertEqual(totals["tts_characters"], len("Stand in ok."))
+            self.assertEqual(totals["cost_usd"], 0.0)
         finally:
             server.shutdown()
             server.server_close()

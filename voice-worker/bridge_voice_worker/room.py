@@ -11,6 +11,9 @@ from .protocol import HubCall, HubTicket, extract_human_handle, should_transcrib
 from .vendors import TtsChunk
 
 
+HUMAN_AUDIO_SAMPLE_RATE_HZ = 16_000
+
+
 @dataclass(frozen=True)
 class HumanAudioTrack:
     """Verified remote ``user:*`` audio track subscribed by the worker listener."""
@@ -18,6 +21,7 @@ class HumanAudioTrack:
     identity: str
     handle: str
     frames: AsyncIterator[bytes]
+    sample_rate_hz: int | None = None
 
 
 class AgentPublisher(Protocol):
@@ -268,7 +272,12 @@ class LiveKitCallRoom:
                 return
 
             async def _frames() -> AsyncIterator[bytes]:
-                stream = _open_audio_stream(self._rtc, track, sample_rate_hz=16_000, num_channels=1)
+                stream = _open_audio_stream(
+                    self._rtc,
+                    track,
+                    sample_rate_hz=HUMAN_AUDIO_SAMPLE_RATE_HZ,
+                    num_channels=1,
+                )
                 try:
                     async for event in stream:
                         frame = event.frame
@@ -279,7 +288,12 @@ class LiveKitCallRoom:
                         await aclose()
 
             on_human_track(
-                HumanAudioTrack(identity=participant.identity, handle=handle, frames=_frames())
+                HumanAudioTrack(
+                    identity=participant.identity,
+                    handle=handle,
+                    frames=_frames(),
+                    sample_rate_hz=HUMAN_AUDIO_SAMPLE_RATE_HZ,
+                )
             )
 
         @self._room.on("participant_disconnected")

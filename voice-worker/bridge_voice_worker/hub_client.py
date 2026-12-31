@@ -17,6 +17,7 @@ from .protocol import (
     HubTicket,
     SpeechReportPayload,
     TranscriptPayload,
+    UsagePayload,
     VendorStatusPayload,
     parse_ticket,
     validate_hub_url,
@@ -178,6 +179,14 @@ class HubClient:
         await asyncio.to_thread(
             self._post_json_sync,
             f"/api/voice/worker/calls/{encoded_call}/status",
+            payload.to_dict(),
+        )
+
+    async def post_usage(self, call_id: str, payload: UsagePayload) -> None:
+        encoded_call = quote(call_id, safe="")
+        await asyncio.to_thread(
+            self._post_json_sync,
+            f"/api/voice/worker/calls/{encoded_call}/usage",
             payload.to_dict(),
         )
 

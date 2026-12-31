@@ -19,6 +19,7 @@ class TtsChunk:
     sample_rate_hz: int
     timings: tuple[WordTiming, ...] = ()
     pcm_bytes: bytes = b""
+    chars_synthesized: int = 0
 
 
 class SttProvider(Protocol):
@@ -104,17 +105,19 @@ class FakeTtsProvider:
         words = text.split()
         samples_per_word = int(self.sample_rate_hz * (self.ms_per_word / 1000.0))
         elapsed_ms = 0.0
-        for word in words:
+        for idx, word in enumerate(words):
             if cancel_event.is_set():
                 self.cancelled_mid_stream = True
                 return
-            self.synthesized_chars += len(word) + 1
+            chunk_chars = len(word) + (1 if idx > 0 else 0)
+            self.synthesized_chars += chunk_chars
             timing = WordTiming(word=word, start_ms=elapsed_ms, end_ms=elapsed_ms + self.ms_per_word)
             elapsed_ms += self.ms_per_word
             yield TtsChunk(
                 pcm_samples=samples_per_word,
                 sample_rate_hz=self.sample_rate_hz,
                 timings=(timing,),
+                chars_synthesized=chunk_chars,
             )
             await asyncio.sleep(0)
 

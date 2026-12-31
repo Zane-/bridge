@@ -64,11 +64,12 @@ test('a screenshot pasted into a call reaches the transcript and the task it is 
   const headers = { authorization: `Bearer ${hub.token}` };
 
   await paste(page, 'drawing.svg', 'image/svg+xml', 'PHN2Zy8+');
-  await expect(page.getByText('Share a PNG, JPEG, GIF or WebP screenshot')).toBeVisible();
+  await expect(page.getByText('Share a PNG, JPEG, GIF or WebP screenshot').first()).toBeVisible();
   expect(uploads, 'a refused image is not uploaded').toEqual([]);
 
   await paste(page, 'shot.png', 'image/png', PNG);
-  await expect(page.getByText('Screenshot shared with the call')).toBeVisible();
+  await expect(page.getByText('Screenshot shared with the call').first()).toBeVisible();
+  expect(uploads).toHaveLength(1);
   const transcript = await page.request.get(`${hub.url}/api/calls/${callId}/transcript`, {
     headers,
   });

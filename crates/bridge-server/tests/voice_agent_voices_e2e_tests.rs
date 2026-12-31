@@ -281,9 +281,10 @@ async fn the_worker_is_told_which_voice_to_speak_in() -> Result<()> {
         .await?;
     ensure!(invited.status().is_success(), "{}", invited.status());
 
+    hub.server.store.call_on_agent(id, "claude-dev").await?;
     hub.server
         .store
-        .request_speech(id, "claude-dev", "The build passed.")
+        .request_speech(id, "claude-dev", "The build passed.", None)
         .await?;
     let speak = worker.next("speak").await?;
     assert_eq!(speak["voice_id"], "am_michael");

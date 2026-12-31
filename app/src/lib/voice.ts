@@ -684,7 +684,7 @@ export function isPointerPressEvent(
  * Builds truthful disclosure wording grounded only in what the app knows from `call` state.
  */
 export function getDisclosureSummary(
-  call: Pick<Call, 'ended_at' | 'health'>,
+  call: Pick<Call, 'ended_at' | 'health' | 'router'>,
   mediaAvailable: boolean,
 ): DisclosureSummary {
   const health = call.ended_at === null ? call.health ?? null : null;
@@ -719,7 +719,7 @@ export function getDisclosureSummary(
 
   const servicesDetail =
     `Unmasked microphone audio goes to the configured LiveKit server and speech-to-text service for transcription. ` +
-    `Only masked text goes to the transcript, call router, and text-to-speech service ` +
+    `Only masked text goes to the transcript, call router${call.router ? ` (${call.router})` : ''}, and text-to-speech service ` +
     `(worker: ${workerStatus}; ${speechStatus}). ` +
     `Echo cancellation and noise suppression default on when browser audio is available.`;
 

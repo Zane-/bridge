@@ -11,7 +11,7 @@ use base64::Engine as _;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use bridge_core::{
     AgentRole, CreateInvite, DISPATCHED_SESSION_HEADER, HeardLine, HubEvent, MemberRole,
-    ParticipantKind, RedeemInvite, VoiceConfig,
+    ParticipantKind, RedeemInvite, Speech, VoiceConfig,
 };
 use bridge_server::AuthConfig;
 use bridge_server::voice::VoiceRuntime;
@@ -89,6 +89,16 @@ async fn send(
 
 async fn post(hub: &Hub, path: &str, token: &str, body: Value) -> Result<(StatusCode, Value)> {
     send(&hub.server, Method::POST, path, Some(token), Some(body)).await
+}
+
+/// Calls on `builder` and hands in its reply, as a tap and then its runner would.
+async fn say(hub: &Hub, id: &str, text: &str) -> Result<Speech> {
+    hub.server.store.call_on_agent(id, "builder").await?;
+    Ok(hub
+        .server
+        .store
+        .request_speech(id, "builder", text, None)
+        .await?)
 }
 
 async fn start(hub: &Hub) -> Result<String> {
@@ -478,7 +488,10 @@ async fn an_interrupted_reply_is_saved_as_far_as_it_was_played() -> Result<()> {
     let id = start(&hub).await?;
     join(&hub, &id, &hub.person).await?;
     assert!(
-        store.request_speech(&id, "builder", "hi").await.is_err(),
+        store
+            .request_speech(&id, "builder", "hi", None)
+            .await
+            .is_err(),
         "the agent is not in the call"
     );
     store
@@ -488,9 +501,7 @@ async fn an_interrupted_reply_is_saved_as_far_as_it_was_played() -> Result<()> {
     let mut worker = listen(&hub, "/api/voice/worker/events", WORKER).await?;
     let mut app = listen(&hub, "/api/events", &hub.person).await?;
     let credential = format!("ghp_{}", "a1B2c3".repeat(6));
-    let speech = store
-        .request_speech(&id, "builder", &format!("Héllo wörld {credential}"))
-        .await?;
+    let speech = say(&hub, &id, &format!("Héllo wörld {credential}")).await?;
     assert_eq!(speech.text, "Héllo wörld ghp_***");
     let asked = frames(&mut worker, "speak", &speech.speech_id).await?;
     assert_eq!(asked[0]["text"], "Héllo wörld ghp_***");
@@ -518,7 +529,7 @@ async fn an_interrupted_reply_is_saved_as_far_as_it_was_played() -> Result<()> {
     assert_eq!(lines[0]["kind"], "agent");
 
     // A reply that could not be spoken is not part of the transcript.
-    let failed = store.request_speech(&id, "builder", "never heard").await?;
+    let failed = say(&hub, &id, "never heard").await?;
     let (status, _) = post(
         &hub,
         &report(&failed.speech_id),
@@ -527,7 +538,7 @@ async fn an_interrupted_reply_is_saved_as_far_as_it_was_played() -> Result<()> {
     )
     .await?;
     assert_eq!(status, StatusCode::NO_CONTENT);
-    let done = store.request_speech(&id, "builder", "all of it").await?;
+    let done = say(&hub, &id, "all of it").await?;
     let (status, _) = post(
         &hub,
         &report(&done.speech_id),
@@ -719,7 +730,7 @@ async fn played_chars_past_the_end_of_a_reply_is_refused() -> Result<()> {
         .join_call(&id, "builder", ParticipantKind::Agent)
         .await?;
     // Three characters in five bytes.
-    let speech = store.request_speech(&id, "builder", "né€").await?;
+    let speech = say(&hub, &id, "né€").await?;
     let path = format!("/api/voice/worker/calls/{id}/speech/{}", speech.speech_id);
     for (state, played) in [("interrupted", json!(4)), ("failed", json!(4))] {
         let body = json!({ "state": state, "played_chars": played });
@@ -749,7 +760,7 @@ async fn taking_an_agent_out_stops_what_it_has_not_finished_saying() -> Result<(
         .await?;
     let mut worker = listen(&hub, "/api/voice/worker/events", WORKER).await?;
 
-    let finished = store.request_speech(&id, "builder", "said already").await?;
+    let finished = say(&hub, &id, "said already").await?;
     let (status, _) = post(
         &hub,
         &format!("/api/voice/worker/calls/{id}/speech/{}", finished.speech_id),
@@ -758,7 +769,7 @@ async fn taking_an_agent_out_stops_what_it_has_not_finished_saying() -> Result<(
     )
     .await?;
     assert_eq!(status, StatusCode::NO_CONTENT);
-    let pending = store.request_speech(&id, "builder", "still going").await?;
+    let pending = say(&hub, &id, "still going").await?;
     let (status, call) = send(
         &hub.server,
         Method::DELETE,
@@ -785,7 +796,7 @@ async fn captions_cannot_crowd_out_a_reply_to_speak() -> Result<()> {
         .await?;
     // Not read until everything has been sent.
     let mut worker = listen(&hub, "/api/voice/worker/events", WORKER).await?;
-    let speech = store.request_speech(&id, "builder", "before").await?;
+    let speech = say(&hub, &id, "before").await?;
     for n in 0..bridge_store::EVENT_CHANNEL_CAPACITY + 100 {
         store
             .heard_call_line(
@@ -802,8 +813,50 @@ async fn captions_cannot_crowd_out_a_reply_to_speak() -> Result<()> {
     }
     let asked = frames(&mut worker, "speak", &speech.speech_id).await?;
     assert_eq!(asked[0]["text"], "before");
-    let after = store.request_speech(&id, "builder", "after").await?;
+    // The floor is free once the worker has settled the first.
+    let settled = format!("/api/voice/worker/calls/{id}/speech/{}", speech.speech_id);
+    let (status, _) = post(&hub, &settled, WORKER, json!({ "state": "finished" })).await?;
+    assert_eq!(status, StatusCode::NO_CONTENT);
+    let after = say(&hub, &id, "after").await?;
     frames(&mut worker, "speak", &after.speech_id).await?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn only_a_person_in_the_call_directs_the_floor() -> Result<()> {
+    let hub = hub().await?;
+    let id = start(&hub).await?;
+    hub.server
+        .store
+        .join_call(&id, "builder", ParticipantKind::Agent)
+        .await?;
+    let routes = [
+        format!("/api/calls/{id}/agents/builder/call-on"),
+        format!("/api/calls/{id}/agents/builder/dismiss"),
+        format!("/api/calls/{id}/interrupt"),
+    ];
+    // The owner has not joined yet.
+    for path in &routes {
+        for token in [&hub.person, &hub.agent] {
+            let (status, body) = post(&hub, path, token, json!({})).await?;
+            assert_eq!(status, StatusCode::FORBIDDEN, "{path}: {body}");
+        }
+    }
+    join(&hub, &id, &hub.person).await?;
+    for path in &routes {
+        let (status, body) = post(&hub, path, &hub.person, json!({})).await?;
+        assert_eq!(status, StatusCode::OK, "{path}: {body}");
+    }
+    // Only the agent's own runner answers for it, and only an open request.
+    let hand = format!("/api/calls/{id}/hand");
+    let reply = json!({ "request_id": "nothing", "preview": "p", "text": "t" });
+    for (token, expected) in [
+        (&hub.person, StatusCode::FORBIDDEN),
+        (&hub.agent, StatusCode::CONFLICT),
+    ] {
+        let (status, body) = post(&hub, &hand, token, reply.clone()).await?;
+        assert_eq!(status, expected, "{body}");
+    }
     Ok(())
 }
 

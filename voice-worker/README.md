@@ -42,6 +42,19 @@ uv run bridge-voice-worker
 
 Pass `--fake-vendors` only for hermetic hub/LiveKit smoke tests without local models. Missing dependencies, Kokoro model files, or a failed model download fail fast with exit code `2` (never silently falling back to fakes). Set `BRIDGE_VOICE_LOG_LEVEL=DEBUG` to see utterances discarded for being too short.
 
+## The router (optional)
+The router is a cheap model that looks at what people said at a pause and picks which agents, if any, should draft a reply and raise a hand. It works with any OpenAI-compatible `/chat/completions` endpoint and is **off unless the URL and model are set**: without it, agents answer only when addressed or called on.
+
+```bash
+export BRIDGE_ROUTER_URL="http://127.0.0.1:11434/v1"  # https:// unless on this machine
+export BRIDGE_ROUTER_MODEL="…"
+# export BRIDGE_ROUTER_API_KEY="…"
+# export BRIDGE_ROUTER_INPUT_USD_PER_MTOK=0.10        # so the call's cost includes the router
+# export BRIDGE_ROUTER_OUTPUT_USD_PER_MTOK=0.40
+```
+
+A hosted endpoint receives the call's transcript, with secrets masked by the hub. The model and host are shown in the call's disclosure. The rules the hub applies are in [`docs/voice-protocol.md`](../docs/voice-protocol.md).
+
 ## Installing with optional cloud fallbacks (future)
 ```bash
 cd voice-worker

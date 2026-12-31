@@ -2,6 +2,7 @@
 //!
 //! The protocol is in `docs/voice-protocol.md`.
 
+pub mod floor_tick;
 pub mod sessions;
 pub mod setup;
 pub mod token;

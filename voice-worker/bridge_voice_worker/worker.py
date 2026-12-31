@@ -22,6 +22,8 @@ from .local_vendors import (
 )
 from .playback import PlaybackCutoffTracker
 from .protocol import (
+    RouteAgent,
+    RouteLine,
     RouteRequest,
     SpeakRequest,
     SpeakResult,
@@ -29,6 +31,7 @@ from .protocol import (
     validate_route_response,
 )
 from .room import LiveKitCallRoomFactory
+from .router import OpenAiRouterProvider, RouterConfig
 from .runtime import VoiceWorkerConfig, VoiceWorkerRuntime
 from .vendors import FakeRouterProvider, FakeSttProvider, FakeTtsProvider, RouterProvider, SttProvider, TtsProvider
 
@@ -102,12 +105,13 @@ async def run_self_test() -> dict[str, Any]:
 
     final_line = deltas[-1].text
     route_req = RouteRequest(
+        route_id="route-1",
         call_id="call-1",
-        masked_window=f"[user:alex|admin]: {final_line}",
-        allowed_agent_ids=("claude-dev", "gemini-dev"),
+        lines=(RouteLine(speaker="alex", kind="human", text=final_line),),
+        agents=(RouteAgent("claude-dev"), RouteAgent("gemini-dev")),
     )
     raw_route = await router.route(route_req)
-    validated = validate_route_response(raw_route, set(route_req.allowed_agent_ids))
+    validated = validate_route_response(raw_route, set(route_req.agent_ids))
 
     cancel = asyncio.Event()
     speak_req = SpeakRequest(
@@ -247,6 +251,13 @@ async def _run_hub_worker(
         if effective_default_voice == "default":
             effective_default_voice = resolved_tts_cfg.default_voice
         startup_voices = list(dict.fromkeys([effective_default_voice, *effective_voice_map.values()]))
+        # Before the models load, so that a mistake here fails at once.
+        try:
+            router_config = RouterConfig.from_env()
+        except ValueError as exc:
+            print(str(exc), file=sys.stderr)
+            return 2
+        router = OpenAiRouterProvider(router_config) if router_config else None
         try:
             if provider_loader is load_local_providers:
                 stt, tts = load_local_providers(
@@ -276,7 +287,6 @@ async def _run_hub_worker(
                 file=sys.stderr,
             )
             return 2
-        router = None
 
     config = VoiceWorkerConfig(
         hub_url=hub_url,
@@ -289,6 +299,7 @@ async def _run_hub_worker(
         config.worker_token,
         sse_read_timeout_secs=config.sse_read_timeout_secs,
         speech_engine="stand_ins" if fake_vendors else "local",
+        router_label=router.label if router else None,
     )
     runtime = VoiceWorkerRuntime(
         config,

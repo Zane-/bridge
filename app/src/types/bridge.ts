@@ -2644,6 +2644,8 @@ export interface Call {
   participants: CallParticipant[];
   health?: CallHealth | null;
   usage?: CallUsage | null;
+  /** Where the worker's router sends the transcript; absent without a router. */
+  router?: string | null;
   summary?: CallSummary | null;
 }
 

@@ -417,8 +417,11 @@ async fn feedback_reaches_the_agent_and_its_revision_updates_the_same_proposal()
     assert_eq!(asked["state"], "revising");
     assert_eq!(asked["version"], 2);
     assert_eq!(asked["feedback_by"], "owner");
-    // The agent's runner hears of it on the event stream, or by listing.
-    let event = events.try_recv()?;
+    // The agent's runner hears of it on the event stream, or by listing. The call, whose floor
+    // now holds the agent's hand, is sent too.
+    let event = std::iter::from_fn(|| events.try_recv().ok())
+        .find(|event| !matches!(event, HubEvent::CallUpdated(_)))
+        .context("no event")?;
     ensure!(
         matches!(&event, HubEvent::ProposalUpdated(p) if p.feedback.as_deref() == Some("Only for merged PRs")),
         "{event:?}"

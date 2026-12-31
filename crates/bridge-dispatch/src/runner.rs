@@ -55,6 +55,8 @@ use crate::worktree::{
     worktree_lock_path_for_scope,
 };
 
+mod call_deliver;
+mod call_prompt;
 mod calls;
 mod completion;
 mod memory;

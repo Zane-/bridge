@@ -685,15 +685,17 @@ export function VoiceStoreProvider({ children }: { children: React.ReactNode }) 
         const call = event.data;
         if (!call?.id) return;
         storeCall(call);
-        const matchesAudioCall =
-          audioAttemptRef.current.callId === call.id || audioCallIdRef.current === call.id;
+        const matchesActiveAudio = audioCallIdRef.current === call.id;
+        const matchesPendingAttempt = audioAttemptRef.current.callId === call.id;
         if (call.ended_at !== null) {
-          setPttHeldDirect(false);
-          if (matchesAudioCall) {
+          if (matchesActiveAudio) {
+            setPttHeldDirect(false);
             void disconnectAudio();
+          } else if (matchesPendingAttempt) {
+            audioAttemptRef.current = cancelAudioAttempt(audioAttemptRef.current, call.id).state;
           }
         } else if (
-          matchesAudioCall &&
+          matchesActiveAudio &&
           (mediaConnectedRef.current || mediaConnectingRef.current) &&
           callerHandleRef.current &&
           !isCallParticipantPresent(call, callerHandleRef.current, 'human')
@@ -1139,13 +1141,17 @@ export function VoiceStoreProvider({ children }: { children: React.ReactNode }) 
   const leaveCall = useCallback(
     async (callId: string): Promise<Call> => {
       setBusyCallId(callId);
-      if (audioAttemptRef.current.callId === callId || audioCallIdRef.current === callId) {
+      if (audioCallIdRef.current === callId) {
         void disconnectAudio();
+      } else if (audioAttemptRef.current.callId === callId) {
+        audioAttemptRef.current = cancelAudioAttempt(audioAttemptRef.current, callId).state;
       }
       try {
         const call = await api.leaveCall(callId);
         storeCall(call);
-        setPttHeldDirect(false);
+        if (audioCallIdRef.current === null || audioCallIdRef.current === callId) {
+          setPttHeldDirect(false);
+        }
         return call;
       } finally {
         setBusyCallId(null);
@@ -1157,13 +1163,17 @@ export function VoiceStoreProvider({ children }: { children: React.ReactNode }) 
   const endCall = useCallback(
     async (callId: string): Promise<Call> => {
       setBusyCallId(callId);
-      if (audioAttemptRef.current.callId === callId || audioCallIdRef.current === callId) {
+      if (audioCallIdRef.current === callId) {
         void disconnectAudio();
+      } else if (audioAttemptRef.current.callId === callId) {
+        audioAttemptRef.current = cancelAudioAttempt(audioAttemptRef.current, callId).state;
       }
       try {
         const call = await api.endCall(callId);
         storeCall(call);
-        setPttHeldDirect(false);
+        if (audioCallIdRef.current === null || audioCallIdRef.current === callId) {
+          setPttHeldDirect(false);
+        }
         return call;
       } finally {
         setBusyCallId(null);

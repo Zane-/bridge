@@ -58,7 +58,7 @@ export function CallControlsCapsule({
   onLeave,
 }: CallControlsCapsuleProps) {
   const { colors, mode } = useAppTheme();
-  const modeButtonRef = useRef<View | null>(null);
+  const modeButtonRef = useRef<React.ComponentRef<typeof View>>(null);
   const modePointerDownRef = useRef(false);
   const btnSize = compact ? 30 : 32;
   const iconSize = compact ? 14 : 16;

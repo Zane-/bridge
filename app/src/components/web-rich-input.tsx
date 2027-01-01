@@ -23,6 +23,7 @@ export interface WebRichInputProps {
   doc: RichDoc;
   selection: { start: number; end: number };
   placeholder: string;
+  accessibilityLabel?: string;
   onPlainTextChange: (nextText: string, nextSelection: { start: number; end: number }) => void;
   onSelectionChange: (sel: { start: number; end: number }) => void;
   onShortcutFormat: (mark: RichMark) => void;
@@ -252,6 +253,7 @@ export const WebRichInput = forwardRef<WebRichInputHandle, WebRichInputProps>(
       doc,
       selection,
       placeholder,
+      accessibilityLabel,
       onPlainTextChange,
       onSelectionChange,
       onShortcutFormat,
@@ -459,7 +461,7 @@ export const WebRichInput = forwardRef<WebRichInputHandle, WebRichInputProps>(
         suppressContentEditableWarning: true,
         role: 'textbox',
         'aria-multiline': true,
-        'aria-label': placeholder,
+        'aria-label': accessibilityLabel ?? placeholder,
         onInput: handleInput,
         onKeyDown: handleKeyDown,
         onKeyUp: handleSelectUpdate,

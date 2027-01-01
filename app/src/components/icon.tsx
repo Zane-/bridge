@@ -70,6 +70,7 @@ const FALLBACK_GLYPH: Record<IconName, string> = {
   'stop-square': '■',
   info: 'ⓘ',
   expand: '⤢',
+  'arrow-up': '↑',
 };
 
 export function Icon({ name, size = 18, color }: IconProps) {

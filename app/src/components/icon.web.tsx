@@ -385,6 +385,8 @@ function renderPaths(name: IconName, filled: boolean): React.ReactNode {
       );
     case 'expand':
       return <path d="M15 3h6v6M9 21H3v-6M21 3l-7 7M3 21l7-7" />;
+    case 'arrow-up':
+      return <path d="M12 18V6M6.5 11.5L12 6l5.5 5.5" strokeWidth={2.2} />;
   }
 }
 

@@ -18,6 +18,7 @@ from typing import Any
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 from bridge_voice_worker.echo import (  # noqa: E402
+    DEFAULT_ECHO_NO_ONSET_TAIL_WINDOW_MS,
     DEFAULT_ECHO_ONSET_TAIL_WINDOW_MS,
     DEFAULT_ECHO_TAIL_WINDOW_MS,
     EchoGuard,
@@ -520,10 +521,32 @@ class Voice1bUnitTests(unittest.TestCase):
         guard.begin_speech("c1", "s5", "Next step is to merge the pull request.")
         self.assertEqual(guard.classify_delta("c1", "Stop, is to merge the pull request.", is_final=True), "allow")
 
+        # Replies changing an ordinary number, name, or verb must not be forgiven as ASR drift.
+        ordinary_changes = (
+            ("Set the timeout to 30 seconds.", "set the timeout to 60 seconds"),
+            ("Next I will merge the pull request and restart the hub.", "merge the other pull request"),
+            ("Next I will merge the pull request and restart the hub.", "restart the staging hub"),
+            ("Next I will merge the pull request and restart the hub.", "close the pull request and restart the hub"),
+            ("I think we should deploy the hub tonight.", "we should deploy the hub tomorrow"),
+            ("Assign the review to Gemini.", "assign the review to Claude"),
+            ("I will not merge the pull request, I will close the pull request.", "I will merge the pull request"),
+        )
+        for idx, (agent_line, reply) in enumerate(ordinary_changes):
+            guard.clear_call("c1")
+            guard.begin_speech("c1", f"ord-{idx}", agent_line)
+            self.assertEqual(
+                guard.classify_delta("c1", reply, is_final=True),
+                "allow",
+                reply,
+            )
+
     def test_echo_guard_allows_post_speech_answers_and_skips_long_similarity_fallback(self) -> None:
         now = [1000.0]
         guard = EchoGuard(clock_ms=lambda: now[0])
         self.assertEqual(guard.onset_tail_window_ms, DEFAULT_ECHO_ONSET_TAIL_WINDOW_MS)
+        self.assertEqual(guard.onset_tail_window_ms, 250.0)
+        self.assertEqual(guard.no_onset_tail_window_ms, DEFAULT_ECHO_NO_ONSET_TAIL_WINDOW_MS)
+        self.assertEqual(guard.no_onset_tail_window_ms, 600.0)
 
         cases = (
             ("The branch is ready. Do you want me to ship it?", "Ship it."),
@@ -555,6 +578,24 @@ class Voice1bUnitTests(unittest.TestCase):
                 "echo",
                 f"onset during speech: {reply}",
             )
+
+        # Known onset uses the shorter 250 ms allowance while no-onset keeps the 600 ms tail.
+        now[0] = 1000.0
+        guard.clear_call("c1")
+        guard.begin_speech("c1", "s-quick", "The branch is ready. Do you want me to ship it?")
+        guard.end_speech("c1", "s-quick", "The branch is ready. Do you want me to ship it?")
+        now[0] = 2800.0
+        self.assertEqual(guard.classify_delta("c1", "Ship it.", is_final=True, onset_ms=1200.0), "echo")
+        for offset_ms in (400.0, 600.0, 700.0):
+            self.assertEqual(
+                guard.classify_delta("c1", "Ship it.", is_final=True, onset_ms=1000.0 + offset_ms),
+                "allow",
+                f"onset +{offset_ms}ms",
+            )
+        now[0] = 1500.0
+        self.assertEqual(guard.classify_delta("c1", "Ship it.", is_final=True), "echo")
+        now[0] = 1700.0
+        self.assertEqual(guard.classify_delta("c1", "Ship it.", is_final=True), "allow")
 
         # Long non-matching partials (>12 tokens) skip joined SequenceMatcher fallback entirely.
         from unittest.mock import patch

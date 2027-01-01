@@ -108,7 +108,8 @@ _BACKCHANNEL_PHRASES = frozenset(
     }
 )
 DEFAULT_ECHO_TAIL_WINDOW_MS = 2500.0
-DEFAULT_ECHO_ONSET_TAIL_WINDOW_MS = 600.0
+DEFAULT_ECHO_ONSET_TAIL_WINDOW_MS = 250.0
+DEFAULT_ECHO_NO_ONSET_TAIL_WINDOW_MS = 600.0
 DEFAULT_ECHO_MIN_PHRASE_TOKENS = 3
 DEFAULT_ECHO_MIN_TWO_TOKEN_CHARS = 12
 DEFAULT_ECHO_MIN_TWO_TOKEN_FINAL_CHARS = 6
@@ -119,6 +120,7 @@ DEFAULT_BARGE_IN_MIN_PARTIAL_TOKENS = 3
 DEFAULT_BARGE_IN_MIN_FINAL_TOKENS = 2
 _FUZZY_TOKEN_MIN_LEN = 4
 _FUZZY_TOKEN_RATIO = 0.75
+_DRIFT_RESIDUAL_MIN_RATIO = 0.4
 _MAX_JOINED_SIMILARITY_TOKENS = 12
 _NEGATION_CONTRACTION_STEMS = frozenset(
     {
@@ -456,6 +458,56 @@ def _matches_joined_similarity(
     return False
 
 
+def _drift_ok(
+    delta_tokens: tuple[str, ...],
+    source_tokens: tuple[str, ...],
+    *,
+    source_negations: frozenset[int] = frozenset(),
+) -> bool:
+    """Confirm non-exact matches look like ASR drift rather than a changed ordinary word."""
+    n = len(delta_tokens)
+    src_len = len(source_tokens)
+    if n == 0 or src_len == 0:
+        return False
+    # Precompute prefix/suffix similar-token runs per start/end index to avoid re-scoring across wins.
+    prefix = [0] * src_len
+    for start in range(src_len):
+        limit = min(n, src_len - start)
+        p = 0
+        while p < limit and _tokens_similar(source_tokens[start + p], delta_tokens[p]):
+            p += 1
+        prefix[start] = p
+    suffix = [0] * (src_len + 1)
+    for end in range(1, src_len + 1):
+        limit = min(n, end)
+        s = 0
+        while s < limit and _tokens_similar(source_tokens[end - 1 - s], delta_tokens[n - 1 - s]):
+            s += 1
+        suffix[end] = s
+    best = (-1, 0.0)
+    for win in range(max(1, n - 2), min(src_len, n + 2) + 1):
+        limit = min(n, win)
+        for start in range(src_len - win + 1):
+            end = start + win
+            p = min(prefix[start], limit)
+            s = min(suffix[end], limit - p)
+            matched = p + s
+            if matched < best[0]:
+                continue
+            if any(start + p <= nsi < end - s for nsi in source_negations):
+                continue
+            left_d = delta_tokens[p : n - s]
+            left_s = source_tokens[start + p : end - s]
+            if not left_d:
+                score = 1.0
+            elif any(ch.isdigit() for tok in left_d for ch in tok):
+                score = 0.0
+            else:
+                score = difflib.SequenceMatcher(None, "".join(left_s), "".join(left_d)).ratio()
+            best = max(best, (matched, score))
+    return best[1] >= _DRIFT_RESIDUAL_MIN_RATIO
+
+
 def _matches_active_tokens(
     delta_tokens: tuple[str, ...],
     source_tokens: tuple[str, ...],
@@ -492,37 +544,39 @@ def _matches_active_tokens(
     delta_contractions = _contraction_pairs(delta_tokens)
     source_negations = _negation_token_indices(source_tokens)
 
-    # Fuzzy ordered match (tolerates dropped/drifted non-critical words only).
+    # Fuzzy ordered match (tolerates dropped/drifted non-critical words only),
+    # followed by phonetic/split-word ASR drift fallback (e.g. "kokoro-onnx" -> "kokoro wongs").
     needed = max(min_phrase_tokens, math.ceil(count * containment_threshold))
-    if _matches_ordered_window(
-        delta_tokens,
-        source_tokens,
-        needed=needed,
-        fuzzy_tokens=False,
-        delta_critical=delta_critical,
-        source_negations=source_negations,
-        delta_contractions=delta_contractions,
-    ):
-        return True
-    if _matches_ordered_window(
-        delta_tokens,
-        source_tokens,
-        needed=needed,
-        fuzzy_tokens=True,
-        delta_critical=delta_critical,
-        source_negations=source_negations,
-        delta_contractions=delta_contractions,
-    ):
-        return True
-
-    # Phonetic/split-word ASR drift fallback (e.g. "kokoro-onnx" -> "kokoro wongs").
-    return _matches_joined_similarity(
-        delta_tokens,
-        source_tokens,
-        char_similarity_threshold=char_similarity_threshold,
-        delta_critical=delta_critical,
-        source_negations=source_negations,
+    matched = (
+        _matches_ordered_window(
+            delta_tokens,
+            source_tokens,
+            needed=needed,
+            fuzzy_tokens=False,
+            delta_critical=delta_critical,
+            source_negations=source_negations,
+            delta_contractions=delta_contractions,
+        )
+        or _matches_ordered_window(
+            delta_tokens,
+            source_tokens,
+            needed=needed,
+            fuzzy_tokens=True,
+            delta_critical=delta_critical,
+            source_negations=source_negations,
+            delta_contractions=delta_contractions,
+        )
+        or _matches_joined_similarity(
+            delta_tokens,
+            source_tokens,
+            char_similarity_threshold=char_similarity_threshold,
+            delta_critical=delta_critical,
+            source_negations=source_negations,
+        )
     )
+    if not matched:
+        return False
+    return _drift_ok(delta_tokens, source_tokens, source_negations=source_negations)
 
 
 @dataclass
@@ -540,6 +594,7 @@ class EchoGuard:
         *,
         tail_window_ms: float = DEFAULT_ECHO_TAIL_WINDOW_MS,
         onset_tail_window_ms: float = DEFAULT_ECHO_ONSET_TAIL_WINDOW_MS,
+        no_onset_tail_window_ms: float = DEFAULT_ECHO_NO_ONSET_TAIL_WINDOW_MS,
         min_phrase_tokens: int = DEFAULT_ECHO_MIN_PHRASE_TOKENS,
         min_two_token_chars: int = DEFAULT_ECHO_MIN_TWO_TOKEN_CHARS,
         min_two_token_final_chars: int = DEFAULT_ECHO_MIN_TWO_TOKEN_FINAL_CHARS,
@@ -549,6 +604,7 @@ class EchoGuard:
     ) -> None:
         self.tail_window_ms = max(0.0, tail_window_ms)
         self.onset_tail_window_ms = max(0.0, onset_tail_window_ms)
+        self.no_onset_tail_window_ms = max(0.0, no_onset_tail_window_ms)
         self.min_phrase_tokens = max(2, min_phrase_tokens)
         self.min_two_token_chars = max(1, min_two_token_chars)
         self.min_two_token_final_chars = max(1, min_two_token_final_chars)
@@ -594,12 +650,15 @@ class EchoGuard:
     ) -> bool:
         if entry.ended_at_ms is None:
             return True
-        allowance = min(self.tail_window_ms, self.onset_tail_window_ms)
+        if onset_ms is not None:
+            allowance = min(self.tail_window_ms, self.onset_tail_window_ms)
+            if allowance <= 0.0:
+                return False
+            return onset_ms <= entry.ended_at_ms + allowance
+        # Providers without audio onset timestamps fall back to the 600 ms tail.
+        allowance = min(self.tail_window_ms, self.no_onset_tail_window_ms)
         if allowance <= 0.0:
             return False
-        if onset_ms is not None:
-            return onset_ms <= entry.ended_at_ms + allowance
-        # Providers without audio onset timestamps fall back to the shorter acoustic tail.
         return (now_ms - entry.ended_at_ms) <= allowance
 
     def classify_delta(

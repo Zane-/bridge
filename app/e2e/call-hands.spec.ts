@@ -137,9 +137,9 @@ test('agent voices are chosen and heard, and a call shows its hand queue', async
   await page.goto(`${hub.url}/call/${id}`);
   await expect(visible('No agent has a hand up.')).toBeVisible();
   const initialCall = (await (await page.request.get(callRoute)).json()) as {
-    health?: { router?: string };
+    router?: string;
   };
-  expect(initialCall.health?.router).toBe('e2e-router');
+  expect(initialCall.router).toBe('e2e-router');
 
   // Listening, then thinking once asked.
   await tab(/^Participants/).click();

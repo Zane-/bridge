@@ -44,9 +44,19 @@ fn main() -> ExitCode {
             return ExitCode::FAILURE;
         }
     }
+    stamp_source(&root);
     let web = if present { dist } else { placeholder };
     println!("cargo:rustc-env=BRIDGE_WEB_DIR={}", web.display());
     ExitCode::SUCCESS
+}
+
+/// Records which checkout and commit this build came from, so the hub can update itself.
+fn stamp_source(root: &Path) {
+    let source = root.join("../..");
+    let source = source.canonicalize().unwrap_or(source);
+    println!("cargo:rustc-env=BRIDGE_SOURCE_DIR={}", source.display());
+    let sha = git(root, &["rev-parse", "HEAD"]).unwrap_or_default();
+    println!("cargo:rustc-env=BRIDGE_BUILD_SHA={sha}");
 }
 
 /// Whether the web app is stamped as built from an `app` folder other than the one checked out.

@@ -54,6 +54,8 @@ curl -fsSL https://raw.githubusercontent.com/Zane-/bridge/main/install.sh | bash
 
 > You can re-run `./install.sh` anytime to add another project, connect a new agent, or turn on mobile access.
 
+**Updating:** open **Settings → Update Bridge** as the hub owner. The hub fast-forwards the checkout it was built from, rebuilds, installs the app on the iPhones and iPads paired with its Mac, and restarts. The checkout has to be on the default branch with no uncommitted changes. If your Xcode project names no signing team, set `BRIDGE_IOS_TEAM_ID` where the hub starts.
+
 ---
 
 ## What You Can Do with Bridge

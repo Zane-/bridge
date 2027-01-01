@@ -24,6 +24,7 @@ use crate::hooks::BridgeRuntimeStatus;
 use crate::item_diff::GithubDiffCache;
 use crate::memory::{EmbeddingConfig, MemoryEngine};
 use crate::push::PushService;
+use crate::self_update::Updater;
 use crate::skill_engine::{PinnedGitSkillRegistryLoader, SkillEngine, SkillTriggerHook};
 use crate::task_sync::TaskSyncRunner;
 use crate::voice::VoiceRuntime;
@@ -75,6 +76,8 @@ pub struct AppState {
     /// Project-isolated skill trigger engine (dedicated skill vectors, query cache, and
     /// precision-first trigger matching), sharing the Hub's embedding registry.
     pub skill_engine: Arc<SkillEngine>,
+    /// Updates the hub and the iOS app from Settings; disabled unless `serve` attaches one.
+    pub updater: Arc<Updater>,
 }
 
 #[derive(Debug, Default)]
@@ -348,7 +351,15 @@ impl AppState {
             cache_registry,
             context_hooks,
             skill_engine,
+            updater: Arc::new(Updater::disabled()),
         }
+    }
+
+    /// Attaches the [`Updater`] behind `/api/update`.
+    #[must_use]
+    pub fn with_updater(mut self, updater: Arc<Updater>) -> Self {
+        self.updater = updater;
+        self
     }
 
     /// Sets the hub-wide default daily report hour (in hub local time) shown by report settings.

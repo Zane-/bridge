@@ -32,6 +32,7 @@ pub mod push;
 pub mod releases;
 pub mod review_summary;
 pub mod routes;
+pub mod self_update;
 pub mod skill_engine;
 pub mod skills;
 pub mod snippets;

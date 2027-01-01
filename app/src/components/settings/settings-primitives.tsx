@@ -15,6 +15,7 @@ export type SettingsModuleId =
   | 'mcp'
   | 'dispatch-config'
   | 'voice'
+  | 'update'
   | 'session'
   | 'changelog';
 
@@ -105,6 +106,14 @@ export const SETTINGS_MODULES: SettingsModuleMeta[] = [
     title: 'Voice Calls',
     subtitle: 'LiveKit and voice worker setup, with a check that each works',
     icon: 'broadcast',
+    iconTone: 'accent',
+  },
+  {
+    id: 'update',
+    category: 'developer',
+    title: 'Update Bridge',
+    subtitle: 'Update the hub and install the app on your devices',
+    icon: 'refresh',
     iconTone: 'accent',
   },
   {

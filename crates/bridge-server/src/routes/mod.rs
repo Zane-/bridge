@@ -39,6 +39,7 @@ mod stalled;
 mod subagents;
 mod task_sync;
 mod telemetry;
+mod update;
 mod verifications;
 mod voice_settings;
 mod work_queue;
@@ -99,6 +100,7 @@ pub fn api_router() -> Router<AppState> {
         .merge(reports::routes())
         .merge(goals::routes())
         .merge(pr_actions::routes())
+        .merge(update::routes())
         .route("/api/projects/{slug}", get(workspace::get_project))
         .route(
             "/api/projects/{slug}/icon",

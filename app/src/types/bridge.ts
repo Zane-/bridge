@@ -526,6 +526,48 @@ export interface CallerInfo {
   approves_in?: string[];
 }
 
+/** A device paired with the hub's Mac. */
+export interface UpdateDevice {
+  udid: string;
+  name: string;
+  model: string;
+  os_version: string;
+  reachable: boolean;
+}
+
+export interface UpdateStep {
+  name: string;
+  state: 'running' | 'done' | 'failed';
+  detail: string | null;
+}
+
+export interface UpdateJob {
+  state: 'running' | 'restarting' | 'succeeded' | 'failed' | 'interrupted';
+  steps: UpdateStep[];
+  started_at: string;
+  finished_at: string | null;
+  target_sha: string | null;
+  message: string | null;
+  log_tail: string[];
+}
+
+/** Whether the hub is behind, and what an update would touch. */
+export interface UpdateStatus {
+  supported: boolean;
+  unsupported_reason: string | null;
+  source_dir: string | null;
+  running_sha: string | null;
+  branch: string | null;
+  incoming: { sha: string; subject: string }[];
+  check_error: string | null;
+  blocker: string | null;
+  restart: 'launchd' | 'systemd' | 'manual';
+  devices: UpdateDevice[];
+  devices_error: string | null;
+  active_runs: number;
+  job: UpdateJob | null;
+}
+
 /** How the hub is set up for voice calls. Holds no secret. */
 export interface VoiceSetupStatus {
   enabled: boolean;

@@ -155,6 +155,8 @@ import type {
   UserProfile,
   VerificationRun,
   VoiceCheckReport,
+  UpdateJob,
+  UpdateStatus,
   VoiceSettings,
   VoiceSettingsPatch,
   VoiceSetupStatus,
@@ -819,6 +821,14 @@ export function createBridgeApi(config: ApiClientConfig) {
 
     getDispatchConfig: () =>
       request<DispatchConfigDocumentResponse>('GET', '/api/dispatch/config'),
+
+    /** With `check`, the hub first asks GitHub for new commits, so give it time. */
+    getUpdateStatus: (check: boolean) =>
+      request<UpdateStatus>('GET', `/api/update${buildQuery({ check })}`, undefined, {
+        timeoutMs: 60_000,
+      }),
+    startUpdate: (server: boolean, devices: string[]) =>
+      request<UpdateJob>('POST', '/api/update', { server, devices }, { timeoutMs: 60_000 }),
 
     getVoiceSetup: () => request<VoiceSetupStatus>('GET', '/api/voice/setup'),
     checkVoiceSetup: () => request<VoiceCheckReport>('POST', '/api/voice/setup/check'),

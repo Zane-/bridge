@@ -23,10 +23,15 @@ fn main() -> ExitCode {
     let present = dist.join("index.html").is_file();
     if env::var("PROFILE").is_ok_and(|profile| profile == "release") {
         // A pull changes the checkout but not `app/dist`, so look again after each one.
-        if let Some(log) = git(&root, &["rev-parse", "--git-path", "logs/HEAD"]) {
-            let log = root.join(log);
-            if log.is_file() {
-                println!("cargo:rerun-if-changed={}", log.display());
+        // Reflogs can be turned off, so `HEAD` and the branch it names are watched too.
+        let branch = git(&root, &["symbolic-ref", "-q", "HEAD"]);
+        for name in ["logs/HEAD", "HEAD"].into_iter().chain(branch.as_deref()) {
+            if let Some(path) = git(&root, &["rev-parse", "--git-path", name]) {
+                let path = root.join(path);
+                // A missing one, such as a packed ref, would rebuild every time.
+                if path.is_file() {
+                    println!("cargo:rerun-if-changed={}", path.display());
+                }
             }
         }
         let problem = if !present {
@@ -44,9 +49,19 @@ fn main() -> ExitCode {
             return ExitCode::FAILURE;
         }
     }
+    stamp_source(&root);
     let web = if present { dist } else { placeholder };
     println!("cargo:rustc-env=BRIDGE_WEB_DIR={}", web.display());
     ExitCode::SUCCESS
+}
+
+/// Records which checkout and commit this build came from, so the hub can update itself.
+fn stamp_source(root: &Path) {
+    let source = root.join("../..");
+    let source = source.canonicalize().unwrap_or(source);
+    println!("cargo:rustc-env=BRIDGE_SOURCE_DIR={}", source.display());
+    let sha = git(root, &["rev-parse", "HEAD"]).unwrap_or_default();
+    println!("cargo:rustc-env=BRIDGE_BUILD_SHA={sha}");
 }
 
 /// Whether the web app is stamped as built from an `app` folder other than the one checked out.

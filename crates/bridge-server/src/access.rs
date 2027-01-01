@@ -23,6 +23,10 @@ pub const ROUTE_ACCESS: &[(Method, &str, MemberAccess)] = &[
     (Method::POST, "/api/releases/{version}/seen", OwnData),
     (Method::GET, "/api/telemetry/agents", MemberProjects(Viewer)),
     (Method::GET, "/api/cache/stats", OwnerOnly),
+    // Updating runs the repository's code on the hub machine and restarts the hub. Starting one
+    // also takes the owner's own sign-in.
+    (Method::GET, "/api/update", OwnerOnly),
+    (Method::POST, "/api/update", OwnerOnly),
     (Method::POST, "/api/github/sync", OwnerOnly),
     (Method::GET, "/api/search", MemberProjects(Viewer)),
     (Method::GET, "/api/events", MemberProjects(Viewer)),

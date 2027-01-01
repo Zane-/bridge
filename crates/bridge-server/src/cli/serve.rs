@@ -47,6 +47,7 @@ use crate::memory::{
     run_memory_embedder,
 };
 use crate::push::{PushService, run_push_worker};
+use crate::self_update::{SystemRunner, UpdateConfig, Updater};
 use crate::skill_engine::{PinnedGitSkillRegistryLoader, SkillEngine};
 use crate::state::{AppState, DispatchBaseline};
 
@@ -368,7 +369,11 @@ pub(super) async fn run_serve(args: ServeArgs) -> Result<()> {
     .with_memory_engine(Arc::clone(&memory_engine))
     .with_skill_engine(Arc::clone(&skill_engine))
     .with_cache_registry(Arc::clone(&cache_registry))
-    .with_context_hooks(Arc::clone(&context_hooks));
+    .with_context_hooks(Arc::clone(&context_hooks))
+    .with_updater(Arc::new(
+        Updater::new(UpdateConfig::detect(&data_dir), Arc::new(SystemRunner))
+            .with_shutdown(shutdown_rx.clone()),
+    ));
     let state_for_autopilots = state.clone();
     let state_for_goal_checkins = state.clone();
     let state_for_work_queue = state.clone();

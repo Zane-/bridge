@@ -568,6 +568,9 @@ pub struct Call {
     /// true once a member has been in the call.
     #[serde(default)]
     pub agents_can_act: bool,
+    /// Whether Settings decides `agents_can_act` for every call, so it cannot be switched in one.
+    #[serde(default)]
+    pub actions_fixed: bool,
     /// What is working, while the call is running. It is not stored.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub health: Option<CallHealth>,
@@ -650,6 +653,7 @@ mod tests {
             ended_by: None,
             participants: Vec::new(),
             agents_can_act: true,
+            actions_fixed: false,
             health: None,
             usage: None,
             hands: Vec::new(),

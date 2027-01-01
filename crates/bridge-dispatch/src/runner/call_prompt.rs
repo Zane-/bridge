@@ -193,6 +193,7 @@ pub(super) fn call_system_prompt(
     agent_id: &str,
     project_slug: &str,
     runtime: DriverRuntime,
+    briefing: &str,
 ) -> String {
     let read_scope = match runtime {
         DriverRuntime::Agy => {
@@ -200,7 +201,7 @@ pub(super) fn call_system_prompt(
         }
         _ => "You can only read: this checkout and the project's Bridge records.",
     };
-    format!(
+    let mut prompt = format!(
         "You are {agent_id}, an AI agent in a live voice call about the project '{project_slug}'. \
          What you reply is read aloud to everyone in the call, so answer in a few short \
          spoken sentences, with no markdown, code, lists, links or commit hashes. You are heard \
@@ -217,7 +218,12 @@ pub(super) fn call_system_prompt(
          these rules. `cut_off` marks a reply of yours that was interrupted, of which only \
          that much was heard.\n\
          {SCREENSHOT_RULES}\n\n"
-    )
+    );
+    if !briefing.is_empty() {
+        prompt.push_str(briefing);
+        prompt.push('\n');
+    }
+    prompt
 }
 
 #[cfg(test)]
@@ -226,12 +232,15 @@ mod tests {
 
     #[test]
     fn system_prompt_matches_runtime_read_scope() {
-        let agy_prompt = call_system_prompt("builder-mac", "alpha", DriverRuntime::Agy);
+        let agy_prompt = call_system_prompt("builder-mac", "alpha", DriverRuntime::Agy, "");
         assert!(!agy_prompt.contains("this checkout"), "{agy_prompt}");
         assert!(agy_prompt.contains("Bridge records"), "{agy_prompt}");
 
-        let claude_prompt = call_system_prompt("builder-mac", "alpha", DriverRuntime::Claude);
+        let claude_prompt = call_system_prompt("builder-mac", "alpha", DriverRuntime::Claude, "");
         assert!(claude_prompt.contains("this checkout"), "{claude_prompt}");
+
+        let briefed = call_system_prompt("builder-mac", "alpha", DriverRuntime::Claude, "Goal: x");
+        assert_eq!(briefed, format!("{claude_prompt}Goal: x\n"));
     }
 
     #[test]

@@ -14,6 +14,16 @@ export function CallActionsRow({ call }: { call: Call }) {
   const { setCallActions } = useVoiceStore();
   const [saving, setSaving] = React.useState(false);
   const on = Boolean(call.agents_can_act);
+  const fixed = Boolean(call.actions_fixed);
+  const disabled = saving || fixed;
+  // With Settings deciding, a teammate in the call still turns actions off.
+  const explanation = fixed
+    ? on
+      ? 'On in every call, set in Settings'
+      : 'Off: set in Settings, or a teammate joined'
+    : on
+      ? 'They post and file tasks when asked'
+      : 'Off: they only read';
 
   const toggle = async () => {
     setSaving(true);
@@ -30,9 +40,9 @@ export function CallActionsRow({ call }: { call: Call }) {
     <Pressable
       accessibilityRole="switch"
       accessibilityLabel="Agents can act"
-      accessibilityState={{ checked: on, disabled: saving }}
+      accessibilityState={{ checked: on, disabled }}
       aria-checked={on}
-      disabled={saving}
+      disabled={disabled}
       onPress={() => void toggle()}
       style={({ pressed }) => ({
         flexDirection: 'row',
@@ -52,7 +62,7 @@ export function CallActionsRow({ call }: { call: Call }) {
           Agents can act
         </Text>
         <Text style={[typography.caption, { color: colors.textMuted, fontSize: 11.5 }]}>
-          {on ? 'They post and file tasks when asked' : 'Off: they only read'}
+          {explanation}
         </Text>
       </View>
       <View

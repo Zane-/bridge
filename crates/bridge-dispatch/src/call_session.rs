@@ -65,6 +65,8 @@ pub struct CallSessionConfig {
     pub resume: bool,
     /// Model override.
     pub model: Option<String>,
+    /// Reasoning effort override. Claude only: Antigravity names it in the model.
+    pub effort: Option<String>,
 }
 
 impl std::fmt::Debug for CallSessionConfig {
@@ -159,6 +161,9 @@ fn command_spec(config: &CallSessionConfig, mcp_config_path: &Path) -> CommandSp
     ]);
     if let Some(model) = config.model.as_deref().filter(|m| !m.trim().is_empty()) {
         args.extend(["--model".to_string(), model.trim().to_string()]);
+    }
+    if let Some(effort) = config.effort.as_deref().filter(|e| !e.trim().is_empty()) {
+        args.extend(["--effort".to_string(), effort.trim().to_string()]);
     }
     CommandSpec {
         program: config.binary.clone(),
@@ -481,6 +486,7 @@ done
             session_id: "0b7f0f9e-0000-4000-8000-000000000001".to_string(),
             resume: false,
             model: None,
+            effort: None,
         }
     }
 
@@ -697,6 +703,16 @@ printf '%s\n' '{"type":"result","is_error":false,"result":"heard you"}'
         }
         assert!(!spec.args.iter().any(|a| a.contains("bcall_")));
         assert!(!format!("{:?}", config()).contains("bcall_"));
+        assert!(!spec.args.iter().any(|a| a == "--model" || a == "--effort"));
+
+        let fast = CallSessionConfig {
+            model: Some("haiku".to_string()),
+            effort: Some("low".to_string()),
+            ..config()
+        };
+        let spec = command_spec(&fast, Path::new("/tmp/mcp.json"));
+        let args = spec.args.join(" ");
+        assert!(args.ends_with("--model haiku --effort low"), "{args}");
 
         let resumed = CallSessionConfig {
             resume: true,

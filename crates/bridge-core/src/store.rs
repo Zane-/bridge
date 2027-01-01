@@ -3901,6 +3901,20 @@ pub trait BridgeStore: Send + Sync {
         Err(calls_unsupported())
     }
 
+    /// What the hub owner has set for voice calls.
+    async fn voice_settings(&self) -> BridgeResult<crate::VoiceSettings> {
+        Err(calls_unsupported())
+    }
+
+    /// Changes the settings for voice calls and returns them.
+    async fn update_voice_settings(
+        &self,
+        patch: crate::VoiceSettingsPatch,
+    ) -> BridgeResult<crate::VoiceSettings> {
+        let _ = patch;
+        Err(calls_unsupported())
+    }
+
     /// Records that a voice worker's events stream is open, until the returned guard is dropped.
     /// Running calls show the worker as down while there is none. `engine` is what the worker
     /// says it runs.

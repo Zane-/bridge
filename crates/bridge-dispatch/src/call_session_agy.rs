@@ -703,6 +703,7 @@ done
             session_id: "ignored".to_string(),
             resume: false,
             model: None,
+            effort: None,
         }
     }
 

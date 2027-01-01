@@ -9,6 +9,7 @@ import { MIN_TOUCH_TARGET, radius, spacing, typography, useAppTheme } from '@/th
 import type { VoiceCheck, VoiceCheckReport, VoiceSetupStatus } from '@/types/bridge';
 
 import { AgentVoicesSection } from './agent-voices-section';
+import { CallSettingsSection } from './call-settings-section';
 import { SettingsGroup, SettingsRow, SettingsSectionCard } from './settings-primitives';
 
 const CONFIG_SNIPPET = `[voice]
@@ -83,7 +84,7 @@ export function VoiceSettingsSection() {
         icon="lock"
         iconTone="neutral"
         title="Agent permissions"
-        subtitle="Call agents use single-project bcall_ credentials and only read unless you turn on actions for a call. Speaking never approves tasks, merges, or deploys."
+        subtitle="Call agents use single-project bcall_ credentials and only read unless actions are on, for one call or for all of them. Speaking never approves tasks, merges, or deploys."
         subtitleNumberOfLines={null}
         value="Read-only by default"
       />
@@ -230,6 +231,8 @@ export function VoiceSettingsSection() {
           ) : null}
         </SettingsGroup>
       ) : null}
+
+      {status?.enabled ? <CallSettingsSection refreshOn={status} /> : null}
 
       {status?.enabled ? <AgentVoicesSection refreshOn={status} /> : null}
 

@@ -13,11 +13,15 @@ use crate::call_wrapup;
 use crate::floor;
 use crate::helpers::{map_sqlite_err, require_non_empty};
 
-/// The last column is what the owner chose, undone by a member having been in the call.
+/// The eighth column is what the owner chose, in Settings or else in this call, undone by a member
+/// having been in the call. The last says whether Settings chose it.
 const CALL_COLUMNS: &str = "id, project_slug, title, started_by, started_at, ended_at, ended_by, \
-    agents_can_act != 0 AND NOT EXISTS (SELECT 1 FROM call_participants p \
+    CASE (SELECT agent_actions FROM voice_settings WHERE id = 1) \
+        WHEN 'always' THEN 1 WHEN 'never' THEN 0 ELSE agents_can_act != 0 END \
+    AND NOT EXISTS (SELECT 1 FROM call_participants p \
         JOIN api_tokens t ON LOWER(t.agent_id) = LOWER(p.agent_id) \
-        WHERE p.call_id = calls.id AND p.kind = 'human' AND t.member_id IS NOT NULL)";
+        WHERE p.call_id = calls.id AND p.kind = 'human' AND t.member_id IS NOT NULL), \
+    COALESCE((SELECT agent_actions FROM voice_settings WHERE id = 1), 'per_call') != 'per_call'";
 
 fn row_to_call(row: &Row<'_>) -> rusqlite::Result<Call> {
     Ok(Call {
@@ -30,6 +34,7 @@ fn row_to_call(row: &Row<'_>) -> rusqlite::Result<Call> {
         ended_by: row.get(6)?,
         participants: Vec::new(),
         agents_can_act: row.get(7)?,
+        actions_fixed: row.get(8)?,
         health: None,
         usage: None,
         hands: Vec::new(),
@@ -210,7 +215,11 @@ pub(crate) fn set_agents_can_act(
     let tx = conn
         .transaction_with_behavior(TransactionBehavior::Immediate)
         .map_err(|err| map_sqlite_err("begin call actions", &err))?;
-    require_active_call(&tx, id)?;
+    if require_active_call(&tx, id)?.actions_fixed {
+        return Err(BridgeError::Conflict(
+            "Settings decides this for every call: change it in Settings, Voice Calls".to_string(),
+        ));
+    }
     tx.execute(
         "UPDATE calls SET agents_can_act = ?2 WHERE id = ?1",
         params![id, enabled],

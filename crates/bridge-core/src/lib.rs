@@ -41,6 +41,7 @@ pub mod types;
 pub mod usage_limit;
 pub mod verify;
 pub mod voice;
+pub mod voice_settings;
 pub mod work_queue;
 
 pub use address::{Address, address, spoken_names};
@@ -325,6 +326,9 @@ pub use voice::{
     ParticipantKind, ProposalChange, ProposalKind, ProposalState, ServiceHealth, Speech,
     SpeechCommand, SpeechEngine, SpeechReport, SpeechState, SpeechStatus, VendorStatus,
     WorkerCallUsage, WorkerUsageKind,
+};
+pub use voice_settings::{
+    CallActions, MAX_CALL_INSTRUCTIONS_CHARS, VoiceSettings, VoiceSettingsPatch,
 };
 pub use work_queue::{
     CloseHandout, HandOutTask, HandoutState, MAX_AUTO_DRIVE_FINISHED_ATTEMPTS,

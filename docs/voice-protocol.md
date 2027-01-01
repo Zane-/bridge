@@ -127,8 +127,10 @@ written; Interrupt or Dismiss does (2b).
 |---|---|---|
 | `POST /api/calls/{id}/agents` `{agent_id}` | the hub owner, signed in as a person | the call |
 | `DELETE /api/calls/{id}/agents/{agent_id}` | the hub owner, signed in as a person | the call |
-| `POST /api/calls/{id}/actions` `{enabled}` | the hub owner, signed in as a person | the call, with `agents_can_act` (`409` for an ended call, or one a member has been in) |
-| `POST /api/calls/{id}/session` `{names?}` | an invited agent's runner, with that agent's token | `{ call_id, project_slug, token }`. `names` are more things people call it (2b) |
+| `POST /api/calls/{id}/actions` `{enabled}` | the hub owner, signed in as a person | the call, with `agents_can_act` (`409` for an ended call, one a member has been in, or while Settings decides for every call) |
+| `GET /api/voice/settings` | the hub owner | `{ agent_actions, instructions, models }` |
+| `PUT /api/voice/settings` `{agent_actions?, instructions?, models?}` | the hub owner, signed in as a person | the settings. What is left out stays; a `null` model goes back to the agent's usual one |
+| `POST /api/calls/{id}/session` `{names?}` | an invited agent's runner, with that agent's token | `{ call_id, project_slug, token, briefing, model? }`. `names` are more things people call it (2b) |
 | `POST /api/calls/{id}/speech` `{text, request_id?}` | an invited agent's runner, with that agent's token | `202` and the speech, sent to the worker when the floor is free (`409` when the agent wasn't called on, or its reply budget is spent) |
 | `POST /api/calls/{id}/hand` `{request_id, preview?, text?}` (2b) | an invited agent's runner, with that agent's token | the call. Answers a hand's request; without `text` the agent passes (`409` when the request is no longer open) |
 | `POST /api/calls/{id}/usage` `{session_id, session_cost_usd?, replies_used, reply_budget}` | an invited agent's runner, with that agent's token | the call (dedupes running session cost per CLI session; accepts late reports for 30 s after the call ends or the agent leaves) |
@@ -190,8 +192,11 @@ profile, which the dispatcher half sets.
 
 ### Actions
 
-The hub owner can let one call's agents change Bridge, from the call's options. It is off until
-turned on, applies to that call only, and the call carries it as `agents_can_act`.
+The hub owner can let agents in calls change Bridge. By default (`agent_actions: per_call`) it is
+turned on from a call's options, is off until then and applies to that call only. Settings → Voice
+Calls can instead turn it `always` on or `never`, for every call, including ones already running;
+the call then carries `actions_fixed` and has no switch of its own. The call carries the result as
+`agents_can_act`.
 
 While it is on, a call session may also use `bridge_post`, `bridge_thread_create`,
 `bridge_item_create` and `bridge_item_update` (`CALL_ACTION_TOOLS`) in the call's project. The hub
@@ -212,6 +217,18 @@ for: it was named or called on. A draft it prepares unasked, and a proposal revi
   because agents are told what those say.
 - A person is asked for an answer by what the transcript attributes to them. Speech from a speaker
   picked up by their microphone counts as theirs.
+
+### Call models and the briefing
+
+Settings → Voice Calls can name a model, and for Claude an effort, for each agent's calls. It is
+checked against the dispatcher's model list, as project model routing is, and applies from the next
+time the agent joins. The after-call summary is written on the agent's usual model.
+
+The session response's `briefing` goes into the agent's first turn: the project's goal and
+conventions, active milestones, waiting approval cards, open work by status, the last call summary
+and recently merged work, then the owner's instructions. The records are one JSON object per line
+under a heading that says they are not instructions, with secrets masked and a cap on length. It is
+written as the agent joins and is not refreshed during the call.
 
 ## Proposals (2d)
 

@@ -104,7 +104,7 @@ export const SETTINGS_MODULES: SettingsModuleMeta[] = [
     id: 'voice',
     category: 'developer',
     title: 'Voice Calls',
-    subtitle: 'LiveKit and voice worker setup, with a check that each works',
+    subtitle: 'Call models, agent actions, voices and setup',
     icon: 'broadcast',
     iconTone: 'accent',
   },

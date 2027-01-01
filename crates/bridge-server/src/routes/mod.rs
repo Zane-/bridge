@@ -41,6 +41,7 @@ mod task_sync;
 mod telemetry;
 mod update;
 mod verifications;
+mod voice_settings;
 mod work_queue;
 mod workspace;
 
@@ -83,6 +84,7 @@ pub fn api_router() -> Router<AppState> {
         .merge(agent_voices::routes())
         .merge(calls::routes())
         .merge(call_actions::routes())
+        .merge(voice_settings::routes())
         .merge(floor::routes())
         .merge(proposals::routes())
         .merge(call_wrapup::routes())

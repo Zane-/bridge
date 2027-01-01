@@ -157,6 +157,8 @@ import type {
   VoiceCheckReport,
   UpdateJob,
   UpdateStatus,
+  VoiceSettings,
+  VoiceSettingsPatch,
   VoiceSetupStatus,
   VoiceStatus,
   WorkItem,
@@ -832,6 +834,10 @@ export function createBridgeApi(config: ApiClientConfig) {
     checkVoiceSetup: () => request<VoiceCheckReport>('POST', '/api/voice/setup/check'),
 
     getVoiceStatus: () => request<VoiceStatus>('GET', '/api/voice'),
+
+    getVoiceSettings: () => request<VoiceSettings>('GET', '/api/voice/settings'),
+    updateVoiceSettings: (patch: VoiceSettingsPatch) =>
+      request<VoiceSettings>('PUT', '/api/voice/settings', patch),
 
     getAgentVoices: () => request<AgentVoices>('GET', '/api/voice/agents'),
     chooseAgentVoice: (agentId: string, voiceId: string | null) =>

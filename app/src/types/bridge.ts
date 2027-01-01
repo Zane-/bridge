@@ -604,6 +604,24 @@ export interface AgentVoices {
   agents: AgentVoiceRow[];
 }
 
+/** Whether agents may act in calls: switched in each call, or decided here for all of them. */
+export type CallActions = 'per_call' | 'always' | 'never';
+
+export interface VoiceSettings {
+  agent_actions: CallActions;
+  /** The owner's own words, told to every agent as it joins a call. */
+  instructions: string;
+  /** The model an agent takes calls on, by lowercase handle. */
+  models: Record<string, ModelSelection>;
+}
+
+export interface VoiceSettingsPatch {
+  agent_actions?: CallActions;
+  instructions?: string;
+  /** `null` goes back to the agent's usual model. */
+  models?: Record<string, ModelSelection | null>;
+}
+
 export interface VoiceCheck {
   ok: boolean;
   detail: string;
@@ -2686,6 +2704,8 @@ export interface Call {
   participants: CallParticipant[];
   /** Whether the hub owner has let this call's agents post and file tasks, not only read. */
   agents_can_act?: boolean;
+  /** Settings decides `agents_can_act` for every call, so the call has no switch of its own. */
+  actions_fixed?: boolean;
   health?: CallHealth | null;
   usage?: CallUsage | null;
   /** Where the worker's router sends the transcript; absent without a router. */

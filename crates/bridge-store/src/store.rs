@@ -30,8 +30,9 @@ use bridge_core::{
     ThreadFollow, TokenRecord, TypingIndicator, UpdateDispatchRunWorkspace, UpdateFinding,
     UpdateItem, UpdateMilestone, UpdateNotificationPreferences, UpdateReportSettings,
     UpdateSubagentTask, UpdateThread, UpsertProject, UpsertUserProfile, UserProfile, VendorStatus,
-    VoiceCatalog, WorkItem, WorkQueueAgentOptIn, WorkQueueHandout, WorkQueueShift, is_expired,
-    is_typed_by_person, mask_agent_text, masked, now_rfc3339, now_utc, rfc3339_after_secs_from,
+    VoiceCatalog, VoiceSettings, VoiceSettingsPatch, WorkItem, WorkQueueAgentOptIn,
+    WorkQueueHandout, WorkQueueShift, is_expired, is_typed_by_person, mask_agent_text, masked,
+    now_rfc3339, now_utc, rfc3339_after_secs_from,
 };
 use rusqlite::Connection;
 use tokio::sync::broadcast;
@@ -46,7 +47,8 @@ use crate::{
     context_hooks, delegation, dispatch, files, findings, floor, goal_checkins, goals, invites,
     items, locks, members, memories, messages, milestones, not_started, notifications, origin,
     profiles, projects, proposals, releases, reports, reviews, routing, runs, schema, search,
-    skills, subagents, task_sync, threads, tokens, transcript, verifications, work_queue,
+    skills, subagents, task_sync, threads, tokens, transcript, verifications, voice_settings,
+    work_queue,
 };
 
 /// Broadcast channel capacity for live [`HubEvent`] notifications.
@@ -673,6 +675,28 @@ impl BridgeStore for SqliteStore {
             self.publish_call_health();
         }
         Box::new(WorkerStream(self.clone(), engine))
+    }
+
+    async fn voice_settings(&self) -> BridgeResult<VoiceSettings> {
+        self.with_conn(|conn| voice_settings::get(conn)).await
+    }
+
+    async fn update_voice_settings(
+        &self,
+        patch: VoiceSettingsPatch,
+    ) -> BridgeResult<VoiceSettings> {
+        let this = self.clone();
+        self.with_conn(move |conn| {
+            let settings = voice_settings::update(conn, &patch)?;
+            // Running calls read the new setting at once, so their screens are told.
+            if patch.agent_actions.is_some() {
+                for call in calls::list_calls(conn, None, true, u32::MAX)? {
+                    this.show_call(call, true);
+                }
+            }
+            Ok(settings)
+        })
+        .await
     }
 
     fn voice_speech_status(&self) -> Option<SpeechStatus> {

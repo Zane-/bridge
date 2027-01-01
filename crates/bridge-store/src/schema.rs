@@ -1017,6 +1017,22 @@ CREATE TABLE IF NOT EXISTS agent_voices (
     updated_at TEXT NOT NULL
 );
 
+-- What the hub owner has set for every voice call. One row at most.
+CREATE TABLE IF NOT EXISTS voice_settings (
+    id INTEGER PRIMARY KEY CHECK (id = 1),
+    agent_actions TEXT NOT NULL DEFAULT 'per_call',
+    instructions TEXT NOT NULL DEFAULT '',
+    updated_at TEXT NOT NULL
+);
+
+-- The model an agent takes calls on, where the owner picked one.
+CREATE TABLE IF NOT EXISTS call_models (
+    agent_id TEXT PRIMARY KEY NOT NULL COLLATE NOCASE,
+    model TEXT NOT NULL,
+    effort TEXT,
+    updated_at TEXT NOT NULL
+);
+
 -- Tasks and bugs proposed in a call. Approving one files a work item.
 CREATE TABLE IF NOT EXISTS call_proposals (
     seq INTEGER PRIMARY KEY AUTOINCREMENT,

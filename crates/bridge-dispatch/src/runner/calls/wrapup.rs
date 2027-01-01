@@ -220,7 +220,10 @@ async fn write(host: &CallHost, seat: &Seat) -> Result<Outcome> {
     }
     let token = seat.agent.client.claim_call_summary(call_id).await?;
     let session_id = Uuid::new_v4().to_string();
-    let mut session = host.open_session(seat, token, &session_id, false).await?;
+    // No one is waiting on a summary, so it is written on the agent's usual model.
+    let mut session = host
+        .open_session(seat, token, None, &session_id, false)
+        .await?;
     let prompt = prompt(seat, &lines, &proposals);
     let reply = match session.ask(&prompt, TURN_TIMEOUT, None).await {
         Ok(reply) => reply,

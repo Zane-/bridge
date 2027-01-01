@@ -17,6 +17,7 @@ from .echo import (
     DEFAULT_BARGE_IN_MIN_FINAL_TOKENS,
     DEFAULT_BARGE_IN_MIN_PARTIAL_TOKENS,
     DEFAULT_ECHO_CUTOFF_CUSHION_WORDS,
+    DEFAULT_ECHO_ONSET_TAIL_WINDOW_MS,
     DEFAULT_ECHO_TAIL_WINDOW_MS,
 )
 from .hub_client import HubClient
@@ -231,6 +232,9 @@ def _env_int(env_name: str, default: int) -> int:
 def _load_echo_barge_in_config() -> dict[str, Any]:
     settings = {
         "echo_tail_window_ms": _env_float("BRIDGE_ECHO_TAIL_WINDOW_MS", DEFAULT_ECHO_TAIL_WINDOW_MS),
+        "echo_onset_tail_window_ms": _env_float(
+            "BRIDGE_ECHO_ONSET_TAIL_WINDOW_MS", DEFAULT_ECHO_ONSET_TAIL_WINDOW_MS
+        ),
         "echo_cutoff_cushion_words": _env_int(
             "BRIDGE_ECHO_CUTOFF_CUSHION_WORDS", DEFAULT_ECHO_CUTOFF_CUSHION_WORDS
         ),
@@ -243,6 +247,8 @@ def _load_echo_barge_in_config() -> dict[str, Any]:
     }
     if settings["echo_tail_window_ms"] < 0.0:
         raise ValueError("BRIDGE_ECHO_TAIL_WINDOW_MS must be non-negative")
+    if settings["echo_onset_tail_window_ms"] < 0.0:
+        raise ValueError("BRIDGE_ECHO_ONSET_TAIL_WINDOW_MS must be non-negative")
     if settings["echo_cutoff_cushion_words"] < 0:
         raise ValueError("BRIDGE_ECHO_CUTOFF_CUSHION_WORDS must be non-negative")
     if settings["barge_in_min_partial_tokens"] < 1:

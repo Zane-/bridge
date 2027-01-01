@@ -17,6 +17,7 @@ from .echo import (
     DEFAULT_BARGE_IN_MIN_FINAL_TOKENS,
     DEFAULT_BARGE_IN_MIN_PARTIAL_TOKENS,
     DEFAULT_ECHO_CUTOFF_CUSHION_WORDS,
+    DEFAULT_ECHO_ONSET_TAIL_WINDOW_MS,
     DEFAULT_ECHO_TAIL_WINDOW_MS,
     EchoGuard,
     echo_window_text,
@@ -80,6 +81,7 @@ class VoiceWorkerConfig:
     speak_wait_for_room_secs: float = 5.0
     echo_guard_enabled: bool = True
     echo_tail_window_ms: float = DEFAULT_ECHO_TAIL_WINDOW_MS
+    echo_onset_tail_window_ms: float = DEFAULT_ECHO_ONSET_TAIL_WINDOW_MS
     echo_cutoff_cushion_words: int = DEFAULT_ECHO_CUTOFF_CUSHION_WORDS
     barge_in_on_transcript: bool = True
     barge_in_min_partial_tokens: int = DEFAULT_BARGE_IN_MIN_PARTIAL_TOKENS
@@ -93,6 +95,8 @@ class VoiceWorkerConfig:
         validate_worker_token_value(self.worker_token)
         if self.echo_tail_window_ms < 0.0:
             raise ValueError("echo_tail_window_ms must be non-negative")
+        if self.echo_onset_tail_window_ms < 0.0:
+            raise ValueError("echo_onset_tail_window_ms must be non-negative")
         if self.echo_cutoff_cushion_words < 0:
             raise ValueError("echo_cutoff_cushion_words must be non-negative")
         if self.barge_in_min_partial_tokens < 1:
@@ -248,6 +252,7 @@ class VoiceWorkerRuntime:
         self._sleep_fn = sleep_fn or _sleep_or_stop
         self._echo_guard = EchoGuard(
             tail_window_ms=config.echo_tail_window_ms,
+            onset_tail_window_ms=config.echo_onset_tail_window_ms,
             clock_ms=self._clock_ms,
         )
         self._speaking_speech_ids: dict[str, set[str]] = {}
@@ -1015,7 +1020,10 @@ class VoiceWorkerRuntime:
 
                         if self._config.echo_guard_enabled:
                             decision = self._echo_guard.classify_delta(
-                                call_id, text, is_final=delta.is_final
+                                call_id,
+                                text,
+                                is_final=delta.is_final,
+                                onset_ms=delta.onset_ms,
                             )
                             if decision in ("echo", "hold"):
                                 logger.debug("suppressed (%s) delta in call %s", decision, call_id)

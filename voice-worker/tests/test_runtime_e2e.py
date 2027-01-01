@@ -18,6 +18,7 @@ from typing import Any
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 from bridge_voice_worker.echo import (  # noqa: E402
+    DEFAULT_ECHO_ONSET_TAIL_WINDOW_MS,
     DEFAULT_ECHO_TAIL_WINDOW_MS,
     EchoGuard,
     echo_window_text,
@@ -420,18 +421,22 @@ class Voice1bUnitTests(unittest.TestCase):
         self.assertEqual(guard.tail_window_ms, DEFAULT_ECHO_TAIL_WINDOW_MS)
         self.assertGreaterEqual(guard.tail_window_ms, 2500.0)
 
-        # Late finalization (~2.0s post-speech) still matches; expires past 2.5s.
+        # Late finalization (~2.0s post-speech) matches ONLY when audio onset fell during speech or
+        # within the shorter acoustic allowance; providers without onset fall back to 600ms.
         guard.begin_speech("c1", "s1", "Using kokoro onnx for local voice synthesis right now.")
         guard.end_speech("c1", "s1", "Using kokoro onnx for local voice synthesis right now.")
         now[0] = 3000.0
-        self.assertTrue(guard.is_echo("c1", "using kokoro wongs for voice synthesis"))
-        self.assertTrue(guard.is_echo("c1", "wongs for voice synthesis"))
-        self.assertTrue(guard.is_echo("c1", "right now"))
-        self.assertFalse(guard.is_echo("c1", "go ahead"))
-        # Backchannel/short partial holds still work cleanly.
-        self.assertEqual(guard.classify_delta("c1", "right now", is_final=False), "hold")
-        now[0] = 3600.0
+        self.assertTrue(guard.is_echo("c1", "using kokoro wongs for voice synthesis", onset_ms=800.0))
+        self.assertTrue(guard.is_echo("c1", "wongs for voice synthesis", onset_ms=1200.0))
+        self.assertTrue(guard.is_echo("c1", "right now", onset_ms=900.0))
+        self.assertFalse(guard.is_echo("c1", "go ahead", onset_ms=900.0))
         self.assertFalse(guard.is_echo("c1", "using kokoro onnx for voice synthesis"))
+        self.assertFalse(guard.is_echo("c1", "using kokoro onnx for voice synthesis", onset_ms=1700.0))
+        # Backchannel/short partial holds apply when audio onset is eligible, not to late answers.
+        self.assertEqual(guard.classify_delta("c1", "right now", is_final=False, onset_ms=900.0), "hold")
+        self.assertEqual(guard.classify_delta("c1", "right now", is_final=False, onset_ms=1700.0), "allow")
+        now[0] = 3600.0
+        self.assertFalse(guard.is_echo("c1", "using kokoro onnx for voice synthesis", onset_ms=800.0))
 
         # Phonetic drift ("SQLite" -> "eskew light", dropped word, garbled first word).
         guard.begin_speech("c1", "s2", "The voice worker uses SQLite for storage.")
@@ -440,12 +445,19 @@ class Voice1bUnitTests(unittest.TestCase):
         self.assertTrue(guard.is_echo("c1", "voice worker uses eskew light"))
         self.assertFalse(guard.is_echo("c1", "actually check the cargo tests"))
         self.assertFalse(guard.is_echo("c1", "the voice worker is broken now"))
-        # Distinct phrase containing "wait" inside an echoed line is still suppressed.
+        # Distinct phrase containing "wait" inside an echoed line is still suppressed (and drift
+        # elsewhere in the line still matches when "wait" is aligned exactly).
         guard.begin_speech("c1", "s3", "Please wait for the Rust build to finish cleanly.")
         self.assertTrue(guard.is_echo("c1", "wait for the rust build"))
         self.assertFalse(guard.is_echo("c1", "wait hold on"))
         self.assertFalse(guard.is_echo("c1", "hang on"))
         self.assertFalse(guard.is_echo("c1", "excuse me"))
+        guard.clear_call("c1")
+        guard.begin_speech("c1", "s4", "Please wait for the kokoro onnx build to finish.")
+        self.assertTrue(guard.is_echo("c1", "wait for the kokoro wongs build"))
+        guard.clear_call("c1")
+        guard.begin_speech("c1", "s5", "Please don't restart the hub.")
+        self.assertTrue(guard.is_echo("c1", "don't restart the hub"))
 
         # Cross-window bleed spanning end of turn 1 and start of turn 2.
         guard.clear_call("c1")
@@ -468,6 +480,103 @@ class Voice1bUnitTests(unittest.TestCase):
             echo_window_text(full, "one two", timing_source="estimated", interrupted=False, cushion_words=4),
             full,
         )
+
+    def test_echo_guard_allows_corrections_in_agents_own_words(self) -> None:
+        guard = EchoGuard(clock_ms=lambda: 1000.0)
+        guard.begin_speech("c1", "s1", "Next I will merge the pull request and restart the hub.")
+        for correction in (
+            "No, merge the pull request",
+            "don't restart the hub",
+            "never restart the hub",
+            "do not merge the pull request",
+            "stop, merge the pull request",
+            "wait, restart the hub",
+        ):
+            self.assertEqual(
+                guard.classify_delta("c1", correction, is_final=True),
+                "allow",
+                correction,
+            )
+
+        guard.clear_call("c1")
+        guard.begin_speech("c1", "s2", "I think we should deploy the hub tonight.")
+        self.assertEqual(
+            guard.classify_delta("c1", "we should not deploy the hub tonight", is_final=True),
+            "allow",
+        )
+
+        # Agent having a negation/command word elsewhere must not excuse a correction.
+        guard.clear_call("c1")
+        guard.begin_speech("c1", "s3", "There is no conflict, so next I will merge the pull request.")
+        self.assertEqual(guard.classify_delta("c1", "No, merge the pull request", is_final=True), "allow")
+
+        # Dropping a negation word from the agent's line flips meaning and must not be suppressed.
+        guard.clear_call("c1")
+        guard.begin_speech("c1", "s4", "I will not restart the hub tonight.")
+        self.assertEqual(guard.classify_delta("c1", "I will restart the hub tonight.", is_final=True), "allow")
+
+        # Fuzzy token matching must never equate a command word ("stop") with a similar word ("step").
+        guard.clear_call("c1")
+        guard.begin_speech("c1", "s5", "Next step is to merge the pull request.")
+        self.assertEqual(guard.classify_delta("c1", "Stop, is to merge the pull request.", is_final=True), "allow")
+
+    def test_echo_guard_allows_post_speech_answers_and_skips_long_similarity_fallback(self) -> None:
+        now = [1000.0]
+        guard = EchoGuard(clock_ms=lambda: now[0])
+        self.assertEqual(guard.onset_tail_window_ms, DEFAULT_ECHO_ONSET_TAIL_WINDOW_MS)
+
+        cases = (
+            ("The branch is ready. Do you want me to ship it?", "Ship it."),
+            ("Should I merge it now or wait for review?", "merge it now"),
+            ("Should I merge it now or wait for review?", "Wait for review."),
+            ("Should we pick the first or second option?", "second option"),
+            ("Should we use Postgres for the cache or Redis?", "use Postgres for the cache"),
+        )
+        for idx, (agent_line, reply) in enumerate(cases):
+            now[0] = 1000.0
+            guard.clear_call("c1")
+            guard.begin_speech("c1", f"s-{idx}", agent_line)
+            guard.end_speech("c1", f"s-{idx}", agent_line)
+            # Final arrives 1.8 s after agent finishes.
+            now[0] = 2800.0
+            self.assertEqual(
+                guard.classify_delta("c1", reply, is_final=True, onset_ms=1700.0),
+                "allow",
+                f"onset after speech: {reply}",
+            )
+            self.assertEqual(
+                guard.classify_delta("c1", reply, is_final=True),
+                "allow",
+                f"no onset past 600ms: {reply}",
+            )
+            # Echo that actually started while the agent was speaking is still suppressed.
+            self.assertEqual(
+                guard.classify_delta("c1", reply, is_final=True, onset_ms=800.0),
+                "echo",
+                f"onset during speech: {reply}",
+            )
+
+        # Long non-matching partials (>12 tokens) skip joined SequenceMatcher fallback entirely.
+        from unittest.mock import patch
+
+        from bridge_voice_worker.echo import _matches_joined_similarity
+
+        guard.clear_call("c1")
+        long_line = " ".join(f"agentword{i}" for i in range(120))
+        long_partial = " ".join(f"humanword{i}" for i in range(31))
+        guard.begin_speech("c1", "s-long", long_line)
+        self.assertEqual(guard.classify_delta("c1", long_partial, is_final=False), "allow")
+        with patch("bridge_voice_worker.echo.difflib.SequenceMatcher") as seq_mock:
+            self.assertFalse(
+                _matches_joined_similarity(
+                    tuple(long_partial.split()),
+                    tuple(long_line.split()),
+                    char_similarity_threshold=0.80,
+                    delta_critical=frozenset(),
+                    source_negations=frozenset(),
+                )
+            )
+            self.assertEqual(seq_mock.call_count, 0)
 
     def test_should_barge_in_filters_backchannels_and_short_partials(self) -> None:
         for cmd in ("stop", "wait", "hold on", "hang on", "excuse me", "pause", "quiet", "cancel", "shh", "wait hold on"):
@@ -1083,18 +1192,35 @@ class Voice1bRuntimeTests(unittest.TestCase):
                     yield TtsChunk(pcm_samples=24_000, sample_rate_hz=24_000, timings=())
 
         class TailEchoStt:
-            async def transcribe(
-                self, call_id: str, speaker_id: str, speaker_kind: str, audio_frames: AsyncIterator[bytes]
-            ) -> AsyncIterator[TranscriptDelta]:
-                async for _ in audio_frames:
-                    yield TranscriptDelta(
-                        call_id=call_id,
-                        speaker_id=speaker_id,
+            def __init__(self) -> None:
+                self._deltas = [
+                    TranscriptDelta(
+                        call_id="call-1",
+                        speaker_id="user:zane",
                         speaker_kind="human",
                         text="dispatcher restarted cleanly after",
                         is_final=True,
                         seq=1,
-                    )
+                        onset_ms=1000.0,  # began while agent was speaking
+                    ),
+                    TranscriptDelta(
+                        call_id="call-1",
+                        speaker_id="user:zane",
+                        speaker_kind="human",
+                        text="restarted cleanly",
+                        is_final=True,
+                        seq=2,
+                        onset_ms=1700.0,  # human reply began >600ms after interrupt
+                    ),
+                ]
+
+            async def transcribe(
+                self, call_id: str, speaker_id: str, speaker_kind: str, audio_frames: AsyncIterator[bytes]
+            ) -> AsyncIterator[TranscriptDelta]:
+                del call_id, speaker_id, speaker_kind
+                async for _ in audio_frames:
+                    if self._deltas:
+                        yield self._deltas.pop(0)
 
         class InterruptOnChunkPub(_FakeAgentPublisher):
             async def play_chunk(self, chunk: TtsChunk, cancel_event: asyncio.Event) -> int:
@@ -1136,11 +1262,15 @@ class Voice1bRuntimeTests(unittest.TestCase):
                 await _wait_until(
                     lambda: any(sid == "s-untimed" and b["state"] == "interrupted" for _, sid, b in hub.speech_reports)
                 )
-                # Simulate 1.5s latency (beyond old 600ms tail window) before Whisper emits cutoff echo.
+                # Simulate 1.5s latency (beyond old 600ms tail window): echo that started during
+                # speech is suppressed, while an answer that began after speech ended is kept.
                 now[0] = 2500.0
                 frames_q.put_nowait(b"\x01" * 160)
                 await asyncio.sleep(0.06)
                 self.assertEqual(hub.transcripts, [])
+                frames_q.put_nowait(b"\x02" * 160)
+                await _wait_until(lambda: len(hub.transcripts) == 1)
+                self.assertEqual(hub.transcripts[0][1]["text"], "restarted cleanly")
                 frames_q.put_nowait(None)
             finally:
                 stop.set()

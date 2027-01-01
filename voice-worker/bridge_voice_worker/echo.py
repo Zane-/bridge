@@ -108,6 +108,7 @@ _BACKCHANNEL_PHRASES = frozenset(
     }
 )
 DEFAULT_ECHO_TAIL_WINDOW_MS = 2500.0
+DEFAULT_ECHO_ONSET_TAIL_WINDOW_MS = 600.0
 DEFAULT_ECHO_MIN_PHRASE_TOKENS = 3
 DEFAULT_ECHO_MIN_TWO_TOKEN_CHARS = 12
 DEFAULT_ECHO_MIN_TWO_TOKEN_FINAL_CHARS = 6
@@ -118,7 +119,102 @@ DEFAULT_BARGE_IN_MIN_PARTIAL_TOKENS = 3
 DEFAULT_BARGE_IN_MIN_FINAL_TOKENS = 2
 _FUZZY_TOKEN_MIN_LEN = 4
 _FUZZY_TOKEN_RATIO = 0.75
+_MAX_JOINED_SIMILARITY_TOKENS = 12
+_NEGATION_CONTRACTION_STEMS = frozenset(
+    {
+        "ain",
+        "aren",
+        "can",
+        "couldn",
+        "didn",
+        "doesn",
+        "don",
+        "hadn",
+        "hasn",
+        "haven",
+        "isn",
+        "mustn",
+        "needn",
+        "shan",
+        "shouldn",
+        "wasn",
+        "weren",
+        "won",
+        "wouldn",
+    }
+)
+_NEGATION_WORDS = frozenset(
+    {
+        "no",
+        "not",
+        "never",
+        "nope",
+        "nah",
+        "none",
+        "nothing",
+        "neither",
+        "nor",
+        "cannot",
+        "without",
+        "aint",
+        "arent",
+        "cant",
+        "couldnt",
+        "didnt",
+        "doesnt",
+        "dont",
+        "hadnt",
+        "hasnt",
+        "havent",
+        "isnt",
+        "mustnt",
+        "neednt",
+        "shant",
+        "shouldnt",
+        "wasnt",
+        "werent",
+        "wont",
+        "wouldnt",
+    }
+)
+_CRITICAL_WORDS = (
+    _EXPLICIT_BARGE_IN_WORDS
+    | _NEGATION_WORDS
+    | {"hang", "excuse", "abort", "undo", "revert", "skip", "wrong", "actually", "instead"}
+)
 EchoDecision = Literal["allow", "hold", "echo"]
+
+
+def _critical_token_indices(tokens: tuple[str, ...]) -> frozenset[int]:
+    """Return token indices of negation/command words (including split ``n't`` contractions)."""
+    indices: set[int] = set()
+    for i, tok in enumerate(tokens):
+        if tok in _CRITICAL_WORDS:
+            indices.add(i)
+        elif tok == "t" and i > 0 and tokens[i - 1] in _NEGATION_CONTRACTION_STEMS:
+            indices.add(i - 1)
+            indices.add(i)
+    return frozenset(indices)
+
+
+def _negation_token_indices(tokens: tuple[str, ...]) -> frozenset[int]:
+    """Return token indices of negation words (including split ``n't`` contractions)."""
+    indices: set[int] = set()
+    for i, tok in enumerate(tokens):
+        if tok in _NEGATION_WORDS:
+            indices.add(i)
+        elif tok == "t" and i > 0 and tokens[i - 1] in _NEGATION_CONTRACTION_STEMS:
+            indices.add(i - 1)
+            indices.add(i)
+    return frozenset(indices)
+
+
+def _contraction_pairs(tokens: tuple[str, ...]) -> tuple[tuple[int, int], ...]:
+    return tuple(
+        (i - 1, i)
+        for i, tok in enumerate(tokens)
+        if tok == "t" and i > 0 and tokens[i - 1] in _NEGATION_CONTRACTION_STEMS
+    )
 
 
 def normalize_tokens(text: str) -> tuple[str, ...]:
@@ -232,12 +328,19 @@ def _contains_contiguous(source_tokens: tuple[str, ...], needle: tuple[str, ...]
 def _tokens_similar(left: str, right: str) -> bool:
     if left == right:
         return True
+    if left in _CRITICAL_WORDS or right in _CRITICAL_WORDS:
+        return False
     min_len = min(len(left), len(right))
     if min_len < _FUZZY_TOKEN_MIN_LEN:
         return False
     if max(len(left), len(right)) > min_len * 1.6 + 1:
         return False
-    return difflib.SequenceMatcher(None, left, right).ratio() >= _FUZZY_TOKEN_RATIO
+    matcher = difflib.SequenceMatcher(None, left, right)
+    if matcher.real_quick_ratio() < _FUZZY_TOKEN_RATIO:
+        return False
+    if matcher.quick_ratio() < _FUZZY_TOKEN_RATIO:
+        return False
+    return matcher.ratio() >= _FUZZY_TOKEN_RATIO
 
 
 def _matches_ordered_window(
@@ -246,33 +349,64 @@ def _matches_ordered_window(
     *,
     needed: int,
     fuzzy_tokens: bool,
+    delta_critical: frozenset[int],
+    source_negations: frozenset[int],
+    delta_contractions: tuple[tuple[int, int], ...],
 ) -> bool:
     count = len(delta_tokens)
     max_span = count + 2
     src_len = len(source_tokens)
-    matcher = _tokens_similar if fuzzy_tokens else (lambda a, b: a == b)
+
+    def _token_match(si: int, di: int) -> bool:
+        if source_tokens[si] == delta_tokens[di]:
+            return True
+        if not fuzzy_tokens or di in delta_critical:
+            return False
+        return _tokens_similar(source_tokens[si], delta_tokens[di])
+
     for start in range(src_len):
         limit = min(src_len, start + max_span)
-        # Allow a single leading delta token mismatch (e.g. garbled first word from Whisper).
+        # Allow a single leading delta token mismatch (e.g. garbled first word from Whisper),
+        # unless that leading token is a negation or command word.
         for di_start in (0, 1):
+            if di_start == 1 and 0 in delta_critical:
+                continue
             if di_start >= count or count - di_start < needed:
                 continue
-            if not matcher(source_tokens[start], delta_tokens[di_start]):
+            if not _token_match(start, di_start):
                 continue
             di = di_start
-            matched = 0
+            matched_di_to_si: dict[int, int] = {}
+            matched_sis: set[int] = set()
+            first_si = start
+            last_si = start
             for si in range(start, limit):
                 if di >= count:
                     break
-                if matcher(source_tokens[si], delta_tokens[di]):
-                    matched += 1
+                if _token_match(si, di):
+                    matched_di_to_si[di] = si
+                    matched_sis.add(si)
+                    last_si = si
                     di += 1
-                elif di + 1 < count and matcher(source_tokens[si], delta_tokens[di + 1]):
-                    # Tolerate one dropped/substituted delta token without losing alignment.
-                    matched += 1
+                elif di not in delta_critical and di + 1 < count and _token_match(si, di + 1):
+                    # Tolerate one dropped/substituted non-critical delta token without losing alignment.
+                    matched_di_to_si[di + 1] = si
+                    matched_sis.add(si)
+                    last_si = si
                     di += 2
-            if matched >= needed:
-                return True
+            if len(matched_di_to_si) < needed:
+                continue
+            if not delta_critical.issubset(matched_di_to_si):
+                continue
+            if any(
+                matched_di_to_si[second] != matched_di_to_si[first] + 1
+                for first, second in delta_contractions
+            ):
+                continue
+            # Never suppress when the spanned agent window contained a negation word the delta dropped.
+            if any(first_si <= nsi <= last_si and nsi not in matched_sis for nsi in source_negations):
+                continue
+            return True
     return False
 
 
@@ -281,10 +415,18 @@ def _matches_joined_similarity(
     source_tokens: tuple[str, ...],
     *,
     char_similarity_threshold: float,
+    delta_critical: frozenset[int],
+    source_negations: frozenset[int],
 ) -> bool:
     count = len(delta_tokens)
     src_len = len(source_tokens)
-    if count < 3 or src_len == 0 or char_similarity_threshold >= 1.0:
+    if (
+        count < 3
+        or count > _MAX_JOINED_SIMILARITY_TOKENS
+        or src_len == 0
+        or char_similarity_threshold >= 1.0
+        or delta_critical
+    ):
         return False
     delta_joined = " ".join(delta_tokens)
     delta_len = len(delta_joined)
@@ -292,8 +434,11 @@ def _matches_joined_similarity(
         return False
     min_win = max(1, count - 1)
     max_win = min(src_len, count + 2)
+    matcher = difflib.SequenceMatcher(None, "", delta_joined)
     for win in range(min_win, max_win + 1):
         for start in range(src_len - win + 1):
+            if any(start <= nsi < start + win for nsi in source_negations):
+                continue
             cand = " ".join(source_tokens[start : start + win])
             cand_len = len(cand)
             if cand_len == 0:
@@ -301,7 +446,12 @@ def _matches_joined_similarity(
             # Cheap length upper-bound check before SequenceMatcher.
             if (2.0 * min(delta_len, cand_len)) / (delta_len + cand_len) < char_similarity_threshold:
                 continue
-            if difflib.SequenceMatcher(None, delta_joined, cand).ratio() >= char_similarity_threshold:
+            matcher.set_seq1(cand)
+            if matcher.real_quick_ratio() < char_similarity_threshold:
+                continue
+            if matcher.quick_ratio() < char_similarity_threshold:
+                continue
+            if matcher.ratio() >= char_similarity_threshold:
                 return True
     return False
 
@@ -334,15 +484,35 @@ def _matches_active_tokens(
     if count < min_phrase_tokens:
         return False
 
-    # Contiguous exact window check first.
+    # Contiguous exact window check first (preserves every word including negations/commands in place).
     if _contains_contiguous(source_tokens, delta_tokens):
         return True
 
-    # Fuzzy ordered match (tolerates dropped words, garbled first word, or ASR token drift).
+    delta_critical = _critical_token_indices(delta_tokens)
+    delta_contractions = _contraction_pairs(delta_tokens)
+    source_negations = _negation_token_indices(source_tokens)
+
+    # Fuzzy ordered match (tolerates dropped/drifted non-critical words only).
     needed = max(min_phrase_tokens, math.ceil(count * containment_threshold))
-    if _matches_ordered_window(delta_tokens, source_tokens, needed=needed, fuzzy_tokens=False):
+    if _matches_ordered_window(
+        delta_tokens,
+        source_tokens,
+        needed=needed,
+        fuzzy_tokens=False,
+        delta_critical=delta_critical,
+        source_negations=source_negations,
+        delta_contractions=delta_contractions,
+    ):
         return True
-    if _matches_ordered_window(delta_tokens, source_tokens, needed=needed, fuzzy_tokens=True):
+    if _matches_ordered_window(
+        delta_tokens,
+        source_tokens,
+        needed=needed,
+        fuzzy_tokens=True,
+        delta_critical=delta_critical,
+        source_negations=source_negations,
+        delta_contractions=delta_contractions,
+    ):
         return True
 
     # Phonetic/split-word ASR drift fallback (e.g. "kokoro-onnx" -> "kokoro wongs").
@@ -350,6 +520,8 @@ def _matches_active_tokens(
         delta_tokens,
         source_tokens,
         char_similarity_threshold=char_similarity_threshold,
+        delta_critical=delta_critical,
+        source_negations=source_negations,
     )
 
 
@@ -367,6 +539,7 @@ class EchoGuard:
         self,
         *,
         tail_window_ms: float = DEFAULT_ECHO_TAIL_WINDOW_MS,
+        onset_tail_window_ms: float = DEFAULT_ECHO_ONSET_TAIL_WINDOW_MS,
         min_phrase_tokens: int = DEFAULT_ECHO_MIN_PHRASE_TOKENS,
         min_two_token_chars: int = DEFAULT_ECHO_MIN_TWO_TOKEN_CHARS,
         min_two_token_final_chars: int = DEFAULT_ECHO_MIN_TWO_TOKEN_FINAL_CHARS,
@@ -375,6 +548,7 @@ class EchoGuard:
         clock_ms: Callable[[], float] | None = None,
     ) -> None:
         self.tail_window_ms = max(0.0, tail_window_ms)
+        self.onset_tail_window_ms = max(0.0, onset_tail_window_ms)
         self.min_phrase_tokens = max(2, min_phrase_tokens)
         self.min_two_token_chars = max(1, min_two_token_chars)
         self.min_two_token_final_chars = max(1, min_two_token_final_chars)
@@ -411,10 +585,37 @@ class EchoGuard:
         self._windows[call_id] = updated
         self._prune(call_id, now)
 
-    def classify_delta(self, call_id: str, text: str, *, is_final: bool) -> EchoDecision:
+    def _window_eligible(
+        self,
+        entry: _ActiveSpeechWindow,
+        *,
+        now_ms: float,
+        onset_ms: float | None,
+    ) -> bool:
+        if entry.ended_at_ms is None:
+            return True
+        allowance = min(self.tail_window_ms, self.onset_tail_window_ms)
+        if allowance <= 0.0:
+            return False
+        if onset_ms is not None:
+            return onset_ms <= entry.ended_at_ms + allowance
+        # Providers without audio onset timestamps fall back to the shorter acoustic tail.
+        return (now_ms - entry.ended_at_ms) <= allowance
+
+    def classify_delta(
+        self,
+        call_id: str,
+        text: str,
+        *,
+        is_final: bool,
+        onset_ms: float | None = None,
+    ) -> EchoDecision:
         """Return ``'echo'``, ``'hold'`` (growing 1-2 word partial matching agent), or ``'allow'``."""
         now = self._clock_ms()
-        entries = self._prune(call_id, now)
+        pruned = self._prune(call_id, now)
+        if not pruned:
+            return "allow"
+        entries = [entry for entry in pruned if self._window_eligible(entry, now_ms=now, onset_ms=onset_ms)]
         if not entries:
             return "allow"
         delta_tokens = normalize_tokens(text)
@@ -448,8 +649,8 @@ class EchoGuard:
             return "hold"
         return "allow"
 
-    def is_echo(self, call_id: str, text: str) -> bool:
-        return self.classify_delta(call_id, text, is_final=True) == "echo"
+    def is_echo(self, call_id: str, text: str, *, onset_ms: float | None = None) -> bool:
+        return self.classify_delta(call_id, text, is_final=True, onset_ms=onset_ms) == "echo"
 
     def clear_call(self, call_id: str) -> None:
         self._windows.pop(call_id, None)

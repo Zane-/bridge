@@ -15,6 +15,7 @@ import math
 import os
 import re
 import sys
+import time
 from collections.abc import AsyncIterator, Callable, Iterable
 from dataclasses import dataclass, replace
 from pathlib import Path
@@ -293,10 +294,12 @@ class MlxWhisperSttProvider:
         *,
         transcribe_fn: Callable[..., dict[str, Any]] | None = None,
         np_module: Any = None,
+        clock_ms: Callable[[], float] | None = None,
     ) -> None:
         self.config = config or LocalSttConfig()
         self._transcribe_fn = transcribe_fn
         self._np = np_module
+        self._clock_ms = clock_ms or (lambda: time.monotonic() * 1000.0)
         self._executor = concurrent.futures.ThreadPoolExecutor(
             max_workers=1, thread_name_prefix="mlx-whisper"
         )
@@ -372,6 +375,7 @@ class MlxWhisperSttProvider:
         text: str,
         *,
         is_final: bool,
+        onset_ms: float | None = None,
     ) -> TranscriptDelta:
         self._seq += 1
         return TranscriptDelta(
@@ -381,6 +385,7 @@ class MlxWhisperSttProvider:
             text=text,
             is_final=is_final,
             seq=self._seq,
+            onset_ms=onset_ms,
         )
 
     async def transcribe(
@@ -398,9 +403,9 @@ class MlxWhisperSttProvider:
         max_utterance_samples = max(min_voiced_samples, int(round(self.config.max_utterance_secs * rate)))
         pre_roll_max_bytes = max(0, int(round(self.config.pre_roll_secs * rate)) * 2)
 
-        final_queue: asyncio.Queue[tuple[bytes, int]] = asyncio.Queue()
+        final_queue: asyncio.Queue[tuple[bytes, int, float | None]] = asyncio.Queue()
         wake = asyncio.Event()
-        pending_partial: tuple[bytes, int] | None = None
+        pending_partial: tuple[bytes, int, float | None] | None = None
         current_gen_id = 0
         eof_seen = False
         reader_error: BaseException | None = None
@@ -411,16 +416,18 @@ class MlxWhisperSttProvider:
             pre_roll = bytearray()
             utterance = bytearray()
             in_speech = False
+            utterance_onset_ms: float | None = None
             voiced_samples = 0
             silence_samples = 0
             last_partial_samples = 0
             continuation = False  # this segment follows a max-length split
 
             def _reset_and_advance() -> None:
-                nonlocal in_speech, voiced_samples, silence_samples, last_partial_samples
-                nonlocal current_gen_id, pending_partial, continuation
+                nonlocal in_speech, utterance_onset_ms, voiced_samples, silence_samples
+                nonlocal last_partial_samples, current_gen_id, pending_partial, continuation
                 utterance.clear()
                 in_speech = False
+                utterance_onset_ms = None
                 continuation = False
                 voiced_samples = 0
                 silence_samples = 0
@@ -429,9 +436,10 @@ class MlxWhisperSttProvider:
                 pending_partial = None
 
             def _finalize_current(*, split: bool = False) -> None:
-                nonlocal in_speech, silence_samples, continuation
+                nonlocal in_speech, utterance_onset_ms, silence_samples, continuation
                 gen = current_gen_id
                 pcm = bytes(utterance)
+                onset = utterance_onset_ms
                 # The tail of speech that already passed the minimum is kept however short it is.
                 enough_voice = voiced_samples >= min_voiced_samples or (
                     continuation and voiced_samples > 0
@@ -447,13 +455,14 @@ class MlxWhisperSttProvider:
                 carried_silence = silence_samples
                 _reset_and_advance()
                 if enough_voice:
-                    final_queue.put_nowait((pcm, gen))
+                    final_queue.put_nowait((pcm, gen, onset))
                     wake.set()
                     if split:
                         # Stay in speech; a pause that straddles the split still counts in full.
                         in_speech = True
                         continuation = True
                         silence_samples = carried_silence
+                        utterance_onset_ms = self._clock_ms()
 
             try:
                 async for raw_frame in audio_frames:
@@ -473,6 +482,7 @@ class MlxWhisperSttProvider:
                     if not in_speech:
                         if voiced:
                             in_speech = True
+                            utterance_onset_ms = self._clock_ms()
                             utterance.extend(pre_roll)
                             pre_roll.clear()
                             voiced_samples = 0
@@ -506,7 +516,7 @@ class MlxWhisperSttProvider:
                         and (utterance_samples - last_partial_samples) >= partial_interval_samples
                     ):
                         last_partial_samples = utterance_samples
-                        pending_partial = (bytes(utterance), current_gen_id)
+                        pending_partial = (bytes(utterance), current_gen_id, utterance_onset_ms)
                         wake.set()
 
                 if in_speech:
@@ -525,17 +535,24 @@ class MlxWhisperSttProvider:
         try:
             while True:
                 if not final_queue.empty():
-                    pcm, gen = final_queue.get_nowait()
+                    pcm, gen, onset = final_queue.get_nowait()
                     had_partial = gen in emitted_partial_gens
                     emitted_partial_gens.discard(gen)
                     last_emitted_text_by_gen.pop(gen, None)
                     text = await self.transcribe_pcm16(pcm)
                     if text or had_partial:
-                        yield self._next_delta(call_id, speaker_id, speaker_kind, text, is_final=True)
+                        yield self._next_delta(
+                            call_id,
+                            speaker_id,
+                            speaker_kind,
+                            text,
+                            is_final=True,
+                            onset_ms=onset,
+                        )
                     continue
 
                 if pending_partial is not None and not eof_seen:
-                    pcm, gen = pending_partial
+                    pcm, gen, onset = pending_partial
                     pending_partial = None
                     if gen != current_gen_id:
                         continue
@@ -547,7 +564,12 @@ class MlxWhisperSttProvider:
                         emitted_partial_gens.add(gen)
                         last_emitted_text_by_gen[gen] = partial_text
                         yield self._next_delta(
-                            call_id, speaker_id, speaker_kind, partial_text, is_final=False
+                            call_id,
+                            speaker_id,
+                            speaker_kind,
+                            partial_text,
+                            is_final=False,
+                            onset_ms=onset,
                         )
                     continue
 

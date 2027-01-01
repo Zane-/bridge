@@ -499,6 +499,59 @@ class LocalVendorsTests(unittest.TestCase):
         finally:
             stt.close()
 
+    def test_mlx_whisper_records_voiced_onset_ms_on_partial_and_final_deltas(self) -> None:
+        now = [100.0]
+
+        def fake_transcribe(audio: Any, **kwargs: Any) -> dict[str, Any]:
+            del audio, kwargs
+            return {"text": "ship it"}
+
+        cfg = LocalSttConfig(
+            sample_rate_hz=1_000,
+            vad_rms_threshold=0.02,
+            min_utterance_secs=0.1,
+            partial_interval_secs=0.1,
+            silence_finalize_secs=0.2,
+            max_utterance_secs=0.5,
+            pre_roll_secs=0.2,
+        )
+        stt = MlxWhisperSttProvider(cfg, transcribe_fn=fake_transcribe, clock_ms=lambda: now[0])
+        try:
+            steps = [
+                (100.0, _silence_pcm16(100)),  # pre-roll at t=100 (must NOT become onset)
+                (1250.0, _tone_pcm16(150, amplitude=2_000)),  # first voiced frame at t=1250
+                (1400.0, _tone_pcm16(150, amplitude=2_000)),  # triggers partial
+                (1600.0, _silence_pcm16(250)),  # finalizes utterance at t=1600
+                (4000.0, _tone_pcm16(300, amplitude=2_000)),  # max-length split part 1 at t=4000
+                (4400.0, _tone_pcm16(300, amplitude=2_000)),  # triggers split; continuation onset=4400
+                (4550.0, _tone_pcm16(150, amplitude=2_000)),  # voiced audio in continuation segment
+                (4700.0, _silence_pcm16(250)),  # finalizes continuation segment
+            ]
+
+            async def _frames() -> AsyncIterator[bytes]:
+                for ts, pcm in steps:
+                    now[0] = ts
+                    yield pcm
+                    await asyncio.sleep(0)
+
+            async def _collect() -> list[TranscriptDelta]:
+                return [
+                    d
+                    async for d in stt.transcribe("call-1", "user:zane", "human", _frames())
+                ]
+
+            deltas = asyncio.run(_collect())
+            finals = [d for d in deltas if d.is_final]
+            self.assertEqual(len(finals), 3)
+            # First utterance keeps voiced onset (1250), not pre-roll (100) and not post-Whisper time.
+            self.assertEqual(finals[0].onset_ms, 1250.0)
+            self.assertEqual(finals[1].onset_ms, 4000.0)
+            self.assertEqual(finals[2].onset_ms, 4400.0)
+            for partial in [d for d in deltas if not d.is_final]:
+                self.assertIn(partial.onset_ms, (1250.0, 4000.0, 4400.0))
+        finally:
+            stt.close()
+
     def test_worker_echo_barge_in_env_config_fails_fast_on_invalid_values(self) -> None:
         from bridge_voice_worker.worker import _load_echo_barge_in_config
 
@@ -506,6 +559,7 @@ class LocalVendorsTests(unittest.TestCase):
             os.environ,
             {
                 "BRIDGE_ECHO_TAIL_WINDOW_MS": "3000",
+                "BRIDGE_ECHO_ONSET_TAIL_WINDOW_MS": "500",
                 "BRIDGE_ECHO_CUTOFF_CUSHION_WORDS": "4",
                 "BRIDGE_BARGE_IN_MIN_PARTIAL_TOKENS": "4",
                 "BRIDGE_BARGE_IN_MIN_FINAL_TOKENS": "3",
@@ -515,12 +569,16 @@ class LocalVendorsTests(unittest.TestCase):
                 _load_echo_barge_in_config(),
                 {
                     "echo_tail_window_ms": 3000.0,
+                    "echo_onset_tail_window_ms": 500.0,
                     "echo_cutoff_cushion_words": 4,
                     "barge_in_min_partial_tokens": 4,
                     "barge_in_min_final_tokens": 3,
                 },
             )
         with mock.patch.dict(os.environ, {"BRIDGE_ECHO_TAIL_WINDOW_MS": "-1"}):
+            with self.assertRaises(ValueError):
+                _load_echo_barge_in_config()
+        with mock.patch.dict(os.environ, {"BRIDGE_ECHO_ONSET_TAIL_WINDOW_MS": "-1"}):
             with self.assertRaises(ValueError):
                 _load_echo_barge_in_config()
         stderr = io.StringIO()

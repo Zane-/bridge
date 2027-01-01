@@ -114,8 +114,8 @@ async fn an_agent_joins_with_its_call_model_and_a_briefing() -> Result<()> {
     item(&hub, "beta", "Another project's work").await?;
     let shelved = item(&hub, "alpha", "Shelved idea").await?;
     let path = format!("/api/items/{shelved}");
-    let patch = Some(json!({ "archived": true }));
-    let (status, body) = send(&hub.server, Method::PATCH, &path, &hub.person, patch).await?;
+    let archive = Some(json!({ "archived": true }));
+    let (status, body) = send(&hub.server, Method::PATCH, &path, &hub.person, archive).await?;
     ensure!(status == StatusCode::OK, "{status}: {body}");
 
     let plain = credential(&hub).await?;

@@ -8,6 +8,8 @@
 # - Tests set their own git identity; the runner needs no git configuration.
 # - Tests marked #[ignore] (live CLI and npm-installing checks) are not run.
 # - timeout-minutes bounds a hung test. A cold cache build fits well inside it.
+# - The Rust builds carry no debug info (the test profile inherits the dev one). With it,
+#   the integration-test binaries and the cached target directory can fill the runner's disk.
 # - The browser smoke test builds the web app from source and serves that build in place
 #   of the page embedded in the hub.
 
@@ -34,6 +36,7 @@ jobs:
     env:
       CARGO_TERM_COLOR: always
       CARGO_INCREMENTAL: "0"
+      CARGO_PROFILE_DEV_DEBUG: "0"
       NO_PROXY: 127.0.0.1,localhost
     steps:
       - uses: actions/checkout@v5
@@ -49,8 +52,8 @@ jobs:
             ~/.cargo/registry
             ~/.cargo/git
             target
-          key: rust-${{ runner.os }}-${{ hashFiles('rust-toolchain.toml', 'Cargo.lock') }}
-          restore-keys: rust-${{ runner.os }}-
+          key: rust-nodebug-${{ runner.os }}-${{ hashFiles('rust-toolchain.toml', 'Cargo.lock') }}
+          restore-keys: rust-nodebug-${{ runner.os }}-
 
       - name: Format
         run: cargo fmt --all -- --check
@@ -99,6 +102,7 @@ jobs:
     env:
       CARGO_TERM_COLOR: always
       CARGO_INCREMENTAL: "0"
+      CARGO_PROFILE_DEV_DEBUG: "0"
       NO_PROXY: 127.0.0.1,localhost
     steps:
       - uses: actions/checkout@v5
@@ -121,8 +125,8 @@ jobs:
             ~/.cargo/registry
             ~/.cargo/git
             target
-          key: rust-${{ runner.os }}-${{ hashFiles('rust-toolchain.toml', 'Cargo.lock') }}
-          restore-keys: rust-${{ runner.os }}-
+          key: rust-nodebug-${{ runner.os }}-${{ hashFiles('rust-toolchain.toml', 'Cargo.lock') }}
+          restore-keys: rust-nodebug-${{ runner.os }}-
 
       - name: Build the hub
         run: cargo build -p bridge-server --locked

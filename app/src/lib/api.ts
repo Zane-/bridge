@@ -875,6 +875,9 @@ export function createBridgeApi(config: ApiClientConfig) {
     shareCallScreenshot: (id: string, payload: { attachment_id: string; caption?: string }) =>
       request<CallLine>('POST', `/api/calls/${encodeURIComponent(id)}/screenshots`, payload),
 
+    setCallActions: (id: string, enabled: boolean) =>
+      request<Call>('POST', `/api/calls/${encodeURIComponent(id)}/actions`, { enabled }),
+
     inviteCallAgent: (id: string, agentId: string) =>
       request<Call>('POST', `/api/calls/${encodeURIComponent(id)}/agents`, {
         agent_id: agentId,

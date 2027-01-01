@@ -14,6 +14,7 @@ import { useSafeAreaInsets } from 'react-native-safe-area-context';
 import { Badge } from '@/components/badge';
 import { BridgeLoader } from '@/components/bridge-loader';
 import { Icon } from '@/components/icon';
+import { CallActionsRow } from '@/components/voice/call-actions-row';
 import { CallBottomDock } from '@/components/voice/call-bottom-dock';
 import { CallOverviewTab } from '@/components/voice/call-overview-tab';
 import { CallParticipantsTab } from '@/components/voice/call-participants-tab';
@@ -563,7 +564,7 @@ export function CallScreen({ callId }: { callId: string }) {
                   },
                 ]}
               >
-                {modeLabel}
+                {isActive && call.agents_can_act ? `${modeLabel} · Agents can act` : modeLabel}
               </Text>
             </View>
           </View>
@@ -1027,6 +1028,8 @@ export function CallScreen({ callId }: { callId: string }) {
               </View>
             ) : (
               <>
+                {isActive && isOwner ? <CallActionsRow call={call} /> : null}
+
                 <Pressable
                   accessibilityRole="button"
                   onPress={() => setMenuView('usage')}

@@ -143,7 +143,7 @@ export function CallOverviewTab({
               </Text>
               <Text style={[typography.caption, { color: colors.textMuted }]}>
                 {floorSpeaker
-                  ? `${floorSpeaker.kind}${floorSpeaker.kind === 'agent' ? ' · read-only' : ''}`
+                  ? `${floorSpeaker.kind}${floorSpeaker.kind === 'agent' && !call.agents_can_act ? ' · read-only' : ''}`
                   : call.ended_at
                     ? 'Saved transcript and undecided proposals remain available.'
                     : audioConnected

@@ -1224,6 +1224,7 @@ async fn member_call_and_readonly_isolation_on_orchestrator_tools() {
         CallScope {
             call_id: "call-1".to_string(),
             project_slug: "alpha".to_string(),
+            may_act: true,
         },
     );
 

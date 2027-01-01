@@ -436,6 +436,16 @@ impl BridgeStore for SqliteStore {
         .await
     }
 
+    async fn set_call_agents_can_act(&self, id: &str, enabled: bool) -> BridgeResult<Call> {
+        let id = id.to_string();
+        let this = self.clone();
+        self.with_conn(move |conn| {
+            let call = calls::set_agents_can_act(conn, &id, enabled)?;
+            Ok(this.show_call(call, true))
+        })
+        .await
+    }
+
     async fn leave_call(
         &self,
         id: &str,

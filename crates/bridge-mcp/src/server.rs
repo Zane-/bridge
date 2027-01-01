@@ -27,7 +27,7 @@ use crate::protocol::{
 };
 use crate::reach::member_receives;
 use crate::state::{McpCaller, McpState};
-use crate::tools::{dispatch_tool, is_call_session_tool, tool_definitions};
+use crate::tools::{CALL_ACTION_TOOLS, dispatch_tool, is_call_session_tool, tool_definitions};
 
 /// Maximum JSON-RPC request body accepted by `POST /mcp` (70 MiB to hold 50 MiB base64 uploads).
 const MAX_MCP_BODY_BYTES: usize = 70 * 1024 * 1024;
@@ -159,7 +159,12 @@ async fn handle_post(
         "tools/list" => {
             let mut tools = tool_definitions();
             if caller.call.is_some() {
-                tools.retain(|tool| is_call_session_tool(&tool.name));
+                // The action tools are listed even while closed: a session lists its tools once,
+                // and actions can be turned on partway through a call.
+                tools.retain(|tool| {
+                    is_call_session_tool(&tool.name)
+                        || CALL_ACTION_TOOLS.contains(&tool.name.as_str())
+                });
             }
             let resp = JsonRpcResponse::ok(req.id, json!({ "tools": tools }));
             json_rpc_response(StatusCode::OK, &resp, incoming_session.as_deref())

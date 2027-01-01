@@ -136,9 +136,9 @@ pub const TOOL_NAMES: [&str; 79] = [
     "bridge_autopilot_delete",
 ];
 
-pub use bridge_core::CALL_SESSION_TOOLS;
+pub use bridge_core::{CALL_ACTION_TOOLS, CALL_SESSION_TOOLS};
 
-/// Returns `true` if a voice call session may call `tool_name`.
+/// Returns `true` if a voice call session may always call `tool_name`, which only reads.
 #[must_use]
 pub fn is_call_session_tool(tool_name: &str) -> bool {
     CALL_SESSION_TOOLS.contains(&tool_name)
@@ -285,15 +285,24 @@ pub fn is_known_tool(tool_name: &str) -> bool {
 }
 
 fn enforce_tool_access(caller: &McpCaller, name: &str) -> Option<ToolCallResult> {
-    if caller.call.is_some() && !is_call_session_tool(name) {
-        return Some(ToolCallResult::error_json(
-            "forbidden",
+    if let Some(call) = &caller.call
+        && !is_call_session_tool(name)
+    {
+        let reason = if !CALL_ACTION_TOOLS.contains(&name) {
             format!(
-                "'{name}' is closed to a call session: it only reads the call's project, and \
-                 what it says goes back as the text of its reply"
-            ),
-            None,
-        ));
+                "'{name}' is closed to a call session. What it says goes back as the text of its \
+                 reply"
+            )
+        } else if call.may_act {
+            // `CALL_ACTION_TOOLS` is all that acting opens, so no profile check follows.
+            return None;
+        } else {
+            format!(
+                "'{name}' is closed right now: a call session changes nothing unless the hub \
+                 owner has turned actions on for this call and a person is waiting for this answer"
+            )
+        };
+        return Some(ToolCallResult::error_json("forbidden", reason, None));
     }
 
     if is_mutating_tool(name) && !caller.role.can_write() {
@@ -377,7 +386,7 @@ pub(crate) async fn dispatch_tool(
         Err(err) => return Ok(held_refusal(caller, &err)),
     };
 
-    // A call session changes nothing on the hub, its own presence included.
+    // A call session is not the agent's own presence on the hub.
     if name != "bridge_register"
         && caller.call.is_none()
         && let Err(err) = state.store.touch_agent(&caller.agent_id).await

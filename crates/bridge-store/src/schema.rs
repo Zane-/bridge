@@ -1483,6 +1483,13 @@ fn ensure_call_wrapup_columns(conn: &Connection) -> BridgeResult<()> {
         )
         .map_err(|err| map_sqlite_err("add call_proposals.screenshots_json", &err))?;
     }
+    if !table_columns(conn, "calls")?.contains("agents_can_act") {
+        conn.execute(
+            "ALTER TABLE calls ADD COLUMN agents_can_act INTEGER NOT NULL DEFAULT 0",
+            [],
+        )
+        .map_err(|err| map_sqlite_err("add calls.agents_can_act", &err))?;
+    }
     Ok(())
 }
 

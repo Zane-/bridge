@@ -1163,6 +1163,7 @@ async fn members_call_sessions_and_read_only_roles_cannot_write() {
         CallScope {
             call_id: "call-1".to_string(),
             project_slug: "alpha".to_string(),
+            may_act: true,
         },
     );
     let call_base = serve(&state, call).await;

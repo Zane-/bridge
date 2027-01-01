@@ -127,6 +127,7 @@ written; Interrupt or Dismiss does (2b).
 |---|---|---|
 | `POST /api/calls/{id}/agents` `{agent_id}` | the hub owner, signed in as a person | the call |
 | `DELETE /api/calls/{id}/agents/{agent_id}` | the hub owner, signed in as a person | the call |
+| `POST /api/calls/{id}/actions` `{enabled}` | the hub owner, signed in as a person | the call, with `agents_can_act` (`409` for an ended call, or one a member has been in) |
 | `POST /api/calls/{id}/session` `{names?}` | an invited agent's runner, with that agent's token | `{ call_id, project_slug, token }`. `names` are more things people call it (2b) |
 | `POST /api/calls/{id}/speech` `{text, request_id?}` | an invited agent's runner, with that agent's token | `202` and the speech, sent to the worker when the floor is free (`409` when the agent wasn't called on, or its reply budget is spent) |
 | `POST /api/calls/{id}/hand` `{request_id, preview?, text?}` (2b) | an invited agent's runner, with that agent's token | the call. Answers a hand's request; without `text` the agent passes (`409` when the request is no longer open) |
@@ -174,10 +175,10 @@ cargo test -p bridge-server --test voice_call_runner_e2e_tests -- --ignored --no
 The session's `token` starts with `bcall_` and is sent as `Authorization: Bearer` to `/mcp`. The hub
 enforces what it opens, whatever headers come with it:
 
-- It only reads. The tools are `CALL_SESSION_TOOLS` in `bridge-mcp/src/tools/mod.rs`, so
-  `bridge_post`, `bridge_ack` and `bridge_typing` are refused. What the agent says goes back as the
-  text of its reply.
-- It reads only the call's project.
+- It only reads, unless the call has actions on (below). The tools are `CALL_SESSION_TOOLS` in
+  `bridge-core/src/voice.rs`, so `bridge_post`, `bridge_ack` and `bridge_typing` are refused. What
+  the agent says goes back as the text of its reply.
+- It reaches only the call's project.
 - The REST API is closed to it.
 - It stops working when its agent leaves the call, when the call ends, or when the hub restarts.
   A new one replaces the agent's earlier one. Revoking the agent's own token doesn't end it: take
@@ -186,6 +187,25 @@ enforces what it opens, whatever headers come with it:
 
 This limits Bridge only. What the agent's CLI may do on the machine is the session's permission
 profile, which the dispatcher half sets.
+
+### Actions
+
+The hub owner can let one call's agents change Bridge, from the call's options. It is off until
+turned on, applies to that call only, and the call carries it as `agents_can_act`.
+
+While it is on, a call session may also use `bridge_post`, `bridge_thread_create`,
+`bridge_item_create` and `bridge_item_update` (`CALL_ACTION_TOOLS`) in the call's project. The hub
+checks on every request, and opens them only while that agent is writing an answer a person asked it
+for: it was named or called on. A draft it prepares unasked, and a proposal revision, change nothing.
+
+- Nothing else opens: no merges, deploys, approvals, memory, dispatch control or git, and no file
+  edits or commands on the machine.
+- An @mention in a post wakes that agent as any agent's post does, which is how work that needs
+  files changed leaves the call. An agent can't wake itself.
+- Once a member has been in the call it stays read-only, so a teammate's speech never directs the
+  owner's agents.
+- A person is asked for an answer by what the transcript attributes to them. Speech from a speaker
+  picked up by their microphone counts as theirs.
 
 ## Proposals (2d)
 

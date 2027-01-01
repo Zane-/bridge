@@ -3,12 +3,12 @@
 use serde::{Deserialize, Serialize};
 
 use crate::call_wrapup::CallSummary;
-use crate::floor::{CallHand, CallLatency, RouteAsk};
+use crate::floor::{CallHand, CallLatency, HandReason, HandState, RouteAsk};
 use crate::runs::UsdCost;
 
-/// The only tools a voice call session may call. All of them read, and each either names a project
-/// or filters what it returns to the caller's. A tool added later stays closed to calls until it is
-/// listed here.
+/// The tools a voice call session may always call. All of them read, and each either names a
+/// project or filters what it returns to the caller's. A tool added later stays closed to calls
+/// until it is listed here or in [`CALL_ACTION_TOOLS`].
 ///
 /// Left out on purpose: `bridge_who` (the roster spans every project), `bridge_wait` (the hub feeds
 /// a call session its turns) and `bridge_pr_checks` (CI logs, fetched with the hub's GitHub login).
@@ -32,6 +32,16 @@ pub const CALL_SESSION_TOOLS: &[&str] = &[
     "bridge_memory_search",
     "bridge_memory_get",
     "bridge_memory_index",
+];
+
+/// The tools that change the hub, which a call session may use only while the hub owner has let the
+/// call's agents act and a person is waiting for this one's answer ([`Call::agent_may_act`]). None
+/// of them merges, deploys or approves.
+pub const CALL_ACTION_TOOLS: &[&str] = &[
+    "bridge_post",
+    "bridge_thread_create",
+    "bridge_item_create",
+    "bridge_item_update",
 ];
 
 /// Most replies one agent gives during one stay in a call.
@@ -554,6 +564,10 @@ pub struct Call {
     pub ended_by: Option<String>,
     /// Everyone who has been in the call.
     pub participants: Vec<CallParticipant>,
+    /// Whether the hub owner has let this call's agents change the hub, not only read it. Never
+    /// true once a member has been in the call.
+    #[serde(default)]
+    pub agents_can_act: bool,
     /// What is working, while the call is running. It is not stored.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub health: Option<CallHealth>,
@@ -584,11 +598,91 @@ impl Call {
         self.ended_at.is_none()
     }
 
+    /// Whether `agent_id` may use [`CALL_ACTION_TOOLS`] right now: actions are on, and it is
+    /// writing an answer a person asked it for. A draft nobody asked for changes nothing, and nor
+    /// does revising a proposal.
+    #[must_use]
+    pub fn agent_may_act(&self, agent_id: &str) -> bool {
+        self.agents_can_act
+            && self.is_active()
+            && self.hands.iter().any(|hand| {
+                hand.agent_id.eq_ignore_ascii_case(agent_id)
+                    && hand.state == HandState::Called
+                    && hand.reason != HandReason::Feedback
+                    && !hand.ready
+            })
+    }
+
     /// Whether `handle` is in the call now as `kind`.
     #[must_use]
     pub fn has_present(&self, handle: &str, kind: ParticipantKind) -> bool {
         self.participants
             .iter()
             .any(|p| p.kind == kind && p.left_at.is_none() && p.handle.eq_ignore_ascii_case(handle))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn an_agent_may_act_only_while_writing_an_answer_someone_asked_for() {
+        let hand = |state, reason, ready| CallHand {
+            agent_id: "Builder".to_string(),
+            state,
+            reason,
+            request_id: "r".to_string(),
+            preview: None,
+            ready,
+            stale: false,
+            requested_at: String::new(),
+            raised_at: None,
+            called_at: None,
+        };
+        let mut call = Call {
+            id: "c".to_string(),
+            project_slug: "alpha".to_string(),
+            title: String::new(),
+            started_by: "owner".to_string(),
+            started_at: String::new(),
+            ended_at: None,
+            ended_by: None,
+            participants: Vec::new(),
+            agents_can_act: true,
+            health: None,
+            usage: None,
+            hands: Vec::new(),
+            speaking: None,
+            router: None,
+            latency: None,
+            summary: None,
+        };
+        assert!(!call.agent_may_act("builder"), "no hand");
+
+        for (state, reason, ready, may) in [
+            (HandState::Called, HandReason::Addressed, false, true),
+            (HandState::Called, HandReason::CalledOn, false, true),
+            (HandState::Called, HandReason::Router, false, true),
+            (HandState::Drafting, HandReason::Router, false, false),
+            (HandState::Raised, HandReason::Router, true, false),
+            (HandState::Called, HandReason::Feedback, false, false),
+            (HandState::Called, HandReason::CalledOn, true, false),
+        ] {
+            call.hands = vec![hand(state, reason, ready)];
+            assert_eq!(
+                call.agent_may_act("builder"),
+                may,
+                "{state:?} {reason:?} ready={ready}"
+            );
+        }
+
+        call.hands = vec![hand(HandState::Called, HandReason::Addressed, false)];
+        assert!(!call.agent_may_act("reviewer"), "someone else's hand");
+        call.agents_can_act = false;
+        assert!(!call.agent_may_act("builder"), "actions off");
+        call.agents_can_act = true;
+        call.ended_at = Some(String::new());
+        assert!(!call.agent_may_act("builder"), "ended");
     }
 }

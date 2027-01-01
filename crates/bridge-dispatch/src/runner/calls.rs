@@ -447,7 +447,8 @@ impl CallHost {
             }
             // The hand is read first: the line that raised it and the feedback behind it are then
             // in what is read after it.
-            let hand = self.hand(seat).await;
+            let (hand, actions_on) = self.hand(seat).await;
+            heard.actions_on = actions_on;
             match self.hub.call_transcript(call_id, heard.after).await {
                 // The transcript comes in pages. Nothing is answered before the last of them, so
                 // that the answer has heard all of it.
@@ -516,16 +517,19 @@ impl CallHost {
         }
     }
 
-    /// The agent's hand in the call, as the hub has it now.
-    async fn hand(&self, seat: &Seat) -> Option<CallHand> {
+    /// The agent's hand in the call and whether the call has actions on, as the hub has them now.
+    async fn hand(&self, seat: &Seat) -> (Option<CallHand>, bool) {
         match self.hub.get_call(&seat.place.call_id).await {
-            Ok(call) => call
-                .hands
-                .into_iter()
-                .find(|h| h.agent_id.eq_ignore_ascii_case(&seat.place.agent_id)),
+            Ok(call) => {
+                let hand = call
+                    .hands
+                    .into_iter()
+                    .find(|h| h.agent_id.eq_ignore_ascii_case(&seat.place.agent_id));
+                (hand, call.agents_can_act)
+            }
             Err(err) => {
                 debug!(call = %seat.place.call_id, error = %err, "could not read the call's floor");
-                None
+                (None, false)
             }
         }
     }

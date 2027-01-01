@@ -732,7 +732,7 @@ export function getDisclosureSummary(
     `Echo cancellation and noise suppression default on when call audio is available.`;
 
   const safetyNote =
-    `Agents use single-project read-only bcall_ credentials. Speaking never approves tasks, merges, or deploys.` +
+    `Agents use single-project bcall_ credentials and only read unless the hub owner turns on actions for a call. Speaking never approves tasks, merges, or deploys.` +
     (mediaAvailable ? '' : " Audio isn't available in this version yet.");
 
   return { headline, servicesDetail, safetyNote };

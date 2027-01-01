@@ -3667,6 +3667,13 @@ pub trait BridgeStore: Send + Sync {
         Err(calls_unsupported())
     }
 
+    /// Lets a running call's agents change the hub, or stops them. Refused with
+    /// [`crate::BridgeError::Conflict`] when a member has been in the call.
+    async fn set_call_agents_can_act(&self, id: &str, enabled: bool) -> BridgeResult<crate::Call> {
+        let _ = (id, enabled);
+        Err(calls_unsupported())
+    }
+
     /// Ends a running call.
     async fn end_call(&self, id: &str, ended_by: &str) -> BridgeResult<crate::Call> {
         let _ = (id, ended_by);

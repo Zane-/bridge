@@ -112,6 +112,11 @@ async fn an_agent_joins_with_its_call_model_and_a_briefing() -> Result<()> {
     let hub = hub().await?;
     item(&hub, "alpha", "Wire up the speaker test").await?;
     item(&hub, "beta", "Another project's work").await?;
+    let shelved = item(&hub, "alpha", "Shelved idea").await?;
+    let path = format!("/api/items/{shelved}");
+    let archive = Some(json!({ "archived": true }));
+    let (status, body) = send(&hub.server, Method::PATCH, &path, &hub.person, archive).await?;
+    ensure!(status == StatusCode::OK, "{status}: {body}");
 
     let plain = credential(&hub).await?;
     assert_eq!(plain.get("model"), None, "{plain}");
@@ -139,6 +144,7 @@ async fn an_agent_joins_with_its_call_model_and_a_briefing() -> Result<()> {
         "{briefing}"
     );
     assert!(!briefing.contains("Another project"), "{briefing}");
+    assert!(!briefing.contains("Shelved idea"), "{briefing}");
 
     // Clearing goes back to the agent's usual model, and leaves the rest.
     let cleared = change(&hub, json!({ "models": { "builder": null } })).await?;

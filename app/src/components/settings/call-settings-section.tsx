@@ -171,7 +171,8 @@ export function CallSettingsSection({ refreshOn }: { refreshOn: unknown }) {
             )}
           </View>
         ) : null}
-        {expanded && chosen && option?.supports_effort ? (
+        {/* Antigravity's call session takes no effort: it is part of the model's name. */}
+        {expanded && chosen && agent.runtime === 'claude' && option?.supports_effort ? (
           <View style={{ gap: spacing.xs }}>
             <Text style={[typography.caption, { color: colors.textMuted }]}>
               Effort (lower answers sooner)

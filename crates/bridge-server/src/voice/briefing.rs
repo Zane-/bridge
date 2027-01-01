@@ -88,12 +88,13 @@ async fn records(store: &dyn BridgeStore, project_slug: &str) -> BridgeResult<Ve
     for card in pending.iter().take(MAX_APPROVALS) {
         records.push(json!({ "waiting_for_a_person": clipped(&card.title, MAX_TITLE_CHARS) }));
     }
-    let items = store
+    let mut items = store
         .list_items(ItemFilter {
             project_slug: Some(project_slug.to_string()),
             ..ItemFilter::default()
         })
         .await?;
+    items.retain(|item| item.archived_at.is_none());
     for (status, label) in OPEN {
         let found = newest(&items, |item| item.status == status);
         for item in found.iter().take(MAX_PER_STATUS) {

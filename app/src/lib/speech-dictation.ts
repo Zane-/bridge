@@ -52,9 +52,14 @@ export function startLiveDictation(callbacks: DictationCallbacks): DictationSess
   }
 
   let closed = false;
+  let stopSafetyTimer: ReturnType<typeof setTimeout> | null = null;
   const subs: { remove: () => void }[] = [];
 
   const teardown = () => {
+    if (stopSafetyTimer) {
+      clearTimeout(stopSafetyTimer);
+      stopSafetyTimer = null;
+    }
     for (const sub of subs) {
       try {
         sub.remove();
@@ -110,6 +115,16 @@ export function startLiveDictation(callbacks: DictationCallbacks): DictationSess
   return {
     stop: () => {
       if (closed) return;
+      if (!stopSafetyTimer) {
+        stopSafetyTimer = setTimeout(() => {
+          stopSafetyTimer = null;
+          if (!closed) {
+            closed = true;
+            teardown();
+            callbacks.onEnd('');
+          }
+        }, 1500);
+      }
       void nativeModule.stop().catch(() => {
         if (!closed) {
           closed = true;

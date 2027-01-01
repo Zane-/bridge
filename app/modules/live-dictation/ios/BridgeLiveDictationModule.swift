@@ -1,5 +1,6 @@
 import AVFoundation
 import ExpoModulesCore
+import QuartzCore
 import Speech
 
 public final class BridgeLiveDictationModule: Module {
@@ -180,7 +181,6 @@ public final class BridgeLiveDictationModule: Module {
   }
 
   private func finishRecognition(emitEnd: Bool, errorCode: String?) {
-    let wasRunning = isRunning
     isRunning = false
     let finalCopy = latestTranscript
 
@@ -191,6 +191,7 @@ public final class BridgeLiveDictationModule: Module {
       audioEngine.inputNode.removeTap(onBus: 0)
       tapInstalled = false
     }
+    audioEngine.reset()
     recognitionRequest?.endAudio()
     recognitionRequest = nil
     recognitionTask?.cancel()
@@ -203,7 +204,7 @@ public final class BridgeLiveDictationModule: Module {
 
     if let code = errorCode {
       sendEvent("onError", ["code": code])
-    } else if emitEnd && wasRunning {
+    } else if emitEnd {
       sendEvent("onEnd", ["finalized": finalCopy])
     }
   }

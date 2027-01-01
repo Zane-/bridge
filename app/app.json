@@ -46,7 +46,7 @@
       [
         "@config-plugins/react-native-webrtc",
         {
-          "microphonePermission": "Bridge uses the microphone so you can talk in voice calls.",
+          "microphonePermission": "Bridge uses your microphone for voice calls and live chat dictation.",
           "cameraPermission": "Bridge does not record video. The call library it uses requires this message."
         }
       ],

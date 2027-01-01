@@ -40,6 +40,7 @@ import {
   type WebRichInputHandle,
 } from '@/components/web-rich-input';
 import { composerDrafts } from '@/lib/composer-drafts';
+import { voiceMediaAdapter } from '@/lib/voice-media';
 import {
   type DictationStatus,
   formatDictationError,
@@ -1150,6 +1151,12 @@ export const MentionComposer = forwardRef<MentionComposerHandle, MentionComposer
 
       if (!isDictationSupported()) {
         showToast(formatDictationError('unsupported'), 'warning');
+        return;
+      }
+
+      const audioState = voiceMediaAdapter.getState();
+      if (audioState.connected || audioState.connecting) {
+        showToast('Leave the active voice call before using dictation.', 'warning');
         return;
       }
 

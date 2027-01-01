@@ -135,8 +135,11 @@ test('agent voices are chosen and heard, and a call shows its hand queue', async
   const tab = (name: RegExp) => page.getByRole('tab', { name }).filter({ visible: true }).first();
 
   await page.goto(`${hub.url}/call/${id}`);
-  await expect(page.getByText(/call router \(e2e-router\)/)).toBeVisible();
   await expect(visible('No agent has a hand up.')).toBeVisible();
+  const initialCall = (await (await page.request.get(callRoute)).json()) as {
+    health?: { router?: string };
+  };
+  expect(initialCall.health?.router).toBe('e2e-router');
 
   // Listening, then thinking once asked.
   await tab(/^Participants/).click();

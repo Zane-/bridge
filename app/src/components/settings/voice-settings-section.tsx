@@ -57,13 +57,49 @@ export function VoiceSettingsSection() {
     if (isOwner) void load();
   }, [isOwner, load]);
 
+  const privacyGroup = (
+    <SettingsGroup
+      title="Privacy & Data"
+      footer="Echo cancellation and noise suppression turn on by default when call audio is available."
+    >
+      <SettingsRow
+        isFirst
+        icon="shield"
+        iconTone="success"
+        title="Audio storage"
+        subtitle="Bridge does not record or store raw call audio."
+        subtitleNumberOfLines={null}
+        value="Not stored"
+      />
+      <SettingsRow
+        icon="broadcast"
+        iconTone="accent"
+        title="Live transcription"
+        subtitle="Microphone audio streams to LiveKit and speech-to-text for captions. Only masked text goes to the transcript, call router, and text-to-speech."
+        subtitleNumberOfLines={null}
+        value="Masked text"
+      />
+      <SettingsRow
+        icon="lock"
+        iconTone="neutral"
+        title="Agent permissions"
+        subtitle="Call agents use single-project read-only bcall_ credentials. Speaking never approves tasks, merges, or deploys."
+        subtitleNumberOfLines={null}
+        value="Read-only"
+      />
+    </SettingsGroup>
+  );
+
   if (!isOwner) {
     return (
-      <SettingsSectionCard>
-        <Text style={[typography.body, { color: colors.textSecondary }]}>
-          Only the hub owner can set up voice calls.
-        </Text>
-      </SettingsSectionCard>
+      <View style={{ gap: spacing.lg }}>
+        {privacyGroup}
+        <SettingsSectionCard>
+          <Text style={[typography.body, { color: colors.textSecondary }]}>
+            Only the hub owner can configure LiveKit and voice worker settings.
+          </Text>
+        </SettingsSectionCard>
+      </View>
     );
   }
 
@@ -196,6 +232,8 @@ export function VoiceSettingsSection() {
       ) : null}
 
       {status?.enabled ? <AgentVoicesSection refreshOn={status} /> : null}
+
+      {privacyGroup}
 
       {status && !status.enabled ? (
         <SettingsSectionCard>

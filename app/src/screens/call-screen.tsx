@@ -31,6 +31,7 @@ import {
   getActiveSpeakerLine,
   getCallHealthSummary,
   getCallSummaryState,
+  getCallUsageSummary,
   getSharedScreenshotIds,
   isCallParticipantPresent,
 } from '@/lib/voice';
@@ -47,7 +48,7 @@ type CallTabKey = 'call' | 'transcript' | 'proposals' | 'participants';
 
 export function CallScreen({ callId }: { callId: string }) {
   const { colors, mode } = useAppTheme();
-  const { width } = useWindowDimensions();
+  const { width, height } = useWindowDimensions();
   const insets = useSafeAreaInsets();
   const router = useRouter();
   const { caller, showToast } = useBridgeStore();
@@ -88,7 +89,7 @@ export function CallScreen({ callId }: { callId: string }) {
   const [draftSeed, setDraftSeed] = useState<ProposalDraftSeed | null>(null);
   const [menuOpen, setMenuOpen] = useState(false);
   const [menuAnchorTop, setMenuAnchorTop] = useState<number>(56);
-  const [confirmEnd, setConfirmEnd] = useState(false);
+  const [menuView, setMenuView] = useState<'main' | 'usage' | 'confirm-end'>('main');
   const screenRootRef = useRef<React.ComponentRef<typeof View>>(null);
   const menuTriggerRef = useRef<React.ComponentRef<typeof View>>(null);
 
@@ -103,11 +104,11 @@ export function CallScreen({ callId }: { callId: string }) {
 
   const closeMenu = useCallback(() => {
     setMenuOpen(false);
-    setConfirmEnd(false);
+    setMenuView('main');
   }, []);
 
   const openMenu = useCallback(() => {
-    setConfirmEnd(false);
+    setMenuView('main');
     const fallbackTop = insets.top + 56;
     const trigger = menuTriggerRef.current;
     const root = screenRootRef.current;
@@ -168,6 +169,7 @@ export function CallScreen({ callId }: { callId: string }) {
   const openProposalCount = useMemo(() => countOpenProposals(proposals), [proposals]);
   const sharedScreenshots = useMemo(() => getSharedScreenshotIds(lines), [lines]);
   const health = useMemo(() => getCallHealthSummary(call), [call]);
+  const usageSummary = useMemo(() => getCallUsageSummary(call?.usage), [call?.usage]);
   const participantCount = useMemo(
     () => (call ? call.participants.filter((p) => p.left_at === null).length : 0),
     [call],
@@ -191,6 +193,12 @@ export function CallScreen({ callId }: { callId: string }) {
       isContributor &&
       (inCall || isOwner || call.started_by.toLowerCase() === caller?.agent_id?.toLowerCase()),
   );
+
+  useEffect(() => {
+    if (!canEndCall && menuView === 'confirm-end') {
+      setMenuView('main');
+    }
+  }, [canEndCall, menuView]);
 
   const handleBack = () => {
     if (router.canGoBack()) {
@@ -442,6 +450,11 @@ export function CallScreen({ callId }: { callId: string }) {
   ];
 
   const showBottomDock = isActive && (inCall || isContributor);
+  const popoverRight = isNarrow
+    ? spacing.sm + 4
+    : Math.max(spacing.md + 2, (width - 960) / 2 + spacing.md + 2);
+  const popoverMaxWidth = Math.max(200, width - popoverRight * 2);
+  const popoverMaxHeight = Math.max(180, height - menuAnchorTop - insets.bottom - spacing.md);
   const popoverShadow =
     Platform.OS === 'web'
       ? { boxShadow: colors.shadowCard }
@@ -815,8 +828,9 @@ export function CallScreen({ callId }: { callId: string }) {
               {
                 position: 'absolute',
                 top: menuAnchorTop,
-                right: isNarrow ? spacing.sm + 4 : Math.max(spacing.md + 2, (width - 960) / 2 + spacing.md + 2),
-                width: 248,
+                right: popoverRight,
+                width: Math.min(menuView === 'usage' ? 292 : 252, popoverMaxWidth),
+                maxHeight: popoverMaxHeight,
                 borderRadius: radius.md,
                 borderCurve: 'continuous',
                 backgroundColor: colors.surfaceRaised,
@@ -827,108 +841,278 @@ export function CallScreen({ callId }: { callId: string }) {
               popoverShadow,
             ]}
           >
-            <Pressable
-              accessibilityRole="button"
-              onPress={() => {
-                closeMenu();
-                router.push('/hub?section=voice' as never);
-              }}
-              style={({ pressed }) => ({
-                flexDirection: 'row',
-                alignItems: 'center',
-                gap: spacing.sm + 2,
-                paddingHorizontal: spacing.md,
-                paddingVertical: spacing.sm + 4,
-                borderBottomWidth: canEndCall ? 1 : 0,
-                borderBottomColor: colors.borderSubtle,
-                backgroundColor: pressed ? colors.neutralSoft : 'transparent',
-              })}
-            >
-              <Icon name="settings" size={16} color={colors.textSecondary} />
-              <View style={{ flex: 1, gap: 1 }}>
-                <Text style={[typography.subhead, { color: colors.text, fontWeight: '600', fontSize: 13.5 }]}>
-                  Voice &amp; privacy settings
+            {menuView === 'usage' ? (
+              <ScrollView
+                bounces={false}
+                contentContainerStyle={{ padding: spacing.md, gap: spacing.sm + 2 }}
+              >
+                <View
+                  style={{
+                    flexDirection: 'row',
+                    alignItems: 'center',
+                    justifyContent: 'space-between',
+                    flexWrap: 'wrap',
+                    gap: spacing.xs,
+                  }}
+                >
+                  <Pressable
+                    accessibilityRole="button"
+                    accessibilityLabel="Back to call options"
+                    hitSlop={6}
+                    onPress={() => setMenuView('main')}
+                    style={({ pressed }) => ({
+                      flexDirection: 'row',
+                      alignItems: 'center',
+                      gap: 4,
+                      opacity: pressed ? 0.72 : 1,
+                    })}
+                  >
+                    <Icon name="chevron-left" size={14} color={colors.textSecondary} />
+                    <Text style={[typography.subhead, { color: colors.text, fontWeight: '700', fontSize: 13.5 }]}>
+                      Usage &amp; cost
+                    </Text>
+                  </Pressable>
+                  <Text
+                    style={[
+                      typography.caption,
+                      typography.tabular,
+                      { color: colors.textMuted, fontWeight: '600' },
+                    ]}
+                  >
+                    {usageSummary ? 'Estimate' : 'No usage yet'}
+                  </Text>
+                </View>
+
+                {!usageSummary ? (
+                  <Text style={[typography.caption, { color: colors.textMuted, lineHeight: 17 }]}>
+                    {call.ended_at !== null
+                      ? 'No usage was recorded for this call.'
+                      : 'STT audio, TTS characters, router tokens, and agent turns appear here once recorded.'}
+                  </Text>
+                ) : (
+                  <>
+                    <View style={{ gap: 6 }}>
+                      {usageSummary.buckets.map((bucket) => (
+                        <View
+                          key={bucket.key}
+                          style={{
+                            paddingHorizontal: spacing.sm + 2,
+                            paddingVertical: 7,
+                            borderRadius: radius.sm,
+                            backgroundColor: colors.surface,
+                            borderWidth: 1,
+                            borderColor: colors.borderSubtle,
+                            gap: 2,
+                          }}
+                        >
+                          <View
+                            style={{
+                              flexDirection: 'row',
+                              alignItems: 'center',
+                              justifyContent: 'space-between',
+                              flexWrap: 'wrap',
+                              gap: spacing.xs,
+                            }}
+                          >
+                            <Text style={[typography.caption, { color: colors.textMuted, fontWeight: '600' }]}>
+                              {bucket.label}
+                            </Text>
+                            <Text
+                              style={[
+                                typography.caption,
+                                typography.tabular,
+                                { color: colors.text, fontWeight: '700' },
+                              ]}
+                            >
+                              {bucket.costLabel}
+                            </Text>
+                          </View>
+                          <Text
+                            style={[
+                              typography.caption,
+                              typography.tabular,
+                              { color: colors.textSecondary, fontSize: 11.5 },
+                            ]}
+                          >
+                            {bucket.metric}
+                          </Text>
+                        </View>
+                      ))}
+                    </View>
+
+                    <View
+                      style={{
+                        borderTopWidth: 1,
+                        borderTopColor: colors.borderSubtle,
+                        paddingTop: spacing.xs + 2,
+                        gap: 2,
+                      }}
+                    >
+                      <View
+                        style={{
+                          flexDirection: 'row',
+                          alignItems: 'center',
+                          justifyContent: 'space-between',
+                          flexWrap: 'wrap',
+                          gap: spacing.xs,
+                        }}
+                      >
+                        <Text style={[typography.caption, { color: colors.text, fontWeight: '700' }]}>
+                          Total estimated cost
+                        </Text>
+                        <Text
+                          style={[
+                            typography.caption,
+                            typography.tabular,
+                            { color: colors.text, fontWeight: '700' },
+                          ]}
+                        >
+                          {usageSummary.totalCostLabel}
+                        </Text>
+                      </View>
+                      <Text style={[typography.caption, { color: colors.textMuted, fontSize: 11 }]}>
+                        Local speech and unreported provider costs count as $0.00.
+                      </Text>
+                    </View>
+                  </>
+                )}
+              </ScrollView>
+            ) : menuView === 'confirm-end' && canEndCall ? (
+              <View style={{ padding: spacing.md, gap: spacing.sm }}>
+                <Text style={[typography.caption, { color: colors.text, fontWeight: '600' }]}>
+                  End call for everyone?
                 </Text>
                 <Text style={[typography.caption, { color: colors.textMuted, fontSize: 11.5 }]}>
-                  Transcription &amp; audio policy
+                  Closes the room. Transcript and proposals stay saved.
                 </Text>
-              </View>
-            </Pressable>
-
-            {canEndCall ? (
-              confirmEnd ? (
-                <View style={{ padding: spacing.md, gap: spacing.sm }}>
-                  <Text style={[typography.caption, { color: colors.text, fontWeight: '600' }]}>
-                    End call for everyone?
-                  </Text>
-                  <Text style={[typography.caption, { color: colors.textMuted, fontSize: 11.5 }]}>
-                    Closes the room. Transcript and proposals stay saved.
-                  </Text>
-                  <View style={{ flexDirection: 'row', gap: spacing.xs }}>
-                    <Pressable
-                      accessibilityRole="button"
-                      onPress={() => setConfirmEnd(false)}
-                      style={({ pressed }) => ({
-                        flex: 1,
-                        paddingVertical: 7,
-                        borderRadius: radius.sm,
-                        borderWidth: 1,
-                        borderColor: colors.border,
-                        backgroundColor: colors.surface,
-                        alignItems: 'center',
-                        opacity: pressed ? 0.78 : 1,
-                      })}
-                    >
-                      <Text style={[typography.caption, { color: colors.text, fontWeight: '600' }]}>
-                        Cancel
-                      </Text>
-                    </Pressable>
-                    <Pressable
-                      accessibilityRole="button"
-                      disabled={busyCallId === call.id}
-                      onPress={() => void handleEnd()}
-                      style={({ pressed }) => ({
-                        flex: 1,
-                        paddingVertical: 7,
-                        borderRadius: radius.sm,
-                        backgroundColor: colors.dangerSoft,
-                        borderWidth: 1,
-                        borderColor: colors.dangerBorder,
-                        alignItems: 'center',
-                        opacity: busyCallId === call.id ? 0.55 : pressed ? 0.78 : 1,
-                      })}
-                    >
-                      <Text style={[typography.caption, { color: colors.danger, fontWeight: '700' }]}>
-                        End call
-                      </Text>
-                    </Pressable>
-                  </View>
+                <View style={{ flexDirection: 'row', gap: spacing.xs }}>
+                  <Pressable
+                    accessibilityRole="button"
+                    onPress={() => setMenuView('main')}
+                    style={({ pressed }) => ({
+                      flex: 1,
+                      paddingVertical: 7,
+                      borderRadius: radius.sm,
+                      borderWidth: 1,
+                      borderColor: colors.border,
+                      backgroundColor: colors.surface,
+                      alignItems: 'center',
+                      opacity: pressed ? 0.78 : 1,
+                    })}
+                  >
+                    <Text style={[typography.caption, { color: colors.text, fontWeight: '600' }]}>
+                      Cancel
+                    </Text>
+                  </Pressable>
+                  <Pressable
+                    accessibilityRole="button"
+                    disabled={busyCallId === call.id}
+                    onPress={() => void handleEnd()}
+                    style={({ pressed }) => ({
+                      flex: 1,
+                      paddingVertical: 7,
+                      borderRadius: radius.sm,
+                      backgroundColor: colors.dangerSoft,
+                      borderWidth: 1,
+                      borderColor: colors.dangerBorder,
+                      alignItems: 'center',
+                      opacity: busyCallId === call.id ? 0.55 : pressed ? 0.78 : 1,
+                    })}
+                  >
+                    <Text style={[typography.caption, { color: colors.danger, fontWeight: '700' }]}>
+                      End call
+                    </Text>
+                  </Pressable>
                 </View>
-              ) : (
+              </View>
+            ) : (
+              <>
                 <Pressable
                   accessibilityRole="button"
-                  onPress={() => setConfirmEnd(true)}
+                  onPress={() => setMenuView('usage')}
                   style={({ pressed }) => ({
                     flexDirection: 'row',
                     alignItems: 'center',
                     gap: spacing.sm + 2,
                     paddingHorizontal: spacing.md,
                     paddingVertical: spacing.sm + 4,
-                    backgroundColor: pressed ? colors.dangerSoft : 'transparent',
+                    borderBottomWidth: 1,
+                    borderBottomColor: colors.borderSubtle,
+                    backgroundColor: pressed ? colors.neutralSoft : 'transparent',
                   })}
                 >
-                  <Icon name="phone-down" size={16} color={colors.danger} />
+                  <Icon name="clock" size={16} color={colors.textSecondary} />
                   <View style={{ flex: 1, gap: 1 }}>
-                    <Text style={[typography.subhead, { color: colors.danger, fontWeight: '600', fontSize: 13.5 }]}>
-                      End call for everyone
+                    <Text style={[typography.subhead, { color: colors.text, fontWeight: '600', fontSize: 13.5 }]}>
+                      Usage &amp; cost
+                    </Text>
+                    <Text
+                      style={[
+                        typography.caption,
+                        typography.tabular,
+                        { color: colors.textMuted, fontSize: 11.5 },
+                      ]}
+                    >
+                      {usageSummary ? `${usageSummary.totalCostLabel} estimated` : 'No usage yet'}
+                    </Text>
+                  </View>
+                  <Icon name="chevron-right" size={14} color={colors.textMuted} />
+                </Pressable>
+
+                <Pressable
+                  accessibilityRole="button"
+                  onPress={() => {
+                    closeMenu();
+                    router.push('/hub?section=voice' as never);
+                  }}
+                  style={({ pressed }) => ({
+                    flexDirection: 'row',
+                    alignItems: 'center',
+                    gap: spacing.sm + 2,
+                    paddingHorizontal: spacing.md,
+                    paddingVertical: spacing.sm + 4,
+                    borderBottomWidth: canEndCall ? 1 : 0,
+                    borderBottomColor: colors.borderSubtle,
+                    backgroundColor: pressed ? colors.neutralSoft : 'transparent',
+                  })}
+                >
+                  <Icon name="settings" size={16} color={colors.textSecondary} />
+                  <View style={{ flex: 1, gap: 1 }}>
+                    <Text style={[typography.subhead, { color: colors.text, fontWeight: '600', fontSize: 13.5 }]}>
+                      Voice &amp; privacy settings
                     </Text>
                     <Text style={[typography.caption, { color: colors.textMuted, fontSize: 11.5 }]}>
-                      Closes room, keeps transcript
+                      Transcription &amp; audio policy
                     </Text>
                   </View>
                 </Pressable>
-              )
-            ) : null}
+
+                {canEndCall ? (
+                  <Pressable
+                    accessibilityRole="button"
+                    onPress={() => setMenuView('confirm-end')}
+                    style={({ pressed }) => ({
+                      flexDirection: 'row',
+                      alignItems: 'center',
+                      gap: spacing.sm + 2,
+                      paddingHorizontal: spacing.md,
+                      paddingVertical: spacing.sm + 4,
+                      backgroundColor: pressed ? colors.dangerSoft : 'transparent',
+                    })}
+                  >
+                    <Icon name="phone-down" size={16} color={colors.danger} />
+                    <View style={{ flex: 1, gap: 1 }}>
+                      <Text style={[typography.subhead, { color: colors.danger, fontWeight: '600', fontSize: 13.5 }]}>
+                        End call for everyone
+                      </Text>
+                      <Text style={[typography.caption, { color: colors.textMuted, fontSize: 11.5 }]}>
+                        Closes room, keeps transcript
+                      </Text>
+                    </View>
+                  </Pressable>
+                ) : null}
+              </>
+            )}
           </View>
         </View>
       ) : null}

@@ -9,11 +9,11 @@ use bridge_core::{
     CallAgentState, CallLine, CallProposal, ClaimDispatch, ClaimDispatchOutcome,
     CompleteDispatchRun, DISPATCHED_PROFILE_HEADER, DISPATCHED_RUN_HEADER,
     DISPATCHED_SESSION_HEADER, DispatchControl, DispatchRun, DispatchRunState, ForumThread,
-    HubEvent, MemoryRecallResponse, Message, MessageSource, NotStartedReason, PermissionProfile,
-    PostTurnContext, PostTurnHookResponse, PreTurnContext, PreTurnHookResponse, Project,
-    ProjectDispatchSettings, ProjectSkill, ProjectSkillsResponse, ProposalKind, RunEventInput,
-    SessionLifecycleEvent, SessionRoute, SessionState, SkillMode, SubagentTask, TypingIndicator,
-    UpdateDispatchRunWorkspace,
+    HubEvent, MemoryRecallResponse, Message, MessageSource, ModelSelection, NotStartedReason,
+    PermissionProfile, PostTurnContext, PostTurnHookResponse, PreTurnContext, PreTurnHookResponse,
+    Project, ProjectDispatchSettings, ProjectSkill, ProjectSkillsResponse, ProposalKind,
+    RunEventInput, SessionLifecycleEvent, SessionRoute, SessionState, SkillMode, SubagentTask,
+    TypingIndicator, UpdateDispatchRunWorkspace,
 };
 use jiff::Timestamp;
 use reqwest::header::HeaderValue;
@@ -22,6 +22,27 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use tokio::sync::mpsc;
 use tracing::{debug, warn};
+
+/// What an agent's runner takes to start its session in a call.
+#[derive(Deserialize)]
+pub struct CallCredential {
+    /// The call credential the session opens `/mcp` with.
+    pub token: String,
+    /// What the agent is told about the project as it joins.
+    #[serde(default)]
+    pub briefing: String,
+    /// The model the hub owner picked for this agent's calls.
+    #[serde(default)]
+    pub model: Option<ModelSelection>,
+}
+
+impl std::fmt::Debug for CallCredential {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("CallCredential")
+            .field("model", &self.model)
+            .finish_non_exhaustive()
+    }
+}
 
 /// Authenticated HTTP client targeting one Bridge Hub instance.
 #[derive(Debug, Clone)]
@@ -1648,11 +1669,7 @@ impl HubClient {
     ///
     /// # Errors
     /// Returns an error on HTTP failure or non-2xx status.
-    pub async fn call_credential(&self, call_id: &str, names: &[String]) -> Result<String> {
-        #[derive(Deserialize)]
-        struct Credential {
-            token: String,
-        }
+    pub async fn call_credential(&self, call_id: &str, names: &[String]) -> Result<CallCredential> {
         let resp = self
             .http
             .post(format!("{}/api/calls/{call_id}/session", self.base_url))
@@ -1662,12 +1679,11 @@ impl HubClient {
             .send()
             .await
             .context("POST /api/calls/{id}/session")?;
-        let credential: Credential = ensure_ok(resp, "POST /api/calls/{id}/session")
+        ensure_ok(resp, "POST /api/calls/{id}/session")
             .await?
             .json()
             .await
-            .context("decode a call credential")?;
-        Ok(credential.token)
+            .context("decode a call credential")
     }
 
     /// Hands in the reply the agent this token belongs to was called on for. The voice worker says

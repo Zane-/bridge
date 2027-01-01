@@ -561,6 +561,7 @@ async fn a_real_claude_session_reads_the_hub_takes_an_interrupt_and_resumes() ->
         session_id: uuid::Uuid::new_v4().to_string(),
         resume: false,
         model: None,
+        effort: None,
     };
 
     let mut session = ClaudeCallSession::start(&config)?;

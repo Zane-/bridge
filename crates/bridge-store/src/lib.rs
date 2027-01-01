@@ -50,6 +50,7 @@ mod tokens;
 mod transcript;
 mod verifications;
 mod voice_health;
+mod voice_settings;
 mod wakeups;
 mod work_queue;
 

@@ -209,6 +209,9 @@ pub const ROUTE_ACCESS: &[(Method, &str, MemberAccess)] = &[
     (Method::GET, "/api/voice/setup", OwnerOnly),
     (Method::POST, "/api/voice/setup/check", OwnerOnly),
     // Lists the owner's agents, and a sample makes the worker's machine do speech work.
+    // Decides what the owner's agents may do and run on in every call.
+    (Method::GET, "/api/voice/settings", OwnerOnly),
+    (Method::PUT, "/api/voice/settings", OwnerOnly),
     (Method::GET, "/api/voice/agents", OwnerOnly),
     (Method::PUT, "/api/voice/agents/{agent_id}", OwnerOnly),
     (Method::POST, "/api/voice/agents/{agent_id}/preview", OwnerOnly),

@@ -46,7 +46,7 @@ pub use driver::{
     usage_from_result,
 };
 pub use hub_client::{
-    DispatchSnapshot, DispatchedHeaders, HubClient, PreTurnContextOutcome,
+    CallCredential, DispatchSnapshot, DispatchedHeaders, HubClient, PreTurnContextOutcome,
     RecallProjectMemoriesRequest, WORKER_ID_HEADER, parse_sse_frame,
 };
 pub use lease_shims::{

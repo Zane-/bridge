@@ -86,7 +86,7 @@ export function CallParticipantsTab({
     try {
       await inviteAgent(call.id, agentId);
       setInviteOpen(false);
-      showToast(`Invited ${agentId} (read-only call session)`, 'success');
+      showToast(`Invited ${agentId} to the call`, 'success');
     } catch (err) {
       showToast(err instanceof Error ? err.message : 'Could not invite agent', 'danger');
     } finally {
@@ -299,7 +299,7 @@ export function CallParticipantsTab({
             }}
           >
             <Text style={[typography.caption, { color: colors.textMuted }]}>
-              Issues a single-project read-only bcall_ credential when the agent runner connects.
+              Issues a single-project bcall_ credential when the agent runner connects.
             </Text>
             {invitableAgents.length === 0 ? (
               <Text style={[typography.caption, { color: colors.textMuted }]}>
@@ -430,7 +430,10 @@ export function CallParticipantsTab({
                           {showSecondaryStateBadge && stateDisplay ? (
                             <Badge label={stateDisplay.label} tone={stateDisplay.tone} />
                           ) : null}
-                          <Badge label="read-only" tone="muted" />
+                          <Badge
+                            label={call.agents_can_act ? 'can act' : 'read-only'}
+                            tone={call.agents_can_act ? 'accent' : 'muted'}
+                          />
                         </View>
                         {showStateDetail && stateDisplay?.detail ? (
                           <Text style={[typography.caption, { color: detailColor, lineHeight: 17 }]}>
@@ -438,7 +441,7 @@ export function CallParticipantsTab({
                           </Text>
                         ) : !replyBudget ? (
                           <Text style={[typography.caption, { color: colors.textMuted }]}>
-                            Read-only call session
+                            {call.agents_can_act ? 'Call session' : 'Read-only call session'}
                           </Text>
                         ) : null}
                       </View>

@@ -123,6 +123,8 @@ export interface VoiceStoreValue {
   joinCall: (callId: string) => Promise<Call>;
   leaveCall: (callId: string) => Promise<Call>;
   endCall: (callId: string) => Promise<Call>;
+  /** Lets a call's agents post and file tasks, or returns them to reading. Hub owner only. */
+  setCallActions: (callId: string, enabled: boolean) => Promise<Call>;
   inviteAgent: (callId: string, agentId: string) => Promise<Call>;
   removeAgent: (callId: string, agentId: string) => Promise<Call>;
   /** Gives an agent the floor, or asks it for an answer. */
@@ -1271,6 +1273,16 @@ export function VoiceStoreProvider({ children }: { children: React.ReactNode }) 
     [api, disconnectAudio, setPttHeldDirect, storeCallIfFresh],
   );
 
+  const setCallActions = useCallback(
+    async (callId: string, enabled: boolean): Promise<Call> => {
+      const sseEpochBefore = callSseEpochRef.current.get(callId) ?? 0;
+      const call = await api.setCallActions(callId, enabled);
+      storeCallIfFresh(call, sseEpochBefore, { bumpEpoch: true });
+      return call;
+    },
+    [api, storeCallIfFresh],
+  );
+
   const inviteAgent = useCallback(
     async (callId: string, agentId: string): Promise<Call> => {
       const sseEpochBefore = callSseEpochRef.current.get(callId) ?? 0;
@@ -1631,6 +1643,7 @@ export function VoiceStoreProvider({ children }: { children: React.ReactNode }) 
       joinCall,
       leaveCall,
       endCall,
+      setCallActions,
       inviteAgent,
       removeAgent,
       callOnAgent,
@@ -1677,6 +1690,7 @@ export function VoiceStoreProvider({ children }: { children: React.ReactNode }) 
       joinCall,
       leaveCall,
       endCall,
+      setCallActions,
       inviteAgent,
       removeAgent,
       callOnAgent,

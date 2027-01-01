@@ -167,6 +167,7 @@ fn dispatched_run(agent_id: &str, run_id: &str) -> ActingSession {
         agent_id: agent_id.into(),
         dispatched: true,
         run_id: Some(run_id.into()),
+        in_call: false,
     }
 }
 
@@ -175,6 +176,7 @@ fn dispatched_no_run(agent_id: &str) -> ActingSession {
         agent_id: agent_id.into(),
         dispatched: true,
         run_id: None,
+        in_call: false,
     }
 }
 
@@ -183,6 +185,7 @@ fn interactive(agent_id: &str) -> ActingSession {
         agent_id: agent_id.into(),
         dispatched: false,
         run_id: None,
+        in_call: false,
     }
 }
 

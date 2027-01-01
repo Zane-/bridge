@@ -83,9 +83,9 @@ export function VoiceSettingsSection() {
         icon="lock"
         iconTone="neutral"
         title="Agent permissions"
-        subtitle="Call agents use single-project read-only bcall_ credentials. Speaking never approves tasks, merges, or deploys."
+        subtitle="Call agents use single-project bcall_ credentials and only read unless you turn on actions for a call. Speaking never approves tasks, merges, or deploys."
         subtitleNumberOfLines={null}
-        value="Read-only"
+        value="Read-only by default"
       />
     </SettingsGroup>
   );

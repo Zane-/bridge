@@ -2642,6 +2642,8 @@ export interface Call {
   ended_at: string | null;
   ended_by: string | null;
   participants: CallParticipant[];
+  /** Whether the hub owner has let this call's agents post and file tasks, not only read. */
+  agents_can_act?: boolean;
   health?: CallHealth | null;
   usage?: CallUsage | null;
   /** Where the worker's router sends the transcript; absent without a router. */

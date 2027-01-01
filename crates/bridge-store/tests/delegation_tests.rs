@@ -639,6 +639,7 @@ fn session(agent_id: &str, run_id: Option<String>) -> ActingSession {
         agent_id: agent_id.to_string(),
         dispatched: run_id.is_some(),
         run_id,
+        in_call: false,
     }
 }
 

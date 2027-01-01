@@ -225,8 +225,9 @@ fn is_no_trigger(key: &str, value: &Value) -> bool {
     key == "trigger_seq" && value.as_i64() == Some(0)
 }
 
-/// Refuses values a member may not send, whichever project they are working in.
-fn check_values(
+/// Refuses values a member may not send, whichever project they are working in. A call session
+/// that is acting is held to these too.
+pub(crate) fn check_values(
     handle: &str,
     fields: &[(String, Value)],
     locked: &[&str],

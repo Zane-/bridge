@@ -38,6 +38,7 @@ use tracing::{debug, warn};
 use crate::access::tool_access;
 use crate::member::{
     ITEM_GITHUB_FIELDS, MILESTONE_ADMIN_FIELDS, MemberScope, authorize_held_turn, authorize_member,
+    check_values,
 };
 use crate::protocol::{ERR_INVALID_PARAMS, ToolCallResult};
 use crate::state::{McpCaller, McpState};
@@ -136,9 +137,9 @@ pub const TOOL_NAMES: [&str; 79] = [
     "bridge_autopilot_delete",
 ];
 
-pub use bridge_core::CALL_SESSION_TOOLS;
+pub use bridge_core::{CALL_ACTION_TOOLS, CALL_SESSION_TOOLS};
 
-/// Returns `true` if a voice call session may call `tool_name`.
+/// Returns `true` if a voice call session may always call `tool_name`, which only reads.
 #[must_use]
 pub fn is_call_session_tool(tool_name: &str) -> bool {
     CALL_SESSION_TOOLS.contains(&tool_name)
@@ -285,15 +286,24 @@ pub fn is_known_tool(tool_name: &str) -> bool {
 }
 
 fn enforce_tool_access(caller: &McpCaller, name: &str) -> Option<ToolCallResult> {
-    if caller.call.is_some() && !is_call_session_tool(name) {
-        return Some(ToolCallResult::error_json(
-            "forbidden",
+    if let Some(call) = &caller.call
+        && !is_call_session_tool(name)
+    {
+        let reason = if !CALL_ACTION_TOOLS.contains(&name) {
             format!(
-                "'{name}' is closed to a call session: it only reads the call's project, and \
-                 what it says goes back as the text of its reply"
-            ),
-            None,
-        ));
+                "'{name}' is closed to a call session. What it says goes back as the text of its \
+                 reply"
+            )
+        } else if call.may_act {
+            // `CALL_ACTION_TOOLS` is all that acting opens, so no profile check follows.
+            return None;
+        } else {
+            format!(
+                "'{name}' is closed right now: a call session changes nothing unless the hub \
+                 owner has turned actions on for this call and a person is waiting for this answer"
+            )
+        };
+        return Some(ToolCallResult::error_json("forbidden", reason, None));
     }
 
     if is_mutating_tool(name) && !caller.role.can_write() {
@@ -328,6 +338,32 @@ fn enforce_tool_access(caller: &McpCaller, name: &str) -> Option<ToolCallResult>
     None
 }
 
+/// A call session that is acting writes no field a member couldn't. Above all not what GitHub
+/// reports about a task, which starts verify commands and auto-merge.
+fn enforce_call_values(
+    caller: &McpCaller,
+    name: &str,
+    arguments: Option<&Value>,
+) -> Option<ToolCallResult> {
+    if caller.call.is_none() || !CALL_ACTION_TOOLS.contains(&name) {
+        return None;
+    }
+    let locked = match name {
+        "bridge_item_create" | "bridge_item_update" => ITEM_GITHUB_FIELDS,
+        _ => &[],
+    };
+    let checked = tool_fields(name, arguments)
+        .and_then(|fields| check_values(&caller.agent_id, &fields, locked, &[]));
+    checked.err().map(|_| {
+        ToolCallResult::error_json(
+            "forbidden",
+            "a call session can't set a task's branch, commit, checks or PR fields, mark it \
+             external, write under another name or set an external_ref",
+            None,
+        )
+    })
+}
+
 /// Dispatches an MCP `tools/call` invocation to its typed handler.
 ///
 /// Returns `Err((jsonrpc_code, message))` only for protocol-level errors (unknown tool name);
@@ -344,6 +380,9 @@ pub(crate) async fn dispatch_tool(
     }
 
     if let Some(denied) = enforce_tool_access(caller, name) {
+        return Ok(denied);
+    }
+    if let Some(denied) = enforce_call_values(caller, name, arguments.as_ref()) {
         return Ok(denied);
     }
 
@@ -377,7 +416,7 @@ pub(crate) async fn dispatch_tool(
         Err(err) => return Ok(held_refusal(caller, &err)),
     };
 
-    // A call session changes nothing on the hub, its own presence included.
+    // A call session is not the agent's own presence on the hub.
     if name != "bridge_register"
         && caller.call.is_none()
         && let Err(err) = state.store.touch_agent(&caller.agent_id).await
@@ -545,7 +584,7 @@ fn held_refusal(caller: &McpCaller, err: &BridgeError) -> ToolCallResult {
         BridgeError::Forbidden => ToolCallResult::error_json(
             "forbidden",
             if caller.call.is_some() {
-                "a call session reads only its call's project"
+                "a call session reaches only its call's project"
             } else {
                 "the hub owner did not start this turn, so it reaches only its own project, or \
                  none when the hub can't tell which run it is"

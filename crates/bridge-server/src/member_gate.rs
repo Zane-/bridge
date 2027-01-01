@@ -191,6 +191,7 @@ async fn resolve_held_projects(
             agent_id: run.agent_id,
             dispatched: true,
             run_id: Some(run.id),
+            in_call: false,
         };
         return store.session_projects(run_session).await.map_err(refuse);
     }

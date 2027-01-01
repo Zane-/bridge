@@ -236,6 +236,7 @@ pub const ROUTE_ACCESS: &[(Method, &str, MemberAccess)] = &[
     (Method::POST, "/api/calls/{id}/proposals/{proposal_id}/deny", Project(Call, Contributor)),
     // The agents are the owner's, and remote members' runners cannot join calls yet.
     (Method::POST, "/api/calls/{id}/proposals/{proposal_id}/revise", OwnerOnly),
+    (Method::POST, "/api/calls/{id}/actions", OwnerOnly),
     (Method::POST, "/api/calls/{id}/agents", OwnerOnly),
     (Method::DELETE, "/api/calls/{id}/agents/{agent_id}", OwnerOnly),
     (Method::POST, "/api/calls/{id}/session", OwnerOnly),

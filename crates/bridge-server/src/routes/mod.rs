@@ -7,6 +7,7 @@ mod attachments;
 mod autopilots;
 mod board;
 mod cache;
+mod call_actions;
 mod call_wrapup;
 mod calls;
 mod context;
@@ -80,6 +81,7 @@ pub fn api_router() -> Router<AppState> {
         .merge(stalled::routes())
         .merge(agent_voices::routes())
         .merge(calls::routes())
+        .merge(call_actions::routes())
         .merge(floor::routes())
         .merge(proposals::routes())
         .merge(call_wrapup::routes())

@@ -39,7 +39,7 @@ use tracing::{debug, warn};
 use uuid::Uuid;
 
 use crate::helpers::{map_sqlite_err, storage_err};
-use crate::messages::Mentions;
+use crate::messages::{Mentions, Serving};
 use crate::voice_health::VoiceHealth;
 use crate::{
     agent_voices, approvals, attachments, autopilots, call_wrapup, calls, claim_guards,
@@ -188,7 +188,7 @@ impl SqliteStore {
     async fn post_and_emit(
         &self,
         input: PostMessage,
-        session_run_id: Option<String>,
+        serving: Serving,
         mentions: Mentions,
     ) -> BridgeResult<Message> {
         // People post from the app. The dispatcher uses the same route and says so in `source`.
@@ -197,10 +197,9 @@ impl SqliteStore {
         } else {
             masked(input)
         };
+        let in_call = serving == Serving::Call;
         let outcome = self
-            .with_conn(move |conn| {
-                messages::post_message(conn, input, session_run_id.as_deref(), mentions)
-            })
+            .with_conn(move |conn| messages::post_message(conn, input, &serving, mentions))
             .await?;
         if outcome.is_new {
             if let Some(tid) = outcome.message.channel.strip_prefix("thread:") {
@@ -221,7 +220,8 @@ impl SqliteStore {
             if let Some(updated_thread) = outcome.updated_thread {
                 self.emit(HubEvent::ThreadUpdated(updated_thread));
             }
-            if outcome.message.source != MessageSource::System {
+            // What an agent posts from a call is not the reply of a run it is on.
+            if outcome.message.source != MessageSource::System && !in_call {
                 match self.link_run_reply(&outcome.message).await {
                     Ok(Some(run)) => self.emit(HubEvent::RunUpdated(run)),
                     Ok(None) => {}
@@ -431,6 +431,16 @@ impl BridgeStore for SqliteStore {
         let this = self.clone();
         self.with_conn(move |conn| {
             let call = calls::join_call(conn, &id, &handle, kind)?;
+            Ok(this.show_call(call, true))
+        })
+        .await
+    }
+
+    async fn set_call_agents_can_act(&self, id: &str, enabled: bool) -> BridgeResult<Call> {
+        let id = id.to_string();
+        let this = self.clone();
+        self.with_conn(move |conn| {
+            let call = calls::set_agents_can_act(conn, &id, enabled)?;
             Ok(this.show_call(call, true))
         })
         .await
@@ -1393,7 +1403,8 @@ impl BridgeStore for SqliteStore {
     }
 
     async fn post_message(&self, input: PostMessage) -> BridgeResult<Message> {
-        self.post_and_emit(input, None, Mentions::Named).await
+        self.post_and_emit(input, Serving::Run(None), Mentions::Named)
+            .await
     }
 
     async fn post_session_message(
@@ -1401,8 +1412,12 @@ impl BridgeStore for SqliteStore {
         input: PostMessage,
         run_id: &str,
     ) -> BridgeResult<Message> {
-        self.post_and_emit(input, Some(run_id.to_string()), Mentions::Named)
-            .await
+        self.post_and_emit(
+            input,
+            Serving::Run(Some(run_id.to_string())),
+            Mentions::Named,
+        )
+        .await
     }
 
     async fn post_quiet_message(
@@ -1410,8 +1425,17 @@ impl BridgeStore for SqliteStore {
         input: PostMessage,
         run_id: Option<&str>,
     ) -> BridgeResult<Message> {
-        self.post_and_emit(input, run_id.map(ToString::to_string), Mentions::Nobody)
-            .await
+        let serving = Serving::Run(run_id.map(ToString::to_string));
+        self.post_and_emit(input, serving, Mentions::Nobody).await
+    }
+
+    async fn post_call_message(&self, input: PostMessage, wake: bool) -> BridgeResult<Message> {
+        let mentions = if wake {
+            Mentions::Named
+        } else {
+            Mentions::Nobody
+        };
+        self.post_and_emit(input, Serving::Call, mentions).await
     }
 
     async fn message_origin(&self, seq: i64) -> BridgeResult<Option<Origin>> {

@@ -722,6 +722,9 @@ pub struct ActingSession {
     pub dispatched: bool,
     /// The run it says it is serving, when it can name one.
     pub run_id: Option<String>,
+    /// Whether it is an agent's session in a voice call. It acts for the hub owner, who turned
+    /// actions on, whatever runs its agent is on.
+    pub in_call: bool,
 }
 
 /// Why a `worktree_edit` claim is refused when the turn's people may only talk to the agent. The
@@ -1509,6 +1512,15 @@ pub trait BridgeStore: Send + Sync {
         let _ = (input, run_id);
         Err(crate::error::BridgeError::Storage(
             "post_quiet_message is not implemented for this store".to_string(),
+        ))
+    }
+
+    /// Posts for an agent acting in a voice call. The message comes from the hub owner rather than
+    /// from any run its agent is on, and is no run's reply. `wake` is `false` to mention nobody.
+    async fn post_call_message(&self, input: PostMessage, wake: bool) -> BridgeResult<Message> {
+        let _ = (input, wake);
+        Err(crate::error::BridgeError::Storage(
+            "post_call_message is not implemented for this store".to_string(),
         ))
     }
 
@@ -3664,6 +3676,13 @@ pub trait BridgeStore: Send + Sync {
         kind: crate::ParticipantKind,
     ) -> BridgeResult<crate::Call> {
         let _ = (id, handle, kind);
+        Err(calls_unsupported())
+    }
+
+    /// Lets a running call's agents change the hub, or stops them. Refused with
+    /// [`crate::BridgeError::Conflict`] when a member has been in the call.
+    async fn set_call_agents_can_act(&self, id: &str, enabled: bool) -> BridgeResult<crate::Call> {
+        let _ = (id, enabled);
         Err(calls_unsupported())
     }
 

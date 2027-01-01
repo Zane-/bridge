@@ -1235,6 +1235,7 @@ async fn rbac_viewer_contributor_admin_call_session_and_agent_scope() {
         CallScope {
             call_id: "call-1".to_string(),
             project_slug: "alpha".to_string(),
+            may_act: true,
         },
     );
     let (call_addr, _call_handle) = spawn_mcp_server(Arc::clone(&state), Some(call_caller))

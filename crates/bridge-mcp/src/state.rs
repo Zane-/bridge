@@ -21,8 +21,10 @@ use crate::tools::WAIT_PRESENCE_HEARTBEAT_INTERVAL;
 pub struct CallScope {
     /// The voice call being served.
     pub call_id: String,
-    /// The call's project, the only one the session may read.
+    /// The call's project, the only one the session may reach.
     pub project_slug: String,
+    /// Whether [`bridge_core::Call::agent_may_act`] held when this request arrived.
+    pub may_act: bool,
 }
 
 /// Authenticated caller identity injected into Axum request extensions by auth middleware.
@@ -53,7 +55,7 @@ pub struct McpCaller {
     /// Set for a dispatched session serving a turn the hub owner didn't start: the only projects
     /// it may reach.
     pub held_to: Option<Arc<BTreeSet<String>>>,
-    /// Set for an agent's session in a voice call, which only reads the call's project.
+    /// Set for an agent's session in a voice call, which is held to the call's project.
     pub call: Option<Arc<CallScope>>,
 }
 
@@ -75,15 +77,21 @@ impl McpCaller {
         }
     }
 
-    /// An agent's session in a voice call: read-only, held to the call's project, and limited to
-    /// the tools in [`crate::tools::CALL_SESSION_TOOLS`]. Nothing the request says widens it.
+    /// An agent's session in a voice call: held to the call's project, and read-only with the tools
+    /// in [`crate::tools::CALL_SESSION_TOOLS`]. While `scope.may_act` it may also use
+    /// [`crate::tools::CALL_ACTION_TOOLS`]. Nothing the request says widens it.
     #[must_use]
     pub fn call_session(agent_id: impl Into<String>, scope: CallScope) -> Self {
+        let role = if scope.may_act {
+            AgentRole::Agent
+        } else {
+            AgentRole::ReadOnly
+        };
         Self {
             dispatched: true,
             dispatched_profile: Some(PermissionProfile::ReadReviewReply),
             call: Some(Arc::new(scope)),
-            ..Self::new(agent_id, AgentRole::ReadOnly)
+            ..Self::new(agent_id, role)
         }
     }
 
@@ -101,6 +109,7 @@ impl McpCaller {
             agent_id: self.agent_id.clone(),
             dispatched: self.dispatched,
             run_id: self.dispatched_run_id.clone(),
+            in_call: self.call.is_some(),
         }
     }
 
@@ -223,6 +232,9 @@ impl McpState {
         caller: &McpCaller,
         input: PostMessage,
     ) -> BridgeResult<Message> {
+        if caller.call.is_some() {
+            return self.store.post_call_message(input, true).await;
+        }
         match &caller.dispatched_run_id {
             Some(run_id) => self.store.post_session_message(input, run_id).await,
             None => self.store.post_message(input).await,
@@ -235,6 +247,9 @@ impl McpState {
         caller: &McpCaller,
         input: PostMessage,
     ) -> BridgeResult<Message> {
+        if caller.call.is_some() {
+            return self.store.post_call_message(input, false).await;
+        }
         self.store
             .post_quiet_message(input, caller.dispatched_run_id.as_deref())
             .await

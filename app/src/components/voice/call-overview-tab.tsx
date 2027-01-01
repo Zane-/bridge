@@ -6,7 +6,6 @@ import { Badge } from '@/components/badge';
 import {
   getCallAgentReplyBudget,
   getCallAgentStateDisplay,
-  getCallUsageSummary,
   type VoiceIdentity,
 } from '@/lib/voice';
 import { radius, spacing, typography, useAppTheme } from '@/theme';
@@ -38,7 +37,6 @@ export function CallOverviewTab({
   const { width } = useWindowDimensions();
   const twoColumn = width >= 720;
   const recentLines = lines.slice(-2);
-  const usageSummary = getCallUsageSummary(call.usage);
   const heldAgents =
     call.ended_at === null
       ? call.participants
@@ -369,149 +367,6 @@ export function CallOverviewTab({
           </View>
         </View>
       ) : null}
-
-      {/* Usage & cost breakdown card */}
-      <View
-        style={{
-          padding: spacing.md,
-          borderRadius: radius.lg,
-          backgroundColor: colors.surfaceRaised,
-          borderWidth: 1,
-          borderColor: colors.border,
-          gap: spacing.sm + 2,
-        }}
-      >
-        <View
-          style={{
-            flexDirection: 'row',
-            alignItems: 'center',
-            justifyContent: 'space-between',
-            flexWrap: 'wrap',
-            gap: spacing.xs,
-          }}
-        >
-          <Text style={[typography.sectionTitle, { color: colors.textMuted, fontSize: 11.5 }]}>
-            Usage &amp; cost
-          </Text>
-          <Text style={[typography.caption, { color: colors.textMuted }]}>
-            {usageSummary ? 'API-equivalent estimate' : 'No usage yet'}
-          </Text>
-        </View>
-
-        {!usageSummary ? (
-          <Text style={[typography.caption, { color: colors.textMuted, lineHeight: 18 }]}>
-            {call.ended_at !== null
-              ? 'No usage was recorded for this call.'
-              : 'STT audio, TTS characters, router tokens, agent turns, and estimated cost appear here once recorded.'}
-          </Text>
-        ) : (
-          <>
-            <View style={{ gap: spacing.sm }}>
-              {(twoColumn
-                ? [usageSummary.buckets.slice(0, 2), usageSummary.buckets.slice(2, 4)]
-                : usageSummary.buckets.map((bucket) => [bucket])
-              ).map((row, rowIdx) => (
-                <View
-                  key={`usage-row-${rowIdx}`}
-                  style={{
-                    flexDirection: twoColumn ? 'row' : 'column',
-                    gap: spacing.sm,
-                  }}
-                >
-                  {row.map((bucket) => (
-                    <View
-                      key={bucket.key}
-                      style={{
-                        flex: twoColumn ? 1 : undefined,
-                        minWidth: 0,
-                        paddingHorizontal: spacing.sm + 2,
-                        paddingVertical: spacing.sm,
-                        borderRadius: radius.md,
-                        backgroundColor: colors.surface,
-                        borderWidth: 1,
-                        borderColor: colors.borderSubtle,
-                        gap: 2,
-                      }}
-                    >
-                      <View
-                        style={{
-                          flexDirection: 'row',
-                          alignItems: 'center',
-                          justifyContent: 'space-between',
-                          flexWrap: 'wrap',
-                          gap: spacing.xs,
-                        }}
-                      >
-                        <Text
-                          style={[
-                            typography.caption,
-                            { color: colors.textMuted, fontWeight: '600' },
-                          ]}
-                        >
-                          {bucket.label}
-                        </Text>
-                        <Text
-                          style={[
-                            typography.caption,
-                            typography.tabular,
-                            { color: colors.text, fontWeight: '700' },
-                          ]}
-                        >
-                          {bucket.costLabel}
-                        </Text>
-                      </View>
-                      <Text
-                        style={[
-                          typography.caption,
-                          typography.tabular,
-                          { color: colors.textSecondary },
-                        ]}
-                      >
-                        {bucket.metric}
-                      </Text>
-                    </View>
-                  ))}
-                </View>
-              ))}
-            </View>
-
-            <View
-              style={{
-                borderTopWidth: 1,
-                borderTopColor: colors.borderSubtle,
-                paddingTop: spacing.xs + 2,
-                gap: 2,
-              }}
-            >
-              <View
-                style={{
-                  flexDirection: 'row',
-                  alignItems: 'center',
-                  justifyContent: 'space-between',
-                  flexWrap: 'wrap',
-                  gap: spacing.xs,
-                }}
-              >
-                <Text style={[typography.subhead, { color: colors.text, fontWeight: '700', fontSize: 13.5 }]}>
-                  Total estimated cost
-                </Text>
-                <Text
-                  style={[
-                    typography.subhead,
-                    typography.tabular,
-                    { color: colors.text, fontWeight: '700', fontSize: 14 },
-                  ]}
-                >
-                  {usageSummary.totalCostLabel}
-                </Text>
-              </View>
-              <Text style={[typography.caption, { color: colors.textMuted }]}>
-                Local speech and unreported provider costs count as $0.00.
-              </Text>
-            </View>
-          </>
-        )}
-      </View>
     </View>
   );
 }

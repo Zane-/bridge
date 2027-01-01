@@ -29,7 +29,9 @@ fn text(value: &Value, path: &str) -> String {
 
 /// A udid goes into `xcodebuild -destination id=…`, so it may not carry anything else.
 fn is_udid(udid: &str) -> bool {
-    !udid.is_empty() && udid.chars().all(|c| c.is_ascii_alphanumeric() || c == '-')
+    !udid.is_empty()
+        && !udid.starts_with('-')
+        && udid.chars().all(|c| c.is_ascii_alphanumeric() || c == '-')
 }
 
 /// Reads `devicectl list devices --json-output`.
@@ -45,7 +47,7 @@ pub fn parse(json: &str) -> Result<Vec<Device>, String> {
         .filter(|d| text(d, "/hardwareProperties/platform") == "iOS")
         // Simulators are "virtual".
         .filter(|d| text(d, "/hardwareProperties/reality") != "virtual")
-        .filter(|d| text(d, "/connectionProperties/pairingState") != "unpaired")
+        .filter(|d| text(d, "/connectionProperties/pairingState") == "paired")
         .filter_map(|d| {
             let udid = text(d, "/hardwareProperties/udid");
             if !is_udid(&udid) {
@@ -110,6 +112,8 @@ mod tests {
             device("watchOS", "C-watch", "paired", "connected"),
             device("iOS", "D-stranger", "unpaired", "connected"),
             device("iOS", "E bad; id", "paired", "connected"),
+            device("iOS", "-F-flag", "paired", "connected"),
+            device("iOS", "G-unknown", "", "connected"),
         ] } });
         let devices = parse(&json.to_string()).unwrap_or_default();
         let listed: Vec<(&str, bool)> = devices

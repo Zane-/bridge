@@ -3,8 +3,11 @@
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
+use tokio::sync::watch;
+
 use super::command::{Cmd, Runner};
 use super::devices::Device;
+use super::install::replace_binary;
 use super::job::{JobLog, JobState};
 use super::repo;
 use super::restart::Restart;
@@ -13,6 +16,9 @@ use super::restart::Restart;
 const RESTART_NOTICE: Duration = Duration::from_secs(3);
 /// How long a hub that asked to be restarted waits before saying it wasn't.
 const RESTART_LIMIT: Duration = Duration::from_mins(2);
+/// How long after the restart command fails the hub may still be told to stop. The supervisor
+/// signals the command along with the hub, so it can die first.
+const STOP_GRACE: Duration = Duration::from_secs(10);
 
 /// What to update.
 #[derive(Debug, Clone)]
@@ -28,6 +34,8 @@ pub struct Pipeline<'a> {
     /// The binary the hub runs from, which is replaced.
     pub binary: &'a Path,
     pub restart: &'a Restart,
+    /// Turns `true` once the hub has been told to stop.
+    pub stopping: watch::Receiver<bool>,
     /// Apple team that signs the app, if the Xcode project names none.
     pub team_id: Option<&'a str>,
 }
@@ -66,7 +74,11 @@ impl Pipeline<'_> {
         let failed = self.install_apps(&plan.devices).await?;
         if let Some(built) = built {
             self.log.step("Installing the new hub");
-            self.settle(replace_binary(&built, self.binary))?;
+            let binary = self.binary.to_path_buf();
+            let installed = tokio::task::spawn_blocking(move || replace_binary(&built, &binary))
+                .await
+                .unwrap_or_else(|err| Err(format!("could not install the new hub: {err}")));
+            self.settle(installed)?;
         }
         Ok(failed)
     }
@@ -239,14 +251,14 @@ impl Pipeline<'_> {
             .restart
             .run(self.runner, self.source, self.log.sink())
             .await;
-        // A restart that works ends this process long before the wait does.
-        let why = match asked {
-            Ok(()) => {
-                tokio::time::sleep(RESTART_LIMIT).await;
-                "nothing stopped it".to_string()
-            }
-            Err(err) => err,
+        let (why, grace) = match asked {
+            Ok(()) => ("nothing stopped it".to_string(), RESTART_LIMIT),
+            Err(err) => (err, STOP_GRACE),
         };
+        // Stopping means the restart worked: the job stays `Restarting` for the new hub to settle.
+        if stops_within(self.stopping.clone(), grace).await {
+            return;
+        }
         self.log.finish(
             JobState::Failed,
             Some(format!(
@@ -272,48 +284,78 @@ fn needs_install(app: &Path) -> bool {
     }
 }
 
-/// Puts `built` where the hub runs from, keeping the old binary as `<name>.previous`.
-fn replace_binary(built: &Path, binary: &Path) -> Result<(), String> {
-    if built == binary {
-        return Ok(());
-    }
-    let read = |path: &Path| std::fs::read(path).map_err(|e| format!("{}: {e}", path.display()));
-    let new = read(built)?;
-    // Installing the same build twice must not replace the older one worth going back to.
-    if read(binary).is_ok_and(|old| old == new) {
-        return Ok(());
-    }
-    let sibling = |suffix: &str| {
-        let mut name = binary.file_name().unwrap_or_default().to_os_string();
-        name.push(suffix);
-        binary.with_file_name(name)
+async fn stops_within(mut stopping: watch::Receiver<bool>, grace: Duration) -> bool {
+    let stopped = async move {
+        // With nobody left to send a stop there is none to see, but the wait still applies.
+        if stopping.wait_for(|stop| *stop).await.is_err() {
+            std::future::pending::<()>().await;
+        }
     };
-    let failed = |e: std::io::Error| format!("could not install to {}: {e}", binary.display());
-    if binary.is_file() {
-        std::fs::copy(binary, sibling(".previous")).map_err(failed)?;
-    }
-    let staged = sibling(".new");
-    std::fs::copy(built, &staged).map_err(failed)?;
-    std::fs::rename(&staged, binary).map_err(failed)
+    tokio::time::timeout(grace, stopped).await.is_ok()
 }
 
 #[cfg(test)]
 mod tests {
+    use async_trait::async_trait;
+
+    use super::super::command::LineSink;
     use super::*;
 
-    #[test]
-    fn the_old_binary_is_kept_and_reinstalling_the_same_build_keeps_it() {
-        let dir = std::env::temp_dir().join(format!("bridge-update-bin-{}", uuid::Uuid::new_v4()));
-        std::fs::create_dir_all(&dir).unwrap_or_default();
-        let (built, binary) = (dir.join("built"), dir.join("bridge"));
-        std::fs::write(&built, "new").unwrap_or_default();
-        std::fs::write(&binary, "old").unwrap_or_default();
-        for _ in 0..2 {
-            assert_eq!(replace_binary(&built, &binary), Ok(()));
+    /// A supervisor whose restart command is killed, with or without the hub being told to stop.
+    struct KilledRestart {
+        stop: watch::Sender<bool>,
+        stops_the_hub: bool,
+    }
+
+    #[async_trait]
+    impl Runner for KilledRestart {
+        async fn run(&self, cmd: Cmd, _sink: LineSink) -> Result<String, String> {
+            if cmd.program != "launchctl" {
+                return Ok("501\n".to_string());
+            }
+            if self.stops_the_hub {
+                let stop = self.stop.clone();
+                // The command dies before the hub has handled its own signal.
+                tokio::spawn(async move {
+                    tokio::time::sleep(Duration::from_secs(1)).await;
+                    let _ = stop.send(true);
+                });
+            }
+            Err("`launchctl` failed (signal: 15)".to_string())
         }
-        let read = |name: &str| std::fs::read_to_string(dir.join(name)).unwrap_or_default();
-        assert_eq!(read("bridge"), "new");
-        assert_eq!(read("bridge.previous"), "old");
-        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_killed_restart_command_is_not_a_failure_when_the_hub_is_stopping() {
+        for (stops_the_hub, expected) in [(true, JobState::Restarting), (false, JobState::Failed)] {
+            let dir =
+                std::env::temp_dir().join(format!("bridge-update-stop-{}", uuid::Uuid::new_v4()));
+            let log = JobLog::load(dir.clone(), None);
+            assert!(log.begin());
+            let (stop, stopping) = watch::channel(false);
+            let runner = KilledRestart {
+                stop,
+                stops_the_hub,
+            };
+            let restart = Restart::Launchd {
+                label: "io.example.hub".to_string(),
+            };
+            let pipeline = Pipeline {
+                runner: &runner,
+                log: &log,
+                source: &dir,
+                binary: &dir,
+                restart: &restart,
+                stopping,
+                team_id: None,
+            };
+            let plan = Plan {
+                server: true,
+                devices: Vec::new(),
+            };
+            pipeline.finish(&plan, &[]).await;
+            assert_eq!(log.snapshot().map(|j| j.state), Some(expected));
+            let _ = std::fs::remove_dir_all(dir);
+        }
     }
 }

@@ -44,8 +44,10 @@ impl Restart {
                 label: label.to_string(),
             });
         }
+        // Only a unit of the user's own manager can be restarted with `--user`.
         let unit = cgroup
             .lines()
+            .filter(|line| line.contains("/user@"))
             .filter_map(|line| line.rsplit('/').next())
             .find(|last| last.ends_with(".service") && !last.starts_with("user@"));
         match (invocation, unit) {
@@ -80,7 +82,7 @@ impl Restart {
                 .run(
                     Cmd::new(
                         "systemctl",
-                        ["--user", "--no-block", "restart", unit.as_str()],
+                        ["--user", "--no-block", "restart", "--", unit.as_str()],
                         cwd,
                     ),
                     sink,
@@ -115,5 +117,10 @@ mod tests {
             }
         );
         assert_eq!(Restart::from(false, None, None, cgroup), Restart::Manual);
+        let system = "0::/system.slice/hub.service\n";
+        assert_eq!(
+            Restart::from(false, None, Some("abc"), system),
+            Restart::Manual
+        );
     }
 }

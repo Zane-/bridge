@@ -53,6 +53,14 @@ pub struct Job {
     pub log_tail: VecDeque<String>,
 }
 
+impl Job {
+    /// Whether it is still using the checkout, or waiting for the restart.
+    #[must_use]
+    pub const fn is_active(&self) -> bool {
+        matches!(self.state, JobState::Running | JobState::Restarting)
+    }
+}
+
 fn now() -> String {
     jiff::Timestamp::now().to_string()
 }
@@ -108,10 +116,7 @@ impl JobLog {
         let Ok(mut guard) = self.job.lock() else {
             return false;
         };
-        if guard
-            .as_ref()
-            .is_some_and(|j| matches!(j.state, JobState::Running | JobState::Restarting))
-        {
+        if guard.as_ref().is_some_and(Job::is_active) {
             return false;
         }
         *guard = Some(Job {

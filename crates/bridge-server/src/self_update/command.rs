@@ -12,8 +12,32 @@ use tokio::process::Command;
 /// How long to keep reading after a command exits. Build tools leave helper processes holding
 /// its output open.
 const OUTPUT_GRACE: Duration = Duration::from_secs(3);
-/// Standard output kept for the caller.
-const STDOUT_LIMIT: usize = 64 * 1024;
+/// How much of each output stream is kept for the caller.
+const KEPT_LIMIT: usize = 64 * 1024;
+
+/// Which end of a long stream to keep.
+#[derive(Debug, Clone, Copy)]
+enum Keep {
+    /// A command's answer is what it printed first.
+    Start,
+    /// Why a build failed is what it printed last.
+    End,
+}
+
+fn keep_line(kept: &mut String, line: &str, keep: Keep) {
+    if matches!(keep, Keep::Start) && kept.len() >= KEPT_LIMIT {
+        return;
+    }
+    kept.push_str(line);
+    kept.push('\n');
+    if matches!(keep, Keep::End) && kept.len() > KEPT_LIMIT {
+        let mut cut = kept.len() - KEPT_LIMIT;
+        while !kept.is_char_boundary(cut) {
+            cut += 1;
+        }
+        kept.drain(..cut);
+    }
+}
 
 /// One command: a fixed program and arguments, never a shell.
 #[derive(Debug, Clone)]
@@ -63,7 +87,12 @@ fn is_secret(name: &str) -> bool {
         .any(|part| name.contains(part))
 }
 
-async fn forward<R: AsyncRead + Unpin>(pipe: R, sink: LineSink, keep: Arc<Mutex<String>>) {
+async fn forward<R: AsyncRead + Unpin>(
+    pipe: R,
+    sink: LineSink,
+    kept: Arc<Mutex<String>>,
+    keep: Keep,
+) {
     let mut reader = BufReader::new(pipe);
     let mut line = Vec::new();
     loop {
@@ -75,11 +104,8 @@ async fn forward<R: AsyncRead + Unpin>(pipe: R, sink: LineSink, keep: Arc<Mutex<
         let text = String::from_utf8_lossy(&line);
         let text = text.trim_end_matches(['\n', '\r']);
         sink(text);
-        if let Ok(mut kept) = keep.lock()
-            && kept.len() < STDOUT_LIMIT
-        {
-            kept.push_str(text);
-            kept.push('\n');
+        if let Ok(mut kept) = kept.lock() {
+            keep_line(&mut kept, text, keep);
         }
     }
 }
@@ -118,10 +144,12 @@ impl Runner for SystemRunner {
         let stderr = Arc::new(Mutex::new(String::new()));
         let mut readers = Vec::new();
         if let Some(pipe) = child.stdout.take() {
-            readers.push(tokio::spawn(forward(pipe, sink.clone(), stdout.clone())));
+            let reader = forward(pipe, sink.clone(), stdout.clone(), Keep::Start);
+            readers.push(tokio::spawn(reader));
         }
         if let Some(pipe) = child.stderr.take() {
-            readers.push(tokio::spawn(forward(pipe, sink.clone(), stderr.clone())));
+            let reader = forward(pipe, sink.clone(), stderr.clone(), Keep::End);
+            readers.push(tokio::spawn(reader));
         }
 
         let status = tokio::time::timeout(cmd.timeout, child.wait()).await;
@@ -178,6 +206,20 @@ mod tests {
         for name in ["PATH", "HOME", "SSH_AUTH_SOCK", "BRIDGE_IOS_TEAM_ID"] {
             assert!(!is_secret(name), "{name}");
         }
+    }
+
+    #[test]
+    fn a_long_error_stream_keeps_its_last_line() {
+        let (mut start, mut end) = (String::new(), String::new());
+        for n in 0..10_000 {
+            let line = format!("warning {n} é é é é é é é é");
+            keep_line(&mut start, &line, Keep::Start);
+            keep_line(&mut end, &line, Keep::End);
+        }
+        assert!(start.starts_with("warning 0 ") && !start.contains("warning 9999 "));
+        assert!(end.len() <= KEPT_LIMIT);
+        let last = end.lines().last().unwrap_or_default();
+        assert!(last.starts_with("warning 9999 "));
     }
 
     #[cfg(unix)]

@@ -37,7 +37,10 @@ struct StartBody {
 
 fn require_owner(state: &AppState, caller_ext: Option<Extension<McpCaller>>) -> ApiResult<()> {
     let caller = extract_caller(caller_ext)?;
-    let owner = caller.role.is_admin() && caller.member.is_none() && caller.held_to.is_none();
+    // An agent's session can carry the owner's token, which doesn't make it the owner.
+    let agent = caller.dispatched || caller.model.is_some() || caller.call.is_some();
+    let owner =
+        !agent && caller.role.is_admin() && caller.member.is_none() && caller.held_to.is_none();
     // Without sign-in, every local process would be the owner.
     if owner && !state.auth.dev_no_auth {
         Ok(())

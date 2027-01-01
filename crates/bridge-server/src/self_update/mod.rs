@@ -7,6 +7,7 @@
 
 mod command;
 mod devices;
+mod install;
 mod job;
 mod pipeline;
 mod repo;
@@ -16,6 +17,7 @@ use std::path::PathBuf;
 use std::sync::Arc;
 
 use serde::Serialize;
+use tokio::sync::{Mutex, watch};
 
 pub use command::{Cmd, LineSink, Runner, SystemRunner};
 pub use devices::Device;
@@ -106,6 +108,10 @@ pub struct Updater {
     config: Option<UpdateConfig>,
     runner: Arc<dyn Runner>,
     log: Option<JobLog>,
+    /// Turns `true` once the hub has been told to stop.
+    stopping: watch::Receiver<bool>,
+    /// Held while a request is checked and recorded, so that two can't both use the checkout.
+    starting: Mutex<()>,
 }
 
 impl Updater {
@@ -116,7 +122,16 @@ impl Updater {
             config: Some(config),
             runner,
             log: Some(log),
+            stopping: watch::channel(false).1,
+            starting: Mutex::new(()),
         }
+    }
+
+    /// Says when the hub is stopping, which is how a restart that worked is recognised.
+    #[must_use]
+    pub fn with_shutdown(mut self, stopping: watch::Receiver<bool>) -> Self {
+        self.stopping = stopping;
+        self
     }
 
     /// An updater that does nothing, for hubs assembled without one.
@@ -126,6 +141,8 @@ impl Updater {
             config: None,
             runner: Arc::new(SystemRunner),
             log: None,
+            stopping: watch::channel(false).1,
+            starting: Mutex::new(()),
         }
     }
 
@@ -176,13 +193,9 @@ impl Updater {
         status.running_sha.clone_from(&config.running_sha);
         status.restart = config.restart.name();
         status.job = log.snapshot();
-        let branch = repo::default_branch(runner, source).await;
         // Progress is polled often, and a running job is already using the checkout and Xcode.
-        let busy = status
-            .job
-            .as_ref()
-            .is_some_and(|job| matches!(job.state, JobState::Running | JobState::Restarting));
-        if !busy {
+        if !status.job.as_ref().is_some_and(Job::is_active) {
+            let branch = repo::default_branch(runner, source).await;
             if check {
                 status.check_error = repo::fetch(runner, source, &branch).await.err();
             }
@@ -197,8 +210,8 @@ impl Updater {
                 Ok(found) => status.devices = found,
                 Err(err) => status.devices_error = Some(err),
             }
+            status.branch = Some(branch);
         }
-        status.branch = Some(branch);
         status
     }
 
@@ -213,6 +226,11 @@ impl Updater {
             return Err(StartError::Invalid(
                 "choose the hub or a device".to_string(),
             ));
+        }
+        let running = || StartError::Blocked("an update is already running".to_string());
+        let _starting = self.starting.lock().await;
+        if log.snapshot().is_some_and(|job| job.is_active()) {
+            return Err(running());
         }
         let mut chosen: Vec<Device> = Vec::new();
         if !udids.is_empty() {
@@ -235,9 +253,7 @@ impl Updater {
             return Err(StartError::Blocked(blocker));
         }
         if !log.begin() {
-            return Err(StartError::Blocked(
-                "an update is already running".to_string(),
-            ));
+            return Err(running());
         }
         let job = log
             .snapshot()
@@ -250,6 +266,7 @@ impl Updater {
         let (runner, log) = (self.runner.clone(), log.clone());
         let (source, binary) = (source.clone(), binary.clone());
         let (restart, team_id) = (config.restart.clone(), config.team_id.clone());
+        let stopping = self.stopping.clone();
         let work = tokio::spawn({
             let log = log.clone();
             async move {
@@ -259,6 +276,7 @@ impl Updater {
                     source: &source,
                     binary: &binary,
                     restart: &restart,
+                    stopping,
                     team_id: team_id.as_deref(),
                 };
                 pipeline.run(&plan).await;

@@ -27,6 +27,8 @@ struct FakeRunner {
     changes: &'static str,
     /// The binary `cargo build` "produces".
     built: PathBuf,
+    /// Held by a test to keep an update inside `cargo build`.
+    build: tokio::sync::Mutex<()>,
 }
 
 #[async_trait]
@@ -35,6 +37,7 @@ impl Runner for FakeRunner {
         let line = format!("{} {}", cmd.program, cmd.args.join(" "));
         self.calls.lock().expect("calls").push(line.clone());
         if line.starts_with("cargo build") {
+            let _building = self.build.lock().await;
             std::fs::create_dir_all(self.built.parent().expect("target dir"))
                 .map_err(|e| e.to_string())?;
             std::fs::write(&self.built, "new build").map_err(|e| e.to_string())?;
@@ -73,6 +76,7 @@ async fn hub(changes: &'static str) -> Result<Hub> {
         calls: Mutex::new(Vec::new()),
         changes,
         built: source.join("target/release/bridge"),
+        build: tokio::sync::Mutex::new(()),
     });
     let config = UpdateConfig {
         source: Some(source),
@@ -127,8 +131,12 @@ impl Hub {
     }
 
     fn ran(&self, prefix: &str) -> bool {
+        self.times(prefix) > 0
+    }
+
+    fn times(&self, prefix: &str) -> usize {
         let calls = self.runner.calls.lock().expect("calls");
-        calls.iter().any(|call| call.starts_with(prefix))
+        calls.iter().filter(|call| call.starts_with(prefix)).count()
     }
 }
 
@@ -153,7 +161,53 @@ async fn only_the_owner_signed_in_as_a_person_can_update() -> Result<()> {
         .send()
         .await?;
     assert_eq!(resp.status(), StatusCode::FORBIDDEN);
-    assert!(!hub.ran("git merge"));
+
+    // Nor may it look: that runs git and asks Xcode about the devices.
+    let resp = hub
+        .srv
+        .client
+        .get(format!("{}/api/update?check=true", hub.srv.base_url))
+        .bearer_auth(&hub.owner)
+        .header(DISPATCHED_SESSION_HEADER, "1")
+        .send()
+        .await?;
+    assert_eq!(resp.status(), StatusCode::FORBIDDEN);
+    assert!(!hub.ran("git "));
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_second_update_is_refused_without_touching_the_checkout() -> Result<()> {
+    let hub = hub("").await?;
+    let building = hub.runner.build.lock().await;
+    let body = json!({ "server": true });
+    let (first, second) = tokio::join!(
+        hub.start(&hub.owner, body.clone()),
+        hub.start(&hub.owner, body.clone())
+    );
+    let mut statuses = [first?.0, second?.0];
+    statuses.sort();
+    assert_eq!(statuses, [StatusCode::ACCEPTED, StatusCode::CONFLICT]);
+
+    for _ in 0..200 {
+        if hub.ran("cargo build") {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    let git = hub.times("git ");
+    let (status, refused) = hub.start(&hub.owner, body).await?;
+    assert_eq!(status, StatusCode::CONFLICT, "{refused}");
+    let (_, seen) = hub.status(&hub.owner).await?;
+    assert_eq!(seen["job"]["state"], "running");
+    assert_eq!(
+        hub.times("git "),
+        git,
+        "the running update has the checkout"
+    );
+
+    drop(building);
+    assert_eq!(hub.finished_job().await?["state"], "succeeded");
     Ok(())
 }
 

@@ -177,6 +177,7 @@ class TranscriptDelta:
     text: str
     is_final: bool
     seq: int
+    onset_ms: float | None = None
 
 
 @dataclass(frozen=True)

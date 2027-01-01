@@ -1,4 +1,4 @@
-import { useRouter } from 'expo-router';
+import { useLocalSearchParams, useRouter } from 'expo-router';
 import React, { useCallback, useEffect, useMemo, useState } from 'react';
 import {
   Platform,
@@ -55,6 +55,8 @@ import {
 export function HubScreen() {
   const { colors } = useAppTheme();
   const router = useRouter();
+  const { section: rawSection } = useLocalSearchParams<{ section?: string | string[] }>();
+  const section = Array.isArray(rawSection) ? rawSection[0] : rawSection;
   const insets = useSafeAreaInsets();
   const { width } = useWindowDimensions();
   const isDesktop = width >= DESKTOP_BREAKPOINT;
@@ -104,7 +106,16 @@ export function HubScreen() {
   }, [activeProject?.slug, api, memoryRevision]);
 
   // Mobile starts on the grouped index (null) and drills into modules; desktop defaults to Project.
-  const [selectedModule, setSelectedModule] = useState<SettingsModuleId | null>(null);
+  const initialModule: SettingsModuleId | null =
+    section && SETTINGS_MODULES.some((m) => m.id === section)
+      ? (section as SettingsModuleId)
+      : null;
+  const [selectedModule, setSelectedModule] = useState<SettingsModuleId | null>(initialModule);
+  useEffect(() => {
+    if (section && SETTINGS_MODULES.some((m) => m.id === section)) {
+      setSelectedModule(section as SettingsModuleId);
+    }
+  }, [section]);
   const [profileModalOpen, setProfileModalOpen] = useState(false);
   const desktopModule: SettingsModuleId = selectedModule ?? 'project';
   const activeMeta = useMemo(
@@ -500,7 +511,7 @@ export function HubScreen() {
               const mods = SETTINGS_MODULES.filter(
                 (m) =>
                   m.category === cat.id &&
-                  ((m.id !== 'dispatch-config' && m.id !== 'voice') || caller?.role === 'admin'),
+                  (m.id !== 'dispatch-config' || caller?.role === 'admin'),
               );
               return (
                 <View key={cat.id} style={{ gap: 4 }}>
@@ -778,27 +789,25 @@ export function HubScreen() {
           {/* Developer & Connection */}
           <SettingsGroup title="Developer & Connection">
             {caller?.role === 'admin' ? (
-              <>
-                <SettingsRow
-                  isFirst
-                  icon="settings"
-                  iconTone="accent"
-                  title="Dispatch Config (TOML)"
-                  value="Advanced"
-                  showChevron
-                  onPress={() => setSelectedModule('dispatch-config')}
-                />
-                <SettingsRow
-                  icon="broadcast"
-                  iconTone="accent"
-                  title="Voice Calls"
-                  showChevron
-                  onPress={() => setSelectedModule('voice')}
-                />
-              </>
+              <SettingsRow
+                isFirst
+                icon="settings"
+                iconTone="accent"
+                title="Dispatch Config (TOML)"
+                value="Advanced"
+                showChevron
+                onPress={() => setSelectedModule('dispatch-config')}
+              />
             ) : null}
             <SettingsRow
               isFirst={caller?.role !== 'admin'}
+              icon="broadcast"
+              iconTone="accent"
+              title="Voice Calls"
+              showChevron
+              onPress={() => setSelectedModule('voice')}
+            />
+            <SettingsRow
               icon="lock"
               iconTone="neutral"
               title="Session & Server"

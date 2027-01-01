@@ -6,7 +6,6 @@ import { Badge } from '@/components/badge';
 import {
   getCallAgentReplyBudget,
   getCallAgentStateDisplay,
-  getCallHealthSummary,
   isAudioSpeakerActive,
   isCallParticipantPresent,
   type VoiceIdentity,
@@ -66,7 +65,6 @@ export function CallParticipantsTab({
   const isCallActive = call.ended_at === null;
   const inCall = isCallParticipantPresent(call, caller?.agent_id ?? '', 'human');
   const isOwner = caller?.role === 'admin';
-  const health = getCallHealthSummary(call);
 
   const humans = useMemo(
     () => call.participants.filter((p) => p.kind === 'human'),
@@ -561,55 +559,6 @@ export function CallParticipantsTab({
             })}
           </View>
         )}
-      </View>
-
-      {/* Call Safety & Data Boundary card */}
-      <View
-        style={{
-          padding: spacing.md,
-          borderRadius: radius.lg,
-          backgroundColor: colors.surfaceRaised,
-          borderWidth: 1,
-          borderColor: colors.border,
-          gap: spacing.sm,
-        }}
-      >
-        <View
-          style={{
-            flexDirection: 'row',
-            alignItems: 'center',
-            justifyContent: 'space-between',
-            flexWrap: 'wrap',
-            gap: spacing.xs,
-          }}
-        >
-          <Text style={[typography.sectionTitle, { color: colors.textMuted, fontSize: 11.5 }]}>
-            Call Safety &amp; Data Boundary
-          </Text>
-          <Badge label="No audio stored" tone="success" />
-        </View>
-
-        <View style={{ gap: 4 }}>
-          <Text style={[typography.caption, { color: colors.textSecondary, lineHeight: 18 }]}>
-            {'• Call sessions are strictly read-only ('}
-            <Text style={[typography.mono, { fontSize: 11, color: colors.text }]}>bcall_</Text>
-            {`, project `}
-            <Text style={[typography.mono, { fontSize: 11, color: colors.text }]}>
-              {call.project_slug}
-            </Text>
-            {` only; no bridge_post, bridge_ack, or bridge_typing).`}
-          </Text>
-          <Text style={[typography.caption, { color: colors.textSecondary, lineHeight: 18 }]}>
-            {'• Unmasked microphone audio goes to the configured LiveKit server and speech-to-text service for transcription. Only masked text goes to the transcript, call router, and text-to-speech service.'}
-          </Text>
-          <Text style={[typography.caption, { color: colors.textSecondary, lineHeight: 18 }]}>
-            {call.ended_at !== null
-              ? '• Call has ended. Saved transcript and undecided proposals remain viewable.'
-              : health
-                ? `• Service health: worker ${call.health?.worker}, STT ${call.health?.stt}, TTS ${call.health?.tts}.`
-                : '• Service health: waiting for worker status report.'}
-          </Text>
-        </View>
       </View>
     </View>
   );

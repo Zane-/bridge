@@ -20,8 +20,6 @@ export function CallOverviewTab({
   lines,
   activeSpeaker,
   activeAudioSpeakers = [],
-  mediaAvailable,
-  mediaUnavailableReason,
   audioConnected = false,
   canPropose,
   onProposeTask,
@@ -31,8 +29,6 @@ export function CallOverviewTab({
   lines: CallLine[];
   activeSpeaker: CallLine | null;
   activeAudioSpeakers?: VoiceIdentity[];
-  mediaAvailable: boolean;
-  mediaUnavailableReason: string | null;
   audioConnected?: boolean;
   canPropose: boolean;
   onProposeTask: () => void;
@@ -78,28 +74,6 @@ export function CallOverviewTab({
 
   return (
     <View style={{ gap: spacing.md }}>
-      {!mediaAvailable && call.ended_at === null ? (
-        <View
-          style={{
-            paddingHorizontal: spacing.md,
-            paddingVertical: spacing.sm + 1,
-            borderRadius: radius.md,
-            backgroundColor: colors.accentSoft,
-            borderWidth: 1,
-            borderColor: colors.accentBorder,
-            gap: 2,
-          }}
-        >
-          <Text style={[typography.caption, { color: colors.accent, fontWeight: '700' }]}>
-            Audio isn&apos;t available in this version yet
-          </Text>
-          <Text style={[typography.caption, { color: colors.textSecondary, lineHeight: 17 }]}>
-            {mediaUnavailableReason ||
-              "Transcript, proposals, and participants are live. Audio controls turn on once audio is available in this app."}
-          </Text>
-        </View>
-      ) : null}
-
       <View
         style={{
           flexDirection: twoColumn ? 'row' : 'column',
@@ -175,8 +149,8 @@ export function CallOverviewTab({
                   : call.ended_at
                     ? 'Saved transcript and undecided proposals remain available.'
                     : audioConnected
-                      ? 'Echo cancellation & noise suppression are on by default.'
-                      : 'People can speak freely once audio connects.'}
+                      ? 'Speak freely — live captions appear below.'
+                      : 'Floor is open.'}
               </Text>
             </View>
           </View>

@@ -1,8 +1,10 @@
 import { useRouter } from 'expo-router';
-import React, { useCallback, useEffect, useMemo, useState } from 'react';
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
+  Platform,
   Pressable,
   ScrollView,
+  StyleSheet,
   Text,
   useWindowDimensions,
   View,
@@ -12,8 +14,7 @@ import { useSafeAreaInsets } from 'react-native-safe-area-context';
 import { Badge } from '@/components/badge';
 import { BridgeLoader } from '@/components/bridge-loader';
 import { Icon } from '@/components/icon';
-import { CallControlsCapsule } from '@/components/voice/call-controls-capsule';
-import { CallDisclosureBanner } from '@/components/voice/call-disclosure-banner';
+import { CallBottomDock } from '@/components/voice/call-bottom-dock';
 import { CallOverviewTab } from '@/components/voice/call-overview-tab';
 import { CallParticipantsTab } from '@/components/voice/call-participants-tab';
 import {
@@ -45,7 +46,7 @@ import type { CallLine } from '@/types/bridge';
 type CallTabKey = 'call' | 'transcript' | 'proposals' | 'participants';
 
 export function CallScreen({ callId }: { callId: string }) {
-  const { colors } = useAppTheme();
+  const { colors, mode } = useAppTheme();
   const { width } = useWindowDimensions();
   const insets = useSafeAreaInsets();
   const router = useRouter();
@@ -57,7 +58,6 @@ export function CallScreen({ callId }: { callId: string }) {
     proposalsByCallId,
     busyCallId,
     mediaAvailable,
-    mediaUnavailableReason,
     audioCallId,
     audioConnected,
     audioConnecting,
@@ -65,19 +65,14 @@ export function CallScreen({ callId }: { callId: string }) {
     audioMuted,
     audioMicStarting,
     audioCanPlayback,
-    audioError,
     micMode,
     micMuted,
     pttHeld,
-    disclosureOpen,
     setMicMode,
     toggleMicMuted,
     setPttHeld,
-    setDisclosureOpen,
     connectAudio,
     resumeAudioPlayback,
-    retryMicrophone,
-    clearAudioError,
     registerOpenCall,
     loadCallBundle,
     joinCall,
@@ -91,7 +86,11 @@ export function CallScreen({ callId }: { callId: string }) {
   const [loading, setLoading] = useState(true);
   const [loadError, setLoadError] = useState<string | null>(null);
   const [draftSeed, setDraftSeed] = useState<ProposalDraftSeed | null>(null);
+  const [menuOpen, setMenuOpen] = useState(false);
+  const [menuAnchorTop, setMenuAnchorTop] = useState<number>(56);
   const [confirmEnd, setConfirmEnd] = useState(false);
+  const screenRootRef = useRef<React.ComponentRef<typeof View>>(null);
+  const menuTriggerRef = useRef<React.ComponentRef<typeof View>>(null);
 
   const call = callsById[callId] ?? null;
   const proposals = proposalsByCallId[callId] ?? [];
@@ -101,7 +100,36 @@ export function CallScreen({ callId }: { callId: string }) {
   const nowMs = useCallNowTick(isActive || awaitingSummary);
 
   const isNarrow = width < 460;
-  const isDesktopMeta = width >= 640;
+
+  const closeMenu = useCallback(() => {
+    setMenuOpen(false);
+    setConfirmEnd(false);
+  }, []);
+
+  const openMenu = useCallback(() => {
+    setConfirmEnd(false);
+    const fallbackTop = insets.top + 56;
+    const trigger = menuTriggerRef.current;
+    const root = screenRootRef.current;
+    if (
+      typeof trigger?.measureInWindow === 'function' &&
+      typeof root?.measureInWindow === 'function'
+    ) {
+      trigger.measureInWindow((_bx, by, _bw, bh) => {
+        root.measureInWindow((_rx, ry) => {
+          if (Number.isFinite(by) && Number.isFinite(bh) && Number.isFinite(ry) && bh > 0) {
+            setMenuAnchorTop(Math.max(48, Math.round(by - ry + bh + 6)));
+          } else {
+            setMenuAnchorTop(fallbackTop);
+          }
+          setMenuOpen(true);
+        });
+      });
+    } else {
+      setMenuAnchorTop(fallbackTop);
+      setMenuOpen(true);
+    }
+  }, [insets.top]);
 
   useEffect(() => registerOpenCall(callId), [callId, registerOpenCall]);
 
@@ -156,8 +184,6 @@ export function CallScreen({ callId }: { callId: string }) {
   const effectiveMicMuted = audioOnThisCall && micMode === 'open' ? audioMuted : micMuted;
   const micStartingThisCall = audioOnThisCall && audioMicStarting;
   const playbackBlocked = audioOnThisCall && !audioCanPlayback;
-  const visibleAudioError =
-    audioError && (audioCallId === null || audioCallId === call?.id) ? audioError : null;
   const canPropose = Boolean(isActive && isContributor && inCall);
   const canEndCall = Boolean(
     call &&
@@ -215,7 +241,7 @@ export function CallScreen({ callId }: { callId: string }) {
     if (!call) return;
     try {
       await endCall(call.id);
-      setConfirmEnd(false);
+      closeMenu();
       showToast('Call ended — saved transcript and proposals stay viewable', 'info');
     } catch (err) {
       showToast(err instanceof Error ? err.message : 'Could not end call', 'danger');
@@ -305,7 +331,7 @@ export function CallScreen({ callId }: { callId: string }) {
           {isOwner ? (
             <Pressable
               accessibilityRole="button"
-              onPress={() => router.push('/hub')}
+              onPress={() => router.push('/hub?section=voice' as never)}
               style={{
                 paddingHorizontal: spacing.md,
                 paddingVertical: spacing.sm,
@@ -390,20 +416,46 @@ export function CallScreen({ callId }: { callId: string }) {
       ? colors.warning
       : colors.success;
 
-  const tabs: { key: CallTabKey; label: string; count: number; tone: 'neutral' | 'accent' | 'warning' }[] = [
-    { key: 'call', label: 'Call', count: 0, tone: 'accent' },
-    { key: 'transcript', label: 'Transcript', count: lines.length, tone: 'neutral' },
+  const tabs: {
+    key: CallTabKey;
+    label: string;
+    a11yLabel: string;
+    count: number;
+    tone: 'neutral' | 'accent' | 'warning';
+  }[] = [
+    { key: 'call', label: 'Call', a11yLabel: 'Call', count: 0, tone: 'accent' },
+    { key: 'transcript', label: 'Transcript', a11yLabel: 'Transcript', count: lines.length, tone: 'neutral' },
     {
       key: 'proposals',
-      label: 'Proposals',
+      label: isNarrow ? 'Tasks' : 'Proposals',
+      a11yLabel: 'Proposals',
       count: openProposalCount,
       tone: openProposalCount > 0 ? 'warning' : 'neutral',
     },
-    { key: 'participants', label: 'Participants', count: participantCount, tone: 'neutral' },
+    {
+      key: 'participants',
+      label: isNarrow ? 'People' : 'Participants',
+      a11yLabel: 'Participants',
+      count: participantCount,
+      tone: 'neutral',
+    },
   ];
+
+  const showBottomDock = isActive && (inCall || isContributor);
+  const popoverShadow =
+    Platform.OS === 'web'
+      ? { boxShadow: colors.shadowCard }
+      : {
+          shadowColor: '#000',
+          shadowOpacity: mode === 'dark' ? 0.45 : 0.16,
+          shadowRadius: 16,
+          shadowOffset: { width: 0, height: 8 },
+          elevation: 10,
+        };
 
   return (
     <View
+      ref={screenRootRef}
       style={{
         flex: 1,
         backgroundColor: colors.canvas,
@@ -411,7 +463,7 @@ export function CallScreen({ callId }: { callId: string }) {
         paddingBottom: insets.bottom,
       }}
     >
-      {/* Pinned top chrome: never scrolls away */}
+      {/* Pinned top chrome: clean navigation bar + cohesive segmented tab switcher */}
       <View
         style={{
           backgroundColor: colors.surface,
@@ -420,24 +472,27 @@ export function CallScreen({ callId }: { callId: string }) {
           zIndex: 20,
         }}
       >
-        {/* Top bar with title + single-line glyph capsule */}
+        {/* Ultra-clean top bar: Back, live dot, title/timer, and overflow menu */}
         <View
           style={{
             flexDirection: 'row',
             alignItems: 'center',
             justifyContent: 'space-between',
-            flexWrap: 'nowrap',
-            gap: isNarrow ? 6 : spacing.sm + 2,
-            paddingHorizontal: isNarrow ? 10 : spacing.md + 2,
-            paddingVertical: isNarrow ? 8 : 9,
-            minHeight: isNarrow ? 52 : 56,
+            gap: spacing.sm,
+            paddingHorizontal: isNarrow ? spacing.sm + 4 : spacing.md + 2,
+            paddingTop: isNarrow ? 8 : 10,
+            paddingBottom: 6,
+            minHeight: 48,
+            maxWidth: 960,
+            width: '100%',
+            alignSelf: 'center',
           }}
         >
           <View
             style={{
               flexDirection: 'row',
               alignItems: 'center',
-              gap: isNarrow ? 6 : spacing.sm,
+              gap: spacing.sm,
               flex: 1,
               minWidth: 0,
             }}
@@ -448,8 +503,8 @@ export function CallScreen({ callId }: { callId: string }) {
               hitSlop={8}
               onPress={handleBack}
               style={({ pressed }) => ({
-                width: 28,
-                height: 28,
+                width: 30,
+                height: 30,
                 borderRadius: radius.full,
                 alignItems: 'center',
                 justifyContent: 'center',
@@ -470,218 +525,181 @@ export function CallScreen({ callId }: { callId: string }) {
               }}
             />
 
-            <View style={{ flex: 1, minWidth: 0 }}>
-              <View
-                style={{
-                  flexDirection: isNarrow ? 'column' : 'row',
-                  alignItems: isNarrow ? 'flex-start' : 'baseline',
-                  gap: isNarrow ? 0 : 7,
-                  minWidth: 0,
-                }}
+            <View style={{ flex: 1, minWidth: 0, gap: 1 }}>
+              <Text
+                numberOfLines={1}
+                style={[
+                  typography.subhead,
+                  {
+                    color: colors.text,
+                    fontWeight: '700',
+                    fontSize: isNarrow ? 14.5 : 15.5,
+                  },
+                ]}
               >
-                <Text
-                  numberOfLines={1}
-                  style={[
-                    typography.subhead,
-                    {
-                      color: colors.text,
-                      fontWeight: '700',
-                      fontSize: isNarrow ? 13.5 : 14.5,
-                      flexShrink: 1,
-                    },
-                  ]}
+                {call.title || call.project_slug}
+              </Text>
+              <Text
+                numberOfLines={1}
+                style={[
+                  typography.mono,
+                  typography.tabular,
+                  {
+                    color: colors.textMuted,
+                    fontSize: 11.5,
+                  },
+                ]}
+              >
+                {modeLabel}
+              </Text>
+            </View>
+          </View>
+
+          <View ref={menuTriggerRef} collapsable={false}>
+            <Pressable
+              accessibilityRole="button"
+              accessibilityLabel="Call options"
+              accessibilityState={{ expanded: menuOpen }}
+              hitSlop={6}
+              onPress={() => (menuOpen ? closeMenu() : openMenu())}
+              style={({ pressed }) => ({
+                width: 36,
+                height: 36,
+                borderRadius: radius.full,
+                alignItems: 'center',
+                justifyContent: 'center',
+                backgroundColor: menuOpen ? colors.accentSoft : colors.surfaceRaised,
+                borderWidth: 1,
+                borderColor: menuOpen ? colors.accentBorder : colors.border,
+                opacity: pressed ? 0.78 : 1,
+              })}
+            >
+              <Icon
+                name="more"
+                size={16}
+                color={menuOpen ? colors.accent : colors.textSecondary}
+              />
+            </Pressable>
+          </View>
+        </View>
+
+        {/* Cohesive 4-Tab Segmented Switcher matching Activity, Chat, and Item Detail */}
+        <View
+          style={{
+            paddingHorizontal: isNarrow ? spacing.sm + 4 : spacing.md + 2,
+            paddingTop: 4,
+            paddingBottom: spacing.sm + 2,
+            maxWidth: 960,
+            width: '100%',
+            alignSelf: 'center',
+          }}
+        >
+          <View
+            accessibilityRole="tablist"
+            accessibilityLabel="Call sections"
+            style={{
+              flexDirection: 'row',
+              alignItems: 'center',
+              gap: 3,
+              padding: 3,
+              borderRadius: radius.md,
+              borderCurve: 'continuous',
+              backgroundColor: colors.canvas,
+              borderWidth: 1,
+              borderColor: colors.border,
+            }}
+          >
+            {tabs.map((tab) => {
+              const selected = activeTab === tab.key;
+              const badgeBg =
+                tab.tone === 'warning'
+                  ? colors.warningSoft
+                  : selected
+                    ? colors.accentSoft
+                    : colors.neutralSoft;
+              const badgeBorder =
+                tab.tone === 'warning'
+                  ? colors.warningBorder
+                  : selected
+                    ? colors.accentBorder
+                    : colors.neutralBorder;
+              const badgeColor =
+                tab.tone === 'warning'
+                  ? colors.warning
+                  : selected
+                    ? colors.accent
+                    : colors.textSecondary;
+
+              return (
+                <Pressable
+                  key={tab.key}
+                  accessibilityRole="tab"
+                  accessibilityState={{ selected }}
+                  accessibilityLabel={
+                    tab.count > 0 ? `${tab.a11yLabel}, ${tab.count}` : tab.a11yLabel
+                  }
+                  onPress={() => setActiveTab(tab.key)}
+                  style={({ pressed }) => ({
+                    flex: 1,
+                    minHeight: 35,
+                    paddingHorizontal: isNarrow ? 4 : 8,
+                    borderRadius: radius.sm,
+                    borderCurve: 'continuous',
+                    flexDirection: 'row',
+                    alignItems: 'center',
+                    justifyContent: 'center',
+                    gap: isNarrow ? 4 : 6,
+                    backgroundColor: selected ? colors.accentSoft : 'transparent',
+                    borderWidth: 1,
+                    borderColor: selected ? colors.accentBorder : 'transparent',
+                    opacity: pressed ? 0.78 : 1,
+                  })}
                 >
-                  {call.title || call.project_slug}
-                </Text>
-                <Text
-                  numberOfLines={1}
-                  style={[
-                    typography.mono,
-                    typography.tabular,
-                    {
-                      color: colors.textMuted,
-                      fontSize: isNarrow ? 10.5 : 12,
-                      flexShrink: 0,
-                    },
-                  ]}
-                >
-                  {modeLabel}
-                </Text>
-                {isDesktopMeta ? (
                   <Text
                     numberOfLines={1}
                     style={[
                       typography.caption,
-                      { color: colors.textMuted, flexShrink: 1 },
+                      {
+                        color: selected ? colors.accent : colors.textSecondary,
+                        fontWeight: selected ? '700' : '600',
+                        fontSize: isNarrow ? 12 : 13,
+                      },
                     ]}
                   >
-                    {`· Transcribed · Read-only agents`}
+                    {tab.label}
                   </Text>
-                ) : null}
-              </View>
-            </View>
-          </View>
-
-          <CallControlsCapsule
-            isActive={isActive}
-            inCall={inCall}
-            mediaAvailable={mediaAvailable}
-            audioConnected={audioOnThisCall}
-            micStarting={micStartingThisCall}
-            micMode={micMode}
-            micMuted={effectiveMicMuted}
-            pttHeld={pttHeld}
-            hasActiveSpeaker={Boolean(call.speaking) || activeSpeaker?.kind === 'agent'}
-            disclosureOpen={disclosureOpen}
-            busy={busyCallId === call.id}
-            onToggleMode={() => setMicMode(micMode === 'open' ? 'ptt' : 'open')}
-            onToggleMute={toggleMicMuted}
-            onPttChange={setPttHeld}
-            onToggleDisclosure={() => setDisclosureOpen(!disclosureOpen)}
-            onLeave={() => void handleLeave()}
-            onInterrupt={() => void handleInterrupt()}
-          />
-        </View>
-
-        {/* Disclosure banner: open by default so everyone sees transcription + services */}
-        {disclosureOpen ? (
-          <CallDisclosureBanner call={call} mediaAvailable={mediaAvailable} />
-        ) : (
-          <Pressable
-            accessibilityRole="button"
-            accessibilityLabel="Show transcription and external services disclosure"
-            onPress={() => setDisclosureOpen(true)}
-            style={{
-              paddingHorizontal: spacing.md,
-              paddingBottom: 6,
-            }}
-          >
-            <Text style={[typography.caption, { color: colors.warning, fontSize: 11 }]}>
-              Transcribed · No audio stored · Tap for external services
-            </Text>
-          </Pressable>
-        )}
-
-        {/* Service health warning when worker / STT / TTS is down */}
-        {health?.anyDown ? (
-          <View
-            style={{
-              marginHorizontal: spacing.md,
-              marginBottom: spacing.xs + 2,
-              paddingHorizontal: spacing.sm + 2,
-              paddingVertical: 5,
-              borderRadius: radius.sm,
-              backgroundColor: colors.warningSoft,
-              borderWidth: 1,
-              borderColor: colors.warningBorder,
-              flexDirection: 'row',
-              alignItems: 'center',
-              gap: 6,
-            }}
-          >
-            <Icon name="alert" size={13} color={colors.warning} />
-            <Text style={[typography.caption, { color: colors.warning, fontWeight: '600', flex: 1 }]}>
-              {`${health.label} — live captions or agent speech may be unavailable.`}
-            </Text>
-          </View>
-        ) : null}
-
-        {/* 4-tab bar matching Mockup v4 */}
-        <View
-          accessibilityRole="tablist"
-          accessibilityLabel="Call sections"
-          style={{
-            flexDirection: 'row',
-            paddingHorizontal: isNarrow ? 6 : spacing.sm + 2,
-            gap: isNarrow ? 2 : 4,
-            justifyContent: 'space-between',
-          }}
-        >
-          {tabs.map((tab) => {
-            const active = activeTab === tab.key;
-            const badgeBg =
-              tab.tone === 'warning'
-                ? colors.warningSoft
-                : tab.tone === 'accent'
-                  ? colors.accentSoft
-                  : colors.neutralSoft;
-            const badgeBorder =
-              tab.tone === 'warning'
-                ? colors.warningBorder
-                : tab.tone === 'accent'
-                  ? colors.accentBorder
-                  : colors.neutralBorder;
-            const badgeColor =
-              tab.tone === 'warning'
-                ? colors.warning
-                : tab.tone === 'accent'
-                  ? colors.accent
-                  : colors.textSecondary;
-
-            return (
-              <Pressable
-                key={tab.key}
-                accessibilityRole="tab"
-                accessibilityState={{ selected: active }}
-                accessibilityLabel={tab.count > 0 ? `${tab.label}, ${tab.count}` : tab.label}
-                onPress={() => setActiveTab(tab.key)}
-                style={{
-                  flex: isNarrow ? undefined : 1,
-                  minHeight: 40,
-                  paddingHorizontal: isNarrow ? 4 : 6,
-                  paddingVertical: 8,
-                  flexDirection: 'row',
-                  alignItems: 'center',
-                  justifyContent: 'center',
-                  gap: isNarrow ? 3 : 6,
-                  borderBottomWidth: 2,
-                  borderBottomColor: active ? colors.accent : 'transparent',
-                }}
-              >
-                <Text
-                  numberOfLines={1}
-                  style={[
-                    typography.caption,
-                    {
-                      color: active ? colors.accent : colors.textMuted,
-                      fontWeight: '600',
-                      fontSize: isNarrow ? 11 : 13,
-                    },
-                  ]}
-                >
-                  {tab.label}
-                </Text>
-                {tab.count > 0 || tab.key !== 'call' ? (
-                  <View
-                    style={{
-                      minWidth: isNarrow ? 15 : 18,
-                      height: isNarrow ? 15 : 18,
-                      paddingHorizontal: isNarrow ? 4 : 5,
-                      borderRadius: radius.full,
-                      backgroundColor: badgeBg,
-                      borderWidth: 1,
-                      borderColor: badgeBorder,
-                      alignItems: 'center',
-                      justifyContent: 'center',
-                    }}
-                  >
-                    <Text
-                      style={[
-                        typography.tabular,
-                        {
-                          color: badgeColor,
-                          fontSize: isNarrow ? 10 : 11,
-                          fontWeight: '700',
-                        },
-                      ]}
+                  {tab.count > 0 || tab.key !== 'call' ? (
+                    <View
+                      style={{
+                        minWidth: 17,
+                        height: 17,
+                        paddingHorizontal: 4,
+                        borderRadius: radius.full,
+                        backgroundColor: badgeBg,
+                        borderWidth: 1,
+                        borderColor: badgeBorder,
+                        alignItems: 'center',
+                        justifyContent: 'center',
+                      }}
                     >
-                      {tab.count}
-                    </Text>
-                  </View>
-                ) : null}
-              </Pressable>
-            );
-          })}
+                      <Text
+                        style={[
+                          typography.tabular,
+                          {
+                            color: badgeColor,
+                            fontSize: 10.5,
+                            fontWeight: '700',
+                          },
+                        ]}
+                      >
+                        {tab.count}
+                      </Text>
+                    </View>
+                  ) : null}
+                </Pressable>
+              );
+            })}
+          </View>
         </View>
       </View>
 
@@ -690,238 +708,13 @@ export function CallScreen({ callId }: { callId: string }) {
         style={{ flex: 1 }}
         contentContainerStyle={{
           padding: isNarrow ? spacing.md - 4 : spacing.lg,
+          paddingBottom: showBottomDock ? 96 : spacing.xl,
           gap: spacing.md,
           maxWidth: 960,
           width: '100%',
           alignSelf: 'center',
         }}
       >
-        {/* Join banner when viewing a live call without being joined */}
-        {isActive && !inCall && isContributor ? (
-          <View
-            style={{
-              paddingHorizontal: spacing.md,
-              paddingVertical: spacing.sm + 2,
-              borderRadius: radius.md,
-              backgroundColor: colors.surfaceRaised,
-              borderWidth: 1,
-              borderColor: colors.accentBorder,
-              flexDirection: 'row',
-              alignItems: 'center',
-              justifyContent: 'space-between',
-              flexWrap: 'wrap',
-              gap: spacing.sm,
-            }}
-          >
-            <View style={{ flex: 1, minWidth: 180, gap: 2 }}>
-              <Text style={[typography.subhead, { color: colors.text, fontWeight: '600' }]}>
-                You aren&apos;t in this call yet
-              </Text>
-              <Text style={[typography.caption, { color: colors.textMuted }]}>
-                {mediaAvailable
-                  ? 'Echo cancellation and noise suppression start on by default.'
-                  : "Joins the call so you can propose tasks. Audio isn't available in this version yet."}
-              </Text>
-            </View>
-            <Pressable
-              accessibilityRole="button"
-              disabled={busyCallId === call.id}
-              onPress={() => void handleJoin()}
-              style={({ pressed }) => ({
-                flexDirection: 'row',
-                alignItems: 'center',
-                gap: 6,
-                paddingHorizontal: spacing.md,
-                paddingVertical: spacing.sm,
-                borderRadius: radius.sm,
-                backgroundColor: colors.accent,
-                opacity: busyCallId === call.id ? 0.6 : pressed ? 0.8 : 1,
-              })}
-            >
-              {busyCallId === call.id ? (
-                <BridgeLoader size="xs" color={colors.onAccent} accessibilityLabel="Joining" />
-              ) : (
-                <Icon name="phone" size={14} color={colors.onAccent} />
-              )}
-              <Text style={[typography.caption, { color: colors.onAccent, fontWeight: '700' }]}>
-                Join call
-              </Text>
-            </Pressable>
-          </View>
-        ) : null}
-
-        {/* Live audio status banners when joined in a browser build with real LiveKit */}
-        {isActive && inCall && mediaAvailable && audioConnectingThisCall ? (
-          <View
-            style={{
-              paddingHorizontal: spacing.md,
-              paddingVertical: spacing.sm + 1,
-              borderRadius: radius.md,
-              backgroundColor: colors.accentSoft,
-              borderWidth: 1,
-              borderColor: colors.accentBorder,
-              flexDirection: 'row',
-              alignItems: 'center',
-              gap: spacing.sm,
-            }}
-          >
-            <BridgeLoader size="xs" accessibilityLabel="Connecting audio" />
-            <Text style={[typography.caption, { color: colors.accent, fontWeight: '600' }]}>
-              Connecting call audio with echo cancellation and noise suppression…
-            </Text>
-          </View>
-        ) : null}
-
-        {isActive && inCall && mediaAvailable && !audioOnThisCall && !audioConnectingThisCall ? (
-          <View
-            style={{
-              paddingHorizontal: spacing.md,
-              paddingVertical: spacing.sm + 2,
-              borderRadius: radius.md,
-              backgroundColor: colors.warningSoft,
-              borderWidth: 1,
-              borderColor: colors.warningBorder,
-              flexDirection: 'row',
-              alignItems: 'center',
-              justifyContent: 'space-between',
-              flexWrap: 'wrap',
-              gap: spacing.sm,
-            }}
-          >
-            <View style={{ flex: 1, minWidth: 180, gap: 2 }}>
-              <Text style={[typography.subhead, { color: colors.text, fontWeight: '600' }]}>
-                Audio isn&apos;t connected in this browser tab
-              </Text>
-              <Text style={[typography.caption, { color: colors.textSecondary }]}>
-                {visibleAudioError ||
-                  'Connect audio to speak and listen. Echo cancellation and noise suppression turn on by default.'}
-              </Text>
-            </View>
-            <Pressable
-              accessibilityRole="button"
-              disabled={busyCallId === call.id}
-              onPress={() => void handleConnectAudio()}
-              style={({ pressed }) => ({
-                flexDirection: 'row',
-                alignItems: 'center',
-                gap: 6,
-                paddingHorizontal: spacing.md,
-                paddingVertical: spacing.sm,
-                borderRadius: radius.sm,
-                backgroundColor: colors.accent,
-                opacity: busyCallId === call.id ? 0.6 : pressed ? 0.8 : 1,
-              })}
-            >
-              {busyCallId === call.id ? (
-                <BridgeLoader size="xs" color={colors.onAccent} accessibilityLabel="Connecting" />
-              ) : (
-                <Icon name="phone" size={14} color={colors.onAccent} />
-              )}
-              <Text style={[typography.caption, { color: colors.onAccent, fontWeight: '700' }]}>
-                Connect audio
-              </Text>
-            </Pressable>
-          </View>
-        ) : null}
-
-        {isActive && playbackBlocked ? (
-          <View
-            style={{
-              paddingHorizontal: spacing.md,
-              paddingVertical: spacing.sm + 2,
-              borderRadius: radius.md,
-              backgroundColor: colors.warningSoft,
-              borderWidth: 1,
-              borderColor: colors.warningBorder,
-              flexDirection: 'row',
-              alignItems: 'center',
-              justifyContent: 'space-between',
-              flexWrap: 'wrap',
-              gap: spacing.sm,
-            }}
-          >
-            <View style={{ flex: 1, minWidth: 180, gap: 2 }}>
-              <Text style={[typography.subhead, { color: colors.text, fontWeight: '600' }]}>
-                Call audio playback is paused by the browser
-              </Text>
-              <Text style={[typography.caption, { color: colors.textSecondary }]}>
-                Tap Enable audio to hear other people and agents in this call.
-              </Text>
-            </View>
-            <Pressable
-              accessibilityRole="button"
-              onPress={() => void resumeAudioPlayback()}
-              style={({ pressed }) => ({
-                paddingHorizontal: spacing.md,
-                paddingVertical: spacing.sm,
-                borderRadius: radius.sm,
-                backgroundColor: colors.accent,
-                opacity: pressed ? 0.8 : 1,
-              })}
-            >
-              <Text style={[typography.caption, { color: colors.onAccent, fontWeight: '700' }]}>
-                Enable audio
-              </Text>
-            </Pressable>
-          </View>
-        ) : null}
-
-        {isActive && audioOnThisCall && visibleAudioError ? (
-          <View
-            style={{
-              paddingHorizontal: spacing.md,
-              paddingVertical: spacing.sm + 1,
-              borderRadius: radius.md,
-              backgroundColor: colors.warningSoft,
-              borderWidth: 1,
-              borderColor: colors.warningBorder,
-              flexDirection: 'row',
-              alignItems: 'center',
-              justifyContent: 'space-between',
-              flexWrap: 'wrap',
-              gap: spacing.sm,
-            }}
-          >
-            <Text style={[typography.caption, { color: colors.warning, fontWeight: '600', flex: 1, minWidth: 180 }]}>
-              {visibleAudioError}
-            </Text>
-            <View style={{ flexDirection: 'row', gap: spacing.xs }}>
-              <Pressable
-                accessibilityRole="button"
-                onPress={() => void retryMicrophone()}
-                style={({ pressed }) => ({
-                  paddingHorizontal: spacing.sm + 2,
-                  paddingVertical: 5,
-                  borderRadius: radius.sm,
-                  backgroundColor: colors.surface,
-                  borderWidth: 1,
-                  borderColor: colors.warningBorder,
-                  opacity: pressed ? 0.78 : 1,
-                })}
-              >
-                <Text style={[typography.caption, { color: colors.text, fontWeight: '600' }]}>
-                  Retry mic
-                </Text>
-              </Pressable>
-              <Pressable
-                accessibilityRole="button"
-                onPress={clearAudioError}
-                style={({ pressed }) => ({
-                  paddingHorizontal: spacing.sm + 2,
-                  paddingVertical: 5,
-                  borderRadius: radius.sm,
-                  backgroundColor: 'transparent',
-                  opacity: pressed ? 0.78 : 1,
-                })}
-              >
-                <Text style={[typography.caption, { color: colors.textMuted, fontWeight: '600' }]}>
-                  Dismiss
-                </Text>
-              </Pressable>
-            </View>
-          </View>
-        ) : null}
-
         {canPropose ? <ShareScreenshotBar call={call} /> : null}
 
         {activeTab === 'call' ? (
@@ -939,8 +732,6 @@ export function CallScreen({ callId }: { callId: string }) {
             lines={lines}
             activeSpeaker={activeSpeaker}
             activeAudioSpeakers={activeAudioSpeakers}
-            mediaAvailable={mediaAvailable}
-            mediaUnavailableReason={mediaUnavailableReason}
             audioConnected={audioOnThisCall}
             canPropose={canPropose}
             onProposeTask={handleProposeTask}
@@ -967,96 +758,11 @@ export function CallScreen({ callId }: { callId: string }) {
         ) : null}
 
         {activeTab === 'participants' ? (
-          <>
-            <CallParticipantsTab
-              call={call}
-              activeSpeaker={activeSpeaker}
-              activeAudioSpeakers={activeAudioSpeakers}
-            />
-
-            {canEndCall ? (
-              <View
-                style={{
-                  padding: spacing.md,
-                  borderRadius: radius.lg,
-                  backgroundColor: colors.surfaceRaised,
-                  borderWidth: 1,
-                  borderColor: colors.dangerBorder,
-                  flexDirection: 'row',
-                  alignItems: 'center',
-                  justifyContent: 'space-between',
-                  flexWrap: 'wrap',
-                  gap: spacing.sm,
-                }}
-              >
-                <View style={{ flex: 1, minWidth: 180, gap: 2 }}>
-                  <Text style={[typography.subhead, { color: colors.text, fontWeight: '600' }]}>
-                    End call for everyone
-                  </Text>
-                  <Text style={[typography.caption, { color: colors.textMuted }]}>
-                    Closes the room. Saved transcript and undecided proposals remain viewable.
-                  </Text>
-                </View>
-
-                {confirmEnd ? (
-                  <View style={{ flexDirection: 'row', gap: spacing.xs }}>
-                    <Pressable
-                      accessibilityRole="button"
-                      onPress={() => setConfirmEnd(false)}
-                      style={{
-                        paddingHorizontal: spacing.md,
-                        paddingVertical: 7,
-                        borderRadius: radius.sm,
-                        borderWidth: 1,
-                        borderColor: colors.border,
-                        backgroundColor: colors.surface,
-                      }}
-                    >
-                      <Text style={[typography.caption, { color: colors.text, fontWeight: '600' }]}>
-                        Cancel
-                      </Text>
-                    </Pressable>
-                    <Pressable
-                      accessibilityRole="button"
-                      disabled={busyCallId === call.id}
-                      onPress={() => void handleEnd()}
-                      style={{
-                        paddingHorizontal: spacing.md,
-                        paddingVertical: 7,
-                        borderRadius: radius.sm,
-                        backgroundColor: colors.dangerSoft,
-                        borderWidth: 1,
-                        borderColor: colors.dangerBorder,
-                        opacity: busyCallId === call.id ? 0.55 : 1,
-                      }}
-                    >
-                      <Text style={[typography.caption, { color: colors.danger, fontWeight: '700' }]}>
-                        Confirm end
-                      </Text>
-                    </Pressable>
-                  </View>
-                ) : (
-                  <Pressable
-                    accessibilityRole="button"
-                    onPress={() => setConfirmEnd(true)}
-                    style={({ pressed }) => ({
-                      paddingHorizontal: spacing.md,
-                      paddingVertical: 7,
-                      borderRadius: radius.sm,
-                      backgroundColor: colors.dangerSoft,
-                      borderWidth: 1,
-                      borderColor: colors.dangerBorder,
-                      opacity: pressed ? 0.78 : 1,
-                    })}
-                  >
-                    <Text style={[typography.caption, { color: colors.danger, fontWeight: '700' }]}>
-                      End call
-                    </Text>
-                  </Pressable>
-                )}
-              </View>
-            ) : null}
-          </>
+          <CallParticipantsTab
+            call={call}
+            activeSpeaker={activeSpeaker}
+            activeAudioSpeakers={activeAudioSpeakers}
+          />
         ) : null}
 
         {!isActive ? (
@@ -1068,6 +774,164 @@ export function CallScreen({ callId }: { callId: string }) {
           </View>
         ) : null}
       </ScrollView>
+
+      {/* Option B: Floating thumb-zone bottom call controls dock */}
+      <CallBottomDock
+        isActive={isActive}
+        inCall={inCall}
+        isContributor={isContributor}
+        mediaAvailable={mediaAvailable}
+        audioConnected={audioOnThisCall}
+        audioConnecting={audioConnectingThisCall}
+        playbackBlocked={playbackBlocked}
+        micStarting={micStartingThisCall}
+        micMode={micMode}
+        micMuted={effectiveMicMuted}
+        pttHeld={pttHeld}
+        hasActiveSpeaker={Boolean(call.speaking) || activeSpeaker?.kind === 'agent'}
+        busy={busyCallId === call.id}
+        bottomInset={insets.bottom}
+        onJoin={() => void handleJoin()}
+        onConnectAudio={() => void handleConnectAudio()}
+        onEnablePlayback={() => void resumeAudioPlayback()}
+        onToggleMode={() => setMicMode(micMode === 'open' ? 'ptt' : 'open')}
+        onToggleMute={toggleMicMuted}
+        onPttChange={setPttHeld}
+        onInterrupt={() => void handleInterrupt()}
+        onLeave={() => void handleLeave()}
+      />
+
+      {/* Anchored overflow popover rendered below the ⋯ button */}
+      {menuOpen ? (
+        <View style={[StyleSheet.absoluteFill, { zIndex: 40 }]} pointerEvents="box-none">
+          <Pressable
+            accessibilityRole="button"
+            accessibilityLabel="Close call options"
+            onPress={closeMenu}
+            style={StyleSheet.absoluteFill}
+          />
+          <View
+            style={[
+              {
+                position: 'absolute',
+                top: menuAnchorTop,
+                right: isNarrow ? spacing.sm + 4 : Math.max(spacing.md + 2, (width - 960) / 2 + spacing.md + 2),
+                width: 248,
+                borderRadius: radius.md,
+                borderCurve: 'continuous',
+                backgroundColor: colors.surfaceRaised,
+                borderWidth: 1,
+                borderColor: colors.border,
+                overflow: 'hidden',
+              },
+              popoverShadow,
+            ]}
+          >
+            <Pressable
+              accessibilityRole="button"
+              onPress={() => {
+                closeMenu();
+                router.push('/hub?section=voice' as never);
+              }}
+              style={({ pressed }) => ({
+                flexDirection: 'row',
+                alignItems: 'center',
+                gap: spacing.sm + 2,
+                paddingHorizontal: spacing.md,
+                paddingVertical: spacing.sm + 4,
+                borderBottomWidth: canEndCall ? 1 : 0,
+                borderBottomColor: colors.borderSubtle,
+                backgroundColor: pressed ? colors.neutralSoft : 'transparent',
+              })}
+            >
+              <Icon name="settings" size={16} color={colors.textSecondary} />
+              <View style={{ flex: 1, gap: 1 }}>
+                <Text style={[typography.subhead, { color: colors.text, fontWeight: '600', fontSize: 13.5 }]}>
+                  Voice &amp; privacy settings
+                </Text>
+                <Text style={[typography.caption, { color: colors.textMuted, fontSize: 11.5 }]}>
+                  Transcription &amp; audio policy
+                </Text>
+              </View>
+            </Pressable>
+
+            {canEndCall ? (
+              confirmEnd ? (
+                <View style={{ padding: spacing.md, gap: spacing.sm }}>
+                  <Text style={[typography.caption, { color: colors.text, fontWeight: '600' }]}>
+                    End call for everyone?
+                  </Text>
+                  <Text style={[typography.caption, { color: colors.textMuted, fontSize: 11.5 }]}>
+                    Closes the room. Transcript and proposals stay saved.
+                  </Text>
+                  <View style={{ flexDirection: 'row', gap: spacing.xs }}>
+                    <Pressable
+                      accessibilityRole="button"
+                      onPress={() => setConfirmEnd(false)}
+                      style={({ pressed }) => ({
+                        flex: 1,
+                        paddingVertical: 7,
+                        borderRadius: radius.sm,
+                        borderWidth: 1,
+                        borderColor: colors.border,
+                        backgroundColor: colors.surface,
+                        alignItems: 'center',
+                        opacity: pressed ? 0.78 : 1,
+                      })}
+                    >
+                      <Text style={[typography.caption, { color: colors.text, fontWeight: '600' }]}>
+                        Cancel
+                      </Text>
+                    </Pressable>
+                    <Pressable
+                      accessibilityRole="button"
+                      disabled={busyCallId === call.id}
+                      onPress={() => void handleEnd()}
+                      style={({ pressed }) => ({
+                        flex: 1,
+                        paddingVertical: 7,
+                        borderRadius: radius.sm,
+                        backgroundColor: colors.dangerSoft,
+                        borderWidth: 1,
+                        borderColor: colors.dangerBorder,
+                        alignItems: 'center',
+                        opacity: busyCallId === call.id ? 0.55 : pressed ? 0.78 : 1,
+                      })}
+                    >
+                      <Text style={[typography.caption, { color: colors.danger, fontWeight: '700' }]}>
+                        End call
+                      </Text>
+                    </Pressable>
+                  </View>
+                </View>
+              ) : (
+                <Pressable
+                  accessibilityRole="button"
+                  onPress={() => setConfirmEnd(true)}
+                  style={({ pressed }) => ({
+                    flexDirection: 'row',
+                    alignItems: 'center',
+                    gap: spacing.sm + 2,
+                    paddingHorizontal: spacing.md,
+                    paddingVertical: spacing.sm + 4,
+                    backgroundColor: pressed ? colors.dangerSoft : 'transparent',
+                  })}
+                >
+                  <Icon name="phone-down" size={16} color={colors.danger} />
+                  <View style={{ flex: 1, gap: 1 }}>
+                    <Text style={[typography.subhead, { color: colors.danger, fontWeight: '600', fontSize: 13.5 }]}>
+                      End call for everyone
+                    </Text>
+                    <Text style={[typography.caption, { color: colors.textMuted, fontSize: 11.5 }]}>
+                      Closes room, keeps transcript
+                    </Text>
+                  </View>
+                </Pressable>
+              )
+            ) : null}
+          </View>
+        </View>
+      ) : null}
     </View>
   );
 }

@@ -17,7 +17,14 @@ from typing import Any
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
-from bridge_voice_worker.echo import EchoGuard  # noqa: E402
+from bridge_voice_worker.echo import (  # noqa: E402
+    DEFAULT_ECHO_TAIL_WINDOW_MS,
+    EchoGuard,
+    echo_window_text,
+    is_backchannel,
+    is_explicit_barge_in,
+    should_barge_in,
+)
 from bridge_voice_worker.hub_client import HubClient, HubHttpError, SseEvent, parse_sse_lines  # noqa: E402
 from bridge_voice_worker.playback import WordTiming  # noqa: E402
 from bridge_voice_worker.protocol import (  # noqa: E402
@@ -406,6 +413,80 @@ class Voice1bUnitTests(unittest.TestCase):
         self.assertEqual(guard.classify_delta("c1", "wait", is_final=False), "allow")
         self.assertEqual(guard.classify_delta("c1", "stop", is_final=False), "allow")
         self.assertEqual(guard.classify_delta("c1", "hold on", is_final=False), "allow")
+
+    def test_echo_guard_extended_tail_asr_drift_short_finals_and_cross_window(self) -> None:
+        now = [1000.0]
+        guard = EchoGuard(clock_ms=lambda: now[0])
+        self.assertEqual(guard.tail_window_ms, DEFAULT_ECHO_TAIL_WINDOW_MS)
+        self.assertGreaterEqual(guard.tail_window_ms, 2500.0)
+
+        # Late finalization (~2.0s post-speech) still matches; expires past 2.5s.
+        guard.begin_speech("c1", "s1", "Using kokoro onnx for local voice synthesis right now.")
+        guard.end_speech("c1", "s1", "Using kokoro onnx for local voice synthesis right now.")
+        now[0] = 3000.0
+        self.assertTrue(guard.is_echo("c1", "using kokoro wongs for voice synthesis"))
+        self.assertTrue(guard.is_echo("c1", "wongs for voice synthesis"))
+        self.assertTrue(guard.is_echo("c1", "right now"))
+        self.assertFalse(guard.is_echo("c1", "go ahead"))
+        # Backchannel/short partial holds still work cleanly.
+        self.assertEqual(guard.classify_delta("c1", "right now", is_final=False), "hold")
+        now[0] = 3600.0
+        self.assertFalse(guard.is_echo("c1", "using kokoro onnx for voice synthesis"))
+
+        # Phonetic drift ("SQLite" -> "eskew light", dropped word, garbled first word).
+        guard.begin_speech("c1", "s2", "The voice worker uses SQLite for storage.")
+        self.assertTrue(guard.is_echo("c1", "the voice worker uses sqlite"))
+        self.assertTrue(guard.is_echo("c1", "the voice workr uses sqlite"))
+        self.assertTrue(guard.is_echo("c1", "voice worker uses eskew light"))
+        self.assertFalse(guard.is_echo("c1", "actually check the cargo tests"))
+        self.assertFalse(guard.is_echo("c1", "the voice worker is broken now"))
+        # Distinct phrase containing "wait" inside an echoed line is still suppressed.
+        guard.begin_speech("c1", "s3", "Please wait for the Rust build to finish cleanly.")
+        self.assertTrue(guard.is_echo("c1", "wait for the rust build"))
+        self.assertFalse(guard.is_echo("c1", "wait hold on"))
+        self.assertFalse(guard.is_echo("c1", "hang on"))
+        self.assertFalse(guard.is_echo("c1", "excuse me"))
+
+        # Cross-window bleed spanning end of turn 1 and start of turn 2.
+        guard.clear_call("c1")
+        guard.begin_speech("c1", "a1", "Everything in cargo check is green")
+        guard.end_speech("c1", "a1", "Everything in cargo check is green")
+        guard.begin_speech("c1", "a2", "and we can push the branch now.")
+        self.assertTrue(guard.is_echo("c1", "is green and we can push"))
+
+        # Cutoff cushion extends untimed ("estimated") TTS only, never exact word-aligned cutoffs.
+        full = "one two three four five six seven eight nine ten"
+        self.assertEqual(
+            echo_window_text(full, "one two", timing_source="word_aligned", interrupted=True, cushion_words=4),
+            "one two",
+        )
+        self.assertEqual(
+            echo_window_text(full, "one two", timing_source="estimated", interrupted=True, cushion_words=4),
+            "one two three four five six",
+        )
+        self.assertEqual(
+            echo_window_text(full, "one two", timing_source="estimated", interrupted=False, cushion_words=4),
+            full,
+        )
+
+    def test_should_barge_in_filters_backchannels_and_short_partials(self) -> None:
+        for cmd in ("stop", "wait", "hold on", "hang on", "excuse me", "pause", "quiet", "cancel", "shh", "wait hold on"):
+            self.assertTrue(is_explicit_barge_in(cmd), cmd)
+            self.assertTrue(should_barge_in(cmd, is_final=False), cmd)
+            self.assertTrue(should_barge_in(cmd, is_final=True), cmd)
+
+        for ack in ("yeah", "yep", "yes", "ok", "okay", "right", "mm-hmm", "uh huh", "got it", "yeah okay", "thanks"):
+            self.assertTrue(is_backchannel(ack), ack)
+            self.assertFalse(should_barge_in(ack, is_final=False), ack)
+            self.assertFalse(should_barge_in(ack, is_final=True), ack)
+
+        # Single non-command word never interrupts; 2-word non-command waits for final; 3+ interrupts on partial.
+        self.assertFalse(should_barge_in("cleanly", is_final=False))
+        self.assertFalse(should_barge_in("cleanly", is_final=True))
+        self.assertFalse(should_barge_in("check branch", is_final=False))
+        self.assertTrue(should_barge_in("check branch", is_final=True))
+        self.assertTrue(should_barge_in("actually check the", is_final=False))
+        self.assertFalse(should_barge_in("   ", is_final=True))
 
     def test_livekit_factory_filters_non_human_tracks(self) -> None:
         subscribed: list[str] = []
@@ -903,6 +984,169 @@ class Voice1bRuntimeTests(unittest.TestCase):
         self.assertEqual(hub.transcripts[0][1]["text"], "wait hold on")
         s_echo_final = [b for _, sid, b in hub.speech_reports if sid == "s-echo"][-1]
         self.assertEqual(s_echo_final, {"state": "interrupted", "played_chars": 0})
+
+    def test_backchannel_and_short_partial_do_not_interrupt_but_command_and_sustained_speech_do(self) -> None:
+        hub = _InProcessHub()
+        hub.set_snapshot([_make_call_dict("call-1")])
+        play_gate = asyncio.Event()
+        speaking_now = asyncio.Event()
+        frames_q: asyncio.Queue[bytes | None] = asyncio.Queue()
+
+        class BlockingPublisher(_FakeAgentPublisher):
+            async def play_chunk(self, chunk: TtsChunk, cancel_event: asyncio.Event) -> int:
+                speaking_now.set()
+                return await super().play_chunk(chunk, cancel_event)
+
+        scripted = [
+            TranscriptDelta("call-1", "user:zane", "human", "cleanly", False, 1),
+            TranscriptDelta("call-1", "user:zane", "human", "yeah okay", True, 2),
+            TranscriptDelta("call-1", "user:zane", "human", "check branch", False, 3),
+            TranscriptDelta("call-1", "user:zane", "human", "actually check the cargo", False, 4),
+        ]
+
+        class ScriptedStt:
+            def __init__(self) -> None:
+                self._idx = 0
+
+            async def transcribe(
+                self, call_id: str, speaker_id: str, speaker_kind: str, audio_frames: AsyncIterator[bytes]
+            ) -> AsyncIterator[TranscriptDelta]:
+                del call_id, speaker_id, speaker_kind
+                async for _ in audio_frames:
+                    if self._idx < len(scripted):
+                        delta = scripted[self._idx]
+                        self._idx += 1
+                        yield delta
+
+        rooms = _FakeRoomFactory(lambda aid: BlockingPublisher(aid, play_gate=play_gate))
+        tts = _RecordingTts()
+
+        async def _frame_stream() -> AsyncIterator[bytes]:
+            while True:
+                item = await frames_q.get()
+                if item is None:
+                    return
+                yield item
+
+        async def _run() -> None:
+            runtime = VoiceWorkerRuntime(self._config(), hub, rooms, ScriptedStt(), tts)  # type: ignore[arg-type]
+            stop = asyncio.Event()
+            task = asyncio.create_task(runtime.run(stop))
+            try:
+                await _wait_until(lambda: "call-1" in rooms.rooms)
+                rooms.rooms["call-1"].inject_track("user:zane", "zane", _frame_stream())
+                hub.push_event(
+                    "speak",
+                    {
+                        "speech_id": "s-gate",
+                        "call_id": "call-1",
+                        "agent_id": "neon-mac",
+                        "text": "I am explaining the full dispatcher flow right now.",
+                    },
+                )
+                await asyncio.wait_for(speaking_now.wait(), timeout=2.0)
+
+                # 1-word partial, backchannel final, and 2-word partial must NOT interrupt.
+                for idx in range(3):
+                    frames_q.put_nowait(bytes([idx + 1]) * 160)
+                    await asyncio.sleep(0.03)
+                await _wait_until(lambda: len(hub.transcripts) == 3)
+                self.assertFalse(
+                    any(sid == "s-gate" and b["state"] == "interrupted" for _, sid, b in hub.speech_reports)
+                )
+
+                # 4-word sustained partial interrupts immediately.
+                frames_q.put_nowait(b"\x04" * 160)
+                await _wait_until(
+                    lambda: any(sid == "s-gate" and b["state"] == "interrupted" for _, sid, b in hub.speech_reports)
+                )
+                frames_q.put_nowait(None)
+            finally:
+                stop.set()
+                await task
+
+        asyncio.run(_run())
+
+    def test_late_post_speech_echo_after_untimed_interrupt_is_suppressed(self) -> None:
+        hub = _InProcessHub()
+        hub.set_snapshot([_make_call_dict("call-1")])
+        now = [1000.0]
+        frames_q: asyncio.Queue[bytes | None] = asyncio.Queue()
+
+        class UntimedTts:
+            async def synthesize_stream(
+                self, text: str, voice_id: str, cancel_event: asyncio.Event
+            ) -> AsyncIterator[TtsChunk]:
+                del text, voice_id
+                # 1s of untimed audio: PlaybackCutoffTracker estimates conservatively (~10 chars).
+                if not cancel_event.is_set():
+                    yield TtsChunk(pcm_samples=24_000, sample_rate_hz=24_000, timings=())
+
+        class TailEchoStt:
+            async def transcribe(
+                self, call_id: str, speaker_id: str, speaker_kind: str, audio_frames: AsyncIterator[bytes]
+            ) -> AsyncIterator[TranscriptDelta]:
+                async for _ in audio_frames:
+                    yield TranscriptDelta(
+                        call_id=call_id,
+                        speaker_id=speaker_id,
+                        speaker_kind="human",
+                        text="dispatcher restarted cleanly after",
+                        is_final=True,
+                        seq=1,
+                    )
+
+        class InterruptOnChunkPub(_FakeAgentPublisher):
+            async def play_chunk(self, chunk: TtsChunk, cancel_event: asyncio.Event) -> int:
+                cancel_event.set()
+                return chunk.pcm_samples // 2
+
+        rooms = _FakeRoomFactory(lambda aid: InterruptOnChunkPub(aid))
+
+        async def _frame_stream() -> AsyncIterator[bytes]:
+            while True:
+                item = await frames_q.get()
+                if item is None:
+                    return
+                yield item
+
+        async def _run() -> None:
+            runtime = VoiceWorkerRuntime(
+                self._config(),
+                hub,
+                rooms,
+                TailEchoStt(),  # type: ignore[arg-type]
+                UntimedTts(),  # type: ignore[arg-type]
+                clock_ms=lambda: now[0],
+            )
+            stop = asyncio.Event()
+            task = asyncio.create_task(runtime.run(stop))
+            try:
+                await _wait_until(lambda: "call-1" in rooms.rooms)
+                rooms.rooms["call-1"].inject_track("user:zane", "zane", _frame_stream())
+                hub.push_event(
+                    "speak",
+                    {
+                        "speech_id": "s-untimed",
+                        "call_id": "call-1",
+                        "agent_id": "neon-mac",
+                        "text": "The dispatcher restarted cleanly after the update finished.",
+                    },
+                )
+                await _wait_until(
+                    lambda: any(sid == "s-untimed" and b["state"] == "interrupted" for _, sid, b in hub.speech_reports)
+                )
+                # Simulate 1.5s latency (beyond old 600ms tail window) before Whisper emits cutoff echo.
+                now[0] = 2500.0
+                frames_q.put_nowait(b"\x01" * 160)
+                await asyncio.sleep(0.06)
+                self.assertEqual(hub.transcripts, [])
+                frames_q.put_nowait(None)
+            finally:
+                stop.set()
+                await task
+
+        asyncio.run(_run())
 
     def test_vendor_outage_reports_down_then_recovers_to_ok(self) -> None:
         hub = _InProcessHub()

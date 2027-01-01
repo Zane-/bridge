@@ -78,10 +78,13 @@ class LocalSttConfig:
     language: str | None = "en"
     sample_rate_hz: int = 16_000
     initial_prompt: str | None = DEFAULT_WHISPER_PROMPT
-    vad_rms_threshold: float = 0.012
+    vad_rms_threshold: float = 0.015
+    # Multiplicative bump applied to vad_rms_threshold while an agent is actively speaking
+    # in the same call so weak residual AEC speaker bleed does not trigger Whisper.
+    active_speech_vad_multiplier: float = 1.5
     # Voiced audio needed before an utterance reaches Whisper: low enough for a quick
-    # "no" or "stop", high enough to ignore a single click.
-    min_utterance_secs: float = 0.12
+    # "no" or "stop" (~0.20s), high enough to ignore clicks, pops, and brief coughs.
+    min_utterance_secs: float = 0.20
     partial_interval_secs: float = 0.6
     silence_finalize_secs: float = 0.75
     max_utterance_secs: float = 15.0
@@ -95,6 +98,8 @@ class LocalSttConfig:
             raise ValueError("sample_rate_hz must be positive")
         if not (0.0 < self.vad_rms_threshold < 1.0):
             raise ValueError("vad_rms_threshold must be between 0 and 1")
+        if self.active_speech_vad_multiplier < 1.0:
+            raise ValueError("active_speech_vad_multiplier must be >= 1.0")
         if self.min_utterance_secs <= 0.0:
             raise ValueError("min_utterance_secs must be positive")
         if self.partial_interval_secs <= 0.0:
@@ -113,8 +118,9 @@ class LocalSttConfig:
             language=_env_optional_str("BRIDGE_MLX_WHISPER_LANGUAGE", "en"),
             sample_rate_hz=_env_int("BRIDGE_STT_SAMPLE_RATE_HZ", 16_000),
             initial_prompt=_env_optional_str("BRIDGE_MLX_WHISPER_PROMPT", DEFAULT_WHISPER_PROMPT),
-            vad_rms_threshold=_env_float("BRIDGE_STT_VAD_RMS_THRESHOLD", 0.012),
-            min_utterance_secs=_env_float("BRIDGE_STT_MIN_UTTERANCE_SECS", 0.12),
+            vad_rms_threshold=_env_float("BRIDGE_STT_VAD_RMS_THRESHOLD", 0.015),
+            active_speech_vad_multiplier=_env_float("BRIDGE_STT_ACTIVE_SPEECH_VAD_MULTIPLIER", 1.5),
+            min_utterance_secs=_env_float("BRIDGE_STT_MIN_UTTERANCE_SECS", 0.20),
             partial_interval_secs=_env_float("BRIDGE_STT_PARTIAL_INTERVAL_SECS", 0.6),
             silence_finalize_secs=_env_float("BRIDGE_STT_SILENCE_FINALIZE_SECS", 0.75),
             max_utterance_secs=_env_float("BRIDGE_STT_MAX_UTTERANCE_SECS", 15.0),
@@ -296,6 +302,19 @@ class MlxWhisperSttProvider:
         )
         self._seq = 0
         self._warmed_up = False
+        self._speaking_calls: set[str] = set()
+
+    def set_call_speaking(self, call_id: str, speaking: bool) -> None:
+        """Raise VAD threshold slightly for ``call_id`` while an agent is playing TTS."""
+        if speaking:
+            self._speaking_calls.add(call_id)
+        else:
+            self._speaking_calls.discard(call_id)
+
+    def _effective_vad_threshold(self, call_id: str) -> float:
+        if call_id in self._speaking_calls:
+            return min(0.99, self.config.vad_rms_threshold * self.config.active_speech_vad_multiplier)
+        return self.config.vad_rms_threshold
 
     def close(self) -> None:
         """Stop accepting new MLX jobs without blocking the event loop on in-flight work."""
@@ -449,7 +468,7 @@ class MlxWhisperSttProvider:
                     remainder = combined[usable_len:]
                     frame_samples = usable_len // 2
                     rms = pcm16_rms(frame)
-                    voiced = rms >= self.config.vad_rms_threshold
+                    voiced = rms >= self._effective_vad_threshold(call_id)
 
                     if not in_speech:
                         if voiced:

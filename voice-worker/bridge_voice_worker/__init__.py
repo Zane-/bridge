@@ -1,6 +1,13 @@
 """Bridge Voice Huddles sidecar package (hermetic core + optional LiveKit adapter)."""
 
-from .echo import EchoGuard, normalize_tokens
+from .echo import (
+    EchoGuard,
+    echo_window_text,
+    is_backchannel,
+    is_explicit_barge_in,
+    normalize_tokens,
+    should_barge_in,
+)
 from .hub_client import HubClient, HubHttpError, SseEvent, parse_sse_lines
 from .playback import PlaybackCutoffTracker, PlaybackReport, WordTiming
 from .protocol import (
@@ -89,7 +96,10 @@ __all__ = [
     "VoiceWorkerConfig",
     "VoiceWorkerRuntime",
     "WordTiming",
+    "echo_window_text",
     "extract_human_handle",
+    "is_backchannel",
+    "is_explicit_barge_in",
     "is_ticket_valid",
     "normalize_tokens",
     "parse_call",
@@ -100,6 +110,7 @@ __all__ = [
     "parse_sse_lines",
     "parse_stop_speech_event",
     "parse_ticket",
+    "should_barge_in",
     "should_transcribe_track",
     "validate_hub_url",
     "validate_route_response",

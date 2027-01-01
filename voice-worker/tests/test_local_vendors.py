@@ -443,6 +443,102 @@ class LocalVendorsTests(unittest.TestCase):
             self.assertEqual(LocalSttConfig.from_env().min_utterance_secs, 0.4)
         with mock.patch.dict(os.environ, {"BRIDGE_STT_MIN_UTTERANCE_SECS": ""}):
             self.assertEqual(LocalSttConfig.from_env().min_utterance_secs, LocalSttConfig().min_utterance_secs)
+        with mock.patch.dict(
+            os.environ,
+            {
+                "BRIDGE_STT_VAD_RMS_THRESHOLD": "0.025",
+                "BRIDGE_STT_ACTIVE_SPEECH_VAD_MULTIPLIER": "1.8",
+            },
+        ):
+            cfg = LocalSttConfig.from_env()
+            self.assertEqual(cfg.vad_rms_threshold, 0.025)
+            self.assertEqual(cfg.active_speech_vad_multiplier, 1.8)
+        with self.assertRaises(ValueError):
+            LocalSttConfig(active_speech_vad_multiplier=0.8)
+
+    def test_active_speech_vad_multiplier_applies_only_to_speaking_call(self) -> None:
+        calls: list[str] = []
+
+        def fake_transcribe(audio: Any, **kwargs: Any) -> dict[str, Any]:
+            del kwargs
+            calls.append(f"len={len(audio)}")
+            return {"text": "speech"}
+
+        cfg = LocalSttConfig(
+            sample_rate_hz=1_000,
+            vad_rms_threshold=0.02,
+            active_speech_vad_multiplier=2.0,  # 0.04 while speaking
+            min_utterance_secs=0.1,
+            partial_interval_secs=5.0,
+            silence_finalize_secs=0.2,
+            max_utterance_secs=5.0,
+            pre_roll_secs=0.0,
+        )
+        stt = MlxWhisperSttProvider(cfg, transcribe_fn=fake_transcribe)
+        try:
+            # amplitude 983 -> RMS ~0.030 (above 0.02 idle threshold, below 0.04 speaking threshold).
+            weak_bleed = [_tone_pcm16(150, amplitude=983), _silence_pcm16(250)]
+            # amplitude 2000 -> RMS ~0.061 (above 0.04 speaking threshold).
+            loud_human = [_tone_pcm16(150, amplitude=2_000), _silence_pcm16(250)]
+
+            async def _run(call_id: str, frames: list[bytes]) -> list[str]:
+                return [
+                    d.text async for d in stt.transcribe(call_id, "user:zane", "human", _iter_frames(frames))
+                ]
+
+            stt.set_call_speaking("call-a", True)
+            self.assertEqual(asyncio.run(_run("call-a", weak_bleed)), [])
+            self.assertEqual(calls, [])
+            # Another call is unaffected by call-a speaking.
+            self.assertEqual(asyncio.run(_run("call-b", weak_bleed)), ["speech"])
+            # Loud human speech still breaks through on call-a.
+            self.assertEqual(asyncio.run(_run("call-a", loud_human)), ["speech"])
+            # After call-a stops speaking, normal quiet speech triggers again.
+            stt.set_call_speaking("call-a", False)
+            self.assertEqual(asyncio.run(_run("call-a", weak_bleed)), ["speech"])
+        finally:
+            stt.close()
+
+    def test_worker_echo_barge_in_env_config_fails_fast_on_invalid_values(self) -> None:
+        from bridge_voice_worker.worker import _load_echo_barge_in_config
+
+        with mock.patch.dict(
+            os.environ,
+            {
+                "BRIDGE_ECHO_TAIL_WINDOW_MS": "3000",
+                "BRIDGE_ECHO_CUTOFF_CUSHION_WORDS": "4",
+                "BRIDGE_BARGE_IN_MIN_PARTIAL_TOKENS": "4",
+                "BRIDGE_BARGE_IN_MIN_FINAL_TOKENS": "3",
+            },
+        ):
+            self.assertEqual(
+                _load_echo_barge_in_config(),
+                {
+                    "echo_tail_window_ms": 3000.0,
+                    "echo_cutoff_cushion_words": 4,
+                    "barge_in_min_partial_tokens": 4,
+                    "barge_in_min_final_tokens": 3,
+                },
+            )
+        with mock.patch.dict(os.environ, {"BRIDGE_ECHO_TAIL_WINDOW_MS": "-1"}):
+            with self.assertRaises(ValueError):
+                _load_echo_barge_in_config()
+        stderr = io.StringIO()
+        with (
+            mock.patch.dict(os.environ, {"BRIDGE_BARGE_IN_MIN_PARTIAL_TOKENS": "0"}),
+            contextlib.redirect_stderr(stderr),
+        ):
+            code = asyncio.run(
+                _run_hub_worker(
+                    "http://127.0.0.1:4100",
+                    WORKER_SECRET,
+                    voice_map={},
+                    default_voice_id="default",
+                    fake_vendors=True,
+                )
+            )
+        self.assertEqual(code, 2)
+        self.assertIn("BRIDGE_BARGE_IN_MIN_PARTIAL_TOKENS", stderr.getvalue())
 
     def test_worker_exits_cleanly_when_model_warmup_raises_oserror(self) -> None:
         def failing_download(*_args: Any, **_kwargs: Any) -> dict[str, Any]:

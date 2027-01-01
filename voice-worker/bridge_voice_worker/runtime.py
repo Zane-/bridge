@@ -13,7 +13,15 @@ from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from typing import Any
 
-from .echo import EchoGuard
+from .echo import (
+    DEFAULT_BARGE_IN_MIN_FINAL_TOKENS,
+    DEFAULT_BARGE_IN_MIN_PARTIAL_TOKENS,
+    DEFAULT_ECHO_CUTOFF_CUSHION_WORDS,
+    DEFAULT_ECHO_TAIL_WINDOW_MS,
+    EchoGuard,
+    echo_window_text,
+    should_barge_in,
+)
 from .hub_client import HubClient, HubHttpError, SseEvent
 from .playback import PlaybackCutoffTracker
 from .protocol import (
@@ -71,8 +79,11 @@ class VoiceWorkerConfig:
     reconcile_grace_secs: float = 30.0
     speak_wait_for_room_secs: float = 5.0
     echo_guard_enabled: bool = True
-    echo_tail_window_ms: float = 600.0
+    echo_tail_window_ms: float = DEFAULT_ECHO_TAIL_WINDOW_MS
+    echo_cutoff_cushion_words: int = DEFAULT_ECHO_CUTOFF_CUSHION_WORDS
     barge_in_on_transcript: bool = True
+    barge_in_min_partial_tokens: int = DEFAULT_BARGE_IN_MIN_PARTIAL_TOKENS
+    barge_in_min_final_tokens: int = DEFAULT_BARGE_IN_MIN_FINAL_TOKENS
     sse_read_timeout_secs: float = 45.0
     usage_flush_interval_secs: float = 10.0
     shutdown_usage_drain_secs: float = 10.0
@@ -80,6 +91,14 @@ class VoiceWorkerConfig:
     def __post_init__(self) -> None:
         validate_hub_url(self.hub_url)
         validate_worker_token_value(self.worker_token)
+        if self.echo_tail_window_ms < 0.0:
+            raise ValueError("echo_tail_window_ms must be non-negative")
+        if self.echo_cutoff_cushion_words < 0:
+            raise ValueError("echo_cutoff_cushion_words must be non-negative")
+        if self.barge_in_min_partial_tokens < 1:
+            raise ValueError("barge_in_min_partial_tokens must be >= 1")
+        if self.barge_in_min_final_tokens < 1:
+            raise ValueError("barge_in_min_final_tokens must be >= 1")
 
     def voice_for_agent(self, agent_id: str) -> str:
         if agent_id in self.voice_map:
@@ -231,6 +250,7 @@ class VoiceWorkerRuntime:
             tail_window_ms=config.echo_tail_window_ms,
             clock_ms=self._clock_ms,
         )
+        self._speaking_speech_ids: dict[str, set[str]] = {}
         self._sessions: dict[str, _CallSession] = {}
         self._offered_voices: frozenset[str] = frozenset()
         self._closing_calls: set[str] = set()
@@ -739,6 +759,33 @@ class VoiceWorkerRuntime:
             except Exception as exc:  # noqa: BLE001
                 logger.warning("error disconnecting agent %s: %s", agent_id, exc)
 
+    def _notify_stt_speaking(self, call_id: str, speech_id: str, speaking: bool) -> None:
+        active_ids = self._speaking_speech_ids.get(call_id)
+        if speaking:
+            if active_ids is None:
+                active_ids = set()
+                self._speaking_speech_ids[call_id] = active_ids
+            was_empty = not active_ids
+            active_ids.add(speech_id)
+            if was_empty:
+                setter = getattr(self._stt, "set_call_speaking", None)
+                if callable(setter):
+                    setter(call_id, True)
+        else:
+            if active_ids is not None:
+                active_ids.discard(speech_id)
+                if not active_ids:
+                    self._speaking_speech_ids.pop(call_id, None)
+                    setter = getattr(self._stt, "set_call_speaking", None)
+                    if callable(setter):
+                        setter(call_id, False)
+
+    def _clear_stt_speaking(self, call_id: str) -> None:
+        if self._speaking_speech_ids.pop(call_id, None) is not None:
+            setter = getattr(self._stt, "set_call_speaking", None)
+            if callable(setter):
+                setter(call_id, False)
+
     async def _close_call(self, call_id: str) -> None:
         session = self._sessions.pop(call_id, None)
         if session is None:
@@ -750,6 +797,7 @@ class VoiceWorkerRuntime:
             session.room_ready.clear()
             session.close_event.set()
             self._echo_guard.clear_call(call_id)
+            self._clear_stt_speaking(call_id)
 
             if session.conn_task is not None and session.conn_task is not asyncio.current_task():
                 session.conn_task.cancel()
@@ -987,7 +1035,16 @@ class VoiceWorkerRuntime:
                                     self._enqueue_stt_flush(session)
                                 continue
 
-                        if self._config.barge_in_on_transcript and session.active_speech is not None:
+                        if (
+                            self._config.barge_in_on_transcript
+                            and session.active_speech is not None
+                            and should_barge_in(
+                                text,
+                                is_final=delta.is_final,
+                                min_partial_tokens=self._config.barge_in_min_partial_tokens,
+                                min_final_tokens=self._config.barge_in_min_final_tokens,
+                            )
+                        ):
                             await self._interrupt_speech_obj(session.active_speech, reason="barge_in")
 
                         if current_utterance_id is None:
@@ -1183,14 +1240,15 @@ class VoiceWorkerRuntime:
         tts_stream: Any = None
         saw_chunk = False
         chars_synthesized = 0
-
-        await self._post_speech_safe(
-            call_id, speech_id, SpeechReportPayload(state="started", played_chars=0)
-        )
-        if self._config.echo_guard_enabled:
-            self._echo_guard.begin_speech(call_id, speech_id, text)
+        timing_source = "estimated"
 
         try:
+            if self._config.echo_guard_enabled:
+                self._echo_guard.begin_speech(call_id, speech_id, text)
+            self._notify_stt_speaking(call_id, speech_id, True)
+            await self._post_speech_safe(
+                call_id, speech_id, SpeechReportPayload(state="started", played_chars=0)
+            )
             tts_stream = self._tts.synthesize_stream(text, voice_id, cancel_event)
             tts_iter = tts_stream.__aiter__()
             while True:
@@ -1266,6 +1324,7 @@ class VoiceWorkerRuntime:
                 else:
                     report = tracker.finish(interrupted=True)
                     played_text = report.spoken_text
+                    timing_source = report.timing_source
                     final_payload = SpeechReportPayload(state="failed", played_chars=report.played_chars)
             elif interrupted or cancel_event.is_set():
                 if tracker is None:
@@ -1274,6 +1333,7 @@ class VoiceWorkerRuntime:
                 else:
                     report = tracker.finish(interrupted=True)
                     played_text = report.spoken_text
+                    timing_source = report.timing_source
                     final_payload = SpeechReportPayload(state="interrupted", played_chars=report.played_chars)
             else:
                 if tracker is None:
@@ -1282,10 +1342,24 @@ class VoiceWorkerRuntime:
                 else:
                     report = tracker.finish(interrupted=False)
                     played_text = report.spoken_text
+                    timing_source = report.timing_source
                     final_payload = SpeechReportPayload(state="finished", played_chars=report.played_chars)
 
+            self._notify_stt_speaking(call_id, speech_id, False)
             if self._config.echo_guard_enabled:
-                self._echo_guard.end_speech(call_id, speech_id, played_text)
+                was_cut_short = bool(failed or interrupted or cancel_event.is_set())
+                echo_end_text = (
+                    ""
+                    if not saw_chunk and was_cut_short
+                    else echo_window_text(
+                        text,
+                        played_text,
+                        timing_source=timing_source,
+                        interrupted=was_cut_short,
+                        cushion_words=self._config.echo_cutoff_cushion_words,
+                    )
+                )
+                self._echo_guard.end_speech(call_id, speech_id, echo_end_text)
             tts_chars = chars_synthesized if chars_synthesized > 0 else (len(text) if saw_chunk else 0)
             if tts_chars > 0:
                 self._enqueue_usage_post(

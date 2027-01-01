@@ -109,6 +109,7 @@ impl McpCaller {
             agent_id: self.agent_id.clone(),
             dispatched: self.dispatched,
             run_id: self.dispatched_run_id.clone(),
+            in_call: self.call.is_some(),
         }
     }
 
@@ -231,6 +232,9 @@ impl McpState {
         caller: &McpCaller,
         input: PostMessage,
     ) -> BridgeResult<Message> {
+        if caller.call.is_some() {
+            return self.store.post_call_message(input, true).await;
+        }
         match &caller.dispatched_run_id {
             Some(run_id) => self.store.post_session_message(input, run_id).await,
             None => self.store.post_message(input).await,
@@ -243,6 +247,9 @@ impl McpState {
         caller: &McpCaller,
         input: PostMessage,
     ) -> BridgeResult<Message> {
+        if caller.call.is_some() {
+            return self.store.post_call_message(input, false).await;
+        }
         self.store
             .post_quiet_message(input, caller.dispatched_run_id.as_deref())
             .await

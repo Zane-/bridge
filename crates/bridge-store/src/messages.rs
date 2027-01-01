@@ -428,11 +428,20 @@ fn insert_in_tx(
     })
 }
 
+/// What a posting session is serving, which decides whom its message comes from.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum Serving {
+    /// A dispatched run, when the session names one.
+    Run(Option<String>),
+    /// A voice call whose actions are on.
+    Call,
+}
+
 /// Appends a message, deduplicating by `external_ref` and updating `forum_threads` for `thread:<id>`.
 pub(crate) fn post_message(
     conn: &mut Connection,
     input: PostMessage,
-    session_run_id: Option<&str>,
+    serving: &Serving,
     mentions: Mentions,
 ) -> BridgeResult<PostedMessageOutcome> {
     // `wakeup:`, `autoclose:`, `goal-checkin:` and `work-queue:` refs are reserved for
@@ -491,10 +500,24 @@ pub(crate) fn post_message(
     let tx = conn
         .transaction_with_behavior(TransactionBehavior::Immediate)
         .map_err(|err| map_sqlite_err("begin post_message tx", &err))?;
+    let session_run_id = match serving {
+        Serving::Run(run_id) => run_id.as_deref(),
+        Serving::Call => None,
+    };
+    let author_id = input.author_id.clone();
     let outcome = match mentions {
         Mentions::Named => insert_session_message_in_tx(&tx, input, session_run_id)?,
         Mentions::Nobody => insert_in_tx(&tx, input, &[], session_run_id, None, true)?,
     };
+    // With no run to name, the insert took the origin of whatever runs the agent is on.
+    if *serving == Serving::Call && outcome.is_new {
+        let origin = crate::origin::of_call(&tx, author_id.trim())?;
+        tx.execute(
+            "UPDATE messages SET origin_json = ?1 WHERE seq = ?2",
+            params![crate::origin::encode(origin.as_ref())?, outcome.message.seq],
+        )
+        .map_err(|err| map_sqlite_err("record call message origin", &err))?;
+    }
     tx.commit()
         .map_err(|err| map_sqlite_err("commit post_message tx", &err))?;
     Ok(outcome)

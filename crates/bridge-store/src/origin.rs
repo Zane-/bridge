@@ -160,12 +160,21 @@ pub(crate) fn of_session(
     conn: &Connection,
     session: &ActingSession,
 ) -> BridgeResult<Option<Origin>> {
+    if session.in_call {
+        return of_call(conn, &session.agent_id);
+    }
     let source = if session.dispatched {
         MessageSource::Dispatched
     } else {
         MessageSource::Mcp
     };
     for_new_message(conn, &session.agent_id, source, session.run_id.as_deref())
+}
+
+/// Whom `agent_id` acts for in a voice call. Only the hub owner turns actions on, and a call a
+/// member has been in never has them, so it is the owner.
+pub(crate) fn of_call(conn: &Connection, agent_id: &str) -> BridgeResult<Option<Origin>> {
+    carried_by(conn, agent_id, Some(Origin::owner()))
 }
 
 /// The origin of a hub message that `actor`'s own action caused. It keeps the access of `base`

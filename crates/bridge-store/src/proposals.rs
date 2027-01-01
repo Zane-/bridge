@@ -15,7 +15,7 @@ use uuid::Uuid;
 use crate::call_wrapup::shared_screenshots;
 use crate::calls::{require_active_call, require_call};
 use crate::helpers::{map_sqlite_err, require_non_empty};
-use crate::{floor, items};
+use crate::{floor, items, origin};
 
 const PROPOSAL_COLUMNS: &str = "p.id, p.call_id, c.project_slug, p.kind, p.title, p.description, \
      p.proposed_by, p.proposed_by_kind, p.version, p.state, p.feedback, p.feedback_by, p.item_id, \
@@ -366,6 +366,30 @@ fn file_item(
     )
 }
 
+/// Agents are told what a proposal and its feedback say, so a member has to be in a running call
+/// to write either. Being in it returns its agents to reading.
+fn require_member_present(
+    conn: &Connection,
+    call: &Call,
+    actor: &str,
+    change: &ProposalChange,
+) -> BridgeResult<()> {
+    let writes = matches!(
+        change,
+        ProposalChange::Edit { .. } | ProposalChange::Feedback { .. }
+    );
+    if writes
+        && call.is_active()
+        && present(call, actor, ParticipantKind::Human).is_none()
+        && origin::member_of(conn, actor)?.is_some()
+    {
+        return Err(BridgeError::Conflict(
+            "join the call before changing a proposal in it".to_string(),
+        ));
+    }
+    Ok(())
+}
+
 /// Changes or decides a proposal as of `version`, the one the caller saw.
 pub(crate) fn change_proposal(
     conn: &mut Connection,
@@ -389,6 +413,7 @@ pub(crate) fn change_proposal(
     {
         return Err(BridgeError::Forbidden);
     }
+    require_member_present(&tx, &call, actor, &change)?;
     // Deciding the same way again, such as a second tap, changes nothing.
     if matches!(
         (&change, proposal.state),

@@ -181,7 +181,7 @@ async fn a_call_credential_reads_only_the_calls_project() -> Result<()> {
     )
     .await?;
     assert!(
-        text.contains("a call session reads only its call's project"),
+        text.contains("a call session reaches only its call's project"),
         "{text}"
     );
 

@@ -200,10 +200,16 @@ for: it was named or called on. A draft it prepares unasked, and a proposal revi
 
 - Nothing else opens: no merges, deploys, approvals, memory, dispatch control or git, and no file
   edits or commands on the machine.
+- A task's `branch`, `head_sha`, `checks_status`, `is_draft` and PR fields can't be written, since
+  they start verify commands and auto-merge. Nor can `external_readonly`, `external_ref`,
+  `author_display` or another author's handle.
 - An @mention in a post wakes that agent as any agent's post does, which is how work that needs
   files changed leaves the call. An agent can't wake itself.
+- What a call session posts or changes counts as the hub owner's, whatever runs its agent is on,
+  and is not taken as any run's reply.
 - Once a member has been in the call it stays read-only, so a teammate's speech never directs the
-  owner's agents.
+  owner's agents. A member has to be in a running call to edit a proposal or leave feedback on one,
+  because agents are told what those say.
 - A person is asked for an answer by what the transcript attributes to them. Speech from a speaker
   picked up by their microphone counts as theirs.
 
@@ -225,8 +231,8 @@ A task or bug put forward in a call. Nothing is filed until a person approves it
 |---|---|---|
 | `GET /api/calls/{id}/proposals` | viewer | |
 | `POST /api/calls/{id}/proposals` | a person in the call, or an agent in it | `{ kind, title, description?, screenshots? }` |
-| `PATCH /api/calls/{id}/proposals/{pid}` | a person, contributor | `{ version, kind?, title?, description?, screenshots? }` |
-| `POST …/{pid}/feedback` | a person, contributor | `{ version, feedback }` |
+| `PATCH /api/calls/{id}/proposals/{pid}` | a person, contributor (a member: in the call while it runs) | `{ version, kind?, title?, description?, screenshots? }` |
+| `POST …/{pid}/feedback` | a person, contributor (a member: in the call) | `{ version, feedback }` |
 | `POST …/{pid}/revise` | the proposing agent's runner | `{ version, kind?, title?, description? }` |
 | `POST …/{pid}/approve` | a person, contributor | `{ version }` |
 | `POST …/{pid}/deny` | a person, contributor | `{ version }` |

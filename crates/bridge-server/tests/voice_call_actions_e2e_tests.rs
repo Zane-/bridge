@@ -4,7 +4,7 @@ mod call_hub;
 mod common;
 
 use anyhow::{Context, Result, ensure};
-use bridge_core::{CreateInvite, DISPATCHED_SESSION_HEADER, MemberRole, RedeemInvite};
+use bridge_core::{CreateInvite, DISPATCHED_SESSION_HEADER, MemberRole, Origin, RedeemInvite};
 use call_hub::{Hub, hub, invite, item, send, session, tool};
 use reqwest::{Method, StatusCode};
 use serde_json::{Value, json};
@@ -181,6 +181,116 @@ async fn actions_open_posting_and_tasks_in_the_calls_project_and_nothing_else() 
     )
     .await?;
     assert_eq!(status, StatusCode::FORBIDDEN);
+    Ok(())
+}
+
+#[tokio::test]
+async fn an_acting_session_writes_no_github_fields_and_no_borrowed_name() -> Result<()> {
+    let hub = hub().await?;
+    let token = session(&hub).await?;
+    let ours = item(&hub, "alpha", "ours").await?;
+    set_actions(&hub, &hub.person, true).await?;
+    call_on(&hub).await?;
+
+    let task = || json!({ "project_slug": "alpha", "title": "Forged", "kind": "pr" });
+    let sha = "a".repeat(40);
+    let forged = [
+        ("branch", json!("main")),
+        ("head_sha", json!(sha)),
+        ("checks_status", json!("green")),
+        ("pr_number", json!(7)),
+        ("pr_url", json!("https://example.test/pull/7")),
+        ("is_draft", json!(false)),
+        ("external_readonly", json!(true)),
+    ];
+    let mut refused = Vec::new();
+    for (field, value) in forged {
+        let mut create = task();
+        create[field] = value.clone();
+        refused.push(("bridge_item_create", create));
+        let mut update = json!({ "item_id": ours });
+        update[field] = value;
+        refused.push(("bridge_item_update", update));
+    }
+    for field in ["author_display", "external_ref", "author_id"] {
+        let mut message = post("as someone else");
+        message[field] = json!("owner");
+        refused.push(("bridge_post", message));
+    }
+
+    let before = hub.server.store.subscribe();
+    for (name, arguments) in refused {
+        let (failed, text) = tool(&hub, &token, &[], name, arguments.clone()).await?;
+        assert!(failed, "{name} {arguments}: {text}");
+    }
+    assert!(before.is_empty(), "a refused call changed something");
+    Ok(())
+}
+
+/// On a hub with members, the turn a mention starts may edit only if the post is on record as the
+/// owner's, whatever else the posting agent is running.
+#[tokio::test]
+async fn what_an_acting_session_posts_is_the_owners() -> Result<()> {
+    let hub = hub().await?;
+    let token = session(&hub).await?;
+    member(&hub).await?;
+    set_actions(&hub, &hub.person, true).await?;
+    call_on(&hub).await?;
+
+    for (name, arguments) in [
+        ("bridge_post", post("@reviewer please take this")),
+        (
+            "bridge_post",
+            json!({ "project_slug": "alpha", "channel": "general", "body": "fyi", "wake": false }),
+        ),
+    ] {
+        let (failed, text) = tool(&hub, &token, &[], name, arguments).await?;
+        assert!(!failed, "{name}: {text}");
+        let sent: Value = serde_json::from_str(&text)?;
+        let seq = sent["seq"].as_i64().context("no seq")?;
+        assert_eq!(
+            hub.server.store.message_origin(seq).await?,
+            Some(Origin::owner())
+        );
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_member_outside_the_call_cannot_write_what_its_agents_are_told() -> Result<()> {
+    let hub = hub().await?;
+    let member = member(&hub).await?;
+    join(&hub, &hub.person).await?;
+    let proposals = format!("/api/calls/{}/proposals", hub.call);
+    let (status, proposal) = send(
+        &hub.server,
+        Method::POST,
+        &proposals,
+        &hub.person,
+        Some(json!({ "kind": "task", "title": "Ours" })),
+    )
+    .await?;
+    assert_eq!(status, StatusCode::CREATED, "{proposal}");
+    let id = proposal["id"].as_str().context("no proposal id")?;
+    let path = format!("{proposals}/{id}");
+    let edit = json!({ "version": proposal["version"], "description": "Do this instead" });
+
+    let (status, body) = send(
+        &hub.server,
+        Method::PATCH,
+        &path,
+        &member,
+        Some(edit.clone()),
+    )
+    .await?;
+    assert_eq!(status, StatusCode::CONFLICT, "{body}");
+
+    // Joining lets them, and returns the call's agents to reading.
+    join(&hub, &member).await?;
+    let (status, body) = send(&hub.server, Method::PATCH, &path, &member, Some(edit)).await?;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let (status, body) = set_actions(&hub, &hub.person, true).await?;
+    assert_eq!(status, StatusCode::CONFLICT, "{body}");
     Ok(())
 }
 

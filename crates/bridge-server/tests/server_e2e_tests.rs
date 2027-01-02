@@ -2176,6 +2176,105 @@ async fn creating_milestones_and_goals_auto_creates_categorized_tracking_threads
 }
 
 #[tokio::test]
+async fn goal_creation_and_update_accept_every_6h_cadence_and_bind_existing_thread() {
+    let srv = TestServer::spawn(AuthConfig::fail_closed(), vec![])
+        .await
+        .unwrap();
+    let (_, admin_tok) = srv.mint_token("zane", AgentRole::Admin).await.unwrap();
+
+    srv.post_expect_json(
+        "/api/projects",
+        Some(&admin_tok),
+        json!({ "slug": "studio", "name": "Studio" }),
+        StatusCode::OK,
+    )
+    .await
+    .unwrap();
+
+    // Exact payload shape sent by the mobile/web New Goal sheet when Qualitative checklist + Every 6h are selected.
+    let created = srv
+        .post_expect_json(
+            "/api/projects/studio/goals",
+            Some(&admin_tok),
+            json!({
+                "title": "Make painting ultra realistic",
+                "statement": "Realistic brush movements, paint mixing, impasto, swirling.",
+                "kind": "checklist",
+                "status": "draft",
+                "checklist": [{ "id": "step-1", "text": "Oil impasto brush response", "done": false }],
+                "daily_turn_budget": 100,
+                "checkin_cadence": "every_6h",
+                "stop_after_flat_checkins": 3
+            }),
+            StatusCode::CREATED,
+        )
+        .await
+        .unwrap();
+    assert_eq!(created["kind"], "checklist");
+    assert_eq!(created["status"], "draft");
+    assert_eq!(created["checkin_cadence"], "every_6h");
+    assert_eq!(created["daily_turn_budget"], 100);
+    assert_eq!(created["checklist"].as_array().map(Vec::len), Some(1));
+
+    let goal_id = created["id"].as_str().expect("created goal id");
+
+    // PATCH with every_6h and legacy alias every6h both succeed and serialize canonically as every_6h.
+    for raw_cadence in ["daily", "every_6h", "every6h"] {
+        let resp = srv
+            .client
+            .patch(srv.url(&format!("/api/goals/{goal_id}")))
+            .bearer_auth(&admin_tok)
+            .json(&json!({ "checkin_cadence": raw_cadence }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK, "cadence={raw_cadence}");
+        let body: Value = resp.json().await.unwrap();
+        let expected = if raw_cadence == "daily" {
+            "daily"
+        } else {
+            "every_6h"
+        };
+        assert_eq!(body["checkin_cadence"], expected);
+    }
+
+    // Crafting a goal with agents in a dedicated goals thread binds directly to that thread_id.
+    let craft_thread = srv
+        .post_expect_json(
+            "/api/threads",
+            Some(&admin_tok),
+            json!({
+                "project_slug": "studio",
+                "title": "Goal: Make painting ultra realistic",
+                "category": "goals",
+                "tags": ["goal"],
+                "body": "@dev-a @dev-b Let's craft this goal together."
+            }),
+            StatusCode::CREATED,
+        )
+        .await
+        .unwrap();
+    let craft_tid = craft_thread["id"].as_str().expect("craft thread id");
+
+    let bound_goal = srv
+        .post_expect_json(
+            "/api/projects/studio/goals",
+            Some(&admin_tok),
+            json!({
+                "title": "Hyper-realistic brush physics",
+                "kind": "checklist",
+                "checkin_cadence": "every_6h",
+                "thread_id": craft_tid
+            }),
+            StatusCode::CREATED,
+        )
+        .await
+        .unwrap();
+    assert_eq!(bound_goal["thread_id"], craft_tid);
+    assert_eq!(bound_goal["checkin_cadence"], "every_6h");
+}
+
+#[tokio::test]
 async fn reconcile_stale_merge_approvals_cancels_merged_prs_and_keeps_open_ones() {
     let srv = TestServer::spawn(AuthConfig::fail_closed(), vec![])
         .await

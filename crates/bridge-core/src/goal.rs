@@ -183,6 +183,7 @@ pub enum GoalCheckinCadence {
     #[default]
     Manual,
     /// Scheduled every 6 hours.
+    #[serde(rename = "every_6h", alias = "every6h")]
     Every6h,
     /// Scheduled daily.
     Daily,
@@ -1169,5 +1170,73 @@ mod tests {
         ));
         // Admins may still untick or remove ticked items on drafts.
         assert!(authorize_goal_update(true, &goal, &patch_with(vec![todo_b])).is_ok());
+    }
+
+    #[test]
+    fn goal_enums_serde_matches_as_str_and_accepts_every6h_alias() {
+        fn assert_roundtrip<T>(variants: &[T], as_str: fn(T) -> &'static str)
+        where
+            T: Copy
+                + std::fmt::Debug
+                + PartialEq
+                + serde::Serialize
+                + for<'de> serde::Deserialize<'de>,
+        {
+            for &variant in variants {
+                let expected = serde_json::Value::String(as_str(variant).to_string());
+                let serialized = serde_json::to_value(variant).expect("serialize variant");
+                assert_eq!(serialized, expected, "serde mismatch for {variant:?}");
+                let decoded: T =
+                    serde_json::from_value(expected).expect("deserialize variant from as_str");
+                assert_eq!(decoded, variant);
+            }
+        }
+
+        assert_roundtrip(&[GoalKind::Numeric, GoalKind::Checklist], GoalKind::as_str);
+        assert_roundtrip(
+            &[GoalDirection::Lower, GoalDirection::Higher],
+            GoalDirection::as_str,
+        );
+        assert_roundtrip(
+            &[
+                GoalStatus::Draft,
+                GoalStatus::Active,
+                GoalStatus::Met,
+                GoalStatus::Stalled,
+                GoalStatus::Paused,
+                GoalStatus::Archived,
+            ],
+            GoalStatus::as_str,
+        );
+        assert_roundtrip(
+            &[
+                GoalLinkKind::Milestone,
+                GoalLinkKind::Item,
+                GoalLinkKind::Thread,
+            ],
+            GoalLinkKind::as_str,
+        );
+        assert_roundtrip(
+            &[
+                GoalEvidenceSource::HubMeasured,
+                GoalEvidenceSource::Hypothesis,
+                GoalEvidenceSource::Checklist,
+            ],
+            GoalEvidenceSource::as_str,
+        );
+        assert_roundtrip(
+            &[
+                GoalCheckinCadence::Manual,
+                GoalCheckinCadence::Every6h,
+                GoalCheckinCadence::Daily,
+                GoalCheckinCadence::OnMerge,
+            ],
+            GoalCheckinCadence::as_str,
+        );
+
+        // Legacy serde wire spelling still deserializes cleanly.
+        let legacy: GoalCheckinCadence =
+            serde_json::from_str("\"every6h\"").expect("every6h alias");
+        assert_eq!(legacy, GoalCheckinCadence::Every6h);
     }
 }

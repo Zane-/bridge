@@ -10,11 +10,14 @@ import type { AgentPresence } from '@/types/bridge';
 /** Channel every one-shot "With Agent" request (Skills / Autopilots) is posted to. */
 export const AGENT_PROMPT_CHANNEL = 'general';
 
-/** Forum category used for collaborative "With Agents" goal-crafting threads. */
+/** Forum category used for collaborative "With Agents" goal-crafting sessions. */
 export const GOAL_THREAD_CATEGORY = 'goals';
 
-/** Default tags applied to goal-crafting forum threads. */
-export const GOAL_THREAD_TAGS = ['goal'] as const;
+/** Tag identifying ephemeral goal-drafting sessions shown as Draft cards in Goals and hidden from Threads. */
+export const GOAL_DRAFT_THREAD_TAG = 'goal-draft';
+
+/** Default tags applied to goal-crafting draft sessions. */
+export const GOAL_THREAD_TAGS = ['goal', GOAL_DRAFT_THREAD_TAG] as const;
 
 /** Maximum length for derived goal-crafting thread titles. */
 export const MAX_GOAL_THREAD_TITLE_CHARS = 120;
@@ -436,4 +439,72 @@ export function formatSelectedAgentsSummary(agents: readonly AgentPresence[]): s
     return `@${cleanHandle(agents[0].agent_id)} & @${cleanHandle(agents[1].agent_id)}`;
   }
   return `${agents.length} agents`;
+}
+
+/**
+ * Returns `true` for ephemeral "With Agents" goal-drafting sessions, which are surfaced as Draft
+ * cards in the Goals tab and hidden from the Threads tab and chat search.
+ */
+export function isGoalDraftSessionThread(
+  thread:
+    | {
+        category?: string | null;
+        tags?: readonly string[] | null;
+        body?: string | null;
+      }
+    | null
+    | undefined,
+): boolean {
+  if (!thread) return false;
+  if ((thread.tags ?? []).some((tag) => tag.trim().toLowerCase() === GOAL_DRAFT_THREAD_TAG)) {
+    return true;
+  }
+  // Backward compatibility for collaborative goal-crafting sessions started before the explicit
+  // `goal-draft` tag was introduced.
+  const category = (thread.category ?? '').trim().toLowerCase();
+  const body = thread.body ?? '';
+  return (
+    category === GOAL_THREAD_CATEGORY &&
+    /Let['’]s (?:collaborate to )?craft and agree on a new goal for /i.test(body)
+  );
+}
+
+/** Strips any leading `Goal:` prefix so a draft session card reads cleanly in the Goals grid. */
+export function formatGoalDraftTitle(threadTitle: string | null | undefined): string {
+  const cleaned = (threadTitle ?? '')
+    .trim()
+    .replace(/^goal\s*:\s*/i, '')
+    .replace(/\s+/g, ' ')
+    .trim();
+  return cleaned || 'Untitled goal draft';
+}
+
+/** Extracts explicitly `@mentioned` agent handles from the opening line of a goal draft session. */
+export function extractGoalDraftAgents(body: string | null | undefined): string[] {
+  const firstLine = (body ?? '').split(/\r?\n/, 1)[0] ?? '';
+  const matches = firstLine.match(/@([a-zA-Z0-9][a-zA-Z0-9._-]*)/g) ?? [];
+  return normalizeAgentHandles(matches);
+}
+
+/** Extracts the user's plain-English brief from a goal draft session body for card previews. */
+export function extractGoalDraftExcerpt(body: string | null | undefined): string {
+  const raw = (body ?? '').trim();
+  if (!raw) return '';
+  const marker = /What I want to achieve:\s*\r?\n([\s\S]*?)(?:\r?\n\s*\r?\nHow we['’]ll craft this:|$)/i;
+  const match = raw.match(marker);
+  if (match?.[1]) {
+    const cleaned = match[1]
+      .split(/\r?\n/)
+      .map((line) => line.replace(/^\s*>\s?/, '').trim())
+      .filter(Boolean)
+      .join(' ')
+      .replace(/\s+/g, ' ')
+      .trim();
+    if (cleaned) return cleaned;
+  }
+  const fallback = raw
+    .split(/\r?\n/)
+    .map((line) => line.replace(/^[\s>#*\-•]+/, '').trim())
+    .find((line) => line && !/^@[a-zA-Z0-9]/.test(line));
+  return fallback ?? '';
 }

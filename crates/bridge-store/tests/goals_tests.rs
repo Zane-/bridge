@@ -8,11 +8,12 @@
 )]
 
 use bridge_core::{
-    AddGoalLink, BridgeError, BridgeStore, CreateAttachment, CreateGoal, CreateItem,
-    CreateMilestone, CreateThread, CreateVerificationRun, GoalCheckinCadence, GoalChecklistItem,
-    GoalDirection, GoalEvidenceSource, GoalFilter, GoalKind, GoalLinkKind, GoalStatus, HubEvent,
-    ItemKind, ItemStatus, Priority, RecordGoalEvidence, UpdateGoal, UpdateGoalAutonomy,
-    UpdateVerificationRun, UpsertProject, VerificationState,
+    AddGoalLink, AgentRole, BridgeError, BridgeStore, ChatSearchQuery, CreateAttachment,
+    CreateGoal, CreateItem, CreateMilestone, CreateThread, CreateVerificationRun,
+    GoalCheckinCadence, GoalChecklistItem, GoalDirection, GoalEvidenceSource, GoalFilter, GoalKind,
+    GoalLinkKind, GoalStatus, HubEvent, ItemKind, ItemStatus, MessageSource, PostMessage, Priority,
+    RecordGoalEvidence, SearchScope, THREAD_CATEGORY_GOALS, THREAD_TAG_GOAL_DRAFT, UpdateGoal,
+    UpdateGoalAutonomy, UpdateVerificationRun, UpsertProject, VerificationState, thread_channel,
 };
 use bridge_store::SqliteStore;
 
@@ -1158,4 +1159,178 @@ async fn goal_autonomy_applies_to_its_scopes_and_one_strict_goal_wins() {
     );
     set(strict.id.clone(), opt_in).await;
     assert_eq!(store.goal_holding_pr("bridge", 9).await.unwrap(), None);
+}
+
+#[tokio::test]
+async fn search_chat_excludes_goal_draft_threads_and_replies_across_fts_fuzzy_and_seq() {
+    let store = setup_store().await;
+    let draft_thread = store
+        .create_thread(CreateThread {
+            project_slug: "bridge".to_string(),
+            title: "Goal: zqxjkv_ephemeral_draft_title".to_string(),
+            category: Some(THREAD_CATEGORY_GOALS.to_string()),
+            body: "zqxjkv_ephemeral_draft_body".to_string(),
+            author_id: "operator".to_string(),
+            author_model: None,
+            pinned: false,
+            tags: vec!["goal".to_string(), THREAD_TAG_GOAL_DRAFT.to_string()],
+        })
+        .await
+        .expect("create goal draft thread");
+    let draft_reply = store
+        .post_message(PostMessage {
+            project_slug: "bridge".to_string(),
+            channel: thread_channel(&draft_thread.id),
+            author_id: "dev-a".to_string(),
+            author_display: None,
+            author_role: Some(AgentRole::Agent),
+            body: "zqxjkv_ephemeral_draft_reply".to_string(),
+            mentions: Vec::new(),
+            source: MessageSource::Mcp,
+            external_ref: None,
+        })
+        .await
+        .expect("post draft reply");
+
+    let regular_thread = store
+        .create_thread(CreateThread {
+            project_slug: "bridge".to_string(),
+            title: "zqxjkv_visible_goal_thread".to_string(),
+            category: Some(THREAD_CATEGORY_GOALS.to_string()),
+            body: "Normal tracking thread for an active goal.".to_string(),
+            author_id: "operator".to_string(),
+            author_model: None,
+            pinned: false,
+            tags: vec!["goal".to_string()],
+        })
+        .await
+        .expect("create regular goal thread");
+
+    for q in [
+        "zqxjkv_ephemeral_draft_title".to_string(),
+        "ephemeral_draft_body".to_string(),
+        "zqxjkv_ephemeral_draft_reply".to_string(),
+        format!("#{}", draft_reply.seq),
+    ] {
+        let hits = store
+            .search_chat(ChatSearchQuery {
+                query: q.clone(),
+                project_slug: Some("bridge".to_string()),
+                scope: SearchScope::All,
+                limit: 20,
+            })
+            .await
+            .expect("search chat");
+        assert!(
+            hits.is_empty(),
+            "expected goal-draft thread/reply hidden for query '{q}', got {hits:?}"
+        );
+    }
+
+    let visible_hits = store
+        .search_chat(ChatSearchQuery {
+            query: "zqxjkv_visible_goal_thread".to_string(),
+            project_slug: Some("bridge".to_string()),
+            scope: SearchScope::Threads,
+            limit: 20,
+        })
+        .await
+        .expect("search regular goal thread");
+    assert_eq!(visible_hits.len(), 1);
+    assert_eq!(
+        visible_hits[0].thread_id.as_deref(),
+        Some(regular_thread.id.as_str())
+    );
+}
+
+#[tokio::test]
+async fn delete_goal_archives_attached_goal_draft_thread_but_preserves_normal_goal_thread() {
+    let store = setup_store().await;
+    let draft_thread = store
+        .create_thread(CreateThread {
+            project_slug: "bridge".to_string(),
+            title: "Goal: Ephemeral craft".to_string(),
+            category: Some(THREAD_CATEGORY_GOALS.to_string()),
+            body: "Crafting session".to_string(),
+            author_id: "operator".to_string(),
+            author_model: None,
+            pinned: false,
+            tags: vec!["goal".to_string(), THREAD_TAG_GOAL_DRAFT.to_string()],
+        })
+        .await
+        .expect("create draft thread");
+
+    let from_draft = store
+        .create_goal(CreateGoal {
+            project_slug: "bridge".to_string(),
+            title: "From Draft".to_string(),
+            statement: String::new(),
+            kind: GoalKind::Checklist,
+            status: Some(GoalStatus::Draft),
+            metric_name: None,
+            metric_unit: None,
+            direction: None,
+            verify_suite: None,
+            baseline_value: None,
+            target_value: None,
+            checklist: Vec::new(),
+            daily_turn_budget: None,
+            checkin_cadence: None,
+            stop_after_flat_checkins: None,
+            thread_id: Some(draft_thread.id.clone()),
+            created_by: "operator".to_string(),
+        })
+        .await
+        .expect("create goal from draft");
+
+    let regular = store
+        .create_goal(CreateGoal {
+            project_slug: "bridge".to_string(),
+            title: "Regular Goal".to_string(),
+            statement: String::new(),
+            kind: GoalKind::Checklist,
+            status: Some(GoalStatus::Draft),
+            metric_name: None,
+            metric_unit: None,
+            direction: None,
+            verify_suite: None,
+            baseline_value: None,
+            target_value: None,
+            checklist: Vec::new(),
+            daily_turn_budget: None,
+            checkin_cadence: None,
+            stop_after_flat_checkins: None,
+            thread_id: None,
+            created_by: "operator".to_string(),
+        })
+        .await
+        .expect("create regular goal");
+    let regular_tid = regular.thread_id.clone().expect("auto thread");
+
+    store
+        .delete_goal(&from_draft.id)
+        .await
+        .expect("delete draft goal");
+    store
+        .delete_goal(&regular.id)
+        .await
+        .expect("delete regular goal");
+
+    let fetched_draft = store
+        .get_thread(&draft_thread.id)
+        .await
+        .expect("get draft thread");
+    assert!(
+        fetched_draft.archived_at.is_some(),
+        "ephemeral goal-draft thread should be archived when its goal is deleted"
+    );
+
+    let fetched_regular = store
+        .get_thread(&regular_tid)
+        .await
+        .expect("get regular thread");
+    assert!(
+        fetched_regular.archived_at.is_none(),
+        "regular goal tracking thread should stay unarchived"
+    );
 }

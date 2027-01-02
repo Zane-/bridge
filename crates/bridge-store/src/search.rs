@@ -6,6 +6,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use bridge_core::{
     BridgeResult, ChatSearchHit, ChatSearchQuery, DEFAULT_SEARCH_LIMIT, MAX_SEARCH_LIMIT,
     SENDTO_EXTERNAL_REF_PREFIX, SearchHitKind, SearchScope, THREAD_OP_EXTERNAL_REF_PREFIX,
+    THREAD_TAG_GOAL_DRAFT,
 };
 use rusqlite::{Connection, types::Value};
 
@@ -244,16 +245,18 @@ fn lookup_message_by_seq(
            AND m.channel NOT LIKE 'item:%'
            AND m.channel NOT LIKE 'subagent:%'
            AND COALESCE(m.external_ref, '') NOT LIKE ?2
-           AND COALESCE(m.external_ref, '') NOT LIKE ?3",
+           AND COALESCE(m.external_ref, '') NOT LIKE ?3
+           AND (t.id IS NULL OR NOT EXISTS (SELECT 1 FROM json_each(t.tags_json) WHERE LOWER(value) = ?4))",
     );
     let mut values: Vec<Value> = vec![
         Value::Integer(seq),
         Value::Text(op_prefix),
         Value::Text(sendto_prefix),
+        Value::Text(THREAD_TAG_GOAL_DRAFT.to_string()),
     ];
 
     if let Some(slug) = project_slug {
-        sql.push_str(" AND m.project_slug = ?4");
+        sql.push_str(" AND m.project_slug = ?5");
         values.push(Value::Text(slug.to_string()));
     }
     match scope {
@@ -291,11 +294,15 @@ fn search_threads_fts(
                 bm25(threads_fts, 4.0, 1.0, 2.0, 1.5, 1.2) AS rank
          FROM threads_fts
          JOIN forum_threads t ON t.rowid = threads_fts.rowid
-         WHERE threads_fts MATCH ?1",
+         WHERE threads_fts MATCH ?1
+           AND NOT EXISTS (SELECT 1 FROM json_each(t.tags_json) WHERE LOWER(value) = ?2)",
     );
-    let mut values: Vec<Value> = vec![Value::Text(fts_expr.to_string())];
+    let mut values: Vec<Value> = vec![
+        Value::Text(fts_expr.to_string()),
+        Value::Text(THREAD_TAG_GOAL_DRAFT.to_string()),
+    ];
     if let Some(slug) = project_slug {
-        sql.push_str(" AND t.project_slug = ?2");
+        sql.push_str(" AND t.project_slug = ?3");
         values.push(Value::Text(slug.to_string()));
     }
     sql.push_str(" ORDER BY rank ASC, t.last_activity_at DESC LIMIT ?");
@@ -357,16 +364,18 @@ fn search_messages_fts(
            AND m.channel NOT LIKE 'item:%'
            AND m.channel NOT LIKE 'subagent:%'
            AND COALESCE(m.external_ref, '') NOT LIKE ?2
-           AND COALESCE(m.external_ref, '') NOT LIKE ?3",
+           AND COALESCE(m.external_ref, '') NOT LIKE ?3
+           AND (t.id IS NULL OR NOT EXISTS (SELECT 1 FROM json_each(t.tags_json) WHERE LOWER(value) = ?4))",
     );
     let mut values: Vec<Value> = vec![
         Value::Text(fts_expr.to_string()),
         Value::Text(op_prefix),
         Value::Text(sendto_prefix),
+        Value::Text(THREAD_TAG_GOAL_DRAFT.to_string()),
     ];
 
     if let Some(slug) = project_slug {
-        sql.push_str(" AND m.project_slug = ?4");
+        sql.push_str(" AND m.project_slug = ?5");
         values.push(Value::Text(slug.to_string()));
     }
     match scope {
@@ -418,16 +427,17 @@ fn search_threads_fuzzy_recent(
     display_map: &BTreeMap<String, String>,
 ) -> BridgeResult<Vec<ChatSearchHit>> {
     let mut sql = String::from(
-        "SELECT id, project_slug, title, category, body, author_id,
-                pinned, tags_json, reply_count, last_activity_at
-         FROM forum_threads",
+        "SELECT t.id, t.project_slug, t.title, t.category, t.body, t.author_id,
+                t.pinned, t.tags_json, t.reply_count, t.last_activity_at
+         FROM forum_threads t
+         WHERE NOT EXISTS (SELECT 1 FROM json_each(t.tags_json) WHERE LOWER(value) = ?1)",
     );
-    let mut values: Vec<Value> = Vec::new();
+    let mut values: Vec<Value> = vec![Value::Text(THREAD_TAG_GOAL_DRAFT.to_string())];
     if let Some(slug) = project_slug {
-        sql.push_str(" WHERE project_slug = ?1");
+        sql.push_str(" AND t.project_slug = ?2");
         values.push(Value::Text(slug.to_string()));
     }
-    sql.push_str(" ORDER BY last_activity_at DESC LIMIT ?");
+    sql.push_str(" ORDER BY t.last_activity_at DESC LIMIT ?");
     values.push(Value::Integer(FUZZY_THREAD_SCAN_LIMIT));
 
     let mut stmt = conn
@@ -485,12 +495,17 @@ fn search_messages_fuzzy_recent(
          WHERE m.channel NOT LIKE 'item:%'
            AND m.channel NOT LIKE 'subagent:%'
            AND COALESCE(m.external_ref, '') NOT LIKE ?1
-           AND COALESCE(m.external_ref, '') NOT LIKE ?2",
+           AND COALESCE(m.external_ref, '') NOT LIKE ?2
+           AND (t.id IS NULL OR NOT EXISTS (SELECT 1 FROM json_each(t.tags_json) WHERE LOWER(value) = ?3))",
     );
-    let mut values: Vec<Value> = vec![Value::Text(op_prefix), Value::Text(sendto_prefix)];
+    let mut values: Vec<Value> = vec![
+        Value::Text(op_prefix),
+        Value::Text(sendto_prefix),
+        Value::Text(THREAD_TAG_GOAL_DRAFT.to_string()),
+    ];
 
     if let Some(slug) = project_slug {
-        sql.push_str(" AND m.project_slug = ?3");
+        sql.push_str(" AND m.project_slug = ?4");
         values.push(Value::Text(slug.to_string()));
     }
     match scope {

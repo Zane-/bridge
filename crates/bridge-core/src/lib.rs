@@ -306,10 +306,11 @@ pub use types::{
     ProjectMembership, PushDevice, RedeemInvite, ReleaseSeen, ResourceLock, ReviewFinding,
     ReviewRecord, ReviewVerdict, SearchHitKind, SearchScope, SessionRoute, SessionState, StallKind,
     StalledItem, StoredAgentAvatar, StoredAttachment, StoredProjectIcon, StoredUserAvatar,
-    THREAD_CATEGORY_GOALS, THREAD_CATEGORY_MILESTONES, ThreadFollow, ThreadWakeMode, TokenRecord,
-    TypingIndicator, UserProfile, WorkItem, extract_merge_approval_pr_number,
-    extract_pr_number_from_target, has_unchecked_acceptance_criteria,
-    is_merge_approval_action_kind, is_pr_close_or_merge_decision, reconcilable_pr_number,
+    THREAD_CATEGORY_GOALS, THREAD_CATEGORY_MILESTONES, THREAD_TAG_GOAL_DRAFT, ThreadFollow,
+    ThreadWakeMode, TokenRecord, TypingIndicator, UserProfile, WorkItem,
+    extract_merge_approval_pr_number, extract_pr_number_from_target,
+    has_unchecked_acceptance_criteria, is_merge_approval_action_kind,
+    is_pr_close_or_merge_decision, reconcilable_pr_number,
 };
 pub use usage_limit::UsageLimit;
 pub use verify::{

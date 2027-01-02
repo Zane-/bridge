@@ -48,6 +48,7 @@ import { NotStartedNotes } from '@/components/not-started-notes';
 import { RichText } from '@/components/rich-text';
 import { MemoryEditorModal } from '@/components/settings/memory-editor-modal';
 import { ChannelTypingDot, TypingIndicatorBar } from '@/components/typing-indicator-bar';
+import { isGoalDraftSessionThread } from '@/lib/agent-prompt-creators';
 import { formatThreadDeepLink } from '@/lib/bridge-links';
 import {
   formatMentionHint,
@@ -596,7 +597,11 @@ export function ChatScreen() {
 
   const projectThreads = useMemo(
     () =>
-      threads.filter((t) => !activeProjectSlug || t.project_slug === activeProjectSlug),
+      threads.filter(
+        (t) =>
+          (!activeProjectSlug || t.project_slug === activeProjectSlug) &&
+          !isGoalDraftSessionThread(t),
+      ),
     [activeProjectSlug, threads],
   );
 
@@ -815,9 +820,14 @@ export function ChatScreen() {
     setPendingChatJump(null);
 
     if (jump.mode === 'forum') {
-      setMode('forum');
       if (jump.threadId) {
         const targetThread = threads.find((t) => t.id === jump.threadId);
+        if (isGoalDraftSessionThread(targetThread)) {
+          const seqParam = typeof jump.seq === 'number' ? `?seq=${jump.seq}` : '';
+          router.push(`/thread/${encodeURIComponent(jump.threadId)}${seqParam}` as never);
+          return;
+        }
+        setMode('forum');
         setForumCategory(targetThread?.archived_at ? ARCHIVED_FORUM_CATEGORY : 'all');
         setSelectedThreadId(jump.threadId);
         if (typeof jump.seq === 'number') {
@@ -828,7 +838,9 @@ export function ChatScreen() {
           });
           void loadMessagesAroundSeq(`thread:${jump.threadId}`, jump.seq);
         }
+        return;
       }
+      setMode('forum');
       return;
     }
 
@@ -844,7 +856,15 @@ export function ChatScreen() {
     if (targetChannel !== activeChannel) {
       setActiveChannel(targetChannel);
     }
-  }, [activeChannel, loadMessagesAroundSeq, pendingChatJump, setActiveChannel, setPendingChatJump]);
+  }, [
+    activeChannel,
+    loadMessagesAroundSeq,
+    pendingChatJump,
+    router,
+    setActiveChannel,
+    setPendingChatJump,
+    threads,
+  ]);
 
   // Execute pending channel message scroll once the target seq is present in `channelMessages`
   useEffect(() => {

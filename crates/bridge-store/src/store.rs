@@ -3129,13 +3129,16 @@ impl BridgeStore for SqliteStore {
 
     async fn delete_goal(&self, goal_id: &str) -> BridgeResult<String> {
         let id = goal_id.to_string();
-        let project_slug = self
+        let (project_slug, archived_thread) = self
             .with_conn(move |conn| goals::delete_goal(conn, &id))
             .await?;
         self.emit(HubEvent::GoalDeleted {
             project_slug: project_slug.clone(),
             goal_id: goal_id.trim().to_string(),
         });
+        if let Some(thread) = archived_thread {
+            self.emit(HubEvent::ThreadUpdated(thread));
+        }
         Ok(project_slug)
     }
 

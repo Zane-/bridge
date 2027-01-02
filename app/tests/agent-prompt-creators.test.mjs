@@ -11,11 +11,16 @@ import {
   buildGoalCraftPrompt,
   buildSkillAgentPrompt,
   deriveGoalThreadTitle,
+  extractGoalDraftAgents,
+  extractGoalDraftExcerpt,
+  formatGoalDraftTitle,
   formatSelectedAgentsSummary,
+  GOAL_DRAFT_THREAD_TAG,
   GOAL_MCP_TOOLS,
   GOAL_PROMPT_PRESETS,
   GOAL_THREAD_CATEGORY,
   GOAL_THREAD_TAGS,
+  isGoalDraftSessionThread,
   isHumanPresence,
   normalizeAgentHandles,
   SKILL_MCP_TOOLS,
@@ -281,7 +286,8 @@ test('GOAL_PROMPT_PRESETS are 3-4 unique non-empty chips and GOAL_MCP_TOOLS are 
     assert.ok(p.prompt.trim().length >= 4);
   }
   assert.equal(GOAL_THREAD_CATEGORY, 'goals');
-  assert.deepEqual([...GOAL_THREAD_TAGS], ['goal']);
+  assert.equal(GOAL_DRAFT_THREAD_TAG, 'goal-draft');
+  assert.deepEqual([...GOAL_THREAD_TAGS], ['goal', 'goal-draft']);
   assert.deepEqual(GOAL_MCP_TOOLS, {
     list: 'bridge_goal_list',
     get: 'bridge_goal_get',
@@ -371,5 +377,59 @@ test('formatSelectedAgentsSummary formats 0, 1, 2, and 3+ agents cleanly', () =>
       agent('dev-c', 'Dev C', false),
     ]),
     '3 agents',
+  );
+});
+
+test('isGoalDraftSessionThread matches explicit goal-draft tag and legacy crafting threads only', () => {
+  assert.equal(
+    isGoalDraftSessionThread({ category: 'goals', tags: ['goal', 'goal-draft'], body: 'anything' }),
+    true,
+  );
+  assert.equal(
+    isGoalDraftSessionThread({ category: 'goals', tags: [' GOAL-DRAFT '], body: '' }),
+    true,
+  );
+  // Legacy crafting session started before `goal-draft` tag existed:
+  assert.equal(
+    isGoalDraftSessionThread({
+      category: 'goals',
+      tags: ['goal'],
+      body: "@dev-a @dev-b Let's collaborate to craft and agree on a new goal for **Acme** (`acme`).",
+    }),
+    true,
+  );
+  // Normal auto-created goal tracking thread stays visible in Threads:
+  assert.equal(
+    isGoalDraftSessionThread({
+      category: 'goals',
+      tags: ['goal'],
+      body: 'Dedicated tracking thread for goal **Cut latency 10x**.',
+    }),
+    false,
+  );
+  assert.equal(
+    isGoalDraftSessionThread({ category: 'general', tags: [], body: 'Regular discussion' }),
+    false,
+  );
+  assert.equal(isGoalDraftSessionThread(null), false);
+});
+
+test('formatGoalDraftTitle, extractGoalDraftAgents, and extractGoalDraftExcerpt parse draft prompts cleanly', () => {
+  assert.equal(formatGoalDraftTitle('Goal: Ultra-responsive editor'), 'Ultra-responsive editor');
+  assert.equal(formatGoalDraftTitle('  goal:   Cut API latency  '), 'Cut API latency');
+  assert.equal(formatGoalDraftTitle(''), 'Untitled goal draft');
+
+  const body = buildGoalCraftPrompt({
+    agentIds: ['dev-a', 'dev-b'],
+    projectSlug: 'acme-app',
+    projectName: 'Acme App',
+    title: 'Ultra-responsive editor',
+    userPrompt: 'Make the core editor feel instant.\nZero dropped frames across views.',
+    preferredKind: 'checklist',
+  });
+  assert.deepEqual(extractGoalDraftAgents(body), ['dev-a', 'dev-b']);
+  assert.equal(
+    extractGoalDraftExcerpt(body),
+    'Make the core editor feel instant. Zero dropped frames across views.',
   );
 });

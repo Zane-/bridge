@@ -195,7 +195,6 @@ export function countNeedsYou({
         if (sameId(item.author_id, caller.agent_id)) reviews += 1;
         break;
       case 'ready': {
-        if (!summary.merge_gate_passed) break;
         const autoMerges =
           !dispatchPaused &&
           projectDispatchSettings.some(

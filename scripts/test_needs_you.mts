@@ -128,6 +128,8 @@ test('owner Reviews badge counts owner decisions and mergeable PRs, not waits on
     item('checks', { status: 'approved' }),
     item('draft', { status: 'blocked', is_draft: true }),
     item('merged', { status: 'merged' }),
+    item('merged_open_acs', { status: 'approved', pr_number: 267, pr_state: 'merged' }),
+    item('closed_pr_open_task', { status: 'in_review', pr_number: 268, pr_state: 'closed' }),
     item('elsewhere', { status: 'blocked', project_slug: 'other' }),
   ];
   const reviewSummaries = {
@@ -138,6 +140,8 @@ test('owner Reviews badge counts owner decisions and mergeable PRs, not waits on
     checks: summary('running'),
     draft: summary('needs_owner', { is_draft: true }),
     merged: summary('ready'),
+    merged_open_acs: summary('ready', { merge_gate_passed: true }),
+    closed_pr_open_task: summary('needs_owner'),
   };
   assert.equal(count({ items, reviewSummaries }).reviews, 2);
   // With auto-merge on, a ready PR does not wait for the owner.

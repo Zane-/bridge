@@ -12,13 +12,14 @@ use std::time::Duration;
 use anyhow::{Result, ensure};
 use bridge_connectors::{CommandRunner, GitHubBridge};
 use bridge_core::{
-    AgentRole, ApprovalFilter, ApprovalKind, ApprovalState, BridgeStore, ClaimDispatch, CreateGoal,
-    CreateItem, CreateThread, CreateToken, CreateVerificationRun, GoalCheckinCadence,
-    GoalCheckinStatus, GoalDirection, GoalEvidenceSource, GoalKind, GoalLinkKind, GoalStatus,
-    ItemKind, ItemStatus, MessageSource, Priority, ProjectDispatchSettingsPatch,
-    ReadMessagesFilter, RecordGoalEvidence, RegisterAgent, SYSTEM_AUTHOR_ID, UpdateGoal,
-    UpdateItem, UpdateVerificationRun, UpsertProject, VerificationState, VerifySuite,
-    format_timestamp, now_utc,
+    AgentRole, ApprovalFilter, ApprovalKind, ApprovalState, BridgeStore, ClaimDispatch,
+    CompleteDispatchRun, CreateGoal, CreateItem, CreateThread, CreateToken, CreateVerificationRun,
+    DispatchRunState, GoalCheckinCadence, GoalCheckinStatus, GoalDirection, GoalEvidenceSource,
+    GoalKind, GoalLinkKind, GoalStatus, HubEvent, ItemKind, ItemStatus, MessageSource,
+    PermissionProfile, Priority, ProjectDispatchSettingsPatch, ReadMessagesFilter,
+    RecordGoalEvidence, RegisterAgent, SYSTEM_AUTHOR_ID, SessionState, UpdateGoal, UpdateItem,
+    UpdateVerificationRun, UpsertProject, VerificationState, VerifySuite, format_timestamp,
+    now_utc, thread_channel,
 };
 use bridge_server::{
     AppState, AuthConfig, BridgeRuntimeStatus, DiscordBridgeStatus, GitHubBridgeHooks,
@@ -2287,5 +2288,175 @@ async fn smart_flat_streak_guard_shields_active_and_milestone_linked_work() -> R
     assert_eq!(b5["checkin"]["flat_streak"], 2);
     assert_eq!(b5["checkin"]["stop_reason"], "flat_streak");
     assert_eq!(b5["goal"]["status"], "stalled");
+    Ok(())
+}
+
+#[tokio::test]
+async fn checkin_injects_steering_focus_and_emits_regressed_and_budget_exhausted_goal_events()
+-> Result<()> {
+    let srv = GoalTestServer::spawn().await?;
+    let admin = srv.mint_token("operator", AgentRole::Admin).await?;
+    let (repo, _) = temp_repo("focus-events", "BRIDGE_METRIC: 100 ms")?;
+    setup_repo_project(&srv, &repo.0, &["cat", "metric.txt"]).await?;
+
+    let goal = srv
+        .store
+        .create_goal(CreateGoal {
+            project_slug: "bridge".into(),
+            title: "Keep p95 latency low".into(),
+            statement: "Reduce p95 latency below 20ms".into(),
+            kind: GoalKind::Numeric,
+            status: Some(GoalStatus::Active),
+            metric_name: Some("p95 latency".into()),
+            metric_unit: Some("ms".into()),
+            direction: Some(GoalDirection::Lower),
+            verify_suite: Some("bench".into()),
+            baseline_value: None,
+            target_value: Some(20.0),
+            checklist: Vec::new(),
+            daily_turn_budget: Some(1),
+            checkin_cadence: Some(GoalCheckinCadence::Manual),
+            stop_after_flat_checkins: Some(3),
+            thread_id: None,
+            created_by: "operator".into(),
+        })
+        .await?;
+
+    // Set steering_focus via PATCH /api/goals/{id}.
+    let patch_resp = srv
+        .client
+        .patch(format!("{}/api/goals/{}", srv.base_url, goal.id))
+        .bearer_auth(&admin)
+        .json(&serde_json::json!({
+            "steering_focus": "Focus on query planner hot path @all before caching"
+        }))
+        .send()
+        .await?;
+    assert_eq!(patch_resp.status(), StatusCode::OK);
+
+    let mut rx = srv.store.subscribe();
+
+    // Round 1 (baseline = 100 ms): verify check-in message injects steering_focus and defangs @all.
+    let (_, b1) = srv.post_checkin(&goal.id, &admin).await?;
+    let c1 = wait_checkin_finalized(&srv, &goal.id, b1["checkin"]["id"].as_str().unwrap()).await?;
+    let tid = c1["thread_id"].as_str().expect("thread_id").to_string();
+    let seq1 = c1["message_seq"].as_i64().expect("round 1 message_seq");
+    let msgs1 = srv
+        .store
+        .read_messages(ReadMessagesFilter {
+            project_slug: Some("bridge".into()),
+            channel: Some(thread_channel(&tid)),
+            ..Default::default()
+        })
+        .await?;
+    let m1 = msgs1.iter().find(|m| m.seq == seq1).expect("round 1 msg");
+    assert!(
+        m1.body
+            .contains("**Current Goal Focus (operator directive):**")
+    );
+    assert!(m1.body.contains("Focus on query planner hot path"));
+    assert!(!m1.body.contains("@all"));
+
+    // Round 2 (250 ms -> regression!): must emit HubEvent::GoalEvent(regressed).
+    std::fs::write(repo.0.join("metric.txt"), "BRIDGE_METRIC: 250 ms\n")?;
+    git(&repo.0, &["commit", "--quiet", "-am", "regress to 250ms"])?;
+    let (_, b2) = srv.post_checkin(&goal.id, &admin).await?;
+    let c2 = wait_checkin_finalized(&srv, &goal.id, b2["checkin"]["id"].as_str().unwrap()).await?;
+    assert_eq!(c2["regressed"], true);
+
+    let mut saw_regressed = false;
+    let reg_deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+    while tokio::time::Instant::now() < reg_deadline {
+        if let Ok(Ok(HubEvent::GoalEvent {
+            project_slug,
+            goal_id,
+            event_kind,
+            payload,
+        })) = tokio::time::timeout(Duration::from_millis(100), rx.recv()).await
+            && goal_id == goal.id
+            && event_kind == "regressed"
+        {
+            assert_eq!(project_slug, "bridge");
+            assert_eq!(payload["checkin_id"], c2["id"]);
+            assert_eq!(payload["measured_value"], 250.0);
+            saw_regressed = true;
+            break;
+        }
+    }
+    ensure!(
+        saw_regressed,
+        "regressed check-in must emit HubEvent::GoalEvent(regressed)"
+    );
+
+    // Spend the 1-turn daily budget on the goal's thread, then run Round 3 -> BudgetExhausted!
+    let scope = thread_channel(&tid);
+    let claim = srv
+        .store
+        .claim_dispatch(ClaimDispatch {
+            agent_id: "lead-a".into(),
+            project_slug: "bridge".into(),
+            scope_key: scope.clone(),
+            reply_channel: scope,
+            runtime: "test".into(),
+            permission_profile: PermissionProfile::ReadReviewReply,
+            trigger_seq: seq1,
+            trigger_source: MessageSource::System,
+            trigger_author_id: SYSTEM_AUTHOR_ID.into(),
+            trigger_author_role: Some(AgentRole::Agent),
+            worker_id: "w-budget-1".into(),
+            cwd: "/tmp".into(),
+            worktree_branch: None,
+            preassigned_session_id: None,
+            force_rotate: false,
+            streams_events: false,
+            coalesced_seqs: Vec::new(),
+        })
+        .await?;
+    let run = claim.run.expect("claimed turn");
+    srv.store
+        .complete_dispatch_run(CompleteDispatchRun {
+            run_id: run.id,
+            run_state: DispatchRunState::Succeeded,
+            session_state: SessionState::Idle,
+            session_id: None,
+            clear_session_id: false,
+            last_dispatched_seq: Some(seq1),
+            human_triggered: false,
+            summary: Some("investigated".into()),
+            error: None,
+            expected_agent_id: None,
+            expected_worker_id: None,
+            worktree_branch: None,
+            usage: None,
+        })
+        .await?;
+
+    let (_, b3) = srv.post_checkin(&goal.id, &admin).await?;
+    let c3 = wait_checkin_finalized(&srv, &goal.id, b3["checkin"]["id"].as_str().unwrap()).await?;
+    assert_eq!(c3["stop_reason"], "budget_exhausted");
+
+    let mut saw_budget_exhausted = false;
+    let budget_deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+    while tokio::time::Instant::now() < budget_deadline {
+        if let Ok(Ok(HubEvent::GoalEvent {
+            project_slug,
+            goal_id,
+            event_kind,
+            payload,
+        })) = tokio::time::timeout(Duration::from_millis(100), rx.recv()).await
+            && goal_id == goal.id
+            && event_kind == "budget_exhausted"
+        {
+            assert_eq!(project_slug, "bridge");
+            assert_eq!(payload["checkin_id"], c3["id"]);
+            assert_eq!(payload["daily_turn_budget"], 1);
+            saw_budget_exhausted = true;
+            break;
+        }
+    }
+    ensure!(
+        saw_budget_exhausted,
+        "budget_exhausted check-in must emit HubEvent::GoalEvent(budget_exhausted)"
+    );
     Ok(())
 }

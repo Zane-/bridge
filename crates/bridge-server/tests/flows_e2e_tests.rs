@@ -7,14 +7,20 @@
 
 mod common;
 
+use std::time::Duration;
+
 use anyhow::{Context, Result};
 use bridge_core::{
-    AgentRole, RegisterAgent, ToolchainPreset, UpsertProject, recommended_autopilot_recipes,
+    AgentRole, CreateGoal, FlowRunFilter, GoalCheckinCadence, GoalChecklistItem, GoalKind,
+    GoalStatus, HubEvent, RegisterAgent, ToolchainPreset, UpsertProject,
+    recommended_autopilot_recipes,
 };
 use bridge_server::AuthConfig;
+use bridge_server::flows::run_flow_trigger_worker;
 use common::TestServer;
 use reqwest::StatusCode;
 use serde_json::{Value, json};
+use tokio::sync::watch;
 
 async fn setup_project(server: &TestServer, slug: &str) -> Result<String> {
     server
@@ -1442,5 +1448,269 @@ steps:
     assert!(!is_err, "bridge_flow_draft_dry_run error: {mcp_draft}");
     assert_eq!(mcp_draft["replayed_from_run_id"], real_run_id);
 
+    Ok(())
+}
+
+#[tokio::test]
+async fn bridge_goal_event_flow_trigger_filters_deduplicates_and_fires_across_all_lifecycle_events()
+-> Result<()> {
+    let server = TestServer::spawn(AuthConfig::fail_closed(), Vec::new()).await?;
+    let token = setup_project(&server, "acme").await?;
+
+    let (shutdown_tx, shutdown_rx) = watch::channel(false);
+    let worker_state = server.state.clone();
+    let worker_handle = tokio::spawn(async move {
+        run_flow_trigger_worker(worker_state, shutdown_rx).await;
+    });
+    // Give the background trigger worker a tick to subscribe to the HubEvent bus.
+    tokio::time::sleep(Duration::from_millis(30)).await;
+
+    let make_goal = |title: &str| CreateGoal {
+        project_slug: "acme".into(),
+        title: title.into(),
+        statement: "Track flow triggers".into(),
+        kind: GoalKind::Checklist,
+        status: Some(GoalStatus::Active),
+        metric_name: None,
+        metric_unit: None,
+        direction: None,
+        verify_suite: None,
+        baseline_value: None,
+        target_value: None,
+        checklist: vec![GoalChecklistItem {
+            id: "step-1".into(),
+            text: "Deliver milestone".into(),
+            done: false,
+            proof: None,
+        }],
+        daily_turn_budget: Some(20),
+        checkin_cadence: Some(GoalCheckinCadence::Manual),
+        stop_after_flat_checkins: Some(3),
+        thread_id: None,
+        created_by: "owner-admin".into(),
+    };
+    let goal1 = server.store.create_goal(make_goal("Goal One")).await?;
+    let goal2 = server.store.create_goal(make_goal("Goal Two")).await?;
+
+    // Flow 1: filtered to `pr_merged` on `goal1` only (`cooldown_secs: 0` so dedupe is tested directly).
+    let flow_pr_goal1 = format!(
+        r#"schema: bridge-flow/v1
+id: goal-pr-goal1
+version: 1.0.0
+name: Goal 1 PR Merged Notifier
+enabled: true
+limits:
+  cooldown_secs: 0
+trigger:
+  use: bridge.goal_event
+  with:
+    event_kind: pr_merged
+    goal_id: "{}"
+steps:
+  - id: announce
+    name: Announce Goal PR Merge
+    use: bridge.thread_post
+    with:
+      channel: general
+      body: "Goal {{{{trigger.goal_id}}}} merged PR #{{{{trigger.payload.pr_number}}}}"
+      wake: false
+"#,
+        goal1.id
+    );
+
+    // Flow 2: wildcard (no event_kind or goal_id filter) — matches ALL goal events in `acme`.
+    let flow_any = r#"schema: bridge-flow/v1
+id: goal-any-events
+version: 1.0.0
+name: All Goal Events Auditor
+enabled: true
+limits:
+  cooldown_secs: 0
+trigger:
+  use: bridge.goal_event
+  with: {}
+steps:
+  - id: record
+    name: Record Event
+    use: logic.set_var
+    with:
+      name: last_event
+      value: "{{trigger.event_kind}}:{{trigger.goal_id}}"
+"#;
+
+    // Flow 3: filtered to `budget_exhausted` across any goal.
+    let flow_budget = r#"schema: bridge-flow/v1
+id: goal-budget-alert
+version: 1.0.0
+name: Goal Budget Exhausted Alert
+enabled: true
+limits:
+  cooldown_secs: 0
+trigger:
+  use: bridge.goal_event
+  with:
+    event_kind: budget_exhausted
+steps:
+  - id: record
+    name: Record Budget Alert
+    use: logic.set_var
+    with:
+      name: exhausted_goal
+      value: "{{trigger.goal_id}}"
+"#;
+
+    for yaml in [&flow_pr_goal1, flow_any, flow_budget] {
+        server
+            .post_expect_json(
+                "/api/flows",
+                Some(&token),
+                json!({ "project_slug": "acme", "spec_yaml": yaml }),
+                StatusCode::CREATED,
+            )
+            .await?;
+    }
+
+    // 1. Emit `pr_merged` on `goal1` -> fires `goal-pr-goal1` and `goal-any-events`, not `goal-budget-alert`.
+    let pr1_event = HubEvent::GoalEvent {
+        project_slug: "acme".into(),
+        goal_id: goal1.id.clone(),
+        event_kind: "pr_merged".into(),
+        payload: json!({ "item_id": "item-pr-42", "pr_number": 42, "title": "Optimize hot path" }),
+    };
+    server.store.emit_event(pr1_event.clone());
+    // Re-emit identical event to confirm deduplication.
+    server.store.emit_event(pr1_event);
+
+    // 2. Emit `pr_merged` on `goal2` -> matches `goal-any-events`, filtered out by `goal-pr-goal1`.
+    server.store.emit_event(HubEvent::GoalEvent {
+        project_slug: "acme".into(),
+        goal_id: goal2.id.clone(),
+        event_kind: "pr_merged".into(),
+        payload: json!({ "item_id": "item-pr-99", "pr_number": 99 }),
+    });
+
+    // 3. Emit `meeting_completed` and `regressed` on `goal1`.
+    server.store.emit_event(HubEvent::GoalEvent {
+        project_slug: "acme".into(),
+        goal_id: goal1.id.clone(),
+        event_kind: "meeting_completed".into(),
+        payload: json!({ "meeting_id": "mtg-001", "summary": "Aligned on wave 2" }),
+    });
+    server.store.emit_event(HubEvent::GoalEvent {
+        project_slug: "acme".into(),
+        goal_id: goal1.id.clone(),
+        event_kind: "regressed".into(),
+        payload: json!({ "checkin_id": "chk-001", "measured_value": 250.0 }),
+    });
+
+    // 4. Emit `budget_exhausted` on `goal2` -> fires `goal-budget-alert` and `goal-any-events`.
+    server.store.emit_event(HubEvent::GoalEvent {
+        project_slug: "acme".into(),
+        goal_id: goal2.id.clone(),
+        event_kind: "budget_exhausted".into(),
+        payload: json!({ "checkin_id": "chk-002", "turns_used_today": 20 }),
+    });
+
+    // 5. Real `POST /api/goals/{id}/step-submissions` -> SqliteStore emits `step_submitted` -> fires `goal-any-events`.
+    server
+        .post_expect_json(
+            &format!("/api/goals/{}/step-submissions", goal1.id),
+            Some(&token),
+            json!({
+                "checklist_item_id": "step-1",
+                "summary": "Milestone delivered and verified",
+                "proof": "commit deadbeef"
+            }),
+            StatusCode::CREATED,
+        )
+        .await?;
+
+    // Wait for all 6 expected distinct runs on `goal-any-events`.
+    let mut any_runs = Vec::new();
+    for _ in 0..120 {
+        any_runs = server
+            .store
+            .list_flow_runs(FlowRunFilter {
+                project_slug: Some("acme".into()),
+                flow_id: Some("goal-any-events".into()),
+                status: None,
+                is_dry_run: Some(false),
+                limit: Some(20),
+            })
+            .await?;
+        if any_runs.len() >= 6 {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+
+    let pr_goal1_runs = server
+        .store
+        .list_flow_runs(FlowRunFilter {
+            project_slug: Some("acme".into()),
+            flow_id: Some("goal-pr-goal1".into()),
+            status: None,
+            is_dry_run: Some(false),
+            limit: Some(20),
+        })
+        .await?;
+    let budget_runs = server
+        .store
+        .list_flow_runs(FlowRunFilter {
+            project_slug: Some("acme".into()),
+            flow_id: Some("goal-budget-alert".into()),
+            status: None,
+            is_dry_run: Some(false),
+            limit: Some(20),
+        })
+        .await?;
+
+    let _ = shutdown_tx.send(true);
+    let _ = worker_handle.await;
+
+    assert_eq!(
+        pr_goal1_runs.len(),
+        1,
+        "goal-pr-goal1 must fire exactly once (filtered by goal1+pr_merged and deduplicated)"
+    );
+    assert_eq!(
+        budget_runs.len(),
+        1,
+        "goal-budget-alert must fire once on budget_exhausted"
+    );
+    assert_eq!(budget_runs[0].trigger_payload["goal_id"], json!(goal2.id));
+    assert_eq!(
+        any_runs.len(),
+        6,
+        "goal-any-events must fire once per unique event (pr1, pr2, meeting, regressed, budget, step_submitted)"
+    );
+    let kinds: Vec<&str> = any_runs
+        .iter()
+        .filter_map(|r| r.trigger_payload["event_kind"].as_str())
+        .collect();
+    for expected in [
+        "pr_merged",
+        "meeting_completed",
+        "regressed",
+        "budget_exhausted",
+        "step_submitted",
+    ] {
+        assert!(
+            kinds.contains(&expected),
+            "expected event_kind '{expected}' in triggered flow runs: {kinds:?}"
+        );
+    }
+
+    // Confirm `goal-pr-goal1` rendered trigger payload into #general message.
+    let general_msgs = server
+        .get_json("/api/messages?project=acme&channel=general", Some(&token))
+        .await?;
+    let expected_msg = format!("Goal {} merged PR #42", goal1.id);
+    assert!(
+        general_msgs
+            .as_array()
+            .is_some_and(|arr| arr.iter().any(|m| m["body"] == expected_msg)),
+        "expected rendered goal_event message '{expected_msg}' in {general_msgs}"
+    );
     Ok(())
 }

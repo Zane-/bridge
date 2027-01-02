@@ -1076,6 +1076,21 @@ impl BridgeStore for SqliteStore {
         Ok(outcome.item)
     }
 
+    async fn promote_backlog_item_to_ready(&self, item_id: &str) -> BridgeResult<Option<WorkItem>> {
+        let item_id = item_id.to_string();
+        let promoted = self
+            .with_conn(move |conn| items::promote_backlog_item_to_ready(conn, &item_id))
+            .await?;
+        if let Some(ref item) = promoted {
+            self.emit(HubEvent::ItemUpdated(item.clone()));
+            if item.milestone_id.is_some() {
+                self.emit_milestone_rollups([item.milestone_id.clone()])
+                    .await;
+            }
+        }
+        Ok(promoted)
+    }
+
     async fn delete_item(&self, item_id: &str) -> BridgeResult<()> {
         let item_id = item_id.to_string();
         let deleted = self
@@ -3854,6 +3869,12 @@ impl BridgeStore for SqliteStore {
 
     async fn list_active_goal_meetings(&self) -> BridgeResult<Vec<bridge_core::GoalMeeting>> {
         self.with_conn(|conn| goal_meetings::list_active_goal_meetings(conn))
+            .await
+    }
+
+    async fn last_goal_meeting_completed_at(&self, goal_id: &str) -> BridgeResult<Option<String>> {
+        let gid = goal_id.to_string();
+        self.with_conn(move |conn| goal_meetings::last_goal_meeting_completed_at(conn, &gid))
             .await
     }
 

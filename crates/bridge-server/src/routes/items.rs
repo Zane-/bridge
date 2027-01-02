@@ -143,6 +143,7 @@ pub async fn create_item(
             blocked_by: body.blocked_by,
             acceptance_criteria: body.acceptance_criteria,
             external_readonly: body.external_readonly,
+            needs_human: false,
             milestone_id: body.milestone_id,
             from_github_sync: false,
             allow_checks_event: false,

@@ -218,6 +218,7 @@ impl MockStore {
             blocked_by: input.blocked_by,
             acceptance_criteria: input.acceptance_criteria,
             external_readonly: input.external_readonly,
+            needs_human: false,
             milestone_id: input.milestone_id,
             archived_at: None,
             created_at: now.clone(),

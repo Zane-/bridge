@@ -19,7 +19,7 @@ use bridge_core::{
 use serde_json::{Value, json};
 
 #[test]
-fn embedded_catalog_loads_all_12_triggers_36_actions_and_16_builtin_workflows() {
+fn embedded_catalog_loads_all_13_triggers_36_actions_and_16_builtin_workflows() {
     let reg = FlowRegistry::load_embedded().expect("embedded flows catalog should load cleanly");
     assert!(
         reg.warnings().is_empty(),
@@ -33,8 +33,8 @@ fn embedded_catalog_loads_all_12_triggers_36_actions_and_16_builtin_workflows() 
 
     assert_eq!(
         triggers.len(),
-        12,
-        "expected 12 built-in triggers, got {}: {:?}",
+        13,
+        "expected 13 built-in triggers, got {}: {:?}",
         triggers.len(),
         triggers.iter().map(|t| t.id.as_str()).collect::<Vec<_>>()
     );
@@ -695,4 +695,65 @@ fn output_schema_validation_and_repair_prompt_enforce_block_contracts() {
     assert!(repair_prompt.contains("agent.review_diff"));
     assert!(repair_prompt.contains("reviewer_model"));
     assert!(!repair_prompt.contains("ghp_1234567890"));
+}
+
+#[test]
+fn bridge_goal_event_trigger_and_hub_event_contract() {
+    let reg = FlowRegistry::load_embedded().unwrap();
+    let trigger = reg
+        .get_block("bridge.goal_event")
+        .expect("bridge.goal_event trigger must be embedded");
+    assert_eq!(trigger.kind, BlockKind::Trigger);
+    assert!(trigger.sealed);
+    assert!(trigger.inputs.contains_key("event_kind"));
+    assert!(trigger.inputs.contains_key("goal_id"));
+    for port in ["project_slug", "goal_id", "event_kind", "payload"] {
+        assert!(
+            trigger.outputs.contains_key(port),
+            "bridge.goal_event missing output port '{port}'"
+        );
+    }
+
+    // Dry-run mock_output satisfies the block's own declared output schema.
+    let mock_out = trigger
+        .dry_run
+        .mock_output
+        .as_ref()
+        .expect("bridge.goal_event dry_run.mock_output");
+    assert_eq!(validate_block_output(trigger, mock_out), Ok(()));
+
+    // A flow using bridge.goal_event passes static validation with zero errors.
+    let yaml = r#"
+schema: bridge-flow/v1
+id: goal-meeting-digest
+name: Goal Meeting Digest
+trigger:
+  use: bridge.goal_event
+  with:
+    event_kind: meeting_completed
+steps:
+  - id: notify
+    name: Post update
+    use: bridge.thread_post
+    with:
+      channel: general
+      body: "Goal {{trigger.goal_id}} emitted {{trigger.event_kind}}"
+"#;
+    let spec = parse_flow_yaml(yaml).expect("parse bridge.goal_event flow");
+    let report = validate_flow_spec(&spec, reg.blocks_map());
+    assert!(
+        report.valid,
+        "bridge.goal_event flow failed validation: {:?}",
+        report.diagnostics
+    );
+
+    // HubEvent::GoalEvent exposes canonical event_name and project_slug.
+    let ev = HubEvent::GoalEvent {
+        project_slug: "project-alpha".to_string(),
+        goal_id: "goal-0001".to_string(),
+        event_kind: "pr_merged".to_string(),
+        payload: json!({ "pr_number": 42 }),
+    };
+    assert_eq!(ev.event_name(), "goal_event");
+    assert_eq!(ev.project_slug(), Some("project-alpha"));
 }

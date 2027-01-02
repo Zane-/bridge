@@ -74,6 +74,7 @@ CREATE TABLE IF NOT EXISTS work_items (
     blocked_by_json TEXT NOT NULL DEFAULT '[]',
     acceptance_criteria_json TEXT NOT NULL DEFAULT '[]',
     external_readonly INTEGER NOT NULL DEFAULT 0,
+    needs_human INTEGER NOT NULL DEFAULT 0,
     created_at TEXT NOT NULL,
     updated_at TEXT NOT NULL
 );
@@ -2443,6 +2444,10 @@ fn ensure_work_item_task_columns(conn: &Connection) -> BridgeResult<()> {
             "pr_state",
             "ALTER TABLE work_items ADD COLUMN pr_state TEXT",
         ),
+        (
+            "needs_human",
+            "ALTER TABLE work_items ADD COLUMN needs_human INTEGER NOT NULL DEFAULT 0",
+        ),
     ];
     for (column, ddl) in migrations {
         if !columns.contains(column) {
@@ -2716,6 +2721,10 @@ fn ensure_goal_autonomy_columns(conn: &Connection) -> BridgeResult<()> {
             "ALTER TABLE goals ADD COLUMN paused_reason TEXT",
         ),
         ("paused_at", "ALTER TABLE goals ADD COLUMN paused_at TEXT"),
+        (
+            "steering_focus",
+            "ALTER TABLE goals ADD COLUMN steering_focus TEXT",
+        ),
     ] {
         if !columns.contains(name) {
             conn.execute(ddl, [])
@@ -3603,9 +3612,15 @@ mod tests {
             "crew_json",
             "paused_reason",
             "paused_at",
+            "steering_focus",
         ] {
             assert!(goal_cols.contains(col), "missing goals.{col}");
         }
+        assert!(
+            table_columns(&conn, "work_items")
+                .unwrap()
+                .contains("needs_human")
+        );
         assert!(
             table_columns(&conn, "goal_links")
                 .unwrap()

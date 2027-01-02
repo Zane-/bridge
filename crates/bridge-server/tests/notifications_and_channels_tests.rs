@@ -173,6 +173,7 @@ fn push_classification_respects_all_preferences_and_deduplicates() {
         blocked_by: vec![],
         acceptance_criteria: vec![],
         external_readonly: false,
+        needs_human: false,
         milestone_id: None,
         archived_at: None,
         created_at: "2026-12-27T05:00:00Z".to_string(),

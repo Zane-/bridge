@@ -923,6 +923,7 @@ async fn claimed_in_progress_worktree_task_requeues_once_after_interim_post_unle
         blocked_by: vec![],
         acceptance_criteria: vec![],
         external_readonly: false,
+        needs_human: false,
         milestone_id: None,
         from_github_sync: false,
         allow_checks_event: false,

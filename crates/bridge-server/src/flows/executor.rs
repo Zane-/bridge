@@ -546,6 +546,7 @@ async fn exec_bridge_item_upsert(ctx: &ActionContext<'_>) -> Result<ActionOutcom
             blocked_by: ctx.string_list_input("blocked_by"),
             acceptance_criteria: Vec::new(),
             external_readonly: false,
+            needs_human: false,
             milestone_id: ctx.str_input("milestone_id"),
         })
         .await

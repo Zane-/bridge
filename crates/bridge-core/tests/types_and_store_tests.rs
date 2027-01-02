@@ -154,6 +154,7 @@ fn sample_item() -> WorkItem {
         blocked_by: Vec::new(),
         acceptance_criteria: Vec::new(),
         external_readonly: false,
+        needs_human: false,
         milestone_id: None,
         archived_at: None,
         created_at: "2026-12-26T04:50:44.000Z".to_string(),

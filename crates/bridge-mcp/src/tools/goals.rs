@@ -455,6 +455,8 @@ pub(crate) async fn handle_goal_upsert(
             stop_after_flat_checkins: args.stop_after_flat_checkins,
             thread_id: args.thread_id,
             clear_thread_id: args.clear_thread_id,
+            steering_focus: None,
+            clear_steering_focus: false,
         };
         let goal = state
             .store
@@ -1152,6 +1154,9 @@ mod tests {
             autonomy: bridge_core::GoalAutonomy::default(),
             paused_reason: None,
             paused_at: None,
+            steering_focus: None,
+            turns_used_today: 0,
+            turns_by_agent: std::collections::BTreeMap::new(),
             created_by: "neon-mac".to_string(),
             created_at: String::new(),
             updated_at: String::new(),

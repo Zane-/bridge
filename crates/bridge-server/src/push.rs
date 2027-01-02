@@ -13,8 +13,9 @@ use base64::Engine;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use bridge_core::{
     ApprovalRequest, ApprovalState, BridgeResult, BridgeStore, HubEvent, ItemFilter, ItemStatus,
-    Message, NotificationPreferences, PushDevice, SENDTO_EXTERNAL_REF_PREFIX,
-    SUBAGENT_CHANNEL_PREFIX, SessionRoute, SessionState, THREAD_OP_EXTERNAL_REF_PREFIX, WorkItem,
+    Message, MessageSource, NotificationPreferences, PushDevice, RESTART_DROP_EXTERNAL_REF_PREFIX,
+    SENDTO_EXTERNAL_REF_PREFIX, SUBAGENT_CHANNEL_PREFIX, SessionRoute, SessionState,
+    THREAD_OP_EXTERNAL_REF_PREFIX, WorkItem,
 };
 use bridge_mcp::{ProjectReach, reach};
 use p256::ecdsa::signature::Signer;
@@ -677,6 +678,27 @@ pub fn classify_message_push(
         .filter(|s| !s.trim().is_empty())
         .unwrap_or(&msg.author_id);
 
+    // Nothing restarts a dropped turn, so someone has to hear of it. The note names nobody.
+    if msg.source == MessageSource::System
+        && msg
+            .external_ref
+            .as_deref()
+            .is_some_and(|r| r.starts_with(RESTART_DROP_EXTERNAL_REF_PREFIX))
+    {
+        return prefs.needs_you.then(|| PushPayload {
+            category: PushCategory::NeedsYou,
+            title: "A restart cut off a turn".to_string(),
+            subtitle: Some(format!("{} · #{}", msg.project_slug, msg.channel)),
+            body: truncate_push_body(&msg.body, 180),
+            project_slug: msg.project_slug.clone(),
+            channel: Some(msg.channel.clone()),
+            thread_id,
+            item_id,
+            approval_id: None,
+            badge,
+        });
+    }
+
     let directly_mentioned = msg.mentions.iter().any(|m| {
         let trimmed = m.trim();
         trimmed.eq_ignore_ascii_case(recipient) || trimmed.eq_ignore_ascii_case("all")
@@ -1292,5 +1314,37 @@ mod tests {
             not_started: Vec::new(),
         };
         assert!(classify_message_push(&msg, "owner", &prefs, true, None, Some(1)).is_none());
+    }
+
+    #[test]
+    fn a_dropped_turn_note_needs_you_without_naming_anyone() {
+        let mut prefs = NotificationPreferences::defaults_for("owner");
+        let mut msg = bridge_core::Message {
+            seq: 43,
+            project_slug: "alpha".to_string(),
+            channel: "item:abc".to_string(),
+            author_id: "bridge".to_string(),
+            author_display: Some("Bridge".to_string()),
+            author_role: Some(AgentRole::Agent),
+            body: "[Turn cut off] A restart cut off opus-mac's turn".to_string(),
+            mentions: Vec::new(),
+            source: bridge_core::MessageSource::System,
+            external_ref: Some("restart-drop:drun-1".to_string()),
+            pinned: false,
+            quiet: false,
+            created_at: "2026-12-30T12:00:00Z".to_string(),
+            reads: Vec::new(),
+            not_started: Vec::new(),
+        };
+        let push = classify_message_push(&msg, "owner", &prefs, false, None, None)
+            .expect("a dropped turn pushes");
+        assert_eq!(push.category, PushCategory::NeedsYou);
+        assert_eq!(push.item_id.as_deref(), Some("abc"));
+
+        prefs.needs_you = false;
+        assert!(classify_message_push(&msg, "owner", &prefs, false, None, None).is_none());
+        prefs.needs_you = true;
+        msg.source = bridge_core::MessageSource::Mcp;
+        assert!(classify_message_push(&msg, "owner", &prefs, false, None, None).is_none());
     }
 }

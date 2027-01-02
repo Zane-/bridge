@@ -5043,18 +5043,19 @@ async fn goal_auto_drive_stops_cleanly_at_daily_turn_budget_and_rejects_invalid_
         run_queue_pass(server.store.as_ref(), Some(&cfg), now).await?,
         2
     );
-    assert_eq!(
-        server
-            .store
-            .get_item(&ms_tasks[2].id)
-            .await?
-            .unwrap()
-            .status,
-        ItemStatus::Ready
-    );
+    // Tasks created in the same millisecond are picked by random id, so read which two went out.
+    let mut handed = Vec::new();
+    let mut waiting = Vec::new();
+    for task in &ms_tasks {
+        match server.store.get_item(&task.id).await?.unwrap().status {
+            ItemStatus::Ready => waiting.push(task),
+            _ => handed.push(task),
+        }
+    }
+    assert_eq!((handed.len(), waiting.len()), (2, 1));
 
-    // Record 2 completed dispatch runs on the first two milestone tasks and settle their handouts.
-    for task in &ms_tasks[0..2] {
+    // Record a completed dispatch run on each handed-out task and settle its handout.
+    for task in handed {
         seed_branch_route(
             &server,
             "alpha",
@@ -5087,12 +5088,7 @@ async fn goal_auto_drive_stops_cleanly_at_daily_turn_budget_and_rejects_invalid_
         0
     );
     assert_eq!(
-        server
-            .store
-            .get_item(&ms_tasks[2].id)
-            .await?
-            .unwrap()
-            .status,
+        server.store.get_item(&waiting[0].id).await?.unwrap().status,
         ItemStatus::Ready
     );
     Ok(())

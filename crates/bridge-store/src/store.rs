@@ -2032,9 +2032,10 @@ impl BridgeStore for SqliteStore {
     }
 
     async fn claim_dispatch(&self, input: ClaimDispatch) -> BridgeResult<ClaimDispatchOutcome> {
-        let (outcome, synced_subagent, cleared) = self
+        let (claim, cleared) = self
             .with_conn(move |conn| {
-                let (outcome, synced_subagent) = dispatch::claim_dispatch(conn, &input)?;
+                let claim = dispatch::claim_dispatch(conn, &input)?;
+                let outcome = &claim.outcome;
                 let has_run =
                     outcome.claimed || outcome.reason.as_deref() == Some("already_claimed");
                 let cleared = if has_run {
@@ -2046,9 +2047,22 @@ impl BridgeStore for SqliteStore {
                 } else {
                     Vec::new()
                 };
-                Ok((outcome, synced_subagent, cleared))
+                Ok((claim, cleared))
             })
             .await?;
+        let dispatch::ClaimResult {
+            outcome,
+            synced_subagent,
+            notice,
+        } = claim;
+        // The refusal stands whether or not the note can be posted, as in a locked thread.
+        if let Some(notice) = notice
+            && let Err(err) = self
+                .post_and_emit(notice, Serving::Run(None), Mentions::Named)
+                .await
+        {
+            warn!(error = %err, "failed to say that a cut-off turn will not run again");
+        }
         for msg in cleared {
             self.emit(HubEvent::MessageUpdated(msg));
         }

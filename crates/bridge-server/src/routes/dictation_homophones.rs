@@ -17,9 +17,9 @@ const MAINE_GIT_VERBS: &str = "ahead backport based behind branch branched check
     push pushed pushing rebase rebased rebasing reset ship split switch switched sync synced \
     target targeting";
 
-const MAINE_GEO_GUARDS: &str = "augusta bangor born coastal driving england flying holiday live \
-    living moved northern portland southern state travel traveling trip vacation visit visiting \
-    weather";
+const MAINE_GEO_GUARDS: &str = "augusta avenue bangor born coast coastal coon driving england \
+    flying harbor holiday live living lobster moved northern portland road shore southern state \
+    street travel traveling trip vacation visit visiting weather";
 
 const GIT_SENTENCE_CUES: &str = "branch branches checkout cherry-pick ci commit commits conflict \
     conflicts diff git merge merged origin pr pull push rebase repo sha upstream worktree";
@@ -38,14 +38,15 @@ const CACHE_LEFT_CUES: &str = "browser build bust bypass cargo cdn clear client 
 const CASH_FINANCIAL_GUARDS: &str = "atm back balance bank deposit dollar dollars flow hard money \
     only paid pay paying payment payments petty prize refund register tip tips withdraw";
 
-pub(crate) const SQL_CUES: &str = "ansi backup clause column columns constraint constraints \
-    database databases db delete dialect driver dump engine fts fts5 index indexes indices \
-    injection insert join joins migration migrations mysql orm parameterized postgres postgresql \
-    prepared queries query row rows schema schemas select sqlite statement statements store \
-    syntax table tables transaction transactions trigger triggers wal where";
+pub(crate) const SQL_CUES: &str = "ansi backup clause client cluster column columns connection \
+    constraint constraints database databases db delete dialect driver dump engine fts fts5 \
+    index indexes indices injection insert instance join joins migration migrations mysql orm \
+    parameterized postgres postgresql prepared queries query replica row rows schema schemas \
+    select server sqlite statement statements store syntax table tables transaction transactions \
+    trigger triggers wal where";
 
-const SEQUEL_MEDIA_GUARDS: &str = "actor book cinema director episode film franchise game movie \
-    novel prequel season series theater theatre trailer trilogy watch watching";
+pub(crate) const SEQUEL_MEDIA_GUARDS: &str = "actor book cinema director episode film franchise \
+    game movie novel prequel season series theater theatre trailer trilogy watch watching";
 
 const SYNC_LEFT_CUES: &str = "auto background bidirectional branch branches calendar clock cloud \
     config discord force frame full git github incremental live manual one-way periodic realtime \
@@ -93,7 +94,9 @@ pub(crate) fn normalize_contextual_homophones(text: &str, ctx: &PolishContext) -
             continue;
         }
         let rep = match tok.lower.as_str() {
-            "maine" if should_rewrite_maine(&tokens, i, ctx) => Some("main".to_string()),
+            "maine" if should_rewrite_maine(&tokens, i, ctx) => {
+                Some(match_case(tok.core, "main", tok.sentence_start))
+            }
             "cash" | "cashed" | "cashing" | "cashes" if should_rewrite_cash(&tokens, i) => {
                 let target = match tok.lower.as_str() {
                     "cashed" => "cached",
@@ -190,6 +193,25 @@ fn should_rewrite_cash(tokens: &[TokenSpan<'_>], idx: usize) -> bool {
         || window_has(tokens, idx, 4, CACHE_RIGHT_CUES)
 }
 
+/// Checks whether the active sentence tail of `draft_prefix` (last 8 words after sentence end)
+/// contains any word from `cues`.
+#[must_use]
+pub(crate) fn draft_prefix_tail_has(ctx: &PolishContext, cues: &str) -> bool {
+    let Some(prefix) = ctx.draft_prefix.as_deref() else {
+        return false;
+    };
+    let active_clause = prefix
+        .rsplit(['.', '!', '?', '\n'])
+        .next()
+        .unwrap_or(prefix);
+    active_clause.split_whitespace().rev().take(8).any(|raw| {
+        let word = raw
+            .trim_matches(|c: char| !c.is_ascii_alphanumeric() && c != '-' && c != '_')
+            .to_ascii_lowercase();
+        !word.is_empty() && has_word(cues, &word)
+    })
+}
+
 fn should_rewrite_sequel(tokens: &[TokenSpan<'_>], idx: usize, ctx: &PolishContext) -> bool {
     if window_has(tokens, idx, 4, SEQUEL_MEDIA_GUARDS) {
         return false;
@@ -208,10 +230,7 @@ fn should_rewrite_sequel(tokens: &[TokenSpan<'_>], idx: usize, ctx: &PolishConte
             .iter()
             .enumerate()
             .any(|(j, t)| j != idx && has_word(SQL_CUES, &t.lower))
-        || ctx.candidates.iter().any(|c| {
-            let trimmed = c.trim();
-            trimmed.eq_ignore_ascii_case("sql") || trimmed.eq_ignore_ascii_case("sqlite")
-        })
+        || draft_prefix_tail_has(ctx, SQL_CUES)
 }
 
 fn should_rewrite_sink(tokens: &[TokenSpan<'_>], idx: usize) -> bool {
@@ -246,4 +265,95 @@ fn should_rewrite_deck(tokens: &[TokenSpan<'_>], idx: usize, ctx: &PolishContext
                 .iter()
                 .enumerate()
                 .any(|(j, t)| j != idx && has_word(DAG_CUES, &t.lower)))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::super::dictation::PolishMessageContext;
+    use super::super::dictation_local::polish_locally;
+    use super::*;
+
+    #[test]
+    fn default_candidates_do_not_corrupt_plain_sequel_phrases() {
+        let default_ctx = PolishContext {
+            candidates: vec!["SQL".into(), "SQLite".into(), "main".into(), "DAG".into()],
+            ..Default::default()
+        };
+        assert_eq!(
+            polish_locally("did you like the sequel?", &default_ctx),
+            "did you like the sequel?"
+        );
+        assert_eq!(
+            polish_locally("there is no sequel", &default_ctx),
+            "there is no sequel"
+        );
+        assert_eq!(
+            polish_locally("my sequel comes out next week", &default_ctx),
+            "my sequel comes out next week"
+        );
+        assert_eq!(
+            polish_locally("check the sequel query", &default_ctx),
+            "check the SQL query"
+        );
+        assert_eq!(
+            polish_locally("we use a no sequel database", &default_ctx),
+            "we use a NoSQL database"
+        );
+        assert_eq!(
+            polish_locally("connect to the my sequel server", &default_ctx),
+            "connect to the MySQL server"
+        );
+        let prefix_ctx = PolishContext {
+            draft_prefix: Some("run the database ".into()),
+            ..default_ctx
+        };
+        assert_eq!(polish_locally("sequel", &prefix_ctx), "SQL");
+    }
+
+    #[test]
+    fn shout_case_messages_do_not_corrupt_prose_but_tech_acronyms_restore() {
+        let ctx = PolishContext {
+            recent_messages: vec![PolishMessageContext {
+                sender: Some("ops".into()),
+                body: "THIS IS NOT READY and BLOCKED — check JSON, FTS5, and MAX_RAW_TEXT_BYTES"
+                    .into(),
+            }],
+            open_items: vec!["URGENT fix WAL replay".into()],
+            ..Default::default()
+        };
+        assert_eq!(
+            polish_locally("it is not ready and still blocked and urgent", &ctx),
+            "it is not ready and still blocked and urgent"
+        );
+        assert_eq!(
+            polish_locally("parse json with fts5, wal, and max_raw_text_bytes", &ctx),
+            "parse JSON with FTS5, WAL, and MAX_RAW_TEXT_BYTES"
+        );
+    }
+
+    #[test]
+    fn maine_sentence_start_casing_and_street_landmark_guards() {
+        let ctx = PolishContext {
+            candidates: vec!["main".into()],
+            ..Default::default()
+        };
+        assert_eq!(
+            polish_locally("Maine branch is green", &ctx),
+            "Main branch is green"
+        );
+        assert_eq!(
+            polish_locally("CI passed. Maine branch is green.", &ctx),
+            "CI passed. Main branch is green."
+        );
+        for geo in [
+            "walking on Maine Street",
+            "driving down Maine Avenue",
+            "eating Maine lobster by the harbor",
+            "my Maine coon cat",
+            "sailing along the Maine coast",
+            "sunset on the Maine shore",
+        ] {
+            assert_eq!(polish_locally(geo, &ctx), geo);
+        }
+    }
 }

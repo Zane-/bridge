@@ -11,10 +11,18 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use super::dictation::PolishAgentHint;
 use super::dictation_context::PolishContext;
-use super::dictation_homophones::{SQL_CUES, normalize_contextual_homophones};
+use super::dictation_homophones::{
+    SEQUEL_MEDIA_GUARDS, SQL_CUES, draft_prefix_tail_has, normalize_contextual_homophones,
+};
 
 const MENTION_STOPWORDS: &str = "all and app bot dev for from here home mac main new now one ops \
     our out pro run test that the this web with work you";
+
+/// Curated pure-alphabetic technical acronyms safe to restore from context without shout-casing
+/// arbitrary uppercase prose words like `NOT`, `READY`, or `BLOCKED`.
+const SAFE_TECH_ACRONYMS: &str = "api apns ast aws cdn cli cpu css csv dag dns dom eof fts gcp \
+    gpu grpc html http https ide ios json jwt lan lfu llm lru mcp mlx npm oauth orm rbac rms rpc \
+    sdk sha sql sse ssh ssl tcp tls ttl udp uri url utc uuid vpc wal wasm wsl xml yaml";
 
 /// Byte-spanning whitespace-delimited token with stripped wrapper punctuation.
 #[derive(Debug, Clone)]
@@ -294,11 +302,11 @@ fn match_prefixed_at_alias(
 fn normalize_compounds(text: &str, ctx: &PolishContext) -> String {
     let tokens = tokenize(text);
     let mut edits: Vec<(usize, usize, String)> = Vec::new();
-    let has_sql_context = tokens.iter().any(|t| has_word(SQL_CUES, &t.lower))
-        || ctx
-            .candidates
-            .iter()
-            .any(|c| has_word(SQL_CUES, &c.trim().to_ascii_lowercase()));
+    let has_sql_context = !tokens
+        .iter()
+        .any(|t| has_word(SEQUEL_MEDIA_GUARDS, &t.lower))
+        && (tokens.iter().any(|t| has_word(SQL_CUES, &t.lower))
+            || draft_prefix_tail_has(ctx, SQL_CUES));
     let mut i = 0;
 
     while i + 1 < tokens.len() {
@@ -411,13 +419,18 @@ fn is_restorable_symbol(token: &str) -> bool {
     {
         return true;
     }
-    has_upper
+    if has_upper
         && !has_lower
         && token
             .bytes()
             .all(|b| b.is_ascii_uppercase() || b.is_ascii_digit() || b == b'_')
         && token.bytes().any(|b| b.is_ascii_uppercase())
-        && (token.contains('_') || token.len() <= 8)
+    {
+        return token.contains('_')
+            || (token.len() <= 8 && token.bytes().any(|b| b.is_ascii_digit()))
+            || has_word(SAFE_TECH_ACRONYMS, &token.to_ascii_lowercase());
+    }
+    false
 }
 
 fn has_known_file_extension(token: &str) -> bool {

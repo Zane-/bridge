@@ -7,7 +7,7 @@ use serde::{Deserialize, Serialize};
 
 use super::enums::{
     AgentRole, ApprovalKind, ApprovalState, DispatchRunState, FindingSeverity, ItemKind,
-    ItemStatus, MessageSource, PermissionProfile, Priority, ReviewVerdict, SessionState,
+    ItemStatus, MessageSource, PermissionProfile, PrState, Priority, ReviewVerdict, SessionState,
 };
 use super::findings::FindingUpdate;
 use crate::auth::redact_webhook_url;
@@ -739,6 +739,10 @@ pub struct WorkItem {
     /// Associated GitHub pull request URL, if any.
     #[serde(default)]
     pub pr_url: Option<String>,
+    /// Lifecycle state of the attached GitHub PR (`open`, `merged`, or `closed`), tracked
+    /// independently of [`Self::status`] so open tasks with merged/closed PRs reconcile cleanly.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pr_state: Option<PrState>,
     /// Associated git branch name, if any.
     #[serde(default)]
     pub branch: Option<String>,

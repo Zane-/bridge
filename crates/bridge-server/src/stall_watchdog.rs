@@ -619,7 +619,11 @@ async fn check_pr_stalls(
     now: Timestamp,
     out: &mut Vec<StalledItem>,
 ) -> BridgeResult<()> {
-    if item.external_readonly || item.is_draft || item.is_fork {
+    if item.external_readonly
+        || item.is_draft
+        || item.is_fork
+        || item.pr_state.is_some_and(bridge_core::PrState::is_terminal)
+    {
         return Ok(());
     }
     let Some(pr_number) = item.pr_number.filter(|&n| n > 0) else {
@@ -1730,6 +1734,7 @@ mod tests {
             claim_scope: None,
             pr_number: None,
             pr_url: None,
+            pr_state: None,
             branch: None,
             head_sha: None,
             checks_status: None,

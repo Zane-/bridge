@@ -4,6 +4,7 @@ import {
   parseBridgeRefToken,
   parseBridgeUrl,
 } from '@/lib/bridge-links';
+import { isTerminalPr } from '@/lib/pr-lifecycle';
 import {
   extractFirstBlockPreview,
   hasRichEmbedHint,
@@ -853,7 +854,11 @@ export function parseFoldedPreviewBlocks(raw: string): {
   return result;
 }
 
-/** Whether to flag `item`'s PR as conflicting. Finished work has nothing left to resolve. */
-export function hasOpenConflicts(item: Pick<WorkItem, 'status' | 'has_conflicts'>): boolean {
-  return item.has_conflicts === true && item.status !== 'merged' && item.status !== 'closed';
+export { isTerminalPr };
+
+/** Whether to flag `item`'s PR as conflicting. Finished work or merged/closed PRs have nothing left to resolve. */
+export function hasOpenConflicts(
+  item: Pick<WorkItem, 'status' | 'pr_state' | 'has_conflicts'>,
+): boolean {
+  return item.has_conflicts === true && !isTerminalPr(item);
 }

@@ -2,6 +2,8 @@ export type AgentRole = 'admin' | 'agent' | 'read_only';
 
 export type ItemKind = 'task' | 'pr' | 'bug' | 'design' | 'discussion';
 
+export type PrState = 'open' | 'merged' | 'closed';
+
 export type ItemStatus =
   | 'backlog'
   | 'ready'
@@ -214,6 +216,8 @@ export interface WorkItem {
   lease_note?: string | null;
   pr_number?: number | null;
   pr_url?: string | null;
+  /** Server-derived GitHub lifecycle state of the linked PR (`open`, `merged`, `closed`). */
+  pr_state?: PrState | null;
   branch?: string | null;
   head_sha?: string | null;
   checks_status?: string | null;

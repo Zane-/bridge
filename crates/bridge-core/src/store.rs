@@ -13,10 +13,10 @@ use crate::types::{
     ApprovalKind, ApprovalOptionInput, ApprovalRequest, ApprovalState, AttachmentMeta,
     ChatSearchHit, ClaimDispatchOutcome, DispatchControl, DispatchRun, DispatchRunState,
     FindingState, ForumThread, HubEvent, ItemKind, ItemStatus, Message, MessageSource, Milestone,
-    MilestoneStatus, NotificationPreferences, PermissionProfile, Priority, Project, ProjectChannel,
-    ProjectDispatchSettings, PushDevice, ReleaseSeen, ResourceLock, ReviewFinding, ReviewRecord,
-    ReviewVerdict, SearchScope, SessionRoute, SessionState, StoredAttachment, ThreadFollow,
-    ThreadWakeMode, TokenRecord, TypingIndicator, WorkItem,
+    MilestoneStatus, NotificationPreferences, PermissionProfile, PrState, Priority, Project,
+    ProjectChannel, ProjectDispatchSettings, PushDevice, ReleaseSeen, ResourceLock, ReviewFinding,
+    ReviewRecord, ReviewVerdict, SearchScope, SessionRoute, SessionState, StoredAttachment,
+    ThreadFollow, ThreadWakeMode, TokenRecord, TypingIndicator, WorkItem,
 };
 use crate::work_queue::{
     CloseHandout, HandOutTask, WorkQueueAgentOptIn, WorkQueueHandout, WorkQueueShift,
@@ -333,6 +333,10 @@ pub struct UpdateItem {
     /// Updated PR URL.
     #[serde(default)]
     pub pr_url: Option<String>,
+    /// Server-derived lifecycle state of the attached GitHub PR (`open`, `merged`, or `closed`);
+    /// set by GitHub sync and never deserialized from external API payloads.
+    #[serde(skip)]
+    pub pr_state: Option<PrState>,
     /// Updated git branch.
     #[serde(default)]
     pub branch: Option<String>,

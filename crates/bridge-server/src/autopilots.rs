@@ -125,6 +125,7 @@ async fn on_item_updated(state: &AppState, item: WorkItem) {
     if item.kind != ItemKind::Pr
         || item.is_draft
         || matches!(item.status, ItemStatus::Merged | ItemStatus::Closed)
+        || item.pr_state.is_some_and(bridge_core::PrState::is_terminal)
     {
         return;
     }
@@ -263,14 +264,16 @@ async fn on_review_changes_requested(state: &AppState, review: ReviewRecord) {
     let Ok(Some(item)) = state.store.get_item(&review.item_id).await else {
         return;
     };
-    // Nothing is left to push once the work is merged or closed.
-    if matches!(item.status, ItemStatus::Merged | ItemStatus::Closed) {
+    // Nothing is left to push once the work or its PR is merged or closed.
+    if matches!(item.status, ItemStatus::Merged | ItemStatus::Closed)
+        || item.pr_state.is_some_and(bridge_core::PrState::is_terminal)
+    {
         return;
     }
     // Also skip when the item's attached PR already merged and the task is only kept open
     // for remaining unchecked acceptance criteria (`ac-open-on-merge:<id>:pr:<num>`).
     if let Some(pr_number) = item.pr_number.filter(|&n| n > 0)
-        && pr_already_merged_open_for_acs(state.store.as_ref(), &item.id, pr_number).await
+        && pr_already_merged_open_for_acs(state.store.as_ref(), &item, pr_number).await
     {
         return;
     }
@@ -787,6 +790,7 @@ async fn find_open_pr_for_sha(state: &AppState, project_slug: &str, sha: &str) -
         .unwrap_or_default();
     items.into_iter().find(|it| {
         !matches!(it.status, ItemStatus::Merged | ItemStatus::Closed)
+            && !it.pr_state.is_some_and(bridge_core::PrState::is_terminal)
             && it
                 .head_sha
                 .as_deref()
@@ -808,6 +812,7 @@ async fn find_latest_open_pr(state: &AppState, project_slug: &str) -> Option<Wor
     items.into_iter().find(|it| {
         !it.is_draft
             && !matches!(it.status, ItemStatus::Merged | ItemStatus::Closed)
+            && !it.pr_state.is_some_and(bridge_core::PrState::is_terminal)
             && it
                 .head_sha
                 .as_deref()

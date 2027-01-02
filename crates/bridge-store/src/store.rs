@@ -3063,10 +3063,10 @@ impl BridgeStore for SqliteStore {
 
     async fn create_goal(&self, input: bridge_core::CreateGoal) -> BridgeResult<bridge_core::Goal> {
         let input = mask_agent_text(input);
-        let (goal, created_thread) = self
+        let (goal, touched_threads) = self
             .with_conn(move |conn| goals::create_goal(conn, &input))
             .await?;
-        if let Some(thread) = created_thread {
+        for thread in touched_threads {
             self.emit(HubEvent::ThreadUpdated(thread));
         }
         self.emit(HubEvent::GoalUpdated {

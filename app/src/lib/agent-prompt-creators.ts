@@ -400,8 +400,8 @@ export function buildGoalCraftPrompt({
     'How we\u2019ll craft this:',
     `1. Inspect existing goals with \`${GOAL_MCP_TOOLS.list}\` (\`project_slug: "${slug}"\`) so we don\u2019t duplicate or conflict with an active objective.`,
     shapeStep,
-    `3. **Wait until we agree before creating the goal** (unless I ask you to create it right away). Once I confirm, call \`${GOAL_MCP_TOOLS.upsert}\` with \`project_slug: "${slug}"\`, \`status: "draft"\`, and \`thread_id\` set to this thread\u2019s ID (from the \`thread:<id>\` channel) so the goal binds directly to this conversation without creating a second thread.`,
-    '4. Reply with a short summary of the created draft goal so I can review and activate it from the Goals tab.',
+    `3. **Wait until we agree before creating the goal** (unless I ask you to create it right away). Once I confirm, call \`${GOAL_MCP_TOOLS.upsert}\` with \`project_slug: "${slug}"\`, \`status: "draft"\`, and \`thread_id\` set to this draft session\u2019s ID (from the \`thread:<id>\` channel) \u2014 Bridge will automatically archive this draft session and create a dedicated visible tracking thread for the goal (returned as \`thread_id\`).`,
+    '4. Reply with a short summary of the created draft goal and link its new tracking thread (`bridge://thread/<thread_id>`) so I can follow updates, discuss progress, and activate it from the Goals tab.',
   );
 
   return lines.join('\n');

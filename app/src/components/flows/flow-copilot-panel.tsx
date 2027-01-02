@@ -78,31 +78,6 @@ export interface FlowCopilotPanelProps {
 
 const DRAWER_HEADER_HEIGHT = 64;
 
-const STARTER_PROMPTS = [
-  {
-    label: 'PR Security & Review Guard',
-    prompt:
-      'When a PR touches crates/ or app/src/, run hub verification suites, run cross-model diff review, and gate high-severity findings behind human approval.',
-  },
-  {
-    label: 'CI Failure Self-Healer (+ Custom Block)',
-    prompt:
-      'When GitHub CI checks fail, triage the failing logs, synthesize a custom flaky-test detector block if needed, and open a fix proposal for review.',
-  },
-  {
-    label: 'Weekday Release Digest',
-    prompt:
-      'Every weekday at 9am, gather merged PRs from the last 24 hours, summarize changes, and post a clean release digest to #general.',
-  },
-];
-
-const REFINEMENT_CHIPS = [
-  { label: '+ Human approval gate', prompt: 'Add a human approval gate before posting external changes.' },
-  { label: 'Filter paths: crates/', prompt: 'Restrict the trigger to only fire when files in crates/ change.' },
-  { label: '+ Run verify suite', prompt: 'Add a deterministic tests.run_suite step before agent review.' },
-  { label: '+ Notify #reviews', prompt: 'Post a concise summary to #reviews when the flow finishes.' },
-];
-
 const WEB_HANDLE_STYLE: ViewStyle | undefined =
   Platform.OS === 'web'
     ? ({
@@ -379,7 +354,7 @@ export function FlowCopilotPanel({
     }
   }, [animateDrawerTo, defaultOpenDetent, inline, visible]);
 
-  // Handle imperative snap requests from parent (e.g. tapping Co-pilot / Draft buttons).
+  // Handle imperative snap requests from parent (e.g. tapping Copilot / Draft buttons).
   const lastSnapNonceRef = useRef<number | null>(null);
   useEffect(() => {
     if (inline || !snapRequest) return;
@@ -752,7 +727,7 @@ export function FlowCopilotPanel({
         }
         setPromptInput('');
       } catch (err) {
-        setErrorMsg(err instanceof Error ? err.message : 'Failed to send prompt to Flow Co-pilot.');
+        setErrorMsg(err instanceof Error ? err.message : 'Failed to send prompt to Flow Copilot.');
       } finally {
         setSubmitting(false);
       }
@@ -883,7 +858,7 @@ export function FlowCopilotPanel({
               <View style={{ flexDirection: 'row', alignItems: 'center', gap: 6 }}>
                 <Icon name="sparkles" size={16} color={colors.accent} />
                 <Text style={[typography.headline, { color: colors.text, fontSize: 15 }]}>
-                  Conversational Flow Co-pilot
+                  Conversational Flow Copilot
                 </Text>
               </View>
               <Text style={[typography.caption, { color: colors.textSecondary, lineHeight: 18 }]}>
@@ -927,48 +902,6 @@ export function FlowCopilotPanel({
                 Authoring Agent ({projectSlug})
               </Text>
               {renderAgentSelector()}
-            </View>
-
-            {/* Starter Prompts */}
-            <View style={{ gap: spacing.xs + 2 }}>
-              <Text style={[typography.sectionTitle, { color: colors.textMuted, fontSize: 11 }]}>
-                One-Tap Starters
-              </Text>
-              <View style={{ gap: spacing.xs + 2 }}>
-                {STARTER_PROMPTS.map((starter) => (
-                  <Pressable
-                    key={starter.label}
-                    accessibilityRole="button"
-                    disabled={isBusy}
-                    onPress={() => {
-                      selectionHaptic();
-                      void handleSubmit(starter.prompt);
-                    }}
-                    style={({ pressed }) => ({
-                      padding: spacing.sm + 4,
-                      borderRadius: radius.md,
-                      borderWidth: 1,
-                      borderColor: colors.border,
-                      backgroundColor: pressed ? colors.surfaceRaised : colors.canvas,
-                      gap: 3,
-                      opacity: isBusy ? 0.6 : 1,
-                    })}
-                  >
-                    <View style={{ flexDirection: 'row', alignItems: 'center', gap: 6 }}>
-                      <Icon name="sparkles" size={12} color={colors.accent} />
-                      <Text style={[typography.caption, { color: colors.text, fontWeight: '700' }]}>
-                        {starter.label}
-                      </Text>
-                    </View>
-                    <Text
-                      numberOfLines={2}
-                      style={[typography.caption, { color: colors.textMuted, lineHeight: 16 }]}
-                    >
-                      {starter.prompt}
-                    </Text>
-                  </Pressable>
-                ))}
-              </View>
             </View>
 
             {/* Natural-Language Draft Composer */}
@@ -1340,7 +1273,7 @@ export function FlowCopilotPanel({
           ) : null}
         </ScrollView>
 
-        {/* Refinement Chips + Follow-up Composer */}
+        {/* Follow-up Composer */}
         <View
           style={{
             borderTopWidth: 1,
@@ -1350,37 +1283,6 @@ export function FlowCopilotPanel({
             gap: spacing.xs + 2,
           }}
         >
-          <ScrollView
-            horizontal
-            showsHorizontalScrollIndicator={false}
-            contentContainerStyle={{ gap: 6 }}
-          >
-            {REFINEMENT_CHIPS.map((chip) => (
-              <Pressable
-                key={chip.label}
-                accessibilityRole="button"
-                disabled={isBusy}
-                onPress={() => {
-                  selectionHaptic();
-                  void handleSubmit(chip.prompt);
-                }}
-                style={({ pressed }) => ({
-                  paddingHorizontal: spacing.sm + 2,
-                  paddingVertical: 5,
-                  borderRadius: radius.full,
-                  borderWidth: 1,
-                  borderColor: colors.border,
-                  backgroundColor: pressed ? colors.surfaceRaised : colors.canvas,
-                  opacity: isBusy ? 0.5 : 1,
-                })}
-              >
-                <Text style={[typography.caption, { color: colors.textSecondary, fontSize: 11 }]}>
-                  {chip.label}
-                </Text>
-              </Pressable>
-            ))}
-          </ScrollView>
-
           {errorMsg ? (
             <Text style={[typography.caption, { color: colors.danger, fontSize: 11.5 }]}>
               {errorMsg}
@@ -1466,7 +1368,7 @@ export function FlowCopilotPanel({
     <View
       ref={drawerHandleRef}
       testID="copilot-drawer-handle"
-      accessibilityLabel="Drag to resize Flow Co-pilot drawer"
+      accessibilityLabel="Drag to resize Flow Copilot drawer"
       style={[
         {
           height: DRAWER_HEADER_HEIGHT,
@@ -1506,8 +1408,8 @@ export function FlowCopilotPanel({
           accessibilityRole="button"
           accessibilityLabel={
             isCollapsed
-              ? 'Expand Flow Co-pilot drawer'
-              : 'Flow Co-pilot drawer header'
+              ? 'Expand Flow Copilot drawer'
+              : 'Flow Copilot drawer header'
           }
           onPress={() => {
             if (webDragRef.current.moved) {
@@ -1551,7 +1453,7 @@ export function FlowCopilotPanel({
                   { color: colors.text, fontSize: 14.5, flexShrink: 1 },
                 ]}
               >
-                Flow Co-pilot
+                Flow Copilot
               </Text>
               {draft ? (
                 <Badge label={`rev ${draft.revision}`} tone="accent" mono />
@@ -1575,7 +1477,7 @@ export function FlowCopilotPanel({
           testID={isCollapsed ? 'copilot-drawer-expand-btn' : 'copilot-drawer-minimize-btn'}
           accessibilityRole="button"
           accessibilityLabel={
-            isCollapsed ? 'Expand Flow Co-pilot' : 'Minimize Flow Co-pilot'
+            isCollapsed ? 'Expand Flow Copilot' : 'Minimize Flow Copilot'
           }
           hitSlop={8}
           onPress={(e) => {
@@ -1634,7 +1536,7 @@ export function FlowCopilotPanel({
       {isExpanded ? (
         <Pressable
           accessibilityRole="button"
-          accessibilityLabel="Resize Flow Co-pilot to half height"
+          accessibilityLabel="Resize Flow Copilot to half height"
           onPress={() => animateDrawerTo('half', undefined, { haptic: true })}
           style={[
             StyleSheet.absoluteFill,
@@ -1653,14 +1555,9 @@ export function FlowCopilotPanel({
           {
             width: '100%',
             backgroundColor: colors.surface,
-            borderTopLeftRadius: 18,
-            borderTopRightRadius: 18,
+            borderTopLeftRadius: 20,
+            borderTopRightRadius: 20,
             borderCurve: 'continuous',
-            borderTopWidth: 1,
-            borderLeftWidth: 1,
-            borderRightWidth: 1,
-            borderColor: isCollapsed ? colors.accentBorder : colors.border,
-            overflow: 'hidden',
             shadowColor: '#000000',
             shadowOffset: { width: 0, height: -4 },
             shadowOpacity: 0.24,
@@ -1670,19 +1567,36 @@ export function FlowCopilotPanel({
           drawerAnimStyle,
         ]}
       >
-        {Platform.OS === 'web' ? (
-          drawerHeader
-        ) : (
-          <GestureDetector gesture={nativeHeaderPanGesture}>{drawerHeader}</GestureDetector>
-        )}
-
-        {/* Drawer Content (smoothly fades in on UI thread as user drags upward; 0 opacity behind glass when minimized) */}
-        <Animated.View
-          pointerEvents={isCollapsed ? 'none' : 'auto'}
-          style={[{ flex: 1, minHeight: 0 }, bodyRevealStyle]}
+        {/* Top hairline border only (no left/right side strokes that clip at screen edges) */}
+        <View
+          style={{
+            flex: 1,
+            backgroundColor: colors.surface,
+            borderTopLeftRadius: 20,
+            borderTopRightRadius: 20,
+            borderCurve: 'continuous',
+            borderTopWidth: 1,
+            borderLeftWidth: 0,
+            borderRightWidth: 0,
+            borderBottomWidth: 0,
+            borderTopColor: isCollapsed ? colors.accentBorder : colors.border,
+            overflow: 'hidden',
+          }}
         >
-          {renderPanelBody()}
-        </Animated.View>
+          {Platform.OS === 'web' ? (
+            drawerHeader
+          ) : (
+            <GestureDetector gesture={nativeHeaderPanGesture}>{drawerHeader}</GestureDetector>
+          )}
+
+          {/* Drawer Content (smoothly fades in on UI thread as user drags upward; 0 opacity behind glass when minimized) */}
+          <Animated.View
+            pointerEvents={isCollapsed ? 'none' : 'auto'}
+            style={[{ flex: 1, minHeight: 0 }, bodyRevealStyle]}
+          >
+            {renderPanelBody()}
+          </Animated.View>
+        </View>
       </Animated.View>
     </View>
   );

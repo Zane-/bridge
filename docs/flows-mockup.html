@@ -4151,9 +4151,10 @@
     // Drag and drop
     dragStepIndex: null,
 
-    // Conversational Flow Co-pilot / Draft session
+    // Conversational Flow Copilot / Draft session
     draftSession: null,        // { draftId, flowId, revision, agentId, messages[], isNewDraft, customBlockIds[], openMobile }
     copilotInput: '',
+    flowsSearch: '',
     copilotDrawerHeight: 64,   // 64 (collapsed grabbable bar above navbar) | 310 (half) | 520 (expanded)
 
     // Live / Dry Run Animation State
@@ -4365,7 +4366,7 @@
       : {
           id: 'draft-flow-' + Math.floor(100 + Math.random() * 899),
           name: 'New Draft Flow',
-          description: 'Drafted conversationally with Bridge Flow Co-pilot.',
+          description: 'Drafted conversationally with Bridge Flow Copilot.',
           enabled: true,
           origin: 'draft',
           trigger: { blockId: 'github.pr_event', inputs: { events: 'opened, synchronize', base_branches: 'main', path_globs: '**' } },
@@ -4432,7 +4433,7 @@
       patchNote: `[Canvas Edit r${prev} → r${state.draftSession.revision}]`,
     });
     if (state.viewport === 'mobile' && !state.draftSession.openMobile) {
-      showToast(`Synced to Co-pilot · rev ${state.draftSession.revision}`, 'accent');
+      showToast(`Synced to Copilot · rev ${state.draftSession.revision}`, 'accent');
     }
   }
 
@@ -5185,6 +5186,21 @@
     else if (state.flowsSubTab === 'runs') tabBody = renderRunsHistory();
     else tabBody = renderBlocksLibrary();
 
+    const builtinCount = state.flows.filter((f) => f.source === 'builtin' || f.source === 'legacy_autopilot').length;
+    const userCount = state.flows.filter((f) => f.source === 'user').length;
+    const filterRowHtml = state.flowsSubTab === 'flows' ? `
+      <div style="display:flex;align-items:center;gap:8px;">
+        <div style="flex:1;min-width:0;display:flex;align-items:center;gap:6px;background:var(--canvas);border:1px solid var(--border);border-radius:999px;padding:0 10px;height:36px;">
+          <span style="color:var(--text-muted);display:flex;">${icon('search', 14)}</span>
+          <input class="input-field" id="flows-search-input" type="text" placeholder="Search flows…" value="${esc(state.flowsSearch || '')}" style="border:none;background:transparent;padding:0;height:34px;font-size:13px;" />
+        </div>
+        <select class="input-field" id="flows-filter-select" aria-label="Filter flows" style="width:auto;min-width:118px;height:36px;border-radius:999px;padding:0 10px;font-size:12px;color-scheme:${state.theme === 'light' ? 'light' : 'dark'};">
+          <option value="all" ${state.flowsFilter === 'all' ? 'selected' : ''}>All (${state.flows.length})</option>
+          <option value="user" ${state.flowsFilter === 'user' ? 'selected' : ''}>My Flows (${userCount})</option>
+          <option value="builtin" ${state.flowsFilter === 'builtin' ? 'selected' : ''}>Built-ins (${builtinCount})</option>
+        </select>
+      </div>` : '';
+
     return `<div class="workspace-scroll">
       <div class="page-header">
         <div class="page-title-row">
@@ -5192,7 +5208,6 @@
           <span class="badge success">${activeCount} active</span>
         </div>
         <div style="display:flex;align-items:center;gap:6px;">
-          <button class="btn soft-accent pill sm" data-action="open-copilot-new">${icon('sparkles', 13)} Draft</button>
           <button class="btn primary pill sm" data-action="create-blank-flow">${icon('plus', 13)} New Flow</button>
         </div>
       </div>
@@ -5209,54 +5224,27 @@
           ${icon('layers', 13)} Blocks <span class="tabular" style="opacity:0.75;">(${BLOCK_CATALOG.length})</span>
         </button>
       </div>
+      ${filterRowHtml}
 
       ${tabBody}
     </div>`;
   }
 
   function renderMyFlowsList() {
-    const composeHtml = `
-      <div class="compose-card">
-        <div style="display:flex;align-items:center;justify-content:space-between;gap:6px;">
-          <div style="display:flex;align-items:center;gap:5px;font-size:12.5px;font-weight:700;color:var(--accent);white-space:nowrap;">
-            ${icon('sparkles', 14)} Magic Compose
-          </div>
-          <span class="badge muted" style="font-size:10px;">@claude · Live Canvas</span>
-        </div>
-        <div class="compose-input-row">
-          <input class="input-field" id="home-compose-input" type="text" placeholder="Describe a workflow (e.g. Guard crates/ PRs + Slack digest)..." value="${esc(state.composeInput)}" />
-          <button class="btn primary sm" data-action="submit-home-compose">${icon('sparkles', 12)} Draft</button>
-        </div>
-        <div class="chip-scroll">
-          <button class="starter-chip" data-action="quick-compose-starter" data-prompt="Watch PRs touching crates/, run tests, review with Claude, and gate high findings behind my approval">${icon('plus', 11)} Crates PR Guard</button>
-          <button class="starter-chip" data-action="quick-compose-starter" data-prompt="When GitHub CI fails, detect flaky Playwright traces with a custom block and auto-fix regressions in a draft PR">${icon('plus', 11)} Playwright Flake Healer</button>
-          <button class="starter-chip" data-action="quick-compose-starter" data-prompt="Every weekday at 9am, summarize merged PRs and post a changelog to Slack #releases">${icon('plus', 11)} Slack Release Bot</button>
-        </div>
-      </div>`;
-
-    const builtinCount = state.flows.filter((f) => f.source === 'builtin').length;
-    const userCount = state.flows.length - builtinCount;
+    const q = (state.flowsSearch || '').trim().toLowerCase();
     const filteredFlows = state.flows.filter((f) => {
-      if (state.flowsFilter === 'builtin') return f.source === 'builtin';
-      if (state.flowsFilter === 'user') return f.source !== 'builtin';
+      if (state.flowsFilter === 'builtin' && f.source !== 'builtin' && f.source !== 'legacy_autopilot') return false;
+      if (state.flowsFilter === 'user' && f.source !== 'user') return false;
+      if (q && !(f.name.toLowerCase().includes(q) || f.description.toLowerCase().includes(q) || f.id.toLowerCase().includes(q))) return false;
       return true;
     });
-    const filterBarHtml = `
-      <div class="chip-scroll" role="group" aria-label="Flow source filter">
-        ${[
-          { key: 'all', label: `All (${state.flows.length})` },
-          { key: 'user', label: `My Flows (${userCount})` },
-          { key: 'builtin', label: `Built-ins (${builtinCount})` },
-        ].map((fl) => `<button class="starter-chip" style="${state.flowsFilter === fl.key ? 'background:var(--accent-soft);border-color:var(--accent-border);color:var(--accent);' : ''}" data-action="set-flows-filter" data-value="${fl.key}">${fl.label}</button>`).join('')}
-      </div>`;
 
     const cardsHtml = filteredFlows.map((f) => {
       const trig = getBlock(f.trigger.blockId);
-      const rt = RUNTIME_META[getFlowRuntime(f)];
       const flat = flattenFlowSteps(f);
       const lastRun = state.runs.find((r) => r.flowId === f.id);
       const lastMeta = lastRun ? STATE_META[lastRun.status] : null;
-      const isBuiltin = f.source === 'builtin';
+      const isBuiltin = f.source === 'builtin' || f.source === 'legacy_autopilot';
       const previewNodes = [
         { cat: trig?.category || 'core', ic: CATEGORY_META[trig?.category || 'core']?.icon || 'now', title: trig?.name || f.trigger.blockId },
         ...flat.slice(0, 6).map((x) => {
@@ -5271,7 +5259,6 @@
           <div style="min-width:0;flex:1;">
             <div style="display:flex;align-items:center;gap:6px;flex-wrap:wrap;">
               <h3 class="flow-card-title">${esc(f.name)}</h3>
-              <span class="badge ${rt.tone}">${icon(rt.icon, 11)} ${rt.label}</span>
               ${isBuiltin ? `<span class="badge accent">Built-in</span>` : `<span class="badge muted">My Flow</span>`}
               ${f.origin === 'legacy_autopilot' ? `<span class="badge muted">Ported Autopilot</span>` : ''}
               ${f.toolchain ? `<span class="badge muted mono" style="font-size:10px;">${esc(f.toolchain)}</span>` : ''}
@@ -5326,7 +5313,7 @@
       </article>`;
     }).join('');
 
-    return `${composeHtml}${filterBarHtml}<div class="flows-grid">${cardsHtml}</div>`;
+    return `<div class="flows-grid">${cardsHtml}</div>`;
   }
 
   function renderRunsHistory() {
@@ -5396,7 +5383,7 @@
       { key: 'github', label: 'Git/GitHub' },
       { key: 'dev', label: 'Dev/Tests' },
       { key: 'bridge', label: 'Bridge' },
-      { key: 'agent', label: 'Agentic' },
+      { key: 'agent', label: 'Agents' },
       { key: 'custom', label: 'Custom' },
     ];
     const items = BLOCK_CATALOG.filter((b) => {
@@ -5415,8 +5402,9 @@
         <button class="btn primary sm pill" data-action="open-custom-block-modal">${icon('sparkles', 12)} Create Block with Agent</button>
       </div>
 
-      <div style="display:flex;gap:8px;align-items:center;">
-        <input class="input-field" id="blocks-search-input" type="text" placeholder="Search 48+ triggers &amp; actions (e.g. github.post_review, flaky)..." value="${esc(state.blocksSearch)}" />
+      <div style="display:flex;gap:8px;align-items:center;background:var(--canvas);border:1px solid var(--border);border-radius:999px;padding:0 12px;height:36px;">
+        <span style="color:var(--text-muted);display:flex;">${icon('search', 14)}</span>
+        <input class="input-field" id="blocks-search-input" type="text" placeholder="Search 48+ triggers &amp; actions…" value="${esc(state.blocksSearch)}" style="border:none;background:transparent;padding:0;height:34px;" />
       </div>
 
       <div class="chip-scroll">
@@ -5442,7 +5430,6 @@
             </div>
             <div style="font-size:12px;color:var(--text-secondary);line-height:1.4;">${esc(b.description)}</div>
             <div style="display:flex;gap:5px;flex-wrap:wrap;">
-              <span class="badge ${rt.tone}">${icon(rt.icon, 10)} ${rt.label}</span>
               <span class="badge ${se.tone}">${se.label}</span>
               <span class="badge muted mono" style="font-size:10px;">dry: ${b.dry_run.mode}</span>
             </div>
@@ -5506,25 +5493,25 @@
     // Desktop right dock
     const dockHtml = state.viewport === 'desktop' ? renderDesktopBuilderDock(flow, validation, lr) : '';
 
-    // Mobile persistent resizable Co-pilot bottom drawer (sits cleanly above mobile tab bar, never blocking canvas when collapsed/half)
+    // Mobile persistent resizable Copilot bottom drawer (sits cleanly above mobile tab bar, never blocking canvas when collapsed/half)
     const drawerCollapsed = state.copilotDrawerHeight <= 84;
     const mobCopilotDrawer = state.viewport === 'mobile' ? `
       <div class="copilot-drawer ${drawerCollapsed ? 'collapsed' : ''}" id="mobile-copilot-drawer" style="height:${state.copilotDrawerHeight}px;">
-        <div class="copilot-drawer-handle" id="copilot-drawer-handle" title="Drag up or down to resize Flow Co-pilot">
+        <div class="copilot-drawer-handle" id="copilot-drawer-handle" title="Drag up or down to resize Flow Copilot">
           <div class="drawer-grabber-pill"></div>
           <div class="copilot-drawer-headrow">
             <div style="display:flex;align-items:center;gap:7px;min-width:0;flex:1;" data-action="${drawerCollapsed ? 'expand-copilot-drawer' : 'toggle-copilot-drawer'}">
               <span class="agent-orb claude" style="width:22px;height:22px;font-size:9px;">CL</span>
               <div style="min-width:0;">
                 <div style="font-size:12px;font-weight:700;color:var(--text);white-space:nowrap;overflow:hidden;text-overflow:ellipsis;">
-                  ${isDraft ? `Flow Co-pilot · rev ${ds.revision}` : 'Flow Co-pilot'}
+                  ${isDraft ? `Flow Copilot · rev ${ds.revision}` : 'Flow Copilot'}
                 </div>
                 <div style="font-size:10px;color:var(--text-muted);white-space:nowrap;overflow:hidden;text-overflow:ellipsis;">
                   ${drawerCollapsed ? 'Drag up or tap to draft & refine' : 'Drag handle to resize · canvas above stays live'}
                 </div>
               </div>
             </div>
-            <button class="btn icon-only sm" data-action="${drawerCollapsed ? 'expand-copilot-drawer' : 'minimize-copilot-drawer'}" aria-label="${drawerCollapsed ? 'Expand Flow Co-pilot' : 'Minimize Flow Co-pilot'}" title="${drawerCollapsed ? 'Expand Flow Co-pilot' : 'Minimize Flow Co-pilot'}">
+            <button class="btn icon-only sm" data-action="${drawerCollapsed ? 'expand-copilot-drawer' : 'minimize-copilot-drawer'}" aria-label="${drawerCollapsed ? 'Expand Flow Copilot' : 'Minimize Flow Copilot'}" title="${drawerCollapsed ? 'Expand Flow Copilot' : 'Minimize Flow Copilot'}">
               ${icon(drawerCollapsed ? 'chevron-up' : 'chevron-down', 15)}
             </button>
           </div>
@@ -5554,7 +5541,7 @@
           <button class="btn sm" data-action="open-limits-modal">${icon('clock', 12)} ${budgetInfo ? esc(budgetInfo.label) : 'Limits'}</button>
           <button class="btn sm" data-action="open-add-block" data-insert-idx="${flow.steps.length}">${icon('plus', 12)} Add Block</button>
           <button class="btn sm" data-action="open-flow-yaml">${icon('code', 12)} YAML</button>
-          ${state.viewport === 'desktop' ? `<button class="btn sm ${state.desktopDockTab === 'copilot' ? 'soft-accent' : ''}" data-action="open-copilot-sheet">${icon('sparkles', 12)} Co-pilot</button>` : ''}
+          ${state.viewport === 'desktop' ? `<button class="btn sm ${state.desktopDockTab === 'copilot' ? 'soft-accent' : ''}" data-action="open-copilot-sheet">${icon('sparkles', 12)} Copilot</button>` : ''}
         </div>
       </div>
       ${draftRibbon}
@@ -5625,8 +5612,6 @@
             </div>
             <div class="step-id-sub">
               <span class="mono">${esc(flow.trigger.blockId)}</span>
-              <span>·</span>
-              <span>${RUNTIME_META[trigBlock?.runtime || 'deterministic'].label}</span>
             </div>
           </div>
           ${!isReadonly ? icon('chevron-right', 14) : ''}
@@ -5642,7 +5627,7 @@
     if (flow.steps.length === 0) {
       html += `<div class="card empty-state" style="border-style:dashed;">
         <div style="font-weight:700;color:var(--text);">Empty Workflow Canvas</div>
-        <div>Tap <strong>+</strong> above to add your first Action block, or describe your workflow in <strong>Flow Co-pilot</strong>.</div>
+        <div>Tap <strong>+</strong> above to add your first Action block, or describe your workflow in <strong>Flow Copilot</strong>.</div>
         <div style="display:flex;gap:8px;flex-wrap:wrap;justify-content:center;">
           <button class="btn soft-accent sm" data-action="open-add-block" data-insert-idx="0">${icon('plus', 12)} Add Action Block</button>
           <button class="btn primary sm" data-action="open-copilot-sheet">${icon('sparkles', 12)} Draft with Agent</button>
@@ -5689,7 +5674,6 @@
           </div>
           <div class="step-body">
             <div class="step-badges-row">
-              <span class="badge ${rt.tone}" style="font-size:10px;padding:1.5px 6px;">${icon(rt.icon, 10)} ${rt.short}</span>
               <span class="badge ${se.tone}" style="font-size:10px;padding:1.5px 6px;">${se.label}</span>
               ${b?.dry_run ? `<span class="badge muted mono" style="font-size:9.5px;padding:1.5px 6px;">dry:${b.dry_run.mode}</span>` : ''}
             </div>
@@ -5947,7 +5931,7 @@
           ${icon('sliders', 13)} Inspector
         </button>
         <button class="dock-tab ${state.desktopDockTab === 'copilot' ? 'active' : ''}" data-action="set-dock-tab" data-value="copilot">
-          ${icon('sparkles', 13)} Co-pilot ${isDraft ? `<span class="badge accent" style="padding:0 5px;font-size:9.5px;">r${state.draftSession.revision}</span>` : ''}
+          ${icon('sparkles', 13)} Copilot ${isDraft ? `<span class="badge accent" style="padding:0 5px;font-size:9.5px;">r${state.draftSession.revision}</span>` : ''}
         </button>
         <button class="dock-tab ${state.desktopDockTab === 'yaml' ? 'active' : ''}" data-action="set-dock-tab" data-value="yaml">
           ${icon('code', 13)} YAML
@@ -6042,7 +6026,6 @@
       </div>
 
       <div style="display:flex;gap:5px;flex-wrap:wrap;">
-        <span class="badge ${rt.tone}">${icon(rt.icon, 10)} ${rt.label}</span>
         <span class="badge ${se.tone}">${se.label}</span>
         ${block?.dry_run ? `<span class="badge muted mono" style="font-size:10px;">dry_run: ${block.dry_run.mode}</span>` : ''}
       </div>
@@ -6078,14 +6061,14 @@
   }
 
   /* ============================================================
-   * 14. FLOW CO-PILOT (CONVERSATIONAL DRAFTING + REFINEMENT)
+   * 14. FLOW COPILOT (CONVERSATIONAL DRAFTING + REFINEMENT)
    * ============================================================ */
   function renderCopilotBody(flow) {
     if (!state.draftSession) {
       return `<div style="padding:14px;display:flex;flex-direction:column;gap:12px;">
         <div class="compose-card">
           <div style="font-size:13.5px;font-weight:700;color:var(--text);display:flex;align-items:center;gap:6px;">
-            ${icon('sparkles', 15)} Conversational Flow Co-pilot
+            ${icon('sparkles', 15)} Flow Copilot
           </div>
           <div style="font-size:12px;color:var(--text-secondary);line-height:1.45;">
             Start a live Draft Session on <strong>${esc(flow.name)}</strong> or describe a brand-new Flow. Refine in multi-turn chat while manually dragging/editing steps on the canvas — both stay synced via <span class="mono">bridge_flow_draft_patch</span>.
@@ -6095,29 +6078,11 @@
             <button class="btn soft-accent sm" data-action="open-copilot-new">${icon('plus', 12)} Draft Brand-New Flow</button>
           </div>
         </div>
-        <div class="section-eyebrow">One-Tap Starter Workflows</div>
-        <div class="chip-row">
-          <button class="starter-chip" data-action="quick-compose-starter" data-prompt="Watch PRs touching crates/, run tests, review with Claude, and gate high findings behind my approval">${icon('sparkles', 11)} Crates PR Security Guard</button>
-          <button class="starter-chip" data-action="quick-compose-starter" data-prompt="When GitHub CI fails, detect flaky Playwright traces with a custom block and auto-fix regressions in a draft PR">${icon('sparkles', 11)} Playwright Flake Healer (+ Custom Block)</button>
-          <button class="starter-chip" data-action="quick-compose-starter" data-prompt="Every weekday at 9am, summarize merged PRs and post a changelog to Slack #releases">${icon('sparkles', 11)} Weekday Slack Release Bot</button>
-        </div>
       </div>`;
     }
 
     const ds = state.draftSession;
     const isEmpty = ds.draftFlow.steps.length === 0;
-    const suggestions = isEmpty
-      ? [
-          { label: 'Crates PR Security Guard', prompt: 'Watch PRs touching crates/, run tests, review with Claude, and gate high findings behind my approval' },
-          { label: 'Playwright Flake Healer (+ Custom Block)', prompt: 'When GitHub CI fails, detect flaky Playwright traces with a custom block and auto-fix regressions in a draft PR' },
-          { label: 'Weekday Slack Release Bot', prompt: 'Every weekday at 9am, summarize merged PRs and post a changelog to Slack #releases' },
-        ]
-      : [
-          { label: '+ Human approval gate', prompt: 'Add a human approval gate before posting the review' },
-          { label: 'Filter paths: crates/', prompt: 'Only trigger for PRs touching `crates/`' },
-          { label: '+ Custom Slack summary block', prompt: 'Add a custom Slack release summary step' },
-          { label: '+ Cargo clippy lint step', prompt: 'Add a deterministic cargo clippy lint step' },
-        ];
 
     const agents = [
       { id: 'claude', label: 'Claude', cls: 'claude', abbr: 'CL' },
@@ -6160,13 +6125,10 @@
         }).join('')}
       </div>
 
-      <!-- Composer + Context-Aware Refinement Chips -->
+      <!-- Composer -->
       <div class="copilot-composer">
-        <div class="chip-scroll">
-          ${suggestions.map((s) => `<button class="starter-chip" data-action="send-copilot-chip" data-prompt="${esc(s.prompt)}">${esc(s.label)}</button>`).join('')}
-        </div>
         <form class="compose-input-row" data-form="copilot-send">
-          <input class="input-field" id="copilot-prompt-input" type="text" placeholder="${isEmpty ? 'Describe the Flow to draft...' : 'Refine this draft (e.g. add approval gate)...'}" value="${esc(state.copilotInput)}" />
+          <input class="input-field" id="copilot-prompt-input" type="text" placeholder="${isEmpty ? 'Describe the Flow to draft...' : 'Refine this draft...'}" value="${esc(state.copilotInput)}" />
           <button class="btn primary sm" type="submit">${icon('send', 12)}</button>
         </form>
       </div>
@@ -6295,7 +6257,7 @@
       `;
     } else {
       tabBody = `
-        <div class="section-eyebrow">Execution Trace (${rt.label} · Live Streaming)</div>
+        <div class="section-eyebrow">Execution Trace · Live Streaming</div>
         <div style="display:flex;flex-direction:column;gap:5px;">
           ${(ev.trace || []).map((t) => {
             const isRepaired = Boolean(t.repaired || t.kind === 'schema_retry');
@@ -6326,7 +6288,6 @@
         <div style="min-width:0;">
           <div style="display:flex;align-items:center;gap:6px;flex-wrap:wrap;">
             <span class="badge ${sm.tone}">${icon(sm.icon, 11)} ${sm.label}</span>
-            <span class="badge ${rt.tone}" style="font-size:10px;">${rt.short}</span>
             <span class="mono" style="font-size:10.5px;color:var(--text-muted);">${esc(ev.blockId)}</span>
           </div>
           <div style="font-size:14.5px;font-weight:700;color:var(--text);margin-top:4px;">${esc(ev.name)}</div>
@@ -6439,7 +6400,7 @@
         <button class="btn primary sm" data-action="close-modal">Done</button>`;
     } else if (m.type === 'copilot_sheet') {
       const flow = getActiveFlow();
-      title = `${icon('sparkles', 15)} Flow Co-pilot · Draft &amp; Refine`;
+      title = `${icon('sparkles', 15)} Flow Copilot · Draft &amp; Refine`;
       body = `<div style="margin:-14px;height:100%;min-height:420px;display:flex;flex-direction:column;">${renderCopilotBody(flow)}</div>`;
       footer = `<span style="font-size:11px;color:var(--text-muted);">Minimize to drag/edit canvas manually</span>
         <button class="btn sm soft-accent" data-action="close-modal">Minimize to Canvas</button>`;
@@ -6454,7 +6415,7 @@
       });
       const catTabs = [
         { k: 'all', l: 'All' }, { k: 'logic', l: 'Logic' }, { k: 'github', l: 'Git/GitHub' },
-        { k: 'dev', l: 'Dev/Tests' }, { k: 'bridge', l: 'Bridge' }, { k: 'agent', l: 'Agentic' }, { k: 'custom', l: 'Custom' },
+        { k: 'dev', l: 'Dev/Tests' }, { k: 'bridge', l: 'Bridge' }, { k: 'agent', l: 'Agents' }, { k: 'custom', l: 'Custom' },
       ];
       title = `${icon('plus', 15)} Add Action Block`;
       body = `
@@ -6477,7 +6438,6 @@
                   <div style="font-size:13px;font-weight:700;color:var(--text);">${esc(b.name)}</div>
                   <div class="mono" style="font-size:10.5px;color:var(--text-muted);">${esc(b.id)}</div>
                 </div>
-                <span class="badge ${rt.tone}" style="font-size:10px;">${rt.short}</span>
                 <span class="badge ${se.tone}" style="font-size:10px;">${se.label}</span>
               </div>
               <div style="font-size:11.5px;color:var(--text-muted);line-height:1.35;">${esc(b.description)}</div>
@@ -6986,7 +6946,7 @@
         state.flowsView = 'builder';
         state.primaryTab = 'flows';
         state.liveRun = null;
-        showToast('Created new Flow — tap + to add blocks or open Co-pilot', 'accent');
+        showToast('Created new Flow — tap + to add blocks or open Copilot', 'accent');
         render();
         break;
       }
@@ -7839,7 +7799,24 @@
     }
   });
 
-  // Pointer drag-to-resize on mobile Co-pilot drawer handle
+  // Wire flows search input & source dropdown filter
+  document.addEventListener('input', (e) => {
+    if (e.target.id === 'flows-search-input') {
+      state.flowsSearch = e.target.value;
+      const pos = e.target.selectionStart;
+      render();
+      const el = document.getElementById('flows-search-input');
+      if (el) { el.focus(); try { el.setSelectionRange(pos, pos); } catch {} }
+    }
+  });
+  document.addEventListener('change', (e) => {
+    if (e.target.id === 'flows-filter-select') {
+      state.flowsFilter = e.target.value;
+      render();
+    }
+  });
+
+  // Pointer drag-to-resize on mobile Copilot drawer handle
   let drawerDrag = null;
   document.addEventListener('pointerdown', (e) => {
     const handle = e.target.closest('#copilot-drawer-handle');

@@ -12,6 +12,7 @@ import {
   computeCopilotDrawerBounds,
   computeCopilotTabBarClearance,
   computeDragTargetIndex,
+  computeTabBarBottomInset,
   countNeedsYouFlows,
   deriveFlowRuntime,
   extractMagicVarRefs,
@@ -515,12 +516,15 @@ test('filterFlowsByTab filters All | My Flows | Built-ins and matches search acr
   assert.equal(filterFlowsByTab(flows, 'all').length, 4);
   assert.deepEqual(
     filterFlowsByTab(flows, 'builtin').map((f) => f.id),
-    ['pr-guardian', 'cleanup-worktrees'],
+    ['pr-guardian', 'cleanup-worktrees', 'legacy-auto-verify'],
   );
   assert.deepEqual(
     filterFlowsByTab(flows, 'user').map((f) => f.id),
-    ['my-slack-bot', 'legacy-auto-verify'],
+    ['my-slack-bot'],
   );
+  // Strictly empty "My Flows" when only built-ins and legacy autopilots exist
+  const onlyBuiltins = flows.filter((f) => f.source !== 'user');
+  assert.deepEqual(filterFlowsByTab(onlyBuiltins, 'user'), []);
   assert.deepEqual(
     filterFlowsByTab(flows, 'all', 'rust').map((f) => f.id),
     ['pr-guardian'],
@@ -752,7 +756,23 @@ test('serializeFlowSpecToYaml emits budget and cooldown limits when present', ()
   assert.match(yaml, /on_budget_exceeded: "?pause"?/);
 });
 
-// ---------- 7. Resizable Mobile Co-pilot Drawer Math & Navbar Clearance ----------
+// ---------- 7. Resizable Mobile Copilot Drawer Math & Systemic Tab-Bar Clearance ----------
+
+test('computeTabBarBottomInset guarantees systemic bottom clearance across iOS, Android, Mobile Web, and Desktop', () => {
+  // Desktop left rail needs 0 bottom tab clearance on every platform
+  assert.equal(computeTabBarBottomInset('web', 0, true), 0);
+  assert.equal(computeTabBarBottomInset('ios', 34, true), 0);
+  // iOS NativeTabs floating Liquid Glass pill (iPhone 17 Pro safeAreaBottom = 34 -> 118pt; 0 -> 104pt)
+  assert.equal(computeTabBarBottomInset('ios', 34, false), 118);
+  assert.equal(computeTabBarBottomInset('ios', 0, false), 104);
+  assert.equal(computeTabBarBottomInset('ios', -5, false), 104);
+  // Android native bottom tabs
+  assert.equal(computeTabBarBottomInset('android', 24, false), 100);
+  assert.equal(computeTabBarBottomInset('android', 0, false), 76);
+  // Mobile Web flex sibling bottom tab bar
+  assert.equal(computeTabBarBottomInset('web', 0, false), 24);
+  assert.equal(computeTabBarBottomInset('web', 34, false), 24);
+});
 
 test('computeCopilotTabBarClearance clears iOS Liquid Glass pill while staying 0 on Web', () => {
   // iPhone 17 Pro (`insets.bottom = 34pt`, glass pill top rim at ~83-84pt -> 88pt clearance)

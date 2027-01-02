@@ -16,6 +16,7 @@ export interface FlowRunsViewProps {
   loading?: boolean;
   refreshing?: boolean;
   debuggingRunId?: string | null;
+  hideFilterBar?: boolean;
   onRefresh: () => void;
   onSelectRun: (run: FlowRunSummary) => void;
   onApproveRun: (runId: string, approved: boolean) => Promise<void>;
@@ -64,6 +65,7 @@ export function FlowRunsView({
   loading = false,
   refreshing = false,
   debuggingRunId = null,
+  hideFilterBar = false,
   onRefresh,
   onSelectRun,
   onApproveRun,
@@ -127,74 +129,76 @@ export function FlowRunsView({
   return (
     <View style={{ flex: 1, backgroundColor: colors.canvas }}>
       {/* Filter Pill Bar */}
-      <View
-        style={{
-          borderBottomWidth: 1,
-          borderBottomColor: colors.borderSubtle,
-          backgroundColor: colors.surface,
-        }}
-      >
-        <ScrollView
-          horizontal
-          showsHorizontalScrollIndicator={false}
-          contentContainerStyle={{
-            paddingHorizontal: spacing.lg,
-            paddingVertical: spacing.sm + 2,
-            gap: spacing.xs + 2,
-            alignItems: 'center',
+      {!hideFilterBar ? (
+        <View
+          style={{
+            borderBottomWidth: 1,
+            borderBottomColor: colors.borderSubtle,
+            backgroundColor: colors.surface,
           }}
         >
-          {filterOptions.map((opt) => {
-            const active = filter === opt.key;
-            return (
-              <Pressable
-                key={opt.key}
-                accessibilityRole="tab"
-                accessibilityState={{ selected: active }}
-                onPress={() => {
-                  selectionHaptic();
-                  setFilter(opt.key);
-                }}
-                style={{
-                  flexDirection: 'row',
-                  alignItems: 'center',
-                  gap: 6,
-                  minHeight: 34,
-                  paddingHorizontal: spacing.md,
-                  borderRadius: radius.full,
-                  borderWidth: 1,
-                  borderColor: active ? colors.accentBorder : colors.border,
-                  backgroundColor: active ? colors.accentSoft : colors.canvas,
-                }}
-              >
-                <Text
-                  style={[
-                    typography.caption,
-                    {
-                      color: active ? colors.accent : colors.textSecondary,
-                      fontWeight: active ? '700' : '600',
-                    },
-                  ]}
+          <ScrollView
+            horizontal
+            showsHorizontalScrollIndicator={false}
+            contentContainerStyle={{
+              paddingHorizontal: spacing.lg,
+              paddingVertical: spacing.sm + 2,
+              gap: spacing.xs + 2,
+              alignItems: 'center',
+            }}
+          >
+            {filterOptions.map((opt) => {
+              const active = filter === opt.key;
+              return (
+                <Pressable
+                  key={opt.key}
+                  accessibilityRole="tab"
+                  accessibilityState={{ selected: active }}
+                  onPress={() => {
+                    selectionHaptic();
+                    setFilter(opt.key);
+                  }}
+                  style={{
+                    flexDirection: 'row',
+                    alignItems: 'center',
+                    gap: 6,
+                    minHeight: 34,
+                    paddingHorizontal: spacing.md,
+                    borderRadius: radius.full,
+                    borderWidth: 1,
+                    borderColor: active ? colors.accentBorder : colors.border,
+                    backgroundColor: active ? colors.accentSoft : colors.canvas,
+                  }}
                 >
-                  {opt.label}
-                </Text>
-                <Text
-                  style={[
-                    typography.mono,
-                    typography.tabular,
-                    {
-                      fontSize: 11,
-                      color: active ? colors.accent : colors.textMuted,
-                    },
-                  ]}
-                >
-                  {opt.count}
-                </Text>
-              </Pressable>
-            );
-          })}
-        </ScrollView>
-      </View>
+                  <Text
+                    style={[
+                      typography.caption,
+                      {
+                        color: active ? colors.accent : colors.textSecondary,
+                        fontWeight: active ? '700' : '600',
+                      },
+                    ]}
+                  >
+                    {opt.label}
+                  </Text>
+                  <Text
+                    style={[
+                      typography.mono,
+                      typography.tabular,
+                      {
+                        fontSize: 11,
+                        color: active ? colors.accent : colors.textMuted,
+                      },
+                    ]}
+                  >
+                    {opt.count}
+                  </Text>
+                </Pressable>
+              );
+            })}
+          </ScrollView>
+        </View>
+      ) : null}
 
       {/* Runs List */}
       <BridgeRefreshScrollView
@@ -233,7 +237,7 @@ export function FlowRunsView({
               ]}
             >
               {runs.length === 0
-                ? 'Trigger a Dry Run or Run Live on any Flow to inspect step-by-step traces, mutation plans, and time-travel replays.'
+                ? 'Trigger a Dry Run or Run on any Flow to inspect step-by-step traces, mutation plans, and time-travel replays.'
                 : 'Switch filter pills above to inspect other execution outcomes.'}
             </Text>
           </View>

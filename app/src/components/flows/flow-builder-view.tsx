@@ -33,10 +33,9 @@ import { BridgeTextInput } from '@/components/bridge-text-input';
 import { CopyIconButton } from '@/components/copy-button';
 import { FlowStepConfigSheet } from '@/components/flows/flow-step-config-sheet';
 import { Icon, type IconName } from '@/components/icon';
-import { RelativeTime } from '@/components/relative-time';
+import { useTabBarBottomInset } from '@/components/tab-screen-frame';
 import {
   FLOW_CATEGORY_META,
-  FLOW_RUNTIME_META,
   FLOW_SIDE_EFFECT_META,
   FLOW_STATE_META,
   buildFlowGraphLayout,
@@ -89,6 +88,7 @@ export interface FlowBuilderViewProps {
   onPublishDraft?: () => Promise<void> | void;
   onDiscardDraft?: () => Promise<void> | void;
   onDryRunDraft?: () => Promise<void> | void;
+  onDeleteFlow?: () => Promise<void> | void;
   renderCopilotDock?: () => React.ReactNode;
 }
 
@@ -849,7 +849,6 @@ export function FlowCardsCanvas({
       mode === 'light'
         ? (FLOW_CATEGORY_META[cat]?.light ?? colors.accent)
         : (FLOW_CATEGORY_META[cat]?.dark ?? colors.accent);
-    const rt = FLOW_RUNTIME_META[blk?.runtime ?? 'deterministic'];
     const se = FLOW_SIDE_EFFECT_META[blk?.side_effects ?? 'none'];
     const stepIssues = issuesByStep.get(step.id) ?? [];
     const st = stepStates?.[step.id];
@@ -924,7 +923,6 @@ export function FlowCardsCanvas({
             <View style={{ flexDirection: 'row', alignItems: 'center', flexWrap: 'wrap', gap: 4 }}>
               {diff ? <Badge label={diff.label} tone={diff.tone} /> : null}
               {stMeta ? <Badge label={stMeta.label} tone={stMeta.tone} /> : null}
-              <Badge label={rt.short} tone={rt.tone} />
               <Badge label={se.label} tone={se.tone} />
             </View>
           </View>
@@ -1116,7 +1114,7 @@ export function FlowCardsCanvas({
                 </Text>
               </View>
               <Text numberOfLines={1} style={[typography.mono, { fontSize: 11, color: colors.textMuted }]}>
-                {spec.trigger.use} · {FLOW_RUNTIME_META[trigBlock?.runtime ?? 'deterministic'].label}
+                {spec.trigger.use}
               </Text>
             </View>
           </View>
@@ -1154,7 +1152,7 @@ export function FlowCardsCanvas({
         >
           <Text style={[typography.headline, { color: colors.text }]}>Empty Workflow Canvas</Text>
           <Text style={[typography.caption, { color: colors.textMuted, textAlign: 'center', maxWidth: 320 }]}>
-            Tap + above to add your first typed Action block, or describe your workflow in Flow Co-pilot.
+            Tap + above to add your first typed Action block, or describe your workflow in Flow Copilot.
           </Text>
           {!isReadOnly ? (
             <View style={{ flexDirection: 'row', flexWrap: 'wrap', gap: spacing.xs + 2, justifyContent: 'center' }}>
@@ -1213,7 +1211,6 @@ export function FlowCardsCanvas({
           mode === 'light'
             ? (FLOW_CATEGORY_META[cat]?.light ?? colors.accent)
             : (FLOW_CATEGORY_META[cat]?.dark ?? colors.accent);
-        const rt = FLOW_RUNTIME_META[blk?.runtime ?? 'deterministic'];
         const se = FLOW_SIDE_EFFECT_META[blk?.side_effects ?? 'none'];
         const stepIssues = issuesByStep.get(step.id) ?? [];
         const hasError = stepIssues.some((i) => i.severity === 'error');
@@ -1409,9 +1406,8 @@ export function FlowCardsCanvas({
                   ) : null}
                 </View>
 
-                {/* Runtime, Side-Effects & Dry-Run Mode Badges */}
+                {/* Side-Effects & Dry-Run Mode Badges */}
                 <View style={{ flexDirection: 'row', flexWrap: 'wrap', gap: 5 }}>
-                  <Badge label={rt.short} tone={rt.tone} />
                   <Badge label={se.label} tone={se.tone} />
                   {blk?.dry_run?.mode ? (
                     <Badge label={`dry:${step.dry_run_override ?? blk.dry_run.mode}`} tone="muted" mono />
@@ -1744,12 +1740,7 @@ export function FlowStateGraphCanvas({
                   <Badge label="Ref Err" tone="danger" />
                 ) : diff ? (
                   <Badge label={diff.label} tone={diff.tone} />
-                ) : (
-                  <Badge
-                    label={FLOW_RUNTIME_META[node.runtime].short}
-                    tone={FLOW_RUNTIME_META[node.runtime].tone}
-                  />
-                )}
+                ) : null}
               </View>
             </Pressable>
           );
@@ -1783,20 +1774,43 @@ export function FlowBuilderView({
   onPublishDraft,
   onDiscardDraft,
   onDryRunDraft,
+  onDeleteFlow,
   renderCopilotDock,
 }: FlowBuilderViewProps) {
   const { colors } = useAppTheme();
   const insets = useSafeAreaInsets();
+  const tabBarInset = useTabBarBottomInset();
   const mobileBottomClearance = useMemo(
-    () => computeCopilotTabBarClearance(Platform.OS, insets.bottom) + 92,
-    [insets.bottom],
+    () => Math.max(tabBarInset, computeCopilotTabBarClearance(Platform.OS, insets.bottom)) + 92,
+    [insets.bottom, tabBarInset],
   );
   const [canvasMode, setCanvasMode] = useState<BuilderCanvasMode>('cards');
   const [selectedStepId, setSelectedStepId] = useState<string | null>(null);
   const [dockTab, setDockTab] = useState<DesktopDockTab>('inspector');
   const [yamlModalOpen, setYamlModalOpen] = useState(false);
   const [limitsModalOpen, setLimitsModalOpen] = useState(false);
+  const [moreMenuOpen, setMoreMenuOpen] = useState(false);
   const [nativeDragActive, setNativeDragActive] = useState(false);
+  const [renamingTitle, setRenamingTitle] = useState(false);
+  const [titleDraft, setTitleDraft] = useState(spec.name ?? '');
+  const renamingTitleRef = useRef(false);
+  const skipBlurCommitRef = useRef(false);
+  const pendingMenuActionRef = useRef<(() => void) | null>(null);
+
+  const closeMoreMenu = useCallback(() => {
+    pendingMenuActionRef.current = null;
+    setMoreMenuOpen(false);
+  }, []);
+
+  const runAfterMoreMenuClose = useCallback((action: () => void) => {
+    if (Platform.OS === 'ios') {
+      pendingMenuActionRef.current = action;
+      setMoreMenuOpen(false);
+    } else {
+      setMoreMenuOpen(false);
+      action();
+    }
+  }, []);
 
   // Limits modal form state
   const [maxRunsText, setMaxRunsText] = useState('');
@@ -2013,6 +2027,45 @@ export function FlowBuilderView({
     }
   }, [isDesktop, onOpenCopilot, renderCopilotDock]);
 
+  useEffect(() => {
+    renamingTitleRef.current = false;
+    setRenamingTitle(false);
+    setTitleDraft(spec.name ?? '');
+  }, [effectiveReadOnly, spec.id]);
+
+  const startRenamingTitle = useCallback(() => {
+    if (effectiveReadOnly) return;
+    selectionHaptic();
+    skipBlurCommitRef.current = false;
+    renamingTitleRef.current = true;
+    setTitleDraft(spec.name ?? '');
+    setRenamingTitle(true);
+  }, [effectiveReadOnly, spec.name]);
+
+  const cancelTitleRename = useCallback(() => {
+    skipBlurCommitRef.current = true;
+    renamingTitleRef.current = false;
+    setRenamingTitle(false);
+    setTitleDraft(spec.name ?? '');
+  }, [spec.name]);
+
+  const commitTitleRename = useCallback(() => {
+    if (!renamingTitleRef.current) return;
+    if (skipBlurCommitRef.current) {
+      skipBlurCommitRef.current = false;
+      return;
+    }
+    renamingTitleRef.current = false;
+    setRenamingTitle(false);
+    const trimmed = titleDraft.trim();
+    if (!trimmed || trimmed === (spec.name ?? '').trim()) {
+      setTitleDraft(spec.name ?? '');
+      return;
+    }
+    const nextSpec: FlowSpec = { ...spec, name: trimmed };
+    onSpecChange(nextSpec, `Renamed flow to "${trimmed}"`, [{ op: 'set_meta', name: trimmed }]);
+  }, [onSpecChange, spec, titleDraft]);
+
   const diffStepIds = useMemo(() => extractDraftDiffMap(draft), [draft]);
   const lastPatchSource = useMemo(() => isCanvasPatchSource(draft), [draft]);
 
@@ -2101,12 +2154,127 @@ export function FlowBuilderView({
               <Icon name="chevron-left" size={16} color={colors.text} />
             </Pressable>
 
-            <Text
-              numberOfLines={1}
-              style={[typography.headline, { color: colors.text, flexShrink: 1 }]}
-            >
-              {spec.name || 'Untitled Flow'}
-            </Text>
+            {!effectiveReadOnly && renamingTitle ? (
+              <View
+                style={{
+                  flexDirection: 'row',
+                  alignItems: 'center',
+                  gap: 6,
+                  flex: 1,
+                  minWidth: 160,
+                }}
+              >
+                <BridgeTextInput
+                  testID="builder-rename-input"
+                  accessibilityLabel="Workflow name"
+                  value={titleDraft}
+                  onChangeText={setTitleDraft}
+                  autoFocus
+                  selectTextOnFocus
+                  returnKeyType="done"
+                  onSubmitEditing={commitTitleRename}
+                  onBlur={commitTitleRename}
+                  onKeyPress={(ev) => {
+                    if (ev.nativeEvent.key === 'Escape') {
+                      cancelTitleRename();
+                    }
+                  }}
+                  placeholder="Workflow name"
+                  placeholderTextColor={colors.textMuted}
+                  style={[
+                    typography.headline,
+                    {
+                      flex: 1,
+                      minWidth: 100,
+                      minHeight: 34,
+                      paddingHorizontal: spacing.sm + 2,
+                      paddingVertical: 4,
+                      borderRadius: radius.sm,
+                      borderWidth: 1,
+                      borderColor: colors.accentBorder,
+                      backgroundColor: colors.canvas,
+                      color: colors.text,
+                      fontSize: 15,
+                    },
+                  ]}
+                />
+                <Pressable
+                  testID="builder-rename-confirm-btn"
+                  accessibilityRole="button"
+                  accessibilityLabel="Confirm workflow rename"
+                  onPressIn={() => {
+                    skipBlurCommitRef.current = false;
+                  }}
+                  onPress={commitTitleRename}
+                  style={({ pressed }) => ({
+                    width: 30,
+                    height: 30,
+                    borderRadius: radius.sm,
+                    backgroundColor: colors.accent,
+                    alignItems: 'center',
+                    justifyContent: 'center',
+                    opacity: pressed ? 0.85 : 1,
+                  })}
+                >
+                  <Icon name="check" size={14} color={colors.onAccent} />
+                </Pressable>
+                <Pressable
+                  testID="builder-rename-cancel-btn"
+                  accessibilityRole="button"
+                  accessibilityLabel="Cancel workflow rename"
+                  onPressIn={() => {
+                    skipBlurCommitRef.current = true;
+                  }}
+                  onPress={cancelTitleRename}
+                  style={({ pressed }) => ({
+                    width: 30,
+                    height: 30,
+                    borderRadius: radius.sm,
+                    borderWidth: 1,
+                    borderColor: colors.border,
+                    backgroundColor: pressed ? colors.surfaceRaised : colors.canvas,
+                    alignItems: 'center',
+                    justifyContent: 'center',
+                  })}
+                >
+                  <Icon name="close" size={13} color={colors.textSecondary} />
+                </Pressable>
+              </View>
+            ) : !effectiveReadOnly ? (
+              <Pressable
+                testID="builder-title-rename-btn"
+                accessibilityRole="button"
+                accessibilityLabel={`Rename workflow ${spec.name || 'Untitled Flow'}`}
+                onPress={startRenamingTitle}
+                style={({ pressed }) => ({
+                  flexDirection: 'row',
+                  alignItems: 'center',
+                  gap: 5,
+                  flexShrink: 1,
+                  minWidth: 0,
+                  paddingHorizontal: 6,
+                  paddingVertical: 4,
+                  marginHorizontal: -6,
+                  borderRadius: radius.sm,
+                  backgroundColor: pressed ? colors.surfaceRaised : 'transparent',
+                })}
+              >
+                <Text
+                  numberOfLines={1}
+                  style={[typography.headline, { color: colors.text, flexShrink: 1 }]}
+                >
+                  {spec.name || 'Untitled Flow'}
+                </Text>
+                <Icon name="edit" size={13} color={colors.textMuted} />
+              </Pressable>
+            ) : (
+              <Text
+                numberOfLines={1}
+                style={[typography.headline, { color: colors.text, flexShrink: 1 }]}
+              >
+                {spec.name || 'Untitled Flow'}
+              </Text>
+            )}
 
             {isReadOnlyBuiltin && !draft ? (
               <Badge label="Built-in" tone="neutral" icon="layers" />
@@ -2175,8 +2343,16 @@ export function FlowBuilderView({
           </View>
         </View>
 
-        {/* Row 2: Action Toolbar */}
-        <View style={{ flexDirection: 'row', flexWrap: 'wrap', gap: 6, alignItems: 'center' }}>
+        {/* Row 2: Single-Row Compact Action Toolbar (zero wrap at 390px) */}
+        <View
+          testID="builder-action-toolbar"
+          style={{
+            flexDirection: 'row',
+            flexWrap: 'nowrap',
+            gap: 6,
+            alignItems: 'center',
+          }}
+        >
           <Pressable
             accessibilityRole="button"
             disabled={busy}
@@ -2184,55 +2360,29 @@ export function FlowBuilderView({
             style={({ pressed }) => ({
               flexDirection: 'row',
               alignItems: 'center',
-              gap: 5,
+              gap: 4,
               minHeight: 34,
-              paddingHorizontal: spacing.sm + 4,
+              paddingHorizontal: 9,
               borderRadius: radius.sm,
               borderWidth: 1,
               borderColor: colors.accentBorder,
               backgroundColor: colors.accentSoft,
               opacity: busy ? 0.55 : pressed ? 0.8 : 1,
+              flexShrink: 0,
             })}
           >
             {busy ? (
               <BridgeLoader size="xs" color={colors.accent} />
             ) : (
-              <Icon name="shield" size={13} color={colors.accent} />
+              <Icon name="shield" size={12} color={colors.accent} />
             )}
-            <Text style={[typography.caption, { color: colors.accent, fontWeight: '700' }]}>
+            <Text
+              numberOfLines={1}
+              style={[typography.caption, { color: colors.accent, fontWeight: '700', fontSize: 12 }]}
+            >
               Dry Run
             </Text>
           </Pressable>
-
-          {/* Dry Run with Last Real Event */}
-          {lastRealEvent && onDryRunWithLastEvent ? (
-            <Pressable
-              accessibilityRole="button"
-              accessibilityLabel={`Dry Run with last real event (${lastEventSummary ?? lastRealEvent.run_id})`}
-              disabled={busy}
-              onPress={() => {
-                selectionHaptic();
-                void onDryRunWithLastEvent();
-              }}
-              style={({ pressed }) => ({
-                flexDirection: 'row',
-                alignItems: 'center',
-                gap: 5,
-                minHeight: 34,
-                paddingHorizontal: spacing.sm + 4,
-                borderRadius: radius.sm,
-                borderWidth: 1,
-                borderColor: colors.accentBorder,
-                backgroundColor: pressed ? colors.accentSoft : colors.surfaceRaised,
-                opacity: busy ? 0.55 : 1,
-              })}
-            >
-              <Icon name="refresh" size={12} color={colors.accent} />
-              <Text style={[typography.caption, { color: colors.accent, fontWeight: '700' }]}>
-                Dry Run w/ Last Event
-              </Text>
-            </Pressable>
-          ) : null}
 
           <Pressable
             accessibilityRole="button"
@@ -2241,58 +2391,28 @@ export function FlowBuilderView({
             style={({ pressed }) => ({
               flexDirection: 'row',
               alignItems: 'center',
-              gap: 5,
+              gap: 4,
               minHeight: 34,
-              paddingHorizontal: spacing.sm + 4,
+              paddingHorizontal: 10,
               borderRadius: radius.sm,
               backgroundColor: colors.accent,
               opacity: busy ? 0.55 : pressed ? 0.85 : 1,
+              flexShrink: 0,
             })}
           >
-            <Icon name="play" size={12} color={colors.onAccent} />
-            <Text style={[typography.caption, { color: colors.onAccent, fontWeight: '700' }]}>
-              Run Live
-            </Text>
-          </Pressable>
-
-          {/* Budget & Cooldown Limits Pill */}
-          <Pressable
-            accessibilityRole="button"
-            accessibilityLabel={`Configure Flow budget and cooldown limits (${budgetSummary.compactLabel})`}
-            onPress={openLimitsModal}
-            style={({ pressed }) => ({
-              flexDirection: 'row',
-              alignItems: 'center',
-              gap: 5,
-              minHeight: 34,
-              paddingHorizontal: spacing.sm + 4,
-              borderRadius: radius.sm,
-              borderWidth: 1,
-              borderColor: budgetBtnColors.bd,
-              backgroundColor: pressed ? colors.surfaceRaised : budgetBtnColors.bg,
-            })}
-          >
-            <Icon
-              name={budgetSummary.isCoolingDown ? 'clock' : 'shield'}
-              size={12}
-              color={budgetBtnColors.fg}
-            />
+            <Icon name="play" size={11} color={colors.onAccent} />
             <Text
               numberOfLines={1}
-              style={[
-                typography.caption,
-                { color: budgetBtnColors.fg, fontWeight: '700', maxWidth: 200 },
-              ]}
+              style={[typography.caption, { color: colors.onAccent, fontWeight: '700', fontSize: 12 }]}
             >
-              {budgetSummary.hasLimits || (usage && usage.runs_today > 0)
-                ? budgetSummary.compactLabel
-                : 'Limits'}
+              Run
             </Text>
           </Pressable>
 
           {!effectiveReadOnly ? (
             <Pressable
               accessibilityRole="button"
+              accessibilityLabel="+ Block"
               onPress={() => {
                 selectionHaptic();
                 onOpenAddBlock({ index: spec.steps.length });
@@ -2300,41 +2420,49 @@ export function FlowBuilderView({
               style={({ pressed }) => ({
                 flexDirection: 'row',
                 alignItems: 'center',
-                gap: 5,
+                gap: 4,
                 minHeight: 34,
-                paddingHorizontal: spacing.sm + 4,
+                paddingHorizontal: 9,
                 borderRadius: radius.sm,
                 borderWidth: 1,
                 borderColor: colors.border,
                 backgroundColor: pressed ? colors.surfaceRaised : colors.canvas,
+                flexShrink: 0,
               })}
             >
-              <Icon name="plus" size={13} color={colors.text} />
-              <Text style={[typography.caption, { color: colors.text, fontWeight: '600' }]}>
-                Add Block
+              <Text
+                numberOfLines={1}
+                style={[typography.caption, { color: colors.text, fontWeight: '600', fontSize: 12 }]}
+              >
+                + Block
               </Text>
             </Pressable>
           ) : onCloneBuiltin ? (
             <Pressable
               accessibilityRole="button"
+              accessibilityLabel="Clone to My Flows"
               disabled={busy}
               onPress={() => void onCloneBuiltin()}
               style={({ pressed }) => ({
                 flexDirection: 'row',
                 alignItems: 'center',
-                gap: 5,
+                gap: 4,
                 minHeight: 34,
-                paddingHorizontal: spacing.sm + 4,
+                paddingHorizontal: 9,
                 borderRadius: radius.sm,
                 borderWidth: 1,
                 borderColor: colors.accentBorder,
                 backgroundColor: colors.accentSoft,
                 opacity: busy ? 0.55 : pressed ? 0.82 : 1,
+                flexShrink: 0,
               })}
             >
-              <Icon name="copy" size={13} color={colors.accent} />
-              <Text style={[typography.caption, { color: colors.accent, fontWeight: '700' }]}>
-                Clone to My Flows
+              <Icon name="copy" size={12} color={colors.accent} />
+              <Text
+                numberOfLines={1}
+                style={[typography.caption, { color: colors.accent, fontWeight: '700', fontSize: 12 }]}
+              >
+                Clone
               </Text>
             </Pressable>
           ) : null}
@@ -2347,133 +2475,75 @@ export function FlowBuilderView({
               style={({ pressed }) => ({
                 flexDirection: 'row',
                 alignItems: 'center',
-                gap: 5,
+                gap: 4,
                 minHeight: 34,
-                paddingHorizontal: spacing.sm + 4,
+                paddingHorizontal: 9,
                 borderRadius: radius.sm,
                 borderWidth: 1,
                 borderColor: colors.successBorder,
                 backgroundColor: colors.successSoft,
                 opacity: busy ? 0.55 : pressed ? 0.8 : 1,
+                flexShrink: 0,
               })}
             >
-              <Icon name="check" size={13} color={colors.success} />
-              <Text style={[typography.caption, { color: colors.success, fontWeight: '700' }]}>
+              <Icon name="check" size={12} color={colors.success} />
+              <Text
+                numberOfLines={1}
+                style={[typography.caption, { color: colors.success, fontWeight: '700', fontSize: 12 }]}
+              >
                 Save
               </Text>
             </Pressable>
           ) : null}
 
           <Pressable
+            testID="builder-more-menu-btn"
             accessibilityRole="button"
+            accessibilityLabel="More builder actions"
             onPress={() => {
               selectionHaptic();
-              if (isDesktop) {
-                setDockTab('yaml');
-              } else {
-                setYamlModalOpen(true);
-              }
+              setMoreMenuOpen(true);
             }}
             style={({ pressed }) => ({
-              flexDirection: 'row',
-              alignItems: 'center',
-              gap: 5,
-              minHeight: 34,
-              paddingHorizontal: spacing.sm + 4,
+              width: 34,
+              height: 34,
+              marginLeft: 'auto',
               borderRadius: radius.sm,
               borderWidth: 1,
-              borderColor:
-                isDesktop && dockTab === 'yaml' ? colors.accentBorder : colors.border,
-              backgroundColor:
-                isDesktop && dockTab === 'yaml'
-                  ? colors.accentSoft
-                  : pressed
-                    ? colors.surfaceRaised
-                    : colors.canvas,
+              borderColor: moreMenuOpen ? colors.accentBorder : colors.border,
+              backgroundColor: moreMenuOpen
+                ? colors.accentSoft
+                : pressed
+                  ? colors.surfaceRaised
+                  : colors.canvas,
+              alignItems: 'center',
+              justifyContent: 'center',
+              flexShrink: 0,
+              position: 'relative',
             })}
           >
             <Icon
-              name="file"
-              size={13}
-              color={isDesktop && dockTab === 'yaml' ? colors.accent : colors.textSecondary}
+              name="more"
+              size={16}
+              color={moreMenuOpen ? colors.accent : colors.textSecondary}
             />
-            <Text
-              style={[
-                typography.caption,
-                {
-                  color: isDesktop && dockTab === 'yaml' ? colors.accent : colors.textSecondary,
-                  fontWeight: '600',
-                },
-              ]}
-            >
-              YAML
-            </Text>
-          </Pressable>
-
-          <Pressable
-            accessibilityRole="button"
-            onPress={handleOpenCopilotAction}
-            style={({ pressed }) => ({
-              flexDirection: 'row',
-              alignItems: 'center',
-              gap: 5,
-              minHeight: 34,
-              paddingHorizontal: spacing.sm + 4,
-              borderRadius: radius.sm,
-              borderWidth: 1,
-              borderColor:
-                isDesktop && dockTab === 'copilot' ? colors.accentBorder : colors.border,
-              backgroundColor:
-                isDesktop && dockTab === 'copilot'
-                  ? colors.accentSoft
-                  : pressed
-                    ? colors.surfaceRaised
-                    : colors.canvas,
-            })}
-          >
-            <Icon
-              name="sparkles"
-              size={13}
-              color={colors.accent}
-            />
-            <Text
-              style={[
-                typography.caption,
-                {
-                  color: isDesktop && dockTab === 'copilot' ? colors.accent : colors.text,
-                  fontWeight: '700',
-                },
-              ]}
-            >
-              Co-pilot
-            </Text>
+            {budgetSummary.status !== 'ok' || budgetSummary.isCoolingDown ? (
+              <View
+                pointerEvents="none"
+                style={{
+                  position: 'absolute',
+                  top: 5,
+                  right: 5,
+                  width: 6,
+                  height: 6,
+                  borderRadius: 3,
+                  backgroundColor:
+                    budgetSummary.status === 'exceeded' ? colors.danger : colors.warning,
+                }}
+              />
+            ) : null}
           </Pressable>
         </View>
-
-        {/* Last Real Event Source Strip */}
-        {lastRealEvent && lastEventSummary ? (
-          <View
-            style={{
-              flexDirection: 'row',
-              alignItems: 'center',
-              flexWrap: 'wrap',
-              gap: 6,
-            }}
-          >
-            <Icon name="clock" size={11} color={colors.textMuted} />
-            <Text style={[typography.caption, { color: colors.textMuted, fontSize: 11 }]}>
-              Last real trigger event:
-            </Text>
-            <Text style={[typography.mono, { color: colors.textSecondary, fontSize: 11 }]}>
-              {lastEventSummary}
-            </Text>
-            <Text style={{ color: colors.border }}>·</Text>
-            <RelativeTime
-              iso={lastRealEvent.fired_at}
-              style={[typography.caption, { color: colors.textMuted, fontSize: 11 }]}
-            />
-          </View>
-        ) : null}
       </View>
 
       {/* Active Draft Ribbon */}
@@ -2629,6 +2699,7 @@ export function FlowBuilderView({
           <ScrollView
             style={{ flex: 1 }}
             scrollEnabled={!nativeDragActive}
+            scrollIndicatorInsets={{ bottom: isDesktop ? 0 : tabBarInset }}
             contentContainerStyle={{
               padding: spacing.lg,
               paddingBottom: isDesktop ? spacing.xxl : mobileBottomClearance,
@@ -2687,7 +2758,7 @@ export function FlowBuilderView({
               {(
                 [
                   { key: 'inspector', label: 'Inspector', icon: 'settings' },
-                  { key: 'copilot', label: draft ? `Co-pilot r${draft.revision}` : 'Co-pilot', icon: 'sparkles' },
+                  { key: 'copilot', label: draft ? `Copilot r${draft.revision}` : 'Copilot', icon: 'sparkles' },
                   { key: 'yaml', label: 'YAML', icon: 'file' },
                 ] as const
               ).map((t) => {
@@ -3201,6 +3272,347 @@ export function FlowBuilderView({
             </ScrollView>
           </View>
         </KeyboardAvoidingView>
+      </Modal>
+
+      {/* Builder Overflow Actions Menu Modal (⋯) */}
+      <Modal
+        visible={moreMenuOpen}
+        transparent
+        animationType="fade"
+        onRequestClose={closeMoreMenu}
+        onDismiss={() => {
+          const next = pendingMenuActionRef.current;
+          pendingMenuActionRef.current = null;
+          next?.();
+        }}
+      >
+        <View
+          style={{
+            flex: 1,
+            backgroundColor: colors.overlay,
+            justifyContent: 'center',
+            alignItems: 'center',
+            padding: spacing.lg,
+          }}
+        >
+          <Pressable
+            accessibilityRole="button"
+            accessibilityLabel="Close builder actions menu"
+            onPress={closeMoreMenu}
+            style={StyleSheet.absoluteFill}
+          />
+          <View
+            testID="builder-more-menu"
+            style={{
+              width: '100%',
+              maxWidth: 360,
+              backgroundColor: colors.surface,
+              borderRadius: radius.lg,
+              borderCurve: 'continuous',
+              borderWidth: 1,
+              borderColor: colors.border,
+              padding: spacing.sm,
+              gap: 4,
+              shadowColor: '#000000',
+              shadowOffset: { width: 0, height: 10 },
+              shadowOpacity: 0.28,
+              shadowRadius: 24,
+              elevation: 18,
+            }}
+          >
+            <View
+              style={{
+                flexDirection: 'row',
+                alignItems: 'center',
+                justifyContent: 'space-between',
+                paddingHorizontal: spacing.sm,
+                paddingVertical: spacing.xs + 2,
+                borderBottomWidth: 1,
+                borderBottomColor: colors.borderSubtle,
+                marginBottom: 2,
+              }}
+            >
+              <Text style={[typography.caption, { color: colors.textMuted, fontWeight: '700' }]}>
+                Workflow Actions
+              </Text>
+              <Pressable
+                accessibilityRole="button"
+                accessibilityLabel="Close menu"
+                onPress={closeMoreMenu}
+                style={{
+                  width: 28,
+                  height: 28,
+                  borderRadius: radius.sm,
+                  alignItems: 'center',
+                  justifyContent: 'center',
+                }}
+              >
+                <Icon name="close" size={14} color={colors.textSecondary} />
+              </Pressable>
+            </View>
+
+            {/* Copilot */}
+            <Pressable
+              testID="builder-menu-copilot"
+              accessibilityRole="button"
+              onPress={() => {
+                runAfterMoreMenuClose(handleOpenCopilotAction);
+              }}
+              style={({ pressed }) => ({
+                flexDirection: 'row',
+                alignItems: 'center',
+                gap: spacing.sm + 2,
+                minHeight: MIN_TOUCH_TARGET,
+                paddingHorizontal: spacing.sm + 2,
+                paddingVertical: spacing.xs + 2,
+                borderRadius: radius.md,
+                backgroundColor: pressed ? colors.surfaceRaised : 'transparent',
+              })}
+            >
+              <View
+                style={{
+                  width: 32,
+                  height: 32,
+                  borderRadius: radius.sm,
+                  borderWidth: 1,
+                  borderColor: colors.accentBorder,
+                  backgroundColor: colors.accentSoft,
+                  alignItems: 'center',
+                  justifyContent: 'center',
+                }}
+              >
+                <Icon name="sparkles" size={15} color={colors.accent} />
+              </View>
+              <View style={{ flex: 1, minWidth: 0 }}>
+                <Text style={[typography.subhead, { color: colors.text, fontWeight: '600', fontSize: 14 }]}>
+                  Copilot
+                </Text>
+                <Text numberOfLines={1} style={[typography.caption, { color: colors.textMuted }]}>
+                  {draft ? `Continue active draft · rev ${draft.revision}` : 'Draft or refine with an agent'}
+                </Text>
+              </View>
+              <Icon name="chevron-right" size={14} color={colors.textMuted} />
+            </Pressable>
+
+            {/* YAML */}
+            <Pressable
+              testID="builder-menu-yaml"
+              accessibilityRole="button"
+              onPress={() => {
+                selectionHaptic();
+                runAfterMoreMenuClose(() => {
+                  if (isDesktop) {
+                    setDockTab('yaml');
+                  } else {
+                    setYamlModalOpen(true);
+                  }
+                });
+              }}
+              style={({ pressed }) => ({
+                flexDirection: 'row',
+                alignItems: 'center',
+                gap: spacing.sm + 2,
+                minHeight: MIN_TOUCH_TARGET,
+                paddingHorizontal: spacing.sm + 2,
+                paddingVertical: spacing.xs + 2,
+                borderRadius: radius.md,
+                backgroundColor: pressed ? colors.surfaceRaised : 'transparent',
+              })}
+            >
+              <View
+                style={{
+                  width: 32,
+                  height: 32,
+                  borderRadius: radius.sm,
+                  borderWidth: 1,
+                  borderColor: colors.border,
+                  backgroundColor: colors.surfaceMuted,
+                  alignItems: 'center',
+                  justifyContent: 'center',
+                }}
+              >
+                <Icon name="file" size={15} color={colors.textSecondary} />
+              </View>
+              <View style={{ flex: 1, minWidth: 0 }}>
+                <Text style={[typography.subhead, { color: colors.text, fontWeight: '600', fontSize: 14 }]}>
+                  YAML
+                </Text>
+                <Text numberOfLines={1} style={[typography.caption, { color: colors.textMuted }]}>
+                  Inspect or copy bridge-flow/v1 definition
+                </Text>
+              </View>
+              <Icon name="chevron-right" size={14} color={colors.textMuted} />
+            </Pressable>
+
+            {/* Limits & Budgets */}
+            <Pressable
+              testID="builder-menu-limits"
+              accessibilityRole="button"
+              onPress={() => {
+                runAfterMoreMenuClose(openLimitsModal);
+              }}
+              style={({ pressed }) => ({
+                flexDirection: 'row',
+                alignItems: 'center',
+                gap: spacing.sm + 2,
+                minHeight: MIN_TOUCH_TARGET,
+                paddingHorizontal: spacing.sm + 2,
+                paddingVertical: spacing.xs + 2,
+                borderRadius: radius.md,
+                backgroundColor: pressed ? colors.surfaceRaised : 'transparent',
+              })}
+            >
+              <View
+                style={{
+                  width: 32,
+                  height: 32,
+                  borderRadius: radius.sm,
+                  borderWidth: 1,
+                  borderColor: budgetBtnColors.bd,
+                  backgroundColor: budgetBtnColors.bg,
+                  alignItems: 'center',
+                  justifyContent: 'center',
+                }}
+              >
+                <Icon
+                  name={budgetSummary.isCoolingDown ? 'clock' : 'shield'}
+                  size={15}
+                  color={budgetBtnColors.fg}
+                />
+              </View>
+              <View style={{ flex: 1, minWidth: 0 }}>
+                <Text style={[typography.subhead, { color: colors.text, fontWeight: '600', fontSize: 14 }]}>
+                  Limits &amp; Budgets
+                </Text>
+                <Text numberOfLines={1} style={[typography.caption, { color: colors.textMuted }]}>
+                  {budgetSummary.hasLimits || (usage && usage.runs_today > 0)
+                    ? budgetSummary.compactLabel
+                    : 'Daily run caps, cost limits & cooldown'}
+                </Text>
+              </View>
+              {budgetSummary.status === 'exceeded' ? (
+                <Badge label="Cap hit" tone="danger" />
+              ) : budgetSummary.status === 'warning' || budgetSummary.isCoolingDown ? (
+                <Badge label={budgetSummary.isCoolingDown ? 'Cooldown' : 'Near cap'} tone="warning" />
+              ) : (
+                <Icon name="chevron-right" size={14} color={colors.textMuted} />
+              )}
+            </Pressable>
+
+            {/* Dry Run w/ Last Event */}
+            {lastRealEvent && onDryRunWithLastEvent ? (
+              <Pressable
+                testID="builder-menu-dry-run-last-event"
+                accessibilityRole="button"
+                disabled={busy}
+                onPress={() => {
+                  selectionHaptic();
+                  runAfterMoreMenuClose(() => {
+                    void onDryRunWithLastEvent();
+                  });
+                }}
+                style={({ pressed }) => ({
+                  flexDirection: 'row',
+                  alignItems: 'center',
+                  gap: spacing.sm + 2,
+                  minHeight: MIN_TOUCH_TARGET,
+                  paddingHorizontal: spacing.sm + 2,
+                  paddingVertical: spacing.xs + 2,
+                  borderRadius: radius.md,
+                  backgroundColor: pressed ? colors.surfaceRaised : 'transparent',
+                  opacity: busy ? 0.55 : 1,
+                })}
+              >
+                <View
+                  style={{
+                    width: 32,
+                    height: 32,
+                    borderRadius: radius.sm,
+                    borderWidth: 1,
+                    borderColor: colors.accentBorder,
+                    backgroundColor: colors.accentSoft,
+                    alignItems: 'center',
+                    justifyContent: 'center',
+                  }}
+                >
+                  <Icon name="refresh" size={15} color={colors.accent} />
+                </View>
+                <View style={{ flex: 1, minWidth: 0 }}>
+                  <Text style={[typography.subhead, { color: colors.text, fontWeight: '600', fontSize: 14 }]}>
+                    Dry Run w/ Last Event
+                  </Text>
+                  <Text numberOfLines={1} style={[typography.mono, { fontSize: 11, color: colors.textMuted }]}>
+                    {lastEventSummary ?? lastRealEvent.run_id}
+                  </Text>
+                </View>
+                <Icon name="chevron-right" size={14} color={colors.textMuted} />
+              </Pressable>
+            ) : null}
+
+            {/* Destructive: Delete Workflow (User Flows & Drafts only; omitted on Read-Only Built-ins) */}
+            {!effectiveReadOnly && (onDeleteFlow || (draft && onDiscardDraft)) ? (
+              <>
+                <View
+                  style={{
+                    height: 1,
+                    backgroundColor: colors.borderSubtle,
+                    marginVertical: 4,
+                    marginHorizontal: spacing.xs,
+                  }}
+                />
+                <Pressable
+                  testID="builder-menu-delete-flow"
+                  accessibilityRole="button"
+                  disabled={busy}
+                  onPress={() => {
+                    selectionHaptic();
+                    runAfterMoreMenuClose(() => {
+                      if (onDeleteFlow) {
+                        void onDeleteFlow();
+                      } else if (draft && onDiscardDraft) {
+                        void onDiscardDraft();
+                      }
+                    });
+                  }}
+                  style={({ pressed }) => ({
+                    flexDirection: 'row',
+                    alignItems: 'center',
+                    gap: spacing.sm + 2,
+                    minHeight: MIN_TOUCH_TARGET,
+                    paddingHorizontal: spacing.sm + 2,
+                    paddingVertical: spacing.xs + 2,
+                    borderRadius: radius.md,
+                    backgroundColor: pressed ? colors.dangerSoft : 'transparent',
+                    opacity: busy ? 0.55 : 1,
+                  })}
+                >
+                  <View
+                    style={{
+                      width: 32,
+                      height: 32,
+                      borderRadius: radius.sm,
+                      borderWidth: 1,
+                      borderColor: colors.dangerBorder,
+                      backgroundColor: colors.dangerSoft,
+                      alignItems: 'center',
+                      justifyContent: 'center',
+                    }}
+                  >
+                    <Icon name="trash" size={15} color={colors.danger} />
+                  </View>
+                  <View style={{ flex: 1, minWidth: 0 }}>
+                    <Text style={[typography.subhead, { color: colors.danger, fontWeight: '600', fontSize: 14 }]}>
+                      Delete Workflow
+                    </Text>
+                    <Text numberOfLines={1} style={[typography.caption, { color: colors.textMuted }]}>
+                      {draft ? 'Discard active draft and exit' : 'Permanently delete this workflow'}
+                    </Text>
+                  </View>
+                </Pressable>
+              </>
+            ) : null}
+          </View>
+        </View>
       </Modal>
 
       {/* Live YAML Inspector Modal (Mobile & Quick Inspect) */}

@@ -36,7 +36,7 @@ export const FLOW_CATEGORY_META: Record<FlowCategory, FlowCategoryVisual> = {
   github: { label: 'Git / GitHub', icon: 'code-branch', dark: '#a78bfa', light: '#6d28d9' },
   dev: { label: 'Dev & Tests', icon: 'terminal', dark: '#38bdf8', light: '#075985' },
   bridge: { label: 'Bridge', icon: 'layers', dark: '#2dd4bf', light: '#0f766e' },
-  agent: { label: 'Agentic', icon: 'sparkles', dark: '#f59e0b', light: '#92400e' },
+  agent: { label: 'Agents', icon: 'sparkles', dark: '#f59e0b', light: '#92400e' },
   custom: { label: 'Custom', icon: 'layers', dark: '#38bdf8', light: '#075985' },
 };
 
@@ -421,7 +421,7 @@ export function reorderTopLevelSteps(
   return next;
 }
 
-/** Filters Flows for the top pill bar (`All` | `My Flows` | `Built-ins`) + optional search query. */
+/** Filters Flows for `All` | `My Flows` | `Built-ins` + optional search query. */
 export function filterFlowsByTab(
   flows: readonly FlowRecord[],
   filter: FlowListFilter,
@@ -429,8 +429,10 @@ export function filterFlowsByTab(
 ): FlowRecord[] {
   const q = search.trim().toLowerCase();
   return flows.filter((f) => {
-    if (filter === 'builtin' && f.source !== 'builtin') return false;
-    if (filter === 'user' && f.source === 'builtin') return false;
+    if (filter === 'user' && f.source !== 'user') return false;
+    if (filter === 'builtin' && f.source !== 'builtin' && f.source !== 'legacy_autopilot') {
+      return false;
+    }
     if (!q) return true;
     const haystack = [
       f.name,
@@ -990,6 +992,31 @@ export interface CopilotDrawerBounds {
   minOpenHeight: number;
   halfHeight: number;
   maxHeight: number;
+}
+
+/**
+ * Computes systemic scroll bottom clearance for screens inside `<TabScreenFrame>` so the last
+ * card always scrolls completely clear above the bottom tab bar on every platform:
+ * - Desktop Web (left rail): `0`
+ * - iOS (NativeTabs floating Liquid Glass pill top rim at ~84pt): `Math.max(safeBottom, 20) + 84`
+ * - Android native bottom tabs: `safeBottom + 76`
+ * - Mobile Web (non-overlapping flex sibling tab bar): `24`
+ */
+export function computeTabBarBottomInset(
+  platform: string,
+  safeAreaBottom: number,
+  isDesktop = false,
+): number {
+  if (isDesktop) return 0;
+  const safeBottom =
+    Number.isFinite(safeAreaBottom) && safeAreaBottom > 0 ? Math.round(safeAreaBottom) : 0;
+  if (platform === 'ios') {
+    return Math.max(safeBottom, 20) + 84;
+  }
+  if (platform === 'android') {
+    return safeBottom + 76;
+  }
+  return 24;
 }
 
 /**

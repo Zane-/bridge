@@ -7,22 +7,21 @@ import { BridgeTextInput } from '@/components/bridge-text-input';
 import { Icon, type IconName } from '@/components/icon';
 import {
   FLOW_CATEGORY_META,
-  FLOW_RUNTIME_META,
   FLOW_SIDE_EFFECT_META,
 } from '@/lib/flows-helpers';
 import { MIN_TOUCH_TARGET, radius, spacing, typography, useAppTheme } from '@/theme';
 import type { FlowBlockDefinition, FlowBlockKind, FlowCategory } from '@/types/flows';
 
-type BlockFilterKey = 'all' | 'trigger' | FlowCategory;
+export type FlowBlockFilterKey = 'all' | 'trigger' | FlowCategory;
 
-const FILTER_TABS: readonly { key: BlockFilterKey; label: string }[] = [
+export const FLOW_BLOCK_FILTER_TABS: readonly { key: FlowBlockFilterKey; label: string }[] = [
   { key: 'all', label: 'All' },
   { key: 'trigger', label: 'Triggers' },
   { key: 'logic', label: 'Logic' },
   { key: 'github', label: 'Git / GitHub' },
   { key: 'dev', label: 'Dev & Tests' },
   { key: 'bridge', label: 'Bridge' },
-  { key: 'agent', label: 'Agentic' },
+  { key: 'agent', label: 'Agents' },
   { key: 'custom', label: 'Custom' },
 ];
 
@@ -49,6 +48,12 @@ export interface FlowBlockLibraryProps {
   blocks: FlowBlockDefinition[];
   /** Restrict to only `'action'` or `'trigger'` when used as a picker. */
   kindFilter?: FlowBlockKind;
+  /** Controlled search query when hosted under a pinned header bar. */
+  search?: string;
+  /** Controlled category filter when hosted under a pinned header bar. */
+  category?: FlowBlockFilterKey;
+  /** Hide internal search + category controls when the parent header renders them. */
+  hideSearchHeader?: boolean;
   refreshing?: boolean;
   onRefresh?: () => void;
   onInspectBlock: (block: FlowBlockDefinition) => void;
@@ -60,6 +65,9 @@ export interface FlowBlockLibraryProps {
 export function FlowBlockLibrary({
   blocks,
   kindFilter,
+  search: controlledSearch,
+  category: controlledCategory,
+  hideSearchHeader = false,
   refreshing = false,
   onRefresh,
   onInspectBlock,
@@ -68,11 +76,16 @@ export function FlowBlockLibrary({
   onOpenCreateBlock,
 }: FlowBlockLibraryProps) {
   const { colors, mode } = useAppTheme();
-  const [search, setSearch] = useState('');
-  const [category, setCategory] = useState<BlockFilterKey>('all');
+  const [localSearch, setLocalSearch] = useState('');
+  const [localCategory, setLocalCategory] = useState<FlowBlockFilterKey>('all');
+  const search = controlledSearch !== undefined ? controlledSearch : localSearch;
+  const category = controlledCategory !== undefined ? controlledCategory : localCategory;
 
   const tabs = useMemo(
-    () => (kindFilter === 'action' ? FILTER_TABS.filter((t) => t.key !== 'trigger') : FILTER_TABS),
+    () =>
+      kindFilter === 'action'
+        ? FLOW_BLOCK_FILTER_TABS.filter((t) => t.key !== 'trigger')
+        : FLOW_BLOCK_FILTER_TABS,
     [kindFilter],
   );
 
@@ -138,70 +151,107 @@ export function FlowBlockLibrary({
         </Pressable>
       </View>
 
-      {/* Search */}
-      <BridgeTextInput
-        value={search}
-        onChangeText={setSearch}
-        placeholder="Search triggers & actions (e.g. github.post_review, approval)..."
-        placeholderTextColor={colors.textMuted}
-        style={[
-          typography.subhead,
-          {
-            minHeight: 38,
-            paddingHorizontal: spacing.sm + 2,
-            borderRadius: radius.sm,
-            borderWidth: 1,
-            borderColor: colors.border,
-            backgroundColor: colors.surface,
-            color: colors.text,
-          },
-        ]}
-      />
-
-      {/* Category Filter Pills */}
-      <ScrollView
-        horizontal
-        showsHorizontalScrollIndicator={false}
-        contentContainerStyle={{ gap: 6 }}
-      >
-        {tabs.map((tab) => {
-          const active = category === tab.key;
-          return (
-            <Pressable
-              key={tab.key}
-              accessibilityRole="button"
-              accessibilityState={{ selected: active }}
-              onPress={() => setCategory(tab.key)}
-              style={({ pressed }) => ({
-                minHeight: 30,
-                paddingHorizontal: spacing.sm + 4,
-                borderRadius: radius.full,
-                alignItems: 'center',
-                justifyContent: 'center',
-                borderWidth: 1,
-                borderColor: active ? colors.accentBorder : colors.border,
-                backgroundColor: active
-                  ? colors.accentSoft
-                  : pressed
-                    ? colors.surfaceRaised
-                    : colors.surface,
-              })}
-            >
-              <Text
-                style={[
-                  typography.caption,
-                  {
-                    color: active ? colors.accent : colors.textSecondary,
-                    fontWeight: active ? '700' : '600',
-                  },
-                ]}
+      {/* Search + Category Pills (only when standalone, e.g. inside FlowAddBlockModal) */}
+      {!hideSearchHeader ? (
+        <>
+          <View
+            style={{
+              flexDirection: 'row',
+              alignItems: 'center',
+              gap: spacing.xs + 2,
+              backgroundColor: colors.canvas,
+              borderRadius: radius.full,
+              borderWidth: 1,
+              borderColor: search.trim() ? colors.accentBorder : colors.border,
+              paddingLeft: spacing.md,
+              paddingRight: spacing.xs + 2,
+              minHeight: 38,
+            }}
+          >
+            <Icon name="search" size={15} color={colors.textMuted} />
+            <BridgeTextInput
+              value={search}
+              onChangeText={setLocalSearch}
+              placeholder="Search triggers & actions…"
+              placeholderTextColor={colors.textMuted}
+              autoCorrect={false}
+              autoCapitalize="none"
+              returnKeyType="search"
+              style={{
+                flex: 1,
+                alignSelf: 'stretch',
+                color: colors.text,
+                fontSize: 14,
+                paddingVertical: 0,
+                minWidth: 0,
+              }}
+            />
+            {search.length > 0 ? (
+              <Pressable
+                accessibilityRole="button"
+                accessibilityLabel="Clear block search"
+                onPress={() => setLocalSearch('')}
+                hitSlop={8}
+                style={({ pressed }) => ({
+                  width: 24,
+                  height: 24,
+                  borderRadius: radius.full,
+                  alignItems: 'center',
+                  justifyContent: 'center',
+                  backgroundColor: colors.neutralSoft,
+                  opacity: pressed ? 0.7 : 1,
+                })}
               >
-                {tab.label}
-              </Text>
-            </Pressable>
-          );
-        })}
-      </ScrollView>
+                <Icon name="close" size={12} color={colors.textSecondary} />
+              </Pressable>
+            ) : null}
+          </View>
+
+          <ScrollView
+            horizontal
+            showsHorizontalScrollIndicator={false}
+            contentContainerStyle={{ gap: 6 }}
+          >
+            {tabs.map((tab) => {
+              const active = category === tab.key;
+              return (
+                <Pressable
+                  key={tab.key}
+                  accessibilityRole="button"
+                  accessibilityState={{ selected: active }}
+                  onPress={() => setLocalCategory(tab.key)}
+                  style={({ pressed }) => ({
+                    minHeight: 30,
+                    paddingHorizontal: spacing.sm + 4,
+                    borderRadius: radius.full,
+                    alignItems: 'center',
+                    justifyContent: 'center',
+                    borderWidth: 1,
+                    borderColor: active ? colors.accentBorder : colors.border,
+                    backgroundColor: active
+                      ? colors.accentSoft
+                      : pressed
+                        ? colors.surfaceRaised
+                        : colors.surface,
+                  })}
+                >
+                  <Text
+                    style={[
+                      typography.caption,
+                      {
+                        color: active ? colors.accent : colors.textSecondary,
+                        fontWeight: active ? '700' : '600',
+                      },
+                    ]}
+                  >
+                    {tab.label}
+                  </Text>
+                </Pressable>
+              );
+            })}
+          </ScrollView>
+        </>
+      ) : null}
 
       {/* Block Cards */}
       {filtered.length === 0 ? (
@@ -226,7 +276,6 @@ export function FlowBlockLibrary({
       ) : (
         <View style={{ gap: spacing.sm }}>
           {filtered.map((block) => {
-            const rt = FLOW_RUNTIME_META[block.runtime];
             const se = FLOW_SIDE_EFFECT_META[block.side_effects];
             const catMeta = FLOW_CATEGORY_META[block.category] ?? FLOW_CATEGORY_META.custom;
             const catColor = mode === 'light' ? catMeta.light : catMeta.dark;
@@ -280,7 +329,6 @@ export function FlowBlockLibrary({
                 </Text>
 
                 <View style={{ flexDirection: 'row', flexWrap: 'wrap', gap: 5 }}>
-                  <Badge label={rt.label} tone={rt.tone} />
                   <Badge label={se.label} tone={se.tone} />
                   <Badge label={`dry: ${block.dry_run?.mode ?? 'execute_readonly'}`} tone="muted" mono />
                 </View>

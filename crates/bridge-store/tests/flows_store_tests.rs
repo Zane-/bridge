@@ -6,19 +6,19 @@
 
 #![allow(clippy::expect_used, clippy::unwrap_used, clippy::too_many_lines)]
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::path::PathBuf;
 
 use bridge_core::{
-    AppendFlowStepEventInput, AutopilotAction, AutopilotTrigger, BlockCategory, BlockKind,
-    BlockLayer, BridgeError, BridgeStore, BudgetExceededAction, CreateAutopilotRule,
-    CreateFlowDraftInput, CreateFlowRunInput, DraftActorKind, DraftBlockPromoteTarget, DryRunMode,
-    FLOW_SCHEMA_V1, FlowBudgetStatus, FlowConcurrencyConfig, FlowDraftStatus, FlowErrorInfo,
-    FlowLimitsConfig, FlowListFilter, FlowPatchOp, FlowRunFilter, FlowRunState, FlowSource,
-    FlowSpec, FlowStepNode, FlowTriggerSpec, FlowTriggerState, HUB_GLOBAL_SKILL_SCOPE, HubEvent,
-    MutationPlanItem, SideEffects, StepState, UpdateFlowRunInput, UpsertFlowBlockInput,
-    UpsertFlowInput, parse_block_markdown,
+    AppendFlowStepEventInput, AutopilotAction, AutopilotRunOutcome, AutopilotTrigger,
+    BlockCategory, BlockKind, BlockLayer, BridgeError, BridgeStore, BudgetExceededAction,
+    CreateAutopilotRule, CreateFlowDraftInput, CreateFlowRunInput, DraftActorKind,
+    DraftBlockPromoteTarget, DryRunMode, FLOW_SCHEMA_V1, FlowBudgetStatus, FlowConcurrencyConfig,
+    FlowDraftStatus, FlowErrorInfo, FlowLimitsConfig, FlowListFilter, FlowPatchOp, FlowRunFilter,
+    FlowRunState, FlowSource, FlowSpec, FlowStepNode, FlowTriggerSpec, FlowTriggerState,
+    HUB_GLOBAL_SKILL_SCOPE, HubEvent, MutationPlanItem, RecordAutopilotRun, SideEffects, StepState,
+    UpdateFlowRunInput, UpsertFlowBlockInput, UpsertFlowInput, parse_block_markdown,
 };
 use bridge_store::SqliteStore;
 use rusqlite::Connection;
@@ -369,18 +369,19 @@ async fn flows_crud_builtin_catalog_overrides_cloning_and_project_isolation() {
 async fn legacy_autopilots_coexist_project_and_sync_enabled_state() {
     let store = SqliteStore::open_in_memory().expect("open store");
 
+    // Unmatched custom legacy rule (Schedule + PostWakeup has no built-in recipe equivalent).
     let rule = store
         .create_autopilot_rule(CreateAutopilotRule {
             project_slug: "alpha".to_string(),
-            name: "Legacy Verify Rule".to_string(),
-            description: "Runs hub suites on new heads".to_string(),
+            name: "Standup Reminder Rule".to_string(),
+            description: "Posts a scheduled standup prompt to general".to_string(),
             enabled: true,
-            trigger: AutopilotTrigger::PrHeadUpdated,
-            schedule_interval_mins: None,
-            action: AutopilotAction::RunVerify,
-            target_agent: None,
-            channel: Some("reviews".to_string()),
-            prompt_template: String::new(),
+            trigger: AutopilotTrigger::Schedule,
+            schedule_interval_mins: Some(60),
+            action: AutopilotAction::PostWakeup,
+            target_agent: Some("standup-bot".to_string()),
+            channel: Some("general".to_string()),
+            prompt_template: "Post standup update for {project}".to_string(),
             cooldown_secs: Some(90),
             created_by: "zane".to_string(),
         })
@@ -389,7 +390,14 @@ async fn legacy_autopilots_coexist_project_and_sync_enabled_state() {
 
     let projected_id = format!("autopilot-{}", rule.id);
 
-    // Appears in All and Builtin listings, not User.
+    // Appears in All and Builtin listings, NEVER User.
+    assert_eq!(
+        store
+            .list_flows("alpha", FlowListFilter::User)
+            .await
+            .expect("list user empty"),
+        Vec::new()
+    );
     let all = store
         .list_flows("alpha", FlowListFilter::All)
         .await
@@ -399,8 +407,8 @@ async fn legacy_autopilots_coexist_project_and_sync_enabled_state() {
         .find(|f| f.id == projected_id)
         .expect("projected legacy autopilot in All");
     assert_eq!(projected.source, FlowSource::LegacyAutopilot);
-    assert_eq!(projected.name, "Legacy Verify Rule");
-    assert_eq!(projected.trigger_kind, "github.pr_event");
+    assert_eq!(projected.name, "Standup Reminder Rule");
+    assert_eq!(projected.trigger_kind, "schedule.cron");
     assert!(projected.enabled);
 
     let fetched = store
@@ -432,20 +440,305 @@ async fn legacy_autopilots_coexist_project_and_sync_enabled_state() {
         .clone_builtin_flow(
             "alpha",
             &projected_id,
-            Some("Upgraded Verify Flow"),
+            Some("Upgraded Standup Flow"),
             None,
             "zane",
         )
         .await
         .expect("clone legacy autopilot");
     assert_eq!(upgraded.source, FlowSource::User);
-    assert_eq!(upgraded.name, "Upgraded Verify Flow");
+    assert_eq!(upgraded.name, "Upgraded Standup Flow");
     assert!(
         store
             .get_autopilot_rule(&rule.id)
             .await
             .expect("legacy still exists")
             .is_some()
+    );
+}
+
+#[tokio::test]
+async fn legacy_autopilots_deduplicate_into_builtins_and_user_filter_is_strict() {
+    let dir = TempDir::new("legacy-dedupe");
+    let db_path = dir.0.join("bridge.db");
+    let store = SqliteStore::open(&db_path).expect("open store");
+
+    // 1. Legacy rules corresponding to ported built-in recipes.
+    let worktrees_rule = store
+        .create_autopilot_rule(CreateAutopilotRule {
+            project_slug: "alpha".to_string(),
+            name: "Auto-Clean Stale Worktrees".to_string(),
+            description: "Clean stale worktrees".to_string(),
+            enabled: false,
+            trigger: AutopilotTrigger::Schedule,
+            schedule_interval_mins: Some(120),
+            action: AutopilotAction::CleanupWorktrees,
+            target_agent: None,
+            channel: Some("general".to_string()),
+            prompt_template: String::new(),
+            cooldown_secs: Some(1_800),
+            created_by: "zane".to_string(),
+        })
+        .await
+        .expect("create worktrees rule");
+    let (_, worktrees_rule) = store
+        .record_autopilot_run(RecordAutopilotRun {
+            rule_id: worktrees_rule.id.clone(),
+            project_slug: "alpha".to_string(),
+            trigger_ref: "sched:1".to_string(),
+            scope_key: "global".to_string(),
+            outcome: AutopilotRunOutcome::Fired,
+            summary: "Pruned 2 worktrees".to_string(),
+        })
+        .await
+        .expect("record fire 1");
+    let (_, worktrees_rule) = store
+        .record_autopilot_run(RecordAutopilotRun {
+            rule_id: worktrees_rule.id.clone(),
+            project_slug: "alpha".to_string(),
+            trigger_ref: "sched:2".to_string(),
+            scope_key: "global".to_string(),
+            outcome: AutopilotRunOutcome::Fired,
+            summary: "Pruned 1 worktree".to_string(),
+        })
+        .await
+        .expect("record fire 2");
+
+    let rust_cache_rule = store
+        .create_autopilot_rule(CreateAutopilotRule {
+            project_slug: "alpha".to_string(),
+            name: "Rust Cargo Cache Cleanup".to_string(),
+            description: "Sweep idle cargo target dirs".to_string(),
+            enabled: true,
+            trigger: AutopilotTrigger::Schedule,
+            schedule_interval_mins: Some(120),
+            action: AutopilotAction::CleanupCaches,
+            target_agent: None,
+            channel: Some("general".to_string()),
+            prompt_template: "toolchain=rust".to_string(),
+            cooldown_secs: Some(1_800),
+            created_by: "zane".to_string(),
+        })
+        .await
+        .expect("create rust cache rule");
+    let (_, rust_cache_rule) = store
+        .record_autopilot_run(RecordAutopilotRun {
+            rule_id: rust_cache_rule.id.clone(),
+            project_slug: "alpha".to_string(),
+            trigger_ref: "sched:rust:1".to_string(),
+            scope_key: "global".to_string(),
+            outcome: AutopilotRunOutcome::Fired,
+            summary: "Evicted 1.2GB".to_string(),
+        })
+        .await
+        .expect("record rust cache fire");
+
+    // Older/slightly renamed rule with same (PrHeadUpdated, RunVerify) semantics -> still merges!
+    let verify_rule = store
+        .create_autopilot_rule(CreateAutopilotRule {
+            project_slug: "alpha".to_string(),
+            name: "Auto-verify PRs".to_string(),
+            description: "Legacy verify rule".to_string(),
+            enabled: false,
+            trigger: AutopilotTrigger::PrHeadUpdated,
+            schedule_interval_mins: None,
+            action: AutopilotAction::RunVerify,
+            target_agent: None,
+            channel: Some("reviews".to_string()),
+            prompt_template: String::new(),
+            cooldown_secs: Some(60),
+            created_by: "zane".to_string(),
+        })
+        .await
+        .expect("create verify rule");
+
+    // 2. Unmatched custom legacy rule stays LegacyAutopilot (in Builtins, NEVER in My Flows).
+    let custom_legacy = store
+        .create_autopilot_rule(CreateAutopilotRule {
+            project_slug: "alpha".to_string(),
+            name: "Custom Release Ping".to_string(),
+            description: "Custom scheduled wakeup".to_string(),
+            enabled: true,
+            trigger: AutopilotTrigger::Schedule,
+            schedule_interval_mins: Some(240),
+            action: AutopilotAction::PostWakeup,
+            target_agent: Some("release-bot".to_string()),
+            channel: Some("general".to_string()),
+            prompt_template: "Check release queue".to_string(),
+            cooldown_secs: Some(300),
+            created_by: "zane".to_string(),
+        })
+        .await
+        .expect("create custom legacy rule");
+
+    // 3. Toggling a built-in and upserting a built-in with source=User must NEVER turn it into User.
+    let toggled_pg = store
+        .set_flow_enabled("alpha", "pr-guardian", false)
+        .await
+        .expect("toggle pr-guardian");
+    assert_eq!(toggled_pg.source, FlowSource::Builtin);
+    assert!(!toggled_pg.enabled);
+
+    let mut modified_pg_spec = toggled_pg.spec.clone();
+    modified_pg_spec.limits.max_runs_per_day = Some(25);
+    let upserted_pg = store
+        .upsert_flow(UpsertFlowInput {
+            id: Some("pr-guardian".to_string()),
+            project_slug: "alpha".to_string(),
+            name: Some(modified_pg_spec.name.clone()),
+            description: Some(modified_pg_spec.description.clone()),
+            spec_yaml: None,
+            spec: modified_pg_spec,
+            source: FlowSource::User, // Callers like PUT /api/flows/{id} may pass User!
+            builtin_id: None,
+            enabled: Some(true),
+            created_by: "zane".to_string(),
+        })
+        .await
+        .expect("upsert over builtin");
+    assert_eq!(
+        upserted_pg.source,
+        FlowSource::Builtin,
+        "upsert_flow must never flip a built-in flow's source to User"
+    );
+    assert_eq!(upserted_pg.spec.source, FlowSource::Builtin);
+    assert_eq!(upserted_pg.builtin_id.as_deref(), Some("pr-guardian"));
+    assert_eq!(upserted_pg.spec.limits.max_runs_per_day, Some(25));
+
+    // Also simulate a legacy pre-fix persisted built-in row whose `source` column was 'user'.
+    store
+        .set_flow_enabled("alpha", "daily-health", false)
+        .await
+        .expect("materialize daily-health");
+    {
+        let raw_conn = Connection::open(&db_path).expect("open raw conn");
+        raw_conn
+            .execute(
+                "UPDATE flows SET source = 'user', builtin_id = NULL
+                 WHERE project_slug = 'alpha' AND id = 'daily-health'",
+                [],
+            )
+            .expect("corrupt source column");
+    }
+
+    // 4. `FlowListFilter::User` MUST be strictly empty (0 flows)!
+    let user_flows = store
+        .list_flows("alpha", FlowListFilter::User)
+        .await
+        .expect("list user flows");
+    assert_eq!(
+        user_flows,
+        Vec::new(),
+        "My Flows must be empty when no user flows were created"
+    );
+
+    // 5. `FlowListFilter::Builtin` has 16 built-ins + 1 custom unmatched legacy rule (ZERO duplicates).
+    let builtins = store
+        .list_flows("alpha", FlowListFilter::Builtin)
+        .await
+        .expect("list builtins");
+    assert_eq!(
+        builtins.len(),
+        17,
+        "expected 16 built-ins + 1 unmatched custom legacy rule without duplicates"
+    );
+    let ids: BTreeSet<&str> = builtins.iter().map(|f| f.id.as_str()).collect();
+    assert_eq!(ids.len(), builtins.len(), "flow IDs must be unique");
+
+    // Matched legacy rules must NOT appear as duplicate `autopilot-<id>` cards.
+    for dup_id in [
+        format!("autopilot-{}", worktrees_rule.id),
+        format!("autopilot-{}", rust_cache_rule.id),
+        format!("autopilot-{}", verify_rule.id),
+    ] {
+        assert!(
+            !ids.contains(dup_id.as_str()),
+            "matched legacy rule {dup_id} must be merged into its built-in, not duplicated"
+        );
+    }
+
+    // Unmatched custom legacy rule stays LegacyAutopilot in Builtins.
+    let custom_id = format!("autopilot-{}", custom_legacy.id);
+    let custom_rec = builtins
+        .iter()
+        .find(|f| f.id == custom_id)
+        .expect("custom legacy rule in Builtins");
+    assert_eq!(custom_rec.source, FlowSource::LegacyAutopilot);
+
+    // Merged built-ins reflect the legacy rules' enabled state, fire_count, and last_fired_at.
+    let wt = builtins
+        .iter()
+        .find(|f| f.id == "cleanup-worktrees")
+        .expect("cleanup-worktrees");
+    assert_eq!(wt.source, FlowSource::Builtin);
+    assert!(
+        !wt.enabled,
+        "cleanup-worktrees must inherit legacy enabled=false"
+    );
+    assert_eq!(wt.run_count, 2);
+    assert_eq!(wt.last_run_at, worktrees_rule.last_fired_at);
+
+    let wt_get = store
+        .get_flow("alpha", "cleanup-worktrees")
+        .await
+        .expect("get cleanup-worktrees")
+        .expect("exists");
+    assert!(!wt_get.enabled);
+    assert_eq!(wt_get.run_count, 2);
+    assert_eq!(wt_get.last_run_at, worktrees_rule.last_fired_at);
+
+    let rc = builtins
+        .iter()
+        .find(|f| f.id == "rust-cleanup-caches")
+        .expect("rust-cleanup-caches");
+    assert!(rc.enabled);
+    assert_eq!(rc.run_count, 1);
+    assert_eq!(rc.last_run_at, rust_cache_rule.last_fired_at);
+
+    let av = builtins
+        .iter()
+        .find(|f| f.id == "auto-verify-prs")
+        .expect("auto-verify-prs");
+    assert!(
+        !av.enabled,
+        "auto-verify-prs must inherit legacy enabled=false"
+    );
+
+    let dh = builtins
+        .iter()
+        .find(|f| f.id == "daily-health")
+        .expect("daily-health");
+    assert_eq!(
+        dh.source,
+        FlowSource::Builtin,
+        "corrupted persisted built-in row must self-heal back to Builtin"
+    );
+
+    // 6. Toggling `cleanup-worktrees` via Flows keeps source=Builtin and syncs legacy rule!
+    let enabled_wt = store
+        .set_flow_enabled("alpha", "cleanup-worktrees", true)
+        .await
+        .expect("enable cleanup-worktrees");
+    assert!(enabled_wt.enabled);
+    assert_eq!(enabled_wt.source, FlowSource::Builtin);
+    assert_eq!(enabled_wt.run_count, 2);
+    let synced_legacy = store
+        .get_autopilot_rule(&worktrees_rule.id)
+        .await
+        .expect("get synced legacy rule")
+        .expect("still exists");
+    assert!(
+        synced_legacy.enabled,
+        "toggling built-in must synchronize matching legacy autopilot_rule.enabled"
+    );
+
+    // Still zero user flows after toggling!
+    assert_eq!(
+        store
+            .list_flows("alpha", FlowListFilter::User)
+            .await
+            .expect("still no user flows"),
+        Vec::new()
     );
 }
 

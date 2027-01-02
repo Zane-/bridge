@@ -1,11 +1,19 @@
 import { useRouter } from 'expo-router';
 import React, { useCallback, useEffect, useMemo, useState } from 'react';
-import { Pressable, Text, useWindowDimensions, View } from 'react-native';
+import { Modal, Pressable, Text, useWindowDimensions, View } from 'react-native';
 
 import { Badge } from '@/components/badge';
 import {
+  BridgeFilterActiveTags,
+  BridgeFilterDropdown,
+  type BridgeFilterSection,
+} from '@/components/bridge-filter-dropdown';
+import { BridgeTextInput } from '@/components/bridge-text-input';
+import {
+  FLOW_BLOCK_FILTER_TABS,
   FlowAddBlockModal,
   FlowBlockLibrary,
+  type FlowBlockFilterKey,
 } from '@/components/flows/flow-block-library';
 import { FlowBuilderView } from '@/components/flows/flow-builder-view';
 import { FlowCopilotPanel } from '@/components/flows/flow-copilot-panel';
@@ -35,6 +43,7 @@ import type {
 
 type FlowsSubTab = 'flows' | 'runs' | 'blocks';
 type FlowsScreenMode = 'home' | 'builder' | 'replay';
+type RunsFilterKey = 'all' | 'failed' | 'waiting_approval' | 'dry_run' | 'succeeded';
 
 interface InsertTarget {
   index?: number;
@@ -155,6 +164,13 @@ export function FlowsScreen() {
   const [subTab, setSubTab] = useState<FlowsSubTab>('flows');
   const [screenMode, setScreenMode] = useState<FlowsScreenMode>('home');
   const [listFilter, setListFilter] = useState<FlowListFilter>('all');
+  const [flowsSearch, setFlowsSearch] = useState('');
+  const [runsFilter, setRunsFilter] = useState<RunsFilterKey>('all');
+  const [runsSearch, setRunsSearch] = useState('');
+  const [blocksSearch, setBlocksSearch] = useState('');
+  const [blocksCategory, setBlocksCategory] = useState<FlowBlockFilterKey>('all');
+  const [confirmDeleteOpen, setConfirmDeleteOpen] = useState(false);
+  const [deletingFlow, setDeletingFlow] = useState(false);
 
   const [flows, setFlows] = useState<FlowRecord[]>([]);
   const [blocks, setBlocks] = useState<FlowBlockDefinition[]>([]);
@@ -349,7 +365,7 @@ export function FlowsScreen() {
   const activeDraftIdForEvent = activeDraft?.id ?? null;
   const activeFlowIdForEvent = activeFlowRecord?.id ?? null;
   useEffect(() => {
-    if (screenMode !== 'builder' || !projectSlug) {
+    if (screenMode !== 'builder' || !projectSlug || deletingFlow) {
       setLastRealEvent(null);
       return;
     }
@@ -374,12 +390,136 @@ export function FlowsScreen() {
     return () => {
       mounted = false;
     };
-  }, [screenMode, projectSlug, activeDraftIdForEvent, activeFlowIdForEvent, flowsRevision, flowsApi]);
+  }, [
+    screenMode,
+    projectSlug,
+    deletingFlow,
+    activeDraftIdForEvent,
+    activeFlowIdForEvent,
+    flowsRevision,
+    flowsApi,
+  ]);
 
   const activeCount = useMemo(() => flows.filter((f) => f.enabled).length, [flows]);
   const attentionRunsCount = useMemo(
     () => runs.filter((r) => !r.is_dry_run && (r.status === 'failed' || r.status === 'waiting_approval')).length,
     [runs],
+  );
+
+  const flowSourceCounts = useMemo(() => {
+    let user = 0;
+    let builtin = 0;
+    for (const f of flows) {
+      if (f.source === 'user') user += 1;
+      else builtin += 1;
+    }
+    return { all: flows.length, user, builtin };
+  }, [flows]);
+
+  const flowsFilterSections = useMemo<BridgeFilterSection[]>(
+    () => [
+      {
+        id: 'source',
+        label: 'Filter',
+        selected: [listFilter],
+        defaultValue: ['all'],
+        options: [
+          { id: 'all', label: 'All', count: flowSourceCounts.all, icon: 'flows' },
+          { id: 'user', label: 'My Flows', count: flowSourceCounts.user, icon: 'user' },
+          { id: 'builtin', label: 'Built-ins', count: flowSourceCounts.builtin, icon: 'layers' },
+        ],
+        onChange: (next) => {
+          const picked = next[0] as FlowListFilter | undefined;
+          setListFilter(picked === 'user' || picked === 'builtin' ? picked : 'all');
+        },
+      },
+    ],
+    [listFilter, flowSourceCounts],
+  );
+
+  const runsFilterSections = useMemo<BridgeFilterSection[]>(() => {
+    let failed = 0;
+    let waiting = 0;
+    let dry = 0;
+    let succeeded = 0;
+    for (const r of hydratedRuns) {
+      if (r.status === 'failed') failed += 1;
+      if (r.status === 'waiting_approval') waiting += 1;
+      if (r.is_dry_run) dry += 1;
+      if (r.status === 'succeeded' || r.status === 'simulated') succeeded += 1;
+    }
+    return [
+      {
+        id: 'status',
+        label: 'Status',
+        selected: [runsFilter],
+        defaultValue: ['all'],
+        options: [
+          { id: 'all', label: 'All', count: hydratedRuns.length },
+          { id: 'failed', label: 'Failed', count: failed, tone: failed > 0 ? 'danger' : 'neutral' },
+          {
+            id: 'waiting_approval',
+            label: 'Waiting Approval',
+            count: waiting,
+            tone: waiting > 0 ? 'warning' : 'neutral',
+          },
+          { id: 'dry_run', label: 'Dry Runs', count: dry, tone: 'accent' },
+          { id: 'succeeded', label: 'Succeeded', count: succeeded, tone: 'success' },
+        ],
+        onChange: (next) => {
+          setRunsFilter((next[0] as RunsFilterKey | undefined) ?? 'all');
+        },
+      },
+    ];
+  }, [hydratedRuns, runsFilter]);
+
+  const filteredRuns = useMemo(() => {
+    const q = runsSearch.trim().toLowerCase();
+    return hydratedRuns.filter((r) => {
+      if (runsFilter === 'failed' && r.status !== 'failed') return false;
+      if (runsFilter === 'waiting_approval' && r.status !== 'waiting_approval') return false;
+      if (runsFilter === 'dry_run' && !r.is_dry_run) return false;
+      if (runsFilter === 'succeeded' && r.status !== 'succeeded' && r.status !== 'simulated') {
+        return false;
+      }
+      if (!q) return true;
+      const hay = [
+        r.flow_name ?? '',
+        r.flow_id,
+        r.id,
+        r.status,
+        r.trigger_summary ?? '',
+        r.error?.message ?? '',
+      ]
+        .join(' ')
+        .toLowerCase();
+      return hay.includes(q);
+    });
+  }, [hydratedRuns, runsFilter, runsSearch]);
+
+  const blocksFilterSections = useMemo<BridgeFilterSection[]>(
+    () => [
+      {
+        id: 'category',
+        label: 'Category',
+        selected: [blocksCategory],
+        defaultValue: ['all'],
+        options: FLOW_BLOCK_FILTER_TABS.map((tab) => ({
+          id: tab.key,
+          label: tab.label,
+          count:
+            tab.key === 'all'
+              ? mergedBlocks.length
+              : tab.key === 'trigger'
+                ? mergedBlocks.filter((b) => b.kind === 'trigger').length
+                : mergedBlocks.filter((b) => b.category === tab.key).length,
+        })),
+        onChange: (next) => {
+          setBlocksCategory((next[0] as FlowBlockFilterKey | undefined) ?? 'all');
+        },
+      },
+    ],
+    [blocksCategory, mergedBlocks],
   );
 
   const openReplayById = useCallback(
@@ -782,6 +922,50 @@ export function FlowsScreen() {
     }
   }, [activeDraft, flowsApi, bumpFlowsRevision, requestCopilotDetent, showToast]);
 
+  const handleConfirmDeleteFlow = useCallback(async () => {
+    if (deletingFlow) return;
+    setDeletingFlow(true);
+    try {
+      const targetName = editingSpec?.name || activeFlowRecord?.name || 'Untitled Workflow';
+      if (activeFlowRecord && activeFlowRecord.source === 'user') {
+        await flowsApi.deleteFlow(activeFlowRecord.id, projectSlug);
+        setFlows((prev) => prev.filter((f) => f.id !== activeFlowRecord.id));
+        if (activeDraft) {
+          await flowsApi.discardFlowDraft(activeDraft.id).catch(() => {});
+          setDrafts((prev) => prev.filter((d) => d.id !== activeDraft.id));
+        }
+        showToast(`Deleted "${targetName}"`, 'info');
+      } else if (activeDraft) {
+        await flowsApi.discardFlowDraft(activeDraft.id);
+        setDrafts((prev) => prev.filter((d) => d.id !== activeDraft.id));
+        showToast(`Deleted draft "${targetName}"`, 'info');
+      } else {
+        showToast(`Discarded "${targetName}"`, 'info');
+      }
+      setConfirmDeleteOpen(false);
+      setActiveFlowRecord(null);
+      setActiveDraft(null);
+      setEditingSpec(null);
+      requestCopilotDetent('collapsed');
+      setScreenMode('home');
+      bumpFlowsRevision();
+    } catch (err) {
+      showToast(err instanceof Error ? err.message : 'Could not delete workflow', 'danger');
+    } finally {
+      setDeletingFlow(false);
+    }
+  }, [
+    deletingFlow,
+    editingSpec?.name,
+    activeFlowRecord,
+    activeDraft,
+    flowsApi,
+    projectSlug,
+    requestCopilotDetent,
+    bumpFlowsRevision,
+    showToast,
+  ]);
+
   const handleInsertBlockIntoSpec = useCallback(
     (block: FlowBlockDefinition) => {
       if (!editingSpec) {
@@ -1031,6 +1215,7 @@ export function FlowsScreen() {
               ? () => handleCloneBuiltin(activeFlowRecord)
               : undefined
           }
+          onDeleteFlow={isReadOnlyBuiltin ? undefined : () => setConfirmDeleteOpen(true)}
           onOpenAddBlock={(target) => setAddBlockTarget(target)}
           onOpenBlockYaml={(block) =>
             setCustomBlockModal({ visible: true, editingBlock: block })
@@ -1042,7 +1227,7 @@ export function FlowsScreen() {
           renderCopilotDock={isDesktop ? renderCopilotInline : undefined}
         />
 
-        {/* Mobile Persistent Resizable Co-pilot Drawer (peeks cleanly above iOS Liquid Glass navbar when minimized) */}
+        {/* Mobile Persistent Resizable Copilot Drawer (peeks cleanly above iOS Liquid Glass navbar when minimized) */}
         {!isDesktop ? (
           <FlowCopilotPanel
             visible={copilotOpen}
@@ -1088,6 +1273,91 @@ export function FlowsScreen() {
           onTestBlock={(md) => flowsApi.testFlowBlock({ project_slug: projectSlug, markdown: md })}
           onSaveBlock={handleSaveCustomBlock}
         />
+
+        {/* Delete Workflow Confirmation Modal */}
+        <Modal
+          visible={confirmDeleteOpen}
+          transparent
+          animationType="fade"
+          onRequestClose={() => setConfirmDeleteOpen(false)}
+        >
+          <Pressable
+            onPress={() => !deletingFlow && setConfirmDeleteOpen(false)}
+            style={{
+              flex: 1,
+              backgroundColor: 'rgba(2, 6, 23, 0.72)',
+              alignItems: 'center',
+              justifyContent: 'center',
+              padding: spacing.lg,
+            }}
+          >
+            <Pressable
+              onPress={() => {}}
+              style={{
+                width: '100%',
+                maxWidth: 380,
+                backgroundColor: colors.surface,
+                borderRadius: radius.lg,
+                borderCurve: 'continuous',
+                borderWidth: 1,
+                borderColor: colors.border,
+                padding: spacing.lg,
+                gap: spacing.md,
+              }}
+            >
+              <View style={{ flexDirection: 'row', alignItems: 'center', gap: spacing.xs + 2 }}>
+                <Icon name="trash" size={18} color={colors.danger} />
+                <Text style={[typography.headline, { color: colors.text, flex: 1 }]}>
+                  Delete Workflow?
+                </Text>
+              </View>
+              <Text style={[typography.subhead, { color: colors.textSecondary, lineHeight: 20 }]}>
+                {`Remove "${editingSpec.name || 'Untitled Workflow'}"${activeFlowRecord?.source === 'user' ? ' permanently from this project' : ''}? This action cannot be undone.`}
+              </Text>
+              <View style={{ flexDirection: 'row', justifyContent: 'flex-end', gap: spacing.xs + 2 }}>
+                <Pressable
+                  accessibilityRole="button"
+                  disabled={deletingFlow}
+                  onPress={() => setConfirmDeleteOpen(false)}
+                  style={({ pressed }) => ({
+                    minHeight: 36,
+                    paddingHorizontal: spacing.md,
+                    borderRadius: radius.sm,
+                    borderWidth: 1,
+                    borderColor: colors.border,
+                    backgroundColor: colors.surfaceRaised,
+                    alignItems: 'center',
+                    justifyContent: 'center',
+                    opacity: pressed ? 0.8 : 1,
+                  })}
+                >
+                  <Text style={[typography.caption, { color: colors.text, fontWeight: '600' }]}>
+                    Cancel
+                  </Text>
+                </Pressable>
+                <Pressable
+                  accessibilityRole="button"
+                  accessibilityLabel="Confirm delete workflow"
+                  disabled={deletingFlow}
+                  onPress={() => void handleConfirmDeleteFlow()}
+                  style={({ pressed }) => ({
+                    minHeight: 36,
+                    paddingHorizontal: spacing.md,
+                    borderRadius: radius.sm,
+                    backgroundColor: colors.danger,
+                    alignItems: 'center',
+                    justifyContent: 'center',
+                    opacity: deletingFlow ? 0.5 : pressed ? 0.82 : 1,
+                  })}
+                >
+                  <Text style={[typography.caption, { color: '#ffffff', fontWeight: '700' }]}>
+                    {deletingFlow ? 'Deleting…' : 'Delete Workflow'}
+                  </Text>
+                </Pressable>
+              </View>
+            </Pressable>
+          </Pressable>
+        </Modal>
       </View>
     );
   }
@@ -1095,7 +1365,7 @@ export function FlowsScreen() {
   // ===== FLOWS HOME VIEW (Flows | Runs | Blocks) =====
   return (
     <View style={{ flex: 1, minHeight: 0, backgroundColor: colors.canvas }}>
-      {/* Top Header + Segmented Sub-tabs */}
+      {/* Unified Pinned Header Container: Title + Segmented Sub-tabs + Single-Row Search & Filter Dropdown */}
       <View
         style={{
           backgroundColor: colors.surface,
@@ -1123,48 +1393,25 @@ export function FlowsScreen() {
               tone={activeCount > 0 ? 'success' : 'muted'}
             />
           </View>
-          <View style={{ flexDirection: 'row', alignItems: 'center', gap: 6 }}>
-            <Pressable
-              accessibilityRole="button"
-              onPress={() => void handleStartDraft({})}
-              style={({ pressed }) => ({
-                flexDirection: 'row',
-                alignItems: 'center',
-                gap: 5,
-                minHeight: 32,
-                paddingHorizontal: spacing.sm + 4,
-                borderRadius: radius.full,
-                backgroundColor: colors.accentSoft,
-                borderWidth: 1,
-                borderColor: colors.accentBorder,
-                opacity: pressed ? 0.8 : 1,
-              })}
-            >
-              <Icon name="sparkles" size={13} color={colors.accent} />
-              <Text style={[typography.caption, { color: colors.accent, fontWeight: '700' }]}>
-                Draft
-              </Text>
-            </Pressable>
-            <Pressable
-              accessibilityRole="button"
-              onPress={handleCreateBlankFlow}
-              style={({ pressed }) => ({
-                flexDirection: 'row',
-                alignItems: 'center',
-                gap: 5,
-                minHeight: 32,
-                paddingHorizontal: spacing.md,
-                borderRadius: radius.full,
-                backgroundColor: colors.accent,
-                opacity: pressed ? 0.82 : 1,
-              })}
-            >
-              <Icon name="plus" size={13} color={colors.onAccent} />
-              <Text style={[typography.caption, { color: colors.onAccent, fontWeight: '700' }]}>
-                New Flow
-              </Text>
-            </Pressable>
-          </View>
+          <Pressable
+            accessibilityRole="button"
+            onPress={handleCreateBlankFlow}
+            style={({ pressed }) => ({
+              flexDirection: 'row',
+              alignItems: 'center',
+              gap: 5,
+              minHeight: 32,
+              paddingHorizontal: spacing.md,
+              borderRadius: radius.full,
+              backgroundColor: colors.accent,
+              opacity: pressed ? 0.82 : 1,
+            })}
+          >
+            <Icon name="plus" size={13} color={colors.onAccent} />
+            <Text style={[typography.caption, { color: colors.onAccent, fontWeight: '700' }]}>
+              New Flow
+            </Text>
+          </Pressable>
         </View>
 
         {/* Segmented Sub-tabs: Flows | Runs | Blocks */}
@@ -1255,6 +1502,192 @@ export function FlowsScreen() {
             );
           })}
         </View>
+
+        {/* Single-Row Search (with Search Glyph) + BridgeFilterDropdown inside same header container */}
+        {subTab === 'flows' ? (
+          <View style={{ gap: spacing.xs }}>
+            <View style={{ flexDirection: 'row', alignItems: 'center', gap: spacing.xs + 2 }}>
+              <View
+                style={{
+                  flex: 1,
+                  minWidth: 0,
+                  flexDirection: 'row',
+                  alignItems: 'center',
+                  gap: spacing.xs + 2,
+                  backgroundColor: colors.canvas,
+                  borderRadius: radius.full,
+                  borderWidth: 1,
+                  borderColor: flowsSearch.trim() ? colors.accentBorder : colors.border,
+                  paddingLeft: spacing.md,
+                  paddingRight: spacing.xs + 2,
+                  minHeight: 38,
+                }}
+              >
+                <Icon name="search" size={15} color={colors.textMuted} />
+                <BridgeTextInput
+                  value={flowsSearch}
+                  onChangeText={setFlowsSearch}
+                  placeholder="Search flows…"
+                  placeholderTextColor={colors.textMuted}
+                  autoCorrect={false}
+                  autoCapitalize="none"
+                  returnKeyType="search"
+                  style={{
+                    flex: 1,
+                    alignSelf: 'stretch',
+                    color: colors.text,
+                    fontSize: 14,
+                    paddingVertical: 0,
+                    minWidth: 0,
+                  }}
+                />
+                {flowsSearch.length > 0 ? (
+                  <Pressable
+                    accessibilityRole="button"
+                    accessibilityLabel="Clear flows search"
+                    onPress={() => setFlowsSearch('')}
+                    hitSlop={8}
+                    style={({ pressed }) => ({
+                      width: 24,
+                      height: 24,
+                      borderRadius: radius.full,
+                      alignItems: 'center',
+                      justifyContent: 'center',
+                      backgroundColor: colors.neutralSoft,
+                      opacity: pressed ? 0.7 : 1,
+                    })}
+                  >
+                    <Icon name="close" size={12} color={colors.textSecondary} />
+                  </Pressable>
+                ) : null}
+              </View>
+              <BridgeFilterDropdown sections={flowsFilterSections} align="right" compact />
+            </View>
+            <BridgeFilterActiveTags sections={flowsFilterSections} />
+          </View>
+        ) : subTab === 'runs' ? (
+          <View style={{ gap: spacing.xs }}>
+            <View style={{ flexDirection: 'row', alignItems: 'center', gap: spacing.xs + 2 }}>
+              <View
+                style={{
+                  flex: 1,
+                  minWidth: 0,
+                  flexDirection: 'row',
+                  alignItems: 'center',
+                  gap: spacing.xs + 2,
+                  backgroundColor: colors.canvas,
+                  borderRadius: radius.full,
+                  borderWidth: 1,
+                  borderColor: runsSearch.trim() ? colors.accentBorder : colors.border,
+                  paddingLeft: spacing.md,
+                  paddingRight: spacing.xs + 2,
+                  minHeight: 38,
+                }}
+              >
+                <Icon name="search" size={15} color={colors.textMuted} />
+                <BridgeTextInput
+                  value={runsSearch}
+                  onChangeText={setRunsSearch}
+                  placeholder="Search runs…"
+                  placeholderTextColor={colors.textMuted}
+                  autoCorrect={false}
+                  autoCapitalize="none"
+                  returnKeyType="search"
+                  style={{
+                    flex: 1,
+                    alignSelf: 'stretch',
+                    color: colors.text,
+                    fontSize: 14,
+                    paddingVertical: 0,
+                    minWidth: 0,
+                  }}
+                />
+                {runsSearch.length > 0 ? (
+                  <Pressable
+                    accessibilityRole="button"
+                    accessibilityLabel="Clear runs search"
+                    onPress={() => setRunsSearch('')}
+                    hitSlop={8}
+                    style={({ pressed }) => ({
+                      width: 24,
+                      height: 24,
+                      borderRadius: radius.full,
+                      alignItems: 'center',
+                      justifyContent: 'center',
+                      backgroundColor: colors.neutralSoft,
+                      opacity: pressed ? 0.7 : 1,
+                    })}
+                  >
+                    <Icon name="close" size={12} color={colors.textSecondary} />
+                  </Pressable>
+                ) : null}
+              </View>
+              <BridgeFilterDropdown sections={runsFilterSections} align="right" compact />
+            </View>
+            <BridgeFilterActiveTags sections={runsFilterSections} />
+          </View>
+        ) : subTab === 'blocks' ? (
+          <View style={{ gap: spacing.xs }}>
+            <View style={{ flexDirection: 'row', alignItems: 'center', gap: spacing.xs + 2 }}>
+              <View
+                style={{
+                  flex: 1,
+                  minWidth: 0,
+                  flexDirection: 'row',
+                  alignItems: 'center',
+                  gap: spacing.xs + 2,
+                  backgroundColor: colors.canvas,
+                  borderRadius: radius.full,
+                  borderWidth: 1,
+                  borderColor: blocksSearch.trim() ? colors.accentBorder : colors.border,
+                  paddingLeft: spacing.md,
+                  paddingRight: spacing.xs + 2,
+                  minHeight: 38,
+                }}
+              >
+                <Icon name="search" size={15} color={colors.textMuted} />
+                <BridgeTextInput
+                  value={blocksSearch}
+                  onChangeText={setBlocksSearch}
+                  placeholder="Search triggers & actions…"
+                  placeholderTextColor={colors.textMuted}
+                  autoCorrect={false}
+                  autoCapitalize="none"
+                  returnKeyType="search"
+                  style={{
+                    flex: 1,
+                    alignSelf: 'stretch',
+                    color: colors.text,
+                    fontSize: 14,
+                    paddingVertical: 0,
+                    minWidth: 0,
+                  }}
+                />
+                {blocksSearch.length > 0 ? (
+                  <Pressable
+                    accessibilityRole="button"
+                    accessibilityLabel="Clear blocks search"
+                    onPress={() => setBlocksSearch('')}
+                    hitSlop={8}
+                    style={({ pressed }) => ({
+                      width: 24,
+                      height: 24,
+                      borderRadius: radius.full,
+                      alignItems: 'center',
+                      justifyContent: 'center',
+                      backgroundColor: colors.neutralSoft,
+                      opacity: pressed ? 0.7 : 1,
+                    })}
+                  >
+                    <Icon name="close" size={12} color={colors.textSecondary} />
+                  </Pressable>
+                ) : null}
+              </View>
+              <BridgeFilterDropdown sections={blocksFilterSections} align="right" compact />
+            </View>
+            <BridgeFilterActiveTags sections={blocksFilterSections} />
+          </View>
+        ) : null}
       </View>
 
       {/* Active Sub-Tab Body */}
@@ -1265,12 +1698,11 @@ export function FlowsScreen() {
             drafts={drafts}
             blocksById={blocksById}
             filter={listFilter}
-            onChangeFilter={setListFilter}
+            search={flowsSearch}
             loading={loading}
             refreshing={refreshing}
             busyFlowId={busyFlowId}
             onRefresh={() => void loadAll(true)}
-            onDraftWithAgent={(prompt) => void handleStartDraft({ prompt })}
             onResumeDraft={handleResumeDraft}
             onOpenBuilder={handleOpenBuilder}
             onToggleEnabled={(f, en) => void handleToggleEnabled(f, en)}
@@ -1286,7 +1718,8 @@ export function FlowsScreen() {
           />
         ) : subTab === 'runs' ? (
           <FlowRunsView
-            runs={hydratedRuns}
+            runs={filteredRuns}
+            hideFilterBar={true}
             loading={loading}
             refreshing={refreshing}
             debuggingRunId={debuggingRunId}
@@ -1298,6 +1731,9 @@ export function FlowsScreen() {
         ) : (
           <FlowBlockLibrary
             blocks={mergedBlocks}
+            search={blocksSearch}
+            category={blocksCategory}
+            hideSearchHeader={true}
             refreshing={refreshing}
             onRefresh={() => void loadAll(true)}
             onInspectBlock={(block) =>

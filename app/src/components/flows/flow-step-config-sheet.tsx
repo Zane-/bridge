@@ -17,7 +17,6 @@ import { Icon, type IconName } from '@/components/icon';
 import { sortSelectableAgents } from '@/lib/agent-prompt-creators';
 import {
   FLOW_CATEGORY_META,
-  FLOW_RUNTIME_META,
   FLOW_SIDE_EFFECT_META,
   findFlowStep,
   flattenFlowSteps,
@@ -411,7 +410,6 @@ export function FlowStepConfigSheet({
   const cat: FlowCategory = block?.category ?? (isTrigger ? 'core' : 'custom');
   const catVisual = FLOW_CATEGORY_META[cat] ?? FLOW_CATEGORY_META.custom;
   const catColor = mode === 'light' ? catVisual.light : catVisual.dark;
-  const runtimeMeta = FLOW_RUNTIME_META[block?.runtime ?? 'deterministic'];
   const sideEffectMeta = FLOW_SIDE_EFFECT_META[block?.side_effects ?? 'none'];
 
   const renderMagicPicker = (fieldKey: string, widget: FlowInputWidget) => {
@@ -1296,7 +1294,6 @@ export function FlowStepConfigSheet({
 
         {/* Metadata Badges */}
         <View style={{ flexDirection: 'row', flexWrap: 'wrap', gap: 6 }}>
-          <Badge label={runtimeMeta.label} tone={runtimeMeta.tone} />
           <Badge label={sideEffectMeta.label} tone={sideEffectMeta.tone} />
           {block?.dry_run?.mode ? (
             <Badge label={`dry_run: ${block.dry_run.mode}`} tone="muted" mono />

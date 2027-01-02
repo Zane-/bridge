@@ -244,6 +244,26 @@ def check_segmented_tab_style(errors: list[str]) -> None:
                 )
 
 
+def check_tab_bar_scroll_clearance(errors: list[str]) -> None:
+    """TabScreenFrame and BridgeRefreshScrollView must maintain systemic bottom tab-bar clearance."""
+    frame = APP_SRC / "components" / "tab-screen-frame.tsx"
+    scroller = APP_SRC / "components" / "bridge-refresh-scroll-view.tsx"
+    if not frame.exists():
+        errors.append("Missing shared tab frame: app/src/components/tab-screen-frame.tsx")
+    else:
+        text = frame.read_text()
+        if "TabBarInsetContext" not in text or "useTabBarBottomInset" not in text:
+            errors.append(
+                "tab-screen-frame.tsx: must provide TabBarInsetContext and export useTabBarBottomInset() for systemic bottom tab-bar scroll clearance"
+            )
+    if scroller.exists():
+        text = scroller.read_text()
+        if "useTabBarBottomInset" not in text:
+            errors.append(
+                "bridge-refresh-scroll-view.tsx: must consume useTabBarBottomInset() so tab lists always scroll clear above the bottom navbar"
+            )
+
+
 def main() -> int:
     errors: list[str] = []
     check_modal_header_primitive(errors)
@@ -254,6 +274,7 @@ def main() -> int:
     check_custom_loaders_and_refresh(errors)
     check_switch_contrast(errors)
     check_segmented_tab_style(errors)
+    check_tab_bar_scroll_clearance(errors)
 
     if errors:
         print("UI alignment & layout check FAILED:")
@@ -262,7 +283,7 @@ def main() -> int:
         return 1
 
     print(
-        "UI alignment & layout check passed (ModalHeader centering, modal insets, iOS sheet swipe dismissal, container badge-wrap, TextInput centering, switch contrast, segmented tab style, and custom loader/refresh guards verified)."
+        "UI alignment & layout check passed (ModalHeader centering, modal insets, iOS sheet swipe dismissal, container badge-wrap, TextInput centering, switch contrast, segmented tab style, tab-bar scroll clearance, and custom loader/refresh guards verified)."
     )
     return 0
 

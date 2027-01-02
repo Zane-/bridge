@@ -13,8 +13,8 @@ pub mod tools;
 
 pub use hooks::{
     BranchCreateResult, BranchPushResult, BridgeHooks, CreatePullRequestSpec, CreatedPullRequest,
-    FlowDraftDryRunHookOptions, FlowRunHookOptions, FlowRuntimeHooks, NoopBridgeHooks,
-    NoopFlowRuntimeHooks, PullRequestDiff, PullRequestState,
+    CrystallizeBlockHookOptions, FlowDraftDryRunHookOptions, FlowRunHookOptions, FlowRuntimeHooks,
+    NoopBridgeHooks, NoopFlowRuntimeHooks, PullRequestDiff, PullRequestState,
 };
 pub use member::{
     ITEM_GITHUB_FIELDS, MILESTONE_ADMIN_FIELDS, MemberScope, authorize_held_turn, authorize_member,

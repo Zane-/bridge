@@ -1,5 +1,6 @@
 import React from 'react';
-import { Modal, Pressable, ScrollView, Text, View } from 'react-native';
+import { Modal, Pressable, ScrollView, StyleSheet, Text, View } from 'react-native';
+import { useSafeAreaInsets } from 'react-native-safe-area-context';
 
 import { useBridgeStore } from '@/state/bridge-store';
 import { MIN_TOUCH_TARGET, radius, spacing, typography, useAppTheme } from '@/theme';
@@ -15,22 +16,30 @@ export function ProjectPickerModal({
   onClose: () => void;
 }) {
   const { colors } = useAppTheme();
+  const insets = useSafeAreaInsets();
   const { projects, activeProjectSlug, selectProject } = useBridgeStore();
 
   return (
     <Modal visible={visible} transparent animationType="fade" onRequestClose={onClose}>
-      <Pressable
-        onPress={onClose}
+      <View
         style={{
           flex: 1,
-          backgroundColor: colors.overlay,
           justifyContent: 'flex-end',
-          padding: spacing.lg,
+          paddingHorizontal: spacing.lg,
+          paddingTop: spacing.lg,
+          paddingBottom: Math.max(spacing.lg, insets.bottom + spacing.sm),
         }}
       >
         <Pressable
-          onPress={(e) => e.stopPropagation()}
+          accessibilityRole="button"
+          accessibilityLabel="Dismiss project picker"
+          onPress={onClose}
+          style={[StyleSheet.absoluteFill, { backgroundColor: colors.overlay }]}
+        />
+        <View
           style={{
+            position: 'relative',
+            zIndex: 1,
             backgroundColor: colors.surface,
             borderRadius: radius.lg,
             borderCurve: 'continuous',
@@ -67,7 +76,10 @@ export function ProjectPickerModal({
             </Pressable>
           </View>
 
-          <ScrollView contentContainerStyle={{ gap: spacing.xs }}>
+          <ScrollView
+            keyboardShouldPersistTaps="handled"
+            contentContainerStyle={{ gap: spacing.xs }}
+          >
             {projects.length === 0 ? (
               <Text style={[typography.subhead, { color: colors.textMuted, paddingVertical: spacing.lg }]}>
                 No projects configured yet.
@@ -79,6 +91,8 @@ export function ProjectPickerModal({
                   <Pressable
                     key={proj.slug}
                     accessibilityRole="button"
+                    accessibilityLabel={proj.name}
+                    accessibilityState={{ selected }}
                     onPress={() => {
                       onClose();
                       if (!selected) {
@@ -122,8 +136,8 @@ export function ProjectPickerModal({
               })
             )}
           </ScrollView>
-        </Pressable>
-      </Pressable>
+        </View>
+      </View>
     </Modal>
   );
 }

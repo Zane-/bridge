@@ -4945,6 +4945,116 @@ impl BridgeStore for SqliteStore {
         Ok(())
     }
 
+    async fn create_flow_fix_proposal(
+        &self,
+        input: bridge_core::CreateFlowFixProposalInput,
+    ) -> BridgeResult<bridge_core::FlowFixProposal> {
+        let created = self
+            .with_conn(move |conn| flows::create_flow_fix_proposal(conn, &input))
+            .await?;
+        self.emit(HubEvent::FlowFixProposalUpdated(created.clone()));
+        Ok(created)
+    }
+
+    async fn get_flow_fix_proposal(
+        &self,
+        proposal_id: &str,
+    ) -> BridgeResult<Option<bridge_core::FlowFixProposal>> {
+        let proposal_id = proposal_id.to_string();
+        self.with_conn(move |conn| flows::get_flow_fix_proposal(conn, &proposal_id))
+            .await
+    }
+
+    async fn list_flow_fix_proposals(
+        &self,
+        project_slug: &str,
+        flow_id: Option<&str>,
+        run_id: Option<&str>,
+    ) -> BridgeResult<Vec<bridge_core::FlowFixProposal>> {
+        let project_slug = project_slug.to_string();
+        let flow_id = flow_id.map(ToString::to_string);
+        let run_id = run_id.map(ToString::to_string);
+        self.with_conn(move |conn| {
+            flows::list_flow_fix_proposals(
+                conn,
+                &project_slug,
+                flow_id.as_deref(),
+                run_id.as_deref(),
+            )
+        })
+        .await
+    }
+
+    async fn update_flow_fix_proposal(
+        &self,
+        proposal_id: &str,
+        patch: bridge_core::UpdateFlowFixProposalInput,
+    ) -> BridgeResult<bridge_core::FlowFixProposal> {
+        let proposal_id = proposal_id.to_string();
+        let updated = self
+            .with_conn(move |conn| flows::update_flow_fix_proposal(conn, &proposal_id, &patch))
+            .await?;
+        self.emit(HubEvent::FlowFixProposalUpdated(updated.clone()));
+        Ok(updated)
+    }
+
+    async fn create_flow_fixture(
+        &self,
+        input: bridge_core::CreateFlowFixtureInput,
+    ) -> BridgeResult<bridge_core::FlowTestFixture> {
+        self.with_conn(move |conn| flows::create_flow_fixture(conn, &input))
+            .await
+    }
+
+    async fn list_flow_fixtures(
+        &self,
+        project_slug: &str,
+        flow_id: &str,
+    ) -> BridgeResult<Vec<bridge_core::FlowTestFixture>> {
+        let project_slug = project_slug.to_string();
+        let flow_id = flow_id.to_string();
+        self.with_conn(move |conn| flows::list_flow_fixtures(conn, &project_slug, &flow_id))
+            .await
+    }
+
+    async fn get_flow_fixture(
+        &self,
+        fixture_id: &str,
+    ) -> BridgeResult<Option<bridge_core::FlowTestFixture>> {
+        let fixture_id = fixture_id.to_string();
+        self.with_conn(move |conn| flows::get_flow_fixture(conn, &fixture_id))
+            .await
+    }
+
+    async fn delete_flow_fixture(&self, fixture_id: &str) -> BridgeResult<bool> {
+        let fixture_id = fixture_id.to_string();
+        self.with_conn(move |conn| flows::delete_flow_fixture(conn, &fixture_id))
+            .await
+    }
+
+    async fn list_block_execution_samples(
+        &self,
+        project_slug: &str,
+        block_id: &str,
+        limit: usize,
+    ) -> BridgeResult<Vec<bridge_core::BlockExecutionSample>> {
+        let project_slug = project_slug.to_string();
+        let block_id = block_id.to_string();
+        self.with_conn(move |conn| {
+            flows::list_block_execution_samples(conn, &project_slug, &block_id, limit)
+        })
+        .await
+    }
+
+    async fn list_child_flow_runs(
+        &self,
+        parent_run_id: &str,
+    ) -> BridgeResult<Vec<bridge_core::FlowRun>> {
+        let parent_run_id = parent_run_id.to_string();
+        self.with_conn(move |conn| flows::list_child_flow_runs(conn, &parent_run_id))
+            .await
+    }
+
     fn subscribe(&self) -> broadcast::Receiver<HubEvent> {
         self.events.subscribe()
     }

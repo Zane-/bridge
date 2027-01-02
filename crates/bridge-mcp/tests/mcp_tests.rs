@@ -245,6 +245,13 @@ const EXPECTED_LISTED_TOOLS: &[&str] = &[
     "bridge_flow_draft_dry_run",
     "bridge_flow_draft_publish",
     "bridge_flow_draft_discard",
+    "bridge_flow_fix_propose",
+    "bridge_flow_block_crystallize",
+    "bridge_flow_fixture_pin",
+    "bridge_flow_fixtures_run",
+    "bridge_flow_run_diff",
+    "bridge_flow_pack_export",
+    "bridge_flow_pack_import",
 ];
 
 #[tokio::test]
@@ -267,7 +274,7 @@ async fn tools_list_exposes_all_21_valid_strict_schemas() {
     let tools = resp["result"]["tools"]
         .as_array()
         .expect("tools array missing");
-    assert_eq!(tools.len(), 99);
+    assert_eq!(tools.len(), 106);
 
     for name in EXPECTED_LISTED_TOOLS {
         assert!(

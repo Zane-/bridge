@@ -325,7 +325,8 @@ impl DiscordBridge {
             | HubEvent::FlowRunUpdated(_)
             | HubEvent::FlowStepEventRecorded { .. }
             | HubEvent::FlowBlockUpdated { .. }
-            | HubEvent::FlowStepTraceAppended { .. } => Ok(None),
+            | HubEvent::FlowStepTraceAppended { .. }
+            | HubEvent::FlowFixProposalUpdated(_) => Ok(None),
         }
     }
 

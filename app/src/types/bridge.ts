@@ -2487,6 +2487,14 @@ export type HubEvent =
   | {
       type: 'flow_step_updated';
       data: Record<string, unknown>;
+    }
+  | {
+      type: 'flow_proposal_updated';
+      data: Record<string, unknown>;
+    }
+  | {
+      type: 'flow_fixture_updated';
+      data: Record<string, unknown>;
     };
 
 export type DiffSource = 'local_git' | 'github';

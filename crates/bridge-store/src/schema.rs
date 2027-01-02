@@ -1471,6 +1471,10 @@ CREATE INDEX IF NOT EXISTS idx_flow_runs_status
 CREATE INDEX IF NOT EXISTS idx_flow_runs_project_dry_started
     ON flow_runs (project_slug, is_dry_run, flow_id, started_at DESC);
 
+CREATE INDEX IF NOT EXISTS idx_flow_runs_parent
+    ON flow_runs (parent_run_id, started_at ASC, id ASC)
+    WHERE parent_run_id IS NOT NULL;
+
 CREATE TABLE IF NOT EXISTS flow_step_events (
     id TEXT PRIMARY KEY NOT NULL,
     run_id TEXT NOT NULL REFERENCES flow_runs(id) ON DELETE CASCADE,
@@ -1489,11 +1493,57 @@ CREATE TABLE IF NOT EXISTS flow_step_events (
     tokens_used INTEGER NOT NULL DEFAULT 0,
     cost_usd REAL NOT NULL DEFAULT 0.0,
     created_at TEXT NOT NULL,
+    child_run_id TEXT,
     UNIQUE (run_id, seq)
 );
 
 CREATE INDEX IF NOT EXISTS idx_flow_step_events_run_seq
     ON flow_step_events (run_id, seq ASC);
+
+CREATE INDEX IF NOT EXISTS idx_flow_step_events_block_state
+    ON flow_step_events (block_id, state, created_at DESC);
+
+CREATE TABLE IF NOT EXISTS flow_fix_proposals (
+    id TEXT PRIMARY KEY NOT NULL,
+    project_slug TEXT NOT NULL,
+    flow_id TEXT NOT NULL,
+    run_id TEXT NOT NULL,
+    thread_id TEXT,
+    failed_step_id TEXT,
+    title TEXT NOT NULL,
+    diagnosis TEXT NOT NULL DEFAULT '',
+    ops_json TEXT NOT NULL DEFAULT '[]',
+    status TEXT NOT NULL DEFAULT 'proposed',
+    dry_run_id TEXT,
+    dry_run_summary TEXT,
+    applied_run_id TEXT,
+    created_by TEXT NOT NULL DEFAULT '',
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_flow_fix_proposals_project_created
+    ON flow_fix_proposals (project_slug, created_at DESC, id DESC);
+
+CREATE INDEX IF NOT EXISTS idx_flow_fix_proposals_run
+    ON flow_fix_proposals (run_id, created_at DESC, id DESC);
+
+CREATE TABLE IF NOT EXISTS flow_fixtures (
+    id TEXT PRIMARY KEY NOT NULL,
+    project_slug TEXT NOT NULL,
+    flow_id TEXT NOT NULL,
+    name TEXT NOT NULL,
+    description TEXT NOT NULL DEFAULT '',
+    source_run_id TEXT,
+    trigger_id TEXT NOT NULL,
+    trigger_payload_json TEXT NOT NULL DEFAULT 'null',
+    expected_status TEXT NOT NULL DEFAULT 'succeeded',
+    created_by TEXT NOT NULL DEFAULT '',
+    created_at TEXT NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_flow_fixtures_project_flow_created
+    ON flow_fixtures (project_slug, flow_id, created_at DESC, id DESC);
 
 CREATE TABLE IF NOT EXISTS flow_trigger_state (
     flow_id TEXT NOT NULL,
@@ -1627,6 +1677,15 @@ fn ensure_flow_columns(conn: &Connection) -> BridgeResult<()> {
             conn.execute(&format!("ALTER TABLE flow_runs ADD COLUMN {col} {ty}"), [])
                 .map_err(|err| map_sqlite_err(&format!("add flow_runs.{col}"), &err))?;
         }
+    }
+
+    let step_event_cols = table_columns(conn, "flow_step_events")?;
+    if !step_event_cols.contains("child_run_id") {
+        conn.execute(
+            "ALTER TABLE flow_step_events ADD COLUMN child_run_id TEXT",
+            [],
+        )
+        .map_err(|err| map_sqlite_err("add flow_step_events.child_run_id", &err))?;
     }
     Ok(())
 }

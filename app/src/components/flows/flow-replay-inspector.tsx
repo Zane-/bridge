@@ -30,6 +30,7 @@ import { MIN_TOUCH_TARGET, radius, spacing, typography, useAppTheme } from '@/th
 import type {
   FlowBlockDefinition,
   FlowRunDetail,
+  FlowRunSummary,
   FlowSpec,
   FlowStepEvent,
   FlowStepState,
@@ -42,6 +43,13 @@ export interface FlowReplayInspectorProps {
   isDesktop: boolean;
   busy?: boolean;
   debugging?: boolean;
+  breadcrumbs?: { runId: string; label: string }[];
+  onSelectBreadcrumb?: (runId: string) => void;
+  onInspectChildRun?: (childRunId: string) => void;
+  onPinFixture?: (run: FlowRunSummary) => Promise<void> | void;
+  pinningFixture?: boolean;
+  previousRunId?: string | null;
+  onCompareWithRun?: (baseRunId: string, targetRunId: string) => void;
   onBack: () => void;
   onReplayFromStep: (
     fromStepId: string,
@@ -408,6 +416,13 @@ export function FlowReplayInspector({
   isDesktop,
   busy = false,
   debugging = false,
+  breadcrumbs,
+  onSelectBreadcrumb,
+  onInspectChildRun,
+  onPinFixture,
+  pinningFixture = false,
+  previousRunId = null,
+  onCompareWithRun,
   onBack,
   onReplayFromStep,
   onApproveRun,
@@ -919,6 +934,20 @@ export function FlowReplayInspector({
       (entry) => (entry.kind ?? '').toLowerCase() === 'schema_retry' && entry.repaired,
     );
     const isStepStreaming = run.status === 'running' || currentEvent.state === 'running';
+    const childRunId =
+      currentEvent.child_run_id ||
+      (currentEvent.output &&
+      typeof currentEvent.output === 'object' &&
+      !Array.isArray(currentEvent.output) &&
+      typeof (currentEvent.output as Record<string, unknown>).child_run_id === 'string'
+        ? String((currentEvent.output as Record<string, unknown>).child_run_id)
+        : null);
+    const childRunSummary = childRunId
+      ? detail.child_runs?.find((cr) => cr.id === childRunId) ?? null
+      : null;
+    const childRunMeta = childRunSummary
+      ? FLOW_STATE_META[childRunSummary.status] ?? FLOW_STATE_META.queued
+      : null;
 
     return (
       <View style={{ gap: spacing.md }}>
@@ -948,6 +977,100 @@ export function FlowReplayInspector({
             {formatCostShort(currentEvent.tokens_used, currentEvent.cost_usd)}
           </Text>
         </View>
+
+        {/* Nested Sub-Flow Drill-Down Card (logic.call_flow with child_run_id) */}
+        {childRunId ? (
+          <View
+            testID="replay-subflow-drill-card"
+            style={{
+              padding: spacing.sm + 4,
+              borderRadius: radius.md,
+              borderWidth: 1,
+              borderColor: colors.accentBorder,
+              backgroundColor: colors.accentSoft,
+              gap: spacing.sm,
+            }}
+          >
+            <View
+              style={{
+                flexDirection: 'row',
+                alignItems: 'center',
+                justifyContent: 'space-between',
+                flexWrap: 'wrap',
+                gap: 6,
+              }}
+            >
+              <View
+                style={{
+                  flexDirection: 'row',
+                  alignItems: 'center',
+                  gap: 8,
+                  flex: 1,
+                  minWidth: 0,
+                }}
+              >
+                <View
+                  style={{
+                    width: 28,
+                    height: 28,
+                    borderRadius: radius.sm,
+                    backgroundColor: colors.surface,
+                    borderWidth: 1,
+                    borderColor: colors.accentBorder,
+                    alignItems: 'center',
+                    justifyContent: 'center',
+                    flexShrink: 0,
+                  }}
+                >
+                  <Icon name="layers" size={14} color={colors.accent} />
+                </View>
+                <View style={{ flex: 1, minWidth: 0 }}>
+                  <Text
+                    numberOfLines={1}
+                    style={[typography.caption, { color: colors.text, fontWeight: '700', fontSize: 13 }]}
+                  >
+                    {childRunSummary?.flow_name ||
+                      (typeof currentEvent.resolved_inputs?.flow_id === 'string'
+                        ? currentEvent.resolved_inputs.flow_id
+                        : 'Nested Sub-Flow')}
+                  </Text>
+                  <Text numberOfLines={1} style={[typography.mono, { fontSize: 11, color: colors.textMuted }]}>
+                    {childRunId}
+                    {childRunSummary ? ` · ${formatDurationMs(childRunSummary.duration_ms ?? 0)}` : ''}
+                  </Text>
+                </View>
+              </View>
+              {childRunMeta ? <Badge label={childRunMeta.label} tone={childRunMeta.tone} /> : null}
+            </View>
+
+            {onInspectChildRun ? (
+              <Pressable
+                testID="replay-drill-subflow-btn"
+                accessibilityRole="button"
+                accessibilityLabel="Drill Into Sub-Flow"
+                onPress={() => {
+                  selectionHaptic();
+                  onInspectChildRun(childRunId);
+                }}
+                style={({ pressed }) => ({
+                  flexDirection: 'row',
+                  alignItems: 'center',
+                  justifyContent: 'center',
+                  gap: 6,
+                  minHeight: 36,
+                  paddingHorizontal: spacing.md,
+                  borderRadius: radius.sm,
+                  backgroundColor: colors.accent,
+                  opacity: pressed ? 0.85 : 1,
+                })}
+              >
+                <Text style={[typography.caption, { color: colors.onAccent, fontWeight: '700' }]}>
+                  Drill Into Sub-Flow →
+                </Text>
+              </Pressable>
+            ) : null}
+          </View>
+        ) : null}
 
         {/* Secrets Redacted Badge */}
         {redactedSecrets.length > 0 ? (
@@ -1403,7 +1526,72 @@ export function FlowReplayInspector({
           gap: spacing.sm,
         }}
       >
-        {/* Row 1: Back + Flow Name + Status + Debug with Agent + Cards/Graph Toggle */}
+        {/* Nested Sub-Flow Breadcrumb Trail (Parent Flow > Sub-Flow) */}
+        {breadcrumbs && breadcrumbs.length > 1 ? (
+          <ScrollView
+            testID="replay-subflow-breadcrumbs"
+            horizontal
+            showsHorizontalScrollIndicator={false}
+            contentContainerStyle={{
+              flexDirection: 'row',
+              alignItems: 'center',
+              gap: 6,
+            }}
+          >
+            <Icon name="layers" size={12} color={colors.accent} />
+            {breadcrumbs.map((crumb, idx) => {
+              const isLast = idx === breadcrumbs.length - 1;
+              return (
+                <React.Fragment key={`${crumb.runId}-${idx}`}>
+                  {idx > 0 ? (
+                    <Icon name="chevron-right" size={11} color={colors.textMuted} />
+                  ) : null}
+                  {isLast || !onSelectBreadcrumb ? (
+                    <Text
+                      numberOfLines={1}
+                      style={[
+                        typography.caption,
+                        { color: colors.text, fontWeight: '700', fontSize: 12 },
+                      ]}
+                    >
+                      {crumb.label}
+                    </Text>
+                  ) : (
+                    <Pressable
+                      testID={`replay-breadcrumb-${crumb.runId}`}
+                      accessibilityRole="button"
+                      accessibilityLabel={`Return to ${crumb.label}`}
+                      onPress={() => {
+                        selectionHaptic();
+                        onSelectBreadcrumb(crumb.runId);
+                      }}
+                      style={({ pressed }) => ({
+                        paddingHorizontal: 7,
+                        paddingVertical: 3,
+                        borderRadius: radius.xs,
+                        backgroundColor: pressed ? colors.surfaceRaised : colors.accentSoft,
+                        borderWidth: 1,
+                        borderColor: colors.accentBorder,
+                      })}
+                    >
+                      <Text
+                        numberOfLines={1}
+                        style={[
+                          typography.caption,
+                          { color: colors.accent, fontWeight: '700', fontSize: 11.5 },
+                        ]}
+                      >
+                        {crumb.label}
+                      </Text>
+                    </Pressable>
+                  )}
+                </React.Fragment>
+              );
+            })}
+          </ScrollView>
+        ) : null}
+
+        {/* Row 1: Back + Flow Name + Status + Debug with Agent + Pin/Compare + Cards/Graph Toggle */}
         <View
           style={{
             flexDirection: 'row',
@@ -1455,6 +1643,70 @@ export function FlowReplayInspector({
           </View>
 
           <View style={{ flexDirection: 'row', alignItems: 'center', flexWrap: 'wrap', gap: spacing.xs + 2 }}>
+            {!run.is_dry_run && onPinFixture ? (
+              <Pressable
+                testID="replay-pin-fixture-btn"
+                accessibilityRole="button"
+                accessibilityLabel="Pin as Test Fixture"
+                disabled={pinningFixture || busy}
+                onPress={() => {
+                  selectionHaptic();
+                  void onPinFixture(run);
+                }}
+                style={({ pressed }) => ({
+                  flexDirection: 'row',
+                  alignItems: 'center',
+                  gap: 5,
+                  minHeight: 32,
+                  paddingHorizontal: spacing.sm + 3,
+                  borderRadius: radius.sm,
+                  borderWidth: 1,
+                  borderColor: colors.accentBorder,
+                  backgroundColor: colors.accentSoft,
+                  opacity: pinningFixture || busy ? 0.55 : pressed ? 0.82 : 1,
+                })}
+              >
+                {pinningFixture ? (
+                  <BridgeLoader size="xs" color={colors.accent} />
+                ) : (
+                  <Icon name="pin" size={12} color={colors.accent} />
+                )}
+                <Text style={[typography.caption, { color: colors.accent, fontWeight: '700', fontSize: 11.5 }]}>
+                  {pinningFixture ? 'Pinning…' : 'Pin Fixture'}
+                </Text>
+              </Pressable>
+            ) : null}
+
+            {previousRunId && onCompareWithRun && previousRunId !== run.id ? (
+              <Pressable
+                testID="replay-compare-btn"
+                accessibilityRole="button"
+                accessibilityLabel="Compare with previous run"
+                disabled={busy}
+                onPress={() => {
+                  selectionHaptic();
+                  onCompareWithRun(previousRunId, run.id);
+                }}
+                style={({ pressed }) => ({
+                  flexDirection: 'row',
+                  alignItems: 'center',
+                  gap: 5,
+                  minHeight: 32,
+                  paddingHorizontal: spacing.sm + 3,
+                  borderRadius: radius.sm,
+                  borderWidth: 1,
+                  borderColor: colors.border,
+                  backgroundColor: pressed ? colors.surfaceRaised : colors.canvas,
+                  opacity: busy ? 0.55 : 1,
+                })}
+              >
+                <Icon name="diff" size={12} color={colors.textSecondary} />
+                <Text style={[typography.caption, { color: colors.textSecondary, fontWeight: '700', fontSize: 11.5 }]}>
+                  Compare
+                </Text>
+              </Pressable>
+            ) : null}
+
             {isFailedRun ? renderDebugButton(true) : null}
 
             <View

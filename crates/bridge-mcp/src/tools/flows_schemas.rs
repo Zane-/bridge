@@ -241,5 +241,106 @@ pub(crate) fn flow_tool_definitions() -> Vec<ToolDefinition> {
                 &["draft_id"],
             ),
         ),
+        tool(
+            "bridge_flow_fix_propose",
+            "Propose a structured FlowPatchOp fix for a failed Flow run and emit an interactive one-tap Fix Proposal Card (`Dry Run Fix` / `Apply & Replay`) directly inside the run's debug thread.",
+            object(
+                json!({
+                    "run_id": { "type": "string", "description": "Failed FlowRun ID being diagnosed." },
+                    "title": { "type": "string", "description": "Short human-readable proposal title." },
+                    "diagnosis": { "type": "string", "description": "Concise root-cause diagnosis and summary of the proposed fix." },
+                    "ops": { "type": "array", "items": { "type": "object" }, "minItems": 1, "description": "Ordered list of FlowPatchOp operations to repair the Flow." },
+                    "failed_step_id": { "type": "string", "description": "Optional failing step ID (defaults to run.failed_step_id)." },
+                    "thread_id": { "type": "string", "description": "Optional debug thread ID (defaults to run.debug_thread_id)." },
+                    "post_to_thread": { "type": "boolean", "description": "When true (default), posts a Fix Proposal Card marker into the linked debug thread." }
+                }),
+                &["run_id", "title", "ops"],
+            ),
+        ),
+        tool(
+            "bridge_flow_block_crystallize",
+            "Verify and optionally promote a deterministic crystallized version of an agentic or hybrid Flow block against its historical execution samples.",
+            object(
+                json!({
+                    "project": { "type": "string", "description": PROJECT_DESC },
+                    "project_slug": { "type": "string", "description": "Alias of project." },
+                    "block_id": { "type": "string", "description": "Target agentic/hybrid block ID to crystallize." },
+                    "handler": { "type": "string", "description": "Optional deterministic handler URI (e.g. builtin://..., shell://..., http://...)." },
+                    "markdown": { "type": "string", "description": "Optional complete deterministic YAML+Markdown block source." },
+                    "dry_run_only": { "type": "boolean", "description": "When true, verifies samples without promoting the block (default false)." },
+                    "force": { "type": "boolean", "description": "When true, promotes even if match_rate < 1.0 or zero samples exist (default false)." }
+                }),
+                &["block_id"],
+            ),
+        ),
+        tool(
+            "bridge_flow_fixture_pin",
+            "Pin a real historical Flow run's trigger payload (or a custom JSON payload) as a reusable regression test fixture for a Flow.",
+            object(
+                json!({
+                    "project": { "type": "string", "description": PROJECT_DESC },
+                    "project_slug": { "type": "string", "description": "Alias of project." },
+                    "flow_id": { "type": "string", "description": "Target Flow ID." },
+                    "name": { "type": "string", "description": "Human-readable fixture name." },
+                    "description": { "type": "string", "description": "Optional notes describing what this regression fixture checks." },
+                    "source_run_id": { "type": "string", "description": "Optional historical FlowRun ID whose trigger payload should be pinned." },
+                    "trigger_payload": { "type": "object", "description": "Optional custom trigger payload when not pinning from source_run_id." },
+                    "expected_status": { "type": "string", "enum": ["succeeded", "failed", "waiting_approval", "simulated", "cancelled"], "description": "Expected run status (defaults to succeeded)." }
+                }),
+                &["flow_id", "name"],
+            ),
+        ),
+        tool(
+            "bridge_flow_fixtures_run",
+            "Batch dry-run every pinned test fixture for a Flow (or an active FlowDraft) and return pass/fail regression suite results.",
+            object(
+                json!({
+                    "project": { "type": "string", "description": PROJECT_DESC },
+                    "project_slug": { "type": "string", "description": "Alias of project." },
+                    "flow_id": { "type": "string", "description": "Target Flow ID (optional when draft_id is supplied)." },
+                    "draft_id": { "type": "string", "description": "Optional active FlowDraft ID to test against the Flow's pinned fixtures." }
+                }),
+                &[],
+            ),
+        ),
+        tool(
+            "bridge_flow_run_diff",
+            "Compute a step-by-step run-to-run diff (status changes, branch divergence, duration/token/cost deltas, and output path diffs) between two Flow runs.",
+            object(
+                json!({
+                    "base_run_id": { "type": "string", "description": "Baseline FlowRun ID." },
+                    "target_run_id": { "type": "string", "description": "Comparison target FlowRun ID." }
+                }),
+                &["base_run_id", "target_run_id"],
+            ),
+        ),
+        tool(
+            "bridge_flow_pack_export",
+            "Export a portable, secret-redacted shareable Flow Pack (`bridge-flow-pack/v1`) bundling a Flow's YAML specification together with every non-built-in custom block it references.",
+            object(
+                json!({
+                    "project": { "type": "string", "description": PROJECT_DESC },
+                    "project_slug": { "type": "string", "description": "Alias of project." },
+                    "flow_id": { "type": "string", "description": "Flow ID to export." },
+                    "id": { "type": "string", "description": "Alias of flow_id." }
+                }),
+                &[],
+            ),
+        ),
+        tool(
+            "bridge_flow_pack_import",
+            "Validate and import a shareable Flow Pack (`bridge-flow-pack/v1`) into a project, installing bundled custom blocks and upserting the Flow with optional rename.",
+            object(
+                json!({
+                    "project": { "type": "string", "description": PROJECT_DESC },
+                    "project_slug": { "type": "string", "description": "Alias of project." },
+                    "pack": { "type": "object", "description": "FlowPack JSON document (`schema: bridge-flow-pack/v1`)." },
+                    "new_flow_id": { "type": "string", "description": "Optional new Flow ID override on import." },
+                    "new_flow_name": { "type": "string", "description": "Optional new Flow display name override on import." },
+                    "enable": { "type": "boolean", "description": "Optional enabled state override on import." }
+                }),
+                &["pack"],
+            ),
+        ),
     ]
 }

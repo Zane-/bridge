@@ -65,6 +65,7 @@ import {
   resolveGoalTurnBurn,
   shortSha,
 } from '@/lib/goals';
+import { resolveGoalProjectSync } from '@/lib/project-switch';
 import { useBridgeStore } from '@/state/bridge-store';
 import {
   DESKTOP_BREAKPOINT,
@@ -563,11 +564,23 @@ export function GoalDetailScreen({
     if (goal?.status && goal.status !== 'active') setConfirmPause(false);
   }, [goal?.status]);
 
+  const activeProjectSlugRef = useRef(activeProjectSlug);
+  activeProjectSlugRef.current = activeProjectSlug;
+  const hasActiveProject = Boolean(activeProjectSlug);
+  const syncedGoalProjectKeyRef = useRef<string | null>(null);
+
   useEffect(() => {
-    if (goal?.project_slug && activeProjectSlug && goal.project_slug !== activeProjectSlug) {
-      void selectProject(goal.project_slug);
+    const { nextSyncedKey, targetProjectSlug } = resolveGoalProjectSync({
+      lastSyncedKey: syncedGoalProjectKeyRef.current,
+      goalId: goal?.id,
+      goalProjectSlug: goal?.project_slug,
+      currentProjectSlug: activeProjectSlugRef.current,
+    });
+    syncedGoalProjectKeyRef.current = nextSyncedKey;
+    if (targetProjectSlug) {
+      void selectProject(targetProjectSlug);
     }
-  }, [activeProjectSlug, goal?.project_slug, selectProject]);
+  }, [goal?.id, goal?.project_slug, hasActiveProject, selectProject]);
 
   const handleBack = useCallback(() => {
     if (Platform.OS === 'web') {

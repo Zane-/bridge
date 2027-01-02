@@ -2,6 +2,7 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 
+import { mergeDictationTranscript } from '../src/lib/dictation.ts';
 import {
   FLOW_CATEGORY_META,
   FLOW_RUNTIME_META,
@@ -863,4 +864,91 @@ test('resolveCopilotDrawerSnap handles velocity flicks, magnetic detents, and fr
   const customSnap = resolveCopilotDrawerSnap(customH, 0, bounds);
   assert.equal(customSnap.height, customH);
   assert.equal(customSnap.detent, 'expanded');
+});
+
+// ---------- 8. Wave 1: Voice-to-Flow Dictation Merge & Nested Sub-Flow Graph ----------
+
+test('mergeDictationTranscript cleanly combines typed Flow Copilot prompts with dictated speech', () => {
+  const fresh = mergeDictationTranscript('', 'When a PR opens', 'run cargo test');
+  assert.equal(fresh.displayText, 'When a PR opens run cargo test');
+  assert.equal(fresh.committedText, 'When a PR opens');
+  assert.equal(fresh.hasDictatedContent, true);
+
+  const appended = mergeDictationTranscript(
+    'Review every PR',
+    'and post findings to #reviews.',
+    '',
+  );
+  assert.equal(appended.committedText, 'Review every PR and post findings to #reviews.');
+
+  // Punctuation attaches cleanly without inserting an unwanted space
+  const punct = mergeDictationTranscript('Run tests', ', then notify', '');
+  assert.equal(punct.committedText, 'Run tests, then notify');
+});
+
+test('nested logic.call_flow sub-flow steps validate, serialize to YAML, and build clean graph nodes', () => {
+  const blocks = sampleBlocks();
+  blocks.set('logic.call_flow', {
+    id: 'logic.call_flow',
+    version: '1.0.0',
+    kind: 'action',
+    name: 'Call Sub-Flow',
+    description: 'Invokes another Flow in this project and returns its outputs.',
+    category: 'logic',
+    icon: 'layers',
+    color: '#94a3b8',
+    runtime: 'deterministic',
+    handler: 'builtin://logic/call_flow',
+    side_effects: 'none',
+    dry_run: { mode: 'execute_readonly', summary_template: 'Invoke sub-flow' },
+    inputs: {
+      flow_id: { type: 'string', required: true },
+      inputs: { type: 'json' },
+    },
+    outputs: {
+      child_run_id: { type: 'string' },
+      status: { type: 'string' },
+    },
+  });
+
+  const parentSpec = {
+    schema: 'bridge-flow/v1',
+    id: 'release-pipeline',
+    version: '1.0.0',
+    name: 'Release Pipeline',
+    description: 'Calls PR Guardian as a sub-flow.',
+    enabled: true,
+    source: 'user',
+    trigger: { use: 'github.pr_event', with: { events: ['opened'] } },
+    steps: [
+      {
+        id: 'call_guardian',
+        name: 'Run PR Guardian',
+        use: 'logic.call_flow',
+        with: {
+          flow_id: 'pr-guardian',
+          inputs: { pr: '{{trigger.pr.number}}' },
+        },
+      },
+      {
+        id: 'announce',
+        name: 'Announce Result',
+        use: 'bridge.thread_post',
+        with: {
+          channel: 'releases',
+          body: 'Sub-flow {{steps.call_guardian.output.child_run_id}} finished',
+        },
+      },
+    ],
+  };
+
+  assert.deepEqual(validateFlowSpec(parentSpec, blocks), []);
+  const layout = buildFlowGraphLayout(parentSpec, blocks, { compact: true });
+  assert.equal(layout.nodes.length, 3);
+  assert.ok(layout.nodes.some((n) => n.id === 'call_guardian' && n.block_id === 'logic.call_flow'));
+  assert.ok(layout.edges.some((e) => e.from === 'call_guardian' && e.to === 'announce'));
+
+  const yaml = serializeFlowSpecToYaml(parentSpec, 'bridge');
+  assert.match(yaml, /use: logic\.call_flow/);
+  assert.match(yaml, /flow_id: "pr-guardian"/);
 });

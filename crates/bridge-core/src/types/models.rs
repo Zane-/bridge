@@ -1379,6 +1379,8 @@ pub enum HubEvent {
         /// Secret-redacted trace entry payload (`FlowStepTraceEntry` JSON).
         entry: serde_json::Value,
     },
+    /// A closed-loop agent Fix Proposal for a failed Flow run was created, dry-run, or applied.
+    FlowFixProposalUpdated(crate::flow::FlowFixProposal),
 }
 
 impl HubEvent {
@@ -1426,6 +1428,7 @@ impl HubEvent {
             Self::FlowStepEventRecorded { .. } => "flow_step_event",
             Self::FlowBlockUpdated { .. } => "flow_block_updated",
             Self::FlowStepTraceAppended { .. } => "flow_step_trace_appended",
+            Self::FlowFixProposalUpdated(_) => "flow_proposal_updated",
         }
     }
 
@@ -1457,6 +1460,7 @@ impl HubEvent {
             Self::FlowUpdated(flow) => Some(flow.project_slug.as_str()),
             Self::FlowDraftUpdated(draft) => Some(draft.project_slug.as_str()),
             Self::FlowRunUpdated(run) => Some(run.project_slug.as_str()),
+            Self::FlowFixProposalUpdated(proposal) => Some(proposal.project_slug.as_str()),
             Self::SessionUpdated(route) => Some(route.project_slug.as_str()),
             Self::ApprovalUpdated(approval) => Some(approval.project_slug.as_str()),
             Self::RunUpdated(run) => Some(run.project_slug.as_str()),

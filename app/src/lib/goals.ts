@@ -1,10 +1,13 @@
 import type { BadgeTone } from '@/components/badge';
 import type {
+  DispatchRun,
   Goal,
   GoalCheckinCadence,
   GoalEvidence,
   GoalEvidenceSource,
   GoalStatus,
+  ItemStatus,
+  WorkItem,
 } from '@/types/bridge';
 
 export function goalStatusLabel(status: GoalStatus): string {
@@ -246,4 +249,179 @@ export function buildTrendSeries(
     typeof target === 'number' && Number.isFinite(target) ? pctAt(target) : null;
 
   return { points, minValue, maxValue, targetPct, usedLog };
+}
+
+export const MIN_GOAL_DAILY_TURN_BUDGET = 1;
+export const MAX_GOAL_DAILY_TURN_BUDGET = 500;
+export const MIN_GOAL_FLAT_CHECKINS = 1;
+export const MAX_GOAL_FLAT_CHECKINS = 50;
+
+export function parseGoalDailyTurnBudget(raw: string): number | null {
+  const trimmed = raw.trim();
+  if (!/^\d+$/.test(trimmed)) return null;
+  const n = Number(trimmed);
+  if (!Number.isInteger(n) || n < MIN_GOAL_DAILY_TURN_BUDGET || n > MAX_GOAL_DAILY_TURN_BUDGET) {
+    return null;
+  }
+  return n;
+}
+
+export function parseGoalFlatCheckins(raw: string): number | null {
+  const trimmed = raw.trim();
+  if (!/^\d+$/.test(trimmed)) return null;
+  const n = Number(trimmed);
+  if (!Number.isInteger(n) || n < MIN_GOAL_FLAT_CHECKINS || n > MAX_GOAL_FLAT_CHECKINS) {
+    return null;
+  }
+  return n;
+}
+
+export interface GoalActiveWork {
+  liveRuns: DispatchRun[];
+  activeItems: WorkItem[];
+  readyItems: WorkItem[];
+  blockedItems: WorkItem[];
+  totalItems: number;
+}
+
+const ACTIVE_ITEM_RANK: Partial<Record<ItemStatus, number>> = {
+  in_progress: 0,
+  in_review: 1,
+  changes_requested: 2,
+  approved: 3,
+};
+
+const RUN_STATE_RANK: Record<string, number> = {
+  running: 0,
+  claimed: 1,
+  queued: 2,
+};
+
+function isLiveRunState(state: string): boolean {
+  return state === 'running' || state === 'claimed' || state === 'queued';
+}
+
+/**
+ * Resolves live agent runs and active/ready/blocked linked work items belonging to `goal`
+ * (covering the goal's thread, linked threads, linked items + subtasks, linked milestone items,
+ * and their PR scopes).
+ */
+export function resolveGoalActiveWork(
+  goal: Pick<Goal, 'project_slug' | 'thread_id' | 'links'>,
+  projectItems: readonly WorkItem[],
+  activeRuns: readonly DispatchRun[],
+): GoalActiveWork {
+  const slugLower = goal.project_slug.trim().toLowerCase();
+  const scopeKeys = new Set<string>();
+  const linkedItemIds = new Set<string>();
+  const linkedMilestoneIds = new Set<string>();
+
+  if (goal.thread_id?.trim()) {
+    scopeKeys.add(`thread:${goal.thread_id.trim()}`);
+  }
+  for (const link of goal.links ?? []) {
+    const targetId = link.target_id.trim();
+    if (!targetId) continue;
+    if (link.target_kind === 'thread') {
+      scopeKeys.add(`thread:${targetId}`);
+    } else if (link.target_kind === 'item') {
+      linkedItemIds.add(targetId);
+      scopeKeys.add(`item:${targetId}`);
+    } else if (link.target_kind === 'milestone') {
+      linkedMilestoneIds.add(targetId);
+    }
+  }
+
+  const goalItems: WorkItem[] = [];
+  for (const item of projectItems) {
+    if (item.archived_at) continue;
+    if (item.project_slug.trim().toLowerCase() !== slugLower) continue;
+    const matches =
+      linkedItemIds.has(item.id) ||
+      Boolean(item.parent_id && linkedItemIds.has(item.parent_id)) ||
+      Boolean(item.milestone_id && linkedMilestoneIds.has(item.milestone_id));
+    if (!matches) continue;
+    goalItems.push(item);
+    scopeKeys.add(`item:${item.id}`);
+    if (typeof item.pr_number === 'number') {
+      scopeKeys.add(`pr:${item.pr_number}`);
+    }
+  }
+
+  const seenRuns = new Set<string>();
+  const liveRuns: DispatchRun[] = [];
+  for (const run of activeRuns) {
+    if (!isLiveRunState(run.state)) continue;
+    if (run.project_slug.trim().toLowerCase() !== slugLower) continue;
+    if (!scopeKeys.has(run.scope_key) && !scopeKeys.has(run.reply_channel)) continue;
+    if (seenRuns.has(run.id)) continue;
+    seenRuns.add(run.id);
+    liveRuns.push(run);
+  }
+  liveRuns.sort((a, b) => {
+    const rankDiff = (RUN_STATE_RANK[a.state] ?? 9) - (RUN_STATE_RANK[b.state] ?? 9);
+    if (rankDiff !== 0) return rankDiff;
+    return (b.started_at || '').localeCompare(a.started_at || '');
+  });
+
+  const activeItems = goalItems
+    .filter((item) => item.status in ACTIVE_ITEM_RANK)
+    .sort((a, b) => {
+      const rankDiff = (ACTIVE_ITEM_RANK[a.status] ?? 9) - (ACTIVE_ITEM_RANK[b.status] ?? 9);
+      if (rankDiff !== 0) return rankDiff;
+      return (b.updated_at || '').localeCompare(a.updated_at || '');
+    });
+  const readyItems = goalItems.filter((item) => item.status === 'ready');
+  const blockedItems = goalItems.filter((item) => item.status === 'blocked');
+
+  return {
+    liveRuns,
+    activeItems,
+    readyItems,
+    blockedItems,
+    totalItems: goalItems.length,
+  };
+}
+
+/** Concise one-line summary of linked work currently in flight or queued for a goal. */
+export function formatGoalActiveWorkSummary(work: GoalActiveWork): string | null {
+  const parts: string[] = [];
+  const inProgress = work.activeItems.filter((i) => i.status === 'in_progress').length;
+  const inReview = work.activeItems.filter(
+    (i) => i.status === 'in_review' || i.status === 'changes_requested' || i.status === 'approved',
+  ).length;
+  if (inProgress > 0) parts.push(`${inProgress} in progress`);
+  if (inReview > 0) parts.push(`${inReview} in review`);
+  if (work.readyItems.length > 0) parts.push(`${work.readyItems.length} ready`);
+  if (work.blockedItems.length > 0) parts.push(`${work.blockedItems.length} blocked`);
+  return parts.length > 0 ? parts.join(' · ') : null;
+}
+
+/** Short human-readable label for what a live agent run on a goal is currently touching. */
+export function resolveGoalRunTargetLabel(
+  run: Pick<DispatchRun, 'scope_key'>,
+  goal: Pick<Goal, 'thread_id'>,
+  projectItems: readonly WorkItem[],
+): string {
+  const scope = run.scope_key.trim();
+  if (scope.startsWith('item:')) {
+    const id = scope.slice('item:'.length);
+    const item = projectItems.find((i) => i.id === id);
+    if (item) return item.pr_number ? `PR #${item.pr_number} · ${item.title}` : item.title;
+    return `Task ${id.slice(0, 8)}`;
+  }
+  if (scope.startsWith('pr:')) {
+    const num = Number(scope.slice('pr:'.length));
+    const item = Number.isFinite(num)
+      ? projectItems.find((i) => i.pr_number === num)
+      : undefined;
+    if (item) return `PR #${num} · ${item.title}`;
+    return `PR #${scope.slice('pr:'.length)}`;
+  }
+  if (scope.startsWith('thread:')) {
+    const tid = scope.slice('thread:'.length);
+    if (goal.thread_id && tid === goal.thread_id) return 'Goal thread';
+    return 'Linked thread';
+  }
+  return scope;
 }

@@ -397,6 +397,7 @@ fn is_kept_open_for_acs(conn: &Connection, item: &WorkItem) -> BridgeResult<bool
 /// Whether the task is one an agent can be handed right now.
 fn is_free_to_take(conn: &Connection, item: &WorkItem) -> BridgeResult<bool> {
     if item.archived_at.is_some()
+        || item.needs_human
         || item.status != ItemStatus::Ready
         || item.pr_number.is_some()
         || !matches!(item.kind, ItemKind::Task | ItemKind::Bug)
@@ -650,6 +651,7 @@ pub(crate) fn reclaim_unassigned_in_progress_tasks(
                AND status = 'in_progress'
                AND (assignee_id IS NULL OR TRIM(assignee_id) = '')
                AND archived_at IS NULL
+               AND needs_human = 0
                AND external_readonly = 0
                AND pr_number IS NULL
                AND kind IN ('task', 'bug')
@@ -766,7 +768,13 @@ fn milestone_handout_body(agent: &str, item: &WorkItem, milestone_title: &str) -
     )
 }
 
-fn goal_handout_body(agent: &str, item: &WorkItem, goal_id: &str, goal_title: &str) -> String {
+fn goal_handout_body(
+    agent: &str,
+    item: &WorkItem,
+    goal_id: &str,
+    goal_title: &str,
+    steering_focus: Option<&str>,
+) -> String {
     let synced = if item.external_readonly {
         "\nThis task is synced from the repository's task files, so change its status there, in \
          your pull request."
@@ -774,8 +782,12 @@ fn goal_handout_body(agent: &str, item: &WorkItem, goal_id: &str, goal_title: &s
         ""
     };
     let clean_goal = defang_mentions(&goal_title.replace(['\r', '\n'], " "));
+    let focus_block = steering_focus
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map_or_default(|focus| format!("**Current Goal Focus:** {}\n\n", defang_mentions(focus)));
     format!(
-        "@{agent} [Goal Auto-Drive] {title}\nItem: {id} · Priority: {priority} · Goal: {clean_goal} ({goal_id})\n\
+        "{focus_block}@{agent} [Goal Auto-Drive] {title}\nItem: {id} · Priority: {priority} · Goal: {clean_goal} ({goal_id})\n\
          This task is claimed for you under goal autonomous drive; check it still is before \
          you start. Do the work on your own branch, open a pull request and report here. If you \
          cannot do it, release the claim and say why.{synced}",
@@ -798,6 +810,7 @@ enum HandoutSource {
         shift_id: String,
         goal_id: String,
         goal_title: String,
+        steering_focus: Option<String>,
     },
 }
 
@@ -827,8 +840,9 @@ impl HandoutSource {
             Self::GoalAutoDrive {
                 goal_id,
                 goal_title,
+                steering_focus,
                 ..
-            } => goal_handout_body(agent, item, goal_id, goal_title),
+            } => goal_handout_body(agent, item, goal_id, goal_title, steering_focus.as_deref()),
         }
     }
 }
@@ -925,17 +939,18 @@ fn resolve_goal_handout_source(
     if requested_shift != expected_shift_id {
         return Ok(None);
     }
-    let row: Option<(String, String, i64, i64)> = tx
+    let row: Option<(String, String, i64, i64, Option<String>)> = tx
         .query_row(
-            "SELECT title, status, auto_drive, agent_edits
+            "SELECT title, status, auto_drive, agent_edits, steering_focus
              FROM goals
              WHERE id = ?1 AND LOWER(project_slug) = LOWER(?2)",
             params![goal_id, item.project_slug],
-            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
         )
         .optional()
         .map_err(|err| map_sqlite_err("query auto_drive goal for handout", &err))?;
-    let Some((goal_title, status_raw, auto_drive_raw, agent_edits_raw)) = row else {
+    let Some((goal_title, status_raw, auto_drive_raw, agent_edits_raw, steering_focus)) = row
+    else {
         return Ok(None);
     };
     let status = parse_stored_enum::<GoalStatus>("goals.status", &status_raw)?;
@@ -945,10 +960,14 @@ fn resolve_goal_handout_source(
     if !item_belongs_to_goal(tx, goal_id, item)? {
         return Ok(None);
     }
+    let steering_focus = steering_focus
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
     Ok(Some(HandoutSource::GoalAutoDrive {
         shift_id: expected_shift_id,
         goal_id: goal_id.to_string(),
         goal_title,
+        steering_focus,
     }))
 }
 
@@ -1126,6 +1145,9 @@ pub(crate) fn hand_out(
     let Some(item) = fetch_item_by_id(&tx, &input.item_id)? else {
         return Ok(None);
     };
+    if item.needs_human {
+        return Ok(None);
+    }
     let Some(source) = resolve_handout_source(&tx, input, &item, &now_str)? else {
         return Ok(None);
     };
@@ -1185,6 +1207,17 @@ pub(crate) fn close_handout(
         if input.release {
             // A task with a PR (its own, a subtask's, or an open/unknown ref that names it) has
             // work to keep; finished refs must not strand it claimed after a returned/failed turn.
+            // On goal auto-drive shifts, bumping `updated_at` past `closed_at` for non-cancelled
+            // failed/timed-out releases enables bounded smart cross-model retries without waiting
+            // for manual intervention.
+            let release_updated_at = if input.state == HandoutState::Finished
+                && shift_id.starts_with(GOAL_AUTO_DRIVE_SHIFT_PREFIX)
+                && input.note.as_deref() != Some("the turn was cancelled")
+            {
+                bump_past_closed_handouts(&tx, &item_id, now.clone())?
+            } else {
+                now.clone()
+            };
             let sql = format!(
                 "UPDATE work_items
                  SET status = CASE WHEN external_readonly = 1 THEN status ELSE 'ready' END,
@@ -1200,7 +1233,12 @@ pub(crate) fn close_handout(
             let changed = tx
                 .execute(
                     &sql,
-                    params![now, AC_OPEN_ON_MERGE_EXTERNAL_REF_PREFIX, item_id, agent_id],
+                    params![
+                        release_updated_at,
+                        AC_OPEN_ON_MERGE_EXTERNAL_REF_PREFIX,
+                        item_id,
+                        agent_id
+                    ],
                 )
                 .map_err(|err| map_sqlite_err("release handed out work item", &err))?;
             if changed > 0 {

@@ -61,13 +61,22 @@ import type {
   Goal,
   GoalEvidence,
   GoalEvidenceSource,
+  GoalExperiment,
   GoalLink,
   GoalLinkKind,
+  GoalMeeting,
+  GoalMeetingConfig,
   GoalStatus,
+  GoalStepSubmission,
   HandoffPacket,
   CreateGoalInput,
+  StartGoalMeetingInput,
+  SubmitGoalStepInput,
+  TriggerGoalPlanResponse,
   UpdateGoalInput,
   UpdateGoalAutonomyInput,
+  UpsertGoalExperimentInput,
+  UpsertGoalMeetingConfigInput,
   GoalCheckin,
   RunGoalCheckinResponse,
   RecordGoalEvidenceInput,
@@ -721,8 +730,14 @@ export function createBridgeApi(config: ApiClientConfig) {
     listGoalLinks: (id: string) =>
       request<GoalLink[]>('GET', `/api/goals/${encodeURIComponent(id)}/links`),
 
-    addGoalLink: (id: string, payload: { target_kind: GoalLinkKind; target_id: string }) =>
-      request<GoalLink>('POST', `/api/goals/${encodeURIComponent(id)}/links`, payload),
+    addGoalLink: (
+      id: string,
+      payload: {
+        target_kind: GoalLinkKind;
+        target_id: string;
+        checklist_item_id?: string | null;
+      },
+    ) => request<GoalLink>('POST', `/api/goals/${encodeURIComponent(id)}/links`, payload),
 
     removeGoalLink: (id: string, targetKind: GoalLinkKind, targetId: string) =>
       request<{ goal_id: string; target_kind: GoalLinkKind; target_id: string; removed: boolean }>(
@@ -756,6 +771,89 @@ export function createBridgeApi(config: ApiClientConfig) {
       request<RunGoalCheckinResponse>(
         'POST',
         `/api/goals/${encodeURIComponent(id)}/checkin`,
+      ),
+
+    listGoalMeetingConfigs: (id: string) =>
+      request<GoalMeetingConfig[]>(
+        'GET',
+        `/api/goals/${encodeURIComponent(id)}/meeting-configs`,
+      ),
+
+    createGoalMeetingConfig: (id: string, payload: UpsertGoalMeetingConfigInput) =>
+      request<GoalMeetingConfig>(
+        'POST',
+        `/api/goals/${encodeURIComponent(id)}/meeting-configs`,
+        payload,
+      ),
+
+    updateGoalMeetingConfig: (
+      id: string,
+      configId: string,
+      patch: UpsertGoalMeetingConfigInput,
+    ) =>
+      request<GoalMeetingConfig>(
+        'PATCH',
+        `/api/goals/${encodeURIComponent(id)}/meeting-configs/${encodeURIComponent(configId)}`,
+        patch,
+      ),
+
+    deleteGoalMeetingConfig: (id: string, configId: string) =>
+      request<{ deleted: boolean; config_id: string }>(
+        'DELETE',
+        `/api/goals/${encodeURIComponent(id)}/meeting-configs/${encodeURIComponent(configId)}`,
+      ),
+
+    listGoalMeetings: (id: string) =>
+      request<GoalMeeting[]>(
+        'GET',
+        `/api/goals/${encodeURIComponent(id)}/meetings`,
+      ),
+
+    startGoalMeeting: (id: string, payload?: StartGoalMeetingInput) =>
+      request<GoalMeeting>(
+        'POST',
+        `/api/goals/${encodeURIComponent(id)}/meetings/start`,
+        payload ?? {},
+      ),
+
+    cancelGoalMeeting: (id: string, meetingId: string) =>
+      request<GoalMeeting>(
+        'POST',
+        `/api/goals/${encodeURIComponent(id)}/meetings/${encodeURIComponent(meetingId)}/cancel`,
+        {},
+      ),
+
+    triggerGoalPlan: (id: string) =>
+      request<TriggerGoalPlanResponse>(
+        'POST',
+        `/api/goals/${encodeURIComponent(id)}/plan`,
+        {},
+      ),
+
+    listGoalStepSubmissions: (id: string) =>
+      request<GoalStepSubmission[]>(
+        'GET',
+        `/api/goals/${encodeURIComponent(id)}/step-submissions`,
+      ),
+
+    submitGoalStep: (id: string, payload: SubmitGoalStepInput) =>
+      request<GoalStepSubmission>(
+        'POST',
+        `/api/goals/${encodeURIComponent(id)}/step-submissions`,
+        payload,
+      ),
+
+    listGoalExperiments: (id: string) =>
+      request<GoalExperiment[]>(
+        'GET',
+        `/api/goals/${encodeURIComponent(id)}/experiments`,
+      ),
+
+    upsertGoalExperiment: (id: string, payload: UpsertGoalExperimentInput) =>
+      request<GoalExperiment>(
+        'POST',
+        `/api/goals/${encodeURIComponent(id)}/experiments`,
+        payload,
       ),
 
     getHandoff: (params: {

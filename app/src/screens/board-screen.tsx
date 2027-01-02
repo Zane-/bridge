@@ -1,4 +1,4 @@
-import { useFocusEffect, useRouter } from 'expo-router';
+import { useFocusEffect, useLocalSearchParams, useRouter } from 'expo-router';
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   Pressable,
@@ -79,7 +79,23 @@ export function BoardScreen() {
     refreshAll,
   } = useBridgeStore();
 
-  const [viewMode, setViewMode] = useState<'tasks' | 'board' | 'milestones' | 'goals'>('tasks');
+  const { tab: tabParam } = useLocalSearchParams<{ tab?: string }>();
+  const initialViewMode = (() => {
+    const raw = typeof tabParam === 'string' ? tabParam.trim().toLowerCase() : '';
+    if (raw === 'tasks' || raw === 'board' || raw === 'milestones' || raw === 'goals') {
+      return raw;
+    }
+    return 'tasks';
+  })();
+  const [viewMode, setViewMode] = useState<'tasks' | 'board' | 'milestones' | 'goals'>(
+    initialViewMode,
+  );
+  useEffect(() => {
+    const raw = typeof tabParam === 'string' ? tabParam.trim().toLowerCase() : '';
+    if (raw === 'tasks' || raw === 'board' || raw === 'milestones' || raw === 'goals') {
+      setViewMode(raw);
+    }
+  }, [tabParam]);
   const [goalsResetNonce, setGoalsResetNonce] = useState(0);
   const [manualSegment, setManualSegment] = useState<string | null>(null);
   const [createOpen, setCreateOpen] = useState(false);

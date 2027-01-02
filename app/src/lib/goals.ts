@@ -5,6 +5,7 @@ import type {
   Goal,
   GoalAutonomy,
   GoalAutonomyLevel,
+  GoalCheckin,
   GoalCheckinCadence,
   GoalCrewMember,
   GoalCrewRole,
@@ -16,8 +17,10 @@ import type {
   GoalMeetingConfig,
   GoalMeetingStatus,
   GoalStatus,
+  GoalStepSubmission,
   ItemStatus,
   Milestone,
+  Priority,
   UpdateGoalAutonomyInput,
   UpsertGoalMeetingConfigInput,
   WorkItem,
@@ -277,6 +280,7 @@ export const MIN_MEETING_ROUNDS = 1;
 export const MAX_MEETING_ROUNDS = 3;
 export const MIN_MEETING_MAX_TURNS = 2;
 export const MAX_MEETING_MAX_TURNS = 20;
+export const MAX_GOAL_STEERING_FOCUS_CHARS = 1000;
 
 export const GOAL_CREW_ROLES: readonly GoalCrewRole[] = [
   'lead',
@@ -776,6 +780,8 @@ export function resolveGoalActiveWork(
 export interface GoalWorkSummary extends GoalActiveWork {
   allItems: WorkItem[];
   mergedItems: WorkItem[];
+  humanItems: WorkItem[];
+  agentItems: WorkItem[];
   directItemIds: Set<string>;
   milestoneItemIds: Set<string>;
   linkedMilestones: Milestone[];
@@ -832,11 +838,14 @@ export function computeGoalWorkSummary(
   }
 
   const mergedItems = allItems.filter((i) => i.status === 'merged' || i.status === 'closed');
+  const { humanItems, agentItems } = splitGoalWorkItems(allItems);
 
   return {
     ...base,
     allItems,
     mergedItems,
+    humanItems,
+    agentItems,
     directItemIds,
     milestoneItemIds,
     linkedMilestones,
@@ -888,4 +897,463 @@ export function resolveGoalRunTargetLabel(
     return 'Linked thread';
   }
   return scope;
+}
+
+export interface GoalAgentTurnEntry {
+  agent_id: string;
+  turns: number;
+}
+
+export interface GoalTurnBurnSummary {
+  turnsUsedToday: number;
+  dailyTurnBudget: number;
+  budgetRatioPct: number;
+  byAgent: GoalAgentTurnEntry[];
+}
+
+/**
+ * Resolves live daily turn burn and sorted per-agent breakdown for a goal, falling back to
+ * the latest check-in snapshot only on older hubs that do not populate `goal.turns_used_today`.
+ */
+export function resolveGoalTurnBurn(
+  goal: Pick<Goal, 'daily_turn_budget' | 'turns_used_today' | 'turns_by_agent'>,
+  latestCheckin?: Pick<GoalCheckin, 'turns_used_today'> | null,
+): GoalTurnBurnSummary {
+  const rawUsed =
+    typeof goal.turns_used_today === 'number' && Number.isFinite(goal.turns_used_today)
+      ? goal.turns_used_today
+      : typeof latestCheckin?.turns_used_today === 'number' &&
+          Number.isFinite(latestCheckin.turns_used_today)
+        ? latestCheckin.turns_used_today
+        : 0;
+  const turnsUsedToday = Math.max(0, Math.round(rawUsed));
+  const dailyTurnBudget =
+    typeof goal.daily_turn_budget === 'number' && Number.isFinite(goal.daily_turn_budget)
+      ? Math.max(0, Math.round(goal.daily_turn_budget))
+      : 0;
+  const budgetRatioPct =
+    dailyTurnBudget > 0 ? Math.min(100, Math.round((turnsUsedToday / dailyTurnBudget) * 100)) : 0;
+
+  const byAgent: GoalAgentTurnEntry[] = [];
+  if (goal.turns_by_agent && typeof goal.turns_by_agent === 'object') {
+    for (const [agentId, count] of Object.entries(goal.turns_by_agent)) {
+      const trimmed = agentId.trim();
+      if (!trimmed || typeof count !== 'number' || !Number.isFinite(count) || count <= 0) {
+        continue;
+      }
+      byAgent.push({ agent_id: trimmed, turns: Math.round(count) });
+    }
+  }
+  byAgent.sort((a, b) => {
+    if (b.turns !== a.turns) return b.turns - a.turns;
+    return a.agent_id.localeCompare(b.agent_id);
+  });
+
+  return {
+    turnsUsedToday,
+    dailyTurnBudget,
+    budgetRatioPct,
+    byAgent,
+  };
+}
+
+/** Formats per-agent turn counts compactly (e.g. `dev-a 14 · dev-b 9`). */
+export function formatAgentTurnBreakdown(
+  entries: readonly GoalAgentTurnEntry[],
+  agentLabelById?: ReadonlyMap<string, string>,
+  maxShown = 4,
+): string | null {
+  if (entries.length === 0) return null;
+  const shown = entries.slice(0, Math.max(1, maxShown)).map((entry) => {
+    const label = agentLabelById?.get(entry.agent_id.toLowerCase()) || entry.agent_id;
+    return `${label} ${entry.turns}`;
+  });
+  const overflow = entries.length - shown.length;
+  if (overflow > 0) shown.push(`+${overflow}`);
+  return shown.join(' · ');
+}
+
+export function isWorkItemDone(item: Pick<WorkItem, 'status'>): boolean {
+  return item.status === 'merged' || item.status === 'closed';
+}
+
+export interface GoalHumanAgentSplit {
+  humanItems: WorkItem[];
+  agentItems: WorkItem[];
+}
+
+/**
+ * Splits linked goal work into open human-only items (`needs_human === true && !done`)
+ * versus agent-driveable / completed items.
+ */
+export function splitGoalWorkItems(items: readonly WorkItem[]): GoalHumanAgentSplit {
+  const humanItems: WorkItem[] = [];
+  const agentItems: WorkItem[] = [];
+  for (const item of items) {
+    if (item.needs_human === true && !isWorkItemDone(item)) {
+      humanItems.push(item);
+    } else {
+      agentItems.push(item);
+    }
+  }
+  return { humanItems, agentItems };
+}
+
+export interface GoalChecklistStepProgress {
+  stepId: string;
+  total: number;
+  merged: number;
+  inProgress: number;
+  inReview: number;
+  ready: number;
+  blocked: number;
+  needsHuman: number;
+  pct: number;
+  allMerged: boolean;
+  summaryLabel: string;
+  items: WorkItem[];
+}
+
+/**
+ * Rolls up linked tasks (direct item links, child subtasks, and items inside linked milestones)
+ * tagged to each qualitative checklist step.
+ */
+export function computeGoalChecklistProgress(
+  goal: Pick<Goal, 'project_slug' | 'checklist' | 'links'>,
+  projectItems: readonly WorkItem[],
+): Record<string, GoalChecklistStepProgress> {
+  const slugLower = goal.project_slug.trim().toLowerCase();
+  const directItemsByStep = new Map<string, Set<string>>();
+  const milestonesByStep = new Map<string, Set<string>>();
+
+  for (const link of goal.links ?? []) {
+    const stepId = link.checklist_item_id?.trim();
+    const targetId = link.target_id.trim();
+    if (!stepId || !targetId) continue;
+    if (link.target_kind === 'item') {
+      let set = directItemsByStep.get(stepId);
+      if (!set) {
+        set = new Set<string>();
+        directItemsByStep.set(stepId, set);
+      }
+      set.add(targetId);
+    } else if (link.target_kind === 'milestone') {
+      let set = milestonesByStep.get(stepId);
+      if (!set) {
+        set = new Set<string>();
+        milestonesByStep.set(stepId, set);
+      }
+      set.add(targetId);
+    }
+  }
+
+  const eligibleItems = projectItems.filter(
+    (item) => !item.archived_at && item.project_slug.trim().toLowerCase() === slugLower,
+  );
+
+  const result: Record<string, GoalChecklistStepProgress> = {};
+  for (const step of goal.checklist ?? []) {
+    const directIds = directItemsByStep.get(step.id);
+    const milestoneIds = milestonesByStep.get(step.id);
+    const matched: WorkItem[] = [];
+    if (directIds || milestoneIds) {
+      for (const item of eligibleItems) {
+        const matchesDirect = Boolean(
+          directIds &&
+            (directIds.has(item.id) || (item.parent_id && directIds.has(item.parent_id))),
+        );
+        const matchesMilestone = Boolean(
+          milestoneIds && item.milestone_id && milestoneIds.has(item.milestone_id),
+        );
+        if (matchesDirect || matchesMilestone) {
+          matched.push(item);
+        }
+      }
+    }
+
+    const total = matched.length;
+    let merged = 0;
+    let inProgress = 0;
+    let inReview = 0;
+    let ready = 0;
+    let blocked = 0;
+    let needsHuman = 0;
+
+    for (const item of matched) {
+      if (isWorkItemDone(item)) {
+        merged += 1;
+      } else {
+        if (item.status === 'in_progress') inProgress += 1;
+        else if (
+          item.status === 'in_review' ||
+          item.status === 'changes_requested' ||
+          item.status === 'approved'
+        ) {
+          inReview += 1;
+        } else if (item.status === 'ready') ready += 1;
+        else if (item.status === 'blocked') blocked += 1;
+        if (item.needs_human === true) needsHuman += 1;
+      }
+    }
+
+    const pct = total > 0 ? Math.round((merged / total) * 100) : 0;
+    const allMerged = total > 0 && merged === total;
+    let summaryLabel = '';
+    if (total > 0) {
+      if (allMerged) {
+        summaryLabel = step.done
+          ? `${merged}/${total} linked tasks merged`
+          : 'All linked tasks merged — ready for sign-off';
+      } else {
+        const parts = [`${merged}/${total} merged`];
+        if (inProgress > 0) parts.push(`${inProgress} in progress`);
+        if (inReview > 0) parts.push(`${inReview} in review`);
+        if (ready > 0) parts.push(`${ready} ready`);
+        if (blocked > 0) parts.push(`${blocked} blocked`);
+        if (needsHuman > 0) parts.push(`${needsHuman} needs human`);
+        summaryLabel = parts.join(' · ');
+      }
+    }
+
+    result[step.id] = {
+      stepId: step.id,
+      total,
+      merged,
+      inProgress,
+      inReview,
+      ready,
+      blocked,
+      needsHuman,
+      pct,
+      allMerged,
+      summaryLabel,
+      items: matched,
+    };
+  }
+
+  return result;
+}
+
+const WORK_GROUP_STATUS_RANK: Record<ItemStatus, number> = {
+  in_progress: 0,
+  in_review: 1,
+  changes_requested: 2,
+  approved: 3,
+  blocked: 4,
+  ready: 5,
+  backlog: 6,
+  merged: 7,
+  closed: 8,
+};
+
+const WORK_GROUP_PRIORITY_RANK: Record<Priority, number> = {
+  P0: 0,
+  P1: 1,
+  P2: 2,
+  P3: 3,
+};
+
+function sortWorkGroupItems(items: readonly WorkItem[]): WorkItem[] {
+  return [...items].sort((a, b) => {
+    const statusDiff = (WORK_GROUP_STATUS_RANK[a.status] ?? 9) - (WORK_GROUP_STATUS_RANK[b.status] ?? 9);
+    if (statusDiff !== 0) return statusDiff;
+    const prioDiff = (WORK_GROUP_PRIORITY_RANK[a.priority] ?? 9) - (WORK_GROUP_PRIORITY_RANK[b.priority] ?? 9);
+    if (prioDiff !== 0) return prioDiff;
+    return (b.updated_at || '').localeCompare(a.updated_at || '');
+  });
+}
+
+export interface GoalMilestoneWorkGroup {
+  id: string;
+  milestone: Milestone | null;
+  title: string;
+  items: WorkItem[];
+  doneCount: number;
+  totalCount: number;
+  completionPct: number;
+}
+
+/**
+ * Groups goal work items under their linked Milestone headers (ordered by `sort_order`)
+ * plus an `"Unassigned / Direct Tasks"` group for items not belonging to a linked milestone.
+ */
+export function groupGoalWorkByMilestone(
+  allItems: readonly WorkItem[],
+  linkedMilestones: readonly Milestone[],
+): GoalMilestoneWorkGroup[] {
+  const sortedMilestones = [...linkedMilestones].sort((a, b) => {
+    if (a.sort_order !== b.sort_order) return a.sort_order - b.sort_order;
+    return (a.created_at || '').localeCompare(b.created_at || '');
+  });
+
+  const milestoneIdSet = new Set(sortedMilestones.map((m) => m.id));
+  const itemsByMilestone = new Map<string, WorkItem[]>();
+  const directItems: WorkItem[] = [];
+
+  for (const item of allItems) {
+    if (item.milestone_id && milestoneIdSet.has(item.milestone_id)) {
+      const list = itemsByMilestone.get(item.milestone_id);
+      if (list) list.push(item);
+      else itemsByMilestone.set(item.milestone_id, [item]);
+    } else {
+      directItems.push(item);
+    }
+  }
+
+  const groups: GoalMilestoneWorkGroup[] = sortedMilestones.map((ms) => {
+    const grouped = sortWorkGroupItems(itemsByMilestone.get(ms.id) ?? []);
+    const doneCount = grouped.filter((item) => isWorkItemDone(item)).length;
+    const totalCount = grouped.length;
+    const completionPct = totalCount > 0 ? Math.round((doneCount / totalCount) * 100) : 0;
+    return {
+      id: `milestone:${ms.id}`,
+      milestone: ms,
+      title: ms.title,
+      items: grouped,
+      doneCount,
+      totalCount,
+      completionPct,
+    };
+  });
+
+  if (directItems.length > 0) {
+    const sortedDirect = sortWorkGroupItems(directItems);
+    const doneCount = sortedDirect.filter((item) => isWorkItemDone(item)).length;
+    const totalCount = sortedDirect.length;
+    groups.push({
+      id: 'direct',
+      milestone: null,
+      title: 'Unassigned / Direct Tasks',
+      items: sortedDirect,
+      doneCount,
+      totalCount,
+      completionPct: totalCount > 0 ? Math.round((doneCount / totalCount) * 100) : 0,
+    });
+  }
+
+  return groups;
+}
+
+/** Counts unresolved (`!merged && !closed`) dependencies listed in `item.blocked_by`. */
+export function countOpenBlockers(
+  item: Pick<WorkItem, 'blocked_by'>,
+  itemsById: ReadonlyMap<string, Pick<WorkItem, 'id' | 'status'>>,
+): number {
+  const seen = new Set<string>();
+  let open = 0;
+  for (const rawId of item.blocked_by ?? []) {
+    const id = rawId.trim();
+    if (!id || seen.has(id)) continue;
+    seen.add(id);
+    const dep = itemsById.get(id);
+    if (!dep || !isWorkItemDone(dep)) {
+      open += 1;
+    }
+  }
+  return open;
+}
+
+export type GoalProofSourceKind = 'evidence' | 'experiment' | 'step_submission';
+
+export interface GoalProofItem {
+  attachmentId: string;
+  sourceKind: GoalProofSourceKind;
+  sourceLabel: 'Evidence' | 'Experiment' | 'Step Sign-off';
+  timestamp: string;
+  actor: string;
+  title?: string;
+  summary: string;
+  deltaLabel?: string | null;
+  sourceId: string;
+}
+
+const PROOF_SOURCE_RANK: Record<GoalProofSourceKind, number> = {
+  step_submission: 0,
+  experiment: 1,
+  evidence: 2,
+};
+
+/**
+ * Gathers every unique `attachment_id` across evidence, experiments, and step sign-off submissions,
+ * ordered chronologically (newest first) with source metadata for the Proof & Renders Gallery.
+ */
+export function collectGoalProofItems(
+  evidence: readonly GoalEvidence[],
+  experiments: readonly GoalExperiment[],
+  stepSubmissions: readonly GoalStepSubmission[],
+  metricUnit?: string | null,
+): GoalProofItem[] {
+  const candidates: GoalProofItem[] = [];
+
+  for (const ev of evidence) {
+    const attachmentId = ev.attachment_id?.trim();
+    if (!attachmentId) continue;
+    const metricLabel =
+      typeof ev.value === 'number' && Number.isFinite(ev.value)
+        ? formatMetricValue(ev.value, metricUnit)
+        : null;
+    candidates.push({
+      attachmentId,
+      sourceKind: 'evidence',
+      sourceLabel: 'Evidence',
+      timestamp: ev.created_at || '',
+      actor: ev.recorded_by,
+      summary: ev.summary?.trim() || metricLabel || goalEvidenceSourceLabel(ev.source),
+      deltaLabel: metricLabel,
+      sourceId: ev.id,
+    });
+  }
+
+  for (const exp of experiments) {
+    const delta = formatExperimentDelta(exp, metricUnit);
+    for (const rawId of exp.attachment_ids ?? []) {
+      const attachmentId = rawId?.trim();
+      if (!attachmentId) continue;
+      candidates.push({
+        attachmentId,
+        sourceKind: 'experiment',
+        sourceLabel: 'Experiment',
+        timestamp: exp.updated_at || exp.created_at || '',
+        actor: exp.proposed_by,
+        title: exp.title,
+        summary: exp.outcome_notes?.trim() || exp.hypothesis?.trim() || exp.title,
+        deltaLabel: delta ? `Δ ${delta}` : null,
+        sourceId: exp.id,
+      });
+    }
+  }
+
+  for (const sub of stepSubmissions) {
+    for (const rawId of sub.attachment_ids ?? []) {
+      const attachmentId = rawId?.trim();
+      if (!attachmentId) continue;
+      candidates.push({
+        attachmentId,
+        sourceKind: 'step_submission',
+        sourceLabel: 'Step Sign-off',
+        timestamp: sub.created_at || '',
+        actor: sub.submitted_by,
+        summary: sub.summary?.trim() || sub.proof?.trim() || 'Step sign-off proof',
+        deltaLabel: null,
+        sourceId: sub.id,
+      });
+    }
+  }
+
+  candidates.sort((a, b) => {
+    const timeDiff = (b.timestamp || '').localeCompare(a.timestamp || '');
+    if (timeDiff !== 0) return timeDiff;
+    const rankDiff = PROOF_SOURCE_RANK[a.sourceKind] - PROOF_SOURCE_RANK[b.sourceKind];
+    if (rankDiff !== 0) return rankDiff;
+    return a.attachmentId.localeCompare(b.attachmentId);
+  });
+
+  const seen = new Set<string>();
+  const unique: GoalProofItem[] = [];
+  for (const entry of candidates) {
+    if (seen.has(entry.attachmentId)) continue;
+    seen.add(entry.attachmentId);
+    unique.push(entry);
+  }
+  return unique;
 }

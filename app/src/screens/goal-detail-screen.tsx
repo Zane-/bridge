@@ -21,6 +21,7 @@ import { BridgeRefreshScrollView } from '@/components/bridge-refresh-scroll-view
 import { BridgeSwitch } from '@/components/bridge-switch';
 import { BridgeTextInput } from '@/components/bridge-text-input';
 import { GoalMeetingEditorModal } from '@/components/goal-meeting-editor-modal';
+import { GoalProofGallery } from '@/components/goal-proof-gallery';
 import { GoalSettingsModal } from '@/components/goal-settings-modal';
 import { GoalsTrendChart } from '@/components/goals-trend-chart';
 import { Icon, type IconName } from '@/components/icon';
@@ -29,7 +30,10 @@ import { isGoalDraftSessionThread } from '@/lib/agent-prompt-creators';
 import { ApiError } from '@/lib/api';
 import { formatRelativeTime, formatStatusLabel } from '@/lib/format';
 import {
+  collectGoalProofItems,
+  computeGoalChecklistProgress,
   computeGoalWorkSummary,
+  countOpenBlockers,
   defaultCrewStrategySyncConfig,
   describeGoalMissionState,
   formatExperimentDelta,
@@ -52,9 +56,13 @@ import {
   goalMeetingStatusTone,
   goalStatusLabel,
   goalStatusTone,
+  groupGoalWorkByMilestone,
   isGoalMeetingActive,
+  isWorkItemDone,
+  MAX_GOAL_STEERING_FOCUS_CHARS,
   normalizeGoalAutonomy,
   resolveGoalRunTargetLabel,
+  resolveGoalTurnBurn,
   shortSha,
 } from '@/lib/goals';
 import { useBridgeStore } from '@/state/bridge-store';
@@ -353,6 +361,12 @@ export function GoalDetailScreen({
   const [newExpStatus, setNewExpStatus] = useState<GoalExperimentStatus>('proposed');
   const [newExpNotes, setNewExpNotes] = useState('');
 
+  const [editingSteeringFocus, setEditingSteeringFocus] = useState(false);
+  const [steeringFocusDraft, setSteeringFocusDraft] = useState('');
+  const [savingSteeringFocus, setSavingSteeringFocus] = useState(false);
+  const [togglingNeedsHumanId, setTogglingNeedsHumanId] = useState<string | null>(null);
+  const [itemOverrides, setItemOverrides] = useState<Record<string, WorkItem>>({});
+
   const detailReqRef = useRef(0);
   const evidenceReqRef = useRef(0);
   const activeGoalIdRef = useRef(goalId);
@@ -484,6 +498,9 @@ export function GoalDetailScreen({
     setSettingsOpen(false);
     setMeetingEditorOpen(false);
     setLinkPickerOpen(false);
+    setEditingSteeringFocus(false);
+    setSteeringFocusDraft('');
+    setItemOverrides({});
     void fetchDetail();
   }, [fetchDetail, goalId]);
 
@@ -596,9 +613,22 @@ export function GoalDetailScreen({
     [milestones, projectSlug],
   );
   const projectItems = useMemo(
-    () => items.filter((i) => !projectSlug || i.project_slug === projectSlug),
-    [items, projectSlug],
+    () =>
+      items
+        .filter((i) => !projectSlug || i.project_slug === projectSlug)
+        .map((item) => {
+          const override = itemOverrides[item.id];
+          if (!override) return item;
+          if ((item.updated_at || '') > (override.updated_at || '')) return item;
+          return override;
+        }),
+    [itemOverrides, items, projectSlug],
   );
+  const itemsById = useMemo(() => {
+    const map = new Map<string, WorkItem>();
+    for (const item of projectItems) map.set(item.id, item);
+    return map;
+  }, [projectItems]);
   const projectThreads = useMemo(
     () => threads.filter((t) => !projectSlug || t.project_slug === projectSlug),
     [threads, projectSlug],
@@ -654,10 +684,32 @@ export function GoalDetailScreen({
     return map;
   }, [pendingSubmissions]);
 
-  const turnsUsedToday = useMemo(() => {
-    const latest = checkins[0];
-    return typeof latest?.turns_used_today === 'number' ? latest.turns_used_today : 0;
-  }, [checkins]);
+  const turnBurn = useMemo(
+    () => (goal ? resolveGoalTurnBurn(goal, checkins[0]) : null),
+    [checkins, goal],
+  );
+  const turnsUsedToday = turnBurn?.turnsUsedToday ?? 0;
+
+  const checklistProgressByStepId = useMemo(
+    () =>
+      goal && goal.kind === 'checklist'
+        ? computeGoalChecklistProgress(goal, projectItems)
+        : {},
+    [goal, projectItems],
+  );
+
+  const milestoneGroups = useMemo(
+    () =>
+      workSummary
+        ? groupGoalWorkByMilestone(workSummary.allItems, workSummary.linkedMilestones)
+        : [],
+    [workSummary],
+  );
+
+  const proofItems = useMemo(
+    () => collectGoalProofItems(evidence, experiments, stepSubmissions, goal?.metric_unit),
+    [evidence, experiments, goal?.metric_unit, stepSubmissions],
+  );
 
   const missionState = useMemo(() => {
     if (!goal || !workSummary) return null;
@@ -717,6 +769,61 @@ export function GoalDetailScreen({
       showToast(err instanceof Error ? err.message : 'Settings update failed', 'danger');
     } finally {
       setMutating(false);
+    }
+  };
+
+  const handleSaveSteeringFocus = async () => {
+    if (!goal || !isAdmin || savingSteeringFocus) return;
+    const trimmed = steeringFocusDraft.trim();
+    if (!trimmed) return;
+    setSavingSteeringFocus(true);
+    try {
+      const updated = await api.updateGoal(goal.id, {
+        steering_focus: trimmed.slice(0, MAX_GOAL_STEERING_FOCUS_CHARS),
+      });
+      setGoal(updated);
+      setEditingSteeringFocus(false);
+      showToast('Steering focus saved', 'success');
+    } catch (err) {
+      showToast(err instanceof Error ? err.message : 'Failed to save steering focus', 'danger');
+    } finally {
+      setSavingSteeringFocus(false);
+    }
+  };
+
+  const handleClearSteeringFocus = async () => {
+    if (!goal || !isAdmin || savingSteeringFocus) return;
+    setSavingSteeringFocus(true);
+    try {
+      const updated = await api.updateGoal(goal.id, { clear_steering_focus: true });
+      setGoal(updated);
+      setSteeringFocusDraft('');
+      setEditingSteeringFocus(false);
+      showToast('Steering focus cleared', 'info');
+    } catch (err) {
+      showToast(err instanceof Error ? err.message : 'Failed to clear steering focus', 'danger');
+    } finally {
+      setSavingSteeringFocus(false);
+    }
+  };
+
+  const handleToggleNeedsHuman = async (item: WorkItem) => {
+    if (!canWrite || togglingNeedsHumanId) return;
+    const nextNeedsHuman = !Boolean(item.needs_human);
+    setTogglingNeedsHumanId(item.id);
+    try {
+      const updated = await api.updateItem(item.id, { needs_human: nextNeedsHuman });
+      setItemOverrides((prev) => ({ ...prev, [updated.id]: updated }));
+      showToast(
+        nextNeedsHuman
+          ? 'Marked Needs Human — moved to Your Turn'
+          : 'Returned task to agent Auto-Drive',
+        'success',
+      );
+    } catch (err) {
+      showToast(err instanceof Error ? err.message : 'Failed to update task handoff', 'danger');
+    } finally {
+      setTogglingNeedsHumanId(null);
     }
   };
 
@@ -1047,6 +1154,9 @@ export function GoalDetailScreen({
   const canEditBudgetAndCadence = Boolean(
     goal && (isAdmin || (canWrite && goal.status === 'draft')),
   );
+  const canEditSteeringFocus = Boolean(
+    isAdmin && goal && goal.status !== 'archived' && goal.status !== 'met',
+  );
   const canEditAutonomy = Boolean(isAdmin && goal?.autonomy);
   const canOpenSettings = canEditBudgetAndCadence || canEditAutonomy;
   const canRunActiveAdminActions = Boolean(isAdmin && goal?.status === 'active');
@@ -1089,12 +1199,14 @@ export function GoalDetailScreen({
     return map;
   }, [goal?.checklist]);
 
+  const overviewAttentionCount =
+    pendingSubmissions.length + (workSummary?.humanItems.length ?? 0);
   const tabItems: { key: GoalDetailTab; label: string; icon: IconName; count?: number; dot?: boolean }[] = [
     {
       key: 'overview',
       label: 'Overview',
       icon: 'layers',
-      count: pendingSubmissions.length > 0 ? pendingSubmissions.length : undefined,
+      count: overviewAttentionCount > 0 ? overviewAttentionCount : undefined,
     },
     {
       key: 'work',
@@ -1117,9 +1229,7 @@ export function GoalDetailScreen({
     },
   ];
 
-  const budgetRatio = goal && goal.daily_turn_budget > 0
-    ? Math.min(100, Math.round((turnsUsedToday / goal.daily_turn_budget) * 100))
-    : 0;
+  const budgetRatio = turnBurn?.budgetRatioPct ?? 0;
   const budgetBarColor =
     budgetRatio >= 100 ? colors.danger : budgetRatio >= 80 ? colors.warning : colors.accent;
 
@@ -1379,11 +1489,11 @@ export function GoalDetailScreen({
     );
   };
 
-  const renderWorkItemRow = (item: WorkItem) => {
+  const renderWorkItemRow = (item: WorkItem, opts?: { hideMilestoneBadge?: boolean }) => {
     if (!goal || !workSummary) return null;
     const isDirect = workSummary.directItemIds.has(item.id);
     const originMilestone =
-      item.milestone_id && workSummary.milestoneItemIds.has(item.id)
+      !opts?.hideMilestoneBadge && item.milestone_id && workSummary.milestoneItemIds.has(item.id)
         ? milestoneById.get(item.milestone_id)
         : undefined;
     const stepId =
@@ -1401,6 +1511,10 @@ export function GoalDetailScreen({
     const directLink = isDirect
       ? goal.links.find((l) => l.target_kind === 'item' && l.target_id === item.id)
       : undefined;
+    const openBlockersCount = countOpenBlockers(item, itemsById);
+    const isOpenItem = !isWorkItemDone(item);
+    const isHumanFlagged = Boolean(item.needs_human);
+    const togglingThisItem = togglingNeedsHumanId === item.id;
 
     return (
       <View
@@ -1410,7 +1524,12 @@ export function GoalDetailScreen({
           borderRadius: radius.md,
           backgroundColor: colors.surface,
           borderWidth: 1,
-          borderColor: itemRun ? colors.accentBorder : colors.borderSubtle,
+          borderColor:
+            isHumanFlagged && isOpenItem
+              ? colors.warningBorder
+              : itemRun
+                ? colors.accentBorder
+                : colors.borderSubtle,
           gap: 6,
         }}
       >
@@ -1435,6 +1554,12 @@ export function GoalDetailScreen({
           >
             <Badge label={formatStatusLabel(item.status)} tone={itemStatusTone(item.status)} />
             <Badge label={item.priority} tone={priorityTone(item.priority)} />
+            {isHumanFlagged ? (
+              <Badge label="Needs Human" tone="warning" icon="user" />
+            ) : null}
+            {openBlockersCount > 0 ? (
+              <Badge label={`Blocked by ${openBlockersCount}`} tone="danger" icon="lock" />
+            ) : null}
             {item.pr_number ? (
               <Badge label={`PR #${item.pr_number}`} tone="accent" icon="code-branch" mono />
             ) : null}
@@ -1445,17 +1570,68 @@ export function GoalDetailScreen({
               <Badge label={`Step: ${stepLabel.slice(0, 24)}`} tone="accent" icon="check-circle" />
             ) : null}
           </View>
-          {directLink && canWrite ? (
-            <Pressable
-              accessibilityRole="button"
-              accessibilityLabel={`Remove link ${item.title}`}
-              disabled={mutating}
-              onPress={() => void handleRemoveLink(directLink)}
-              style={({ pressed }) => ({ padding: 4, opacity: pressed ? 0.6 : 1 })}
-            >
-              <Icon name="close" size={14} color={colors.textMuted} />
-            </Pressable>
-          ) : null}
+          <View style={{ flexDirection: 'row', alignItems: 'center', gap: 4 }}>
+            {canWrite && isOpenItem ? (
+              <Pressable
+                accessibilityRole="button"
+                accessibilityLabel={
+                  isHumanFlagged
+                    ? `Return ${item.title} to Auto-Drive`
+                    : `Mark ${item.title} as Needs Human`
+                }
+                disabled={Boolean(togglingNeedsHumanId)}
+                onPress={() => void handleToggleNeedsHuman(item)}
+                style={({ pressed }) => ({
+                  flexDirection: 'row',
+                  alignItems: 'center',
+                  gap: 4,
+                  minHeight: 26,
+                  paddingHorizontal: spacing.sm,
+                  borderRadius: radius.full,
+                  borderWidth: 1,
+                  borderColor: isHumanFlagged ? colors.accentBorder : colors.warningBorder,
+                  backgroundColor: isHumanFlagged ? colors.accentSoft : colors.warningSoft,
+                  opacity: Boolean(togglingNeedsHumanId) ? 0.5 : pressed ? 0.78 : 1,
+                })}
+              >
+                {togglingThisItem ? (
+                  <BridgeLoader
+                    size={10}
+                    color={isHumanFlagged ? colors.accent : colors.warning}
+                  />
+                ) : (
+                  <Icon
+                    name={isHumanFlagged ? 'now' : 'user'}
+                    size={11}
+                    color={isHumanFlagged ? colors.accent : colors.warning}
+                  />
+                )}
+                <Text
+                  style={[
+                    typography.caption,
+                    {
+                      color: isHumanFlagged ? colors.accent : colors.warning,
+                      fontWeight: '700',
+                      fontSize: 11,
+                    },
+                  ]}
+                >
+                  {isHumanFlagged ? 'Auto-Drive' : 'Needs Human'}
+                </Text>
+              </Pressable>
+            ) : null}
+            {directLink && canWrite ? (
+              <Pressable
+                accessibilityRole="button"
+                accessibilityLabel={`Remove link ${item.title}`}
+                disabled={mutating}
+                onPress={() => void handleRemoveLink(directLink)}
+                style={({ pressed }) => ({ padding: 4, opacity: pressed ? 0.6 : 1 })}
+              >
+                <Icon name="close" size={14} color={colors.textMuted} />
+              </Pressable>
+            ) : null}
+          </View>
         </View>
 
         <Pressable
@@ -1682,15 +1858,11 @@ export function GoalDetailScreen({
                 {goal.title}
               </Text>
 
-              {/* Live Mission Control Status Strip + Daily Turn Burn Mini-Bar */}
+              {/* Live Mission Control Status Strip + Daily Turn Burn Mini-Bar + Per-Agent Chips */}
               {missionState ? (
                 <View
                   style={{
-                    flexDirection: 'row',
-                    alignItems: 'center',
-                    justifyContent: 'space-between',
-                    flexWrap: 'wrap',
-                    gap: spacing.sm,
+                    gap: 6,
                     paddingHorizontal: spacing.sm + 2,
                     paddingVertical: spacing.xs + 3,
                     borderRadius: radius.md,
@@ -1703,63 +1875,125 @@ export function GoalDetailScreen({
                     style={{
                       flexDirection: 'row',
                       alignItems: 'center',
+                      justifyContent: 'space-between',
                       flexWrap: 'wrap',
-                      gap: spacing.xs,
-                      flex: 1,
-                      minWidth: 160,
+                      gap: spacing.sm,
                     }}
                   >
-                    <Badge
-                      label={missionState.label}
-                      tone={missionState.tone}
-                      icon={missionState.icon}
-                    />
-                    {missionState.detail ? (
-                      <Text
-                        numberOfLines={1}
-                        style={[typography.caption, { color: colors.textSecondary, flexShrink: 1 }]}
-                      >
-                        {missionState.detail}
-                      </Text>
-                    ) : null}
-                  </View>
-
-                  <View
-                    style={{
-                      flexDirection: 'row',
-                      alignItems: 'center',
-                      gap: spacing.xs,
-                      minWidth: 150,
-                    }}
-                  >
-                    <Text
-                      style={[
-                        typography.caption,
-                        typography.tabular,
-                        { color: colors.textSecondary, fontWeight: '600', fontSize: 11.5 },
-                      ]}
-                    >
-                      {`${turnsUsedToday}/${goal.daily_turn_budget} turns`}
-                    </Text>
                     <View
                       style={{
-                        width: 64,
-                        height: 6,
-                        borderRadius: radius.full,
-                        backgroundColor: colors.neutralSoft,
-                        overflow: 'hidden',
+                        flexDirection: 'row',
+                        alignItems: 'center',
+                        flexWrap: 'wrap',
+                        gap: spacing.xs,
+                        flex: 1,
+                        minWidth: 160,
                       }}
                     >
+                      <Badge
+                        label={missionState.label}
+                        tone={missionState.tone}
+                        icon={missionState.icon}
+                      />
+                      {missionState.detail ? (
+                        <Text
+                          numberOfLines={1}
+                          style={[typography.caption, { color: colors.textSecondary, flexShrink: 1 }]}
+                        >
+                          {missionState.detail}
+                        </Text>
+                      ) : null}
+                    </View>
+
+                    <View
+                      style={{
+                        flexDirection: 'row',
+                        alignItems: 'center',
+                        gap: spacing.xs,
+                        minWidth: 150,
+                      }}
+                    >
+                      <Text
+                        style={[
+                          typography.caption,
+                          typography.tabular,
+                          { color: colors.textSecondary, fontWeight: '600', fontSize: 11.5 },
+                        ]}
+                      >
+                        {`${turnsUsedToday}/${goal.daily_turn_budget} turns`}
+                      </Text>
                       <View
                         style={{
-                          height: '100%',
-                          width: `${budgetRatio}%`,
+                          width: 64,
+                          height: 6,
                           borderRadius: radius.full,
-                          backgroundColor: budgetBarColor,
+                          backgroundColor: colors.neutralSoft,
+                          overflow: 'hidden',
                         }}
-                      />
+                      >
+                        <View
+                          style={{
+                            height: '100%',
+                            width: `${budgetRatio}%`,
+                            borderRadius: radius.full,
+                            backgroundColor: budgetBarColor,
+                          }}
+                        />
+                      </View>
                     </View>
                   </View>
+
+                  {turnBurn && turnBurn.byAgent.length > 0 ? (
+                    <View
+                      style={{
+                        flexDirection: 'row',
+                        alignItems: 'center',
+                        flexWrap: 'wrap',
+                        gap: 6,
+                      }}
+                    >
+                      {turnBurn.byAgent.map((entry) => {
+                        const profile = agentById.get(entry.agent_id.toLowerCase());
+                        const label = profile?.display_name || entry.agent_id;
+                        return (
+                          <View
+                            key={entry.agent_id}
+                            accessibilityLabel={`${entry.agent_id}: ${entry.turns} turns today`}
+                            style={{
+                              flexDirection: 'row',
+                              alignItems: 'center',
+                              gap: 5,
+                              paddingLeft: 4,
+                              paddingRight: 8,
+                              paddingVertical: 2,
+                              borderRadius: radius.full,
+                              backgroundColor: colors.surface,
+                              borderWidth: 1,
+                              borderColor: colors.borderSubtle,
+                            }}
+                          >
+                            <Avatar
+                              name={label}
+                              agentId={entry.agent_id}
+                              avatarUrl={profile?.avatar_url}
+                              size={15}
+                              online={profile?.online}
+                            />
+                            <Text
+                              numberOfLines={1}
+                              style={[
+                                typography.caption,
+                                typography.tabular,
+                                { color: colors.textSecondary, fontWeight: '600', fontSize: 11.5 },
+                              ]}
+                            >
+                              {`${label} ${entry.turns}`}
+                            </Text>
+                          </View>
+                        );
+                      })}
+                    </View>
+                  ) : null}
                 </View>
               ) : null}
 
@@ -1929,6 +2163,335 @@ export function GoalDetailScreen({
               >
                 {/* Main Column */}
                 <View style={{ flex: isDesktop ? 1.55 : undefined, gap: spacing.md, minWidth: 0 }}>
+                  {/* Editable Steering Focus Card */}
+                  {goal.steering_focus || canEditSteeringFocus || editingSteeringFocus ? (
+                    <View
+                      style={[
+                        cardStyle,
+                        goal.steering_focus
+                          ? {
+                              backgroundColor: colors.accentSoft,
+                              borderColor: colors.accentBorder,
+                            }
+                          : undefined,
+                      ]}
+                    >
+                      <View
+                        style={{
+                          flexDirection: 'row',
+                          justifyContent: 'space-between',
+                          alignItems: 'center',
+                          flexWrap: 'wrap',
+                          gap: spacing.xs,
+                        }}
+                      >
+                        <View style={{ flexDirection: 'row', alignItems: 'center', gap: 6, flex: 1, minWidth: 0 }}>
+                          <Icon
+                            name="pin"
+                            size={13}
+                            color={goal.steering_focus ? colors.accent : colors.textMuted}
+                          />
+                          <Text
+                            style={[
+                              typography.caption,
+                              {
+                                color: goal.steering_focus ? colors.accent : colors.textMuted,
+                                fontWeight: '700',
+                              },
+                            ]}
+                          >
+                            STEERING FOCUS
+                          </Text>
+                        </View>
+                        {canEditSteeringFocus && !editingSteeringFocus ? (
+                          <Pressable
+                            accessibilityRole="button"
+                            accessibilityLabel={goal.steering_focus ? 'Edit Steering Focus' : 'Set Focus'}
+                            onPress={() => {
+                              setSteeringFocusDraft(goal.steering_focus ?? '');
+                              setEditingSteeringFocus(true);
+                            }}
+                            style={({ pressed }) => ({
+                              flexDirection: 'row',
+                              alignItems: 'center',
+                              gap: 4,
+                              paddingHorizontal: spacing.sm + 2,
+                              paddingVertical: 4,
+                              borderRadius: radius.full,
+                              borderWidth: 1,
+                              borderColor: goal.steering_focus ? colors.accentBorder : colors.border,
+                              backgroundColor: colors.surface,
+                              opacity: pressed ? 0.78 : 1,
+                            })}
+                          >
+                            <Icon name="edit" size={11} color={colors.accent} />
+                            <Text style={[typography.caption, { color: colors.accent, fontWeight: '700' }]}>
+                              {goal.steering_focus ? 'Edit' : 'Set Focus'}
+                            </Text>
+                          </Pressable>
+                        ) : null}
+                      </View>
+
+                      {editingSteeringFocus ? (
+                        <View style={{ gap: spacing.xs + 2 }}>
+                          <BridgeTextInput
+                            accessibilityLabel="Steering focus"
+                            value={steeringFocusDraft}
+                            onChangeText={(text) =>
+                              setSteeringFocusDraft(text.slice(0, MAX_GOAL_STEERING_FOCUS_CHARS))
+                            }
+                            maxLength={MAX_GOAL_STEERING_FOCUS_CHARS}
+                            multiline
+                            editable={!savingSteeringFocus}
+                            placeholder="e.g. Focus on core physics before secondary features; skip hardware-only checks"
+                            placeholderTextColor={colors.textMuted}
+                            style={{
+                              minHeight: 74,
+                              borderRadius: radius.sm,
+                              borderWidth: 1,
+                              borderColor: colors.accentBorder,
+                              backgroundColor: colors.surface,
+                              color: colors.text,
+                              paddingHorizontal: spacing.sm + 2,
+                              paddingVertical: spacing.xs + 2,
+                              fontSize: 13.5,
+                              textAlignVertical: 'top',
+                            }}
+                          />
+                          <View
+                            style={{
+                              flexDirection: 'row',
+                              alignItems: 'center',
+                              justifyContent: 'space-between',
+                              flexWrap: 'wrap',
+                              gap: spacing.xs,
+                            }}
+                          >
+                            <Text
+                              style={[
+                                typography.caption,
+                                typography.tabular,
+                                { color: colors.textMuted, fontSize: 11 },
+                              ]}
+                            >
+                              {`${steeringFocusDraft.length}/${MAX_GOAL_STEERING_FOCUS_CHARS}`}
+                            </Text>
+                            <View style={{ flexDirection: 'row', flexWrap: 'wrap', gap: spacing.xs }}>
+                              {goal.steering_focus ? (
+                                <Pressable
+                                  accessibilityRole="button"
+                                  accessibilityLabel="Clear"
+                                  disabled={savingSteeringFocus}
+                                  onPress={() => void handleClearSteeringFocus()}
+                                  style={({ pressed }) => ({
+                                    minHeight: 34,
+                                    paddingHorizontal: spacing.md,
+                                    borderRadius: radius.sm,
+                                    borderWidth: 1,
+                                    borderColor: colors.dangerBorder,
+                                    backgroundColor: colors.dangerSoft,
+                                    justifyContent: 'center',
+                                    opacity: savingSteeringFocus ? 0.5 : pressed ? 0.78 : 1,
+                                  })}
+                                >
+                                  <Text style={[typography.caption, { color: colors.danger, fontWeight: '700' }]}>
+                                    Clear
+                                  </Text>
+                                </Pressable>
+                              ) : null}
+                              <Pressable
+                                accessibilityRole="button"
+                                accessibilityLabel="Cancel"
+                                disabled={savingSteeringFocus}
+                                onPress={() => {
+                                  setEditingSteeringFocus(false);
+                                  setSteeringFocusDraft(goal.steering_focus ?? '');
+                                }}
+                                style={({ pressed }) => ({
+                                  minHeight: 34,
+                                  paddingHorizontal: spacing.md,
+                                  borderRadius: radius.sm,
+                                  borderWidth: 1,
+                                  borderColor: colors.border,
+                                  backgroundColor: colors.surface,
+                                  justifyContent: 'center',
+                                  opacity: savingSteeringFocus ? 0.5 : pressed ? 0.78 : 1,
+                                })}
+                              >
+                                <Text style={[typography.caption, { color: colors.textSecondary, fontWeight: '600' }]}>
+                                  Cancel
+                                </Text>
+                              </Pressable>
+                              <Pressable
+                                accessibilityRole="button"
+                                accessibilityLabel="Save Focus"
+                                disabled={savingSteeringFocus || !steeringFocusDraft.trim()}
+                                onPress={() => void handleSaveSteeringFocus()}
+                                style={({ pressed }) => ({
+                                  flexDirection: 'row',
+                                  alignItems: 'center',
+                                  gap: 5,
+                                  minHeight: 34,
+                                  paddingHorizontal: spacing.md,
+                                  borderRadius: radius.sm,
+                                  backgroundColor: colors.accent,
+                                  justifyContent: 'center',
+                                  opacity:
+                                    savingSteeringFocus || !steeringFocusDraft.trim()
+                                      ? 0.5
+                                      : pressed
+                                        ? 0.85
+                                        : 1,
+                                })}
+                              >
+                                {savingSteeringFocus ? (
+                                  <BridgeLoader size={11} color={colors.onAccent} />
+                                ) : null}
+                                <Text style={[typography.caption, { color: colors.onAccent, fontWeight: '700' }]}>
+                                  Save Focus
+                                </Text>
+                              </Pressable>
+                            </View>
+                          </View>
+                        </View>
+                      ) : goal.steering_focus ? (
+                        <Text style={[typography.subhead, { color: colors.text, lineHeight: 21 }]}>
+                          {goal.steering_focus}
+                        </Text>
+                      ) : (
+                        <Text style={[typography.caption, { color: colors.textMuted }]}>
+                          Steer the crew&apos;s priorities or constraints without rewriting the goal statement.
+                        </Text>
+                      )}
+                    </View>
+                  ) : null}
+
+                  {/* Your Turn (Human-Only / Device Tasks) Strip */}
+                  {workSummary.humanItems.length > 0 ? (
+                    <View
+                      style={[
+                        cardStyle,
+                        {
+                          backgroundColor: colors.warningSoft,
+                          borderColor: colors.warningBorder,
+                        },
+                      ]}
+                    >
+                      <View
+                        style={{
+                          flexDirection: 'row',
+                          justifyContent: 'space-between',
+                          alignItems: 'center',
+                          flexWrap: 'wrap',
+                          gap: spacing.xs,
+                        }}
+                      >
+                        <View
+                          style={{
+                            flexDirection: 'row',
+                            alignItems: 'center',
+                            flexWrap: 'wrap',
+                            gap: 6,
+                            flex: 1,
+                            minWidth: 0,
+                          }}
+                        >
+                          <Icon name="user" size={14} color={colors.warning} />
+                          <Text style={[typography.caption, { color: colors.warning, fontWeight: '700' }]}>
+                            {`Your Turn (${workSummary.humanItems.length})`}
+                          </Text>
+                          <Badge label="Needs Human" tone="warning" icon="alert" />
+                        </View>
+                      </View>
+                      <Text style={[typography.caption, { color: colors.textSecondary }]}>
+                        Auto-drive skips these until completed or handed back to agents.
+                      </Text>
+
+                      <View style={{ gap: spacing.xs }}>
+                        {workSummary.humanItems.map((item) => {
+                          const busyToggle = togglingNeedsHumanId === item.id;
+                          return (
+                            <View
+                              key={`human:${item.id}`}
+                              style={{
+                                flexDirection: 'row',
+                                alignItems: 'center',
+                                justifyContent: 'space-between',
+                                flexWrap: 'wrap',
+                                gap: spacing.xs,
+                                padding: spacing.sm + 2,
+                                borderRadius: radius.md,
+                                backgroundColor: colors.surface,
+                                borderWidth: 1,
+                                borderColor: colors.warningBorder,
+                              }}
+                            >
+                              <Pressable
+                                accessibilityRole="link"
+                                onPress={() => router.push(`/item/${encodeURIComponent(item.id)}`)}
+                                style={({ pressed }) => ({
+                                  flex: 1,
+                                  minWidth: 160,
+                                  gap: 4,
+                                  opacity: pressed ? 0.78 : 1,
+                                })}
+                              >
+                                <View style={{ flexDirection: 'row', alignItems: 'center', flexWrap: 'wrap', gap: 5 }}>
+                                  <Badge
+                                    label={formatStatusLabel(item.status)}
+                                    tone={itemStatusTone(item.status)}
+                                  />
+                                  <Badge label={item.priority} tone={priorityTone(item.priority)} />
+                                  {item.pr_number ? (
+                                    <Badge
+                                      label={`PR #${item.pr_number}`}
+                                      tone="accent"
+                                      icon="code-branch"
+                                      mono
+                                    />
+                                  ) : null}
+                                </View>
+                                <Text style={[typography.subhead, { color: colors.text, fontWeight: '600' }]}>
+                                  {item.title}
+                                </Text>
+                              </Pressable>
+
+                              {canWrite ? (
+                                <Pressable
+                                  accessibilityRole="button"
+                                  accessibilityLabel={`Hand back ${item.title} to agents`}
+                                  disabled={Boolean(togglingNeedsHumanId)}
+                                  onPress={() => void handleToggleNeedsHuman(item)}
+                                  style={({ pressed }) => ({
+                                    flexDirection: 'row',
+                                    alignItems: 'center',
+                                    gap: 4,
+                                    minHeight: 30,
+                                    paddingHorizontal: spacing.sm + 2,
+                                    borderRadius: radius.full,
+                                    borderWidth: 1,
+                                    borderColor: colors.accentBorder,
+                                    backgroundColor: colors.accentSoft,
+                                    opacity: Boolean(togglingNeedsHumanId) ? 0.5 : pressed ? 0.78 : 1,
+                                  })}
+                                >
+                                  {busyToggle ? (
+                                    <BridgeLoader size={10} color={colors.accent} />
+                                  ) : (
+                                    <Icon name="now" size={11} color={colors.accent} />
+                                  )}
+                                  <Text style={[typography.caption, { color: colors.accent, fontWeight: '700' }]}>
+                                    Hand to Agents
+                                  </Text>
+                                </Pressable>
+                              ) : null}
+                            </View>
+                          );
+                        })}
+                      </View>
+                    </View>
+                  ) : null}
+
                   {/* Progress Hero */}
                   <View style={cardStyle}>
                     <View
@@ -1997,6 +2560,7 @@ export function GoalDetailScreen({
                         ) : (
                           goal.checklist.map((step) => {
                             const stepSubs = pendingSubmissionsByStepId.get(step.id) ?? [];
+                            const stepProgress = checklistProgressByStepId[step.id];
                             return (
                               <View key={step.id} style={{ gap: spacing.xs }}>
                                 <Pressable
@@ -2026,7 +2590,7 @@ export function GoalDetailScreen({
                                     size={17}
                                     color={step.done ? colors.success : colors.textMuted}
                                   />
-                                  <View style={{ flex: 1, minWidth: 0, gap: 3 }}>
+                                  <View style={{ flex: 1, minWidth: 0, gap: 5 }}>
                                     <View
                                       style={{
                                         flexDirection: 'row',
@@ -2055,6 +2619,43 @@ export function GoalDetailScreen({
                                       <Text style={[typography.caption, typography.mono, { color: colors.textMuted }]}>
                                         {step.proof}
                                       </Text>
+                                    ) : null}
+                                    {stepProgress && stepProgress.total > 0 ? (
+                                      <View style={{ gap: 5, marginTop: 2 }}>
+                                        <View
+                                          style={{
+                                            height: 5,
+                                            borderRadius: radius.full,
+                                            backgroundColor: colors.neutralSoft,
+                                            overflow: 'hidden',
+                                            width: '100%',
+                                          }}
+                                        >
+                                          <View
+                                            style={{
+                                              height: '100%',
+                                              width: `${stepProgress.pct}%`,
+                                              borderRadius: radius.full,
+                                              backgroundColor: stepProgress.allMerged
+                                                ? colors.success
+                                                : colors.accent,
+                                            }}
+                                          />
+                                        </View>
+                                        <View style={{ flexDirection: 'row', flexWrap: 'wrap', gap: 5 }}>
+                                          <Badge
+                                            label={stepProgress.summaryLabel}
+                                            tone={
+                                              stepProgress.allMerged
+                                                ? 'success'
+                                                : stepProgress.blocked > 0
+                                                  ? 'warning'
+                                                  : 'accent'
+                                            }
+                                            icon={stepProgress.allMerged ? 'check-circle' : 'board'}
+                                          />
+                                        </View>
+                                      </View>
                                     ) : null}
                                   </View>
                                 </Pressable>
@@ -2098,6 +2699,16 @@ export function GoalDetailScreen({
                       </View>
                     )}
                   </View>
+
+                  {/* Compact Visual Proof & Renders Strip (when >=1 proof attachment exists) */}
+                  {proofItems.length > 0 ? (
+                    <GoalProofGallery
+                      items={proofItems}
+                      agentLabelById={agentLabelById}
+                      variant="compact"
+                      onViewAll={() => setActiveTab('experiments')}
+                    />
+                  ) : null}
 
                   {/* Statement & Constraints */}
                   <View style={cardStyle}>
@@ -2536,7 +3147,7 @@ export function GoalDetailScreen({
                   </View>
                 ) : null}
 
-                {/* Linked Milestones */}
+                {/* Milestone / Wave Grouped Tasks & PRs */}
                 <View style={cardStyle}>
                   <View
                     style={{
@@ -2547,9 +3158,27 @@ export function GoalDetailScreen({
                       gap: spacing.xs,
                     }}
                   >
-                    <Text style={[typography.caption, { color: colors.textMuted, fontWeight: '700' }]}>
-                      {`LINKED MILESTONES (${workSummary.linkedMilestones.length})`}
-                    </Text>
+                    <View
+                      style={{
+                        flexDirection: 'row',
+                        alignItems: 'center',
+                        flexWrap: 'wrap',
+                        gap: 6,
+                        flex: 1,
+                        minWidth: 0,
+                      }}
+                    >
+                      <Text style={[typography.caption, { color: colors.textMuted, fontWeight: '700' }]}>
+                        {`MILESTONES & TASKS (${workSummary.allItems.length})`}
+                      </Text>
+                      {workSummary.humanItems.length > 0 ? (
+                        <Badge
+                          label={`Your Turn · ${workSummary.humanItems.length}`}
+                          tone="warning"
+                          icon="user"
+                        />
+                      ) : null}
+                    </View>
                     {canWrite ? (
                       <Pressable
                         accessibilityRole="button"
@@ -2580,107 +3209,128 @@ export function GoalDetailScreen({
                     ) : null}
                   </View>
 
-                  {workSummary.linkedMilestones.length === 0 ? (
+                  {milestoneGroups.length === 0 ? (
                     <Text style={[typography.caption, { color: colors.textMuted }]}>
-                      No milestones linked yet. Linking a milestone automatically includes all of its tasks in this goal.
+                      No milestones or tasks linked yet. Trigger Plan Next Wave, start a meeting, or link work manually.
                     </Text>
                   ) : (
-                    workSummary.linkedMilestones.map((ms) => {
-                      const msLink = goal.links.find(
-                        (l) => l.target_kind === 'milestone' && l.target_id === ms.id,
-                      );
-                      const msStepId = workSummary.checklistStepByTarget.get(`milestone:${ms.id}`);
-                      const msStepLabel = msStepId ? checklistStepTextById.get(msStepId) : undefined;
-                      const msItemsCount = workSummary.allItems.filter(
-                        (i) => i.milestone_id === ms.id,
-                      ).length;
+                    <View style={{ gap: spacing.md }}>
+                      {milestoneGroups.map((group) => {
+                        const ms = group.milestone;
+                        const msLink = ms
+                          ? goal.links.find(
+                              (l) => l.target_kind === 'milestone' && l.target_id === ms.id,
+                            )
+                          : undefined;
+                        const msStepId = ms
+                          ? workSummary.checklistStepByTarget.get(`milestone:${ms.id}`)
+                          : undefined;
+                        const msStepLabel = msStepId
+                          ? checklistStepTextById.get(msStepId)
+                          : undefined;
 
-                      return (
-                        <View key={ms.id} style={subCardStyle}>
-                          <View
-                            style={{
-                              flexDirection: 'row',
-                              alignItems: 'center',
-                              justifyContent: 'space-between',
-                              flexWrap: 'wrap',
-                              gap: spacing.xs,
-                            }}
-                          >
+                        return (
+                          <View key={group.id} style={subCardStyle}>
                             <View
                               style={{
                                 flexDirection: 'row',
                                 alignItems: 'center',
+                                justifyContent: 'space-between',
                                 flexWrap: 'wrap',
-                                gap: 6,
-                                flex: 1,
-                                minWidth: 0,
+                                gap: spacing.xs,
                               }}
                             >
-                              <Text style={[typography.subhead, { color: colors.text, fontWeight: '700' }]}>
-                                {ms.title}
-                              </Text>
-                              <Badge label={ms.status} tone="accent" />
-                              {ms.auto_drive ? <Badge label="Auto-drive" tone="success" /> : null}
-                              <Badge label={`${msItemsCount} task${msItemsCount === 1 ? '' : 's'}`} tone="muted" />
-                              {msStepLabel ? (
-                                <Badge label={`Step: ${msStepLabel.slice(0, 24)}`} tone="accent" />
+                              <View
+                                style={{
+                                  flexDirection: 'row',
+                                  alignItems: 'center',
+                                  flexWrap: 'wrap',
+                                  gap: 6,
+                                  flex: 1,
+                                  minWidth: 0,
+                                }}
+                              >
+                                <Icon
+                                  name={ms ? 'layers' : 'board'}
+                                  size={14}
+                                  color={ms ? colors.accent : colors.textMuted}
+                                />
+                                <Text style={[typography.subhead, { color: colors.text, fontWeight: '700' }]}>
+                                  {group.title}
+                                </Text>
+                                <Badge
+                                  label={`${group.doneCount}/${group.totalCount} done`}
+                                  tone={
+                                    group.totalCount > 0 && group.doneCount === group.totalCount
+                                      ? 'success'
+                                      : ms
+                                        ? 'accent'
+                                        : 'muted'
+                                  }
+                                />
+                                {ms ? <Badge label={ms.status} tone="neutral" /> : null}
+                                {ms?.auto_drive ? <Badge label="Auto-drive" tone="success" /> : null}
+                                {msStepLabel ? (
+                                  <Badge label={`Step: ${msStepLabel.slice(0, 24)}`} tone="accent" />
+                                ) : null}
+                              </View>
+                              {ms && msLink && canWrite ? (
+                                <Pressable
+                                  accessibilityRole="button"
+                                  accessibilityLabel={`Remove milestone link ${ms.title}`}
+                                  disabled={mutating}
+                                  onPress={() => void handleRemoveLink(msLink)}
+                                  style={{ padding: 4 }}
+                                >
+                                  <Icon name="close" size={14} color={colors.textMuted} />
+                                </Pressable>
                               ) : null}
                             </View>
-                            {msLink && canWrite ? (
-                              <Pressable
-                                accessibilityRole="button"
-                                accessibilityLabel={`Remove milestone link ${ms.title}`}
-                                disabled={mutating}
-                                onPress={() => void handleRemoveLink(msLink)}
-                                style={{ padding: 4 }}
-                              >
-                                <Icon name="close" size={14} color={colors.textMuted} />
-                              </Pressable>
+
+                            {ms?.description ? (
+                              <Text numberOfLines={2} style={[typography.caption, { color: colors.textSecondary }]}>
+                                {ms.description}
+                              </Text>
                             ) : null}
-                          </View>
-                          {ms.description ? (
-                            <Text numberOfLines={2} style={[typography.caption, { color: colors.textSecondary }]}>
-                              {ms.description}
-                            </Text>
-                          ) : null}
-                        </View>
-                      );
-                    })
-                  )}
-                </View>
 
-                {/* Linked Tasks & PRs (including tasks from linked milestones) */}
-                <View style={cardStyle}>
-                  <Text style={[typography.caption, { color: colors.textMuted, fontWeight: '700' }]}>
-                    {`TASKS & PRS (${workSummary.allItems.length})`}
-                  </Text>
+                            {ms && group.totalCount > 0 ? (
+                              <View
+                                style={{
+                                  height: 5,
+                                  borderRadius: radius.full,
+                                  backgroundColor: colors.neutralSoft,
+                                  overflow: 'hidden',
+                                  width: '100%',
+                                }}
+                              >
+                                <View
+                                  style={{
+                                    height: '100%',
+                                    width: `${group.completionPct}%`,
+                                    borderRadius: radius.full,
+                                    backgroundColor:
+                                      group.doneCount === group.totalCount
+                                        ? colors.success
+                                        : colors.accent,
+                                  }}
+                                />
+                              </View>
+                            ) : null}
 
-                  {workSummary.allItems.length === 0 ? (
-                    <Text style={[typography.caption, { color: colors.textMuted }]}>
-                      No tasks or PRs linked yet. Trigger Plan Next Wave, start a meeting, or link tasks manually.
-                    </Text>
-                  ) : (
-                    <View style={{ gap: spacing.md }}>
-                      {[
-                        { label: 'In Progress & Review', list: workSummary.activeItems },
-                        { label: 'Ready Queue', list: workSummary.readyItems },
-                        { label: 'Blocked', list: workSummary.blockedItems },
-                        { label: 'Merged & Closed', list: workSummary.mergedItems },
-                      ]
-                        .filter((group) => group.list.length > 0)
-                        .map((group) => (
-                          <View key={group.label} style={{ gap: spacing.xs }}>
-                            <Text
-                              style={[
-                                typography.caption,
-                                { color: colors.textSecondary, fontWeight: '700', fontSize: 11.5 },
-                              ]}
-                            >
-                              {`${group.label.toUpperCase()} (${group.list.length})`}
-                            </Text>
-                            {group.list.map(renderWorkItemRow)}
+                            {group.items.length === 0 ? (
+                              <Text style={[typography.caption, { color: colors.textMuted }]}>
+                                No tasks in this milestone yet.
+                              </Text>
+                            ) : (
+                              <View style={{ gap: spacing.xs }}>
+                                {group.items.map((item) =>
+                                  renderWorkItemRow(item, { hideMilestoneBadge: Boolean(ms) }),
+                                )}
+                              </View>
+                            )}
                           </View>
-                        ))}
+                        );
+                      })}
                     </View>
                   )}
                 </View>
@@ -3521,6 +4171,13 @@ export function GoalDetailScreen({
                     })
                   )}
                 </View>
+
+                {/* Proof & Renders Gallery */}
+                <GoalProofGallery
+                  items={proofItems}
+                  agentLabelById={agentLabelById}
+                  variant="grid"
+                />
 
                 {/* Append-Only Evidence Timeline */}
                 <View style={cardStyle}>

@@ -4,20 +4,27 @@ import test from 'node:test';
 
 import {
   buildAutonomyPresetPatch,
+  collectGoalProofItems,
+  computeGoalChecklistProgress,
   computeGoalWorkSummary,
+  countOpenBlockers,
   defaultCrewStrategySyncConfig,
   describeGoalMissionState,
+  formatAgentTurnBreakdown,
   formatExperimentDelta,
   formatGoalActiveWorkSummary,
   formatMeetingSchedule,
   goalAutonomyLevelLabel,
   goalCrewRoleLabel,
+  groupGoalWorkByMilestone,
   nextGoalCrewRole,
   normalizeGoalAutonomy,
   parseGoalDailyTurnBudget,
   parseGoalFlatCheckins,
   resolveGoalActiveWork,
   resolveGoalRunTargetLabel,
+  resolveGoalTurnBurn,
+  splitGoalWorkItems,
 } from '../src/lib/goals.ts';
 
 function makeItem(overrides = {}) {
@@ -281,4 +288,282 @@ test('formatExperimentDelta formats explicit and derived deltas with units', () 
   assert.equal(formatExperimentDelta({ delta: -12.5 }, 'ms'), '-12.5 ms');
   assert.equal(formatExperimentDelta({ delta: null, baseline_value: 100, result_value: 125 }, 'ops/s'), '+25 ops/s');
   assert.equal(formatExperimentDelta({ delta: null, baseline_value: null, result_value: null }, 'ms'), null);
+});
+
+test('resolveGoalTurnBurn prefers live goal metrics, sorts per-agent breakdown, and falls back only when absent', () => {
+  // Live 0 beats stale check-in snapshot from an older round.
+  const liveZero = resolveGoalTurnBurn(
+    { daily_turn_budget: 40, turns_used_today: 0, turns_by_agent: {} },
+    { turns_used_today: 18 },
+  );
+  assert.equal(liveZero.turnsUsedToday, 0);
+  assert.equal(liveZero.budgetRatioPct, 0);
+  assert.deepEqual(liveZero.byAgent, []);
+  assert.equal(formatAgentTurnBreakdown(liveZero.byAgent), null);
+
+  // Older hub without goal.turns_used_today falls back to latest checkin snapshot.
+  const fallback = resolveGoalTurnBurn(
+    { daily_turn_budget: 20 },
+    { turns_used_today: 10 },
+  );
+  assert.equal(fallback.turnsUsedToday, 10);
+  assert.equal(fallback.budgetRatioPct, 50);
+
+  // Live turns_by_agent sorted descending with deterministic tie-breaks and invalid entries filtered.
+  const live = resolveGoalTurnBurn(
+    {
+      daily_turn_budget: 25,
+      turns_used_today: 28,
+      turns_by_agent: {
+        'dev-c': 9,
+        'dev-a': 14,
+        'dev-b': 9,
+        'dev-zero': 0,
+        '': 5,
+      },
+    },
+    { turns_used_today: 3 },
+  );
+  assert.equal(live.turnsUsedToday, 28);
+  assert.equal(live.budgetRatioPct, 100);
+  assert.deepEqual(live.byAgent, [
+    { agent_id: 'dev-a', turns: 14 },
+    { agent_id: 'dev-b', turns: 9 },
+    { agent_id: 'dev-c', turns: 9 },
+  ]);
+  assert.equal(formatAgentTurnBreakdown(live.byAgent), 'dev-a 14 · dev-b 9 · dev-c 9');
+  assert.equal(
+    formatAgentTurnBreakdown(live.byAgent, new Map([['dev-a', 'Agent A']]), 2),
+    'Agent A 14 · dev-b 9 · +1',
+  );
+});
+
+test('splitGoalWorkItems separates open needs_human tasks from agent-driveable and completed tasks', () => {
+  const items = [
+    makeItem({ id: 'h-open', status: 'ready', needs_human: true }),
+    makeItem({ id: 'h-prog', status: 'in_progress', needs_human: true }),
+    makeItem({ id: 'h-merged', status: 'merged', needs_human: true }),
+    makeItem({ id: 'h-closed', status: 'closed', needs_human: true }),
+    makeItem({ id: 'a-open', status: 'ready', needs_human: false }),
+    makeItem({ id: 'a-default', status: 'in_progress' }),
+  ];
+
+  const split = splitGoalWorkItems(items);
+  assert.deepEqual(
+    split.humanItems.map((i) => i.id),
+    ['h-open', 'h-prog'],
+  );
+  assert.deepEqual(
+    split.agentItems.map((i) => i.id),
+    ['h-merged', 'h-closed', 'a-open', 'a-default'],
+  );
+
+  // Also exposed through computeGoalWorkSummary.
+  const goal = {
+    project_slug: 'studio',
+    thread_id: null,
+    links: items.map((i) => ({
+      goal_id: 'g1',
+      target_kind: 'item',
+      target_id: i.id,
+      created_by: 'op',
+      created_at: '',
+    })),
+  };
+  const summary = computeGoalWorkSummary(goal, items, [], []);
+  assert.deepEqual(
+    summary.humanItems.map((i) => i.id),
+    ['h-open', 'h-prog'],
+  );
+  assert.equal(summary.agentItems.length, 4);
+});
+
+test('computeGoalChecklistProgress rolls up direct items, subtasks, and milestone items per checklist step', () => {
+  const goal = {
+    project_slug: 'studio',
+    checklist: [
+      { id: 'step-1', text: 'Core physics pass', done: false },
+      { id: 'step-2', text: 'Render pipeline parity', done: false },
+      { id: 'step-3', text: 'Final polish', done: true },
+      { id: 'step-empty', text: 'Unlinked manual check', done: false },
+    ],
+    links: [
+      {
+        goal_id: 'g1',
+        target_kind: 'item',
+        target_id: 'item-p1',
+        checklist_item_id: 'step-1',
+        created_by: 'op',
+        created_at: '',
+      },
+      {
+        goal_id: 'g1',
+        target_kind: 'milestone',
+        target_id: 'ms-step-1',
+        checklist_item_id: 'step-1',
+        created_by: 'op',
+        created_at: '',
+      },
+      {
+        goal_id: 'g1',
+        target_kind: 'milestone',
+        target_id: 'ms-step-2',
+        checklist_item_id: 'step-2',
+        created_by: 'op',
+        created_at: '',
+      },
+      {
+        goal_id: 'g1',
+        target_kind: 'item',
+        target_id: 'item-done-step',
+        checklist_item_id: 'step-3',
+        created_by: 'op',
+        created_at: '',
+      },
+    ],
+  };
+
+  const items = [
+    // Direct item + child subtask + milestone item for step-1 (also overlapping milestone link to verify dedupe)
+    makeItem({ id: 'item-p1', milestone_id: 'ms-step-1', status: 'merged' }),
+    makeItem({ id: 'item-c1', parent_id: 'item-p1', status: 'merged' }),
+    makeItem({ id: 'item-m1', milestone_id: 'ms-step-1', status: 'in_progress' }),
+    // Milestone items for step-2: all merged, step not yet checked off
+    makeItem({ id: 'item-s2-a', milestone_id: 'ms-step-2', status: 'merged' }),
+    makeItem({ id: 'item-s2-b', milestone_id: 'ms-step-2', status: 'closed' }),
+    // Step-3 already done
+    makeItem({ id: 'item-done-step', status: 'merged' }),
+    // Archived item ignored
+    makeItem({ id: 'item-arch', milestone_id: 'ms-step-2', status: 'ready', archived_at: '2027-01-01T00:00:00Z' }),
+  ];
+
+  const progress = computeGoalChecklistProgress(goal, items);
+  assert.equal(progress['step-1'].total, 3);
+  assert.equal(progress['step-1'].merged, 2);
+  assert.equal(progress['step-1'].inProgress, 1);
+  assert.equal(progress['step-1'].pct, 67);
+  assert.equal(progress['step-1'].allMerged, false);
+  assert.equal(progress['step-1'].summaryLabel, '2/3 merged · 1 in progress');
+
+  assert.equal(progress['step-2'].total, 2);
+  assert.equal(progress['step-2'].merged, 2);
+  assert.equal(progress['step-2'].pct, 100);
+  assert.equal(progress['step-2'].allMerged, true);
+  assert.equal(progress['step-2'].summaryLabel, 'All linked tasks merged — ready for sign-off');
+
+  assert.equal(progress['step-3'].summaryLabel, '1/1 linked tasks merged');
+  assert.equal(progress['step-empty'].total, 0);
+  assert.equal(progress['step-empty'].summaryLabel, '');
+});
+
+test('groupGoalWorkByMilestone and countOpenBlockers organize wave groups and unresolved dependencies', () => {
+  const ms1 = makeMilestone({ id: 'ms-1', title: 'Wave 1: Physics', sort_order: 1 });
+  const ms2 = makeMilestone({ id: 'ms-2', title: 'Wave 2: Shading', sort_order: 2 });
+  const items = [
+    makeItem({ id: 'i-done', milestone_id: 'ms-1', status: 'merged' }),
+    makeItem({
+      id: 'i-blocked',
+      milestone_id: 'ms-1',
+      status: 'blocked',
+      blocked_by: ['i-done', 'i-direct', 'i-direct', 'missing-dep'],
+    }),
+    makeItem({ id: 'i-direct', status: 'in_progress' }),
+  ];
+
+  const groups = groupGoalWorkByMilestone(items, [ms2, ms1]);
+  assert.deepEqual(
+    groups.map((g) => g.title),
+    ['Wave 1: Physics', 'Wave 2: Shading', 'Unassigned / Direct Tasks'],
+  );
+  assert.equal(groups[0].doneCount, 1);
+  assert.equal(groups[0].totalCount, 2);
+  assert.equal(groups[0].completionPct, 50);
+  assert.equal(groups[1].totalCount, 0);
+  assert.equal(groups[2].totalCount, 1);
+
+  const byId = new Map(items.map((i) => [i.id, i]));
+  // i-done is merged (resolved), i-direct is open (1), missing-dep is unknown/open (2)
+  assert.equal(countOpenBlockers(items[1], byId), 2);
+  assert.equal(countOpenBlockers(items[2], byId), 0);
+});
+
+test('collectGoalProofItems gathers deduplicated attachments chronologically across evidence, experiments, and step sign-offs', () => {
+  const evidence = [
+    {
+      id: 'ev-1',
+      goal_id: 'g1',
+      project_slug: 'studio',
+      source: 'hub_measured',
+      value: 14.2,
+      attachment_id: 'att-ev',
+      summary: 'Frame pacing capture',
+      recorded_by: 'hub',
+      created_at: '2027-01-01T10:00:00Z',
+    },
+    {
+      id: 'ev-dup',
+      goal_id: 'g1',
+      project_slug: 'studio',
+      source: 'hypothesis',
+      value: null,
+      attachment_id: 'att-shared',
+      summary: 'Older duplicate ref',
+      recorded_by: 'dev-a',
+      created_at: '2027-01-01T09:00:00Z',
+    },
+    {
+      id: 'ev-none',
+      goal_id: 'g1',
+      project_slug: 'studio',
+      source: 'checklist',
+      attachment_id: null,
+      summary: 'No attachment',
+      recorded_by: 'op',
+      created_at: '2027-01-01T11:00:00Z',
+    },
+  ];
+  const experiments = [
+    {
+      id: 'exp-1',
+      goal_id: 'g1',
+      project_slug: 'studio',
+      title: 'Tile cache prewarm',
+      hypothesis: 'Reduce first-stroke spike',
+      status: 'kept',
+      delta: -4.5,
+      attachment_ids: ['att-shared', 'att-exp'],
+      outcome_notes: 'Cut p99 frame time',
+      proposed_by: 'dev-b',
+      created_at: '2027-01-01T11:30:00Z',
+      updated_at: '2027-01-01T12:00:00Z',
+    },
+  ];
+  const stepSubmissions = [
+    {
+      id: 'sub-1',
+      goal_id: 'g1',
+      checklist_item_id: 'step-1',
+      project_slug: 'studio',
+      submitted_by: 'dev-a',
+      summary: 'Signed render comparison',
+      proof: 'All 4 reference scenes match',
+      attachment_ids: ['att-sub'],
+      item_ids: [],
+      status: 'pending_review',
+      created_at: '2027-01-01T13:00:00Z',
+    },
+  ];
+
+  const proof = collectGoalProofItems(evidence, experiments, stepSubmissions, 'ms');
+  assert.deepEqual(
+    proof.map((p) => p.attachmentId),
+    ['att-sub', 'att-exp', 'att-shared', 'att-ev'],
+  );
+  assert.equal(proof[0].sourceLabel, 'Step Sign-off');
+  assert.equal(proof[0].actor, 'dev-a');
+  assert.equal(proof[1].sourceLabel, 'Experiment');
+  assert.equal(proof[1].deltaLabel, 'Δ -4.5 ms');
+  assert.equal(proof[2].sourceLabel, 'Experiment');
+  assert.equal(proof[3].sourceLabel, 'Evidence');
+  assert.equal(proof[3].deltaLabel, '14.2 ms');
 });

@@ -1381,7 +1381,7 @@ async fn maybe_post_stall_wakeup(
     let Some(item) = store.get_item(&stalled.item_id).await? else {
         return Ok(false);
     };
-    if item.is_fork {
+    if item.is_fork || item.needs_human {
         return Ok(false);
     }
     let attempt = history

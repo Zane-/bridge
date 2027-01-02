@@ -4,9 +4,11 @@
 
 use bridge_core::{
     AddGoalLink, AgentRole, BridgeStore, ClaimDispatch, CompleteDispatchRun, CreateGoal,
-    CreateItem, DispatchRouteFilter, DispatchRunState, GOAL_BUDGET_CLAIM_REASON, GoalKind,
-    GoalLinkKind, GoalStatus, ItemKind, MessageSource, PermissionProfile, PostMessage, Priority,
-    SessionState, UpsertProject, WORK_BUSY_CLAIM_REASON, WorkItem,
+    CreateGoalMeeting, CreateItem, CreateMilestone, CreateThread, DispatchRouteFilter,
+    DispatchRunState, GOAL_BUDGET_CLAIM_REASON, GoalKind, GoalLinkKind, GoalMeetingPostMode,
+    GoalMeetingTriggerKind, GoalStatus, ItemKind, MessageSource, MilestoneStatus,
+    PermissionProfile, PostMessage, Priority, SessionState, UpsertProject, WORK_BUSY_CLAIM_REASON,
+    WorkItem,
 };
 use bridge_store::SqliteStore;
 
@@ -379,4 +381,242 @@ async fn a_reset_sessions_abandoned_run_stays_abandoned() {
     try_claim(&store, "c", &format!("item:{}", task.id), edit)
         .await
         .unwrap();
+}
+
+async fn item_in_milestone(
+    store: &SqliteStore,
+    parent: Option<&str>,
+    milestone: Option<&str>,
+    pr: Option<u64>,
+) -> WorkItem {
+    store
+        .create_item(CreateItem {
+            project_slug: "bridge".into(),
+            external_id: None,
+            title: "Milestone task".into(),
+            kind: ItemKind::Task,
+            status: None,
+            priority: Priority::P2,
+            description: String::new(),
+            author_id: "owner".into(),
+            author_model: None,
+            pr_number: pr,
+            pr_url: None,
+            branch: None,
+            head_sha: None,
+            checks_status: None,
+            is_draft: false,
+            is_fork: false,
+            parent_id: parent.map(ToString::to_string),
+            blocked_by: Vec::new(),
+            acceptance_criteria: Vec::new(),
+            external_readonly: false,
+            milestone_id: milestone.map(ToString::to_string),
+            from_github_sync: false,
+            allow_checks_event: false,
+        })
+        .await
+        .expect("milestone item")
+}
+
+async fn create_milestone(store: &SqliteStore, title: &str, sort_order: i64) -> String {
+    store
+        .create_milestone(CreateMilestone {
+            project_slug: "bridge".into(),
+            title: title.into(),
+            description: String::new(),
+            status: Some(MilestoneStatus::Active),
+            target_date: None,
+            sort_order: Some(sort_order),
+            auto_drive: false,
+            created_by: "owner".into(),
+        })
+        .await
+        .expect("milestone")
+        .id
+}
+
+async fn link_milestone(store: &SqliteStore, goal_id: &str, milestone_id: &str) {
+    store
+        .add_goal_link(AddGoalLink {
+            goal_id: goal_id.into(),
+            target_kind: GoalLinkKind::Milestone,
+            target_id: milestone_id.into(),
+            checklist_item_id: None,
+            created_by: "owner".into(),
+        })
+        .await
+        .expect("link milestone");
+}
+
+async fn add_meeting_with_thread(
+    store: &SqliteStore,
+    goal_id: &str,
+    trigger_ref: &str,
+    with_thread: bool,
+) -> Option<String> {
+    let thread_id = if with_thread {
+        Some(
+            store
+                .create_thread(CreateThread {
+                    project_slug: "bridge".into(),
+                    title: format!("[Meeting] {trigger_ref}"),
+                    body: "Discuss next wave".into(),
+                    category: Some("goals".into()),
+                    author_id: "owner".into(),
+                    author_model: None,
+                    tags: vec!["goal".into(), "goal-meeting".into()],
+                    pinned: false,
+                })
+                .await
+                .expect("meeting thread")
+                .id,
+        )
+    } else {
+        None
+    };
+    store
+        .create_goal_meeting(CreateGoalMeeting {
+            goal_id: goal_id.into(),
+            config_id: None,
+            title: format!("Meeting {trigger_ref}"),
+            trigger_kind: GoalMeetingTriggerKind::Manual,
+            trigger_ref: trigger_ref.into(),
+            post_mode: if with_thread {
+                GoalMeetingPostMode::LinkedThreadWithRecap
+            } else {
+                GoalMeetingPostMode::GoalThreadInline
+            },
+            transcript_thread_id: thread_id.clone(),
+            participants: Vec::new(),
+            scribe_agent_id: None,
+            agenda_prompt: String::new(),
+            allow_actions: true,
+            discussion_rounds: 2,
+            max_turns: 6,
+            skip_if_active: false,
+        })
+        .await
+        .expect("goal meeting");
+    thread_id
+}
+
+#[tokio::test]
+async fn goal_scope_keys_include_milestone_items_children_prs_and_meeting_threads() {
+    let store = store().await;
+    let linked_ms = create_milestone(&store, "Linked milestone", 1).await;
+    let other_ms = create_milestone(&store, "Unrelated milestone", 2).await;
+
+    let direct_item = item_in_milestone(&store, None, None, Some(101)).await;
+    let ms_item = item_in_milestone(&store, None, Some(&linked_ms), Some(102)).await;
+    // Child of milestone item has no milestone_id of its own, yet still inherits goal scope.
+    let ms_child = item_in_milestone(&store, Some(&ms_item.id), None, Some(103)).await;
+    let ms_child_ref = item_in_milestone(&store, Some(&ms_item.id), None, None).await;
+    let _unrelated = item_in_milestone(&store, None, Some(&other_ms), Some(199)).await;
+
+    store
+        .record_pr_task_refs("bridge", 104, std::slice::from_ref(&ms_child_ref.id))
+        .await
+        .unwrap();
+
+    let goal_id = goal(&store, 5, &direct_item.id).await;
+    link_milestone(&store, &goal_id, &linked_ms).await;
+
+    let meeting_thread_id = add_meeting_with_thread(&store, &goal_id, "manual:1", true)
+        .await
+        .expect("meeting thread id");
+    // Meeting without a transcript thread must not emit a blank thread scope.
+    add_meeting_with_thread(&store, &goal_id, "manual:2", false).await;
+
+    let goal_thread_id = store
+        .get_goal(&goal_id)
+        .await
+        .unwrap()
+        .and_then(|g| g.thread_id)
+        .expect("goal tracking thread");
+
+    let mut expected = vec![
+        format!("thread:{goal_thread_id}"),
+        format!("thread:{meeting_thread_id}"),
+        format!("item:{}", direct_item.id),
+        format!("item:{}", ms_item.id),
+        format!("item:{}", ms_child.id),
+        format!("item:{}", ms_child_ref.id),
+        "pr:101".to_string(),
+        "pr:102".to_string(),
+        "pr:103".to_string(),
+        "pr:104".to_string(),
+    ];
+    expected.sort();
+    assert_eq!(store.goal_scope_keys(&goal_id).await.unwrap(), expected);
+}
+
+#[tokio::test]
+async fn goal_budget_enforces_milestone_items_and_meeting_transcript_turns() {
+    let store = store().await;
+    let linked_ms = create_milestone(&store, "Milestone budget test", 1).await;
+    let direct_item = item_in_milestone(&store, None, None, None).await;
+    let ms_item = item_in_milestone(&store, None, Some(&linked_ms), Some(77)).await;
+    let ms_child = item_in_milestone(&store, Some(&ms_item.id), None, None).await;
+
+    // Daily turn budget = 2 across the goal's items, milestone items, PRs, and meeting threads.
+    let goal_id = goal(&store, 2, &direct_item.id).await;
+    link_milestone(&store, &goal_id, &linked_ms).await;
+    let meeting_thread_id = add_meeting_with_thread(&store, &goal_id, "manual:budget-1", true)
+        .await
+        .expect("meeting thread id");
+
+    let read = PermissionProfile::ReadReviewReply;
+    let meeting_scope = format!("thread:{meeting_thread_id}");
+    let ms_item_scope = format!("item:{}", ms_item.id);
+    let ms_child_scope = format!("item:{}", ms_child.id);
+
+    // Turn 1 happens inside the dedicated meeting transcript thread.
+    let r1 = try_claim(&store, "agent-a", &meeting_scope, read)
+        .await
+        .unwrap();
+    finish(&store, &r1).await;
+    assert!(
+        !store
+            .goal_budget_spent("bridge", &ms_item_scope, Vec::new())
+            .await
+            .unwrap()
+    );
+    // One waiting turn in the milestone item consumes the remaining turn.
+    assert!(
+        store
+            .goal_budget_spent("bridge", &meeting_scope, vec![ms_item_scope.clone()])
+            .await
+            .unwrap()
+    );
+
+    // Turn 2 happens on the child of the milestone-linked item.
+    let r2 = try_claim(&store, "agent-a", &ms_child_scope, read)
+        .await
+        .unwrap();
+    finish(&store, &r2).await;
+
+    // Budget (2) is now spent across meeting thread, direct item, milestone item, child, and PR.
+    for refused in [
+        meeting_scope.as_str(),
+        &format!("item:{}", direct_item.id),
+        ms_item_scope.as_str(),
+        ms_child_scope.as_str(),
+        "pr:77",
+    ] {
+        assert!(
+            store
+                .goal_budget_spent("bridge", refused, Vec::new())
+                .await
+                .unwrap(),
+            "expected budget spent for {refused}"
+        );
+        assert_eq!(
+            try_claim(&store, "agent-b", refused, read)
+                .await
+                .unwrap_err(),
+            GOAL_BUDGET_CLAIM_REASON,
+            "expected claim refusal for {refused}"
+        );
+    }
 }

@@ -5,11 +5,12 @@ pub use bridge_core::extract_pr_numbers;
 
 use bridge_core::{
     AUTOPILOT_HEALTH_EXTERNAL_REF_PREFIX, AUTOPILOT_WORK_EXTERNAL_REF_PREFIX, ActiveWaiter,
-    AgentRole, Message, MessageSource, ModelSelection, ORCH_STEER_EXTERNAL_REF_PREFIX,
-    PermissionProfile, ProjectDispatchSettings, SENDTO_EXTERNAL_REF_PREFIX,
-    SUBAGENT_CHANNEL_PREFIX, SUBAGENT_READ_EXTERNAL_REF_PREFIX, SUBAGENT_WORK_EXTERNAL_REF_PREFIX,
-    SYSTEM_AUTHOR_ID, SessionRoute, SkillMode, ThreadWakeMode, TurnPhase,
-    WAKEUP_EXTERNAL_REF_PREFIX, WORK_QUEUE_EXTERNAL_REF_PREFIX, is_expired,
+    AgentRole, GOAL_MEETING_COMMIT_EXTERNAL_REF_PREFIX, GOAL_MEETING_DISCUSS_EXTERNAL_REF_PREFIX,
+    GOAL_PLAN_EXTERNAL_REF_PREFIX, GOAL_STEP_FEEDBACK_EXTERNAL_REF_PREFIX, Message, MessageSource,
+    ModelSelection, ORCH_STEER_EXTERNAL_REF_PREFIX, PermissionProfile, ProjectDispatchSettings,
+    SENDTO_EXTERNAL_REF_PREFIX, SUBAGENT_CHANNEL_PREFIX, SUBAGENT_READ_EXTERNAL_REF_PREFIX,
+    SUBAGENT_WORK_EXTERNAL_REF_PREFIX, SYSTEM_AUTHOR_ID, SessionRoute, SkillMode, ThreadWakeMode,
+    TurnPhase, WAKEUP_EXTERNAL_REF_PREFIX, WORK_QUEUE_EXTERNAL_REF_PREFIX, is_expired,
 };
 use jiff::Timestamp;
 
@@ -164,11 +165,13 @@ fn body_looks_like_plan_request(body: &str) -> bool {
 /// Priority order:
 /// 1. Explicit composer directive (`[mode: plan]`, `[mode: build]`, `[mode: discuss]`).
 /// 2. Subagent scopes (`subagent:<id>`): `WorktreeEdit` -> `Implement`, `ReadReviewReply` -> `Review`.
-/// 3. Hub-generated work wakeups in `worktree_edit` (except `:vpass:`) -> `Implement`.
-/// 4. Review scope/channel (`#reviews`, `pr:*`) or explicit review/re-review request phrase.
-/// 5. Lead triage or explicit planning thread/request (`rfcs` / `architecture` when read-only).
-/// 6. Worktree editing turn (`PermissionProfile::WorktreeEdit`) -> `Implement`.
-/// 7. Otherwise `Default`.
+/// 3. Hub-generated goal wakeups (`goal-plan:` / `goal-meeting-discuss:` -> `Plan`;
+///    `goal-meeting-commit:` / `goal-step-feedback:` -> `Implement`).
+/// 4. Hub-generated work wakeups in `worktree_edit` (except `:vpass:`) -> `Implement`.
+/// 5. Review scope/channel (`#reviews`, `pr:*`) or explicit review/re-review request phrase.
+/// 6. Lead triage or explicit planning thread/request (`rfcs` / `architecture` when read-only).
+/// 7. Worktree editing turn (`PermissionProfile::WorktreeEdit`) -> `Implement`.
+/// 8. Otherwise `Default`.
 #[must_use]
 pub fn resolve_turn_phase(
     trigger_message: &Message,
@@ -186,6 +189,10 @@ pub fn resolve_turn_phase(
             PermissionProfile::WorktreeEdit => TurnPhase::Implement,
             PermissionProfile::ReadReviewReply => TurnPhase::Review,
         };
+    }
+
+    if let Some(goal_phase) = goal_system_turn_phase(trigger_message) {
+        return goal_phase;
     }
 
     // Hub-generated work wakeups (`changes_requested`, `verification_failed`, `checks_failed`
@@ -392,12 +399,14 @@ pub const fn resolve_turn_permission_profile(
 /// - Other hub-generated work wakeups ([`is_bridge_system_work_wakeup`]: authenticated Bridge
 ///   `changes_requested` reviews, hub-executed `verification_failed` / `verification_passed` runs,
 ///   CI `checks_failed` (`:cfail:`), `checks_passed` (`:cpass:`), and `:ready-merge:` wakeups,
-///   blocker-unblocked and conflict `wakeup:` notifications, `work-queue:` handouts, and
-///   `subagent-work:` kickoffs) escalate to [`PermissionProfile::WorktreeEdit`] when the agent,
+///   blocker-unblocked and conflict `wakeup:` notifications, `work-queue:` handouts,
+///   `subagent-work:` kickoffs, and goal execution wakeups `goal-plan:`, `goal-meeting-commit:`,
+///   and `goal-step-feedback:`) escalate to [`PermissionProfile::WorktreeEdit`] when the agent,
 ///   driver, and project (`allow_agent_worktree_edit = true`) all opt in.
 /// - Read-only review wakeups (`autopilot:` / `PrHeadUpdated`), read-only subagent kickoffs
-///   (`subagent-read:`), scheduled health checks (`autopilot-health:`), GitHub-synced reviews,
-///   and all other `System` messages stay strictly [`PermissionProfile::ReadReviewReply`].
+///   (`subagent-read:`), scheduled health checks (`autopilot-health:`), goal check-ins
+///   (`goal-checkin:`), goal meeting discussion turns (`goal-meeting-discuss:`), GitHub-synced
+///   reviews, and all other `System` messages stay strictly [`PermissionProfile::ReadReviewReply`].
 #[must_use]
 pub fn resolve_turn_permission_profile_for_message(
     configured: PermissionProfile,
@@ -475,6 +484,9 @@ pub fn is_bridge_system_orch_steer(msg: &Message) -> bool {
 /// - `work-queue:...` (tasks the hub hands out during a shift the owner started)
 /// - `subagent-work:...` (isolated-worktree subagent tasks spawned by an authorized orchestrator)
 /// - `orch-steer:...` (authorized human-origin orchestrator steer messages)
+/// - `goal-plan:...` (hub-posted autonomous goal planning wakeups)
+/// - `goal-meeting-commit:...` (Scribe Commit turn executing an agreed goal meeting plan)
+/// - `goal-step-feedback:...` (human iteration feedback on a qualitative checklist step)
 #[must_use]
 pub fn is_bridge_system_work_wakeup(msg: &Message) -> bool {
     is_bridge_system_message(msg)
@@ -485,7 +497,29 @@ pub fn is_bridge_system_work_wakeup(msg: &Message) -> bool {
                 || trimmed.starts_with(WORK_QUEUE_EXTERNAL_REF_PREFIX)
                 || trimmed.starts_with(SUBAGENT_WORK_EXTERNAL_REF_PREFIX)
                 || trimmed.starts_with(ORCH_STEER_EXTERNAL_REF_PREFIX)
+                || trimmed.starts_with(GOAL_PLAN_EXTERNAL_REF_PREFIX)
+                || trimmed.starts_with(GOAL_MEETING_COMMIT_EXTERNAL_REF_PREFIX)
+                || trimmed.starts_with(GOAL_STEP_FEEDBACK_EXTERNAL_REF_PREFIX)
         })
+}
+
+/// Maps hub-authored autonomous goal wakeup prefixes to their explicit [`TurnPhase`].
+fn goal_system_turn_phase(msg: &Message) -> Option<TurnPhase> {
+    if !is_bridge_system_message(msg) {
+        return None;
+    }
+    let trimmed = msg.external_ref.as_deref()?.trim_start();
+    if trimmed.starts_with(GOAL_PLAN_EXTERNAL_REF_PREFIX)
+        || trimmed.starts_with(GOAL_MEETING_DISCUSS_EXTERNAL_REF_PREFIX)
+    {
+        return Some(TurnPhase::Plan);
+    }
+    if trimmed.starts_with(GOAL_MEETING_COMMIT_EXTERNAL_REF_PREFIX)
+        || trimmed.starts_with(GOAL_STEP_FEEDBACK_EXTERNAL_REF_PREFIX)
+    {
+        return Some(TurnPhase::Implement);
+    }
+    None
 }
 
 /// Returns `true` when `msg` is a hub-generated `autopilot-work:` wakeup whose event segment

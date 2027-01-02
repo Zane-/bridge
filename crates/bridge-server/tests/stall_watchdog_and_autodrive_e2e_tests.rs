@@ -10,17 +10,19 @@ use std::time::Duration;
 use anyhow::{Context, Result};
 use bridge_core::{
     AUTOPILOT_EXTERNAL_REF_PREFIX, AUTOPILOT_WORK_EXTERNAL_REF_PREFIX, AcceptanceCriterion,
-    AgentRole, ApprovalFilter, ApprovalKind, ApprovalOptionInput, ApprovalState, AutopilotAction,
-    AutopilotTrigger, ClaimDispatch, ClaimItem, CompleteDispatchRun, CreateApproval,
-    CreateAutopilotRule, CreateInvite, CreateItem, CreateMilestone, DispatchRunState, HandoutState,
-    ItemKind, ItemStatus, MAX_AUTO_DRIVE_FINISHED_ATTEMPTS, MILESTONE_HUMAN_CHECK_ACTION_KIND,
-    MILESTONE_HUMAN_CHECK_PAUSE_OPTION, MILESTONE_HUMAN_CHECK_RESUME_OPTION, MemberRole,
-    MessageSource, MilestoneStatus, Origin, PermissionProfile, PostMessage, Priority,
-    ProjectDispatchSettingsPatch, ReadMessagesFilter, RedeemInvite, RegisterAgent, ReleaseItem,
-    ReviewVerdict, SYSTEM_AUTHOR_ID, SessionState, StallKind, StalledItem, SubmitReview,
-    UpdateItem, UpdateMilestone, UpsertProject, WORK_QUEUE_EXTERNAL_REF_PREFIX, WorkItem,
+    AddGoalLink, AgentRole, ApprovalFilter, ApprovalKind, ApprovalOptionInput, ApprovalState,
+    AutopilotAction, AutopilotTrigger, ClaimDispatch, ClaimItem, CompleteDispatchRun,
+    CreateApproval, CreateAutopilotRule, CreateGoal, CreateInvite, CreateItem, CreateMilestone,
+    DispatchRunState, GoalAutonomyLevel, GoalCrewMember, GoalCrewRole, GoalKind, GoalLinkKind,
+    GoalStatus, HandOutTask, HandoutState, ItemKind, ItemStatus, MAX_AUTO_DRIVE_FINISHED_ATTEMPTS,
+    MILESTONE_HUMAN_CHECK_ACTION_KIND, MILESTONE_HUMAN_CHECK_PAUSE_OPTION,
+    MILESTONE_HUMAN_CHECK_RESUME_OPTION, MemberRole, MessageSource, MilestoneStatus, Origin,
+    PermissionProfile, PostMessage, Priority, ProjectDispatchSettingsPatch, ReadMessagesFilter,
+    RedeemInvite, RegisterAgent, ReleaseItem, ReviewVerdict, SYSTEM_AUTHOR_ID, SessionState,
+    StallKind, StalledItem, SubmitReview, UpdateGoalAutonomy, UpdateItem, UpdateMilestone,
+    UpsertProject, WORK_QUEUE_EXTERNAL_REF_PREFIX, WorkItem,
     ac_open_on_merge_children_external_ref, ac_open_on_merge_pr_external_ref,
-    milestone_auto_drive_shift_id,
+    goal_auto_drive_shift_id, milestone_auto_drive_shift_id,
 };
 use bridge_dispatch::{DispatchConfig, is_bridge_system_work_wakeup};
 use bridge_server::AuthConfig;
@@ -4547,6 +4549,721 @@ async fn returned_handout_releases_finished_pr_task_ref_and_keeps_open_ref() -> 
     assert_eq!(
         after_open_ref.assignee_id.as_deref(),
         Some(second_handout.agent_id.as_str())
+    );
+    Ok(())
+}
+
+fn dispatch_config_for_alpha_with_slots(allow_edit: bool, max_concurrent: usize) -> DispatchConfig {
+    DispatchConfig::from_toml_str(&format!(
+        r#"
+enabled = true
+
+[projects.alpha]
+enabled = true
+cwd = "/tmp/alpha"
+allow_agent_worktree_edit = {allow_edit}
+
+[[agents]]
+agent_id = "ada"
+runtime = "claude"
+enabled = true
+allowed_projects = ["alpha"]
+permission_profile = "worktree_edit"
+max_concurrent = {max_concurrent}
+daily_turn_cap = 20
+
+[[agents]]
+agent_id = "bo"
+runtime = "claude"
+enabled = true
+allowed_projects = ["alpha"]
+permission_profile = "worktree_edit"
+max_concurrent = {max_concurrent}
+daily_turn_cap = 20
+"#
+    ))
+    .expect("valid test dispatch config")
+}
+
+async fn seed_auto_drive_goal(
+    server: &TestServer,
+    project_slug: &str,
+    title: &str,
+    daily_turn_budget: u32,
+    max_concurrent_tasks: u32,
+    crew: Vec<GoalCrewMember>,
+) -> Result<bridge_core::Goal> {
+    let created = server
+        .store
+        .create_goal(CreateGoal {
+            project_slug: project_slug.to_string(),
+            title: title.to_string(),
+            statement: "Drive linked work autonomously".to_string(),
+            kind: GoalKind::Checklist,
+            status: Some(GoalStatus::Active),
+            metric_name: None,
+            metric_unit: None,
+            direction: None,
+            verify_suite: None,
+            baseline_value: None,
+            target_value: None,
+            checklist: Vec::new(),
+            daily_turn_budget: Some(daily_turn_budget),
+            checkin_cadence: None,
+            stop_after_flat_checkins: None,
+            thread_id: None,
+            created_by: "owner".to_string(),
+        })
+        .await?;
+    let updated = server
+        .store
+        .set_goal_autonomy(
+            &created.id,
+            UpdateGoalAutonomy {
+                autonomy_level: Some(GoalAutonomyLevel::PlanAndBuild),
+                agent_edits: Some(true),
+                auto_drive: Some(true),
+                auto_merge: Some(false),
+                auto_resume_daily: Some(false),
+                max_concurrent_tasks: Some(max_concurrent_tasks),
+                crew: Some(crew),
+            },
+        )
+        .await?;
+    Ok(updated)
+}
+
+#[tokio::test]
+async fn goal_auto_drive_hands_out_direct_and_milestone_tasks_up_to_max_concurrent() -> Result<()> {
+    let server = TestServer::spawn(AuthConfig::default(), vec![]).await?;
+    seed_project(&server, "alpha", Some("acme/alpha")).await?;
+    register_agent(&server, "ada", "claude-sonnet-4").await?;
+    register_agent(&server, "bo", "claude-sonnet-4").await?;
+    let cfg = dispatch_config_for_alpha_with_slots(true, 2);
+
+    // Goal with max_concurrent_tasks = 2 (agents together have 4 slots, so goal cap must govern).
+    let goal =
+        seed_auto_drive_goal(&server, "alpha", "Ship Goal Auto-Drive", 20, 2, Vec::new()).await?;
+    let shift_id = goal_auto_drive_shift_id(&goal.id);
+
+    // Linked milestone has auto_drive = false so only Goal Auto-Drive can hand out its tasks.
+    let ms = server
+        .store
+        .create_milestone(CreateMilestone {
+            project_slug: "alpha".to_string(),
+            title: "Goal Linked Milestone".to_string(),
+            description: String::new(),
+            status: Some(MilestoneStatus::Active),
+            target_date: None,
+            sort_order: Some(1),
+            auto_drive: false,
+            created_by: "owner".to_string(),
+        })
+        .await?;
+    server
+        .store
+        .add_goal_link(AddGoalLink {
+            goal_id: goal.id.clone(),
+            target_kind: GoalLinkKind::Milestone,
+            target_id: ms.id.clone(),
+            checklist_item_id: None,
+            created_by: "owner".to_string(),
+        })
+        .await?;
+
+    // Unassigned in_progress direct task (P0) should be reclaimed and prioritized first.
+    let mut direct_reclaim_in = new_item("alpha", "Direct P0 reclaim", ItemKind::Task);
+    direct_reclaim_in.priority = Priority::P0;
+    direct_reclaim_in.status = Some(ItemStatus::InProgress);
+    let direct_reclaim = server.store.create_item(direct_reclaim_in).await?;
+    server
+        .store
+        .add_goal_link(AddGoalLink {
+            goal_id: goal.id.clone(),
+            target_kind: GoalLinkKind::Item,
+            target_id: direct_reclaim.id.clone(),
+            checklist_item_id: None,
+            created_by: "owner".to_string(),
+        })
+        .await?;
+
+    // Direct ready task (P1).
+    let mut direct_p1_in = new_item("alpha", "Direct P1 task", ItemKind::Task);
+    direct_p1_in.priority = Priority::P1;
+    let direct_p1 = server.store.create_item(direct_p1_in).await?;
+    server
+        .store
+        .add_goal_link(AddGoalLink {
+            goal_id: goal.id.clone(),
+            target_kind: GoalLinkKind::Item,
+            target_id: direct_p1.id.clone(),
+            checklist_item_id: None,
+            created_by: "owner".to_string(),
+        })
+        .await?;
+
+    // Milestone-linked ready task (P2).
+    let mut ms_p2_in = new_item("alpha", "Milestone P2 task", ItemKind::Task);
+    ms_p2_in.priority = Priority::P2;
+    ms_p2_in.milestone_id = Some(ms.id.clone());
+    let ms_p2 = server.store.create_item(ms_p2_in).await?;
+
+    // Milestone-linked P0 task blocked by an unresolved dependency -> must be skipped.
+    let blocker = server
+        .store
+        .create_item(new_item("alpha", "Open blocker", ItemKind::Task))
+        .await?;
+    let mut ms_blocked_in = new_item("alpha", "Milestone blocked P0", ItemKind::Task);
+    ms_blocked_in.priority = Priority::P0;
+    ms_blocked_in.milestone_id = Some(ms.id.clone());
+    ms_blocked_in.blocked_by = vec![blocker.id.clone()];
+    let ms_blocked = server.store.create_item(ms_blocked_in).await?;
+
+    // Unrelated P0 task outside the goal -> must never be handed out.
+    let mut unrelated_in = new_item("alpha", "Unrelated P0 task", ItemKind::Task);
+    unrelated_in.priority = Priority::P0;
+    let unrelated = server.store.create_item(unrelated_in).await?;
+
+    let now = Timestamp::now();
+    // Pass 1: hands out P0 (reclaimed direct) + P1 (direct) and stops at max_concurrent_tasks = 2.
+    assert_eq!(
+        run_queue_pass(server.store.as_ref(), Some(&cfg), now).await?,
+        2
+    );
+
+    let handouts = server
+        .store
+        .list_work_queue_handouts(Some("alpha"), Some(&shift_id))
+        .await?;
+    assert_eq!(handouts.len(), 2);
+    let handed_ids: Vec<&str> = handouts.iter().map(|h| h.item_id.as_str()).collect();
+    assert!(handed_ids.contains(&direct_reclaim.id.as_str()));
+    assert!(handed_ids.contains(&direct_p1.id.as_str()));
+    assert!(!handed_ids.contains(&ms_p2.id.as_str()));
+    assert!(!handed_ids.contains(&ms_blocked.id.as_str()));
+    assert!(!handed_ids.contains(&unrelated.id.as_str()));
+
+    let claimed_p0 = server.store.get_item(&direct_reclaim.id).await?.unwrap();
+    assert_eq!(claimed_p0.status, ItemStatus::InProgress);
+    assert_eq!(
+        claimed_p0.lease_note.as_deref(),
+        Some("Handed out by goal auto-drive")
+    );
+    let p0_msgs = server
+        .store
+        .read_messages(ReadMessagesFilter {
+            project_slug: Some("alpha".to_string()),
+            channel: Some(format!("item:{}", direct_reclaim.id)),
+            ..ReadMessagesFilter::default()
+        })
+        .await?;
+    assert_eq!(p0_msgs.len(), 1);
+    assert!(p0_msgs[0].body.contains("[Goal Auto-Drive]"));
+    assert!(
+        p0_msgs[0]
+            .external_ref
+            .as_deref()
+            .is_some_and(|r| r.starts_with(WORK_QUEUE_EXTERNAL_REF_PREFIX))
+    );
+
+    // Pass 2 immediately while 2 tasks are in flight: must hand out 0.
+    assert_eq!(
+        run_queue_pass(server.store.as_ref(), Some(&cfg), now).await?,
+        0
+    );
+
+    // Finish the first handout and close its item -> frees 1 slot -> milestone task ms_p2 gets handed out.
+    let first_handout = handouts
+        .iter()
+        .find(|h| h.item_id == direct_reclaim.id)
+        .context("first handout")?;
+    server
+        .store
+        .update_item(
+            &direct_reclaim.id,
+            UpdateItem {
+                status: Some(ItemStatus::Closed),
+                ..UpdateItem::default()
+            },
+        )
+        .await?;
+    server
+        .store
+        .close_work_queue_handout(bridge_core::CloseHandout {
+            id: first_handout.id.clone(),
+            state: HandoutState::Finished,
+            note: None,
+            release: false,
+        })
+        .await?;
+
+    assert_eq!(
+        run_queue_pass(server.store.as_ref(), Some(&cfg), now).await?,
+        1
+    );
+    let ms_p2_after = server.store.get_item(&ms_p2.id).await?.unwrap();
+    assert_eq!(ms_p2_after.status, ItemStatus::InProgress);
+    assert_eq!(
+        ms_p2_after.lease_note.as_deref(),
+        Some("Handed out by goal auto-drive")
+    );
+    assert_eq!(
+        server.store.get_item(&unrelated.id).await?.unwrap().status,
+        ItemStatus::Ready
+    );
+    assert_eq!(
+        server.store.get_item(&ms_blocked.id).await?.unwrap().status,
+        ItemStatus::Ready
+    );
+
+    // Shared auto_drive milestone linked to the same goal must not double-hand out an item.
+    let auto_ms = server
+        .store
+        .create_milestone(CreateMilestone {
+            project_slug: "alpha".to_string(),
+            title: "Auto-Drive Milestone Also Linked".to_string(),
+            description: String::new(),
+            status: Some(MilestoneStatus::Active),
+            target_date: None,
+            sort_order: Some(2),
+            auto_drive: true,
+            created_by: "owner".to_string(),
+        })
+        .await?;
+    server
+        .store
+        .add_goal_link(AddGoalLink {
+            goal_id: goal.id.clone(),
+            target_kind: GoalLinkKind::Milestone,
+            target_id: auto_ms.id.clone(),
+            checklist_item_id: None,
+            created_by: "owner".to_string(),
+        })
+        .await?;
+    server
+        .store
+        .set_goal_autonomy(
+            &goal.id,
+            UpdateGoalAutonomy {
+                max_concurrent_tasks: Some(4),
+                ..UpdateGoalAutonomy::default()
+            },
+        )
+        .await?;
+    let mut shared_in = new_item("alpha", "Shared milestone+goal task", ItemKind::Task);
+    shared_in.milestone_id = Some(auto_ms.id.clone());
+    let shared_task = server.store.create_item(shared_in).await?;
+
+    assert_eq!(
+        run_queue_pass(server.store.as_ref(), Some(&cfg), now).await?,
+        1
+    );
+    let all_handouts = server
+        .store
+        .list_work_queue_handouts(Some("alpha"), None)
+        .await?;
+    let shared_handouts: Vec<_> = all_handouts
+        .iter()
+        .filter(|h| h.item_id == shared_task.id && h.state == HandoutState::Open)
+        .collect();
+    assert_eq!(
+        shared_handouts.len(),
+        1,
+        "shared milestone+goal item must only be handed out once: {shared_handouts:?}"
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn goal_auto_drive_filters_by_crew_and_respects_project_allowlist() -> Result<()> {
+    let server = TestServer::spawn(AuthConfig::default(), vec![]).await?;
+    seed_project(&server, "alpha", Some("acme/alpha")).await?;
+    register_agent(&server, "ada", "claude-sonnet-4").await?;
+    register_agent(&server, "bo", "claude-sonnet-4").await?;
+    let cfg = dispatch_config_for_alpha_with_slots(true, 2);
+
+    // Pin goal crew strictly to `bo` (leaving `ada` idle even though `ada` is configured on alpha).
+    let goal = seed_auto_drive_goal(
+        &server,
+        "alpha",
+        "Crew Pinned Goal",
+        20,
+        4,
+        vec![GoalCrewMember {
+            agent_id: "bo".to_string(),
+            role: GoalCrewRole::Builder,
+        }],
+    )
+    .await?;
+    let shift_id = goal_auto_drive_shift_id(&goal.id);
+
+    let mut tasks = Vec::new();
+    for idx in 1..=3 {
+        let item = server
+            .store
+            .create_item(new_item(
+                "alpha",
+                &format!("Crew task {idx}"),
+                ItemKind::Task,
+            ))
+            .await?;
+        server
+            .store
+            .add_goal_link(AddGoalLink {
+                goal_id: goal.id.clone(),
+                target_kind: GoalLinkKind::Item,
+                target_id: item.id.clone(),
+                checklist_item_id: None,
+                created_by: "owner".to_string(),
+            })
+            .await?;
+        tasks.push(item);
+    }
+
+    let now = Timestamp::now();
+    // `bo` has max_concurrent = 2, so only 2 tasks are handed out (all to `bo`); `ada` gets 0.
+    assert_eq!(
+        run_queue_pass(server.store.as_ref(), Some(&cfg), now).await?,
+        2
+    );
+    let handouts = server
+        .store
+        .list_work_queue_handouts(Some("alpha"), Some(&shift_id))
+        .await?;
+    assert_eq!(handouts.len(), 2);
+    assert!(
+        handouts.iter().all(|h| h.agent_id == "bo"),
+        "only pinned crew member `bo` may receive handouts: {handouts:?}"
+    );
+
+    // Project allowlist ceiling always wins: restrict alpha to `ada` only -> even after freeing
+    // `bo`'s handouts, neither `bo` (blocked by project allowlist) nor `ada` (not in crew) runs.
+    for h in &handouts {
+        server
+            .store
+            .close_work_queue_handout(bridge_core::CloseHandout {
+                id: h.id.clone(),
+                state: HandoutState::Finished,
+                note: None,
+                release: false,
+            })
+            .await?;
+    }
+    server
+        .store
+        .patch_project_dispatch_settings(
+            "alpha",
+            ProjectDispatchSettingsPatch {
+                allowed_agents: Some(Some(vec!["ada".to_string()])),
+                ..ProjectDispatchSettingsPatch::default()
+            },
+            "owner",
+        )
+        .await?;
+    assert_eq!(
+        run_queue_pass(server.store.as_ref(), Some(&cfg), now).await?,
+        0
+    );
+    assert_eq!(
+        server.store.get_item(&tasks[2].id).await?.unwrap().status,
+        ItemStatus::Ready
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn goal_auto_drive_stops_cleanly_at_daily_turn_budget_and_rejects_invalid_store_handouts()
+-> Result<()> {
+    let server = TestServer::spawn(AuthConfig::default(), vec![]).await?;
+    seed_project(&server, "alpha", Some("acme/alpha")).await?;
+    register_agent(&server, "ada", "claude-sonnet-4").await?;
+    register_agent(&server, "bo", "claude-sonnet-4").await?;
+    let cfg = dispatch_config_for_alpha_with_slots(true, 2);
+
+    // Daily turn budget = 2 while max_concurrent_tasks = 4.
+    let goal = seed_auto_drive_goal(&server, "alpha", "Budgeted Goal", 2, 4, Vec::new()).await?;
+    let shift_id = goal_auto_drive_shift_id(&goal.id);
+
+    let ms = server
+        .store
+        .create_milestone(CreateMilestone {
+            project_slug: "alpha".to_string(),
+            title: "Budget Milestone".to_string(),
+            description: String::new(),
+            status: Some(MilestoneStatus::Active),
+            target_date: None,
+            sort_order: Some(1),
+            auto_drive: false,
+            created_by: "owner".to_string(),
+        })
+        .await?;
+    server
+        .store
+        .add_goal_link(AddGoalLink {
+            goal_id: goal.id.clone(),
+            target_kind: GoalLinkKind::Milestone,
+            target_id: ms.id.clone(),
+            checklist_item_id: None,
+            created_by: "owner".to_string(),
+        })
+        .await?;
+
+    let mut ms_tasks = Vec::new();
+    for idx in 1..=3 {
+        let mut t = new_item("alpha", &format!("Budget task {idx}"), ItemKind::Task);
+        t.milestone_id = Some(ms.id.clone());
+        ms_tasks.push(server.store.create_item(t).await?);
+    }
+    let unlinked = server
+        .store
+        .create_item(new_item("alpha", "Unlinked task", ItemKind::Task))
+        .await?;
+
+    // Store guard: direct hand_out_task with allow_goal_auto_drive refuses an unlinked item.
+    assert!(
+        server
+            .store
+            .hand_out_task(HandOutTask {
+                shift_id: shift_id.clone(),
+                item_id: unlinked.id.clone(),
+                agent_id: "ada".to_string(),
+                lease_secs: 3600,
+                allow_milestone_auto_drive: false,
+                allow_goal_auto_drive: true,
+            })
+            .await?
+            .is_none()
+    );
+
+    let now = Timestamp::now();
+    // Pass 1: waiting-scope accounting stops at 2 handouts (matching daily_turn_budget = 2).
+    assert_eq!(
+        run_queue_pass(server.store.as_ref(), Some(&cfg), now).await?,
+        2
+    );
+    assert_eq!(
+        server
+            .store
+            .get_item(&ms_tasks[2].id)
+            .await?
+            .unwrap()
+            .status,
+        ItemStatus::Ready
+    );
+
+    // Record 2 completed dispatch runs on the first two milestone tasks and settle their handouts.
+    for task in &ms_tasks[0..2] {
+        seed_branch_route(
+            &server,
+            "alpha",
+            "ada",
+            &format!("item:{}", task.id),
+            &format!("feat/{}", task.id),
+            false,
+        )
+        .await?;
+    }
+    for h in server
+        .store
+        .list_work_queue_handouts(Some("alpha"), Some(&shift_id))
+        .await?
+    {
+        server
+            .store
+            .close_work_queue_handout(bridge_core::CloseHandout {
+                id: h.id,
+                state: HandoutState::Finished,
+                note: None,
+                release: false,
+            })
+            .await?;
+    }
+
+    // Pass 2: daily_turn_budget (2) is spent -> 3rd task is NOT handed out.
+    assert_eq!(
+        run_queue_pass(server.store.as_ref(), Some(&cfg), now).await?,
+        0
+    );
+    assert_eq!(
+        server
+            .store
+            .get_item(&ms_tasks[2].id)
+            .await?
+            .unwrap()
+            .status,
+        ItemStatus::Ready
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn stall_watchdog_nudges_expired_and_quiet_items_on_auto_drive_goal_within_budget()
+-> Result<()> {
+    let server = TestServer::spawn(AuthConfig::default(), vec![]).await?;
+    seed_project(&server, "alpha", Some("acme/alpha")).await?;
+    register_agent(&server, "ada", "claude-sonnet-4").await?;
+
+    // No human WorkQueueShift and milestone auto_drive = false; only the Goal has auto_drive = true.
+    let goal = seed_auto_drive_goal(&server, "alpha", "Watchdog Goal", 1, 2, Vec::new()).await?;
+    let ms = server
+        .store
+        .create_milestone(CreateMilestone {
+            project_slug: "alpha".to_string(),
+            title: "Goal Watchdog Milestone".to_string(),
+            description: String::new(),
+            status: Some(MilestoneStatus::Active),
+            target_date: None,
+            sort_order: Some(1),
+            auto_drive: false,
+            created_by: "owner".to_string(),
+        })
+        .await?;
+    server
+        .store
+        .add_goal_link(AddGoalLink {
+            goal_id: goal.id.clone(),
+            target_kind: GoalLinkKind::Milestone,
+            target_id: ms.id.clone(),
+            checklist_item_id: None,
+            created_by: "owner".to_string(),
+        })
+        .await?;
+
+    // 1. Direct goal-linked item with expired lease.
+    let expired_direct = server
+        .store
+        .create_item(new_item(
+            "alpha",
+            "Direct expired goal task",
+            ItemKind::Task,
+        ))
+        .await?;
+    server
+        .store
+        .add_goal_link(AddGoalLink {
+            goal_id: goal.id.clone(),
+            target_kind: GoalLinkKind::Item,
+            target_id: expired_direct.id.clone(),
+            checklist_item_id: None,
+            created_by: "owner".to_string(),
+        })
+        .await?;
+    server
+        .store
+        .claim_item(ClaimItem {
+            item_id: expired_direct.id.clone(),
+            agent_id: "ada".to_string(),
+            lease_secs: Some(0),
+            note: None,
+            force: false,
+            claim_scope: None,
+            claim_session: None,
+            actor: None,
+            stale_claim_session: None,
+        })
+        .await?;
+
+    // 2. Milestone-linked goal item that goes quiet with a live lease.
+    let mut quiet_ms_in = new_item("alpha", "Milestone quiet goal task", ItemKind::Task);
+    quiet_ms_in.milestone_id = Some(ms.id.clone());
+    let quiet_ms = server.store.create_item(quiet_ms_in).await?;
+    server
+        .store
+        .claim_item(ClaimItem {
+            item_id: quiet_ms.id.clone(),
+            agent_id: "ada".to_string(),
+            lease_secs: Some(7_200),
+            note: None,
+            force: false,
+            claim_scope: None,
+            claim_session: None,
+            actor: None,
+            stale_claim_session: None,
+        })
+        .await?;
+
+    // 3. Control: unlinked expired item must NOT be nudged without a shift or auto_drive.
+    let unlinked = server
+        .store
+        .create_item(new_item("alpha", "Unlinked expired task", ItemKind::Task))
+        .await?;
+    server
+        .store
+        .claim_item(ClaimItem {
+            item_id: unlinked.id.clone(),
+            agent_id: "ada".to_string(),
+            lease_secs: Some(0),
+            note: None,
+            force: false,
+            claim_scope: None,
+            claim_session: None,
+            actor: None,
+            stale_claim_session: None,
+        })
+        .await?;
+
+    let base = Timestamp::now();
+    // At +5m: expired_direct is nudged; unlinked stays quiet.
+    assert_eq!(
+        run_stall_watchdog_pass(server.store.as_ref(), base.checked_add(5.minutes())?).await?,
+        1
+    );
+    let direct_msgs = server
+        .store
+        .read_messages(ReadMessagesFilter {
+            project_slug: Some("alpha".to_string()),
+            channel: Some(format!("item:{}", expired_direct.id)),
+            ..ReadMessagesFilter::default()
+        })
+        .await?;
+    assert_eq!(direct_msgs.len(), 1);
+    assert!(direct_msgs[0].body.contains("[Stall: expired_lease]"));
+    assert!(
+        direct_msgs[0]
+            .external_ref
+            .as_deref()
+            .is_some_and(|r| r.starts_with(AUTOPILOT_WORK_EXTERNAL_REF_PREFIX))
+    );
+    assert_eq!(direct_msgs[0].mentions, vec!["ada".to_string()]);
+    let unlinked_msgs = server
+        .store
+        .read_messages(ReadMessagesFilter {
+            project_slug: Some("alpha".to_string()),
+            channel: Some(format!("item:{}", unlinked.id)),
+            ..ReadMessagesFilter::default()
+        })
+        .await?;
+    assert_eq!(unlinked_msgs.len(), 0, "unlinked item must not be nudged");
+
+    // At +50m: quiet_ms (milestone-linked QuietInProgress) is nudged too (plus attempt 2 on expired_direct).
+    let posted_50m =
+        run_stall_watchdog_pass(server.store.as_ref(), base.checked_add(50.minutes())?).await?;
+    assert_eq!(posted_50m, 2);
+    let quiet_msgs = server
+        .store
+        .read_messages(ReadMessagesFilter {
+            project_slug: Some("alpha".to_string()),
+            channel: Some(format!("item:{}", quiet_ms.id)),
+            ..ReadMessagesFilter::default()
+        })
+        .await?;
+    assert_eq!(quiet_msgs.len(), 1);
+    assert!(quiet_msgs[0].body.contains("[Stall: quiet_in_progress]"));
+
+    // Spend the goal's daily_turn_budget (1) -> watchdog must suppress further nudges on both items.
+    seed_branch_route(
+        &server,
+        "alpha",
+        "ada",
+        &format!("item:{}", expired_direct.id),
+        "feat/budget-spent",
+        false,
+    )
+    .await?;
+    assert_eq!(
+        run_stall_watchdog_pass(server.store.as_ref(), base.checked_add(120.minutes())?).await?,
+        0,
+        "stall watchdog must not nudge goal items once daily_turn_budget is spent"
     );
     Ok(())
 }

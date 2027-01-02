@@ -1,7 +1,7 @@
 //! Repeatable multi-agent Goal Meetings engine, autonomous kickoff/empty-queue planner,
 //! daily budget auto-resume, and qualitative checklist step sign-off reconciliation.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write as _;
 use std::time::Duration;
 
@@ -12,24 +12,27 @@ use bridge_core::{
     DispatchRunFilter, GOAL_AUTO_RESUME_EXTERNAL_REF_PREFIX,
     GOAL_MEETING_COMMIT_EXTERNAL_REF_PREFIX, GOAL_MEETING_DISCUSS_EXTERNAL_REF_PREFIX,
     GOAL_MEETING_NOTE_EXTERNAL_REF_PREFIX, GOAL_MEETING_RECAP_EXTERNAL_REF_PREFIX,
-    GOAL_PLAN_EXTERNAL_REF_PREFIX, GOAL_STEP_FEEDBACK_EXTERNAL_REF_PREFIX,
-    GOAL_STEP_SIGNOFF_ACTION_KIND, Goal, GoalAutonomyLevel, GoalCrewMember, GoalCrewRole,
-    GoalLinkKind, GoalMeeting, GoalMeetingConfig, GoalMeetingPostMode, GoalMeetingRecap,
-    GoalMeetingScheduleKind, GoalMeetingStatus, GoalMeetingTriggerKind, GoalStatus,
-    GoalStepDecisionOutcome, GoalStepSubmissionStatus, HubEvent, ItemStatus, Message,
-    MessageSource, PostMessage, ProjectDispatchSettings, ReadMessagesFilter, SYSTEM_AUTHOR_ID,
+    GOAL_PLAN_EXTERNAL_REF_PREFIX, GOAL_STEP_CHECK_EXTERNAL_REF_PREFIX,
+    GOAL_STEP_FEEDBACK_EXTERNAL_REF_PREFIX, GOAL_STEP_SIGNOFF_ACTION_KIND, Goal, GoalAutonomyLevel,
+    GoalChecklistItem, GoalCrewMember, GoalCrewRole, GoalFilter, GoalKind, GoalLinkKind,
+    GoalMeeting, GoalMeetingConfig, GoalMeetingPostMode, GoalMeetingRecap, GoalMeetingScheduleKind,
+    GoalMeetingStatus, GoalMeetingTriggerKind, GoalStatus, GoalStepDecisionOutcome,
+    GoalStepSubmissionStatus, HubEvent, ItemFilter, ItemStatus, Message, MessageSource,
+    PostMessage, ProjectDispatchSettings, ReadMessagesFilter, SYSTEM_AUTHOR_ID,
     THREAD_TAG_GOAL_MEETING, WorkItem, goal_target_met, normalize_goal_crew, now_utc,
     parse_timestamp, thread_channel, utc_date_key, validate_meeting_agenda,
     validate_meeting_bounds, validate_meeting_title,
 };
 use serde::Serialize;
+use serde_json::json;
 use tokio::sync::{broadcast, watch};
 use tracing::warn;
 
+use crate::autopilot_health::resolve_item_author_handle;
 use crate::autopilots::sanitize_untrusted_snippet;
 use crate::goal_checkins::{
-    compute_turns_used_today, ensure_goal_tracking_thread, is_dispatch_paused,
-    item_matches_goal_with_parent, load_linked_entities, sanitize_title_plain,
+    compute_turns_used_today, ensure_goal_tracking_thread, format_steering_focus_section,
+    is_dispatch_paused, item_matches_goal_with_parent, load_linked_entities, sanitize_title_plain,
     select_checkin_agents_for_project, trigger_goal_checkin_for_step_met,
 };
 use crate::state::AppState;
@@ -1078,11 +1081,12 @@ async fn finalize_after_scribe_turn(
         _ => extract_fallback_recap(state, &latest, finished_run).await,
     };
 
-    let recap_seq = post_meeting_recap_card(state, goal, &latest, &recap, new_turns).await;
-    state
+    let (recap_seq, _) = post_meeting_recap_card(state, goal, &latest, &recap, new_turns).await;
+    let completed = state
         .store
-        .finalize_goal_meeting(&latest.id, recap, recap_seq)
+        .finalize_goal_meeting(&latest.id, recap.clone(), recap_seq)
         .await?;
+    emit_meeting_completed_event(state, goal, &completed, &recap, new_turns, recap_seq);
     state.work_queue_wake.notify_one();
     Ok(())
 }
@@ -1109,13 +1113,43 @@ async fn finalize_without_commit(
         summary: note.to_string(),
         ..Default::default()
     };
-    let recap_seq = post_meeting_recap_card(state, goal, meeting, &recap, turns_taken).await;
-    state
+    let (recap_seq, _) = post_meeting_recap_card(state, goal, meeting, &recap, turns_taken).await;
+    let completed = state
         .store
-        .finalize_goal_meeting(&meeting.id, recap, recap_seq)
+        .finalize_goal_meeting(&meeting.id, recap.clone(), recap_seq)
         .await?;
+    emit_meeting_completed_event(state, goal, &completed, &recap, turns_taken, recap_seq);
     state.work_queue_wake.notify_one();
     Ok(())
+}
+
+fn emit_meeting_completed_event(
+    state: &AppState,
+    goal: &Goal,
+    meeting: &GoalMeeting,
+    recap: &GoalMeetingRecap,
+    turns_taken: u32,
+    recap_seq: Option<i64>,
+) {
+    state.store.emit_event(HubEvent::GoalEvent {
+        project_slug: goal.project_slug.clone(),
+        goal_id: goal.id.clone(),
+        event_kind: "meeting_completed".to_string(),
+        payload: json!({
+            "meeting_id": meeting.id,
+            "title": meeting.title,
+            "config_id": meeting.config_id,
+            "trigger_kind": meeting.trigger_kind,
+            "turns_taken": turns_taken,
+            "recap_message_seq": recap_seq,
+            "transcript_thread_id": meeting.transcript_thread_id,
+            "summary": recap.summary,
+            "decisions_count": recap.decisions.len(),
+            "tasks_created_count": recap.tasks_created.len(),
+            "blockers_count": recap.blockers.len(),
+            "needs_human_count": recap.needs_human.len(),
+        }),
+    });
 }
 
 async fn check_round_converged(
@@ -1291,6 +1325,9 @@ fn render_discussion_prompt(
         sanitize_title_plain(&goal.title, 120),
         goal.id
     );
+    if let Some(focus_section) = format_steering_focus_section(goal) {
+        let _ = writeln!(out, "\n{focus_section}");
+    }
     if meeting.current_round == 1 && meeting.speaker_index == 0 {
         if !meeting.agenda_prompt.trim().is_empty() {
             let _ = writeln!(
@@ -1327,10 +1364,13 @@ fn render_scribe_commit_prompt(
         sanitize_title_plain(&goal.title, 120),
         goal.id
     );
+    if let Some(focus_section) = format_steering_focus_section(goal) {
+        let _ = writeln!(out, "\n{focus_section}");
+    }
     if can_mutate {
         let _ = write!(
             out,
-            "\n1. Execute the agreed plan via MCP (`bridge_milestone_upsert`, `bridge_item_create`, `bridge_item_update`, `bridge_goal_link`, `bridge_goal_experiment_upsert`, `bridge_memory_remember`).\n\
+            "\n1. Execute the agreed plan via MCP (`bridge_milestone_upsert`, `bridge_item_create`, `bridge_item_update`, `bridge_goal_link`, `bridge_goal_experiment_upsert`, `bridge_memory_remember`). Tag physical-device or manual-only checks with `needs_human: true` when creating tasks, and pass `checklist_item_id` on `bridge_goal_link` when linking tasks to qualitative checklist steps.\n\
              2. Call `bridge_goal_meeting_finalize` with `meeting_id: \"{}\"` and a structured recap (`summary`, `decisions`, `tasks_created`, `blockers`, `experiments_proposed`, `needs_human`).\n\
              3. Post a brief confirmation note here.",
             meeting.id
@@ -1360,6 +1400,9 @@ async fn render_goal_plan_prompt(state: &AppState, goal: &Goal, lead: &str) -> S
         sanitize_title_plain(&goal.title, 120),
         goal.id
     );
+    if let Some(focus_section) = format_steering_focus_section(goal) {
+        let _ = writeln!(out, "\n{focus_section}\n");
+    }
     if !goal.statement.trim().is_empty() {
         let _ = writeln!(
             out,
@@ -1374,7 +1417,7 @@ async fn render_goal_plan_prompt(state: &AppState, goal: &Goal, lead: &str) -> S
         linked_milestones.len()
     );
     out.push_str(
-        "\nThis is a write-enabled planning turn. Inspect the goal (`bridge_goal_get` and `bridge_goal_experiment_list`), break down the highest-leverage next wave into concrete milestones (`bridge_milestone_upsert`) and actionable `ready` tasks (`bridge_item_create`), link them to this goal (`bridge_goal_link`), and record any experiments (`bridge_goal_experiment_upsert`) so Goal Auto-Drive can immediately start building.",
+        "\nThis is a write-enabled planning turn. Inspect the goal (`bridge_goal_get` and `bridge_goal_experiment_list`), break down the highest-leverage next wave into concrete milestones (`bridge_milestone_upsert`) and actionable `ready` tasks (`bridge_item_create` — tag physical-device or manual-only checks with `needs_human: true`), link them to this goal (`bridge_goal_link` — pass `checklist_item_id` when linking tasks to qualitative checklist steps), and record any experiments (`bridge_goal_experiment_upsert`) so Goal Auto-Drive can immediately start building.",
     );
     out
 }
@@ -1540,16 +1583,16 @@ async fn post_meeting_recap_card(
     meeting: &GoalMeeting,
     recap: &GoalMeetingRecap,
     turns_taken: u32,
-) -> Option<i64> {
+) -> (Option<i64>, bool) {
     let tracking = match ensure_goal_tracking_thread(state, goal).await {
         Ok(t) if !t.locked => t,
-        _ => return None,
+        _ => return (None, false),
     };
     let ext_ref = format!("{GOAL_MEETING_RECAP_EXTERNAL_REF_PREFIX}{}", meeting.id);
     if let Ok(Some(existing)) = state.store.message_by_external_ref(&ext_ref).await
         && is_hub_system_message(&existing)
     {
-        return Some(existing.seq);
+        return (Some(existing.seq), false);
     }
     let body = render_meeting_recap_card(meeting, recap, turns_taken);
     match state
@@ -1567,10 +1610,10 @@ async fn post_meeting_recap_card(
         })
         .await
     {
-        Ok(msg) => Some(msg.seq),
+        Ok(msg) => (Some(msg.seq), true),
         Err(err) => {
             warn!(meeting = %meeting.id, error = %err, "failed to post goal meeting recap card");
-            None
+            (None, false)
         }
     }
 }
@@ -1641,7 +1684,7 @@ async fn post_pending_recap_for_meeting(state: &AppState, meeting: &GoalMeeting)
         ),
         ..Default::default()
     });
-    if let Some(seq) =
+    if let (Some(seq), posted_new) =
         post_meeting_recap_card(state, &goal, meeting, &recap, meeting.turns_taken).await
     {
         let _ = state
@@ -1654,6 +1697,16 @@ async fn post_pending_recap_for_meeting(state: &AppState, meeting: &GoalMeeting)
                 },
             )
             .await;
+        if posted_new {
+            emit_meeting_completed_event(
+                state,
+                &goal,
+                meeting,
+                &recap,
+                meeting.turns_taken,
+                Some(seq),
+            );
+        }
         state.work_queue_wake.notify_one();
     }
 }
@@ -1673,16 +1726,326 @@ async fn sweep_unposted_completed_recaps(state: &AppState) {
 
 async fn on_item_merged(state: &AppState, item: &WorkItem) {
     state.work_queue_wake.notify_one();
-    if is_dispatch_paused(state).await {
-        return;
-    }
-    let Ok(configs) = state.store.list_enabled_goal_meeting_configs().await else {
-        return;
-    };
     let parent_item = if let Some(ref pid) = item.parent_id {
         state.store.get_item(pid).await.ok().flatten()
     } else {
         None
+    };
+
+    let matched_goals: Vec<Goal> = state
+        .store
+        .list_goals(GoalFilter {
+            project_slug: item.project_slug.clone(),
+            status: Some(GoalStatus::Active),
+        })
+        .await
+        .unwrap_or_default()
+        .into_iter()
+        .filter(|g| item_matches_goal_with_parent(g, item, parent_item.as_ref()))
+        .collect();
+
+    if !matched_goals.is_empty() {
+        if promote_unblocked_backlog_dependents(state, item).await > 0 {
+            state.work_queue_wake.notify_one();
+        }
+        for goal in &matched_goals {
+            state.store.emit_event(HubEvent::GoalEvent {
+                project_slug: goal.project_slug.clone(),
+                goal_id: goal.id.clone(),
+                event_kind: "pr_merged".to_string(),
+                payload: json!({
+                    "item_id": item.id,
+                    "pr_number": item.pr_number,
+                    "title": item.title,
+                    "head_sha": item.head_sha,
+                    "author_id": item.author_id,
+                    "assignee_id": item.assignee_id,
+                    "parent_id": item.parent_id,
+                }),
+            });
+        }
+    }
+
+    if is_dispatch_paused(state).await {
+        return;
+    }
+
+    for goal in &matched_goals {
+        maybe_post_checklist_step_check(state, goal, item).await;
+    }
+
+    trigger_on_merge_meetings(state, item, parent_item.as_ref()).await;
+}
+
+async fn promote_unblocked_backlog_dependents(state: &AppState, merged_item: &WorkItem) -> usize {
+    let Ok(project_items) = state
+        .store
+        .list_items(ItemFilter {
+            project_slug: Some(merged_item.project_slug.clone()),
+            ..Default::default()
+        })
+        .await
+    else {
+        return 0;
+    };
+    let mut just_resolved = BTreeSet::new();
+    just_resolved.insert(merged_item.id.as_str());
+    if let Some(ref pid) = merged_item.parent_id
+        && !pid.trim().is_empty()
+    {
+        just_resolved.insert(pid.as_str());
+    }
+    let status_by_id: BTreeMap<&str, ItemStatus> = project_items
+        .iter()
+        .map(|i| (i.id.as_str(), i.status))
+        .collect();
+
+    let mut promoted = 0usize;
+    for dep in &project_items {
+        if dep.status != ItemStatus::Backlog
+            || dep.needs_human
+            || dep.archived_at.is_some()
+            || dep.pr_number.is_some()
+            || dep.external_readonly
+            || dep.blocked_by.is_empty()
+            || !dep
+                .blocked_by
+                .iter()
+                .any(|bid| just_resolved.contains(bid.as_str()))
+        {
+            continue;
+        }
+        if !all_other_blockers_resolved(state, &dep.blocked_by, &just_resolved, &status_by_id).await
+        {
+            continue;
+        }
+        match state.store.promote_backlog_item_to_ready(&dep.id).await {
+            Ok(Some(_)) => promoted += 1,
+            Ok(None) => {}
+            Err(err) => {
+                warn!(item = %dep.id, merged = %merged_item.id, error = %err, "failed to promote unblocked backlog dependent");
+            }
+        }
+    }
+    promoted
+}
+
+async fn all_other_blockers_resolved(
+    state: &AppState,
+    blocked_by: &[String],
+    just_resolved: &BTreeSet<&str>,
+    status_by_id: &BTreeMap<&str, ItemStatus>,
+) -> bool {
+    for bid in blocked_by {
+        if just_resolved.contains(bid.as_str()) {
+            continue;
+        }
+        let resolved = match status_by_id.get(bid.as_str()).copied() {
+            Some(st) => matches!(st, ItemStatus::Merged | ItemStatus::Closed),
+            None => state
+                .store
+                .get_item(bid)
+                .await
+                .ok()
+                .flatten()
+                .is_some_and(|b| matches!(b.status, ItemStatus::Merged | ItemStatus::Closed)),
+        };
+        if !resolved {
+            return false;
+        }
+    }
+    true
+}
+
+async fn maybe_post_checklist_step_check(state: &AppState, goal: &Goal, item: &WorkItem) {
+    if goal.kind != GoalKind::Checklist
+        || !goal.autonomy.agent_edits
+        || goal.autonomy.autonomy_level == GoalAutonomyLevel::Advise
+    {
+        return;
+    }
+    let unchecked: Vec<&GoalChecklistItem> = goal.checklist.iter().filter(|c| !c.done).collect();
+    if unchecked.is_empty() {
+        return;
+    }
+    if compute_turns_used_today(state, goal).await >= goal.daily_turn_budget {
+        return;
+    }
+    let ext_ref = format!(
+        "{GOAL_STEP_CHECK_EXTERNAL_REF_PREFIX}{}:{}",
+        goal.id, item.id
+    );
+    if state
+        .store
+        .message_exists_by_external_ref(MessageSource::System, &ext_ref)
+        .await
+        .unwrap_or(false)
+    {
+        return;
+    }
+    let tracking = match ensure_goal_tracking_thread(state, goal).await {
+        Ok(t) if !t.locked => t,
+        _ => return,
+    };
+    let target = resolve_step_check_target(state, goal, item).await;
+    let body = render_checklist_step_check_prompt(goal, item, &unchecked, target.as_deref());
+    let mentions = target.into_iter().collect();
+    if let Err(err) = state
+        .store
+        .post_message(PostMessage {
+            project_slug: goal.project_slug.clone(),
+            channel: thread_channel(&tracking.id),
+            author_id: SYSTEM_AUTHOR_ID.to_string(),
+            author_display: Some("Bridge Goal".to_string()),
+            author_role: Some(AgentRole::Agent),
+            body,
+            mentions,
+            source: MessageSource::System,
+            external_ref: Some(ext_ref),
+        })
+        .await
+    {
+        warn!(goal = %goal.id, item = %item.id, error = %err, "failed to post checklist step-check prompt");
+    }
+}
+
+fn is_safe_step_check_handle(raw: &str) -> bool {
+    let trimmed = raw.trim();
+    let mut chars = trimmed.chars();
+    let Some(first) = chars.next() else {
+        return false;
+    };
+    if !first.is_ascii_alphanumeric()
+        || !chars.all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-')
+    {
+        return false;
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    lower != "all" && lower != "github" && lower != SYSTEM_AUTHOR_ID
+}
+
+async fn resolve_step_check_target(
+    state: &AppState,
+    goal: &Goal,
+    item: &WorkItem,
+) -> Option<String> {
+    let agent_settings = state
+        .store
+        .list_agent_dispatch_settings()
+        .await
+        .unwrap_or_default();
+    let project_settings = state
+        .store
+        .list_project_dispatch_settings()
+        .await
+        .unwrap_or_default()
+        .into_iter()
+        .find(|p| p.project_slug.eq_ignore_ascii_case(&goal.project_slug));
+    if project_settings.as_ref().and_then(|p| p.enabled) == Some(false) {
+        return None;
+    }
+    let agents = state.store.list_owner_agents().await.unwrap_or_default();
+    let find_registered_eligible = |raw: &str| -> Option<String> {
+        let trimmed = raw.trim();
+        if !is_safe_step_check_handle(trimmed) {
+            return None;
+        }
+        let reg = agents
+            .iter()
+            .find(|a| a.agent_id.trim().eq_ignore_ascii_case(trimmed))
+            .map(|a| a.agent_id.trim().to_string())?;
+        is_agent_eligible_for_project(
+            &reg,
+            &goal.project_slug,
+            &agent_settings,
+            project_settings.as_ref(),
+        )
+        .then_some(reg)
+    };
+
+    if let Some(assignee) = item.assignee_id.as_deref()
+        && let Some(reg) = find_registered_eligible(assignee)
+    {
+        return Some(reg);
+    }
+    if let Some(reg) = find_registered_eligible(&item.author_id) {
+        return Some(reg);
+    }
+    if let Some(resolved) = resolve_item_author_handle(&agents, item)
+        && let Some(reg) = find_registered_eligible(&resolved)
+    {
+        return Some(reg);
+    }
+
+    let participants = resolve_meeting_participants(state, goal, &[])
+        .await
+        .unwrap_or_default();
+    if let Some(lead) = participants
+        .iter()
+        .find(|m| m.role == GoalCrewRole::Lead)
+        .or_else(|| participants.first())
+    {
+        return Some(lead.agent_id.clone());
+    }
+
+    [item.assignee_id.as_deref(), Some(item.author_id.as_str())]
+        .into_iter()
+        .flatten()
+        .map(str::trim)
+        .find(|cand| {
+            is_safe_step_check_handle(cand)
+                && is_agent_eligible_for_project(
+                    cand,
+                    &goal.project_slug,
+                    &agent_settings,
+                    project_settings.as_ref(),
+                )
+        })
+        .map(ToString::to_string)
+}
+
+fn render_checklist_step_check_prompt(
+    goal: &Goal,
+    item: &WorkItem,
+    unchecked: &[&GoalChecklistItem],
+    target: Option<&str>,
+) -> String {
+    let ping = target.map_or_else(String::new, |t| format!(" @{t}"));
+    let pr_label = item.pr_number.map_or_else(
+        || format!("`{}`", item.id),
+        |n| format!("PR #{n} (`{}`)", item.id),
+    );
+    let mut out = format!(
+        "[Checklist Step Check]{ping}\n\nMerged {pr_label} — {} — on goal **{}** (`{}`).\n",
+        sanitize_untrusted_snippet(&item.title, 120),
+        sanitize_title_plain(&goal.title, 120),
+        goal.id
+    );
+    if let Some(focus_section) = format_steering_focus_section(goal) {
+        let _ = writeln!(out, "\n{focus_section}");
+    }
+    out.push_str("\n**Remaining unchecked checklist steps:**\n");
+    for step in unchecked {
+        let _ = writeln!(
+            out,
+            "- `{}`: {}",
+            step.id,
+            sanitize_untrusted_snippet(&step.text, 200)
+        );
+    }
+    out.push_str(
+        "\nIf this merged PR satisfies or advances a checklist step, link the item with `checklist_item_id` via `bridge_goal_link` (if not already linked) and call `bridge_goal_step_submit` with proof/attachments when the step is ready for human verification.",
+    );
+    out
+}
+
+async fn trigger_on_merge_meetings(
+    state: &AppState,
+    item: &WorkItem,
+    parent_item: Option<&WorkItem>,
+) {
+    let Ok(configs) = state.store.list_enabled_goal_meeting_configs().await else {
+        return;
     };
     let sha_suffix = item
         .head_sha
@@ -1698,7 +2061,7 @@ async fn on_item_merged(state: &AppState, item: &WorkItem) {
         {
             continue;
         }
-        if !item_matches_goal_with_parent(&goal, item, parent_item.as_ref()) {
+        if !item_matches_goal_with_parent(&goal, item, parent_item) {
             continue;
         }
         let trigger_ref = format!("on_merge:{}:{}:{sha_suffix}", cfg.id, item.id);
@@ -1720,6 +2083,26 @@ async fn on_item_merged(state: &AppState, item: &WorkItem) {
             }
         }
     }
+}
+
+fn cross_meeting_cooldown_mins(interval_mins: u32) -> u32 {
+    (interval_mins / 2).clamp(15, 60)
+}
+
+async fn cross_meeting_cooldown_elapsed(
+    state: &AppState,
+    goal_id: &str,
+    interval_mins: u32,
+    now: jiff::Timestamp,
+) -> bool {
+    let cooldown_secs = i64::from(cross_meeting_cooldown_mins(interval_mins)).saturating_mul(60);
+    if let Ok(Some(completed_at)) = state.store.last_goal_meeting_completed_at(goal_id).await
+        && let Ok(last_ts) = parse_timestamp(&completed_at)
+        && (now - last_ts).as_secs() < cooldown_secs
+    {
+        return false;
+    }
+    true
 }
 
 async fn run_due_interval_meetings(state: &AppState) {
@@ -1746,6 +2129,9 @@ async fn run_due_interval_meetings(state: &AppState) {
             && let Ok(last_ts) = parse_timestamp(last_run)
             && (now - last_ts).as_secs() < interval_secs
         {
+            continue;
+        }
+        if !cross_meeting_cooldown_elapsed(state, &goal.id, interval_mins, now).await {
             continue;
         }
         let bucket = now.as_second() / interval_secs;
@@ -2411,5 +2797,27 @@ Aligned on benchmark caching and query pruning.
         assert!(contains_converged_token("Looks solid! [CONVERGED]"));
         assert!(contains_converged_token("agreed [converged]"));
         assert!(!contains_converged_token("Still debating the approach."));
+    }
+
+    #[test]
+    fn cross_meeting_cooldown_mins_clamps_between_15_and_60() {
+        assert_eq!(cross_meeting_cooldown_mins(10), 15);
+        assert_eq!(cross_meeting_cooldown_mins(30), 15);
+        assert_eq!(cross_meeting_cooldown_mins(60), 30);
+        assert_eq!(cross_meeting_cooldown_mins(90), 45);
+        assert_eq!(cross_meeting_cooldown_mins(120), 60);
+        assert_eq!(cross_meeting_cooldown_mins(240), 60);
+    }
+
+    #[test]
+    fn safe_step_check_handle_rejects_broadcast_and_system_handles() {
+        assert!(is_safe_step_check_handle("lead-a"));
+        assert!(is_safe_step_check_handle("builder_1"));
+        assert!(!is_safe_step_check_handle("all"));
+        assert!(!is_safe_step_check_handle("ALL"));
+        assert!(!is_safe_step_check_handle("bridge"));
+        assert!(!is_safe_step_check_handle("github"));
+        assert!(!is_safe_step_check_handle("@lead-a"));
+        assert!(!is_safe_step_check_handle("two words"));
     }
 }

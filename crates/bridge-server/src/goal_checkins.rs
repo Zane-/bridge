@@ -26,8 +26,8 @@ use bridge_core::{
     GOAL_CHECKIN_EVERY6H_SECS, GOAL_CHECKIN_EXTERNAL_REF_PREFIX, Goal, GoalAutonomyLevel,
     GoalCheckin, GoalCheckinCadence, GoalCheckinStatus, GoalCheckinTrigger, GoalEvidence,
     GoalEvidenceSource, GoalKind, GoalLinkKind, GoalStatus, GoalStopReason, HubEvent, ItemFilter,
-    ItemKind, ItemStatus, MessageSource, Milestone, MilestoneStatus, PostMessage,
-    ProjectDispatchSettings, SYSTEM_AUTHOR_ID, VerificationFilter, VerificationRun,
+    ItemKind, ItemStatus, MAX_GOAL_STEERING_FOCUS_CHARS, MessageSource, Milestone, MilestoneStatus,
+    PostMessage, ProjectDispatchSettings, SYSTEM_AUTHOR_ID, VerificationFilter, VerificationRun,
     VerificationState, VerifySuite, WorkItem, is_expired, model_family, now_utc,
     parse_metric_from_log, parse_timestamp, start_of_utc_day, thread_channel, utc_date_key,
 };
@@ -888,6 +888,7 @@ async fn create_and_finalize_immediate(
     }
     let attached =
         post_checkin_round_and_decisions(state, &finalized, &updated_goal, fresh_ev.as_ref()).await;
+    emit_checkin_goal_events(state, &attached, &updated_goal);
     Ok(Some((attached, updated_goal)))
 }
 
@@ -991,14 +992,15 @@ async fn finalize_for_verification_run(state: &AppState, run: &VerificationRun) 
         match result {
             Ok(Some((finalized, updated_goal, fresh_ev))) => {
                 if finalized.status != GoalCheckinStatus::Cancelled {
-                    let _ = post_checkin_round_and_decisions(
+                    let attached = post_checkin_round_and_decisions(
                         state,
                         &finalized,
                         &updated_goal,
                         fresh_ev.as_ref(),
                     )
                     .await;
-                    Box::pin(maybe_followup_on_merge(state, &updated_goal, &finalized)).await;
+                    emit_checkin_goal_events(state, &attached, &updated_goal);
+                    Box::pin(maybe_followup_on_merge(state, &updated_goal, &attached)).await;
                 }
             }
             Ok(None) => {}
@@ -1308,6 +1310,39 @@ async fn post_checkin_round_and_decisions(
     }
 
     updated
+}
+
+fn emit_checkin_goal_events(state: &AppState, checkin: &GoalCheckin, goal: &Goal) {
+    if checkin.regressed {
+        state.store.emit_event(HubEvent::GoalEvent {
+            project_slug: goal.project_slug.clone(),
+            goal_id: goal.id.clone(),
+            event_kind: "regressed".to_string(),
+            payload: serde_json::json!({
+                "checkin_id": checkin.id,
+                "round_number": checkin.round_number,
+                "previous_value": checkin.previous_value,
+                "measured_value": checkin.measured_value,
+                "delta": checkin.delta,
+                "summary": checkin.summary,
+            }),
+        });
+    }
+    if checkin.stop_reason == Some(GoalStopReason::BudgetExhausted) {
+        state.store.emit_event(HubEvent::GoalEvent {
+            project_slug: goal.project_slug.clone(),
+            goal_id: goal.id.clone(),
+            event_kind: "budget_exhausted".to_string(),
+            payload: serde_json::json!({
+                "checkin_id": checkin.id,
+                "round_number": checkin.round_number,
+                "turns_used_today": checkin.turns_used_today,
+                "daily_turn_budget": checkin.daily_turn_budget,
+                "auto_resume_daily": goal.autonomy.auto_resume_daily,
+                "summary": checkin.summary,
+            }),
+        });
+    }
 }
 
 struct DecisionSpec {
@@ -1918,6 +1953,19 @@ fn append_links_and_hypotheses(
     }
 }
 
+/// Renders the operator's `steering_focus` directive section when present and non-empty.
+#[must_use]
+pub(crate) fn format_steering_focus_section(goal: &Goal) -> Option<String> {
+    let focus = goal.steering_focus.as_deref()?.trim();
+    if focus.is_empty() {
+        return None;
+    }
+    Some(format!(
+        "**Current Goal Focus (operator directive):**\n{}",
+        sanitize_untrusted_snippet(focus, MAX_GOAL_STEERING_FOCUS_CHARS)
+    ))
+}
+
 /// Renders the structured check-in round message posted in the goal's thread.
 #[allow(clippy::too_many_arguments)]
 #[must_use]
@@ -1943,6 +1991,9 @@ pub(crate) fn render_checkin_message(
         "[Goal Check-in: Round {}] {safe_title}{stop_badge}",
         checkin.round_number
     );
+    if let Some(focus_section) = format_steering_focus_section(goal) {
+        let _ = write!(body, "\n\n{focus_section}");
+    }
     append_evidence_section(&mut body, goal, checkin, fresh_evidence);
     append_blockers_section(&mut body, linked_items);
     append_links_and_hypotheses(&mut body, goal, hypotheses, linked_items, linked_milestones);

@@ -14,7 +14,7 @@ import { Badge } from '@/components/badge';
 import type { BridgeFilterSection } from '@/components/bridge-filter-dropdown';
 import { BridgeLoader } from '@/components/bridge-loader';
 import { BridgeRefreshScrollView } from '@/components/bridge-refresh-scroll-view';
-import { GoalEditorModal, type GoalEditorMode } from '@/components/goal-editor-modal';
+import { GoalEditorModal } from '@/components/goal-editor-modal';
 import { GoalSettingsModal } from '@/components/goal-settings-modal';
 import { GoalsTrendChart } from '@/components/goals-trend-chart';
 import { Icon } from '@/components/icon';
@@ -100,14 +100,8 @@ export function GoalsView({
   const gearRef = useRef<React.ComponentRef<typeof View>>(null);
 
   const [createOpen, setCreateOpen] = useState(false);
-  const [createInitialMode, setCreateInitialMode] = useState<GoalEditorMode>('manual');
   const [linkPickerOpen, setLinkPickerOpen] = useState(false);
   const [linkKind, setLinkKind] = useState<GoalLinkKind>('item');
-
-  const openGoalCreator = useCallback((initialMode: GoalEditorMode) => {
-    setCreateInitialMode(initialMode);
-    setCreateOpen(true);
-  }, []);
 
   const listReqRef = useRef(0);
   const detailReqRef = useRef(0);
@@ -675,7 +669,6 @@ export function GoalsView({
       visible={createOpen}
       projectSlug={projectSlug}
       projectName={projectName}
-      initialMode={createInitialMode}
       onClose={() => setCreateOpen(false)}
       onCreated={(created) => {
         setGoals((prev) => [created, ...prev.filter((g) => g.id !== created.id)]);
@@ -1666,39 +1659,13 @@ export function GoalsView({
         placeholder="Search goals, metrics…"
         clearLabel="Clear goal search"
         filterSections={goalFilterSections}
-        secondaryControl={
-          canWrite ? (
-            <Pressable
-              accessibilityRole="button"
-              accessibilityLabel="Craft goal with agents"
-              onPress={() => openGoalCreator('agents')}
-              style={({ pressed }) => ({
-                flexDirection: 'row',
-                alignItems: 'center',
-                gap: 5,
-                minHeight: 32,
-                paddingHorizontal: spacing.sm + 4,
-                borderRadius: radius.full,
-                backgroundColor: colors.accentSoft,
-                borderWidth: 1,
-                borderColor: colors.accentBorder,
-                opacity: pressed ? 0.8 : 1,
-              })}
-            >
-              <Icon name="sparkles" size={13} color={colors.accent} />
-              <Text style={[typography.caption, { color: colors.accent, fontWeight: '700' }]}>
-                Craft with Agents
-              </Text>
-            </Pressable>
-          ) : null
-        }
         summary={`${filteredGoals.length} shown · ${kpis.active} active · ${kpis.totalBudget} turns/day`}
         rightAction={
           canWrite ? (
             <Pressable
               accessibilityRole="button"
               accessibilityLabel="New Goal"
-              onPress={() => openGoalCreator('manual')}
+              onPress={() => setCreateOpen(true)}
               style={({ pressed }) => ({
                 flexDirection: 'row',
                 alignItems: 'center',
@@ -1811,58 +1778,7 @@ export function GoalsView({
                 ? `No goals match "${query.trim()}".`
                 : 'Try switching the status filter above.'}
           </Text>
-          {goals.length === 0 && canWrite ? (
-            <View
-              style={{
-                flexDirection: 'row',
-                flexWrap: 'wrap',
-                justifyContent: 'center',
-                gap: spacing.sm,
-                marginTop: spacing.xs,
-              }}
-            >
-              <Pressable
-                accessibilityRole="button"
-                onPress={() => openGoalCreator('agents')}
-                style={({ pressed }) => ({
-                  flexDirection: 'row',
-                  alignItems: 'center',
-                  gap: 6,
-                  minHeight: 38,
-                  paddingHorizontal: spacing.md,
-                  borderRadius: radius.full,
-                  backgroundColor: colors.accent,
-                  opacity: pressed ? 0.82 : 1,
-                })}
-              >
-                <Icon name="sparkles" size={14} color={colors.onAccent} />
-                <Text style={[typography.caption, { color: colors.onAccent, fontWeight: '700' }]}>
-                  Craft with Agents
-                </Text>
-              </Pressable>
-              <Pressable
-                accessibilityRole="button"
-                onPress={() => openGoalCreator('manual')}
-                style={({ pressed }) => ({
-                  flexDirection: 'row',
-                  alignItems: 'center',
-                  gap: 5,
-                  minHeight: 38,
-                  paddingHorizontal: spacing.md,
-                  borderRadius: radius.full,
-                  backgroundColor: colors.surfaceRaised,
-                  borderWidth: 1,
-                  borderColor: colors.border,
-                  opacity: pressed ? 0.78 : 1,
-                })}
-              >
-                <Icon name="plus" size={14} color={colors.text} />
-                <Text style={[typography.caption, { color: colors.text, fontWeight: '700' }]}>
-                  Create Manually
-                </Text>
-              </Pressable>
-            </View>
-          ) : hasActiveGoalFilter && goals.length > 0 ? (
+          {hasActiveGoalFilter && goals.length > 0 ? (
             <Pressable
               accessibilityRole="button"
               onPress={() => {

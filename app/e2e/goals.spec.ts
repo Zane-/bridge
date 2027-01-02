@@ -73,8 +73,11 @@ test('crafts a goal with multiple agents in a dedicated Goals conversation threa
   await page.goto(`${hub.url}/board`);
   await tab(page, 'Goals').click();
 
-  // Open directly in collaborative "With Agents" mode.
-  await page.getByRole('button', { name: 'Craft goal with agents' }).first().click();
+  // Main page keeps a single "New Goal" entry point; collaborative crafting lives in the modal tab.
+  await expect(page.getByRole('button', { name: 'Craft goal with agents' })).toHaveCount(0);
+  await expect(page.getByRole('button', { name: 'Craft with Agents' })).toHaveCount(0);
+  await page.getByRole('button', { name: 'New Goal' }).first().click();
+  await page.getByRole('tab', { name: 'With Agents' }).click();
   await expect(page.getByText('Craft & agree in a conversation').first()).toBeVisible();
 
   // First agent is pre-selected; toggle the second agent on to collaborate with multiple agents.

@@ -367,6 +367,7 @@ export interface FlowStepEvent {
   duration_ms: number;
   tokens_used: number;
   cost_usd: number;
+  child_run_id?: string | null;
   created_at?: string;
 }
 
@@ -401,6 +402,7 @@ export interface FlowRunDetail {
   run: FlowRunSummary;
   events: FlowStepEvent[];
   flow?: FlowRecord | null;
+  child_runs?: FlowRunSummary[];
 }
 
 export interface DebugFlowRunResponse {
@@ -470,4 +472,180 @@ export interface FlowGraphLayout {
   height: number;
   nodes: FlowGraphNode[];
   edges: FlowGraphEdge[];
+}
+
+// ===== Wave 1 Feature #2: Closed-Loop Agent Fix Proposals =====
+
+export type FlowFixProposalStatus =
+  | 'proposed'
+  | 'dry_run_passed'
+  | 'dry_run_failed'
+  | 'applied'
+  | 'dismissed';
+
+export interface FlowFixProposal {
+  id: string;
+  project_slug: string;
+  flow_id: string;
+  flow_name?: string | null;
+  run_id: string;
+  thread_id?: string | null;
+  failed_step_id?: string | null;
+  title: string;
+  diagnosis: string;
+  ops: FlowPatchOp[];
+  status: FlowFixProposalStatus;
+  dry_run_id?: string | null;
+  dry_run_summary?: string | null;
+  applied_run_id?: string | null;
+  created_by?: string | null;
+  created_at: string;
+  updated_at: string;
+}
+
+export interface FlowFixProposalActionResult {
+  proposal: FlowFixProposal;
+  run?: FlowRunDetail | null;
+  flow?: FlowRecord | null;
+}
+
+// ===== Wave 1 Feature #3: One-Tap Crystallize =====
+
+export interface BlockExecutionSample {
+  run_id: string;
+  step_id: string;
+  resolved_inputs: Record<string, unknown>;
+  output: unknown;
+  duration_ms: number;
+  tokens_used: number;
+  cost_usd: number;
+  created_at: string;
+}
+
+export interface CrystallizeReadiness {
+  block_id?: string;
+  eligible: boolean;
+  sample_count: number;
+  min_samples: number;
+  avg_duration_ms: number;
+  avg_cost_usd: number;
+  already_crystallized: boolean;
+  crystallized_from?: string | null;
+  samples: BlockExecutionSample[];
+}
+
+export interface CrystallizeVerifyCase {
+  run_id: string;
+  matched: boolean;
+  expected_output: unknown;
+  actual_output: unknown;
+  diff_summary?: string | null;
+}
+
+export interface CrystallizeResult {
+  block: FlowBlockDefinition;
+  verified_cases: CrystallizeVerifyCase[];
+  match_rate: number;
+  promoted: boolean;
+  previous_markdown?: string | null;
+}
+
+// ===== Wave 1 Feature #4: Run-to-Run Diff & Pinned Test Fixtures =====
+
+export interface FlowTestFixture {
+  id: string;
+  project_slug: string;
+  flow_id: string;
+  name: string;
+  description?: string | null;
+  source_run_id?: string | null;
+  trigger_id: string;
+  trigger_payload: Record<string, unknown>;
+  expected_status?: FlowRunState | null;
+  created_by?: string | null;
+  created_at: string;
+}
+
+export interface FlowFixtureCaseResult {
+  fixture_id: string;
+  fixture_name: string;
+  run_id: string;
+  passed: boolean;
+  expected_status?: FlowRunState | null;
+  actual_status: FlowRunState;
+  duration_ms: number;
+  failed_step_id?: string | null;
+  error_message?: string | null;
+}
+
+export interface FlowFixtureSuiteResult {
+  flow_id: string;
+  draft_id?: string | null;
+  total: number;
+  passed: number;
+  failed: number;
+  all_passed: boolean;
+  cases: FlowFixtureCaseResult[];
+}
+
+export type StepDiffStatus =
+  | 'unchanged'
+  | 'output_changed'
+  | 'status_changed'
+  | 'branch_diverged'
+  | 'added'
+  | 'removed';
+
+export interface FlowStepDiff {
+  step_id: string;
+  step_name?: string | null;
+  block_id: string;
+  status: StepDiffStatus;
+  base_state?: FlowStepState | null;
+  target_state?: FlowStepState | null;
+  base_duration_ms?: number | null;
+  target_duration_ms?: number | null;
+  duration_delta_ms?: number | null;
+  base_inputs?: Record<string, unknown> | null;
+  target_inputs?: Record<string, unknown> | null;
+  base_output?: unknown;
+  target_output?: unknown;
+  changed_paths?: string[];
+  summary?: string | null;
+}
+
+export interface FlowRunDiff {
+  base_run: FlowRunSummary;
+  target_run: FlowRunSummary;
+  status_changed: boolean;
+  duration_delta_ms: number;
+  tokens_delta: number;
+  cost_delta_usd: number;
+  diverged_at_step_id?: string | null;
+  steps: FlowStepDiff[];
+}
+
+// ===== Wave 1 Feature #8: Shareable Flow Packs =====
+
+export interface FlowPackBlock {
+  id: string;
+  kind: FlowBlockKind;
+  version?: string;
+  markdown: string;
+}
+
+export interface FlowPack {
+  schema: string;
+  exported_at: string;
+  flow_id: string;
+  flow_name: string;
+  flow_yaml: string;
+  custom_blocks: FlowPackBlock[];
+}
+
+export interface FlowPackImportResult {
+  flow: FlowRecord;
+  imported_blocks: FlowBlockDefinition[];
+  skipped_blocks?: string[];
+  warnings?: string[];
 }

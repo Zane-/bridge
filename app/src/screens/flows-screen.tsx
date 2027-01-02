@@ -1,5 +1,6 @@
+import * as Clipboard from 'expo-clipboard';
 import { useRouter } from 'expo-router';
-import React, { useCallback, useEffect, useMemo, useState } from 'react';
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { Modal, Pressable, Text, useWindowDimensions, View } from 'react-native';
 
 import { Badge } from '@/components/badge';
@@ -17,33 +18,60 @@ import {
 } from '@/components/flows/flow-block-library';
 import { FlowBuilderView } from '@/components/flows/flow-builder-view';
 import { FlowCopilotPanel } from '@/components/flows/flow-copilot-panel';
-import { FlowCustomBlockModal } from '@/components/flows/flow-custom-block-modal';
+import {
+  FlowCrystallizeModal,
+  FlowCustomBlockModal,
+} from '@/components/flows/flow-custom-block-modal';
+import { FlowFixturesPanel } from '@/components/flows/flow-fixtures-panel';
+import {
+  FlowPackModal,
+  type FlowPackModalMode,
+} from '@/components/flows/flow-pack-modal';
 import { FlowReplayInspector } from '@/components/flows/flow-replay-inspector';
+import { FlowRunDiffView } from '@/components/flows/flow-run-diff-view';
 import { FlowRunsView } from '@/components/flows/flow-runs-view';
 import { FlowsListView } from '@/components/flows/flows-list-view';
 import { Icon } from '@/components/icon';
+import { buildFlowShortcutUrl, syncFlowsToAppIntents } from '@/lib/flow-intents';
 import type { FlowCopilotDrawerDetent } from '@/lib/flows-helpers';
 import { useBridgeStore } from '@/state/bridge-store';
 import { DESKTOP_BREAKPOINT, radius, spacing, typography, useAppTheme } from '@/theme';
 import type { Message } from '@/types/bridge';
 import type {
+  CrystallizeReadiness,
   FlowBlockDefinition,
   FlowBlockKind,
   FlowDraft,
+  FlowFixtureSuiteResult,
   FlowLastTriggerEvent,
   FlowLimits,
   FlowListFilter,
+  FlowPack,
   FlowPatchOp,
   FlowRecord,
   FlowRunDetail,
+  FlowRunDiff,
   FlowRunSummary,
   FlowSpec,
+  FlowStepEvent,
   FlowStepSpec,
+  FlowTestFixture,
 } from '@/types/flows';
 
 type FlowsSubTab = 'flows' | 'runs' | 'blocks';
-type FlowsScreenMode = 'home' | 'builder' | 'replay';
+type FlowsScreenMode = 'home' | 'builder' | 'replay' | 'diff';
 type RunsFilterKey = 'all' | 'failed' | 'waiting_approval' | 'dry_run' | 'succeeded';
+
+export interface FlowsScreenProps {
+  initialFlowId?: string;
+  initialRunId?: string;
+  autoRun?: boolean;
+  autoDryRun?: boolean;
+  initialProjectSlug?: string;
+  initialRunInputs?: Record<string, unknown>;
+  launchSource?: string;
+  deepLinkNonce?: number;
+}
 
 interface InsertTarget {
   index?: number;
@@ -144,7 +172,16 @@ function insertStepIntoSpec(
   return next;
 }
 
-export function FlowsScreen() {
+export function FlowsScreen({
+  initialFlowId,
+  initialRunId,
+  autoRun = false,
+  autoDryRun = false,
+  initialProjectSlug,
+  initialRunInputs,
+  launchSource,
+  deepLinkNonce = 0,
+}: FlowsScreenProps = {}) {
   const { colors } = useAppTheme();
   const { width } = useWindowDimensions();
   const isDesktop = width >= DESKTOP_BREAKPOINT;
@@ -153,9 +190,11 @@ export function FlowsScreen() {
     api,
     flowsApi,
     activeProjectSlug,
+    selectProject,
     agents,
     messages: storeMessages,
     flowsRevision,
+    lastFlowLiveEvent,
     bumpFlowsRevision,
     refreshFlowRuns,
     showToast,
@@ -210,17 +249,49 @@ export function FlowsScreen() {
     setCopilotOpen(false);
   }, []);
 
-  // Replay & Debug state
+  // Replay, Diff & Nested Sub-Flow state
   const [replayDetail, setReplayDetail] = useState<FlowRunDetail | null>(null);
+  const [replayBreadcrumbs, setReplayBreadcrumbs] = useState<
+    { runId: string; label: string }[]
+  >([]);
   const [replayBusy, setReplayBusy] = useState(false);
   const [debuggingRunId, setDebuggingRunId] = useState<string | null>(null);
+  const [pinningFixture, setPinningFixture] = useState(false);
 
-  // Modals
+  // Wave 1 Feature #1: Live canvas execution glow + streaming events
+  const [liveRun, setLiveRun] = useState<FlowRunSummary | null>(null);
+  const [liveEvents, setLiveEvents] = useState<FlowStepEvent[]>([]);
+
+  // Wave 1 Feature #4: Run-to-Run Diff & Pinned Test Fixtures
+  const [diffDetail, setDiffDetail] = useState<FlowRunDiff | null>(null);
+  const [diffLoading, setDiffLoading] = useState(false);
+  const [fixturesOpen, setFixturesOpen] = useState(false);
+  const [fixtures, setFixtures] = useState<FlowTestFixture[]>([]);
+  const [fixturesLoading, setFixturesLoading] = useState(false);
+  const [fixtureSuiteResult, setFixtureSuiteResult] = useState<FlowFixtureSuiteResult | null>(null);
+  const [runningFixtures, setRunningFixtures] = useState(false);
+  const [deletingFixtureId, setDeletingFixtureId] = useState<string | null>(null);
+
+  // Modals (#3 Crystallize, #8 Flow Pack, Add Block, Custom Block)
   const [addBlockTarget, setAddBlockTarget] = useState<InsertTarget | null>(null);
   const [customBlockModal, setCustomBlockModal] = useState<{
     visible: boolean;
     editingBlock: FlowBlockDefinition | null;
   }>({ visible: false, editingBlock: null });
+  const [crystallizeModal, setCrystallizeModal] = useState<{
+    visible: boolean;
+    block: FlowBlockDefinition | null;
+    readiness: CrystallizeReadiness | null;
+    loading: boolean;
+  }>({ visible: false, block: null, readiness: null, loading: false });
+  const [packModal, setPackModal] = useState<{
+    visible: boolean;
+    mode: FlowPackModalMode;
+    pack: FlowPack | null;
+    loading: boolean;
+  }>({ visible: false, mode: 'import', pack: null, loading: false });
+
+  const handledDeepLinkKeyRef = useRef<string | null>(null);
 
   const projectSlug = activeProjectSlug || '';
 
@@ -400,6 +471,87 @@ export function FlowsScreen() {
     flowsApi,
   ]);
 
+  // Sync Flows catalog to native iOS AppIntents / Apple Shortcuts whenever flows refresh
+  useEffect(() => {
+    if (flows.length === 0) return;
+    void syncFlowsToAppIntents(flows).catch(() => {});
+  }, [flows]);
+
+  // Wave 1 Feature #1: Keep live Builder canvas glow + streaming events hydrated via SSE
+  const activeBuilderFlowId = activeDraft?.id ?? activeFlowRecord?.id ?? null;
+  useEffect(() => {
+    if (screenMode !== 'builder' || !activeBuilderFlowId) return;
+    const eventRunId =
+      typeof lastFlowLiveEvent?.data?.run_id === 'string'
+        ? lastFlowLiveEvent.data.run_id
+        : undefined;
+    const eventFlowId =
+      typeof lastFlowLiveEvent?.data?.flow_id === 'string'
+        ? lastFlowLiveEvent.data.flow_id
+        : undefined;
+    const eventMatchesFlow =
+      Boolean(eventRunId) &&
+      (!eventFlowId || eventFlowId === activeBuilderFlowId || liveRun?.id === eventRunId);
+    const activeRunInList = runs.find(
+      (r) =>
+        r.flow_id === activeBuilderFlowId &&
+        (r.status === 'running' || r.status === 'queued' || r.status === 'waiting_approval'),
+    );
+    const targetRunId =
+      (eventMatchesFlow ? eventRunId : undefined) ??
+      (liveRun &&
+      (liveRun.status === 'running' ||
+        liveRun.status === 'queued' ||
+        liveRun.status === 'waiting_approval')
+        ? liveRun.id
+        : undefined) ??
+      activeRunInList?.id;
+    if (!targetRunId) return;
+    let mounted = true;
+    void flowsApi
+      .getFlowRun(targetRunId)
+      .then((detail) => {
+        if (!mounted) return;
+        if (detail.run.flow_id !== activeBuilderFlowId && detail.run.id !== liveRun?.id) return;
+        setLiveRun(detail.run);
+        setLiveEvents(detail.events);
+      })
+      .catch(() => {});
+    return () => {
+      mounted = false;
+    };
+  }, [
+    screenMode,
+    activeBuilderFlowId,
+    lastFlowLiveEvent?.seq,
+    lastFlowLiveEvent?.data,
+    flowsApi,
+    liveRun?.id,
+    liveRun?.status,
+    runs,
+  ]);
+
+  // Keep fixtures badge count hydrated for active Flow in Builder
+  useEffect(() => {
+    const flowIdForFixtures = activeDraft?.flow_id ?? activeFlowRecord?.id ?? null;
+    if (screenMode !== 'builder' || !flowIdForFixtures || !projectSlug) {
+      setFixtures([]);
+      return;
+    }
+    let mounted = true;
+    void flowsApi
+      .listFlowFixtures(flowIdForFixtures, projectSlug)
+      .then((list) => {
+        if (mounted) setFixtures(list);
+      })
+      .catch(() => {
+        if (mounted) setFixtures([]);
+      });
+    return () => {
+      mounted = false;
+    };
+  }, [screenMode, activeDraft?.flow_id, activeFlowRecord?.id, projectSlug, flowsRevision, flowsApi]);
+
   const activeCount = useMemo(() => flows.filter((f) => f.enabled).length, [flows]);
   const attentionRunsCount = useMemo(
     () => runs.filter((r) => !r.is_dry_run && (r.status === 'failed' || r.status === 'waiting_approval')).length,
@@ -512,33 +664,68 @@ export function FlowsScreen() {
               ? mergedBlocks.length
               : tab.key === 'trigger'
                 ? mergedBlocks.filter((b) => b.kind === 'trigger').length
-                : mergedBlocks.filter((b) => b.category === tab.key).length,
+                : tab.key === 'subflows'
+                  ? flows.length
+                  : mergedBlocks.filter((b) => b.category === tab.key).length,
         })),
         onChange: (next) => {
           setBlocksCategory((next[0] as FlowBlockFilterKey | undefined) ?? 'all');
         },
       },
     ],
-    [blocksCategory, mergedBlocks],
+    [blocksCategory, mergedBlocks, flows.length],
   );
 
   const openReplayById = useCallback(
-    async (runId: string) => {
+    async (runId: string, opts?: { pushBreadcrumb?: boolean; resetBreadcrumbs?: boolean }) => {
       try {
         const detail = await flowsApi.getFlowRun(runId);
+        const label =
+          detail.run.flow_name ||
+          detail.flow?.name ||
+          flowNameById.get(detail.run.flow_id) ||
+          detail.run.flow_id;
         setReplayDetail(detail);
+        if (opts?.pushBreadcrumb) {
+          setReplayBreadcrumbs((prev) => {
+            if (prev.some((b) => b.runId === runId)) return prev;
+            return [...prev, { runId, label }];
+          });
+        } else if (opts?.resetBreadcrumbs !== false) {
+          setReplayBreadcrumbs([{ runId, label }]);
+        }
         setScreenMode('replay');
       } catch (err) {
         showToast(err instanceof Error ? err.message : 'Could not load run details', 'danger');
       }
     },
-    [flowsApi, showToast],
+    [flowsApi, flowNameById, showToast],
+  );
+
+  const handleInspectChildRun = useCallback(
+    (childRunId: string) => {
+      void openReplayById(childRunId, { pushBreadcrumb: true, resetBreadcrumbs: false });
+    },
+    [openReplayById],
+  );
+
+  const handleSelectBreadcrumb = useCallback(
+    (runId: string) => {
+      setReplayBreadcrumbs((prev) => {
+        const idx = prev.findIndex((b) => b.runId === runId);
+        return idx >= 0 ? prev.slice(0, idx + 1) : prev;
+      });
+      void openReplayById(runId, { resetBreadcrumbs: false });
+    },
+    [openReplayById],
   );
 
   const handleOpenBuilder = useCallback(
     (flow: FlowRecord) => {
       setActiveFlowRecord(flow);
       setActiveDraft(null);
+      setLiveRun(null);
+      setLiveEvents([]);
       setEditingSpec(JSON.parse(JSON.stringify(flow.spec)) as FlowSpec);
       requestCopilotDetent('collapsed');
       setScreenMode('builder');
@@ -550,6 +737,8 @@ export function FlowsScreen() {
     (draft: FlowDraft) => {
       setActiveDraft(draft);
       setActiveFlowRecord(null);
+      setLiveRun(null);
+      setLiveEvents([]);
       setEditingSpec(JSON.parse(JSON.stringify(draft.spec)) as FlowSpec);
       requestCopilotDetent('half');
       setScreenMode('builder');
@@ -573,6 +762,8 @@ export function FlowsScreen() {
     };
     setActiveFlowRecord(null);
     setActiveDraft(null);
+    setLiveRun(null);
+    setLiveEvents([]);
     setEditingSpec(blank);
     requestCopilotDetent('collapsed');
     setScreenMode('builder');
@@ -620,7 +811,11 @@ export function FlowsScreen() {
   );
 
   const handleRunFlow = useCallback(
-    async (flow: FlowRecord, dryRun: boolean) => {
+    async (
+      flow: FlowRecord,
+      dryRun: boolean,
+      opts?: { stayInBuilder?: boolean; inputs?: Record<string, unknown> },
+    ) => {
       if (!projectSlug) return;
       setBusyFlowId(flow.id);
       setBuilderBusy(true);
@@ -628,9 +823,17 @@ export function FlowsScreen() {
         const detail = await flowsApi.runFlow(flow.id, {
           project_slug: projectSlug,
           dry_run: dryRun,
+          ...(opts?.inputs ? { inputs: opts.inputs } : {}),
         });
+        setLiveRun(detail.run);
+        setLiveEvents(detail.events);
+        const label =
+          detail.run.flow_name || flow.name || flowNameById.get(detail.run.flow_id) || flow.id;
         setReplayDetail(detail);
-        setScreenMode('replay');
+        setReplayBreadcrumbs([{ runId: detail.run.id, label }]);
+        if (!opts?.stayInBuilder || detail.run.status === 'failed') {
+          setScreenMode('replay');
+        }
         bumpFlowsRevision();
         showToast(
           dryRun
@@ -645,8 +848,61 @@ export function FlowsScreen() {
         setBuilderBusy(false);
       }
     },
-    [projectSlug, flowsApi, bumpFlowsRevision, showToast],
+    [projectSlug, flowsApi, flowNameById, bumpFlowsRevision, showToast],
   );
+
+  // Wave 1 Feature #6: Handle incoming `bridge://flows/...` & Siri / AppIntents deep links
+  useEffect(() => {
+    const key = `${deepLinkNonce}:${initialProjectSlug ?? ''}:${initialRunId ?? ''}:${initialFlowId ?? ''}:${autoRun ? '1' : '0'}:${autoDryRun ? '1' : '0'}`;
+    if (!initialRunId && !initialFlowId) return;
+    if (handledDeepLinkKeyRef.current === key) return;
+
+    if (initialProjectSlug && initialProjectSlug !== projectSlug) {
+      void selectProject(initialProjectSlug);
+      return;
+    }
+
+    if (initialRunId) {
+      handledDeepLinkKeyRef.current = key;
+      void openReplayById(initialRunId);
+      return;
+    }
+
+    if (initialFlowId) {
+      const targetFlow = flows.find((f) => f.id === initialFlowId);
+      if (!targetFlow) return;
+      handledDeepLinkKeyRef.current = key;
+      handleOpenBuilder(targetFlow);
+      if (autoRun) {
+        showToast(
+          launchSource === 'shortcut'
+            ? `Running "${targetFlow.name}" from Shortcut…`
+            : `Running "${targetFlow.name}"…`,
+          'info',
+        );
+        void handleRunFlow(targetFlow, autoDryRun, {
+          stayInBuilder: true,
+          inputs: initialRunInputs,
+        });
+      }
+    }
+  }, [
+    deepLinkNonce,
+    initialProjectSlug,
+    initialRunId,
+    initialFlowId,
+    autoRun,
+    autoDryRun,
+    initialRunInputs,
+    launchSource,
+    projectSlug,
+    flows,
+    selectProject,
+    openReplayById,
+    handleOpenBuilder,
+    handleRunFlow,
+    showToast,
+  ]);
 
   const handleSaveSpec = useCallback(async () => {
     if (!projectSlug || !editingSpec) return;
@@ -1007,6 +1263,309 @@ export function FlowsScreen() {
     [editingSpec, addBlockTarget, handleSpecChange, showToast],
   );
 
+  const handleInsertSubFlow = useCallback(
+    (subFlow: FlowRecord) => {
+      const callStep: FlowStepSpec = {
+        id: `call_${subFlow.id.replace(/[^a-z0-9_]/gi, '_').slice(0, 24)}_${Math.floor(10 + Math.random() * 89)}`,
+        name: `Call ${subFlow.name}`,
+        use: 'logic.call_flow',
+        with: {
+          flow_id: subFlow.id,
+          inputs: {},
+        },
+      };
+      if (!editingSpec) {
+        const quickSpec: FlowSpec = {
+          schema: 'bridge-flow/v1',
+          id: `flow-${Math.floor(1000 + Math.random() * 8999)}`,
+          version: '1.0.0',
+          name: `${subFlow.name} Wrapper`,
+          description: `Calls ${subFlow.name} as a nested Sub-Flow.`,
+          enabled: true,
+          source: 'user',
+          category: 'logic',
+          trigger: { use: 'manual.run', with: {} },
+          steps: [callStep],
+        };
+        setActiveFlowRecord(null);
+        setActiveDraft(null);
+        setEditingSpec(quickSpec);
+        setScreenMode('builder');
+        showToast(`Created flow calling "${subFlow.name}"`, 'success');
+        return;
+      }
+      const target = addBlockTarget ?? { index: editingSpec.steps.length };
+      const nextSpec = insertStepIntoSpec(editingSpec, callStep, target);
+      const op: FlowPatchOp = {
+        op: 'insert_step',
+        step: callStep,
+        index: target.index ?? null,
+        parent_step_id: target.parentStepId ?? null,
+        lane: target.laneKey ?? null,
+      };
+      setAddBlockTarget(null);
+      handleSpecChange(nextSpec, `inserted Sub-Flow "${subFlow.name}" (${subFlow.id})`, [op]);
+      showToast(`Inserted Sub-Flow "${subFlow.name}"`, 'success');
+    },
+    [editingSpec, addBlockTarget, handleSpecChange, showToast],
+  );
+
+  // Wave 1 Feature #3: One-Tap Crystallize handlers
+  const handleOpenCrystallize = useCallback(
+    async (block: FlowBlockDefinition) => {
+      if (!projectSlug) return;
+      setCrystallizeModal({ visible: true, block, readiness: null, loading: true });
+      try {
+        const readiness = await flowsApi.getBlockCrystallizeInfo(block.id, projectSlug);
+        setCrystallizeModal((prev) => ({ ...prev, readiness, loading: false }));
+      } catch (err) {
+        setCrystallizeModal((prev) => ({ ...prev, loading: false }));
+        showToast(
+          err instanceof Error ? err.message : 'Could not inspect crystallize readiness',
+          'warning',
+        );
+      }
+    },
+    [flowsApi, projectSlug, showToast],
+  );
+
+  const handleVerifyCrystallize = useCallback(
+    async (handler?: string) => {
+      const target = crystallizeModal.block;
+      if (!target || !projectSlug) {
+        throw new Error('No block selected');
+      }
+      return flowsApi.crystallizeBlock(target.id, {
+        project_slug: projectSlug,
+        handler,
+        dry_run_only: true,
+      });
+    },
+    [crystallizeModal.block, flowsApi, projectSlug],
+  );
+
+  const handlePromoteCrystallize = useCallback(
+    async (handler?: string) => {
+      const target = crystallizeModal.block;
+      if (!target || !projectSlug) {
+        throw new Error('No block selected');
+      }
+      const res = await flowsApi.crystallizeBlock(target.id, {
+        project_slug: projectSlug,
+        handler,
+        dry_run_only: false,
+        force: true,
+      });
+      setBlocks((prev) => [res.block, ...prev.filter((b) => b.id !== res.block.id)]);
+      setCrystallizeModal((prev) => ({
+        ...prev,
+        block: res.block,
+        readiness: prev.readiness
+          ? { ...prev.readiness, already_crystallized: true }
+          : prev.readiness,
+      }));
+      bumpFlowsRevision();
+      showToast(`Crystallized "${res.block.name}"`, 'success');
+      return res;
+    },
+    [crystallizeModal.block, flowsApi, projectSlug, bumpFlowsRevision, showToast],
+  );
+
+  const handleRollbackCrystallize = useCallback(async () => {
+    const target = crystallizeModal.block;
+    if (!target || !projectSlug) {
+      throw new Error('No block selected');
+    }
+    const restored = await flowsApi.uncrystallizeBlock(target.id, {
+      project_slug: projectSlug,
+    });
+    setBlocks((prev) => [restored, ...prev.filter((b) => b.id !== restored.id)]);
+    setCrystallizeModal((prev) => ({
+      ...prev,
+      block: restored,
+      readiness: prev.readiness
+        ? { ...prev.readiness, already_crystallized: false }
+        : prev.readiness,
+    }));
+    bumpFlowsRevision();
+    showToast(`Rolled back "${restored.name}"`, 'info');
+    return restored;
+  }, [crystallizeModal.block, flowsApi, projectSlug, bumpFlowsRevision, showToast]);
+
+  // Wave 1 Feature #4: Run-to-Run Diff & Pinned Test Fixtures handlers
+  const handleCompareRuns = useCallback(
+    async (baseRunId: string, targetRunId: string) => {
+      setDiffLoading(true);
+      try {
+        const diff = await flowsApi.diffFlowRuns(baseRunId, targetRunId);
+        setDiffDetail(diff);
+        setScreenMode('diff');
+      } catch (err) {
+        showToast(err instanceof Error ? err.message : 'Could not compare runs', 'danger');
+      } finally {
+        setDiffLoading(false);
+      }
+    },
+    [flowsApi, showToast],
+  );
+
+  const handleSwapDiffRuns = useCallback(() => {
+    if (!diffDetail) return;
+    void handleCompareRuns(diffDetail.target_run.id, diffDetail.base_run.id);
+  }, [diffDetail, handleCompareRuns]);
+
+  const handleOpenFixtures = useCallback(async () => {
+    const flowId = activeDraft?.flow_id ?? activeFlowRecord?.id ?? null;
+    if (!flowId || !projectSlug) {
+      showToast('Save the flow first to manage pinned test fixtures', 'info');
+      return;
+    }
+    setFixturesOpen(true);
+    setFixturesLoading(true);
+    setFixtureSuiteResult(null);
+    try {
+      const list = await flowsApi.listFlowFixtures(flowId, projectSlug);
+      setFixtures(list);
+    } catch (err) {
+      showToast(err instanceof Error ? err.message : 'Could not load fixtures', 'warning');
+    } finally {
+      setFixturesLoading(false);
+    }
+  }, [activeDraft?.flow_id, activeFlowRecord?.id, projectSlug, flowsApi, showToast]);
+
+  const handlePinFixture = useCallback(
+    async (run: FlowRunSummary) => {
+      if (!projectSlug || pinningFixture) return;
+      setPinningFixture(true);
+      try {
+        const label =
+          run.trigger_summary ||
+          `${flowNameById.get(run.flow_id) || run.flow_id} · ${run.id.slice(0, 12)}`;
+        const created = await flowsApi.createFlowFixture(run.flow_id, {
+          project_slug: projectSlug,
+          name: label,
+          source_run_id: run.id,
+          expected_status: run.status,
+        });
+        setFixtures((prev) => [created, ...prev.filter((f) => f.id !== created.id)]);
+        bumpFlowsRevision();
+        showToast(`Pinned test fixture "${created.name}"`, 'success');
+      } catch (err) {
+        showToast(err instanceof Error ? err.message : 'Could not pin test fixture', 'danger');
+      } finally {
+        setPinningFixture(false);
+      }
+    },
+    [projectSlug, pinningFixture, flowNameById, flowsApi, bumpFlowsRevision, showToast],
+  );
+
+  const handleRunAllFixtures = useCallback(async () => {
+    if (runningFixtures) return;
+    setRunningFixtures(true);
+    try {
+      const res = activeDraft
+        ? await flowsApi.runDraftFixtures(activeDraft.id)
+        : activeFlowRecord
+          ? await flowsApi.runFlowFixtures(activeFlowRecord.id, { project_slug: projectSlug })
+          : null;
+      if (res) {
+        setFixtureSuiteResult(res);
+        showToast(
+          res.all_passed
+            ? `All ${res.passed}/${res.total} fixtures passed`
+            : `${res.failed}/${res.total} fixture(s) failed`,
+          res.all_passed ? 'success' : 'danger',
+        );
+      }
+    } catch (err) {
+      showToast(err instanceof Error ? err.message : 'Could not run test fixtures', 'danger');
+    } finally {
+      setRunningFixtures(false);
+    }
+  }, [runningFixtures, activeDraft, activeFlowRecord, flowsApi, projectSlug, showToast]);
+
+  const handleDeleteFixture = useCallback(
+    async (fixtureId: string) => {
+      if (deletingFixtureId) return;
+      setDeletingFixtureId(fixtureId);
+      try {
+        await flowsApi.deleteFlowFixture(fixtureId);
+        setFixtures((prev) => prev.filter((f) => f.id !== fixtureId));
+        bumpFlowsRevision();
+        showToast('Removed test fixture', 'info');
+      } catch (err) {
+        showToast(err instanceof Error ? err.message : 'Could not delete fixture', 'danger');
+      } finally {
+        setDeletingFixtureId(null);
+      }
+    },
+    [deletingFixtureId, flowsApi, bumpFlowsRevision, showToast],
+  );
+
+  // Wave 1 Feature #6 & #8: Shortcut Link Copy + Shareable Flow Pack Export/Import
+  const handleCopyShortcutLink = useCallback(async () => {
+    const flowId = activeFlowRecord?.id ?? editingSpec?.id;
+    if (!flowId) return;
+    const url = buildFlowShortcutUrl({
+      flowId,
+      projectSlug,
+      autoRun: true,
+      dryRun: false,
+      source: 'shortcut',
+    });
+    try {
+      await Clipboard.setStringAsync(url);
+      showToast(`Copied Shortcut URL (${url})`, 'success');
+    } catch {
+      showToast(url, 'info');
+    }
+  }, [activeFlowRecord?.id, editingSpec?.id, projectSlug, showToast]);
+
+  const handleExportPack = useCallback(async () => {
+    const flowId = activeFlowRecord?.id ?? activeDraft?.flow_id;
+    if (!flowId || !projectSlug) {
+      showToast('Save or publish the flow before exporting a Flow Pack', 'info');
+      return;
+    }
+    setPackModal({ visible: true, mode: 'export', pack: null, loading: true });
+    try {
+      const pack = await flowsApi.exportFlowPack(flowId, projectSlug);
+      setPackModal({ visible: true, mode: 'export', pack, loading: false });
+    } catch (err) {
+      setPackModal((prev) => ({ ...prev, loading: false }));
+      showToast(err instanceof Error ? err.message : 'Could not export Flow Pack', 'danger');
+    }
+  }, [activeFlowRecord?.id, activeDraft?.flow_id, projectSlug, flowsApi, showToast]);
+
+  const handleImportPack = useCallback(
+    async (
+      pack: FlowPack,
+      options?: { new_flow_name?: string; new_flow_id?: string },
+    ) => {
+      if (!projectSlug) throw new Error('Select a project before importing a Flow Pack');
+      const res = await flowsApi.importFlowPack({
+        project_slug: projectSlug,
+        pack,
+        ...(options?.new_flow_name ? { new_flow_name: options.new_flow_name } : {}),
+        ...(options?.new_flow_id ? { new_flow_id: options.new_flow_id } : {}),
+      });
+      setFlows((prev) => [res.flow, ...prev.filter((f) => f.id !== res.flow.id)]);
+      if (res.imported_blocks.length > 0) {
+        setBlocks((prev) => {
+          const map = new Map(prev.map((b) => [b.id, b]));
+          for (const b of res.imported_blocks) map.set(b.id, b);
+          return Array.from(map.values());
+        });
+      }
+      bumpFlowsRevision();
+      setPackModal((prev) => ({ ...prev, visible: false }));
+      showToast(`Imported "${res.flow.name}"`, 'success');
+      handleOpenBuilder(res.flow);
+      return res;
+    },
+    [projectSlug, flowsApi, bumpFlowsRevision, showToast, handleOpenBuilder],
+  );
+
   const handleSaveCustomBlock = useCallback(
     async (markdown: string, _kind: FlowBlockKind, insertIntoFlow: boolean) => {
       const saved = await flowsApi.upsertFlowBlock({
@@ -1080,6 +1639,10 @@ export function FlowsScreen() {
         if (replayDetail?.run.id === runId) {
           setReplayDetail(updated);
         }
+        if (liveRun?.id === runId) {
+          setLiveRun(updated.run);
+          setLiveEvents(updated.events);
+        }
         bumpFlowsRevision();
         showToast(
           approved ? 'Approved — Flow resumed' : 'Rejected — Flow halted',
@@ -1091,7 +1654,7 @@ export function FlowsScreen() {
         setReplayBusy(false);
       }
     },
-    [replayDetail?.run.id, flowsApi, bumpFlowsRevision, showToast],
+    [replayDetail?.run.id, liveRun?.id, flowsApi, bumpFlowsRevision, showToast],
   );
 
   const openThreadById = useCallback(
@@ -1138,9 +1701,32 @@ export function FlowsScreen() {
     ],
   );
 
+  // ===== RUN-TO-RUN DIFF VIEW =====
+  if (screenMode === 'diff' && diffDetail) {
+    return (
+      <View style={{ flex: 1, minHeight: 0, backgroundColor: colors.canvas }}>
+        <FlowRunDiffView
+          diff={diffDetail}
+          isDesktop={isDesktop}
+          loading={diffLoading}
+          onBack={() => {
+            setScreenMode('home');
+            setSubTab('runs');
+          }}
+          onSwapRuns={handleSwapDiffRuns}
+          onOpenRun={(rid) => void openReplayById(rid)}
+        />
+      </View>
+    );
+  }
+
   // ===== REPLAY STEPPER VIEW =====
   if (screenMode === 'replay' && hydratedReplayDetail) {
     const parentFlow = flows.find((f) => f.id === hydratedReplayDetail.run.flow_id);
+    const sameFlowRuns = hydratedRuns.filter(
+      (r) => r.flow_id === hydratedReplayDetail.run.flow_id && r.id !== hydratedReplayDetail.run.id,
+    );
+    const previousRunId = sameFlowRuns[0]?.id ?? null;
     return (
       <View style={{ flex: 1, minHeight: 0, backgroundColor: colors.canvas }}>
         <FlowReplayInspector
@@ -1149,7 +1735,15 @@ export function FlowsScreen() {
           isDesktop={isDesktop}
           busy={replayBusy}
           debugging={debuggingRunId === hydratedReplayDetail.run.id}
+          breadcrumbs={replayBreadcrumbs.length > 1 ? replayBreadcrumbs : undefined}
+          onSelectBreadcrumb={handleSelectBreadcrumb}
+          onInspectChildRun={handleInspectChildRun}
+          onPinFixture={!hydratedReplayDetail.run.is_dry_run ? handlePinFixture : undefined}
+          pinningFixture={pinningFixture}
+          previousRunId={previousRunId}
+          onCompareWithRun={(baseId, targetId) => void handleCompareRuns(baseId, targetId)}
           onBack={() => {
+            setReplayBreadcrumbs([]);
             setScreenMode('home');
             setSubTab('runs');
           }}
@@ -1181,10 +1775,31 @@ export function FlowsScreen() {
           draft={activeDraft}
           usage={activeFlowRecord?.usage ?? null}
           lastRealEvent={lastRealEvent}
+          liveRun={liveRun}
+          liveEvents={liveEvents}
+          onApproveLiveRun={
+            liveRun
+              ? (approved, note) => handleApproveRun(liveRun.id, approved, note)
+              : undefined
+          }
+          fixturesCount={fixtures.length}
+          onOpenFixtures={
+            activeFlowRecord || activeDraft?.flow_id
+              ? () => void handleOpenFixtures()
+              : undefined
+          }
+          onExportPack={
+            activeFlowRecord || activeDraft?.flow_id
+              ? () => void handleExportPack()
+              : undefined
+          }
+          onCopyShortcutLink={() => void handleCopyShortcutLink()}
           isReadOnlyBuiltin={isReadOnlyBuiltin}
           isDesktop={isDesktop}
           busy={builderBusy}
           onBack={() => {
+            setLiveRun(null);
+            setLiveEvents([]);
             setScreenMode('home');
             requestCopilotDetent('collapsed');
           }}
@@ -1205,7 +1820,7 @@ export function FlowsScreen() {
           onUpdateLimits={isReadOnlyBuiltin ? undefined : handleUpdateLimits}
           onRunLive={() => {
             if (activeFlowRecord) {
-              void handleRunFlow(activeFlowRecord, false);
+              void handleRunFlow(activeFlowRecord, false, { stayInBuilder: true });
             } else {
               showToast('Save or publish the flow before running live', 'info');
             }
@@ -1255,8 +1870,11 @@ export function FlowsScreen() {
         <FlowAddBlockModal
           visible={addBlockTarget !== null}
           blocks={mergedBlocks}
+          subFlows={flows}
+          excludeFlowId={activeFlowRecord?.id ?? editingSpec.id}
           onClose={() => setAddBlockTarget(null)}
           onSelectBlock={handleInsertBlockIntoSpec}
+          onSelectSubFlow={handleInsertSubFlow}
           onInspectBlock={(block) =>
             setCustomBlockModal({ visible: true, editingBlock: block })
           }
@@ -1272,6 +1890,33 @@ export function FlowsScreen() {
           onClose={() => setCustomBlockModal({ visible: false, editingBlock: null })}
           onTestBlock={(md) => flowsApi.testFlowBlock({ project_slug: projectSlug, markdown: md })}
           onSaveBlock={handleSaveCustomBlock}
+        />
+
+        <FlowPackModal
+          visible={packModal.visible}
+          mode={packModal.mode}
+          pack={packModal.pack}
+          loading={packModal.loading}
+          onClose={() => setPackModal((prev) => ({ ...prev, visible: false }))}
+          onCopySuccess={(msg) => showToast(msg, 'success')}
+          onImportPack={handleImportPack}
+        />
+
+        <FlowFixturesPanel
+          visible={fixturesOpen}
+          flowName={editingSpec.name || activeFlowRecord?.name || 'Flow'}
+          fixtures={fixtures}
+          suiteResult={fixtureSuiteResult}
+          loading={fixturesLoading}
+          runningSuite={runningFixtures}
+          deletingFixtureId={deletingFixtureId}
+          onClose={() => setFixturesOpen(false)}
+          onRunAllFixtures={handleRunAllFixtures}
+          onDeleteFixture={handleDeleteFixture}
+          onInspectRun={(rid) => {
+            setFixturesOpen(false);
+            void openReplayById(rid);
+          }}
         />
 
         {/* Delete Workflow Confirmation Modal */}
@@ -1393,25 +2038,52 @@ export function FlowsScreen() {
               tone={activeCount > 0 ? 'success' : 'muted'}
             />
           </View>
-          <Pressable
-            accessibilityRole="button"
-            onPress={handleCreateBlankFlow}
-            style={({ pressed }) => ({
-              flexDirection: 'row',
-              alignItems: 'center',
-              gap: 5,
-              minHeight: 32,
-              paddingHorizontal: spacing.md,
-              borderRadius: radius.full,
-              backgroundColor: colors.accent,
-              opacity: pressed ? 0.82 : 1,
-            })}
-          >
-            <Icon name="plus" size={13} color={colors.onAccent} />
-            <Text style={[typography.caption, { color: colors.onAccent, fontWeight: '700' }]}>
-              New Flow
-            </Text>
-          </Pressable>
+          <View style={{ flexDirection: 'row', alignItems: 'center', gap: 6 }}>
+            <Pressable
+              accessibilityRole="button"
+              accessibilityLabel="Import Flow Pack"
+              testID="flows-import-pack-btn"
+              onPress={() =>
+                setPackModal({ visible: true, mode: 'import', pack: null, loading: false })
+              }
+              style={({ pressed }) => ({
+                flexDirection: 'row',
+                alignItems: 'center',
+                gap: 4,
+                minHeight: 32,
+                paddingHorizontal: spacing.sm + 2,
+                borderRadius: radius.full,
+                backgroundColor: colors.surfaceRaised,
+                borderWidth: 1,
+                borderColor: colors.border,
+                opacity: pressed ? 0.8 : 1,
+              })}
+            >
+              <Icon name="upload" size={13} color={colors.textSecondary} />
+              <Text style={[typography.caption, { color: colors.textSecondary, fontWeight: '600' }]}>
+                Import
+              </Text>
+            </Pressable>
+            <Pressable
+              accessibilityRole="button"
+              onPress={handleCreateBlankFlow}
+              style={({ pressed }) => ({
+                flexDirection: 'row',
+                alignItems: 'center',
+                gap: 5,
+                minHeight: 32,
+                paddingHorizontal: spacing.md,
+                borderRadius: radius.full,
+                backgroundColor: colors.accent,
+                opacity: pressed ? 0.82 : 1,
+              })}
+            >
+              <Icon name="plus" size={13} color={colors.onAccent} />
+              <Text style={[typography.caption, { color: colors.onAccent, fontWeight: '700' }]}>
+                New Flow
+              </Text>
+            </Pressable>
+          </View>
         </View>
 
         {/* Segmented Sub-tabs: Flows | Runs | Blocks */}
@@ -1727,10 +2399,12 @@ export function FlowsScreen() {
             onSelectRun={(run) => void openReplayById(run.id)}
             onApproveRun={(runId, approved) => handleApproveRun(runId, approved)}
             onDebugWithAgent={handleDebugWithAgent}
+            onCompareRuns={(baseId, targetId) => void handleCompareRuns(baseId, targetId)}
           />
         ) : (
           <FlowBlockLibrary
             blocks={mergedBlocks}
+            subFlows={flows}
             search={blocksSearch}
             category={blocksCategory}
             hideSearchHeader={true}
@@ -1739,7 +2413,9 @@ export function FlowsScreen() {
             onInspectBlock={(block) =>
               setCustomBlockModal({ visible: true, editingBlock: block })
             }
+            onCrystallizeBlock={(block) => void handleOpenCrystallize(block)}
             onSelectBlock={handleInsertBlockIntoSpec}
+            onSelectSubFlow={handleInsertSubFlow}
             onOpenCreateBlock={() =>
               setCustomBlockModal({ visible: true, editingBlock: null })
             }
@@ -1754,6 +2430,27 @@ export function FlowsScreen() {
         onClose={() => setCustomBlockModal({ visible: false, editingBlock: null })}
         onTestBlock={(md) => flowsApi.testFlowBlock({ project_slug: projectSlug, markdown: md })}
         onSaveBlock={handleSaveCustomBlock}
+      />
+
+      <FlowCrystallizeModal
+        visible={crystallizeModal.visible}
+        block={crystallizeModal.block}
+        readiness={crystallizeModal.readiness}
+        loading={crystallizeModal.loading}
+        onClose={() => setCrystallizeModal((prev) => ({ ...prev, visible: false }))}
+        onVerify={handleVerifyCrystallize}
+        onPromote={handlePromoteCrystallize}
+        onRollback={handleRollbackCrystallize}
+      />
+
+      <FlowPackModal
+        visible={packModal.visible}
+        mode={packModal.mode}
+        pack={packModal.pack}
+        loading={packModal.loading}
+        onClose={() => setPackModal((prev) => ({ ...prev, visible: false }))}
+        onCopySuccess={(msg) => showToast(msg, 'success')}
+        onImportPack={handleImportPack}
       />
     </View>
   );

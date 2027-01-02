@@ -22,6 +22,10 @@ pub const FLOW_EXTERNAL_REF_PREFIX: &str = "flow:";
 pub const FLOW_DRAFT_EDIT_EXTERNAL_REF_PREFIX: &str = "flow-draft-edit:";
 /// Hub-controlled `external_ref` prefix for "Debug with Agent" diagnostic thread posts.
 pub const FLOW_DEBUG_EXTERNAL_REF_PREFIX: &str = "flow-debug:";
+/// HTML comment prefix embedding a structured [`FlowFixProposal`] inside a Bridge thread message.
+pub const FLOW_FIX_PROPOSAL_MARKER_PREFIX: &str = "<!-- bridge-flow-proposal:";
+/// HTML comment suffix closing an embedded [`FlowFixProposal`] marker.
+pub const FLOW_FIX_PROPOSAL_MARKER_SUFFIX: &str = " -->";
 /// Default max executed step transitions per run (loop guard).
 pub const DEFAULT_MAX_STEPS_EXECUTED: usize = 100;
 /// Hard ceiling on executed step transitions per run.
@@ -1819,6 +1823,9 @@ pub struct FlowStepEvent {
     /// Cost in USD incurred by this step.
     #[serde(default)]
     pub cost_usd: f64,
+    /// Nested child [`FlowRun`] ID spawned when this step is a `logic.call_flow` sub-flow invocation.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub child_run_id: Option<String>,
     /// RFC 3339 UTC timestamp.
     pub created_at: String,
 }
@@ -1867,6 +1874,9 @@ pub struct AppendFlowStepEventInput {
     /// Estimated USD cost.
     #[serde(default)]
     pub cost_usd: f64,
+    /// Optional nested child [`FlowRun`] ID spawned by `logic.call_flow`.
+    #[serde(default)]
+    pub child_run_id: Option<String>,
 }
 
 /// Full run record paired with its ordered append-only step event log.
@@ -2064,15 +2074,199 @@ impl FlowDebugContext {
         );
         let _ = writeln!(
             out,
-            "2. If this is a Flow configuration issue, open a draft with `bridge_flow_draft_create` / `bridge_flow_draft_patch` and test via `bridge_flow_draft_dry_run`."
+            "2. To send a one-tap Fix Proposal Card back to the user in this thread, call `bridge_flow_fix_propose` with concrete `FlowPatchOp` fixes."
         );
         let _ = writeln!(
             out,
-            "3. Or replay from `{}` with corrected inputs via `bridge_flow_run_replay`, or open a code fix PR if the underlying repository code is broken.",
+            "3. Or open a draft with `bridge_flow_draft_create` / `bridge_flow_draft_patch`, test via `bridge_flow_draft_dry_run`, replay from `{}` via `bridge_flow_run_replay`, or open a code fix PR if the underlying repository code is broken.",
             self.failed_step_id
         );
         crate::redact_secrets(&out)
     }
+}
+
+/// Lifecycle state of an agent-authored closed-loop [`FlowFixProposal`].
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum FlowFixProposalStatus {
+    /// Proposal created and awaiting operator review or dry-run verification.
+    #[default]
+    Proposed,
+    /// Candidate patch passed Dry Run against the failed run's real trigger payload.
+    DryRunPassed,
+    /// Candidate patch failed Dry Run against the failed run's real trigger payload.
+    DryRunFailed,
+    /// Candidate patch was applied to the Flow and replayed from the failed step.
+    Applied,
+    /// Proposal was dismissed without applying.
+    Dismissed,
+}
+
+impl FlowFixProposalStatus {
+    /// Canonical lowercase storage/wire string.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Proposed => "proposed",
+            Self::DryRunPassed => "dry_run_passed",
+            Self::DryRunFailed => "dry_run_failed",
+            Self::Applied => "applied",
+            Self::Dismissed => "dismissed",
+        }
+    }
+}
+
+impl fmt::Display for FlowFixProposalStatus {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+impl FromStr for FlowFixProposalStatus {
+    type Err = BridgeError;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "proposed" => Ok(Self::Proposed),
+            "dry_run_passed" => Ok(Self::DryRunPassed),
+            "dry_run_failed" => Ok(Self::DryRunFailed),
+            "applied" => Ok(Self::Applied),
+            "dismissed" => Ok(Self::Dismissed),
+            other => Err(BridgeError::InvalidInput(format!(
+                "invalid flow fix proposal status '{other}'"
+            ))),
+        }
+    }
+}
+
+/// Closed-loop agent-authored Flow fix proposal attached to a failed [`FlowRun`] and rendered as
+/// a one-tap Fix Proposal Card inside the linked Bridge debug thread (`flow_fix_proposals`).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct FlowFixProposal {
+    /// Unique proposal ID (`fprop-<uuid>`).
+    pub id: String,
+    /// Owning project slug.
+    pub project_slug: String,
+    /// Target Flow ID to patch.
+    pub flow_id: String,
+    /// Failed [`FlowRun`] ID that triggered this diagnosis.
+    pub run_id: String,
+    /// Linked Bridge debug `ForumThread` ID, if any.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub thread_id: Option<String>,
+    /// Failing step ID targeted by this proposal.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub failed_step_id: Option<String>,
+    /// Short human-readable title (e.g. `"Increase diff blast radius & guard lockfiles"`).
+    pub title: String,
+    /// Concise root-cause diagnosis explaining why the run failed and what the patch changes.
+    #[serde(default)]
+    pub diagnosis: String,
+    /// Structured [`super::FlowPatchOp`] list to apply to the Flow.
+    #[serde(default)]
+    pub ops: Vec<super::patch::FlowPatchOp>,
+    /// Current lifecycle state.
+    #[serde(default)]
+    pub status: FlowFixProposalStatus,
+    /// Most recent Dry Run ID executed against the failed run's real trigger event.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dry_run_id: Option<String>,
+    /// Concise summary of the latest dry-run verification result.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dry_run_summary: Option<String>,
+    /// Replayed live [`FlowRun`] ID created when the operator tapped **Apply & Replay**.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub applied_run_id: Option<String>,
+    /// Agent or operator handle that authored this proposal.
+    #[serde(default)]
+    pub created_by: String,
+    /// RFC 3339 UTC creation timestamp.
+    pub created_at: String,
+    /// RFC 3339 UTC last modification timestamp.
+    pub updated_at: String,
+}
+
+/// Input payload for creating a [`FlowFixProposal`].
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct CreateFlowFixProposalInput {
+    /// Optional explicit proposal ID (defaults to `fprop-<uuid>`).
+    #[serde(default)]
+    pub id: Option<String>,
+    /// Owning project slug.
+    pub project_slug: String,
+    /// Target Flow ID.
+    pub flow_id: String,
+    /// Originating failed run ID.
+    pub run_id: String,
+    /// Linked debug thread ID.
+    #[serde(default)]
+    pub thread_id: Option<String>,
+    /// Target failed step ID.
+    #[serde(default)]
+    pub failed_step_id: Option<String>,
+    /// Short proposal title.
+    pub title: String,
+    /// Root-cause diagnosis.
+    #[serde(default)]
+    pub diagnosis: String,
+    /// Structured patch operations to apply.
+    #[serde(default)]
+    pub ops: Vec<super::patch::FlowPatchOp>,
+    /// Authoring agent or user ID.
+    #[serde(default)]
+    pub created_by: String,
+}
+
+/// Partial update payload for an existing [`FlowFixProposal`].
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[allow(clippy::option_option)]
+pub struct UpdateFlowFixProposalInput {
+    /// Updated lifecycle status.
+    #[serde(default)]
+    pub status: Option<FlowFixProposalStatus>,
+    /// Updated dry-run verification run ID (`Some(None)` clears).
+    #[serde(default)]
+    pub dry_run_id: Option<Option<String>>,
+    /// Updated dry-run summary (`Some(None)` clears).
+    #[serde(default)]
+    pub dry_run_summary: Option<Option<String>>,
+    /// Updated applied/replayed run ID (`Some(None)` clears).
+    #[serde(default)]
+    pub applied_run_id: Option<Option<String>>,
+}
+
+/// Formats a secret-redacted inline HTML comment marker (`<!-- bridge-flow-proposal:{...} -->`)
+/// embedding `proposal` as compact JSON for rendering by Bridge's Fix Proposal Card UI.
+///
+/// Any literal `-->` inside string fields is escaped as `--\u003e` (valid JSON) so the comment
+/// delimiter can never terminate early.
+#[must_use]
+pub fn format_fix_proposal_marker(proposal: &FlowFixProposal) -> String {
+    let raw_val = serde_json::to_value(proposal).unwrap_or(Value::Null);
+    let mut redacted_keys = Vec::new();
+    let redacted = redact_json_value(&raw_val, &mut redacted_keys);
+    let json_text = serde_json::to_string(&redacted).unwrap_or_else(|_| "{}".to_string());
+    let safe_json = json_text.replace("-->", r"--\u003e");
+    format!("{FLOW_FIX_PROPOSAL_MARKER_PREFIX}{safe_json}{FLOW_FIX_PROPOSAL_MARKER_SUFFIX}")
+}
+
+/// Extracts any embedded [`FlowFixProposal`] JSON markers from a Bridge thread message body.
+#[must_use]
+pub fn extract_fix_proposal_markers(body: &str) -> Vec<FlowFixProposal> {
+    let mut out = Vec::new();
+    let mut rest = body;
+    while let Some(start) = rest.find(FLOW_FIX_PROPOSAL_MARKER_PREFIX) {
+        let after_prefix = &rest[start + FLOW_FIX_PROPOSAL_MARKER_PREFIX.len()..];
+        let Some(end) = after_prefix.find(FLOW_FIX_PROPOSAL_MARKER_SUFFIX) else {
+            break;
+        };
+        let payload = after_prefix[..end].trim();
+        if let Ok(parsed) = serde_json::from_str::<FlowFixProposal>(payload) {
+            out.push(parsed);
+        }
+        rest = &after_prefix[end + FLOW_FIX_PROPOSAL_MARKER_SUFFIX.len()..];
+    }
+    out
 }
 
 fn append_json_section(out: &mut String, heading: &str, value: &Value) {

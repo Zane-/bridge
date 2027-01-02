@@ -7,19 +7,20 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::sync::OnceLock;
 
 use bridge_core::{
-    AppendFlowStepEventInput, AutopilotAction, AutopilotRule, AutopilotTrigger, BlockKind,
-    BlockLayer, BridgeError, BridgeResult, CreateFlowDraftInput, CreateFlowRunInput,
-    DraftActorKind, DraftBlockEntry, FlowBlockDefinition, FlowDebugContext, FlowDraft,
-    FlowDraftPatchSummary, FlowDraftStatus, FlowErrorInfo, FlowLastTriggerEvent, FlowLimitsConfig,
-    FlowListFilter, FlowNeedsYouCounts, FlowPatchOp, FlowRecord, FlowRegistry, FlowRun,
-    FlowRunFilter, FlowRunState, FlowRunWithEvents, FlowSource, FlowSpec, FlowStepEvent,
-    FlowTriggerState, FlowUsageSummary, FlowValidationReport, HUB_GLOBAL_SKILL_SCOPE,
-    MutationPlanItem, SYSTEM_AUTHOR_ID, StepState, StoredFlowBlock, ToolchainPreset,
-    UpdateAutopilotRule, UpdateFlowRunInput, UpsertFlowBlockInput, UpsertFlowInput,
-    apply_flow_patch, autopilot_rule_to_flow_spec, find_step, now_rfc3339, now_utc,
-    parse_cache_cleanup_toolchain_filter, parse_timestamp, recommended_autopilot_recipes,
-    redact_json_value, redact_secrets, render_flow_yaml, start_of_utc_day, validate_block_id,
-    validate_flow_spec,
+    AppendFlowStepEventInput, AutopilotAction, AutopilotRule, AutopilotTrigger,
+    BlockExecutionSample, BlockKind, BlockLayer, BridgeError, BridgeResult, CreateFlowDraftInput,
+    CreateFlowFixProposalInput, CreateFlowFixtureInput, CreateFlowRunInput, DraftActorKind,
+    DraftBlockEntry, FlowBlockDefinition, FlowDebugContext, FlowDraft, FlowDraftPatchSummary,
+    FlowDraftStatus, FlowErrorInfo, FlowFixProposal, FlowFixProposalStatus, FlowLastTriggerEvent,
+    FlowLimitsConfig, FlowListFilter, FlowNeedsYouCounts, FlowPatchOp, FlowRecord, FlowRegistry,
+    FlowRun, FlowRunFilter, FlowRunState, FlowRunWithEvents, FlowSource, FlowSpec, FlowStepEvent,
+    FlowTestFixture, FlowTriggerState, FlowUsageSummary, FlowValidationReport,
+    HUB_GLOBAL_SKILL_SCOPE, MutationPlanItem, SYSTEM_AUTHOR_ID, StepState, StoredFlowBlock,
+    ToolchainPreset, UpdateAutopilotRule, UpdateFlowFixProposalInput, UpdateFlowRunInput,
+    UpsertFlowBlockInput, UpsertFlowInput, apply_flow_patch, autopilot_rule_to_flow_spec,
+    find_step, now_rfc3339, now_utc, parse_cache_cleanup_toolchain_filter, parse_timestamp,
+    recommended_autopilot_recipes, redact_json_value, redact_secrets, render_flow_yaml,
+    start_of_utc_day, validate_block_id, validate_flow_spec,
 };
 use rusqlite::types::Value as SqlValue;
 use rusqlite::{Connection, OptionalExtension, Row, TransactionBehavior, params, params_from_iter};
@@ -55,7 +56,14 @@ const FLOW_RUN_COLUMNS: &str = "id, flow_id, project_slug, status, is_dry_run, t
 
 const FLOW_STEP_EVENT_COLUMNS: &str = "id, run_id, seq, step_id, block_id, state, attempt, \
      raw_inputs_json, resolved_inputs_json, output_json, trace_json, error_json, \
-     redacted_secrets_json, duration_ms, tokens_used, cost_usd, created_at";
+     redacted_secrets_json, duration_ms, tokens_used, cost_usd, created_at, child_run_id";
+
+const FLOW_FIX_PROPOSAL_COLUMNS: &str = "id, project_slug, flow_id, run_id, thread_id, \
+     failed_step_id, title, diagnosis, ops_json, status, dry_run_id, dry_run_summary, \
+     applied_run_id, created_by, created_at, updated_at";
+
+const FLOW_FIXTURE_COLUMNS: &str = "id, project_slug, flow_id, name, description, source_run_id, \
+     trigger_id, trigger_payload_json, expected_status, created_by, created_at";
 
 const FLOW_TRIGGER_STATE_COLUMNS: &str =
     "flow_id, trigger_key, cursor_json, last_fired_at, next_fire_at, dedupe_key";
@@ -729,7 +737,77 @@ fn row_to_step_event(row: &Row<'_>) -> BridgeResult<FlowStepEvent> {
         duration_ms,
         tokens_used: i64_to_u64("flow_step_events.tokens_used", tokens_raw)?,
         cost_usd,
+        child_run_id: get_opt_str(17, "child_run_id")?,
         created_at: get_str(16, "created_at")?,
+    })
+}
+
+fn row_to_fix_proposal(row: &Row<'_>) -> BridgeResult<FlowFixProposal> {
+    let get_str = |idx: usize, col: &str| -> BridgeResult<String> {
+        row.get(idx)
+            .map_err(|err| map_sqlite_err(&format!("read flow_fix_proposals.{col}"), &err))
+    };
+    let get_opt_str = |idx: usize, col: &str| -> BridgeResult<Option<String>> {
+        row.get(idx)
+            .map_err(|err| map_sqlite_err(&format!("read flow_fix_proposals.{col}"), &err))
+    };
+    let ops: Vec<FlowPatchOp> =
+        decode_json("flow_fix_proposals.ops_json", &get_str(8, "ops_json")?)?;
+    let status = parse_stored_enum::<FlowFixProposalStatus>(
+        "flow_fix_proposals.status",
+        &get_str(9, "status")?,
+    )?;
+
+    Ok(FlowFixProposal {
+        id: get_str(0, "id")?,
+        project_slug: get_str(1, "project_slug")?,
+        flow_id: get_str(2, "flow_id")?,
+        run_id: get_str(3, "run_id")?,
+        thread_id: get_opt_str(4, "thread_id")?,
+        failed_step_id: get_opt_str(5, "failed_step_id")?,
+        title: get_str(6, "title")?,
+        diagnosis: get_str(7, "diagnosis")?,
+        ops,
+        status,
+        dry_run_id: get_opt_str(10, "dry_run_id")?,
+        dry_run_summary: get_opt_str(11, "dry_run_summary")?,
+        applied_run_id: get_opt_str(12, "applied_run_id")?,
+        created_by: get_str(13, "created_by")?,
+        created_at: get_str(14, "created_at")?,
+        updated_at: get_str(15, "updated_at")?,
+    })
+}
+
+fn row_to_fixture(row: &Row<'_>) -> BridgeResult<FlowTestFixture> {
+    let get_str = |idx: usize, col: &str| -> BridgeResult<String> {
+        row.get(idx)
+            .map_err(|err| map_sqlite_err(&format!("read flow_fixtures.{col}"), &err))
+    };
+    let get_opt_str = |idx: usize, col: &str| -> BridgeResult<Option<String>> {
+        row.get(idx)
+            .map_err(|err| map_sqlite_err(&format!("read flow_fixtures.{col}"), &err))
+    };
+    let trigger_payload: Value = decode_json(
+        "flow_fixtures.trigger_payload_json",
+        &get_str(7, "trigger_payload_json")?,
+    )?;
+    let expected_status = parse_stored_enum::<FlowRunState>(
+        "flow_fixtures.expected_status",
+        &get_str(8, "expected_status")?,
+    )?;
+
+    Ok(FlowTestFixture {
+        id: get_str(0, "id")?,
+        project_slug: get_str(1, "project_slug")?,
+        flow_id: get_str(2, "flow_id")?,
+        name: get_str(3, "name")?,
+        description: get_str(4, "description")?,
+        source_run_id: get_opt_str(5, "source_run_id")?,
+        trigger_id: get_str(6, "trigger_id")?,
+        trigger_payload,
+        expected_status,
+        created_by: get_str(9, "created_by")?,
+        created_at: get_str(10, "created_at")?,
     })
 }
 
@@ -2537,6 +2615,7 @@ struct PreparedStepEvent {
     duration_i64: Option<i64>,
     tokens_i64: i64,
     cost_usd: f64,
+    child_run_id: Option<String>,
 }
 
 fn prepare_step_event(input: &AppendFlowStepEventInput) -> BridgeResult<PreparedStepEvent> {
@@ -2544,6 +2623,13 @@ fn prepare_step_event(input: &AppendFlowStepEventInput) -> BridgeResult<Prepared
     let step_id = validate_identifier("step_id", &input.step_id)?;
     let block_id = validate_identifier("block_id", &input.block_id)?;
     let cost_usd = validate_cost_usd("cost_usd", input.cost_usd)?;
+    let child_run_id = input
+        .child_run_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(|s| validate_identifier("child_run_id", s))
+        .transpose()?;
     let attempt = input.attempt.max(1);
     if let Some(seq) = input.seq
         && seq < 1
@@ -2627,6 +2713,7 @@ fn prepare_step_event(input: &AppendFlowStepEventInput) -> BridgeResult<Prepared
         duration_i64,
         tokens_i64,
         cost_usd,
+        child_run_id,
     })
 }
 
@@ -2663,11 +2750,11 @@ pub(crate) fn append_flow_step_event(
         "INSERT INTO flow_step_events (
             id, run_id, seq, step_id, block_id, state, attempt,
             raw_inputs_json, resolved_inputs_json, output_json, trace_json, error_json,
-            redacted_secrets_json, duration_ms, tokens_used, cost_usd, created_at
+            redacted_secrets_json, duration_ms, tokens_used, cost_usd, created_at, child_run_id
          ) VALUES (
             ?1, ?2, ?3, ?4, ?5, ?6, ?7,
             ?8, ?9, ?10, ?11, ?12,
-            ?13, ?14, ?15, ?16, ?17
+            ?13, ?14, ?15, ?16, ?17, ?18
          )",
         params![
             event_id,
@@ -2687,6 +2774,7 @@ pub(crate) fn append_flow_step_event(
             p.tokens_i64,
             p.cost_usd,
             created_at,
+            p.child_run_id,
         ],
     )
     .map_err(|err| {
@@ -2728,6 +2816,7 @@ pub(crate) fn append_flow_step_event(
         duration_ms: input.duration_ms,
         tokens_used: input.tokens_used,
         cost_usd: p.cost_usd,
+        child_run_id: p.child_run_id,
         created_at,
     };
 
@@ -3306,4 +3395,448 @@ pub(crate) fn append_flow_step_trace(
     tx.commit()
         .map_err(|err| map_sqlite_err("commit append_flow_step_trace tx", &err))?;
     Ok((run.project_slug, run.flow_id, redacted_entry))
+}
+
+// --- Closed-Loop Agent Fix Proposals -----------------------------------------------------------
+
+fn redact_patch_ops(ops: &[FlowPatchOp]) -> BridgeResult<Vec<FlowPatchOp>> {
+    let raw = serde_json::to_value(ops).map_err(|err| {
+        BridgeError::Storage(format!("serialize flow_fix_proposals.ops_json: {err}"))
+    })?;
+    let mut ignored = Vec::new();
+    let redacted = redact_raw_inputs(&raw, "", &mut ignored);
+    serde_json::from_value(redacted).map_err(|err| {
+        BridgeError::Storage(format!(
+            "decode redacted flow_fix_proposals.ops_json: {err}"
+        ))
+    })
+}
+
+pub(crate) fn create_flow_fix_proposal(
+    conn: &mut Connection,
+    input: &CreateFlowFixProposalInput,
+) -> BridgeResult<FlowFixProposal> {
+    let project_slug = normalize_project_slug(&input.project_slug)?;
+    let flow_id = validate_identifier("flow_id", &input.flow_id)?;
+    let run_id = validate_identifier("run_id", &input.run_id)?;
+    let id = match input.id.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        Some(explicit) => validate_identifier("proposal_id", explicit)?,
+        None => format!("fprop-{}", Uuid::new_v4()),
+    };
+    let title = redact_secrets(require_non_empty("title", &input.title)?);
+    let diagnosis = redact_secrets(input.diagnosis.trim());
+    let thread_id = input
+        .thread_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(|s| validate_identifier("thread_id", s))
+        .transpose()?;
+    let failed_step_id = input
+        .failed_step_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(|s| validate_identifier("failed_step_id", s))
+        .transpose()?;
+    let clean_ops = redact_patch_ops(&input.ops)?;
+    let ops_json = encode_json("flow_fix_proposals.ops_json", &clean_ops)?;
+    let created_by = input.created_by.trim().to_string();
+    let now = now_rfc3339();
+
+    let tx = conn
+        .transaction_with_behavior(TransactionBehavior::Immediate)
+        .map_err(|err| map_sqlite_err("begin create_flow_fix_proposal tx", &err))?;
+
+    tx.execute(
+        "INSERT INTO flow_fix_proposals (
+            id, project_slug, flow_id, run_id, thread_id, failed_step_id,
+            title, diagnosis, ops_json, status, dry_run_id, dry_run_summary,
+            applied_run_id, created_by, created_at, updated_at
+         ) VALUES (
+            ?1, ?2, ?3, ?4, ?5, ?6,
+            ?7, ?8, ?9, 'proposed', NULL, NULL,
+            NULL, ?10, ?11, ?11
+         )",
+        params![
+            id,
+            project_slug,
+            flow_id,
+            run_id,
+            thread_id,
+            failed_step_id,
+            title,
+            diagnosis,
+            ops_json,
+            created_by,
+            now,
+        ],
+    )
+    .map_err(|err| {
+        if is_unique_violation(&err) {
+            BridgeError::Conflict(format!("flow fix proposal '{id}' already exists"))
+        } else {
+            map_sqlite_err("insert flow_fix_proposals", &err)
+        }
+    })?;
+
+    let created = get_flow_fix_proposal(&tx, &id)?.ok_or_else(|| {
+        BridgeError::Storage("flow_fix_proposals row vanished after insert".to_string())
+    })?;
+    tx.commit()
+        .map_err(|err| map_sqlite_err("commit create_flow_fix_proposal tx", &err))?;
+    Ok(created)
+}
+
+pub(crate) fn get_flow_fix_proposal(
+    conn: &Connection,
+    proposal_id: &str,
+) -> BridgeResult<Option<FlowFixProposal>> {
+    let id = proposal_id.trim();
+    if id.is_empty() {
+        return Ok(None);
+    }
+    conn.query_row(
+        &format!("SELECT {FLOW_FIX_PROPOSAL_COLUMNS} FROM flow_fix_proposals WHERE id = ?1"),
+        params![id],
+        |row| Ok(row_to_fix_proposal(row)),
+    )
+    .optional()
+    .map_err(|err| map_sqlite_err("query flow_fix_proposals by id", &err))?
+    .transpose()
+}
+
+pub(crate) fn list_flow_fix_proposals(
+    conn: &Connection,
+    project_slug: &str,
+    flow_id: Option<&str>,
+    run_id: Option<&str>,
+) -> BridgeResult<Vec<FlowFixProposal>> {
+    let slug = normalize_project_slug(project_slug)?;
+    let mut sql = format!(
+        "SELECT {FLOW_FIX_PROPOSAL_COLUMNS} FROM flow_fix_proposals WHERE project_slug = ?"
+    );
+    let mut values: Vec<SqlValue> = vec![SqlValue::Text(slug)];
+
+    if let Some(fid) = flow_id.map(str::trim).filter(|s| !s.is_empty()) {
+        sql.push_str(" AND flow_id = ?");
+        values.push(SqlValue::Text(fid.to_string()));
+    }
+    if let Some(rid) = run_id.map(str::trim).filter(|s| !s.is_empty()) {
+        sql.push_str(" AND run_id = ?");
+        values.push(SqlValue::Text(rid.to_string()));
+    }
+    sql.push_str(" ORDER BY created_at DESC, rowid DESC");
+
+    let mut stmt = conn
+        .prepare(&sql)
+        .map_err(|err| map_sqlite_err("prepare list_flow_fix_proposals", &err))?;
+    let rows = stmt
+        .query_map(params_from_iter(values), |row| Ok(row_to_fix_proposal(row)))
+        .map_err(|err| map_sqlite_err("query list_flow_fix_proposals", &err))?;
+    let mut out = Vec::new();
+    for row in rows {
+        out.push(row.map_err(|err| map_sqlite_err("read flow_fix_proposals row", &err))??);
+    }
+    Ok(out)
+}
+
+pub(crate) fn update_flow_fix_proposal(
+    conn: &mut Connection,
+    proposal_id: &str,
+    patch: &UpdateFlowFixProposalInput,
+) -> BridgeResult<FlowFixProposal> {
+    let id = validate_identifier("proposal_id", proposal_id)?;
+
+    let tx = conn
+        .transaction_with_behavior(TransactionBehavior::Immediate)
+        .map_err(|err| map_sqlite_err("begin update_flow_fix_proposal tx", &err))?;
+
+    let current = get_flow_fix_proposal(&tx, &id)?
+        .ok_or_else(|| BridgeError::NotFound(format!("flow fix proposal '{id}'")))?;
+
+    let status = patch.status.unwrap_or(current.status);
+    let dry_run_id = merge_opt_trimmed(patch.dry_run_id.as_ref(), current.dry_run_id);
+    let dry_run_summary =
+        merge_opt_trimmed(patch.dry_run_summary.as_ref(), current.dry_run_summary)
+            .map(|summary| redact_secrets(&summary));
+    let applied_run_id = merge_opt_trimmed(patch.applied_run_id.as_ref(), current.applied_run_id);
+    let now = now_rfc3339();
+
+    tx.execute(
+        "UPDATE flow_fix_proposals
+         SET status = ?2,
+             dry_run_id = ?3,
+             dry_run_summary = ?4,
+             applied_run_id = ?5,
+             updated_at = ?6
+         WHERE id = ?1",
+        params![
+            id,
+            status.as_str(),
+            dry_run_id,
+            dry_run_summary,
+            applied_run_id,
+            now,
+        ],
+    )
+    .map_err(|err| map_sqlite_err("update flow_fix_proposals", &err))?;
+
+    let updated = get_flow_fix_proposal(&tx, &id)?.ok_or_else(|| {
+        BridgeError::Storage("flow_fix_proposals row vanished after update".to_string())
+    })?;
+    tx.commit()
+        .map_err(|err| map_sqlite_err("commit update_flow_fix_proposal tx", &err))?;
+    Ok(updated)
+}
+
+// --- Pinned Test Fixtures ----------------------------------------------------------------------
+
+pub(crate) fn create_flow_fixture(
+    conn: &mut Connection,
+    input: &CreateFlowFixtureInput,
+) -> BridgeResult<FlowTestFixture> {
+    let project_slug = normalize_project_slug(&input.project_slug)?;
+    let flow_id = validate_identifier("flow_id", &input.flow_id)?;
+    let trigger_id = validate_identifier("trigger_id", &input.trigger_id)?;
+    let name = redact_secrets(require_non_empty("name", &input.name)?);
+    let description = redact_secrets(input.description.trim());
+    let id = match input.id.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        Some(explicit) => validate_identifier("fixture_id", explicit)?,
+        None => format!("ffix-{}", Uuid::new_v4()),
+    };
+    let source_run_id = input
+        .source_run_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(|s| validate_identifier("source_run_id", s))
+        .transpose()?;
+
+    let mut redacted_keys = Vec::new();
+    let redacted_payload = redact_value_with_label(
+        &input.trigger_payload,
+        "trigger_payload",
+        &mut redacted_keys,
+    );
+    let trigger_payload_json =
+        encode_json("flow_fixtures.trigger_payload_json", &redacted_payload)?;
+    let created_by = input.created_by.trim().to_string();
+    let created_at = now_rfc3339();
+
+    let tx = conn
+        .transaction_with_behavior(TransactionBehavior::Immediate)
+        .map_err(|err| map_sqlite_err("begin create_flow_fixture tx", &err))?;
+
+    tx.execute(
+        "INSERT INTO flow_fixtures (
+            id, project_slug, flow_id, name, description, source_run_id,
+            trigger_id, trigger_payload_json, expected_status, created_by, created_at
+         ) VALUES (
+            ?1, ?2, ?3, ?4, ?5, ?6,
+            ?7, ?8, ?9, ?10, ?11
+         )",
+        params![
+            id,
+            project_slug,
+            flow_id,
+            name,
+            description,
+            source_run_id,
+            trigger_id,
+            trigger_payload_json,
+            input.expected_status.as_str(),
+            created_by,
+            created_at,
+        ],
+    )
+    .map_err(|err| {
+        if is_unique_violation(&err) {
+            BridgeError::Conflict(format!("flow fixture '{id}' already exists"))
+        } else {
+            map_sqlite_err("insert flow_fixtures", &err)
+        }
+    })?;
+
+    let created = get_flow_fixture(&tx, &id)?.ok_or_else(|| {
+        BridgeError::Storage("flow_fixtures row vanished after insert".to_string())
+    })?;
+    tx.commit()
+        .map_err(|err| map_sqlite_err("commit create_flow_fixture tx", &err))?;
+    Ok(created)
+}
+
+pub(crate) fn list_flow_fixtures(
+    conn: &Connection,
+    project_slug: &str,
+    flow_id: &str,
+) -> BridgeResult<Vec<FlowTestFixture>> {
+    let slug = normalize_project_slug(project_slug)?;
+    let fid = flow_id.trim();
+    if fid.is_empty() {
+        return Ok(Vec::new());
+    }
+    let mut stmt = conn
+        .prepare(&format!(
+            "SELECT {FLOW_FIXTURE_COLUMNS} FROM flow_fixtures
+             WHERE project_slug = ?1 AND flow_id = ?2
+             ORDER BY created_at DESC, rowid DESC"
+        ))
+        .map_err(|err| map_sqlite_err("prepare list_flow_fixtures", &err))?;
+    let rows = stmt
+        .query_map(params![slug, fid], |row| Ok(row_to_fixture(row)))
+        .map_err(|err| map_sqlite_err("query list_flow_fixtures", &err))?;
+    let mut out = Vec::new();
+    for row in rows {
+        out.push(row.map_err(|err| map_sqlite_err("read flow_fixtures row", &err))??);
+    }
+    Ok(out)
+}
+
+pub(crate) fn get_flow_fixture(
+    conn: &Connection,
+    fixture_id: &str,
+) -> BridgeResult<Option<FlowTestFixture>> {
+    let id = fixture_id.trim();
+    if id.is_empty() {
+        return Ok(None);
+    }
+    conn.query_row(
+        &format!("SELECT {FLOW_FIXTURE_COLUMNS} FROM flow_fixtures WHERE id = ?1"),
+        params![id],
+        |row| Ok(row_to_fixture(row)),
+    )
+    .optional()
+    .map_err(|err| map_sqlite_err("query flow_fixtures by id", &err))?
+    .transpose()
+}
+
+pub(crate) fn delete_flow_fixture(conn: &Connection, fixture_id: &str) -> BridgeResult<bool> {
+    let id = fixture_id.trim();
+    if id.is_empty() {
+        return Ok(false);
+    }
+    let deleted = conn
+        .execute("DELETE FROM flow_fixtures WHERE id = ?1", params![id])
+        .map_err(|err| map_sqlite_err("delete flow_fixtures", &err))?;
+    Ok(deleted > 0)
+}
+
+// --- Crystallization Samples & Nested Child Runs -----------------------------------------------
+
+pub(crate) fn list_block_execution_samples(
+    conn: &Connection,
+    project_slug: &str,
+    block_id: &str,
+    limit: usize,
+) -> BridgeResult<Vec<BlockExecutionSample>> {
+    if limit == 0 {
+        return Ok(Vec::new());
+    }
+    let slug = normalize_project_slug(project_slug)?;
+    let bid = block_id.trim();
+    if bid.is_empty() {
+        return Ok(Vec::new());
+    }
+    let clamped = limit.clamp(1, MAX_FLOW_RUN_LIMIT);
+
+    let mut stmt = conn
+        .prepare(
+            "SELECT e.run_id, e.step_id, e.resolved_inputs_json, e.output_json,
+                    e.duration_ms, e.tokens_used, e.cost_usd, e.created_at
+             FROM flow_step_events e
+             INNER JOIN flow_runs r ON r.id = e.run_id
+             WHERE r.project_slug = ?1
+               AND r.is_dry_run = 0
+               AND e.block_id = ?2
+               AND e.state = 'succeeded'
+               AND e.output_json IS NOT NULL
+             ORDER BY e.created_at DESC, e.rowid DESC
+             LIMIT ?3",
+        )
+        .map_err(|err| map_sqlite_err("prepare list_block_execution_samples", &err))?;
+
+    let rows = stmt
+        .query_map(params![slug, bid, usize_to_i64("limit", clamped)?], |row| {
+            let run_id: String = row.get(0)?;
+            let step_id: String = row.get(1)?;
+            let resolved_raw: Option<String> = row.get(2)?;
+            let output_raw: String = row.get(3)?;
+            let duration_raw: Option<i64> = row.get(4)?;
+            let tokens_raw: i64 = row.get(5)?;
+            let cost_usd: f64 = row.get(6)?;
+            let created_at: String = row.get(7)?;
+            Ok((
+                run_id,
+                step_id,
+                resolved_raw,
+                output_raw,
+                duration_raw,
+                tokens_raw,
+                cost_usd,
+                created_at,
+            ))
+        })
+        .map_err(|err| map_sqlite_err("query list_block_execution_samples", &err))?;
+
+    let mut out = Vec::new();
+    for row in rows {
+        let (
+            run_id,
+            step_id,
+            resolved_raw,
+            output_raw,
+            duration_raw,
+            tokens_raw,
+            cost_usd,
+            created_at,
+        ) = row.map_err(|err| map_sqlite_err("read block_execution_sample row", &err))?;
+
+        let resolved_inputs = match resolved_raw.as_deref() {
+            Some(raw) => decode_json::<Value>("flow_step_events.resolved_inputs_json", raw)?,
+            None => Value::Null,
+        };
+        let output: Value = decode_json("flow_step_events.output_json", &output_raw)?;
+        let duration_ms = duration_raw
+            .map(|ms| i64_to_u64("flow_step_events.duration_ms", ms))
+            .transpose()?;
+        let tokens_used = i64_to_u64("flow_step_events.tokens_used", tokens_raw)?;
+
+        out.push(BlockExecutionSample {
+            run_id,
+            step_id,
+            resolved_inputs,
+            output,
+            duration_ms,
+            tokens_used,
+            cost_usd,
+            created_at,
+        });
+    }
+    Ok(out)
+}
+
+pub(crate) fn list_child_flow_runs(
+    conn: &Connection,
+    parent_run_id: &str,
+) -> BridgeResult<Vec<FlowRun>> {
+    let pid = parent_run_id.trim();
+    if pid.is_empty() {
+        return Ok(Vec::new());
+    }
+    let mut stmt = conn
+        .prepare(&format!(
+            "SELECT {FLOW_RUN_COLUMNS} FROM flow_runs
+             WHERE parent_run_id = ?1
+             ORDER BY started_at ASC, rowid ASC"
+        ))
+        .map_err(|err| map_sqlite_err("prepare list_child_flow_runs", &err))?;
+    let rows = stmt
+        .query_map(params![pid], |row| Ok(row_to_flow_run(row)))
+        .map_err(|err| map_sqlite_err("query list_child_flow_runs", &err))?;
+    let mut out = Vec::new();
+    for row in rows {
+        out.push(row.map_err(|err| map_sqlite_err("read child flow_runs row", &err))??);
+    }
+    Ok(out)
 }

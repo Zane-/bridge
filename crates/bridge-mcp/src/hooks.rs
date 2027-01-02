@@ -451,6 +451,19 @@ pub struct FlowDraftDryRunHookOptions {
     pub replay_trigger_from_run_id: Option<String>,
 }
 
+/// Options passed to [`FlowRuntimeHooks::crystallize_block`].
+#[derive(Debug, Clone, Default)]
+pub struct CrystallizeBlockHookOptions {
+    /// Optional explicit deterministic handler URI (e.g. `builtin://...`, `shell://...`).
+    pub handler: Option<String>,
+    /// Optional complete YAML+Markdown override for the crystallized block.
+    pub markdown: Option<String>,
+    /// When `true`, verifies samples without promoting/persisting the crystallized block.
+    pub dry_run_only: bool,
+    /// When `true`, promotes even when `match_rate < 1.0` or zero samples exist.
+    pub force: bool,
+}
+
 /// Optional runtime hooks injected into [`crate::McpState`] by `bridge-server` so MCP Flow tools
 /// (`bridge_flow_run`, `bridge_flow_draft_dry_run`, `bridge_flow_run_replay`, `bridge_flow_run_debug`,
 /// `bridge_flow_block_test`) execute directly through the Hub's modular `FlowEngine`.
@@ -505,6 +518,25 @@ pub trait FlowRuntimeHooks: Send + Sync {
         dry_run: bool,
         actor_id: &str,
     ) -> BridgeResult<Value>;
+
+    /// Verifies and optionally promotes a deterministic crystallized version of `block_id`
+    /// against historical [`bridge_core::BlockExecutionSample`]s.
+    async fn crystallize_block(
+        &self,
+        project_slug: &str,
+        block_id: &str,
+        actor_id: &str,
+        opts: CrystallizeBlockHookOptions,
+    ) -> BridgeResult<bridge_core::CrystallizeResult>;
+
+    /// Batch dry-runs all pinned [`bridge_core::FlowTestFixture`]s against a Flow (or Draft).
+    async fn run_flow_fixtures(
+        &self,
+        project_slug: &str,
+        flow_id: &str,
+        draft_id: Option<&str>,
+        actor_id: &str,
+    ) -> BridgeResult<bridge_core::FlowFixtureSuiteResult>;
 }
 
 /// Fallback [`FlowRuntimeHooks`] used when no full `FlowEngine` is attached (e.g. standalone
@@ -612,5 +644,29 @@ impl FlowRuntimeHooks for NoopFlowRuntimeHooks {
             "mutation_plan": [],
             "trace": [{ "kind": "dry_run", "title": "Validated & simulated block", "detail": summary }],
         }))
+    }
+
+    async fn crystallize_block(
+        &self,
+        _project_slug: &str,
+        _block_id: &str,
+        _actor_id: &str,
+        _opts: CrystallizeBlockHookOptions,
+    ) -> BridgeResult<bridge_core::CrystallizeResult> {
+        Err(BridgeError::Connector(
+            "flow crystallization engine is not attached to this MCP host".to_string(),
+        ))
+    }
+
+    async fn run_flow_fixtures(
+        &self,
+        _project_slug: &str,
+        _flow_id: &str,
+        _draft_id: Option<&str>,
+        _actor_id: &str,
+    ) -> BridgeResult<bridge_core::FlowFixtureSuiteResult> {
+        Err(BridgeError::Connector(
+            "flow fixture runner is not attached to this MCP host".to_string(),
+        ))
     }
 }

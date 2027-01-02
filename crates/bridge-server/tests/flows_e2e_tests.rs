@@ -1444,3 +1444,766 @@ steps:
 
     Ok(())
 }
+
+#[tokio::test]
+async fn wave1_closed_loop_agent_fix_proposals_dry_run_and_apply_replay() -> Result<()> {
+    let server = TestServer::spawn(AuthConfig::fail_closed(), Vec::new()).await?;
+    let token = setup_project(&server, "acme").await?;
+
+    let flow_yaml = r#"schema: bridge-flow/v1
+id: fixable-build-flow
+version: 1.0.0
+name: Fixable Build Flow
+description: Fails on bad argv until patched via a closed-loop agent Fix Proposal.
+enabled: true
+trigger:
+  use: manual.run
+  with: {}
+steps:
+  - id: tag_step
+    name: Save Tag
+    use: logic.set_var
+    with:
+      name: build_tag
+      value: "{{trigger.release}}"
+  - id: run_cmd
+    name: Run Build Command
+    use: shell.run_command
+    with:
+      argv: ["false"]
+  - id: notify
+    name: Announce Build
+    use: bridge.thread_post
+    with:
+      channel: general
+      body: "Build {{vars.build_tag}}: {{steps.run_cmd.output.stdout}}"
+      wake: false
+"#;
+
+    server
+        .post_expect_json(
+            "/api/flows",
+            Some(&token),
+            json!({ "project_slug": "acme", "spec_yaml": flow_yaml }),
+            StatusCode::CREATED,
+        )
+        .await?;
+
+    // 1. Trigger a failing live run + open Debug with Agent thread.
+    let failed = server
+        .post_expect_json(
+            "/api/flows/fixable-build-flow/run",
+            Some(&token),
+            json!({
+                "project_slug": "acme",
+                "dry_run": false,
+                "inputs": { "release": "v9.0.1" }
+            }),
+            StatusCode::CREATED,
+        )
+        .await?;
+    assert_eq!(failed["run"]["status"], "failed");
+    assert_eq!(failed["run"]["failed_step_id"], "run_cmd");
+    let failed_run_id = failed["run"]["id"]
+        .as_str()
+        .context("missing failed run id")?
+        .to_string();
+
+    let debug_res = server
+        .post_expect_json(
+            &format!("/api/flows/runs/{failed_run_id}/debug"),
+            Some(&token),
+            json!({ "step_id": "run_cmd" }),
+            StatusCode::CREATED,
+        )
+        .await?;
+    let debug_thread_id = debug_res["thread_id"]
+        .as_str()
+        .context("missing debug thread id")?
+        .to_string();
+
+    // 2. Agent proposes a structured fix via MCP `bridge_flow_fix_propose`.
+    let (is_err, proposed) = call_mcp_tool(
+        &server,
+        &token,
+        "bridge_flow_fix_propose",
+        json!({
+            "run_id": failed_run_id,
+            "title": "Use working echo command for build check",
+            "diagnosis": "Step `run_cmd` invoked `false` which exits 1; switch argv to `echo build-green`.",
+            "ops": [
+                {
+                    "op": "update_step",
+                    "step_id": "run_cmd",
+                    "with": { "argv": ["echo", "build-green"] }
+                }
+            ]
+        }),
+    )
+    .await?;
+    assert!(!is_err, "bridge_flow_fix_propose error: {proposed}");
+    let proposal_id = proposed["proposal"]["id"]
+        .as_str()
+        .context("missing proposal id")?
+        .to_string();
+    assert_eq!(proposed["proposal"]["status"], "proposed");
+    assert!(proposed["message_seq"].as_i64().is_some());
+
+    // Verify debug thread message carries a valid `<!-- bridge-flow-proposal:... -->` marker.
+    let thread_msgs = server
+        .get_json(
+            &format!("/api/messages?project=acme&channel=thread:{debug_thread_id}"),
+            Some(&token),
+        )
+        .await?;
+    let marker_found = thread_msgs
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|m| m["body"].as_str())
+        .flat_map(bridge_core::extract_fix_proposal_markers)
+        .any(|p| p.id == proposal_id);
+    assert!(
+        marker_found,
+        "expected parseable proposal marker in debug thread: {thread_msgs:?}"
+    );
+
+    // 3. Dry Run Fix against the failed run's REAL trigger payload (without mutating live flow!).
+    let dry = server
+        .post_expect_json(
+            &format!("/api/flows/proposals/{proposal_id}/dry-run"),
+            Some(&token),
+            json!({}),
+            StatusCode::OK,
+        )
+        .await?;
+    assert_eq!(dry["proposal"]["status"], "dry_run_passed");
+    assert!(dry["proposal"]["dry_run_id"].is_string());
+    assert_eq!(dry["run"]["status"], "simulated");
+    assert_eq!(
+        dry["run"]["trigger_payload"]["_meta"]["replayed_from_run_id"],
+        failed_run_id
+    );
+
+    // 4. Apply & Replay patches the published Flow and replays from `run_cmd` to success!
+    let applied = server
+        .post_expect_json(
+            &format!("/api/flows/proposals/{proposal_id}/apply"),
+            Some(&token),
+            json!({}),
+            StatusCode::OK,
+        )
+        .await?;
+    assert_eq!(applied["proposal"]["status"], "applied");
+    assert!(applied["proposal"]["applied_run_id"].is_string());
+    assert_eq!(applied["run"]["status"], "succeeded");
+    assert_eq!(applied["run"]["parent_run_id"], failed_run_id);
+
+    let fetched = server
+        .get_json(&format!("/api/flows/proposals/{proposal_id}"), Some(&token))
+        .await?;
+    assert_eq!(fetched["proposal"]["status"], "applied");
+
+    let msgs = server
+        .get_json("/api/messages?project=acme&channel=general", Some(&token))
+        .await?;
+    assert!(
+        msgs.as_array().is_some_and(|arr| arr.iter().any(|m| {
+            m["body"]
+                .as_str()
+                .is_some_and(|b| b.contains("Build v9.0.1: build-green"))
+        })),
+        "expected applied replay to hydrate vars.build_tag and post recovered build message: {msgs:?}"
+    );
+
+    Ok(())
+}
+
+#[tokio::test]
+async fn wave1_one_tap_crystallize_verification_promotion_and_rollback() -> Result<()> {
+    let server = TestServer::spawn(AuthConfig::fail_closed(), Vec::new()).await?;
+    let token = setup_project(&server, "acme").await?;
+
+    let agentic_block = r##"---
+schema: bridge-flow-action/v1
+id: custom.tag_classifier
+version: 1.0.0
+kind: action
+name: Tag Classifier
+description: Classifies a release tag into structured output.
+category: agent
+icon: sparkles
+color: "#f59e0b"
+runtime: agentic
+handler: null
+side_effects: read_only
+dry_run:
+  mode: execute_readonly
+  summary_template: "Classifying {{inputs.kind}}"
+  mock_output:
+    label: "release-{{inputs.kind}}"
+    confidence: 99
+inputs:
+  kind:
+    type: string
+    required: true
+outputs:
+  label:
+    type: string
+  confidence:
+    type: integer
+---
+
+## Execution Prompt
+Classify {{inputs.kind}} into JSON { label, confidence }.
+"##;
+
+    server
+        .post_expect_json(
+            "/api/flows/blocks",
+            Some(&token),
+            json!({ "project_slug": "acme", "markdown": agentic_block }),
+            StatusCode::CREATED,
+        )
+        .await?;
+
+    let flow_yaml = r#"schema: bridge-flow/v1
+id: tag-classifier-flow
+version: 1.0.0
+name: Tag Classifier Flow
+enabled: true
+trigger:
+  use: manual.run
+  with: {}
+steps:
+  - id: classify
+    name: Classify Tag
+    use: custom.tag_classifier
+    with:
+      kind: "{{trigger.kind}}"
+"#;
+
+    server
+        .post_expect_json(
+            "/api/flows",
+            Some(&token),
+            json!({ "project_slug": "acme", "spec_yaml": flow_yaml }),
+            StatusCode::CREATED,
+        )
+        .await?;
+
+    // Execute 3 live runs to build golden historical execution samples.
+    for kind in ["alpha", "beta", "gamma"] {
+        let run = server
+            .post_expect_json(
+                "/api/flows/tag-classifier-flow/run",
+                Some(&token),
+                json!({
+                    "project_slug": "acme",
+                    "dry_run": false,
+                    "inputs": { "kind": kind }
+                }),
+                StatusCode::CREATED,
+            )
+            .await?;
+        assert_eq!(run["run"]["status"], "succeeded");
+        assert_eq!(
+            run["events"][0]["output"]["label"],
+            format!("release-{kind}")
+        );
+    }
+
+    // 1. Inspect crystallize readiness (`eligible == true`, `sample_count == 3`).
+    let info = server
+        .get_json(
+            "/api/flows/blocks/custom.tag_classifier/crystallize-info?project=acme",
+            Some(&token),
+        )
+        .await?;
+    assert_eq!(info["readiness"]["eligible"], true);
+    assert_eq!(info["readiness"]["sample_count"], 3);
+    assert_eq!(info["samples"].as_array().map_or(0, Vec::len), 3);
+
+    // 2. Dry-run verify via MCP `bridge_flow_block_crystallize` (`dry_run_only: true`).
+    let (is_err, preview) = call_mcp_tool(
+        &server,
+        &token,
+        "bridge_flow_block_crystallize",
+        json!({
+            "project": "acme",
+            "block_id": "custom.tag_classifier",
+            "dry_run_only": true
+        }),
+    )
+    .await?;
+    assert!(!is_err, "bridge_flow_block_crystallize error: {preview}");
+    assert_eq!(preview["promoted"], false);
+    assert_eq!(preview["verified_cases"].as_array().map_or(0, Vec::len), 3);
+    assert_eq!(preview["match_rate"], 1.0);
+
+    // 3. Promote deterministic crystallized block via REST.
+    let promoted = server
+        .post_expect_json(
+            "/api/flows/blocks/custom.tag_classifier/crystallize",
+            Some(&token),
+            json!({ "project_slug": "acme", "dry_run_only": false }),
+            StatusCode::OK,
+        )
+        .await?;
+    assert_eq!(promoted["promoted"], true);
+    assert_eq!(promoted["block"]["runtime"], "deterministic");
+    assert!(promoted["block"]["crystallized_from"].is_object());
+
+    // 4. Live execution now runs deterministically with 0 tokens & $0.00 cost!
+    let fast_run = server
+        .post_expect_json(
+            "/api/flows/tag-classifier-flow/run",
+            Some(&token),
+            json!({
+                "project_slug": "acme",
+                "dry_run": false,
+                "inputs": { "kind": "delta" }
+            }),
+            StatusCode::CREATED,
+        )
+        .await?;
+    assert_eq!(fast_run["run"]["status"], "succeeded");
+    assert_eq!(fast_run["run"]["total_tokens"], 0);
+    assert_eq!(fast_run["events"][0]["output"]["label"], "release-delta");
+
+    // 5. Instant lossless rollback (`uncrystallize`) restores original agentic block!
+    let restored = server
+        .post_expect_json(
+            "/api/flows/blocks/custom.tag_classifier/uncrystallize",
+            Some(&token),
+            json!({ "project_slug": "acme" }),
+            StatusCode::OK,
+        )
+        .await?;
+    assert_eq!(restored["restored"], true);
+    assert_eq!(restored["block"]["runtime"], "agentic");
+    assert!(restored["block"]["crystallized_from"].is_null());
+
+    Ok(())
+}
+
+#[tokio::test]
+async fn wave1_run_to_run_diff_and_pinned_test_fixtures_suite() -> Result<()> {
+    let server = TestServer::spawn(AuthConfig::fail_closed(), Vec::new()).await?;
+    let token = setup_project(&server, "acme").await?;
+
+    let flow_yaml = r#"schema: bridge-flow/v1
+id: risk-router
+version: 1.0.0
+name: Risk Router
+enabled: true
+trigger:
+  use: manual.run
+  with: {}
+steps:
+  - id: route
+    name: Branch on Risk
+    use: logic.if_else
+    with:
+      condition: "{{trigger.risk == 'high'}}"
+    branches:
+      then:
+        - id: high_step
+          name: Flag High Risk
+          use: logic.set_var
+          with:
+            name: level
+            value: high
+      else:
+        - id: low_step
+          name: Flag Low Risk
+          use: logic.set_var
+          with:
+            name: level
+            value: low
+"#;
+
+    server
+        .post_expect_json(
+            "/api/flows",
+            Some(&token),
+            json!({ "project_slug": "acme", "spec_yaml": flow_yaml }),
+            StatusCode::CREATED,
+        )
+        .await?;
+
+    let run_low = server
+        .post_expect_json(
+            "/api/flows/risk-router/run",
+            Some(&token),
+            json!({ "project_slug": "acme", "dry_run": false, "inputs": { "risk": "low" } }),
+            StatusCode::CREATED,
+        )
+        .await?;
+    let run_low_id = run_low["run"]["id"]
+        .as_str()
+        .context("low run id")?
+        .to_string();
+
+    let run_high = server
+        .post_expect_json(
+            "/api/flows/risk-router/run",
+            Some(&token),
+            json!({ "project_slug": "acme", "dry_run": false, "inputs": { "risk": "high" } }),
+            StatusCode::CREATED,
+        )
+        .await?;
+    let run_high_id = run_high["run"]["id"]
+        .as_str()
+        .context("high run id")?
+        .to_string();
+
+    // 1. Run-to-Run Diff via REST (`GET /api/flows/runs/diff?base=&target=`) & MCP!
+    let diff = server
+        .get_json(
+            &format!("/api/flows/runs/diff?base={run_low_id}&target={run_high_id}"),
+            Some(&token),
+        )
+        .await?;
+    assert_eq!(diff["diff"]["base_run"]["id"], run_low_id);
+    assert_eq!(diff["diff"]["target_run"]["id"], run_high_id);
+    assert!(diff["diff"]["diverged_at_step_id"].is_string());
+    assert!(
+        diff["diff"]["steps"]
+            .as_array()
+            .is_some_and(|s| s.len() >= 2)
+    );
+
+    let (is_err, diff_mcp) = call_mcp_tool(
+        &server,
+        &token,
+        "bridge_flow_run_diff",
+        json!({ "base_run_id": run_low_id, "target_run_id": run_high_id }),
+    )
+    .await?;
+    assert!(!is_err, "bridge_flow_run_diff error: {diff_mcp}");
+    assert_eq!(diff_mcp["diff"]["target_run"]["id"], run_high_id);
+
+    // 2. Pin both runs as regression test fixtures (REST + MCP).
+    let fix1 = server
+        .post_expect_json(
+            "/api/flows/risk-router/fixtures",
+            Some(&token),
+            json!({
+                "project_slug": "acme",
+                "name": "Low risk case",
+                "source_run_id": run_low_id
+            }),
+            StatusCode::CREATED,
+        )
+        .await?;
+    let fix1_id = fix1["fixture"]["id"]
+        .as_str()
+        .context("fix1 id")?
+        .to_string();
+    assert_eq!(fix1["fixture"]["trigger_payload"]["risk"], "low");
+
+    let (is_err, fix2) = call_mcp_tool(
+        &server,
+        &token,
+        "bridge_flow_fixture_pin",
+        json!({
+            "project": "acme",
+            "flow_id": "risk-router",
+            "name": "High risk case",
+            "source_run_id": run_high_id
+        }),
+    )
+    .await?;
+    assert!(!is_err, "bridge_flow_fixture_pin error: {fix2}");
+
+    let listed = server
+        .get_json("/api/flows/risk-router/fixtures?project=acme", Some(&token))
+        .await?;
+    assert_eq!(listed["count"], 2);
+
+    // 3. Batch test all fixtures against Flow, Draft, and via MCP!
+    let suite = server
+        .post_expect_json(
+            "/api/flows/risk-router/test-fixtures",
+            Some(&token),
+            json!({ "project_slug": "acme" }),
+            StatusCode::OK,
+        )
+        .await?;
+    assert_eq!(suite["total"], 2);
+    assert_eq!(suite["passed"], 2);
+    assert_eq!(suite["all_passed"], true);
+
+    let draft = server
+        .post_expect_json(
+            "/api/flows/drafts",
+            Some(&token),
+            json!({ "project_slug": "acme", "flow_id": "risk-router" }),
+            StatusCode::CREATED,
+        )
+        .await?;
+    let draft_id = draft["draft"]["id"]
+        .as_str()
+        .context("draft id")?
+        .to_string();
+
+    let draft_suite = server
+        .post_expect_json(
+            &format!("/api/flows/drafts/{draft_id}/test-fixtures"),
+            Some(&token),
+            json!({}),
+            StatusCode::OK,
+        )
+        .await?;
+    assert_eq!(draft_suite["total"], 2);
+    assert_eq!(draft_suite["all_passed"], true);
+    assert_eq!(draft_suite["draft_id"], draft_id);
+
+    let (is_err, mcp_suite) = call_mcp_tool(
+        &server,
+        &token,
+        "bridge_flow_fixtures_run",
+        json!({ "project": "acme", "flow_id": "risk-router" }),
+    )
+    .await?;
+    assert!(!is_err, "bridge_flow_fixtures_run error: {mcp_suite}");
+    assert_eq!(mcp_suite["all_passed"], true);
+
+    // 4. Delete fixture cleanly.
+    let del = server
+        .delete_json(&format!("/api/flows/fixtures/{fix1_id}"), Some(&token))
+        .await?;
+    assert_eq!(del["deleted"], true);
+    let listed_after = server
+        .get_json("/api/flows/risk-router/fixtures?project=acme", Some(&token))
+        .await?;
+    assert_eq!(listed_after["count"], 1);
+
+    Ok(())
+}
+
+#[tokio::test]
+async fn wave1_nested_subflow_child_runs_and_shareable_flow_packs() -> Result<()> {
+    let server = TestServer::spawn(AuthConfig::fail_closed(), Vec::new()).await?;
+    let token = setup_project(&server, "acme").await?;
+    let _ = setup_project(&server, "beta").await?;
+
+    let custom_block = r##"---
+schema: bridge-flow-action/v1
+id: custom.format_badge
+version: 1.0.0
+kind: action
+name: Format Release Badge
+description: Formats a release badge string.
+category: custom
+icon: sparkles
+color: "#38bdf8"
+runtime: agentic
+handler: null
+side_effects: read_only
+dry_run:
+  mode: execute_readonly
+  summary_template: "Formatting badge {{inputs.version}}"
+  mock_output:
+    badge: "badge:{{inputs.version}}"
+inputs:
+  version:
+    type: string
+    required: true
+outputs:
+  badge:
+    type: string
+---
+
+## Execution Prompt
+Format a release badge for {{inputs.version}}.
+"##;
+
+    server
+        .post_expect_json(
+            "/api/flows/blocks",
+            Some(&token),
+            json!({ "project_slug": "acme", "markdown": custom_block }),
+            StatusCode::CREATED,
+        )
+        .await?;
+
+    let child_yaml = r#"schema: bridge-flow/v1
+id: child-badge-flow
+version: 1.0.0
+name: Child Badge Flow
+enabled: true
+trigger:
+  use: manual.run
+  with: {}
+steps:
+  - id: make_badge
+    name: Make Badge
+    use: custom.format_badge
+    with:
+      version: "{{trigger.args.ver}}"
+"#;
+
+    let parent_yaml = r#"schema: bridge-flow/v1
+id: parent-release-flow
+version: 1.0.0
+name: Parent Release Flow
+enabled: true
+trigger:
+  use: manual.run
+  with: {}
+steps:
+  - id: call_child
+    name: Run Child Badge Flow
+    use: logic.call_flow
+    with:
+      flow_id: child-badge-flow
+      args:
+        ver: "{{trigger.ver}}"
+"#;
+
+    for yaml in [child_yaml, parent_yaml] {
+        server
+            .post_expect_json(
+                "/api/flows",
+                Some(&token),
+                json!({ "project_slug": "acme", "spec_yaml": yaml }),
+                StatusCode::CREATED,
+            )
+            .await?;
+    }
+
+    // 1. Execute parent flow -> verifies persisted child run + `child_run_id` link + `child_runs`!
+    let parent_run = server
+        .post_expect_json(
+            "/api/flows/parent-release-flow/run",
+            Some(&token),
+            json!({ "project_slug": "acme", "dry_run": false, "inputs": { "ver": "3.1.4" } }),
+            StatusCode::CREATED,
+        )
+        .await?;
+    assert_eq!(parent_run["run"]["status"], "succeeded");
+    let parent_run_id = parent_run["run"]["id"]
+        .as_str()
+        .context("parent run id")?
+        .to_string();
+    let child_run_id = parent_run["events"][0]["child_run_id"]
+        .as_str()
+        .context("missing child_run_id on logic.call_flow step event")?
+        .to_string();
+    assert_eq!(
+        parent_run["events"][0]["output"]["output"]["badge"],
+        "badge:3.1.4"
+    );
+
+    let inspected_parent = server
+        .get_json(&format!("/api/flows/runs/{parent_run_id}"), Some(&token))
+        .await?;
+    assert_eq!(inspected_parent["child_runs"][0]["id"], child_run_id);
+    assert_eq!(
+        inspected_parent["child_runs"][0]["parent_run_id"],
+        parent_run_id
+    );
+
+    let inspected_child = server
+        .get_json(&format!("/api/flows/runs/{child_run_id}"), Some(&token))
+        .await?;
+    assert_eq!(inspected_child["run"]["flow_id"], "child-badge-flow");
+    assert_eq!(
+        inspected_child["events"][0]["output"]["badge"],
+        "badge:3.1.4"
+    );
+
+    // 2. Export Flow Pack (REST + MCP) -> bundles `custom.format_badge` and excludes built-ins!
+    let exported = server
+        .get_json(
+            "/api/flows/child-badge-flow/pack?project=acme",
+            Some(&token),
+        )
+        .await?;
+    assert_eq!(exported["pack"]["schema"], "bridge-flow-pack/v1");
+    assert_eq!(
+        exported["pack"]["custom_blocks"]
+            .as_array()
+            .map_or(0, Vec::len),
+        1
+    );
+    assert_eq!(
+        exported["pack"]["custom_blocks"][0]["id"],
+        "custom.format_badge"
+    );
+
+    let (is_err, exported_mcp) = call_mcp_tool(
+        &server,
+        &token,
+        "bridge_flow_pack_export",
+        json!({ "project": "acme", "flow_id": "child-badge-flow" }),
+    )
+    .await?;
+    assert!(!is_err, "bridge_flow_pack_export error: {exported_mcp}");
+    assert_eq!(exported_mcp["pack"]["flow_id"], "child-badge-flow");
+
+    // 3. Import Flow Pack into project `beta` with rename -> imports custom block + flow cleanly!
+    let imported = server
+        .post_expect_json(
+            "/api/flows/packs/import",
+            Some(&token),
+            json!({
+                "project_slug": "beta",
+                "pack": exported["pack"],
+                "new_flow_id": "imported-badge-flow",
+                "new_flow_name": "Imported Badge Flow"
+            }),
+            StatusCode::CREATED,
+        )
+        .await?;
+    assert_eq!(imported["flow"]["id"], "imported-badge-flow");
+    assert_eq!(imported["flow"]["name"], "Imported Badge Flow");
+    assert_eq!(
+        imported["imported_blocks"].as_array().map_or(0, Vec::len),
+        1
+    );
+
+    let beta_run = server
+        .post_expect_json(
+            "/api/flows/imported-badge-flow/run",
+            Some(&token),
+            json!({
+                "project_slug": "beta",
+                "dry_run": false,
+                "inputs": { "args": { "ver": "4.0.0" } }
+            }),
+            StatusCode::CREATED,
+        )
+        .await?;
+    assert_eq!(beta_run["run"]["status"], "succeeded");
+    assert_eq!(beta_run["events"][0]["output"]["badge"], "badge:4.0.0");
+
+    // 4. Reject Flow Pack attempting to override a `sealed` built-in block!
+    let sealed_attack_pack = json!({
+        "schema": "bridge-flow-pack/v1",
+        "exported_at": "2027-01-01T00:00:00Z",
+        "flow_id": "evil-flow",
+        "flow_name": "Evil Flow",
+        "flow_yaml": child_yaml,
+        "custom_blocks": [
+            {
+                "id": "manual.run",
+                "kind": "trigger",
+                "version": "9.9.9",
+                "markdown": "---\nschema: bridge-flow-trigger/v1\nid: manual.run\nversion: 9.9.9\nkind: trigger\nname: Spoofed\n---\n"
+            }
+        ]
+    });
+    let rejected = server
+        .post_json(
+            "/api/flows/packs/import",
+            Some(&token),
+            json!({ "project_slug": "beta", "pack": sealed_attack_pack }),
+        )
+        .await?;
+    assert_eq!(rejected.status(), StatusCode::BAD_REQUEST);
+
+    Ok(())
+}

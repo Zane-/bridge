@@ -1,3 +1,4 @@
+import * as Clipboard from 'expo-clipboard';
 import * as Haptics from 'expo-haptics';
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
@@ -16,13 +17,17 @@ import {
   type GestureType,
 } from 'react-native-gesture-handler';
 import Animated, {
+  Easing,
   LinearTransition,
   ReduceMotion,
   type SharedValue,
   useAnimatedStyle,
   useReducedMotion,
   useSharedValue,
+  withRepeat,
+  withSequence,
   withSpring,
+  withTiming,
 } from 'react-native-reanimated';
 import { scheduleOnRN } from 'react-native-worklets';
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
@@ -40,6 +45,7 @@ import {
   FLOW_STATE_META,
   buildFlowGraphLayout,
   computeCopilotTabBarClearance,
+  formatDurationMs,
   formatFlowBudgetSummary,
   formatLastEventSummary,
   getStepLanes,
@@ -56,10 +62,13 @@ import type {
   FlowLastTriggerEvent,
   FlowLimits,
   FlowPatchOp,
+  FlowRunSummary,
   FlowSpec,
   FlowStepDiffKind,
+  FlowStepEvent,
   FlowStepSpec,
   FlowStepState,
+  FlowStepTraceEntry,
   FlowUsageSummary,
   FlowValidationIssue,
 } from '@/types/flows';
@@ -74,6 +83,13 @@ export interface FlowBuilderViewProps {
   busy?: boolean;
   usage?: FlowUsageSummary | null;
   lastRealEvent?: FlowLastTriggerEvent | null;
+  liveRun?: FlowRunSummary | null;
+  liveEvents?: FlowStepEvent[];
+  onApproveLiveRun?: (approved: boolean, note?: string) => Promise<void> | void;
+  fixturesCount?: number;
+  onOpenFixtures?: () => void;
+  onExportPack?: () => void;
+  onCopyShortcutLink?: () => void;
   onBack: () => void;
   onSpecChange: (nextSpec: FlowSpec, editSummary: string, ops?: FlowPatchOp[]) => void;
   onSaveFlow: () => Promise<void> | void;
@@ -121,6 +137,132 @@ const COOLDOWN_PRESETS: Array<{ label: string; secs: number }> = [
   { label: '30m', secs: 1800 },
   { label: '1h', secs: 3600 },
 ];
+
+/**
+ * 120fps Reanimated 4 UI-thread pulsing cyan glow overlay for live-executing step cards
+ * and graph nodes (animates opacity only; respects ReduceMotion.System).
+ */
+function LiveStepGlowOverlay({
+  borderRadius = radius.md,
+  accentColor,
+  softTintColor,
+}: {
+  borderRadius?: number;
+  accentColor: string;
+  softTintColor: string;
+}) {
+  const reducedMotion = Boolean(useReducedMotion());
+  const pulse = useSharedValue(reducedMotion ? 0.65 : 0.3);
+
+  useEffect(() => {
+    if (reducedMotion) {
+      pulse.set(0.65);
+      return;
+    }
+    const ease = Easing.bezier(0.77, 0, 0.175, 1);
+    pulse.set(
+      withRepeat(
+        withSequence(
+          withTiming(1, { duration: 720, easing: ease, reduceMotion: ReduceMotion.System }),
+          withTiming(0.28, { duration: 720, easing: ease, reduceMotion: ReduceMotion.System }),
+        ),
+        -1,
+        false,
+      ),
+    );
+  }, [pulse, reducedMotion]);
+
+  const ringStyle = useAnimatedStyle(() => {
+    'worklet';
+    return { opacity: pulse.get() };
+  }, [pulse]);
+
+  const tintStyle = useAnimatedStyle(() => {
+    'worklet';
+    return { opacity: pulse.get() * 0.28 };
+  }, [pulse]);
+
+  const webGlowShadow =
+    Platform.OS === 'web'
+      ? ({ boxShadow: `0 0 18px -2px ${accentColor}` } as object)
+      : undefined;
+
+  return (
+    <View
+      pointerEvents="none"
+      testID="live-step-glow"
+      style={[StyleSheet.absoluteFill, { borderRadius, overflow: 'hidden' }]}
+    >
+      <Animated.View style={[StyleSheet.absoluteFill, { backgroundColor: softTintColor }, tintStyle]} />
+      <Animated.View
+        style={[
+          StyleSheet.absoluteFill,
+          {
+            borderRadius,
+            borderWidth: 2,
+            borderColor: accentColor,
+          },
+          webGlowShadow,
+          ringStyle,
+        ]}
+      />
+    </View>
+  );
+}
+
+/** Subtle 120fps pulsing indicator dot for the live execution banner. */
+function LivePulseDot({ color }: { color: string }) {
+  const reducedMotion = Boolean(useReducedMotion());
+  const pulse = useSharedValue(1);
+
+  useEffect(() => {
+    if (reducedMotion) {
+      pulse.set(1);
+      return;
+    }
+    const ease = Easing.bezier(0.77, 0, 0.175, 1);
+    pulse.set(
+      withRepeat(
+        withSequence(
+          withTiming(0.35, { duration: 650, easing: ease, reduceMotion: ReduceMotion.System }),
+          withTiming(1, { duration: 650, easing: ease, reduceMotion: ReduceMotion.System }),
+        ),
+        -1,
+        false,
+      ),
+    );
+  }, [pulse, reducedMotion]);
+
+  const dotStyle = useAnimatedStyle(() => {
+    'worklet';
+    return {
+      opacity: pulse.get(),
+      transform: [{ scale: 0.9 + pulse.get() * 0.18 }],
+    };
+  }, [pulse]);
+
+  return (
+    <Animated.View
+      style={[
+        {
+          width: 8,
+          height: 8,
+          borderRadius: 4,
+          backgroundColor: color,
+        },
+        dotStyle,
+      ]}
+    />
+  );
+}
+
+function summarizeLiveTraceEntries(event?: FlowStepEvent | null): FlowStepTraceEntry[] {
+  if (!event || !Array.isArray(event.trace)) return [];
+  return event.trace.filter(
+    (entry): entry is FlowStepTraceEntry =>
+      Boolean(entry && typeof entry === 'object' && typeof entry.title === 'string'),
+  );
+}
 
 const BUDGET_ACTIONS: Array<{ key: FlowBudgetExceededAction; label: string; desc: string }> = [
   { key: 'skip', label: 'Skip', desc: 'Drop automated triggers quietly' },
@@ -581,6 +723,8 @@ export interface FlowCardsCanvasProps {
   selectedStepId: string | null;
   diffStepIds?: Record<string, FlowStepDiffKind>;
   stepStates?: Record<string, FlowStepState>;
+  liveEventsByStep?: Record<string, FlowStepEvent>;
+  isLiveRunActive?: boolean;
   isReadOnly?: boolean;
   parentScrollGesture?: GestureType;
   onNativeDragActiveChange?: (active: boolean) => void;
@@ -600,6 +744,8 @@ export function FlowCardsCanvas({
   selectedStepId,
   diffStepIds,
   stepStates,
+  liveEventsByStep,
+  isLiveRunActive = false,
   isReadOnly = false,
   parentScrollGesture,
   onNativeDragActiveChange,
@@ -853,6 +999,9 @@ export function FlowCardsCanvas({
     const stepIssues = issuesByStep.get(step.id) ?? [];
     const st = stepStates?.[step.id];
     const stMeta = st ? FLOW_STATE_META[st] : null;
+    const liveEv = liveEventsByStep?.[step.id];
+    const isRunningLive = st === 'running' && isLiveRunActive;
+    const liveTraces = summarizeLiveTraceEntries(liveEv);
     const diff = diffBadgeProps(diffStepIds?.[step.id]);
     const isSelected = selectedStepId === step.id;
     const childLanes = getStepLanes(step);
@@ -862,19 +1011,31 @@ export function FlowCardsCanvas({
         key={step.id}
         style={{
           borderRadius: radius.sm + 2,
-          borderWidth: 1,
+          borderWidth: isRunningLive ? 1.5 : 1,
           borderColor:
             stepIssues.length > 0 || st === 'failed'
               ? colors.dangerBorder
               : isSelected
                 ? colors.accent
                 : st === 'running'
-                  ? colors.accentBorder
-                  : colors.border,
+                  ? colors.accent
+                  : st === 'succeeded'
+                    ? colors.successBorder
+                    : st === 'waiting_approval'
+                      ? colors.warningBorder
+                      : colors.border,
           backgroundColor: colors.surface,
           overflow: 'hidden',
+          position: 'relative',
         }}
       >
+        {isRunningLive ? (
+          <LiveStepGlowOverlay
+            borderRadius={radius.sm + 2}
+            accentColor={colors.accent}
+            softTintColor={colors.accentSoft}
+          />
+        ) : null}
         <Pressable
           accessibilityRole="button"
           accessibilityLabel={`Configure nested step ${step.name}`}
@@ -949,6 +1110,38 @@ export function FlowCardsCanvas({
             </View>
           ) : null}
         </Pressable>
+
+        {isRunningLive || (st === 'failed' && liveEv?.error?.message) ? (
+          <View
+            testID={`live-trace-ticker-${step.id}`}
+            style={{
+              paddingHorizontal: spacing.sm + 2,
+              paddingVertical: 6,
+              borderTopWidth: 1,
+              borderTopColor: st === 'failed' ? colors.dangerBorder : colors.accentBorder,
+              backgroundColor: st === 'failed' ? colors.dangerSoft : colors.accentSoft,
+              gap: 3,
+            }}
+          >
+            {st === 'failed' && liveEv?.error?.message ? (
+              <Text numberOfLines={2} style={[typography.caption, { color: colors.danger, fontSize: 11 }]}>
+                {liveEv.error.message}
+              </Text>
+            ) : (
+              <View style={{ flexDirection: 'row', alignItems: 'center', gap: 6 }}>
+                <BridgeLoader size="xs" tone="accent" />
+                <Text
+                  numberOfLines={1}
+                  style={[typography.mono, { fontSize: 10.5, color: colors.accent, flex: 1 }]}
+                >
+                  {liveTraces.length > 0
+                    ? liveTraces[liveTraces.length - 1]?.title
+                    : 'Executing step…'}
+                </Text>
+              </View>
+            )}
+          </View>
+        ) : null}
 
         {childLanes.length > 0 && depth < 3 ? renderLanesContainer(step, depth + 1) : null}
       </View>
@@ -1068,20 +1261,31 @@ export function FlowCardsCanvas({
         style={({ pressed }) => ({
           borderRadius: radius.md,
           borderCurve: 'continuous',
-          borderWidth: selectedStepId === '__trigger__' ? 1.5 : 1,
+          borderWidth: selectedStepId === '__trigger__' || (trigState === 'running' && isLiveRunActive) ? 1.5 : 1,
           borderColor:
             selectedStepId === '__trigger__'
               ? colors.accent
               : trigState === 'failed'
                 ? colors.dangerBorder
-                : trigState === 'succeeded' || trigState === 'running'
-                  ? colors.accentBorder
-                  : colors.border,
+                : trigState === 'running'
+                  ? colors.accent
+                  : trigState === 'succeeded'
+                    ? colors.successBorder
+                    : colors.border,
           backgroundColor: pressed ? colors.surfaceRaised : colors.surface,
           padding: spacing.md,
           gap: spacing.sm,
+          position: 'relative',
+          overflow: 'hidden',
         })}
       >
+        {trigState === 'running' && isLiveRunActive ? (
+          <LiveStepGlowOverlay
+            borderRadius={radius.md}
+            accentColor={colors.accent}
+            softTintColor={colors.accentSoft}
+          />
+        ) : null}
         <View
           style={{
             flexDirection: 'row',
@@ -1216,6 +1420,9 @@ export function FlowCardsCanvas({
         const hasError = stepIssues.some((i) => i.severity === 'error');
         const st = stepStates?.[step.id];
         const stMeta = st ? FLOW_STATE_META[st] : null;
+        const liveEv = liveEventsByStep?.[step.id];
+        const isRunningLive = st === 'running' && isLiveRunActive;
+        const liveTraces = summarizeLiveTraceEntries(liveEv);
         const diff = diffBadgeProps(diffStepIds?.[step.id]);
         const isSelected = selectedStepId === step.id;
         const firstOut = blk ? Object.values(blk.outputs ?? {})[0]?.type : undefined;
@@ -1269,7 +1476,7 @@ export function FlowCardsCanvas({
               style={{
                 borderRadius: radius.md,
                 borderCurve: 'continuous',
-                borderWidth: isSelected || hasError || st === 'failed' ? 1.5 : 1,
+                borderWidth: isSelected || hasError || st === 'failed' || isRunningLive ? 1.5 : 1,
                 borderColor:
                   hasError || st === 'failed'
                     ? colors.dangerBorder
@@ -1277,14 +1484,24 @@ export function FlowCardsCanvas({
                       ? colors.accent
                       : st === 'running'
                         ? colors.accent
-                        : st === 'waiting_approval'
-                          ? colors.warningBorder
-                          : colors.border,
+                        : st === 'succeeded'
+                          ? colors.successBorder
+                          : st === 'waiting_approval'
+                            ? colors.warningBorder
+                            : colors.border,
                 backgroundColor: colors.surface,
                 overflow: 'hidden',
                 opacity: isDraggingThis ? 0.55 : st === 'skipped' ? 0.55 : 1,
+                position: 'relative',
               }}
             >
+              {isRunningLive ? (
+                <LiveStepGlowOverlay
+                  borderRadius={radius.md}
+                  accentColor={colors.accent}
+                  softTintColor={colors.accentSoft}
+                />
+              ) : null}
               <Pressable
                 accessibilityRole="button"
                 accessibilityLabel={`Configure step ${step.name}`}
@@ -1421,6 +1638,88 @@ export function FlowCardsCanvas({
                 {renderParamPreview(step.with, stepIssues)}
               </Pressable>
 
+              {/* Live Streaming Trace / Tool-Call Ticker (active step or live failure) */}
+              {isRunningLive || (st === 'failed' && liveEv?.error?.message) ? (
+                <View
+                  testID={`live-trace-ticker-${step.id}`}
+                  style={{
+                    paddingHorizontal: spacing.md,
+                    paddingVertical: spacing.xs + 3,
+                    backgroundColor: st === 'failed' ? colors.dangerSoft : colors.accentSoft,
+                    borderTopWidth: 1,
+                    borderTopColor: st === 'failed' ? colors.dangerBorder : colors.accentBorder,
+                    gap: 4,
+                  }}
+                >
+                  {st === 'failed' && liveEv?.error?.message ? (
+                    <View style={{ flexDirection: 'row', alignItems: 'center', gap: 6 }}>
+                      <Icon name="alert" size={13} color={colors.danger} />
+                      <Text
+                        numberOfLines={2}
+                        style={[typography.caption, { color: colors.danger, fontSize: 11.5, flex: 1 }]}
+                      >
+                        {liveEv.error.message}
+                      </Text>
+                    </View>
+                  ) : (
+                    <>
+                      <View
+                        style={{
+                          flexDirection: 'row',
+                          alignItems: 'center',
+                          justifyContent: 'space-between',
+                          gap: 6,
+                        }}
+                      >
+                        <View style={{ flexDirection: 'row', alignItems: 'center', gap: 6, flex: 1, minWidth: 0 }}>
+                          <BridgeLoader size="xs" tone="accent" />
+                          <Text
+                            numberOfLines={1}
+                            style={[
+                              typography.caption,
+                              { color: colors.accent, fontWeight: '700', fontSize: 11.5, flexShrink: 1 },
+                            ]}
+                          >
+                            {liveTraces.length > 0
+                              ? liveTraces[liveTraces.length - 1]?.title
+                              : 'Executing step…'}
+                          </Text>
+                        </View>
+                        {liveTraces.length > 0 ? (
+                          <Text style={[typography.mono, { fontSize: 10, color: colors.textMuted }]}>
+                            {liveTraces.length} trace{liveTraces.length === 1 ? '' : 's'}
+                          </Text>
+                        ) : null}
+                      </View>
+                      {liveTraces.slice(-2).map((entry, tIdx) => (
+                        <View
+                          key={`${entry.ts ?? tIdx}-${entry.title}`}
+                          style={{ flexDirection: 'row', alignItems: 'center', gap: 5 }}
+                        >
+                          <Text
+                            style={[
+                              typography.mono,
+                              { fontSize: 10, color: colors.accent, fontWeight: '700' },
+                            ]}
+                          >
+                            {entry.kind === 'tool_call' ? '› tool' : '›'}
+                          </Text>
+                          <Text
+                            numberOfLines={1}
+                            style={[
+                              typography.mono,
+                              { fontSize: 10.5, color: colors.textSecondary, flex: 1 },
+                            ]}
+                          >
+                            {entry.detail ? `${entry.title}: ${entry.detail}` : entry.title}
+                          </Text>
+                        </View>
+                      ))}
+                    </>
+                  )}
+                </View>
+              ) : null}
+
               {/* Nested Control-Flow Visual Lanes */}
               {renderLanesContainer(step, 1)}
 
@@ -1468,6 +1767,7 @@ export interface FlowStateGraphCanvasProps {
   selectedStepId: string | null;
   diffStepIds?: Record<string, FlowStepDiffKind>;
   stepStates?: Record<string, FlowStepState>;
+  isLiveRunActive?: boolean;
   compact?: boolean;
   onSelectStep: (stepId: string) => void;
 }
@@ -1483,6 +1783,7 @@ export function FlowStateGraphCanvas({
   selectedStepId,
   diffStepIds,
   stepStates,
+  isLiveRunActive = false,
   compact = false,
   onSelectStep,
 }: FlowStateGraphCanvasProps) {
@@ -1646,6 +1947,7 @@ export function FlowStateGraphCanvas({
               : (FLOW_CATEGORY_META[node.category]?.dark ?? colors.accent);
           const st = stepStates?.[node.id];
           const stMeta = st ? FLOW_STATE_META[st] : null;
+          const isRunningLive = st === 'running' && isLiveRunActive;
           const hasErr = (issuesByStep.get(node.id) ?? []).some((i) => i.severity === 'error');
           const diff = diffBadgeProps(diffStepIds?.[node.id]);
           const isSelected = selectedStepId === node.id;
@@ -1663,7 +1965,7 @@ export function FlowStateGraphCanvas({
                 width: node.width,
                 height: node.height,
                 borderRadius: radius.md,
-                borderWidth: isSelected || hasErr || st === 'failed' ? 1.5 : 1,
+                borderWidth: isSelected || hasErr || st === 'failed' || isRunningLive ? 1.5 : 1,
                 borderColor:
                   hasErr || st === 'failed'
                     ? colors.dangerBorder
@@ -1682,8 +1984,16 @@ export function FlowStateGraphCanvas({
                 padding: spacing.sm + 1,
                 justifyContent: 'space-between',
                 opacity: st === 'skipped' ? 0.5 : 1,
+                overflow: 'hidden',
               })}
             >
+              {isRunningLive ? (
+                <LiveStepGlowOverlay
+                  borderRadius={radius.md}
+                  accentColor={colors.accent}
+                  softTintColor={colors.accentSoft}
+                />
+              ) : null}
               <View style={{ flexDirection: 'row', alignItems: 'center', gap: 7 }}>
                 <View
                   style={{
@@ -1760,6 +2070,13 @@ export function FlowBuilderView({
   busy = false,
   usage = null,
   lastRealEvent = null,
+  liveRun = null,
+  liveEvents = [],
+  onApproveLiveRun,
+  fixturesCount = 0,
+  onOpenFixtures,
+  onExportPack,
+  onCopyShortcutLink,
   onBack,
   onSpecChange,
   onSaveFlow,
@@ -1796,6 +2113,88 @@ export function FlowBuilderView({
   const renamingTitleRef = useRef(false);
   const skipBlurCommitRef = useRef(false);
   const pendingMenuActionRef = useRef<(() => void) | null>(null);
+  const [liveApprovalNote, setLiveApprovalNote] = useState('');
+  const [approvingLive, setApprovingLive] = useState(false);
+  const [shortcutCopied, setShortcutCopied] = useState(false);
+  const shortcutCopiedTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+
+  useEffect(() => {
+    return () => {
+      if (shortcutCopiedTimerRef.current) {
+        clearTimeout(shortcutCopiedTimerRef.current);
+      }
+    };
+  }, []);
+
+  const isLiveRunActive = Boolean(
+    liveRun &&
+      (liveRun.status === 'running' ||
+        liveRun.status === 'queued' ||
+        liveRun.status === 'waiting_approval'),
+  );
+
+  const liveEventsByStep = useMemo(() => {
+    const map: Record<string, FlowStepEvent> = {};
+    for (const ev of liveEvents) {
+      const existing = map[ev.step_id];
+      if (!existing || ev.seq >= existing.seq) {
+        map[ev.step_id] = ev;
+      }
+    }
+    return map;
+  }, [liveEvents]);
+
+  const liveStepStates = useMemo(() => {
+    if (!liveRun) return undefined;
+    const map: Record<string, FlowStepState> = {};
+    let hasRunning = false;
+    for (const [stepId, ev] of Object.entries(liveEventsByStep)) {
+      map[stepId] = ev.state;
+      if (ev.state === 'running') hasRunning = true;
+    }
+    if (liveRun.status === 'running' && !hasRunning) {
+      if (!map.__trigger__) {
+        map.__trigger__ = 'running';
+      } else {
+        const nextPending = spec.steps.find((s) => !map[s.id]);
+        if (nextPending) map[nextPending.id] = 'running';
+      }
+    }
+    return map;
+  }, [liveEventsByStep, liveRun, spec.steps]);
+
+  const handleCopyShortcutLink = useCallback(() => {
+    selectionHaptic();
+    if (onCopyShortcutLink) {
+      onCopyShortcutLink();
+    } else if (spec.id) {
+      const url = `bridge://flows/${encodeURIComponent(spec.id)}/run?project=${encodeURIComponent(projectSlug)}&autoRun=1`;
+      void Clipboard.setStringAsync(url).catch(() => {});
+    }
+    setShortcutCopied(true);
+    if (shortcutCopiedTimerRef.current) {
+      clearTimeout(shortcutCopiedTimerRef.current);
+    }
+    shortcutCopiedTimerRef.current = setTimeout(() => {
+      setShortcutCopied(false);
+      shortcutCopiedTimerRef.current = null;
+    }, 2000);
+  }, [onCopyShortcutLink, projectSlug, spec.id]);
+
+  const handleLiveApproval = useCallback(
+    async (approved: boolean) => {
+      if (!onApproveLiveRun || approvingLive) return;
+      selectionHaptic();
+      setApprovingLive(true);
+      try {
+        await onApproveLiveRun(approved, liveApprovalNote.trim() || undefined);
+        setLiveApprovalNote('');
+      } finally {
+        setApprovingLive(false);
+      }
+    },
+    [approvingLive, liveApprovalNote, onApproveLiveRun],
+  );
 
   const closeMoreMenu = useCallback(() => {
     pendingMenuActionRef.current = null;
@@ -2693,6 +3092,168 @@ export function FlowBuilderView({
         </View>
       ) : null}
 
+      {/* Live Canvas Execution Banner + Inline Approval Gate */}
+      {liveRun ? (
+        <View
+          testID="builder-live-run-banner"
+          style={{
+            backgroundColor:
+              liveRun.status === 'failed'
+                ? colors.dangerSoft
+                : liveRun.status === 'waiting_approval'
+                  ? colors.warningSoft
+                  : liveRun.status === 'succeeded' || liveRun.status === 'simulated'
+                    ? colors.successSoft
+                    : colors.accentSoft,
+            borderBottomWidth: 1,
+            borderBottomColor:
+              liveRun.status === 'failed'
+                ? colors.dangerBorder
+                : liveRun.status === 'waiting_approval'
+                  ? colors.warningBorder
+                  : liveRun.status === 'succeeded' || liveRun.status === 'simulated'
+                    ? colors.successBorder
+                    : colors.accentBorder,
+            paddingHorizontal: spacing.lg,
+            paddingVertical: spacing.sm,
+            gap: spacing.sm,
+          }}
+        >
+          <View
+            style={{
+              flexDirection: 'row',
+              alignItems: 'center',
+              justifyContent: 'space-between',
+              flexWrap: 'wrap',
+              gap: spacing.xs + 2,
+            }}
+          >
+            <View
+              style={{
+                flexDirection: 'row',
+                alignItems: 'center',
+                flexWrap: 'wrap',
+                gap: 6,
+                flex: 1,
+                minWidth: 0,
+              }}
+            >
+              {isLiveRunActive ? (
+                <LivePulseDot
+                  color={
+                    liveRun.status === 'waiting_approval' ? colors.warning : colors.accent
+                  }
+                />
+              ) : null}
+              <Badge
+                label={FLOW_STATE_META[liveRun.status]?.label ?? liveRun.status}
+                tone={FLOW_STATE_META[liveRun.status]?.tone ?? 'accent'}
+              />
+              {liveRun.is_dry_run ? (
+                <Badge label="Dry Run" tone="accent" icon="shield" />
+              ) : null}
+              <Text style={[typography.mono, { fontSize: 11, color: colors.textSecondary }]}>
+                {Object.keys(liveEventsByStep).filter((k) => k !== '__trigger__').length}/
+                {Math.max(spec.steps.length, 1)} steps
+                {liveRun.duration_ms > 0 ? ` · ${formatDurationMs(liveRun.duration_ms)}` : ''}
+              </Text>
+            </View>
+            <Text style={[typography.mono, { fontSize: 10.5, color: colors.textMuted }]}>
+              {liveRun.id}
+            </Text>
+          </View>
+
+          {liveRun.status === 'waiting_approval' && onApproveLiveRun ? (
+            <View
+              testID="builder-live-approval-banner"
+              style={{
+                padding: spacing.sm + 2,
+                borderRadius: radius.md,
+                borderWidth: 1,
+                borderColor: colors.warningBorder,
+                backgroundColor: colors.surface,
+                gap: spacing.sm,
+              }}
+            >
+              <View style={{ flexDirection: 'row', alignItems: 'center', gap: 6 }}>
+                <Icon name="shield" size={14} color={colors.warning} />
+                <Text style={[typography.caption, { color: colors.text, fontWeight: '700', flex: 1 }]}>
+                  Approval Gate Paused — Approve to continue execution
+                </Text>
+              </View>
+              <BridgeTextInput
+                value={liveApprovalNote}
+                onChangeText={setLiveApprovalNote}
+                placeholder="Optional approval note…"
+                placeholderTextColor={colors.textMuted}
+                editable={!approvingLive}
+                style={{
+                  minHeight: 36,
+                  paddingHorizontal: spacing.sm + 2,
+                  paddingVertical: 6,
+                  borderRadius: radius.sm,
+                  borderWidth: 1,
+                  borderColor: colors.border,
+                  backgroundColor: colors.canvas,
+                  color: colors.text,
+                  fontSize: 12.5,
+                }}
+              />
+              <View style={{ flexDirection: 'row', flexWrap: 'wrap', gap: spacing.xs + 2 }}>
+                <Pressable
+                  testID="builder-live-approve-btn"
+                  accessibilityRole="button"
+                  disabled={approvingLive}
+                  onPress={() => void handleLiveApproval(true)}
+                  style={({ pressed }) => ({
+                    flexDirection: 'row',
+                    alignItems: 'center',
+                    gap: 5,
+                    minHeight: 34,
+                    paddingHorizontal: spacing.md,
+                    borderRadius: radius.sm,
+                    backgroundColor: colors.success,
+                    opacity: approvingLive ? 0.55 : pressed ? 0.85 : 1,
+                  })}
+                >
+                  {approvingLive ? (
+                    <BridgeLoader size="xs" color={colors.onAccent} />
+                  ) : (
+                    <Icon name="check" size={13} color={colors.onAccent} />
+                  )}
+                  <Text style={[typography.caption, { color: colors.onAccent, fontWeight: '700' }]}>
+                    Approve &amp; Resume
+                  </Text>
+                </Pressable>
+                <Pressable
+                  testID="builder-live-reject-btn"
+                  accessibilityRole="button"
+                  disabled={approvingLive}
+                  onPress={() => void handleLiveApproval(false)}
+                  style={({ pressed }) => ({
+                    flexDirection: 'row',
+                    alignItems: 'center',
+                    gap: 5,
+                    minHeight: 34,
+                    paddingHorizontal: spacing.md,
+                    borderRadius: radius.sm,
+                    borderWidth: 1,
+                    borderColor: colors.dangerBorder,
+                    backgroundColor: colors.dangerSoft,
+                    opacity: approvingLive ? 0.55 : pressed ? 0.85 : 1,
+                  })}
+                >
+                  <Icon name="close" size={13} color={colors.danger} />
+                  <Text style={[typography.caption, { color: colors.danger, fontWeight: '700' }]}>
+                    Reject
+                  </Text>
+                </Pressable>
+              </View>
+            </View>
+          ) : null}
+        </View>
+      ) : null}
+
       {/* Main Split Workspace (Desktop) or Full-Width Canvas (Mobile) */}
       <View style={{ flex: 1, flexDirection: isDesktop ? 'row' : 'column' }}>
         <GestureDetector gesture={canvasScrollGesture}>
@@ -2712,6 +3273,9 @@ export function FlowBuilderView({
                 issuesByStep={issuesByStep}
                 selectedStepId={selectedStepId}
                 diffStepIds={diffStepIds}
+                stepStates={liveStepStates}
+                liveEventsByStep={liveEventsByStep}
+                isLiveRunActive={isLiveRunActive}
                 isReadOnly={effectiveReadOnly}
                 parentScrollGesture={canvasScrollGesture}
                 onNativeDragActiveChange={setNativeDragActive}
@@ -2727,6 +3291,8 @@ export function FlowBuilderView({
                 issuesByStep={issuesByStep}
                 selectedStepId={selectedStepId}
                 diffStepIds={diffStepIds}
+                stepStates={liveStepStates}
+                isLiveRunActive={isLiveRunActive}
                 compact={!isDesktop}
                 onSelectStep={handleSelectStep}
               />
@@ -3306,6 +3872,7 @@ export function FlowBuilderView({
             style={{
               width: '100%',
               maxWidth: 360,
+              maxHeight: '84%',
               backgroundColor: colors.surface,
               borderRadius: radius.lg,
               borderCurve: 'continuous',
@@ -3351,7 +3918,11 @@ export function FlowBuilderView({
               </Pressable>
             </View>
 
-            {/* Copilot */}
+            <ScrollView
+              showsVerticalScrollIndicator={false}
+              contentContainerStyle={{ gap: 4 }}
+            >
+              {/* Copilot */}
             <Pressable
               testID="builder-menu-copilot"
               accessibilityRole="button"
@@ -3549,6 +4120,153 @@ export function FlowBuilderView({
               </Pressable>
             ) : null}
 
+            {/* Test Fixtures */}
+            {onOpenFixtures ? (
+              <Pressable
+                testID="builder-menu-fixtures"
+                accessibilityRole="button"
+                onPress={() => {
+                  selectionHaptic();
+                  runAfterMoreMenuClose(onOpenFixtures);
+                }}
+                style={({ pressed }) => ({
+                  flexDirection: 'row',
+                  alignItems: 'center',
+                  gap: spacing.sm + 2,
+                  minHeight: MIN_TOUCH_TARGET,
+                  paddingHorizontal: spacing.sm + 2,
+                  paddingVertical: spacing.xs + 2,
+                  borderRadius: radius.md,
+                  backgroundColor: pressed ? colors.surfaceRaised : 'transparent',
+                })}
+              >
+                <View
+                  style={{
+                    width: 32,
+                    height: 32,
+                    borderRadius: radius.sm,
+                    borderWidth: 1,
+                    borderColor: colors.accentBorder,
+                    backgroundColor: colors.accentSoft,
+                    alignItems: 'center',
+                    justifyContent: 'center',
+                  }}
+                >
+                  <Icon name="pin" size={15} color={colors.accent} />
+                </View>
+                <View style={{ flex: 1, minWidth: 0 }}>
+                  <Text style={[typography.subhead, { color: colors.text, fontWeight: '600', fontSize: 14 }]}>
+                    Test Fixtures
+                  </Text>
+                  <Text numberOfLines={1} style={[typography.caption, { color: colors.textMuted }]}>
+                    {fixturesCount > 0
+                      ? `${fixturesCount} pinned real-event fixture${fixturesCount === 1 ? '' : 's'}`
+                      : 'Run & manage pinned test fixtures'}
+                  </Text>
+                </View>
+                {fixturesCount > 0 ? (
+                  <Badge label={String(fixturesCount)} tone="accent" mono />
+                ) : (
+                  <Icon name="chevron-right" size={14} color={colors.textMuted} />
+                )}
+              </Pressable>
+            ) : null}
+
+            {/* Export Pack */}
+            {onExportPack ? (
+              <Pressable
+                testID="builder-menu-export-pack"
+                accessibilityRole="button"
+                onPress={() => {
+                  selectionHaptic();
+                  runAfterMoreMenuClose(onExportPack);
+                }}
+                style={({ pressed }) => ({
+                  flexDirection: 'row',
+                  alignItems: 'center',
+                  gap: spacing.sm + 2,
+                  minHeight: MIN_TOUCH_TARGET,
+                  paddingHorizontal: spacing.sm + 2,
+                  paddingVertical: spacing.xs + 2,
+                  borderRadius: radius.md,
+                  backgroundColor: pressed ? colors.surfaceRaised : 'transparent',
+                })}
+              >
+                <View
+                  style={{
+                    width: 32,
+                    height: 32,
+                    borderRadius: radius.sm,
+                    borderWidth: 1,
+                    borderColor: colors.border,
+                    backgroundColor: colors.surfaceMuted,
+                    alignItems: 'center',
+                    justifyContent: 'center',
+                  }}
+                >
+                  <Icon name="share" size={15} color={colors.textSecondary} />
+                </View>
+                <View style={{ flex: 1, minWidth: 0 }}>
+                  <Text style={[typography.subhead, { color: colors.text, fontWeight: '600', fontSize: 14 }]}>
+                    Export Pack
+                  </Text>
+                  <Text numberOfLines={1} style={[typography.caption, { color: colors.textMuted }]}>
+                    Share .bridge/flows/ bundle + custom blocks
+                  </Text>
+                </View>
+                <Icon name="chevron-right" size={14} color={colors.textMuted} />
+              </Pressable>
+            ) : null}
+
+            {/* Copy Shortcut Link (bridge://flows/<id>/run) */}
+            {spec.id ? (
+              <Pressable
+                testID="builder-menu-copy-shortcut"
+                accessibilityRole="button"
+                onPress={() => {
+                  runAfterMoreMenuClose(handleCopyShortcutLink);
+                }}
+                style={({ pressed }) => ({
+                  flexDirection: 'row',
+                  alignItems: 'center',
+                  gap: spacing.sm + 2,
+                  minHeight: MIN_TOUCH_TARGET,
+                  paddingHorizontal: spacing.sm + 2,
+                  paddingVertical: spacing.xs + 2,
+                  borderRadius: radius.md,
+                  backgroundColor: pressed ? colors.surfaceRaised : 'transparent',
+                })}
+              >
+                <View
+                  style={{
+                    width: 32,
+                    height: 32,
+                    borderRadius: radius.sm,
+                    borderWidth: 1,
+                    borderColor: shortcutCopied ? colors.successBorder : colors.border,
+                    backgroundColor: shortcutCopied ? colors.successSoft : colors.surfaceMuted,
+                    alignItems: 'center',
+                    justifyContent: 'center',
+                  }}
+                >
+                  <Icon
+                    name={shortcutCopied ? 'check' : 'link'}
+                    size={15}
+                    color={shortcutCopied ? colors.success : colors.textSecondary}
+                  />
+                </View>
+                <View style={{ flex: 1, minWidth: 0 }}>
+                  <Text style={[typography.subhead, { color: colors.text, fontWeight: '600', fontSize: 14 }]}>
+                    {shortcutCopied ? 'Shortcut Link Copied' : 'Copy Shortcut Link'}
+                  </Text>
+                  <Text numberOfLines={1} style={[typography.mono, { fontSize: 11, color: colors.textMuted }]}>
+                    bridge://flows/{spec.id}/run
+                  </Text>
+                </View>
+                <Icon name="copy" size={13} color={colors.textMuted} />
+              </Pressable>
+            ) : null}
+
             {/* Destructive: Delete Workflow (User Flows & Drafts only; omitted on Read-Only Built-ins) */}
             {!effectiveReadOnly && (onDeleteFlow || (draft && onDiscardDraft)) ? (
               <>
@@ -3611,6 +4329,7 @@ export function FlowBuilderView({
                 </Pressable>
               </>
             ) : null}
+            </ScrollView>
           </View>
         </View>
       </Modal>

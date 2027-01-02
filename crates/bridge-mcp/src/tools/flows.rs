@@ -8,17 +8,20 @@ use std::collections::BTreeMap;
 
 use bridge_core::{
     AgentRole, BlockCategory, BlockKind, BlockLayer, BridgeError, BridgeResult,
-    CreateFlowDraftInput, CreateThread, DraftActorKind, DraftBlockPromoteTarget, FlowDraft,
-    FlowDraftStatus, FlowListFilter, FlowPatchOp, FlowRegistry, FlowSource, FlowSpec, FlowStepNode,
-    FlowTriggerSpec, MemberRole, MessageSource, PostMessage, SYSTEM_AUTHOR_ID,
+    CreateFlowDraftInput, CreateFlowFixProposalInput, CreateFlowFixtureInput, CreateThread,
+    DraftActorKind, DraftBlockPromoteTarget, FlowDraft, FlowDraftStatus, FlowListFilter, FlowPack,
+    FlowPackImportResult, FlowPatchOp, FlowRegistry, FlowRunState, FlowSource, FlowSpec,
+    FlowStepNode, FlowTriggerSpec, MemberRole, MessageSource, PostMessage, SYSTEM_AUTHOR_ID,
     THREAD_CATEGORY_FLOWS, THREAD_TAG_FLOW_DRAFT, UpsertFlowBlockInput, UpsertFlowInput,
-    parse_block_markdown, parse_flow_yaml, render_flow_yaml, thread_channel, validate_flow_spec,
+    diff_flow_runs, export_flow_pack, format_fix_proposal_marker, parse_block_markdown,
+    parse_flow_yaml, render_block_markdown, render_flow_yaml, thread_channel, validate_flow_pack,
+    validate_flow_spec,
 };
 use serde::Deserialize;
 use serde_json::{Value, json};
 use uuid::Uuid;
 
-use crate::hooks::{FlowDraftDryRunHookOptions, FlowRunHookOptions};
+use crate::hooks::{CrystallizeBlockHookOptions, FlowDraftDryRunHookOptions, FlowRunHookOptions};
 use crate::state::{McpCaller, McpState};
 use crate::tools::config_authority::{
     infer_project, project_required, require_existing_project, require_owner_config_authority,
@@ -1242,4 +1245,491 @@ pub(crate) async fn handle_flow_draft_discard(
         "discarded": true,
         "draft": draft,
     }))
+}
+
+// ---------------------------------------------------------------------------
+// 17. bridge_flow_fix_propose
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct FlowFixProposeArgs {
+    run_id: String,
+    title: String,
+    #[serde(default)]
+    diagnosis: String,
+    ops: Vec<Value>,
+    #[serde(default)]
+    failed_step_id: Option<String>,
+    #[serde(default)]
+    thread_id: Option<String>,
+    #[serde(default = "default_true")]
+    post_to_thread: bool,
+}
+
+pub(crate) async fn handle_flow_fix_propose(
+    state: &McpState,
+    caller: &McpCaller,
+    raw: Value,
+) -> BridgeResult<Value> {
+    let args: FlowFixProposeArgs = parse_args(raw)?;
+    let run_id = require_non_empty("run_id", &args.run_id)?;
+    let title = require_non_empty("title", &args.title)?;
+    let detail = state
+        .store
+        .get_flow_run_with_events(&run_id)
+        .await?
+        .ok_or_else(|| BridgeError::NotFound(format!("flow run '{run_id}'")))?;
+    require_owner_config_authority(state, caller, Some(&detail.run.project_slug)).await?;
+
+    let flow = state
+        .store
+        .get_flow(&detail.run.project_slug, &detail.run.flow_id)
+        .await?
+        .ok_or_else(|| {
+            BridgeError::NotFound(format!(
+                "flow '{}' in project '{}'",
+                detail.run.flow_id, detail.run.project_slug
+            ))
+        })?;
+    let ops = normalize_flow_patch_ops(&args.ops, &flow.spec)?;
+    if ops.is_empty() {
+        return Err(BridgeError::InvalidInput(
+            "ops must contain at least one FlowPatchOp".to_string(),
+        ));
+    }
+
+    let thread_id = args
+        .thread_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToString::to_string)
+        .or_else(|| detail.run.debug_thread_id.clone());
+    let failed_step_id = args
+        .failed_step_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToString::to_string)
+        .or_else(|| detail.run.failed_step_id.clone());
+
+    let proposal = state
+        .store
+        .create_flow_fix_proposal(CreateFlowFixProposalInput {
+            id: None,
+            project_slug: detail.run.project_slug.clone(),
+            flow_id: detail.run.flow_id.clone(),
+            run_id: detail.run.id.clone(),
+            thread_id: thread_id.clone(),
+            failed_step_id,
+            title,
+            diagnosis: args.diagnosis.trim().to_string(),
+            ops,
+            created_by: require_non_empty("created_by", &caller.agent_id)?,
+        })
+        .await?;
+
+    let mut message_seq = None;
+    if args.post_to_thread
+        && let Some(ref tid) = thread_id
+    {
+        let marker = format_fix_proposal_marker(&proposal);
+        let body = if proposal.diagnosis.is_empty() {
+            format!("Proposed Flow fix: **{}**\n\n{marker}", proposal.title)
+        } else {
+            format!(
+                "Proposed Flow fix: **{}**\n\n{}\n\n{marker}",
+                proposal.title, proposal.diagnosis
+            )
+        };
+        let msg = state
+            .store
+            .post_message(PostMessage {
+                project_slug: detail.run.project_slug.clone(),
+                channel: thread_channel(tid),
+                author_id: caller.agent_id.clone(),
+                author_display: None,
+                author_role: Some(caller.role),
+                body,
+                mentions: Vec::new(),
+                source: MessageSource::Mcp,
+                external_ref: Some(format!("flow-proposal:{}", proposal.id)),
+            })
+            .await?;
+        message_seq = Some(msg.seq);
+    }
+
+    Ok(json!({
+        "proposal": proposal,
+        "message_seq": message_seq,
+    }))
+}
+
+// ---------------------------------------------------------------------------
+// 18. bridge_flow_block_crystallize
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct FlowBlockCrystallizeArgs {
+    #[serde(default, alias = "project_slug")]
+    project: Option<String>,
+    block_id: String,
+    #[serde(default)]
+    handler: Option<String>,
+    #[serde(default)]
+    markdown: Option<String>,
+    #[serde(default)]
+    dry_run_only: bool,
+    #[serde(default)]
+    force: bool,
+}
+
+pub(crate) async fn handle_flow_block_crystallize(
+    state: &McpState,
+    caller: &McpCaller,
+    raw: Value,
+) -> BridgeResult<Value> {
+    let args: FlowBlockCrystallizeArgs = parse_args(raw)?;
+    let slug = infer_project(state, caller, args.project.as_deref())
+        .await?
+        .ok_or_else(project_required)?;
+    require_owner_config_authority(state, caller, Some(&slug)).await?;
+    require_existing_project(state, &slug).await?;
+    let block_id = require_non_empty("block_id", &args.block_id)?;
+    let result = state
+        .flow_hooks()
+        .crystallize_block(
+            &slug,
+            &block_id,
+            &caller.agent_id,
+            CrystallizeBlockHookOptions {
+                handler: args.handler,
+                markdown: args.markdown,
+                dry_run_only: args.dry_run_only,
+                force: args.force,
+            },
+        )
+        .await?;
+    serde_json::to_value(result).map_err(|err| BridgeError::Storage(err.to_string()))
+}
+
+// ---------------------------------------------------------------------------
+// 19. bridge_flow_fixture_pin
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct FlowFixturePinArgs {
+    #[serde(default, alias = "project_slug")]
+    project: Option<String>,
+    flow_id: String,
+    name: String,
+    #[serde(default)]
+    description: String,
+    #[serde(default)]
+    source_run_id: Option<String>,
+    #[serde(default)]
+    trigger_payload: Option<Value>,
+    #[serde(default)]
+    expected_status: Option<String>,
+}
+
+pub(crate) async fn handle_flow_fixture_pin(
+    state: &McpState,
+    caller: &McpCaller,
+    raw: Value,
+) -> BridgeResult<Value> {
+    let args: FlowFixturePinArgs = parse_args(raw)?;
+    let slug = infer_project(state, caller, args.project.as_deref())
+        .await?
+        .ok_or_else(project_required)?;
+    require_owner_config_authority(state, caller, Some(&slug)).await?;
+    require_existing_project(state, &slug).await?;
+    let flow_id = require_non_empty("flow_id", &args.flow_id)?;
+    let name = require_non_empty("name", &args.name)?;
+    let flow = state
+        .store
+        .get_flow(&slug, &flow_id)
+        .await?
+        .ok_or_else(|| BridgeError::NotFound(format!("flow '{flow_id}' in project '{slug}'")))?;
+
+    let mut trigger_payload = args.trigger_payload.unwrap_or_else(|| json!({}));
+    let mut expected_status = args
+        .expected_status
+        .as_deref()
+        .map(str::parse::<FlowRunState>)
+        .transpose()?
+        .unwrap_or(FlowRunState::Succeeded);
+    let source_run_id = args
+        .source_run_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToString::to_string);
+
+    if let Some(ref rid) = source_run_id {
+        let run_detail = state
+            .store
+            .get_flow_run_with_events(rid)
+            .await?
+            .ok_or_else(|| BridgeError::NotFound(format!("flow run '{rid}'")))?;
+        if run_detail.run.project_slug != slug {
+            return Err(BridgeError::Forbidden);
+        }
+        let mut payload = run_detail.run.trigger_payload;
+        if let Value::Object(ref mut map) = payload {
+            map.remove("_meta");
+        }
+        trigger_payload = payload;
+        if args.expected_status.is_none() {
+            expected_status = if run_detail.run.status == FlowRunState::Simulated {
+                FlowRunState::Succeeded
+            } else {
+                run_detail.run.status
+            };
+        }
+    }
+
+    let fixture = state
+        .store
+        .create_flow_fixture(CreateFlowFixtureInput {
+            id: None,
+            project_slug: slug,
+            flow_id: flow.id,
+            name,
+            description: args.description.trim().to_string(),
+            source_run_id,
+            trigger_id: flow.spec.trigger.use_block,
+            trigger_payload,
+            expected_status,
+            created_by: require_non_empty("created_by", &caller.agent_id)?,
+        })
+        .await?;
+    Ok(json!({ "fixture": fixture }))
+}
+
+// ---------------------------------------------------------------------------
+// 20. bridge_flow_fixtures_run
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct FlowFixturesRunArgs {
+    #[serde(default, alias = "project_slug")]
+    project: Option<String>,
+    #[serde(default)]
+    flow_id: Option<String>,
+    #[serde(default)]
+    draft_id: Option<String>,
+}
+
+pub(crate) async fn handle_flow_fixtures_run(
+    state: &McpState,
+    caller: &McpCaller,
+    raw: Value,
+) -> BridgeResult<Value> {
+    let args: FlowFixturesRunArgs = parse_args(raw)?;
+    let draft_id = args
+        .draft_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToString::to_string);
+
+    let (slug, flow_id) = if let Some(ref did) = draft_id {
+        let draft = state
+            .store
+            .get_flow_draft(did)
+            .await?
+            .ok_or_else(|| BridgeError::NotFound(format!("flow draft '{did}'")))?;
+        let fid = draft
+            .flow_id
+            .clone()
+            .unwrap_or_else(|| draft.spec.id.clone());
+        (draft.project_slug, fid)
+    } else {
+        let slug = infer_project(state, caller, args.project.as_deref())
+            .await?
+            .ok_or_else(project_required)?;
+        let fid = require_non_empty("flow_id", args.flow_id.as_deref().unwrap_or_default())?;
+        (slug, fid)
+    };
+
+    require_owner_config_authority(state, caller, Some(&slug)).await?;
+    let suite = state
+        .flow_hooks()
+        .run_flow_fixtures(&slug, &flow_id, draft_id.as_deref(), &caller.agent_id)
+        .await?;
+    serde_json::to_value(suite).map_err(|err| BridgeError::Storage(err.to_string()))
+}
+
+// ---------------------------------------------------------------------------
+// 21. bridge_flow_run_diff
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct FlowRunDiffArgs {
+    base_run_id: String,
+    target_run_id: String,
+}
+
+pub(crate) async fn handle_flow_run_diff(
+    state: &McpState,
+    caller: &McpCaller,
+    raw: Value,
+) -> BridgeResult<Value> {
+    let args: FlowRunDiffArgs = parse_args(raw)?;
+    let base_id = require_non_empty("base_run_id", &args.base_run_id)?;
+    let target_id = require_non_empty("target_run_id", &args.target_run_id)?;
+    let base = state
+        .store
+        .get_flow_run_with_events(&base_id)
+        .await?
+        .ok_or_else(|| BridgeError::NotFound(format!("flow run '{base_id}'")))?;
+    let target = state
+        .store
+        .get_flow_run_with_events(&target_id)
+        .await?
+        .ok_or_else(|| BridgeError::NotFound(format!("flow run '{target_id}'")))?;
+    require_owner_config_authority(state, caller, Some(&base.run.project_slug)).await?;
+    require_owner_config_authority(state, caller, Some(&target.run.project_slug)).await?;
+    let diff = diff_flow_runs(&base, &target);
+    Ok(json!({ "diff": diff }))
+}
+
+// ---------------------------------------------------------------------------
+// 22. bridge_flow_pack_export
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct FlowPackExportArgs {
+    #[serde(default, alias = "project_slug")]
+    project: Option<String>,
+    #[serde(default, alias = "id")]
+    flow_id: Option<String>,
+}
+
+pub(crate) async fn handle_flow_pack_export(
+    state: &McpState,
+    caller: &McpCaller,
+    raw: Value,
+) -> BridgeResult<Value> {
+    let args: FlowPackExportArgs = parse_args(raw)?;
+    let slug = infer_project(state, caller, args.project.as_deref())
+        .await?
+        .ok_or_else(project_required)?;
+    require_readable_project(state, caller, &slug).await?;
+    let flow_id = require_non_empty("flow_id", args.flow_id.as_deref().unwrap_or_default())?;
+    let flow = state
+        .store
+        .get_flow(&slug, &flow_id)
+        .await?
+        .ok_or_else(|| BridgeError::NotFound(format!("flow '{flow_id}' in project '{slug}'")))?;
+    let reg = load_registry_for_project(state, &slug, None).await?;
+    let pack = export_flow_pack(&flow.spec, Some(&flow.spec_yaml), &reg)?;
+    Ok(json!({ "pack": pack }))
+}
+
+// ---------------------------------------------------------------------------
+// 23. bridge_flow_pack_import
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct FlowPackImportArgs {
+    #[serde(default, alias = "project_slug")]
+    project: Option<String>,
+    pack: FlowPack,
+    #[serde(default)]
+    new_flow_id: Option<String>,
+    #[serde(default)]
+    new_flow_name: Option<String>,
+    #[serde(default)]
+    enable: Option<bool>,
+}
+
+pub(crate) async fn handle_flow_pack_import(
+    state: &McpState,
+    caller: &McpCaller,
+    raw: Value,
+) -> BridgeResult<Value> {
+    let args: FlowPackImportArgs = parse_args(raw)?;
+    let slug = infer_project(state, caller, args.project.as_deref())
+        .await?
+        .ok_or_else(project_required)?;
+    require_owner_config_authority(state, caller, Some(&slug)).await?;
+    require_existing_project(state, &slug).await?;
+
+    let reg = load_registry_for_project(state, &slug, None).await?;
+    let validated = validate_flow_pack(&args.pack, &reg)?;
+    let mut imported_blocks = Vec::with_capacity(validated.blocks.len());
+    for mut block in validated.blocks {
+        block.source = BlockLayer::ProjectDb;
+        let markdown = if block.markdown.trim().is_empty() {
+            render_block_markdown(&block)?
+        } else {
+            block.markdown.clone()
+        };
+        let saved = state
+            .store
+            .upsert_flow_block(UpsertFlowBlockInput {
+                project_slug: slug.clone(),
+                markdown,
+                definition: block,
+                source: Some(BlockLayer::ProjectDb),
+            })
+            .await?;
+        imported_blocks.push(saved.definition);
+    }
+
+    let mut spec = validated.spec;
+    if let Some(id) = args
+        .new_flow_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        spec.id = id.to_string();
+    }
+    if let Some(name) = args
+        .new_flow_name
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        spec.name = name.to_string();
+    }
+    if let Some(enabled) = args.enable {
+        spec.enabled = enabled;
+    }
+    spec.project_slug = Some(slug.clone());
+    spec.source = FlowSource::User;
+    let spec_yaml = render_flow_yaml(&spec)?;
+    let flow = state
+        .store
+        .upsert_flow(UpsertFlowInput {
+            id: Some(spec.id.clone()),
+            project_slug: slug,
+            name: Some(spec.name.clone()),
+            description: Some(spec.description.clone()),
+            spec_yaml: Some(spec_yaml),
+            spec,
+            source: FlowSource::User,
+            builtin_id: None,
+            enabled: args.enable,
+            created_by: require_non_empty("created_by", &caller.agent_id)?,
+        })
+        .await?;
+
+    let result = FlowPackImportResult {
+        flow,
+        imported_blocks,
+        skipped_blocks: Vec::new(),
+        warnings: validated.warnings,
+    };
+    serde_json::to_value(result).map_err(|err| BridgeError::Storage(err.to_string()))
 }

@@ -465,6 +465,34 @@ function renderPaths(name: IconName, filled: boolean): React.ReactNode {
           <path d="M12 3.5a8.5 8.5 0 0 0 0 17V3.5Z" fill="currentColor" stroke="none" />
         </>
       );
+    case 'share':
+      return (
+        <>
+          <path d="M12 3.5v11M8 7.5L12 3.5l4 4" />
+          <path d="M5 13.5v5a2 2 0 0 0 2 2h10a2 2 0 0 0 2-2v-5" />
+        </>
+      );
+    case 'download':
+      return (
+        <>
+          <path d="M12 4v11M7.5 11.5L12 16l4.5-4.5" />
+          <path d="M5 19.5h14" />
+        </>
+      );
+    case 'upload':
+      return (
+        <>
+          <path d="M12 16V5M7.5 9.5L12 5l4.5 4.5" />
+          <path d="M5 19.5h14" />
+        </>
+      );
+    case 'diff':
+      return (
+        <>
+          <path d="M4 8h16M16 4l4 4-4 4" />
+          <path d="M20 16H4M8 20l-4-4 4-4" />
+        </>
+      );
     default: {
       const _exhaustive: never = name;
       return _exhaustive;

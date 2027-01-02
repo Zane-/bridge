@@ -19,7 +19,7 @@ import { ApiError, type BridgeApiClient, createBridgeApi } from '@/lib/api';
 import { createFlowsApi, type FlowsApiClient } from '@/lib/flows-api';
 import { countNeedsYouFlows } from '@/lib/flows-helpers';
 import type { FlowRunSummary } from '@/types/flows';
-import type { BridgeLinkTarget } from '@/lib/bridge-links';
+import { buildFlowsTabHref, type BridgeLinkTarget } from '@/lib/bridge-links';
 import { isHiddenSendToMessage } from '@/lib/format';
 import {
   clearStoredCredentials,
@@ -179,6 +179,11 @@ interface BridgeStoreValue {
   bumpFlowsRevision: () => void;
   flowRuns: FlowRunSummary[];
   flowsNeedsYouCount: number;
+  lastFlowLiveEvent: {
+    type: string;
+    data: Record<string, unknown>;
+    seq: number;
+  } | null;
   refreshFlowRuns: (projectOverride?: string) => Promise<void>;
   latestSeq: number;
   bridges: BridgesStatusResponse;
@@ -954,6 +959,11 @@ export function BridgeStoreProvider({ children }: { children: React.ReactNode })
     setFlowsRevision((prev) => prev + 1);
   }, []);
   const [flowRuns, setFlowRuns] = useState<FlowRunSummary[]>([]);
+  const [lastFlowLiveEvent, setLastFlowLiveEvent] = useState<{
+    type: string;
+    data: Record<string, unknown>;
+    seq: number;
+  } | null>(null);
   const [latestSeq, setLatestSeq] = useState<number>(0);
   const [bridges, setBridges] = useState<BridgesStatusResponse>(EMPTY_BRIDGES);
 
@@ -1762,12 +1772,22 @@ export function BridgeStoreProvider({ children }: { children: React.ReactNode })
         case 'flow_deleted':
         case 'flow_block_updated':
         case 'flow_draft_updated':
+        case 'flow_proposal_updated':
+        case 'flow_fixture_updated': {
+          setFlowsRevision((prev) => prev + 1);
+          break;
+        }
         case 'flow_run_updated':
         case 'flow_step_event':
         case 'flow_step_event_recorded':
         case 'flow_step_trace_appended':
         case 'flow_step_updated': {
           setFlowsRevision((prev) => prev + 1);
+          setLastFlowLiveEvent((prev) => ({
+            type: event.type,
+            data: (event.data ?? {}) as Record<string, unknown>,
+            seq: (prev?.seq ?? 0) + 1,
+          }));
           break;
         }
         case 'user_profile_updated': {
@@ -3730,6 +3750,7 @@ export function BridgeStoreProvider({ children }: { children: React.ReactNode })
       bumpFlowsRevision,
       flowRuns,
       flowsNeedsYouCount,
+      lastFlowLiveEvent,
       refreshFlowRuns,
       latestSeq,
       bridges,
@@ -3889,6 +3910,7 @@ export function BridgeStoreProvider({ children }: { children: React.ReactNode })
       bumpFlowsRevision,
       flowRuns,
       flowsNeedsYouCount,
+      lastFlowLiveEvent,
       refreshFlowRuns,
       latestSeq,
       bridges,
@@ -4073,6 +4095,11 @@ export function BridgeStoreProvider({ children }: { children: React.ReactNode })
           return {
             kind: 'route',
             href: target.tab === 'now' ? '/' : `/${target.tab}`,
+          };
+        case 'flow':
+          return {
+            kind: 'route',
+            href: buildFlowsTabHref(target),
           };
       }
     },

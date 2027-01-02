@@ -35,6 +35,7 @@ import {
   normalizeGoalAutonomy,
   resolveGoalActiveWork,
   resolveGoalRunTargetLabel,
+  resolveGoalTurnBurn,
 } from '@/lib/goals';
 import { useBridgeStore } from '@/state/bridge-store';
 import { DESKTOP_BREAKPOINT, radius, spacing, typography, useAppTheme } from '@/theme';
@@ -760,6 +761,13 @@ export function GoalsView({
                 });
                 const showActivityStrip =
                   hasLiveRuns || activeSummary !== null || goal.status === 'active';
+                const turnBurn = resolveGoalTurnBurn(goal);
+                const cardBudgetBarColor =
+                  turnBurn.budgetRatioPct >= 100
+                    ? colors.danger
+                    : turnBurn.budgetRatioPct >= 80
+                      ? colors.warning
+                      : colors.accent;
 
                 return (
                   <View
@@ -921,6 +929,98 @@ export function GoalsView({
                           }}
                         />
                       </View>
+
+                      {/* Compact Live Turn Burn + Per-Agent Breakdown */}
+                      {turnBurn.turnsUsedToday > 0 ? (
+                        <View
+                          style={{
+                            flexDirection: 'row',
+                            alignItems: 'center',
+                            justifyContent: 'space-between',
+                            flexWrap: 'wrap',
+                            gap: spacing.xs,
+                            paddingTop: 2,
+                          }}
+                        >
+                          <View style={{ flexDirection: 'row', alignItems: 'center', gap: 6 }}>
+                            <Text
+                              style={[
+                                typography.caption,
+                                typography.tabular,
+                                { color: colors.textSecondary, fontWeight: '600', fontSize: 11.5 },
+                              ]}
+                            >
+                              {`${turnBurn.turnsUsedToday}/${goal.daily_turn_budget} turns`}
+                            </Text>
+                            <View
+                              style={{
+                                width: 52,
+                                height: 5,
+                                borderRadius: radius.full,
+                                backgroundColor: colors.neutralSoft,
+                                overflow: 'hidden',
+                              }}
+                            >
+                              <View
+                                style={{
+                                  height: '100%',
+                                  width: `${turnBurn.budgetRatioPct}%`,
+                                  borderRadius: radius.full,
+                                  backgroundColor: cardBudgetBarColor,
+                                }}
+                              />
+                            </View>
+                          </View>
+
+                          {turnBurn.byAgent.length > 0 ? (
+                            <View
+                              style={{
+                                flexDirection: 'row',
+                                alignItems: 'center',
+                                flexWrap: 'wrap',
+                                gap: 4,
+                                flexShrink: 1,
+                                minWidth: 0,
+                              }}
+                            >
+                              {turnBurn.byAgent.slice(0, 3).map((entry) => {
+                                const label =
+                                  agentLabelById.get(entry.agent_id.toLowerCase()) ||
+                                  entry.agent_id;
+                                return (
+                                  <View
+                                    key={entry.agent_id}
+                                    style={{
+                                      paddingHorizontal: 6,
+                                      paddingVertical: 1.5,
+                                      borderRadius: radius.full,
+                                      backgroundColor: colors.surfaceMuted,
+                                      borderWidth: 1,
+                                      borderColor: colors.borderSubtle,
+                                    }}
+                                  >
+                                    <Text
+                                      numberOfLines={1}
+                                      style={[
+                                        typography.caption,
+                                        typography.tabular,
+                                        { color: colors.textSecondary, fontSize: 11, fontWeight: '600' },
+                                      ]}
+                                    >
+                                      {`${label} ${entry.turns}`}
+                                    </Text>
+                                  </View>
+                                );
+                              })}
+                              {turnBurn.byAgent.length > 3 ? (
+                                <Text style={[typography.caption, { color: colors.textMuted, fontSize: 11 }]}>
+                                  {`+${turnBurn.byAgent.length - 3}`}
+                                </Text>
+                              ) : null}
+                            </View>
+                          ) : null}
+                        </View>
+                      ) : null}
                     </Pressable>
 
                     {/* Active Work & Live Agent Runs Strip */}

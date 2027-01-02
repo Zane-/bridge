@@ -11,15 +11,19 @@ use bridge_core::{
     AddGoalLink, AdvanceGoalMeeting, AgentRole, BridgeError, BridgeStore, ChatSearchQuery,
     CreateAttachment, CreateGoal, CreateGoalCheckin, CreateGoalMeeting, CreateItem,
     CreateMilestone, CreateThread, CreateVerificationRun, DecideApproval, FinalizeGoalCheckin,
-    ForumThread, GOAL_STEP_SIGNOFF_APPROVE_OPTION, GOAL_STEP_SIGNOFF_ITERATE_OPTION,
-    GoalAutonomyLevel, GoalCheckinCadence, GoalCheckinTrigger, GoalChecklistItem, GoalCrewMember,
-    GoalCrewRole, GoalDirection, GoalEvidenceSource, GoalExperimentStatus, GoalFilter, GoalKind,
-    GoalLinkKind, GoalMeetingPostMode, GoalMeetingRecap, GoalMeetingScheduleKind,
-    GoalMeetingStatus, GoalMeetingTriggerKind, GoalStatus, GoalStepSubmissionStatus,
-    GoalStopReason, HubEvent, ItemKind, ItemStatus, MessageSource, PostMessage, Priority,
-    RecordGoalEvidence, SearchScope, SubmitGoalStep, THREAD_CATEGORY_GOALS, THREAD_TAG_GOAL_DRAFT,
-    UpdateGoal, UpdateGoalAutonomy, UpdateItem, UpdateVerificationRun, UpsertGoalExperiment,
-    UpsertGoalMeetingConfig, UpsertProject, VerificationState, thread_channel,
+    ForumThread, GOAL_AUTO_RESUME_EXTERNAL_REF_PREFIX, GOAL_MEETING_COMMIT_EXTERNAL_REF_PREFIX,
+    GOAL_MEETING_DISCUSS_EXTERNAL_REF_PREFIX, GOAL_MEETING_NOTE_EXTERNAL_REF_PREFIX,
+    GOAL_MEETING_RECAP_EXTERNAL_REF_PREFIX, GOAL_PLAN_EXTERNAL_REF_PREFIX,
+    GOAL_STEP_FEEDBACK_EXTERNAL_REF_PREFIX, GOAL_STEP_SIGNOFF_APPROVE_OPTION,
+    GOAL_STEP_SIGNOFF_ITERATE_OPTION, GoalAutonomyLevel, GoalCheckinCadence, GoalCheckinTrigger,
+    GoalChecklistItem, GoalCrewMember, GoalCrewRole, GoalDirection, GoalEvidenceSource,
+    GoalExperimentStatus, GoalFilter, GoalKind, GoalLinkKind, GoalMeetingPostMode,
+    GoalMeetingRecap, GoalMeetingScheduleKind, GoalMeetingStatus, GoalMeetingTriggerKind,
+    GoalStatus, GoalStepSubmissionStatus, GoalStopReason, HubEvent, ItemKind, ItemStatus,
+    MessageSource, PostMessage, Priority, RecordGoalEvidence, SYSTEM_AUTHOR_ID, SearchScope,
+    SubmitGoalStep, THREAD_CATEGORY_GOALS, THREAD_TAG_GOAL_DRAFT, UpdateGoal, UpdateGoalAutonomy,
+    UpdateItem, UpdateVerificationRun, UpsertGoalExperiment, UpsertGoalMeetingConfig,
+    UpsertProject, VerificationState, thread_channel,
 };
 use bridge_store::SqliteStore;
 
@@ -2388,4 +2392,65 @@ async fn goal_experiments_and_daily_budget_auto_resume_and_activity_flat_streak(
             .unwrap()
             .is_empty()
     );
+}
+
+#[tokio::test]
+async fn non_hub_callers_cannot_spoof_reserved_goal_external_ref_prefixes() {
+    let store = setup_store().await;
+    let reserved_prefixes = [
+        GOAL_PLAN_EXTERNAL_REF_PREFIX,
+        GOAL_MEETING_DISCUSS_EXTERNAL_REF_PREFIX,
+        GOAL_MEETING_COMMIT_EXTERNAL_REF_PREFIX,
+        GOAL_MEETING_RECAP_EXTERNAL_REF_PREFIX,
+        GOAL_MEETING_NOTE_EXTERNAL_REF_PREFIX,
+        GOAL_AUTO_RESUME_EXTERNAL_REF_PREFIX,
+        GOAL_STEP_FEEDBACK_EXTERNAL_REF_PREFIX,
+    ];
+
+    for (idx, prefix) in reserved_prefixes.iter().enumerate() {
+        let ext_ref = format!("{prefix}test-{idx}");
+
+        // MCP / Web callers and spoofed System authors must be rejected.
+        for (source, author_id) in [
+            (MessageSource::Mcp, "agent-a"),
+            (MessageSource::Web, "operator"),
+            (MessageSource::System, "agent-a"),
+        ] {
+            let err = store
+                .post_message(PostMessage {
+                    project_slug: "bridge".to_string(),
+                    channel: "general".to_string(),
+                    author_id: author_id.to_string(),
+                    author_display: None,
+                    author_role: Some(AgentRole::Agent),
+                    body: "spoof attempt".to_string(),
+                    mentions: Vec::new(),
+                    source,
+                    external_ref: Some(ext_ref.clone()),
+                })
+                .await
+                .expect_err("non-hub caller must not post reserved goal external_ref");
+            assert!(
+                matches!(err, BridgeError::InvalidInput(_)),
+                "expected InvalidInput for {prefix} ({source:?}/{author_id}), got {err:?}"
+            );
+        }
+
+        // Hub system author succeeds with the same reserved external_ref.
+        let posted = store
+            .post_message(PostMessage {
+                project_slug: "bridge".to_string(),
+                channel: "general".to_string(),
+                author_id: SYSTEM_AUTHOR_ID.to_string(),
+                author_display: Some("Bridge".to_string()),
+                author_role: Some(AgentRole::Agent),
+                body: "legit hub wakeup".to_string(),
+                mentions: Vec::new(),
+                source: MessageSource::System,
+                external_ref: Some(ext_ref.clone()),
+            })
+            .await
+            .expect("hub system author may post reserved goal external_ref");
+        assert_eq!(posted.external_ref.as_deref(), Some(ext_ref.as_str()));
+    }
 }

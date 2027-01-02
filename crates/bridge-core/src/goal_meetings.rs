@@ -16,6 +16,12 @@ pub const GOAL_PLAN_EXTERNAL_REF_PREFIX: &str = "goal-plan:";
 pub const GOAL_MEETING_DISCUSS_EXTERNAL_REF_PREFIX: &str = "goal-meeting-discuss:";
 /// Reserved `external_ref` prefix for the Scribe Commit turn at the end of a meeting (write-enabled).
 pub const GOAL_MEETING_COMMIT_EXTERNAL_REF_PREFIX: &str = "goal-meeting-commit:";
+/// Reserved `external_ref` prefix for hub-posted meeting recap cards on the goal tracking thread.
+pub const GOAL_MEETING_RECAP_EXTERNAL_REF_PREFIX: &str = "goal-meeting-recap:";
+/// Reserved `external_ref` prefix for hub-posted meeting watchdog/cancellation notes.
+pub const GOAL_MEETING_NOTE_EXTERNAL_REF_PREFIX: &str = "goal-meeting-note:";
+/// Reserved `external_ref` prefix for hub-posted UTC daily budget auto-resume notes.
+pub const GOAL_AUTO_RESUME_EXTERNAL_REF_PREFIX: &str = "goal-auto-resume:";
 /// Reserved `external_ref` prefix for human iteration feedback on a checklist step submission.
 pub const GOAL_STEP_FEEDBACK_EXTERNAL_REF_PREFIX: &str = "goal-step-feedback:";
 /// Forum thread tag marking dedicated multi-agent Goal Meeting transcript threads.

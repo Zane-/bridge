@@ -20,8 +20,8 @@ use bridge_core::{
     GOAL_STEP_SIGNOFF_ITERATE_OPTION, GoalAutonomyLevel, GoalCheckinCadence, GoalChecklistItem,
     GoalCrewMember, GoalCrewRole, GoalEvidenceSource, GoalKind, GoalLinkKind, GoalMeetingPostMode,
     GoalMeetingRecap, GoalMeetingScheduleKind, GoalMeetingStatus, GoalStatus, GoalStopReason,
-    ItemKind, ItemStatus, MemoryFilter, MemoryRecallMode, MessageSource, PermissionProfile,
-    PostMessage, Priority, ReadMessagesFilter, RegisterAgent, SessionState,
+    ItemKind, ItemStatus, MemberRole, MemoryFilter, MemoryRecallMode, MessageSource,
+    PermissionProfile, PostMessage, Priority, ReadMessagesFilter, RegisterAgent, SessionState,
     THREAD_TAG_GOAL_MEETING, UpdateGoal, UpdateGoalAutonomy, UpdateItem, UpsertGoalMeetingConfig,
     UpsertProject, now_utc, thread_channel, utc_date_key,
 };
@@ -1705,6 +1705,316 @@ async fn on_merge_meeting_triggers_for_milestone_linked_item() -> Result<()> {
     ensure!(
         triggered,
         "merging a milestone-linked item must trigger OnMerge goal meeting"
+    );
+    Ok(())
+}
+
+/// Verifies Finding #3: a project member updating an existing experiment via
+/// `POST /api/goals/{id}/experiments` with body `{"id": exp_id}` passes member auth (checked
+/// against `Row::GoalExperiment`), while passing an experiment ID from another project returns 403.
+#[tokio::test]
+async fn member_can_update_own_project_experiment_and_cannot_update_other_project_experiment()
+-> Result<()> {
+    let srv = MeetingsTestServer::spawn().await?;
+    srv.setup_project_and_agents("alpha").await?;
+    srv.setup_project_and_agents("beta").await?;
+
+    let member = srv.store.create_member("alice").await?;
+    let member_tok = srv
+        .store
+        .create_member_token(
+            &member.id,
+            CreateToken {
+                name: "alice-tok".into(),
+                agent_id: "alice".into(),
+                role: AgentRole::Agent,
+                model: None,
+            },
+        )
+        .await?
+        .plaintext;
+    srv.store
+        .set_project_membership(&member.id, "alpha", MemberRole::Contributor)
+        .await?;
+
+    let make_goal = |slug: &str, title: &str| CreateGoal {
+        project_slug: slug.into(),
+        title: title.into(),
+        statement: "Track experiments".into(),
+        kind: GoalKind::Checklist,
+        status: Some(GoalStatus::Active),
+        metric_name: None,
+        metric_unit: None,
+        direction: None,
+        verify_suite: None,
+        baseline_value: None,
+        target_value: None,
+        checklist: vec![GoalChecklistItem {
+            id: "step-1".into(),
+            text: "Ship".into(),
+            done: false,
+            proof: None,
+        }],
+        daily_turn_budget: Some(20),
+        checkin_cadence: Some(GoalCheckinCadence::Daily),
+        stop_after_flat_checkins: Some(3),
+        thread_id: None,
+        created_by: "operator".into(),
+    };
+    let goal_alpha = srv
+        .store
+        .create_goal(make_goal("alpha", "Alpha Goal"))
+        .await?;
+    let goal_beta = srv
+        .store
+        .create_goal(make_goal("beta", "Beta Goal"))
+        .await?;
+
+    let beta_exp = srv
+        .store
+        .upsert_goal_experiment(bridge_core::UpsertGoalExperiment {
+            id: None,
+            goal_id: goal_beta.id.clone(),
+            title: "Beta Experiment".into(),
+            hypothesis: "Secret hypothesis".into(),
+            status: bridge_core::GoalExperimentStatus::Proposed,
+            branch: None,
+            item_id: None,
+            pr_number: None,
+            baseline_value: None,
+            result_value: None,
+            attachment_ids: Vec::new(),
+            outcome_notes: None,
+            memory_id: None,
+            proposed_by: "operator".into(),
+        })
+        .await?;
+
+    // Member creates an experiment on alpha.
+    let create_res = srv
+        .client
+        .post(format!(
+            "{}/api/goals/{}/experiments",
+            srv.base_url, goal_alpha.id
+        ))
+        .bearer_auth(&member_tok)
+        .json(&json!({
+            "title": "Cache hot queries",
+            "hypothesis": "Cuts p95 latency in half",
+            "status": "proposed"
+        }))
+        .send()
+        .await?;
+    assert_eq!(create_res.status(), StatusCode::CREATED);
+    let created: Value = create_res.json().await?;
+    let exp_id = created["id"].as_str().expect("experiment id").to_string();
+
+    // Member updates that same experiment using body `"id"` — must succeed (not 403!).
+    let update_res = srv
+        .client
+        .post(format!(
+            "{}/api/goals/{}/experiments",
+            srv.base_url, goal_alpha.id
+        ))
+        .bearer_auth(&member_tok)
+        .json(&json!({
+            "id": exp_id,
+            "title": "Cache hot queries",
+            "hypothesis": "Cuts p95 latency in half",
+            "status": "running",
+            "outcome_notes": "Benchmarking now"
+        }))
+        .send()
+        .await?;
+    assert_eq!(update_res.status(), StatusCode::OK);
+    let updated: Value = update_res.json().await?;
+    assert_eq!(updated["id"], exp_id);
+    assert_eq!(updated["status"], "running");
+
+    // Member passing another project's experiment ID must be rejected with 403 Forbidden.
+    let cross_res = srv
+        .client
+        .post(format!(
+            "{}/api/goals/{}/experiments",
+            srv.base_url, goal_alpha.id
+        ))
+        .bearer_auth(&member_tok)
+        .json(&json!({
+            "id": beta_exp.id,
+            "title": "Cross-project hijack",
+            "hypothesis": "Should fail",
+            "status": "discarded"
+        }))
+        .send()
+        .await?;
+    assert_eq!(cross_res.status(), StatusCode::FORBIDDEN);
+    Ok(())
+}
+
+/// Verifies Finding #4: for an `Advise` (read-only) goal whose meeting has default
+/// `allow_actions = true`, the Scribe Commit turn posts `goal-meeting-discuss:<id>:commit-readonly`
+/// and MUST wait for the Scribe's actual Commit turn across sweeps instead of prematurely matching
+/// the Scribe's completed Round 1 discussion run.
+#[tokio::test]
+async fn advise_goal_readonly_scribe_commit_does_not_finalize_prematurely_on_sweep() -> Result<()> {
+    let srv = MeetingsTestServer::spawn().await?;
+    srv.setup_project_and_agents("advise-proj").await?;
+    let admin_tok = srv.mint_token("operator", AgentRole::Admin).await?;
+
+    let goal = srv
+        .store
+        .create_goal(CreateGoal {
+            project_slug: "advise-proj".into(),
+            title: "Advise Only Goal".into(),
+            statement: "Analyze architecture before editing".into(),
+            kind: GoalKind::Checklist,
+            status: Some(GoalStatus::Active),
+            metric_name: None,
+            metric_unit: None,
+            direction: None,
+            verify_suite: None,
+            baseline_value: None,
+            target_value: None,
+            checklist: vec![GoalChecklistItem {
+                id: "step-1".into(),
+                text: "Document plan".into(),
+                done: false,
+                proof: None,
+            }],
+            daily_turn_budget: Some(30),
+            checkin_cadence: Some(GoalCheckinCadence::Daily),
+            stop_after_flat_checkins: Some(3),
+            thread_id: None,
+            created_by: "operator".into(),
+        })
+        .await?;
+    // Explicitly Advise + agent_edits = false.
+    srv.store
+        .set_goal_autonomy(
+            &goal.id,
+            UpdateGoalAutonomy {
+                autonomy_level: Some(GoalAutonomyLevel::Advise),
+                agent_edits: Some(false),
+                auto_drive: Some(false),
+                ..Default::default()
+            },
+        )
+        .await?;
+
+    // Start a 1-round meeting with default allow_actions = true and Scribe = lead-a.
+    let start_res = srv
+        .client
+        .post(format!(
+            "{}/api/goals/{}/meetings/start",
+            srv.base_url, goal.id
+        ))
+        .bearer_auth(&admin_tok)
+        .json(&json!({
+            "title": "Advise Strategy Sync",
+            "participants": [
+                { "agent_id": "lead-a", "role": "lead" },
+                { "agent_id": "critic-b", "role": "critic" }
+            ],
+            "scribe_agent_id": "lead-a",
+            "discussion_rounds": 1,
+            "max_turns": 6,
+            "allow_actions": true
+        }))
+        .send()
+        .await?;
+    assert_eq!(start_res.status(), StatusCode::CREATED);
+    let meeting_json: Value = start_res.json().await?;
+    let meeting_id = meeting_json["id"].as_str().expect("meeting id").to_string();
+    let tid = meeting_json["transcript_thread_id"]
+        .as_str()
+        .expect("transcript_thread_id")
+        .to_string();
+
+    // Round 1, speaker 0 (lead-a) runs and finishes.
+    let p0 = srv
+        .wait_for_external_ref(&format!(
+            "{GOAL_MEETING_DISCUSS_EXTERNAL_REF_PREFIX}{meeting_id}:r1:s0"
+        ))
+        .await?;
+    srv.simulate_agent_turn(
+        "advise-proj",
+        &tid,
+        "lead-a",
+        p0.seq,
+        "Round 1 proposal from lead-a.",
+    )
+    .await?;
+
+    // Round 1, speaker 1 (critic-b) runs and finishes.
+    let p1 = srv
+        .wait_for_external_ref(&format!(
+            "{GOAL_MEETING_DISCUSS_EXTERNAL_REF_PREFIX}{meeting_id}:r1:s1"
+        ))
+        .await?;
+    srv.simulate_agent_turn(
+        "advise-proj",
+        &tid,
+        "critic-b",
+        p1.seq,
+        "Round 1 critique from critic-b.",
+    )
+    .await?;
+
+    // Wait for read-only Scribe Commit prompt (`goal-meeting-discuss:<id>:commit-readonly`).
+    let commit_prompt = srv
+        .wait_for_external_ref(&format!(
+            "{GOAL_MEETING_DISCUSS_EXTERNAL_REF_PREFIX}{meeting_id}:commit-readonly"
+        ))
+        .await?;
+    assert!(
+        srv.store
+            .message_by_external_ref(&format!(
+                "{GOAL_MEETING_COMMIT_EXTERNAL_REF_PREFIX}{meeting_id}"
+            ))
+            .await?
+            .is_none(),
+        "Advise goal must NOT post write-enabled goal-meeting-commit prompt"
+    );
+
+    // Run a periodic sweep BEFORE lead-a starts the Scribe Commit turn.
+    // Previously this matched lead-a's completed Round 1 run and finalized prematurely!
+    run_meetings_sweep_once(&srv.state).await;
+    let mid = srv
+        .store
+        .get_goal_meeting(&meeting_id)
+        .await?
+        .expect("meeting exists");
+    assert_eq!(
+        mid.status,
+        GoalMeetingStatus::Committing,
+        "sweep must NOT prematurely finalize read-only Scribe Commit using Round 1 run"
+    );
+
+    // Now run lead-a's actual Scribe Commit turn and verify clean completion.
+    srv.simulate_agent_turn(
+        "advise-proj",
+        &tid,
+        "lead-a",
+        commit_prompt.seq,
+        "Final advisory synthesis from Scribe.",
+    )
+    .await?;
+
+    let mut completed = false;
+    for _ in 0..80 {
+        if let Some(m) = srv.store.get_goal_meeting(&meeting_id).await?
+            && m.status == GoalMeetingStatus::Completed
+        {
+            assert!(m.recap.is_some());
+            assert!(m.recap_message_seq.is_some());
+            completed = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    ensure!(
+        completed,
+        "meeting must complete after Scribe read-only commit turn finishes"
     );
     Ok(())
 }

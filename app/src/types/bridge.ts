@@ -2828,12 +2828,15 @@ export interface GoalMeeting {
   trigger_kind: string;
   trigger_ref: string;
   status: GoalMeetingStatus;
+  post_mode?: GoalMeetingPostMode;
   transcript_thread_id?: string | null;
   recap_message_seq?: number | null;
   participants: GoalCrewMember[];
   scribe_agent_id?: string | null;
+  agenda_prompt?: string;
   discussion_rounds: number;
   max_turns: number;
+  allow_actions?: boolean;
   current_round: number;
   speaker_index: number;
   turns_taken: number;
@@ -2875,7 +2878,7 @@ export interface GoalStepSubmission {
   project_slug: string;
   submitted_by: string;
   summary: string;
-  proof: string;
+  proof?: string | null;
   attachment_ids: string[];
   item_ids: string[];
   approval_id?: string | null;

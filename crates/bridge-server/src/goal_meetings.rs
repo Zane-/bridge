@@ -9,15 +9,17 @@ use bridge_core::{
     AddGoalLink, AdvanceGoalMeeting, AgentDispatchSettings, AgentRole, ApprovalKind,
     ApprovalRequest, ApprovalState, BridgeError, BridgeResult, CreateGoalMeeting, CreateThread,
     DEFAULT_GOAL_MEETING_DISCUSSION_ROUNDS, DEFAULT_GOAL_MEETING_MAX_TURNS, DispatchRun,
-    DispatchRunFilter, GOAL_MEETING_COMMIT_EXTERNAL_REF_PREFIX,
-    GOAL_MEETING_DISCUSS_EXTERNAL_REF_PREFIX, GOAL_PLAN_EXTERNAL_REF_PREFIX,
-    GOAL_STEP_FEEDBACK_EXTERNAL_REF_PREFIX, GOAL_STEP_SIGNOFF_ACTION_KIND, Goal, GoalAutonomyLevel,
-    GoalCrewMember, GoalCrewRole, GoalLinkKind, GoalMeeting, GoalMeetingConfig,
-    GoalMeetingPostMode, GoalMeetingRecap, GoalMeetingScheduleKind, GoalMeetingStatus,
-    GoalMeetingTriggerKind, GoalStatus, GoalStepDecisionOutcome, GoalStepSubmissionStatus,
-    HubEvent, ItemStatus, MessageSource, PostMessage, ProjectDispatchSettings, ReadMessagesFilter,
-    SYSTEM_AUTHOR_ID, THREAD_TAG_GOAL_MEETING, WorkItem, goal_target_met, normalize_goal_crew,
-    now_utc, parse_timestamp, thread_channel, utc_date_key, validate_meeting_agenda,
+    DispatchRunFilter, GOAL_AUTO_RESUME_EXTERNAL_REF_PREFIX,
+    GOAL_MEETING_COMMIT_EXTERNAL_REF_PREFIX, GOAL_MEETING_DISCUSS_EXTERNAL_REF_PREFIX,
+    GOAL_MEETING_NOTE_EXTERNAL_REF_PREFIX, GOAL_MEETING_RECAP_EXTERNAL_REF_PREFIX,
+    GOAL_PLAN_EXTERNAL_REF_PREFIX, GOAL_STEP_FEEDBACK_EXTERNAL_REF_PREFIX,
+    GOAL_STEP_SIGNOFF_ACTION_KIND, Goal, GoalAutonomyLevel, GoalCrewMember, GoalCrewRole,
+    GoalLinkKind, GoalMeeting, GoalMeetingConfig, GoalMeetingPostMode, GoalMeetingRecap,
+    GoalMeetingScheduleKind, GoalMeetingStatus, GoalMeetingTriggerKind, GoalStatus,
+    GoalStepDecisionOutcome, GoalStepSubmissionStatus, HubEvent, ItemStatus, Message,
+    MessageSource, PostMessage, ProjectDispatchSettings, ReadMessagesFilter, SYSTEM_AUTHOR_ID,
+    THREAD_TAG_GOAL_MEETING, WorkItem, goal_target_met, normalize_goal_crew, now_utc,
+    parse_timestamp, thread_channel, utc_date_key, validate_meeting_agenda,
     validate_meeting_bounds, validate_meeting_title,
 };
 use serde::Serialize;
@@ -38,9 +40,6 @@ const DEFAULT_TURN_TIMEOUT_SECS: i64 = 900;
 const TURN_TIMEOUT_GRACE_SECS: i64 = 120;
 const NO_RUN_STARTED_TIMEOUT_SECS: i64 = 600;
 const MISSING_RUN_GRACE_SECS: i64 = 120;
-const MEETING_RECAP_EXTERNAL_REF_PREFIX: &str = "goal-meeting-recap:";
-const GOAL_AUTO_RESUME_EXTERNAL_REF_PREFIX: &str = "goal-auto-resume:";
-const MEETING_NOTE_EXTERNAL_REF_PREFIX: &str = "goal-meeting-note:";
 const CONVERGED_TOKEN: &str = "[CONVERGED]";
 const DEFAULT_MEETING_TITLE: &str = "Crew Strategy Sync";
 
@@ -540,7 +539,7 @@ pub async fn cancel_goal_meeting_now(
         && let Some(ref tid) = cancelled.transcript_thread_id
     {
         let ext_ref = format!(
-            "{MEETING_NOTE_EXTERNAL_REF_PREFIX}{}:cancelled",
+            "{GOAL_MEETING_NOTE_EXTERNAL_REF_PREFIX}{}:cancelled",
             cancelled.id
         );
         let note = reason
@@ -831,16 +830,10 @@ async fn run_matches_current_turn(
     if !run.agent_id.eq_ignore_ascii_case(expected_speaker) {
         return false;
     }
-    let Some(prompt_ref) = current_turn_external_ref(meeting) else {
+    if current_turn_external_refs(meeting).is_empty() {
         return run.started_at >= meeting.started_at;
-    };
-    let prompt_msg = state
-        .store
-        .message_by_external_ref(&prompt_ref)
-        .await
-        .ok()
-        .flatten();
-    match prompt_msg {
+    }
+    match find_current_turn_prompt(state, meeting).await {
         Some(prompt) => {
             if run.trigger_seq > 0 {
                 run.trigger_seq >= prompt.seq
@@ -850,6 +843,10 @@ async fn run_matches_current_turn(
         }
         None => run.started_at >= meeting.started_at,
     }
+}
+
+fn is_hub_system_message(msg: &Message) -> bool {
+    msg.source == MessageSource::System && msg.author_id.eq_ignore_ascii_case(SYSTEM_AUTHOR_ID)
 }
 
 fn current_expected_speaker(meeting: &GoalMeeting) -> Option<&str> {
@@ -884,18 +881,32 @@ fn commit_turn_external_ref(meeting: &GoalMeeting, can_mutate: bool) -> String {
     }
 }
 
-fn current_turn_external_ref(meeting: &GoalMeeting) -> Option<String> {
+fn current_turn_external_refs(meeting: &GoalMeeting) -> Vec<String> {
     match meeting.status {
-        GoalMeetingStatus::Discussing => Some(discussion_turn_external_ref(
+        GoalMeetingStatus::Discussing => vec![discussion_turn_external_ref(
             &meeting.id,
             meeting.current_round,
             meeting.speaker_index,
-        )),
-        GoalMeetingStatus::Committing => {
-            Some(commit_turn_external_ref(meeting, meeting.allow_actions))
+        )],
+        GoalMeetingStatus::Committing => vec![
+            commit_turn_external_ref(meeting, true),
+            commit_turn_external_ref(meeting, false),
+        ],
+        GoalMeetingStatus::Completed | GoalMeetingStatus::Cancelled | GoalMeetingStatus::Failed => {
+            Vec::new()
         }
-        _ => None,
     }
+}
+
+async fn find_current_turn_prompt(state: &AppState, meeting: &GoalMeeting) -> Option<Message> {
+    for ext_ref in current_turn_external_refs(meeting) {
+        if let Ok(Some(msg)) = state.store.message_by_external_ref(&ext_ref).await
+            && is_hub_system_message(&msg)
+        {
+            return Some(msg);
+        }
+    }
+    None
 }
 
 /// Advances an active [`GoalMeeting`] after its current speaker's turn finishes (or times out).
@@ -1134,10 +1145,9 @@ async fn check_round_converged(
     for (idx, participant) in meeting.participants.iter().enumerate() {
         let idx_u32 = u32::try_from(idx).unwrap_or(u32::MAX);
         let prompt_ref = discussion_turn_external_ref(&meeting.id, round, idx_u32);
-        let Some(prompt_pos) = messages
-            .iter()
-            .position(|m| m.external_ref.as_deref() == Some(prompt_ref.as_str()))
-        else {
+        let Some(prompt_pos) = messages.iter().position(|m| {
+            is_hub_system_message(m) && m.external_ref.as_deref() == Some(prompt_ref.as_str())
+        }) else {
             return false;
         };
         let next_prompt_ref = (idx + 1 < count)
@@ -1147,7 +1157,9 @@ async fn check_round_converged(
             .and_then(|nref| {
                 messages[prompt_pos + 1..]
                     .iter()
-                    .position(|m| m.external_ref.as_deref() == Some(nref))
+                    .position(|m| {
+                        is_hub_system_message(m) && m.external_ref.as_deref() == Some(nref)
+                    })
                     .map(|rel| prompt_pos + 1 + rel)
             })
             .unwrap_or(messages.len());
@@ -1533,8 +1545,10 @@ async fn post_meeting_recap_card(
         Ok(t) if !t.locked => t,
         _ => return None,
     };
-    let ext_ref = format!("{MEETING_RECAP_EXTERNAL_REF_PREFIX}{}", meeting.id);
-    if let Ok(Some(existing)) = state.store.message_by_external_ref(&ext_ref).await {
+    let ext_ref = format!("{GOAL_MEETING_RECAP_EXTERNAL_REF_PREFIX}{}", meeting.id);
+    if let Ok(Some(existing)) = state.store.message_by_external_ref(&ext_ref).await
+        && is_hub_system_message(&existing)
+    {
         return Some(existing.seq);
     }
     let body = render_meeting_recap_card(meeting, recap, turns_taken);
@@ -1846,9 +1860,10 @@ async fn replan_cooldown_elapsed(state: &AppState, goal: &Goal, now: jiff::Times
         .await
         .unwrap_or_default();
     if let Some(last_plan) = recent_msgs.iter().rev().find(|m| {
-        m.external_ref
-            .as_deref()
-            .is_some_and(|r| r.starts_with(GOAL_PLAN_EXTERNAL_REF_PREFIX))
+        is_hub_system_message(m)
+            && m.external_ref
+                .as_deref()
+                .is_some_and(|r| r.starts_with(GOAL_PLAN_EXTERNAL_REF_PREFIX))
     }) && let Ok(ts) = parse_timestamp(&last_plan.created_at)
         && (now - ts).as_secs() < EMPTY_QUEUE_REPLAN_COOLDOWN_SECS
     {
@@ -1975,17 +1990,9 @@ async fn last_turn_prompt_age_secs(
     meeting: &GoalMeeting,
     now: jiff::Timestamp,
 ) -> i64 {
-    let prompt_ts = if let Some(ext_ref) = current_turn_external_ref(meeting) {
-        state
-            .store
-            .message_by_external_ref(&ext_ref)
-            .await
-            .ok()
-            .flatten()
-            .map(|m| m.created_at)
-    } else {
-        None
-    };
+    let prompt_ts = find_current_turn_prompt(state, meeting)
+        .await
+        .map(|m| m.created_at);
     let ref_ts = prompt_ts.as_deref().unwrap_or(&meeting.started_at);
     parse_timestamp(ref_ts).map_or(0, |ts| (now - ts).as_secs())
 }
@@ -1995,7 +2002,7 @@ async fn post_missed_turn_note(state: &AppState, meeting: &GoalMeeting, note: &s
         return;
     };
     let ext_ref = format!(
-        "{MEETING_NOTE_EXTERNAL_REF_PREFIX}{}:r{}:s{}:{}",
+        "{GOAL_MEETING_NOTE_EXTERNAL_REF_PREFIX}{}:r{}:s{}:{}",
         meeting.id,
         meeting.current_round,
         meeting.speaker_index,

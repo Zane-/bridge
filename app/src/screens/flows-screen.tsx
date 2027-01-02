@@ -1,5 +1,5 @@
 import { useRouter } from 'expo-router';
-import React, { useCallback, useEffect, useMemo, useState } from 'react';
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { Modal, Pressable, Text, useWindowDimensions, View } from 'react-native';
 
 import { Badge } from '@/components/badge';
@@ -223,6 +223,15 @@ export function FlowsScreen() {
   }>({ visible: false, editingBlock: null });
 
   const projectSlug = activeProjectSlug || '';
+  const activeProjectSlugRef = useRef(projectSlug);
+  activeProjectSlugRef.current = projectSlug;
+  const loadSeqRef = useRef(0);
+  const flowsCountRef = useRef(0);
+  flowsCountRef.current = flows.length;
+  const activeDraftIdRef = useRef<string | null>(null);
+  activeDraftIdRef.current = activeDraft?.id ?? null;
+  const activeFlowRecordIdRef = useRef<string | null>(null);
+  activeFlowRecordIdRef.current = activeFlowRecord?.id ?? null;
 
   const mergedBlocks = useMemo(() => {
     const map = new Map<string, FlowBlockDefinition>();
@@ -278,47 +287,81 @@ export function FlowsScreen() {
 
   const loadAll = useCallback(
     async (isRefresh = false) => {
-      if (!projectSlug) return;
+      const reqSlug = projectSlug;
+      if (!reqSlug) return;
+      const reqSeq = ++loadSeqRef.current;
       if (isRefresh) setRefreshing(true);
-      else setLoading((prev) => (flows.length === 0 ? true : prev));
+      else setLoading((prev) => (flowsCountRef.current === 0 ? true : prev));
       try {
         const [fetchedFlows, fetchedBlocks, fetchedDrafts, fetchedRuns] = await Promise.all([
-          flowsApi.listFlows(projectSlug, 'all').catch(() => [] as FlowRecord[]),
-          flowsApi.listFlowBlocks(projectSlug).catch(() => [] as FlowBlockDefinition[]),
-          flowsApi.listFlowDrafts(projectSlug).catch(() => [] as FlowDraft[]),
-          flowsApi.listFlowRuns({ project: projectSlug, limit: 40 }).catch(() => [] as FlowRunSummary[]),
+          flowsApi.listFlows(reqSlug, 'all').catch(() => [] as FlowRecord[]),
+          flowsApi.listFlowBlocks(reqSlug).catch(() => [] as FlowBlockDefinition[]),
+          flowsApi.listFlowDrafts(reqSlug).catch(() => [] as FlowDraft[]),
+          flowsApi.listFlowRuns({ project: reqSlug, limit: 40 }).catch(() => [] as FlowRunSummary[]),
         ]);
+        if (reqSeq !== loadSeqRef.current || activeProjectSlugRef.current !== reqSlug) {
+          return;
+        }
         setFlows(fetchedFlows);
         setBlocks(fetchedBlocks);
         setDrafts(fetchedDrafts);
         setRuns(fetchedRuns);
-        void refreshFlowRuns(projectSlug);
+        void refreshFlowRuns(reqSlug);
 
         // Keep active draft & active flow record synced on SSE revision bumps
-        if (activeDraft?.id) {
-          const updatedDraft = fetchedDrafts.find((d) => d.id === activeDraft.id);
+        const currentDraftId = activeDraftIdRef.current;
+        if (currentDraftId) {
+          const updatedDraft = fetchedDrafts.find((d) => d.id === currentDraftId);
           if (updatedDraft) {
             setActiveDraft(updatedDraft);
             setEditingSpec(updatedDraft.spec);
           }
         }
-        if (activeFlowRecord?.id) {
-          const updatedFlow = fetchedFlows.find((f) => f.id === activeFlowRecord.id);
+        const currentFlowId = activeFlowRecordIdRef.current;
+        if (currentFlowId) {
+          const updatedFlow = fetchedFlows.find((f) => f.id === currentFlowId);
           if (updatedFlow) {
             setActiveFlowRecord(updatedFlow);
           }
         }
       } finally {
-        setLoading(false);
-        setRefreshing(false);
+        if (reqSeq === loadSeqRef.current && activeProjectSlugRef.current === reqSlug) {
+          setLoading(false);
+          setRefreshing(false);
+        }
       }
     },
-    [projectSlug, flowsApi, refreshFlowRuns, activeDraft?.id, activeFlowRecord?.id, flows.length],
+    [projectSlug, flowsApi, refreshFlowRuns],
   );
 
   useEffect(() => {
+    activeProjectSlugRef.current = projectSlug;
+    loadSeqRef.current += 1;
+    flowsCountRef.current = 0;
+    activeDraftIdRef.current = null;
+    activeFlowRecordIdRef.current = null;
+    setLoading(false);
+    setFlows([]);
+    setBlocks([]);
+    setDrafts([]);
+    setRuns([]);
+    setScreenMode('home');
+    setActiveFlowRecord(null);
+    setEditingSpec(null);
+    setActiveDraft(null);
+    setDraftMessages([]);
+    setCopilotOpen(false);
+    setLastRealEvent(null);
+    setReplayDetail(null);
+    setConfirmDeleteOpen(false);
+    setAddBlockTarget(null);
+    setCustomBlockModal({ visible: false, editingBlock: null });
+    setRefreshing(false);
+  }, [projectSlug]);
+
+  useEffect(() => {
     void loadAll(false);
-  }, [projectSlug, flowsRevision]); // eslint-disable-line react-hooks/exhaustive-deps
+  }, [projectSlug, flowsRevision, loadAll]);
 
   // Load linked draft thread messages when a FlowDraft is active
   const activeDraftThreadId = activeDraft?.thread_id ?? null;
@@ -524,11 +567,14 @@ export function FlowsScreen() {
 
   const openReplayById = useCallback(
     async (runId: string) => {
+      const reqSlug = activeProjectSlugRef.current;
       try {
         const detail = await flowsApi.getFlowRun(runId);
+        if (activeProjectSlugRef.current !== reqSlug) return;
         setReplayDetail(detail);
         setScreenMode('replay');
       } catch (err) {
+        if (activeProjectSlugRef.current !== reqSlug) return;
         showToast(err instanceof Error ? err.message : 'Could not load run details', 'danger');
       }
     },
@@ -581,13 +627,16 @@ export function FlowsScreen() {
   const handleToggleEnabled = useCallback(
     async (flow: FlowRecord, enabled: boolean) => {
       if (busyFlowId) return;
+      const reqSlug = projectSlug;
       setBusyFlowId(flow.id);
       try {
-        const updated = await flowsApi.toggleFlow(flow.id, enabled, projectSlug);
+        const updated = await flowsApi.toggleFlow(flow.id, enabled, reqSlug);
+        if (activeProjectSlugRef.current !== reqSlug) return;
         setFlows((prev) => prev.map((f) => (f.id === flow.id ? updated : f)));
         bumpFlowsRevision();
         showToast(`${flow.name} ${enabled ? 'enabled' : 'paused'}`, enabled ? 'success' : 'info');
       } catch (err) {
+        if (activeProjectSlugRef.current !== reqSlug) return;
         showToast(err instanceof Error ? err.message : 'Failed to toggle flow', 'danger');
       } finally {
         setBusyFlowId(null);
@@ -599,18 +648,21 @@ export function FlowsScreen() {
   const handleCloneBuiltin = useCallback(
     async (flow: FlowRecord) => {
       if (!projectSlug || busyFlowId) return;
+      const reqSlug = projectSlug;
       setBusyFlowId(flow.id);
       try {
         const cloned = await flowsApi.cloneFlow(flow.id, {
-          project_slug: projectSlug,
+          project_slug: reqSlug,
           name: `${flow.name} (Custom)`,
         });
+        if (activeProjectSlugRef.current !== reqSlug) return;
         setFlows((prev) => [cloned, ...prev]);
         setListFilter('user');
         bumpFlowsRevision();
         showToast(`Cloned "${flow.name}" to My Flows`, 'success');
         handleOpenBuilder(cloned);
       } catch (err) {
+        if (activeProjectSlugRef.current !== reqSlug) return;
         showToast(err instanceof Error ? err.message : 'Failed to clone built-in flow', 'danger');
       } finally {
         setBusyFlowId(null);
@@ -622,13 +674,15 @@ export function FlowsScreen() {
   const handleRunFlow = useCallback(
     async (flow: FlowRecord, dryRun: boolean) => {
       if (!projectSlug) return;
+      const reqSlug = projectSlug;
       setBusyFlowId(flow.id);
       setBuilderBusy(true);
       try {
         const detail = await flowsApi.runFlow(flow.id, {
-          project_slug: projectSlug,
+          project_slug: reqSlug,
           dry_run: dryRun,
         });
+        if (activeProjectSlugRef.current !== reqSlug) return;
         setReplayDetail(detail);
         setScreenMode('replay');
         bumpFlowsRevision();
@@ -639,6 +693,7 @@ export function FlowsScreen() {
           detail.run.status === 'failed' ? 'danger' : 'success',
         );
       } catch (err) {
+        if (activeProjectSlugRef.current !== reqSlug) return;
         showToast(err instanceof Error ? err.message : 'Failed to execute flow', 'danger');
       } finally {
         setBusyFlowId(null);
@@ -650,29 +705,32 @@ export function FlowsScreen() {
 
   const handleSaveSpec = useCallback(async () => {
     if (!projectSlug || !editingSpec) return;
+    const reqSlug = projectSlug;
     setBuilderBusy(true);
     try {
       const saved =
         activeFlowRecord && activeFlowRecord.source !== 'builtin'
           ? await flowsApi.updateFlow(activeFlowRecord.id, {
-              project_slug: projectSlug,
+              project_slug: reqSlug,
               spec: editingSpec,
               name: editingSpec.name,
               description: editingSpec.description,
               enabled: editingSpec.enabled,
             })
           : await flowsApi.upsertFlow({
-              project_slug: projectSlug,
+              project_slug: reqSlug,
               spec: { ...editingSpec, source: 'user' },
               name: editingSpec.name,
               description: editingSpec.description,
               enabled: editingSpec.enabled,
             });
+      if (activeProjectSlugRef.current !== reqSlug) return;
       setActiveFlowRecord(saved);
       setEditingSpec(saved.spec);
       bumpFlowsRevision();
       showToast(`Saved "${saved.name}"`, 'success');
     } catch (err) {
+      if (activeProjectSlugRef.current !== reqSlug) return;
       showToast(err instanceof Error ? err.message : 'Could not save flow', 'danger');
     } finally {
       setBuilderBusy(false);
@@ -716,6 +774,7 @@ export function FlowsScreen() {
   const handleStartDraft = useCallback(
     async (opts: { prompt?: string; flowId?: string; agentId?: string }) => {
       if (!projectSlug) return;
+      const reqSlug = projectSlug;
       setCopilotBusy(true);
       try {
         const defaultAgent =
@@ -723,11 +782,12 @@ export function FlowsScreen() {
           agents.find((a) => a.online)?.agent_id ||
           agents[0]?.agent_id;
         const draft = await flowsApi.createFlowDraft({
-          project_slug: projectSlug,
+          project_slug: reqSlug,
           prompt: opts.prompt,
           flow_id: opts.flowId,
           agent_id: defaultAgent,
         });
+        if (activeProjectSlugRef.current !== reqSlug) return;
         setActiveDraft(draft);
         setActiveFlowRecord(null);
         setEditingSpec(draft.spec);
@@ -736,6 +796,7 @@ export function FlowsScreen() {
         bumpFlowsRevision();
         showToast(`Draft session started (rev ${draft.revision})`, 'success');
       } catch (err) {
+        if (activeProjectSlugRef.current !== reqSlug) return;
         showToast(err instanceof Error ? err.message : 'Could not start Flow draft', 'danger');
       } finally {
         setCopilotBusy(false);

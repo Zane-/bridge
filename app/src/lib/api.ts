@@ -194,6 +194,24 @@ export interface ApiClientConfig {
   onUnauthorized?: () => void;
 }
 
+export interface DictationPolishRequest {
+  raw_text: string;
+  draft_prefix?: string;
+  project_slug?: string;
+  channel?: string;
+  recent_messages?: Array<{ sender?: string; body: string }>;
+  agents?: Array<{ agent_id: string; display_name?: string | null }>;
+  candidates?: string[];
+  alternatives?: string[];
+}
+
+export interface DictationPolishResponse {
+  polished: string;
+  changed: boolean;
+  source: 'llm' | 'local' | 'passthrough';
+  latency_ms: number;
+}
+
 function buildQuery(params?: Record<string, string | number | boolean | undefined | null>): string {
   if (!params) return '';
   const search = new URLSearchParams();
@@ -1571,6 +1589,15 @@ export function createBridgeApi(config: ApiClientConfig) {
         undefined,
         { signal: params.signal, timeoutMs: 8_000 },
       ),
+
+    polishDictation: (
+      payload: DictationPolishRequest,
+      opts?: { signal?: AbortSignal; timeoutMs?: number },
+    ) =>
+      request<DictationPolishResponse>('POST', '/api/dictation/polish', payload, {
+        signal: opts?.signal,
+        timeoutMs: opts?.timeoutMs ?? 5_000,
+      }),
   };
 }
 

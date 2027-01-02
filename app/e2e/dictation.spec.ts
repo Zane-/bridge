@@ -3,15 +3,22 @@ import { expect, type Page } from '@playwright/test';
 import { composer, signIn, test } from './fixtures';
 import type { Hub } from './hub';
 
+interface MockSpeechChunk {
+  transcript: string;
+  isFinal: boolean;
+  alternatives?: string[];
+}
+
 interface MockSpeechController {
-  emitResult: (chunks: { transcript: string; isFinal: boolean }[]) => void;
+  emitResult: (chunks: MockSpeechChunk[]) => void;
   finish: () => void;
   activeCount: () => number;
 }
 
 /**
  * Installs a deterministic mock `window.SpeechRecognition` before page navigation so E2E
- * tests can exercise live streaming interim/final dictation, cancel, and mid-dictation send.
+ * tests can exercise live streaming interim/final dictation, N-best alternatives, cancel,
+ * Layer-2 polish/Undo, and mid-dictation send.
  */
 async function installMockSpeechRecognition(page: Page) {
   await page.addInitScript(() => {
@@ -23,6 +30,7 @@ async function installMockSpeechRecognition(page: Page) {
     class FakeSpeechRecognition {
       continuous = false;
       interimResults = false;
+      maxAlternatives = 1;
       lang = 'en-US';
       onstart: (() => void) | null = null;
       onsoundstart: (() => void) | null = null;
@@ -64,12 +72,16 @@ async function installMockSpeechRecognition(page: Page) {
 
     (window as unknown as Record<string, unknown>).SpeechRecognition = FakeSpeechRecognition;
     (window as unknown as Record<string, unknown>).__bridgeMockSpeech = {
-      emitResult(chunks: { transcript: string; isFinal: boolean }[]) {
+      emitResult(chunks: MockSpeechChunk[]) {
         const latest = instances[instances.length - 1];
         if (!latest || !latest.running) return;
         const rec = latest.rec;
         const results = chunks.map((c) => {
-          const arr = [{ transcript: c.transcript }] as unknown as {
+          const alts = [
+            { transcript: c.transcript },
+            ...(c.alternatives ?? []).map((t) => ({ transcript: t })),
+          ];
+          const arr = alts as unknown as {
             isFinal: boolean;
             length: number;
             [index: number]: { transcript: string };
@@ -198,4 +210,176 @@ test('unified composer + menu, mode pill, and live dictation capsule work end to
     (window as unknown as { __bridgeMockSpeech: MockSpeechController }).__bridgeMockSpeech.activeCount(),
   );
   expect(remainingActive).toBe(0);
+});
+
+test('context-aware dictation disambiguates homophones, polishes with one-tap Undo, and respects manual edits', async ({
+  page,
+  hub,
+}) => {
+  const recordedPayloads: Array<Record<string, unknown>> = [];
+  let requestCount = 0;
+
+  let markFirstStarted = () => {};
+  const firstStarted = new Promise<void>((resolve) => {
+    markFirstStarted = resolve;
+  });
+  let releaseFirst = () => {};
+  const firstGate = new Promise<void>((resolve) => {
+    releaseFirst = resolve;
+  });
+
+  let markSecondStarted = () => {};
+  const secondStarted = new Promise<void>((resolve) => {
+    markSecondStarted = resolve;
+  });
+  let releaseSecond = () => {};
+  const secondGate = new Promise<void>((resolve) => {
+    releaseSecond = resolve;
+  });
+  let markSecondSettled = () => {};
+  const secondSettled = new Promise<void>((resolve) => {
+    markSecondSettled = resolve;
+  });
+
+  await page.route('**/api/dictation/polish', async (route) => {
+    const req = route.request();
+    if (req.method() !== 'POST') return route.fallback();
+    requestCount += 1;
+    const callIdx = requestCount;
+    try {
+      const body = req.postDataJSON() as Record<string, unknown>;
+      recordedPayloads.push(body);
+    } catch {
+      recordedPayloads.push({});
+    }
+
+    if (callIdx === 1) {
+      markFirstStarted();
+      await firstGate;
+      await route
+        .fulfill({
+          status: 200,
+          contentType: 'application/json',
+          body: JSON.stringify({
+            polished: 'check the main branch and run clippy',
+            changed: true,
+            source: 'llm',
+            latency_ms: 42,
+          }),
+        })
+        .catch(() => {});
+      return;
+    }
+
+    markSecondStarted();
+    await secondGate;
+    try {
+      await route
+        .fulfill({
+          status: 200,
+          contentType: 'application/json',
+          body: JSON.stringify({
+            polished: 'SHOULD NOT OVERWRITE MANUAL EDIT',
+            changed: true,
+            source: 'llm',
+            latency_ms: 85,
+          }),
+        })
+        .catch(() => {});
+    } finally {
+      markSecondSettled();
+    }
+  });
+
+  try {
+    await openChatWithMockSpeech(page, hub);
+
+    // Pre-type a draft prefix so we verify Layer-2 polish replaces only the dictated segment.
+    await composer(page).click();
+    await page.keyboard.type('Note:');
+
+    // 1. Layer-1 disambiguation: "check the Maine branch" -> "check the main branch" immediately.
+    await page.getByRole('button', { name: 'Start live dictation' }).click();
+    await expect(page.getByRole('button', { name: 'Stop live dictation' })).toBeVisible();
+    await page.evaluate(() => {
+      (window as unknown as { __bridgeMockSpeech: MockSpeechController }).__bridgeMockSpeech.emitResult(
+        [
+          {
+            transcript: 'check the Maine branch',
+            isFinal: true,
+            alternatives: ['check the main branch'],
+          },
+        ],
+      );
+    });
+    await expect(composer(page)).toHaveText('Note: check the main branch');
+
+    // 2. Stop dictation -> immediate display (zero lag) + non-blocking Layer-2 polish + Undo pill.
+    await page.getByRole('button', { name: 'Stop live dictation' }).click();
+    await expect(page.getByRole('button', { name: 'Start live dictation' })).toBeVisible();
+    await firstStarted;
+    await expect(page.getByTestId('dictation-polish-refining')).toBeVisible();
+    await expect(page.getByText('Refining…')).toBeVisible();
+    await expect(composer(page)).toHaveText('Note: check the main branch');
+
+    expect(recordedPayloads[0]?.raw_text).toBe('check the main branch');
+    expect(recordedPayloads[0]?.draft_prefix).toBe('Note:');
+    expect(Array.isArray(recordedPayloads[0]?.candidates)).toBe(true);
+    expect((recordedPayloads[0]?.candidates as unknown[]).length).toBeGreaterThan(0);
+
+    // Release Layer-2 polish response -> updates dictated segment while preserving prefix + shows Undo.
+    releaseFirst();
+    await expect(page.getByTestId('dictation-polish-refining')).toHaveCount(0);
+    await expect(composer(page)).toHaveText('Note: check the main branch and run clippy');
+
+    const undoBtn = page.getByRole('button', { name: 'Undo dictation polish' });
+    await expect(undoBtn).toBeVisible();
+    const undoBox = await undoBtn.boundingBox();
+    const vp = page.viewportSize();
+    expect(undoBox).not.toBeNull();
+    expect(vp).not.toBeNull();
+    expect((undoBox?.x ?? 0) + (undoBox?.width ?? 0)).toBeLessThanOrEqual((vp?.width ?? 0) + 1);
+
+    // Clicking one-tap Undo restores the exact pre-polish text and dismisses the pill.
+    await undoBtn.click();
+    await expect(composer(page)).toHaveText('Note: check the main branch');
+    await expect(undoBtn).toHaveCount(0);
+
+    // 3. Manual edit while POST /api/dictation/polish is in flight cancels polish & is never overwritten.
+    await composer(page).click();
+    await page.keyboard.press(process.platform === 'darwin' ? 'Meta+A' : 'Control+A');
+    await page.keyboard.press('Backspace');
+    await expect(composer(page)).toHaveText('');
+
+    await page.getByRole('button', { name: 'Start live dictation' }).click();
+    await expect(page.getByRole('button', { name: 'Stop live dictation' })).toBeVisible();
+    await page.evaluate(() => {
+      (window as unknown as { __bridgeMockSpeech: MockSpeechController }).__bridgeMockSpeech.emitResult(
+        [{ transcript: 'deploying build two', isFinal: true }],
+      );
+    });
+    await expect(composer(page)).toHaveText('deploying build two');
+
+    await page.getByRole('button', { name: 'Stop live dictation' }).click();
+    await expect(page.getByRole('button', { name: 'Start live dictation' })).toBeVisible();
+    await secondStarted;
+    await expect(page.getByTestId('dictation-polish-refining')).toBeVisible();
+
+    // User manually edits while the polish request is still in flight.
+    await composer(page).focus();
+    await page.keyboard.press('End');
+    await page.keyboard.type(' right now');
+    await expect(page.getByTestId('dictation-polish-refining')).toHaveCount(0);
+    await expect(composer(page)).toHaveText('deploying build two right now');
+
+    // Late polish response resolves -> must NOT overwrite the user's manual edit or show Undo.
+    releaseSecond();
+    await secondSettled;
+    await page.waitForTimeout(100);
+    await expect(composer(page)).toHaveText('deploying build two right now');
+    await expect(page.getByRole('button', { name: 'Undo dictation polish' })).toHaveCount(0);
+  } finally {
+    releaseFirst();
+    releaseSecond();
+  }
 });

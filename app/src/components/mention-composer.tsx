@@ -32,7 +32,10 @@ import {
   type BubbleMenuItem,
   useComposerBubbleMenu,
 } from '@/components/composer-bubble-menu';
-import { DictationCapsuleControl } from '@/components/dictation-waveform';
+import {
+  DictationCapsuleControl,
+  DictationPolishStatus,
+} from '@/components/dictation-waveform';
 import { Icon, type IconName } from '@/components/icon';
 import {
   isTouchWeb,
@@ -46,6 +49,11 @@ import {
   formatDictationError,
   mergeDictationTranscript,
 } from '@/lib/dictation';
+import {
+  buildDictationContext,
+  type DictationAgentHint,
+  type DictationContextHints,
+} from '@/lib/dictation-context';
 import { classifyModel, formatBytes } from '@/lib/format';
 import { subscribeNativeImagePaste } from '@/lib/native-image-paste';
 import {
@@ -151,6 +159,22 @@ interface ActiveMention {
   query: string;
 }
 
+type DictationPolishState =
+  | { status: 'idle' }
+  | { status: 'refining' }
+  | { status: 'polished'; prePolishText: string };
+
+interface LiveDictationSnapshot {
+  projectSlug?: string;
+  channel?: string;
+  agents: DictationAgentHint[];
+  context: DictationContextHints;
+  polishRecentMessages: Array<{ sender?: string; body: string }>;
+  candidates: string[];
+}
+
+const DICTATION_POLISH_UNDO_TTL_MS = 10_000;
+
 function findActiveMention(text: string, cursor: number): ActiveMention | null {
   const safeCursor = Math.max(0, Math.min(cursor, text.length));
   const before = text.slice(0, safeCursor);
@@ -224,7 +248,11 @@ export const MentionComposer = forwardRef<MentionComposerHandle, MentionComposer
     const { width: viewportWidth } = useWindowDimensions();
     const isNarrowViewport = viewportWidth < 460;
     const {
+      api,
       agents,
+      projects,
+      activeProjectSlug,
+      activeProject,
       projectMembers,
       messages,
       caller,
@@ -348,11 +376,40 @@ export const MentionComposer = forwardRef<MentionComposerHandle, MentionComposer
     const dictationStatusRef = useRef<DictationStatus>('idle');
     dictationStatusRef.current = dictationStatus;
     const dictationSessionRef = useRef<DictationSession | null>(null);
+    const dictationRunIdRef = useRef(0);
     const dictationBaseTextRef = useRef<string>('');
     const dictationLevel = useSharedValue(0);
     const isDictating = dictationStatus !== 'idle';
 
+    // Non-blocking Layer-2 Hub polish state + monotonic cancellation guards
+    const [polishState, setPolishState] = useState<DictationPolishState>({ status: 'idle' });
+    const polishStateRef = useRef<DictationPolishState>({ status: 'idle' });
+    const polishRequestIdRef = useRef(0);
+    const polishAbortControllerRef = useRef<AbortController | null>(null);
+    const polishUndoTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+
+    const setPolishStateSync = useCallback((next: DictationPolishState) => {
+      polishStateRef.current = next;
+      setPolishState(next);
+    }, []);
+
+    const cancelDictationPolish = useCallback(() => {
+      polishRequestIdRef.current += 1;
+      if (polishAbortControllerRef.current) {
+        polishAbortControllerRef.current.abort();
+        polishAbortControllerRef.current = null;
+      }
+      if (polishUndoTimerRef.current !== null) {
+        clearTimeout(polishUndoTimerRef.current);
+        polishUndoTimerRef.current = null;
+      }
+      if (polishStateRef.current.status !== 'idle') {
+        setPolishStateSync({ status: 'idle' });
+      }
+    }, [setPolishStateSync]);
+
     const abortActiveDictation = useCallback(() => {
+      dictationRunIdRef.current += 1;
       const session = dictationSessionRef.current;
       dictationSessionRef.current = null;
       if (session) {
@@ -367,12 +424,13 @@ export const MentionComposer = forwardRef<MentionComposerHandle, MentionComposer
       return () => {
         closeMenu();
         abortActiveDictation();
+        cancelDictationPolish();
         if (pendingEditEchoFrameRef.current !== null && typeof cancelAnimationFrame === 'function') {
           cancelAnimationFrame(pendingEditEchoFrameRef.current);
           pendingEditEchoFrameRef.current = null;
         }
       };
-    }, [abortActiveDictation, closeMenu]);
+    }, [abortActiveDictation, cancelDictationPolish, closeMenu]);
 
     const scheduleEditEchoClear = useCallback(() => {
       pendingEditSelectionEchoRef.current = true;
@@ -422,10 +480,14 @@ export const MentionComposer = forwardRef<MentionComposerHandle, MentionComposer
         setDismissedAt(null);
         closeMenu();
         abortActiveDictation();
+        cancelDictationPolish();
         // The web editor remounts for the new channel, which drops focus without a blur event.
         if (Platform.OS === 'web') inputFocusedRef.current = false;
       }
       if (value === lastEmittedMarkdownRef.current && !switched) return;
+      if (!switched) {
+        cancelDictationPolish();
+      }
       lastEmittedMarkdownRef.current = value;
       if (value.length === 0) {
         const empty = emptyRichDoc();
@@ -448,7 +510,7 @@ export const MentionComposer = forwardRef<MentionComposerHandle, MentionComposer
       setRichDoc(parsed);
       setActiveMarks(new Set());
       setSelection({ start: endPos, end: endPos });
-    }, [abortActiveDictation, closeMenu, draftKey, value]);
+    }, [abortActiveDictation, cancelDictationPolish, closeMenu, draftKey, value]);
 
     const richRuns = useMemo(() => buildRichRenderRuns(richDoc), [richDoc]);
     const activeFormatState = useMemo(
@@ -539,6 +601,27 @@ export const MentionComposer = forwardRef<MentionComposerHandle, MentionComposer
       return list;
     }, [agents, caller, messages, projectMembers]);
 
+    const dictationContextSourceRef = useRef({
+      activeProjectSlug,
+      activeProject,
+      projects,
+      channel,
+      agents,
+      mentionOptions,
+      messages,
+      replyContext,
+    });
+    dictationContextSourceRef.current = {
+      activeProjectSlug,
+      activeProject,
+      projects,
+      channel,
+      agents,
+      mentionOptions,
+      messages,
+      replyContext,
+    };
+
     const optionByHandle = useMemo(() => {
       const map = new Map<string, MentionOption>();
       for (const opt of mentionOptions) {
@@ -554,6 +637,7 @@ export const MentionComposer = forwardRef<MentionComposerHandle, MentionComposer
 
     const insertInlineMention = useCallback(
       (rawHandle: string) => {
+        cancelDictationPolish();
         const curDoc = richDocRef.current;
         const normalized = rawHandle.trim().replace(/^@/, '').toLowerCase();
         if (!normalized) return;
@@ -572,7 +656,14 @@ export const MentionComposer = forwardRef<MentionComposerHandle, MentionComposer
         setHighlightIndex(0);
         setDismissedAt(null);
       },
-      [commitRichDoc, optionByHandle, pulseTyping, scheduleEditEchoClear, setSelectionSync],
+      [
+        cancelDictationPolish,
+        commitRichDoc,
+        optionByHandle,
+        pulseTyping,
+        scheduleEditEchoClear,
+        setSelectionSync,
+      ],
     );
 
     useImperativeHandle(
@@ -614,6 +705,7 @@ export const MentionComposer = forwardRef<MentionComposerHandle, MentionComposer
     // same React batch never diff against stale state or oscillate activeMarks.
     const handlePlainTextEdit = useCallback(
       (nextText: string, explicitSelection?: { start: number; end: number }) => {
+        cancelDictationPolish();
         if (dictationStatusRef.current !== 'idle') {
           // Preserve manual typing/paste edits cleanly instead of letting dictation overwrite them.
           abortActiveDictation();
@@ -644,6 +736,7 @@ export const MentionComposer = forwardRef<MentionComposerHandle, MentionComposer
       },
       [
         abortActiveDictation,
+        cancelDictationPolish,
         closeMenu,
         commitRichDoc,
         formatMenuId,
@@ -690,6 +783,7 @@ export const MentionComposer = forwardRef<MentionComposerHandle, MentionComposer
     const selectMentionOption = useCallback(
       (option: MentionOption) => {
         if (!activeMention) return;
+        cancelDictationPolish();
         if (dictationStatusRef.current !== 'idle') {
           abortActiveDictation();
         }
@@ -727,6 +821,7 @@ export const MentionComposer = forwardRef<MentionComposerHandle, MentionComposer
       [
         abortActiveDictation,
         activeMention,
+        cancelDictationPolish,
         commitRichDoc,
         focusComposer,
         pulseTyping,
@@ -959,6 +1054,7 @@ export const MentionComposer = forwardRef<MentionComposerHandle, MentionComposer
 
     const applyRichFormat = useCallback(
       (kind: 'bold' | 'italic' | 'code' | 'quote' | 'mention') => {
+        cancelDictationPolish();
         if (Platform.OS === 'ios' && !isFormatMenuOpenRef.current) {
           void Haptics.selectionAsync();
         }
@@ -1026,6 +1122,7 @@ export const MentionComposer = forwardRef<MentionComposerHandle, MentionComposer
       },
       [
         abortActiveDictation,
+        cancelDictationPolish,
         commitRichDoc,
         focusComposer,
         scheduleEditEchoClear,
@@ -1065,6 +1162,7 @@ export const MentionComposer = forwardRef<MentionComposerHandle, MentionComposer
       if (!finalBody) return;
 
       clearTypingState(false);
+      cancelDictationPolish();
       if (dictationSessionRef.current || dictationStatusRef.current !== 'idle') {
         abortActiveDictation();
       }
@@ -1085,6 +1183,8 @@ export const MentionComposer = forwardRef<MentionComposerHandle, MentionComposer
       }
       closeMenu();
     }, [
+      abortActiveDictation,
+      cancelDictationPolish,
       canSend,
       clearTypingState,
       closeMenu,
@@ -1094,7 +1194,6 @@ export const MentionComposer = forwardRef<MentionComposerHandle, MentionComposer
       richDoc,
       turnMode,
       updateDraft,
-      abortActiveDictation,
     ]);
 
     const applyDictatedPlainText = useCallback(
@@ -1119,15 +1218,217 @@ export const MentionComposer = forwardRef<MentionComposerHandle, MentionComposer
       [commitRichDoc, pulseTyping, scheduleEditEchoClear, setSelectionSync],
     );
 
+    const buildLiveDictationSnapshot = useCallback((draftPrefix: string): LiveDictationSnapshot => {
+      const src = dictationContextSourceRef.current;
+      const projectSlug = src.activeProjectSlug?.trim() || undefined;
+      const projectName =
+        src.activeProject?.name?.trim() ||
+        src.projects.find((p) => p.slug === projectSlug)?.name?.trim() ||
+        undefined;
+      const activeChannel = src.channel?.trim() || undefined;
+
+      const agentSeen = new Set<string>();
+      const agentHints: DictationAgentHint[] = [];
+      for (const agent of src.agents) {
+        const id = agent.agent_id?.trim();
+        if (!id) continue;
+        const key = id.toLowerCase();
+        if (agentSeen.has(key)) continue;
+        agentSeen.add(key);
+        agentHints.push({
+          agent_id: id,
+          display_name: agent.display_name?.trim() || null,
+        });
+      }
+      for (const opt of src.mentionOptions) {
+        if (opt.kind === 'all') continue;
+        const id = opt.handle?.trim();
+        if (!id) continue;
+        const key = id.toLowerCase();
+        if (agentSeen.has(key)) continue;
+        agentSeen.add(key);
+        agentHints.push({
+          agent_id: id,
+          display_name: opt.displayName?.trim() || null,
+        });
+      }
+
+      const filteredMessages = (src.messages ?? []).filter((m) => {
+        if (activeChannel && m.channel !== activeChannel) return false;
+        if (projectSlug && m.project_slug && m.project_slug !== projectSlug) return false;
+        return typeof m.body === 'string' && m.body.trim().length > 0;
+      });
+
+      const recentMessages: Array<{ sender?: string; body: string }> = filteredMessages
+        .slice(-15)
+        .map((m) => ({
+          sender: (m.author_display || m.author_id || '').trim() || undefined,
+          body: m.body.trim(),
+        }));
+
+      if (src.replyContext?.excerpt?.trim()) {
+        const excerpt = src.replyContext.excerpt.trim();
+        if (!recentMessages.some((m) => m.body.includes(excerpt))) {
+          recentMessages.push({
+            sender: src.replyContext.displayName?.trim() || undefined,
+            body: excerpt,
+          });
+          if (recentMessages.length > 15) {
+            recentMessages.shift();
+          }
+        }
+      }
+
+      const context = buildDictationContext({
+        projectSlug: projectSlug ?? null,
+        projectName: projectName ?? null,
+        channel: activeChannel ?? null,
+        draftPrefix,
+        agents: agentHints,
+        recentMessages,
+      });
+
+      const polishRecentMessages = recentMessages.slice(-10).map((m) => ({
+        ...(m.sender ? { sender: m.sender } : {}),
+        body: m.body.length > 600 ? m.body.slice(0, 600) : m.body,
+      }));
+
+      const candidateSeen = new Set<string>();
+      const candidates: string[] = [];
+      for (const term of [...(context.contextualStrings ?? []), ...(context.vocabulary ?? [])]) {
+        const clean = term.trim();
+        if (!clean) continue;
+        const key = clean.toLowerCase();
+        if (candidateSeen.has(key)) continue;
+        candidateSeen.add(key);
+        candidates.push(clean);
+        if (candidates.length >= 120) break;
+      }
+
+      return {
+        projectSlug,
+        channel: activeChannel,
+        agents: agentHints,
+        context,
+        polishRecentMessages,
+        candidates,
+      };
+    }, []);
+
+    const requestDictationPolish = useCallback(
+      ({
+        rawText,
+        baseText,
+        prePolishText,
+        snapshot,
+      }: {
+        rawText: string;
+        baseText: string;
+        prePolishText: string;
+        snapshot: LiveDictationSnapshot;
+      }) => {
+        if (!rawText || typeof api?.polishDictation !== 'function') return;
+
+        cancelDictationPolish();
+        const reqId = ++polishRequestIdRef.current;
+        const requestDraftKey = draftKeyRef.current;
+        const expectedFullText = richDocRef.current.text;
+        const controller = typeof AbortController !== 'undefined' ? new AbortController() : null;
+        polishAbortControllerRef.current = controller;
+        setPolishStateSync({ status: 'refining' });
+
+        void api
+          .polishDictation(
+            {
+              raw_text: rawText,
+              draft_prefix: baseText || undefined,
+              project_slug: snapshot.projectSlug,
+              channel: snapshot.channel,
+              recent_messages:
+                snapshot.polishRecentMessages.length > 0
+                  ? snapshot.polishRecentMessages
+                  : undefined,
+              agents: snapshot.agents.length > 0 ? snapshot.agents : undefined,
+              candidates: snapshot.candidates.length > 0 ? snapshot.candidates : undefined,
+            },
+            controller ? { signal: controller.signal } : undefined,
+          )
+          .then((res) => {
+            if (polishRequestIdRef.current !== reqId) return;
+            if (polishAbortControllerRef.current === controller) {
+              polishAbortControllerRef.current = null;
+            }
+            if (
+              draftKeyRef.current !== requestDraftKey ||
+              dictationStatusRef.current !== 'idle' ||
+              richDocRef.current.text !== expectedFullText
+            ) {
+              setPolishStateSync({ status: 'idle' });
+              return;
+            }
+
+            const polishedSegment = typeof res?.polished === 'string' ? res.polished.trim() : '';
+            if (!res?.changed || !polishedSegment || polishedSegment === rawText) {
+              setPolishStateSync({ status: 'idle' });
+              return;
+            }
+
+            const mergedAfterPolish = mergeDictationTranscript(baseText, polishedSegment, '');
+            const polishedFullText = mergedAfterPolish.committedText;
+            if (!polishedFullText || polishedFullText === prePolishText) {
+              setPolishStateSync({ status: 'idle' });
+              return;
+            }
+
+            applyDictatedPlainText(polishedFullText);
+            setPolishStateSync({ status: 'polished', prePolishText });
+            if (polishUndoTimerRef.current !== null) {
+              clearTimeout(polishUndoTimerRef.current);
+            }
+            polishUndoTimerRef.current = setTimeout(() => {
+              polishUndoTimerRef.current = null;
+              if (
+                polishRequestIdRef.current === reqId &&
+                polishStateRef.current.status === 'polished'
+              ) {
+                setPolishStateSync({ status: 'idle' });
+              }
+            }, DICTATION_POLISH_UNDO_TTL_MS);
+          })
+          .catch(() => {
+            // Silently ignore offline/network/abort errors so finalized text remains untouched.
+            if (polishRequestIdRef.current !== reqId) return;
+            if (polishAbortControllerRef.current === controller) {
+              polishAbortControllerRef.current = null;
+            }
+            setPolishStateSync({ status: 'idle' });
+          });
+      },
+      [api, applyDictatedPlainText, cancelDictationPolish, setPolishStateSync],
+    );
+
+    const handleUndoDictationPolish = useCallback(() => {
+      const current = polishStateRef.current;
+      if (current.status !== 'polished') return;
+      const restoreText = current.prePolishText;
+      cancelDictationPolish();
+      if (Platform.OS === 'ios') {
+        void Haptics.impactAsync(Haptics.ImpactFeedbackStyle.Light);
+      }
+      applyDictatedPlainText(restoreText);
+      requestAnimationFrame(() => focusComposer());
+    }, [applyDictatedPlainText, cancelDictationPolish, focusComposer]);
+
     const handleCancelDictation = useCallback(() => {
       if (Platform.OS === 'ios') {
         void Haptics.impactAsync(Haptics.ImpactFeedbackStyle.Light);
       }
       const baseText = dictationBaseTextRef.current;
+      cancelDictationPolish();
       abortActiveDictation();
       applyDictatedPlainText(baseText);
       requestAnimationFrame(() => focusComposer());
-    }, [abortActiveDictation, applyDictatedPlainText, focusComposer]);
+    }, [abortActiveDictation, applyDictatedPlainText, cancelDictationPolish, focusComposer]);
 
     const handleToggleDictation = useCallback(() => {
       if (dictationStatusRef.current === 'finalizing') {
@@ -1161,63 +1462,90 @@ export const MentionComposer = forwardRef<MentionComposerHandle, MentionComposer
       }
 
       closeMenu();
+      cancelDictationPolish();
       if (Platform.OS === 'ios') {
         void Haptics.impactAsync(Haptics.ImpactFeedbackStyle.Medium);
       }
 
-      dictationBaseTextRef.current = richDocRef.current.text;
+      const draftPrefix = richDocRef.current.text;
+      dictationBaseTextRef.current = draftPrefix;
+      const runId = ++dictationRunIdRef.current;
+      const snapshot = buildLiveDictationSnapshot(draftPrefix);
       dictationStatusRef.current = 'connecting';
       setDictationStatus('connecting');
       dictationLevel.set(withTiming(0.24, { duration: 160 }));
 
       let endedSynchronously = false;
-      const session = startLiveDictation({
-        onListening: () => {
-          dictationStatusRef.current = 'listening';
-          setDictationStatus('listening');
+      const session = startLiveDictation(
+        {
+          onListening: () => {
+            if (dictationRunIdRef.current !== runId) return;
+            dictationStatusRef.current = 'listening';
+            setDictationStatus('listening');
+          },
+          onTranscript: (finalized, interim) => {
+            if (dictationRunIdRef.current !== runId) return;
+            const merged = mergeDictationTranscript(
+              dictationBaseTextRef.current,
+              finalized,
+              interim,
+            );
+            applyDictatedPlainText(merged.displayText);
+          },
+          onLevel: (lvl) => {
+            if (dictationRunIdRef.current !== runId) return;
+            const clamped = Math.max(0.14, Math.min(1, lvl));
+            dictationLevel.set(withTiming(clamped, { duration: 85 }));
+          },
+          onEnd: (finalized) => {
+            if (dictationRunIdRef.current !== runId) return;
+            endedSynchronously = true;
+            dictationSessionRef.current = null;
+            dictationStatusRef.current = 'idle';
+            setDictationStatus('idle');
+            dictationLevel.set(withTiming(0, { duration: 140 }));
+            const cleanFinalized = finalized.trim();
+            if (cleanFinalized) {
+              const baseText = dictationBaseTextRef.current;
+              const merged = mergeDictationTranscript(baseText, cleanFinalized, '');
+              applyDictatedPlainText(merged.committedText);
+              requestDictationPolish({
+                rawText: cleanFinalized,
+                baseText,
+                prePolishText: merged.committedText,
+                snapshot,
+              });
+            }
+            requestAnimationFrame(() => focusComposer());
+          },
+          onError: (code, message) => {
+            if (dictationRunIdRef.current !== runId) return;
+            endedSynchronously = true;
+            dictationSessionRef.current = null;
+            dictationStatusRef.current = 'idle';
+            setDictationStatus('idle');
+            dictationLevel.set(withTiming(0, { duration: 140 }));
+            cancelDictationPolish();
+            showToast(message, code === 'no-speech' ? 'info' : 'warning');
+          },
         },
-        onTranscript: (finalized, interim) => {
-          const merged = mergeDictationTranscript(
-            dictationBaseTextRef.current,
-            finalized,
-            interim,
-          );
-          applyDictatedPlainText(merged.displayText);
+        {
+          context: snapshot.context,
+          draftPrefix,
         },
-        onLevel: (lvl) => {
-          const clamped = Math.max(0.14, Math.min(1, lvl));
-          dictationLevel.set(withTiming(clamped, { duration: 85 }));
-        },
-        onEnd: (finalized) => {
-          endedSynchronously = true;
-          dictationSessionRef.current = null;
-          dictationStatusRef.current = 'idle';
-          setDictationStatus('idle');
-          dictationLevel.set(withTiming(0, { duration: 140 }));
-          if (finalized.trim()) {
-            const merged = mergeDictationTranscript(dictationBaseTextRef.current, finalized, '');
-            applyDictatedPlainText(merged.committedText);
-          }
-          requestAnimationFrame(() => focusComposer());
-        },
-        onError: (code, message) => {
-          endedSynchronously = true;
-          dictationSessionRef.current = null;
-          dictationStatusRef.current = 'idle';
-          setDictationStatus('idle');
-          dictationLevel.set(withTiming(0, { duration: 140 }));
-          showToast(message, code === 'no-speech' ? 'info' : 'warning');
-        },
-      });
-      if (!endedSynchronously) {
+      );
+      if (!endedSynchronously && dictationRunIdRef.current === runId) {
         dictationSessionRef.current = session;
       }
     }, [
       abortActiveDictation,
       applyDictatedPlainText,
+      buildLiveDictationSnapshot,
+      cancelDictationPolish,
       closeMenu,
       dictationLevel,
       focusComposer,
+      requestDictationPolish,
       showToast,
     ]);
 
@@ -1687,7 +2015,10 @@ export const MentionComposer = forwardRef<MentionComposerHandle, MentionComposer
               borderRadius: 20,
               borderCurve: 'continuous',
               borderWidth: 1,
-              borderColor: isDictating || showPopover ? colors.accentBorder : colors.border,
+              borderColor:
+                isDictating || polishState.status === 'refining' || showPopover
+                  ? colors.accentBorder
+                  : colors.border,
               ...(isDictating && Platform.OS === 'web'
                 ? {
                     boxShadow:
@@ -1965,6 +2296,12 @@ export const MentionComposer = forwardRef<MentionComposerHandle, MentionComposer
               )}
             </View>
 
+            {/* Non-blocking Layer-2 Dictation Polish Indicator / One-Tap Undo Pill */}
+            <DictationPolishStatus
+              state={polishState.status}
+              onUndo={handleUndoDictationPolish}
+            />
+
             {/* Bottom Zone: Unified Control Row (+, Mode, @, Active Format | Dictation Capsule, Send) */}
             <View
               style={{
@@ -2166,6 +2503,7 @@ export const MentionComposer = forwardRef<MentionComposerHandle, MentionComposer
                   status={dictationStatus}
                   level={dictationLevel}
                   disabled={sending}
+                  refining={polishState.status === 'refining'}
                   onToggle={handleToggleDictation}
                   onCancel={handleCancelDictation}
                 />

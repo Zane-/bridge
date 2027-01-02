@@ -1064,7 +1064,15 @@ async fn only_the_owner_can_opt_a_goal_into_auto_merge() -> Result<()> {
     } = server_with_reviewed_goal_pr().await?;
     let goal_path = format!("/api/goals/{goal_id}");
     let autonomy_path = format!("{goal_path}/autonomy");
-    let off = json!({ "agent_edits": true, "auto_merge": false });
+    let off = json!({
+        "autonomy_level": "plan_and_build",
+        "agent_edits": true,
+        "auto_drive": false,
+        "auto_merge": false,
+        "auto_resume_daily": false,
+        "max_concurrent_tasks": 2,
+        "crew": [],
+    });
     assert_eq!(
         srv.get_json(&goal_path, Some(&admin)).await?["autonomy"],
         off

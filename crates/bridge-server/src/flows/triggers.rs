@@ -12,7 +12,7 @@ use bridge_core::{
 };
 use hmac::{Hmac, Mac};
 use serde_json::{Value, json};
-use sha2::Sha256;
+use sha2::{Digest, Sha256};
 use subtle::ConstantTimeEq;
 use tokio::sync::{broadcast, watch};
 use tracing::{debug, warn};
@@ -89,6 +89,14 @@ pub async fn handle_flow_hub_event(state: &AppState, event: HubEvent) {
         }
         HubEvent::MessagePosted(msg) => {
             on_message_posted(state, msg).await;
+        }
+        HubEvent::GoalEvent {
+            project_slug,
+            goal_id,
+            event_kind,
+            payload,
+        } => {
+            on_goal_event(state, &project_slug, &goal_id, &event_kind, payload).await;
         }
         _ => {}
     }
@@ -420,6 +428,94 @@ async fn on_message_posted(state: &AppState, msg: Message) {
         )
         .await;
     }
+}
+
+async fn on_goal_event(
+    state: &AppState,
+    project_slug: &str,
+    goal_id: &str,
+    event_kind: &str,
+    payload: Value,
+) {
+    if is_dispatch_paused(state).await {
+        return;
+    }
+    let flows = load_enabled_flows_for_trigger(state, project_slug, "bridge.goal_event").await;
+    if flows.is_empty() {
+        return;
+    }
+    let dedupe = goal_event_dedupe_key(goal_id, event_kind, &payload);
+    for flow in flows {
+        if !goal_event_matches_flow(&flow, goal_id, event_kind) {
+            continue;
+        }
+        fire_triggered_flow(
+            state,
+            &flow,
+            &dedupe,
+            json!({
+                "project_slug": project_slug,
+                "goal_id": goal_id,
+                "event_kind": event_kind,
+                "payload": payload,
+            }),
+        )
+        .await;
+    }
+}
+
+fn goal_event_matches_flow(flow: &FlowRecord, goal_id: &str, event_kind: &str) -> bool {
+    if let Some(expected_kind) = flow
+        .spec
+        .trigger
+        .with
+        .get("event_kind")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        && !expected_kind.eq_ignore_ascii_case("any")
+        && expected_kind != "*"
+        && !expected_kind.eq_ignore_ascii_case(event_kind)
+    {
+        return false;
+    }
+    if let Some(expected_goal) = flow
+        .spec
+        .trigger
+        .with
+        .get("goal_id")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        && expected_goal != goal_id.trim()
+    {
+        return false;
+    }
+    true
+}
+
+fn goal_event_dedupe_key(goal_id: &str, event_kind: &str, payload: &Value) -> String {
+    let entity_id = payload
+        .get("item_id")
+        .or_else(|| payload.get("meeting_id"))
+        .or_else(|| payload.get("submission_id"))
+        .or_else(|| payload.get("checkin_id"))
+        .or_else(|| payload.get("event_id"))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToString::to_string)
+        .or_else(|| {
+            payload
+                .get("pr_number")
+                .and_then(Value::as_u64)
+                .map(|n| format!("pr-{n}"))
+        })
+        .unwrap_or_else(|| {
+            let digest = Sha256::digest(payload.to_string().as_bytes());
+            hex::encode(&digest[..8])
+        });
+    format!("goal:{}:{}:{entity_id}", goal_id.trim(), event_kind.trim())
 }
 
 async fn run_due_cron_flows(state: &AppState) {

@@ -9,19 +9,23 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::time::Duration;
 
 use bridge_core::{
-    BridgeResult, BridgeStore, CloseHandout, DispatchControl, DispatchRun, DispatchRunFilter,
-    DispatchRunState, Goal, GoalLinkKind, GoalStatus, HandOutTask, HandoutState, ItemFilter,
-    ItemKind, ItemStatus, MemberRole, MessageSource, Milestone, MilestoneStatus, PermissionProfile,
-    Priority, ReadMessagesFilter, SYSTEM_AUTHOR_ID, UpdateItem, UsageLimit, WorkItem,
-    WorkQueueAgentOptIn, WorkQueueHandout, WorkQueueShift, ac_open_on_merge_children_external_ref,
-    format_timestamp, goal_auto_drive_shift_id, has_unchecked_acceptance_criteria,
-    is_work_queue_item_blocked, milestone_auto_drive_shift_id, parse_timestamp, start_of_utc_day,
+    AgentRole, BridgeResult, BridgeStore, CloseHandout, DispatchControl, DispatchRun,
+    DispatchRunFilter, DispatchRunState, GOAL_UNBLOCK_HUDDLE_EXTERNAL_REF_PREFIX, Goal,
+    GoalCrewRole, GoalLinkKind, GoalStatus, HandOutTask, HandoutState, ItemFilter, ItemKind,
+    ItemStatus, MAX_AUTO_DRIVE_FINISHED_ATTEMPTS, MAX_WORK_QUEUE_RETURNS, MemberRole,
+    MessageSource, Milestone, MilestoneStatus, PermissionProfile, PostMessage, Priority,
+    ReadMessagesFilter, SYSTEM_AUTHOR_ID, UpdateItem, UsageLimit, WorkItem, WorkQueueAgentOptIn,
+    WorkQueueHandout, WorkQueueShift, ac_open_on_merge_children_external_ref, format_timestamp,
+    goal_auto_drive_shift_id, has_unchecked_acceptance_criteria, is_work_queue_item_blocked,
+    milestone_auto_drive_shift_id, model_family, parse_timestamp, start_of_utc_day,
 };
 use bridge_dispatch::{DispatchConfig, EffectiveProjectPolicy, effective_agent_config};
 use jiff::{Timestamp, ToSpan};
 use tokio::sync::watch;
 use tracing::{info, warn};
 
+use crate::autopilot_health::is_valid_mention_handle;
+use crate::autopilots::sanitize_untrusted_snippet;
 use crate::health_watchdog::{Failure, classify_failure};
 use crate::milestone_human_check::maybe_raise_milestone_human_check_cards;
 use crate::state::AppState;
@@ -40,6 +44,9 @@ const RESTART_REPLAY_GRACE_SECS: i64 = 60;
 const RATE_LIMIT_BACKOFF_HOURS: i64 = 1;
 /// Turns in a row that must fail before an agent gets no more tasks this shift.
 const FAILURE_STREAK: usize = 3;
+/// Failed/timed-out/returned attempts on one Goal Auto-Drive item before smart retry routes it to
+/// another eligible worker (preferring a different model family).
+const SMART_RETRY_AGENT_FAILURE_THRESHOLD: usize = 2;
 /// Runs read per agent.
 const RECENT_RUNS: usize = 200;
 
@@ -741,7 +748,7 @@ async fn hand_out(
         .await?;
     let mut handed = 0;
     for item in ready {
-        if !item.project_slug.eq_ignore_ascii_case(&shift.project_slug) {
+        if !item.project_slug.eq_ignore_ascii_case(&shift.project_slug) || item.needs_human {
             continue;
         }
         let scope = item_scope(&item.id);
@@ -843,6 +850,9 @@ async fn try_hand_out_item(
     item: &WorkItem,
     target: HandoutTarget<'_>,
 ) -> BridgeResult<bool> {
+    if item.needs_human {
+        return Ok(false);
+    }
     let candidates =
         candidate_worker_indices(workers, &item.project_slug, policy, target.crew_allowlist);
     if candidates.is_empty() {
@@ -976,6 +986,7 @@ async fn hand_out_auto_drive_milestones(
     let mut handed = 0;
     for item in ready {
         if !item.project_slug.eq_ignore_ascii_case(project_slug)
+            || item.needs_human
             || item.archived_at.is_some()
             || item.pr_number.is_some()
             || !matches!(item.kind, ItemKind::Task | ItemKind::Bug)
@@ -1149,6 +1160,7 @@ async fn reclaim_unassigned_direct_goal_items(
                     .as_deref()
                     .is_none_or(|a| a.trim().is_empty())
                 && item.archived_at.is_none()
+                && !item.needs_human
                 && !item.external_readonly
                 && item.pr_number.is_none()
                 && matches!(item.kind, ItemKind::Task | ItemKind::Bug)
@@ -1266,6 +1278,785 @@ async fn reclaim_unassigned_goal_items(
     Ok(project_items)
 }
 
+fn normalized_model_family(raw: Option<&str>) -> Option<String> {
+    let trimmed = raw
+        .map(str::trim)
+        .filter(|m| !m.is_empty() && !m.eq_ignore_ascii_case("unknown"))?;
+    model_family(Some(trimmed))
+}
+
+async fn load_agent_model_families(
+    store: &dyn BridgeStore,
+) -> BridgeResult<BTreeMap<String, String>> {
+    let mut families = BTreeMap::new();
+    for agent in store.list_agents().await? {
+        let key = agent.agent_id.trim().to_ascii_lowercase();
+        if !key.is_empty()
+            && let Some(family) = normalized_model_family(Some(&agent.model))
+        {
+            families.insert(key, family);
+        }
+    }
+    Ok(families)
+}
+
+async fn collect_eligible_project_agents(
+    store: &dyn BridgeStore,
+    config: &DispatchConfig,
+    project_slug: &str,
+    policy: &EffectiveProjectPolicy,
+    workers: &[Worker],
+) -> BridgeResult<Vec<String>> {
+    let overrides = store.list_agent_dispatch_settings().await?;
+    let mut by_key: BTreeMap<String, String> = BTreeMap::new();
+    for base in &config.agents {
+        let agent = effective_agent_config(base, &overrides);
+        let id = agent.agent_id.trim();
+        if !id.is_empty()
+            && agent.enabled
+            && agent.permission_profile == PermissionProfile::WorktreeEdit
+            && agent.allows_project(project_slug)
+            && policy.allows_agent(id)
+        {
+            by_key
+                .entry(id.to_ascii_lowercase())
+                .or_insert_with(|| id.to_string());
+        }
+    }
+    for worker in workers {
+        let id = worker.agent_id.trim();
+        if !id.is_empty() && worker.allows_project(project_slug) && policy.allows_agent(id) {
+            by_key
+                .entry(id.to_ascii_lowercase())
+                .or_insert_with(|| id.to_string());
+        }
+    }
+    Ok(by_key.into_values().collect())
+}
+
+#[derive(Clone)]
+struct PriorFailure {
+    agent_id: String,
+    reason: String,
+    occurred_at: String,
+}
+
+#[derive(Default)]
+struct ItemFailureProfile {
+    failures_by_agent: BTreeMap<String, usize>,
+    display_agent_by_key: BTreeMap<String, String>,
+    latest_failure_by_agent: BTreeMap<String, PriorFailure>,
+    failed_families: BTreeSet<String>,
+    exhausted_agents: BTreeSet<String>,
+    finished_handouts: i64,
+}
+
+fn record_prior_failure(
+    profile: &mut ItemFailureProfile,
+    agent_id: &str,
+    reason: String,
+    occurred_at: String,
+) {
+    let clean_agent = agent_id.trim();
+    if clean_agent.is_empty() {
+        return;
+    }
+    let key = clean_agent.to_ascii_lowercase();
+    *profile.failures_by_agent.entry(key.clone()).or_insert(0) += 1;
+    profile
+        .display_agent_by_key
+        .entry(key.clone())
+        .or_insert_with(|| clean_agent.to_string());
+    let candidate = PriorFailure {
+        agent_id: clean_agent.to_string(),
+        reason,
+        occurred_at,
+    };
+    profile
+        .latest_failure_by_agent
+        .entry(key)
+        .and_modify(|existing| {
+            if candidate.occurred_at >= existing.occurred_at {
+                *existing = candidate.clone();
+            }
+        })
+        .or_insert(candidate);
+}
+
+fn handout_covered_by_failed_run(handout: &WorkQueueHandout, failed_runs: &[&DispatchRun]) -> bool {
+    failed_runs.iter().any(|run| {
+        run.agent_id.eq_ignore_ascii_case(&handout.agent_id)
+            && run.trigger_seq >= handout.message_seq
+            && handout
+                .closed_at
+                .as_deref()
+                .is_none_or(|closed| ended_at(run) <= closed)
+    })
+}
+
+fn handout_note_indicates_failure(note: Option<&str>) -> bool {
+    note.is_some_and(|raw| {
+        let lower = raw.to_ascii_lowercase();
+        lower.contains("failed") || lower.contains("timed out")
+    })
+}
+
+fn record_handout_failure_history(
+    profile: &mut ItemFailureProfile,
+    shift_id: &str,
+    item_id: &str,
+    project_handouts: &[WorkQueueHandout],
+    failed_runs: &[&DispatchRun],
+) {
+    for handout in project_handouts
+        .iter()
+        .filter(|h| h.shift_id == shift_id && h.item_id == item_id)
+    {
+        match handout.state {
+            HandoutState::Open => {}
+            HandoutState::Finished => {
+                profile.finished_handouts += 1;
+                if handout_note_indicates_failure(handout.note.as_deref())
+                    && !handout_covered_by_failed_run(handout, failed_runs)
+                {
+                    let reason = handout
+                        .note
+                        .clone()
+                        .unwrap_or_else(|| "turn failed".to_string());
+                    let at = handout
+                        .closed_at
+                        .clone()
+                        .unwrap_or_else(|| handout.created_at.clone());
+                    record_prior_failure(profile, &handout.agent_id, reason, at);
+                }
+            }
+            HandoutState::Returned => {
+                if !handout_covered_by_failed_run(handout, failed_runs) {
+                    let reason = handout
+                        .note
+                        .clone()
+                        .unwrap_or_else(|| "handout returned".to_string());
+                    let at = handout
+                        .closed_at
+                        .clone()
+                        .unwrap_or_else(|| handout.created_at.clone());
+                    record_prior_failure(profile, &handout.agent_id, reason, at);
+                }
+            }
+        }
+    }
+}
+
+async fn load_item_failure_profile(
+    store: &dyn BridgeStore,
+    shift_id: &str,
+    item: &WorkItem,
+    project_handouts: &[WorkQueueHandout],
+    agent_families: &BTreeMap<String, String>,
+) -> BridgeResult<ItemFailureProfile> {
+    let item_runs = store
+        .query_dispatch_runs(DispatchRunFilter {
+            project_slug: Some(item.project_slug.clone()),
+            scope_key: Some(item_scope(&item.id)),
+            active_only: false,
+            limit: Some(RECENT_RUNS),
+            ..DispatchRunFilter::default()
+        })
+        .await?;
+    let failed_runs: Vec<&DispatchRun> = item_runs
+        .iter()
+        .filter(|r| {
+            matches!(
+                r.state,
+                DispatchRunState::Failed | DispatchRunState::TimedOut
+            )
+        })
+        .collect();
+
+    let mut profile = ItemFailureProfile::default();
+    for run in &failed_runs {
+        let default_reason = if run.state == DispatchRunState::TimedOut {
+            "turn timed out"
+        } else {
+            "turn failed"
+        };
+        let reason = run
+            .error
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or(default_reason)
+            .to_string();
+        record_prior_failure(
+            &mut profile,
+            &run.agent_id,
+            reason,
+            ended_at(run).to_string(),
+        );
+    }
+
+    record_handout_failure_history(
+        &mut profile,
+        shift_id,
+        &item.id,
+        project_handouts,
+        &failed_runs,
+    );
+
+    for (agent_key, &count) in &profile.failures_by_agent {
+        if count > 0
+            && let Some(family) = agent_families.get(agent_key)
+        {
+            profile.failed_families.insert(family.clone());
+        }
+        if count >= SMART_RETRY_AGENT_FAILURE_THRESHOLD {
+            profile.exhausted_agents.insert(agent_key.clone());
+        }
+    }
+    Ok(profile)
+}
+
+fn rank_goal_candidate_workers(
+    workers: &[Worker],
+    project_slug: &str,
+    policy: &EffectiveProjectPolicy,
+    crew_allowlist: Option<&BTreeSet<String>>,
+    agent_families: &BTreeMap<String, String>,
+    profile: &ItemFailureProfile,
+) -> Vec<usize> {
+    let mut indices = candidate_worker_indices(workers, project_slug, policy, crew_allowlist);
+    if profile.exhausted_agents.is_empty() {
+        return indices;
+    }
+    indices.sort_by(|&a, &b| {
+        let key_of = |idx: usize| {
+            let worker = &workers[idx];
+            let lower = worker.agent_id.trim().to_ascii_lowercase();
+            let failures = profile.failures_by_agent.get(&lower).copied().unwrap_or(0);
+            let exhausted = failures >= SMART_RETRY_AGENT_FAILURE_THRESHOLD;
+            let family_penalty = match agent_families.get(&lower) {
+                Some(fam) if !profile.failed_families.contains(fam) => 0u8,
+                None => 1u8,
+                Some(_) => 2u8,
+            };
+            (
+                exhausted,
+                family_penalty,
+                failures,
+                worker.handed,
+                worker.agent_id.as_str(),
+            )
+        };
+        key_of(a).cmp(&key_of(b))
+    });
+    indices
+}
+
+fn latest_other_agent_failure<'a>(
+    profile: &'a ItemFailureProfile,
+    new_agent_id: &str,
+) -> Option<(&'a PriorFailure, usize)> {
+    let new_key = new_agent_id.trim().to_ascii_lowercase();
+    profile
+        .latest_failure_by_agent
+        .iter()
+        .filter(|(key, _)| *key != &new_key)
+        .max_by(|(_, a), (_, b)| {
+            a.occurred_at
+                .cmp(&b.occurred_at)
+                .then_with(|| a.agent_id.cmp(&b.agent_id))
+        })
+        .map(|(key, prior)| {
+            let count = profile.failures_by_agent.get(key).copied().unwrap_or(1);
+            (prior, count)
+        })
+}
+
+async fn post_failure_handoff_note(
+    store: &dyn BridgeStore,
+    item: &WorkItem,
+    handout_id: &str,
+    new_agent_id: &str,
+    prior: &PriorFailure,
+    prior_count: usize,
+    agent_families: &BTreeMap<String, String>,
+) -> BridgeResult<()> {
+    let prior_family = agent_families
+        .get(&prior.agent_id.to_ascii_lowercase())
+        .map_or_else(String::new, |f| format!(" ({f})"));
+    let new_family = agent_families
+        .get(&new_agent_id.to_ascii_lowercase())
+        .map_or_else(String::new, |f| format!(" ({f})"));
+    let safe_reason = sanitize_untrusted_snippet(&prior.reason, 220);
+    let body = format!(
+        "[Goal Auto-Drive Handoff] Reassigning `{}` to `{new_agent_id}`{new_family} after \
+         {prior_count} prior failed/returned attempt(s) by `{}`{prior_family}. \
+         Last failure: {safe_reason}. Review the prior attempt before editing so you don't repeat \
+         the same mistake.",
+        item.id, prior.agent_id,
+    );
+    store
+        .post_message(PostMessage {
+            project_slug: item.project_slug.clone(),
+            channel: item_scope(&item.id),
+            author_id: SYSTEM_AUTHOR_ID.to_string(),
+            author_display: Some("Bridge".to_string()),
+            author_role: Some(AgentRole::Agent),
+            body,
+            mentions: Vec::new(),
+            source: MessageSource::System,
+            external_ref: Some(format!("goal-handoff:{handout_id}")),
+        })
+        .await?;
+    Ok(())
+}
+
+fn has_untried_alternate_family(
+    workers: &[Worker],
+    project_slug: &str,
+    policy: &EffectiveProjectPolicy,
+    crew_allowlist: Option<&BTreeSet<String>>,
+    agent_families: &BTreeMap<String, String>,
+    profile: &ItemFailureProfile,
+) -> bool {
+    workers.iter().any(|w| {
+        if w.free == 0
+            || !w.allows_project(project_slug)
+            || !policy.allows_agent(&w.agent_id)
+            || !crew_allowlist
+                .is_none_or(|crew| crew.contains(&w.agent_id.trim().to_ascii_lowercase()))
+        {
+            return false;
+        }
+        let key = w.agent_id.trim().to_ascii_lowercase();
+        !profile.failures_by_agent.contains_key(&key)
+            && agent_families
+                .get(&key)
+                .is_some_and(|fam| !profile.failed_families.contains(fam))
+    })
+}
+
+fn should_trigger_unblock_huddle(
+    profile: &ItemFailureProfile,
+    has_untried_alt_family: bool,
+) -> bool {
+    profile.finished_handouts >= MAX_AUTO_DRIVE_FINISHED_ATTEMPTS
+        || profile.failed_families.len() >= 2
+        || (profile.failures_by_agent.len() >= 2 && !has_untried_alt_family)
+}
+
+fn select_unblock_huddle_agents(
+    goal: &Goal,
+    profile: &ItemFailureProfile,
+    eligible_project_agents: &[String],
+    policy: &EffectiveProjectPolicy,
+    crew_allowlist: Option<&BTreeSet<String>>,
+    agent_families: &BTreeMap<String, String>,
+) -> Vec<String> {
+    let is_allowed = |raw: &str| -> Option<String> {
+        let trimmed = raw.trim();
+        let lower = trimmed.to_ascii_lowercase();
+        (is_valid_mention_handle(trimmed)
+            && policy.allows_agent(trimmed)
+            && crew_allowlist.is_none_or(|crew| crew.contains(&lower)))
+        .then(|| trimmed.to_string())
+    };
+
+    let mut ordered_pool: Vec<String> = Vec::new();
+    let mut seen = BTreeSet::new();
+    let mut push_unique = |raw: &str| {
+        if let Some(id) = is_allowed(raw)
+            && seen.insert(id.to_ascii_lowercase())
+        {
+            ordered_pool.push(id);
+        }
+    };
+
+    for member in goal
+        .autonomy
+        .crew
+        .iter()
+        .filter(|m| m.role == GoalCrewRole::Lead)
+    {
+        push_unique(&member.agent_id);
+    }
+    let mut failed_sorted: Vec<(&str, usize)> = profile
+        .failures_by_agent
+        .iter()
+        .map(|(k, &c)| (k.as_str(), c))
+        .collect();
+    failed_sorted.sort_by(|(ka, ca), (kb, cb)| cb.cmp(ca).then_with(|| ka.cmp(kb)));
+    for (key, _) in &failed_sorted {
+        if let Some(display) = profile.display_agent_by_key.get(*key) {
+            push_unique(display);
+        }
+    }
+    for member in &goal.autonomy.crew {
+        push_unique(&member.agent_id);
+    }
+    for agent_id in eligible_project_agents {
+        push_unique(agent_id);
+    }
+
+    let Some(first) = ordered_pool.first().cloned() else {
+        return Vec::new();
+    };
+    let first_key = first.to_ascii_lowercase();
+    let first_family = agent_families.get(&first_key);
+
+    let second = ordered_pool
+        .iter()
+        .skip(1)
+        .min_by_key(|cand| {
+            let key = cand.to_ascii_lowercase();
+            let failed_count = profile.failures_by_agent.get(&key).copied().unwrap_or(0);
+            let failed = failed_count > 0;
+            let diff_family = agent_families
+                .get(&key)
+                .is_some_and(|fam| Some(fam) != first_family);
+            let tier = match (diff_family, failed) {
+                (true, true) => 0u8,
+                (true, false) => 1u8,
+                (false, true) => 2u8,
+                (false, false) => 3u8,
+            };
+            (tier, std::cmp::Reverse(failed_count), key)
+        })
+        .cloned();
+
+    match second {
+        Some(partner) => vec![first, partner],
+        None => vec![first],
+    }
+}
+
+fn format_huddle_failure_summary(
+    profile: &ItemFailureProfile,
+    agent_families: &BTreeMap<String, String>,
+) -> String {
+    if profile.failures_by_agent.is_empty() {
+        return format!(
+            "reached {} finished attempts",
+            profile.finished_handouts.max(0)
+        );
+    }
+    let parts: Vec<String> = profile
+        .failures_by_agent
+        .iter()
+        .map(|(key, count)| {
+            let name = profile
+                .display_agent_by_key
+                .get(key)
+                .map_or(key.as_str(), String::as_str);
+            match agent_families.get(key) {
+                Some(fam) => format!("`{name}` ({fam}): {count} failed"),
+                None => format!("`{name}`: {count} failed"),
+            }
+        })
+        .collect();
+    parts.join(", ")
+}
+
+async fn maybe_post_unblock_huddle(
+    store: &dyn BridgeStore,
+    goal: &Goal,
+    item: &WorkItem,
+    profile: &ItemFailureProfile,
+    state: &mut GoalHandoutPassState<'_>,
+    crew_allowlist: Option<&BTreeSet<String>>,
+) -> BridgeResult<bool> {
+    let ext_ref = format!(
+        "{GOAL_UNBLOCK_HUDDLE_EXTERNAL_REF_PREFIX}{}:{}",
+        goal.id, item.id
+    );
+    if store
+        .message_exists_by_external_ref(MessageSource::System, &ext_ref)
+        .await?
+    {
+        return Ok(false);
+    }
+    let scope = item_scope(&item.id);
+    if store
+        .goal_budget_spent(&item.project_slug, &scope, state.waiting.clone())
+        .await?
+    {
+        return Ok(false);
+    }
+    let huddle_agents = select_unblock_huddle_agents(
+        goal,
+        profile,
+        state.eligible_project_agents,
+        state.policy,
+        crew_allowlist,
+        state.agent_families,
+    );
+    if huddle_agents.is_empty() {
+        return Ok(false);
+    }
+    let pings = huddle_agents
+        .iter()
+        .map(|a| format!("@{a}"))
+        .collect::<Vec<_>>()
+        .join(" ");
+    let safe_title = sanitize_untrusted_snippet(&item.title, 140);
+    let safe_goal = sanitize_untrusted_snippet(&goal.title, 120);
+    let summary = format_huddle_failure_summary(profile, state.agent_families);
+    let body = format!(
+        "{pings} [Goal Unblock Huddle] {safe_title}\n\
+         Item: `{}` · Goal: {safe_goal} (`{}`)\n\
+         Auto-drive paused retries on this task ({summary}).\n\
+         2-turn huddle: diagnose the root cause together and split or re-scope this task \
+         (or mark `needs_human` if an operator decision is required).",
+        item.id, goal.id,
+    );
+    store
+        .post_message(PostMessage {
+            project_slug: item.project_slug.clone(),
+            channel: scope.clone(),
+            author_id: SYSTEM_AUTHOR_ID.to_string(),
+            author_display: Some("Bridge".to_string()),
+            author_role: Some(AgentRole::Agent),
+            body,
+            mentions: huddle_agents.clone(),
+            source: MessageSource::System,
+            external_ref: Some(ext_ref),
+        })
+        .await?;
+    for _ in 0..huddle_agents.len() {
+        state.waiting.push(scope.clone());
+    }
+    info!(
+        goal = %goal.id,
+        item = %item.id,
+        agents = ?huddle_agents,
+        "posted goal unblock huddle"
+    );
+    Ok(true)
+}
+
+async fn try_hand_out_goal_item(
+    store: &dyn BridgeStore,
+    state: &mut GoalHandoutPassState<'_>,
+    item: &WorkItem,
+    shift_id: &str,
+    crew_allowlist: Option<&BTreeSet<String>>,
+    profile: &ItemFailureProfile,
+) -> BridgeResult<bool> {
+    if item.needs_human {
+        return Ok(false);
+    }
+    let candidates = rank_goal_candidate_workers(
+        state.workers,
+        &item.project_slug,
+        state.policy,
+        crew_allowlist,
+        state.agent_families,
+        profile,
+    );
+    if candidates.is_empty() {
+        return Ok(false);
+    }
+    let scope = item_scope(&item.id);
+    if !store
+        .goal_scope_allows_agent_edits(&item.project_slug, &scope)
+        .await?
+        || store
+            .goal_budget_spent(&item.project_slug, &scope, state.waiting.clone())
+            .await?
+    {
+        return Ok(false);
+    }
+    for idx in candidates {
+        let task = HandOutTask {
+            shift_id: shift_id.to_string(),
+            item_id: item.id.clone(),
+            agent_id: state.workers[idx].agent_id.clone(),
+            lease_secs: LEASE_SECS,
+            allow_milestone_auto_drive: false,
+            allow_goal_auto_drive: true,
+        };
+        if let Some(handout) = store.hand_out_task(task).await? {
+            let selected_agent = state.workers[idx].agent_id.clone();
+            info!(
+                agent = %selected_agent,
+                item = %item.id,
+                shift = shift_id,
+                "goal auto-drive handed out a task"
+            );
+            state.workers[idx].free -= 1;
+            state.workers[idx].handed += 1;
+            state.waiting.push(scope);
+            if let Some((prior, prior_count)) = latest_other_agent_failure(profile, &selected_agent)
+            {
+                post_failure_handoff_note(
+                    store,
+                    item,
+                    &handout.id,
+                    &selected_agent,
+                    prior,
+                    prior_count,
+                    state.agent_families,
+                )
+                .await?;
+            }
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+fn is_shift_attempts_exhausted(
+    shift_id: &str,
+    item_id: &str,
+    handouts: &[WorkQueueHandout],
+) -> bool {
+    let mut returned = 0i64;
+    let mut finished = 0i64;
+    for handout in handouts {
+        if handout.shift_id != shift_id || handout.item_id != item_id {
+            continue;
+        }
+        match handout.state {
+            HandoutState::Open => return true,
+            HandoutState::Returned => returned += 1,
+            HandoutState::Finished => finished += 1,
+        }
+    }
+    returned > MAX_WORK_QUEUE_RETURNS || finished >= MAX_AUTO_DRIVE_FINISHED_ATTEMPTS
+}
+
+fn sort_goal_items_by_priority(items: &mut [&WorkItem]) {
+    items.sort_by(|a, b| {
+        (
+            priority_rank(a.priority),
+            a.created_at.as_str(),
+            a.id.as_str(),
+        )
+            .cmp(&(
+                priority_rank(b.priority),
+                b.created_at.as_str(),
+                b.id.as_str(),
+            ))
+    });
+}
+
+fn collect_goal_backlog_candidates<'a>(
+    goal: &Goal,
+    shift_id: &str,
+    goal_item_ids: &BTreeSet<String>,
+    state: &GoalHandoutPassState<'a>,
+) -> Vec<&'a WorkItem> {
+    let parents_with_open_subtasks: BTreeSet<&str> = state
+        .project_items
+        .iter()
+        .filter(|sub| !matches!(sub.status, ItemStatus::Merged | ItemStatus::Closed))
+        .filter_map(|sub| sub.parent_id.as_deref().map(str::trim))
+        .filter(|pid| !pid.is_empty())
+        .collect();
+
+    let mut backlog_candidates: Vec<&WorkItem> = state
+        .project_items
+        .iter()
+        .filter(|item| {
+            goal_item_ids.contains(&item.id)
+                && item.project_slug.eq_ignore_ascii_case(&goal.project_slug)
+                && item.status == ItemStatus::Backlog
+                && !item.needs_human
+                && item.archived_at.is_none()
+                && item.pr_number.is_none()
+                && !item.external_readonly
+                && matches!(item.kind, ItemKind::Task | ItemKind::Bug)
+                && !state.busy.contains(&item_scope(&item.id))
+                && !state.open_handout_item_ids.contains(&item.id)
+                && !parents_with_open_subtasks.contains(item.id.as_str())
+                && !is_shift_attempts_exhausted(shift_id, &item.id, state.project_handouts)
+        })
+        .collect();
+    sort_goal_items_by_priority(&mut backlog_candidates);
+    backlog_candidates
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn promote_and_hand_out_goal_backlog(
+    store: &dyn BridgeStore,
+    goal: &Goal,
+    shift_id: &str,
+    goal_item_ids: &BTreeSet<String>,
+    crew_allowlist: Option<&BTreeSet<String>>,
+    in_flight_items: &mut BTreeSet<String>,
+    max_concurrent: usize,
+    state: &mut GoalHandoutPassState<'_>,
+) -> BridgeResult<usize> {
+    let remaining_slots = max_concurrent.saturating_sub(in_flight_items.len());
+    if remaining_slots == 0 {
+        return Ok(0);
+    }
+    let backlog_candidates = collect_goal_backlog_candidates(goal, shift_id, goal_item_ids, state);
+
+    let mut promoted = 0usize;
+    let mut handed = 0usize;
+    for item in backlog_candidates {
+        if promoted >= remaining_slots || in_flight_items.len() >= max_concurrent {
+            break;
+        }
+        if candidate_worker_indices(
+            state.workers,
+            &goal.project_slug,
+            state.policy,
+            crew_allowlist,
+        )
+        .is_empty()
+        {
+            break;
+        }
+        if item_has_unresolved_blockers(store, item, state.items_by_id).await? {
+            continue;
+        }
+        let scope = item_scope(&item.id);
+        if !store
+            .goal_scope_allows_agent_edits(&item.project_slug, &scope)
+            .await?
+            || store
+                .goal_budget_spent(&item.project_slug, &scope, state.waiting.clone())
+                .await?
+        {
+            continue;
+        }
+        let Some(ready_item) = store.promote_backlog_item_to_ready(&item.id).await? else {
+            continue;
+        };
+        promoted += 1;
+        info!(
+            goal = %goal.id,
+            item = %ready_item.id,
+            "goal auto-drive promoted unblocked backlog item to ready"
+        );
+        let profile = load_item_failure_profile(
+            store,
+            shift_id,
+            &ready_item,
+            state.project_handouts,
+            state.agent_families,
+        )
+        .await?;
+        if try_hand_out_goal_item(
+            store,
+            state,
+            &ready_item,
+            shift_id,
+            crew_allowlist,
+            &profile,
+        )
+        .await?
+        {
+            in_flight_items.insert(ready_item.id.clone());
+            state.open_handout_item_ids.insert(ready_item.id);
+            handed += 1;
+        }
+    }
+    Ok(handed)
+}
+
 struct GoalHandoutPassState<'a> {
     policy: &'a EffectiveProjectPolicy,
     workers: &'a mut [Worker],
@@ -1275,20 +2066,30 @@ struct GoalHandoutPassState<'a> {
     project_handouts: &'a [WorkQueueHandout],
     project_items: &'a [WorkItem],
     items_by_id: &'a BTreeMap<&'a str, &'a WorkItem>,
+    agent_families: &'a BTreeMap<String, String>,
+    eligible_project_agents: &'a [String],
 }
 
-async fn hand_out_single_auto_drive_goal(
-    store: &dyn BridgeStore,
-    goal: &Goal,
-    state: &mut GoalHandoutPassState<'_>,
-) -> BridgeResult<usize> {
-    let goal_item_ids = resolve_goal_item_ids(goal, state.project_items);
-    if goal_item_ids.is_empty() {
-        return Ok(0);
+fn goal_crew_allowlist(goal: &Goal) -> Option<BTreeSet<String>> {
+    if goal.autonomy.crew.is_empty() {
+        None
+    } else {
+        Some(
+            goal.autonomy
+                .crew
+                .iter()
+                .map(|m| m.agent_id.trim().to_ascii_lowercase())
+                .filter(|s| !s.is_empty())
+                .collect(),
+        )
     }
+}
 
-    let max_concurrent = goal.autonomy.max_concurrent_tasks as usize;
-    let mut in_flight_items: BTreeSet<String> = BTreeSet::new();
+fn collect_goal_in_flight_items(
+    goal_item_ids: &BTreeSet<String>,
+    state: &GoalHandoutPassState<'_>,
+) -> BTreeSet<String> {
+    let mut in_flight_items = BTreeSet::new();
     for item in state.project_items {
         if !goal_item_ids.contains(&item.id) {
             continue;
@@ -1303,77 +2104,96 @@ async fn hand_out_single_auto_drive_goal(
             in_flight_items.insert(item.id.clone());
         }
     }
-    if in_flight_items.len() >= max_concurrent {
-        return Ok(0);
-    }
+    in_flight_items
+}
 
-    let crew_allowlist: Option<BTreeSet<String>> = if goal.autonomy.crew.is_empty() {
-        None
-    } else {
-        Some(
-            goal.autonomy
-                .crew
-                .iter()
-                .map(|m| m.agent_id.trim().to_ascii_lowercase())
-                .filter(|s| !s.is_empty())
-                .collect(),
-        )
-    };
-    let shift_id = goal_auto_drive_shift_id(&goal.id);
-
+fn collect_goal_ready_candidates<'a>(
+    goal: &Goal,
+    goal_item_ids: &BTreeSet<String>,
+    state: &GoalHandoutPassState<'a>,
+) -> Vec<&'a WorkItem> {
     let mut candidates: Vec<&WorkItem> = state
         .project_items
         .iter()
         .filter(|item| {
             goal_item_ids.contains(&item.id)
                 && item.project_slug.eq_ignore_ascii_case(&goal.project_slug)
+                && !item.needs_human
                 && item.status == ItemStatus::Ready
                 && item.archived_at.is_none()
                 && item.pr_number.is_none()
                 && matches!(item.kind, ItemKind::Task | ItemKind::Bug)
                 && !state.busy.contains(&item_scope(&item.id))
                 && !state.open_handout_item_ids.contains(&item.id)
-                && !is_work_queue_item_blocked(
-                    &shift_id,
-                    &item.id,
-                    &item.updated_at,
-                    state.project_handouts,
-                )
         })
         .collect();
-    candidates.sort_by(|a, b| {
-        (
-            priority_rank(a.priority),
-            a.created_at.as_str(),
-            a.id.as_str(),
-        )
-            .cmp(&(
-                priority_rank(b.priority),
-                b.created_at.as_str(),
-                b.id.as_str(),
-            ))
-    });
+    sort_goal_items_by_priority(&mut candidates);
+    candidates
+}
+
+async fn hand_out_single_auto_drive_goal(
+    store: &dyn BridgeStore,
+    goal: &Goal,
+    state: &mut GoalHandoutPassState<'_>,
+) -> BridgeResult<usize> {
+    let goal_item_ids = resolve_goal_item_ids(goal, state.project_items);
+    if goal_item_ids.is_empty() {
+        return Ok(0);
+    }
+
+    let max_concurrent = goal.autonomy.max_concurrent_tasks as usize;
+    let mut in_flight_items = collect_goal_in_flight_items(&goal_item_ids, state);
+    if in_flight_items.len() >= max_concurrent {
+        return Ok(0);
+    }
+
+    let crew_allowlist = goal_crew_allowlist(goal);
+    let shift_id = goal_auto_drive_shift_id(&goal.id);
+    let candidates = collect_goal_ready_candidates(goal, &goal_item_ids, state);
 
     let mut handed = 0usize;
     for item in candidates {
-        if in_flight_items.len() >= max_concurrent {
-            break;
-        }
         if item_has_unresolved_blockers(store, item, state.items_by_id).await? {
             continue;
         }
-        if try_hand_out_item(
+        let profile = load_item_failure_profile(
             store,
-            state.policy,
-            state.workers,
-            state.waiting,
+            &shift_id,
             item,
-            HandoutTarget {
-                shift_id: &shift_id,
-                allow_milestone_auto_drive: false,
-                allow_goal_auto_drive: true,
-                crew_allowlist: crew_allowlist.as_ref(),
-            },
+            state.project_handouts,
+            state.agent_families,
+        )
+        .await?;
+        let has_alt_family = has_untried_alternate_family(
+            state.workers,
+            &goal.project_slug,
+            state.policy,
+            crew_allowlist.as_ref(),
+            state.agent_families,
+            &profile,
+        );
+        if should_trigger_unblock_huddle(&profile, has_alt_family) {
+            maybe_post_unblock_huddle(store, goal, item, &profile, state, crew_allowlist.as_ref())
+                .await?;
+            continue;
+        }
+        if in_flight_items.len() >= max_concurrent
+            || is_work_queue_item_blocked(
+                &shift_id,
+                &item.id,
+                &item.updated_at,
+                state.project_handouts,
+            )
+        {
+            continue;
+        }
+        if try_hand_out_goal_item(
+            store,
+            state,
+            item,
+            &shift_id,
+            crew_allowlist.as_ref(),
+            &profile,
         )
         .await?
         {
@@ -1382,13 +2202,29 @@ async fn hand_out_single_auto_drive_goal(
             handed += 1;
         }
     }
+
+    if in_flight_items.len() < max_concurrent {
+        handed += promote_and_hand_out_goal_backlog(
+            store,
+            goal,
+            &shift_id,
+            &goal_item_ids,
+            crew_allowlist.as_ref(),
+            &mut in_flight_items,
+            max_concurrent,
+            state,
+        )
+        .await?;
+    }
     Ok(handed)
 }
 
 /// Hands out ready tasks belonging to active `auto_drive` goals (direct links, their children, and
 /// items inside linked milestones) on `project_slug` when no human `WorkQueueShift` covers the
-/// project. Respects per-goal `max_concurrent_tasks`, `crew` filtering, `daily_turn_budget`, and
-/// avoids double-handing out items already claimed by `auto_drive` milestones.
+/// project. Respects per-goal `max_concurrent_tasks`, `crew` filtering, `daily_turn_budget`,
+/// auto-promotes unblocked backlog items when capacity remains, routes retries across model
+/// families after repeated failures, and avoids double-handing out items already claimed by
+/// `auto_drive` milestones.
 async fn hand_out_auto_drive_goals(
     store: &dyn BridgeStore,
     config: &DispatchConfig,
@@ -1431,9 +2267,9 @@ async fn hand_out_auto_drive_goals(
         now,
     )
     .await?;
-    if workers.is_empty() {
-        return Ok(0);
-    }
+    let agent_families = load_agent_model_families(store).await?;
+    let eligible_project_agents =
+        collect_eligible_project_agents(store, config, project_slug, &policy, &workers).await?;
 
     let mut waiting: Vec<String> = all_open_handouts
         .iter()
@@ -1457,6 +2293,8 @@ async fn hand_out_auto_drive_goals(
         project_handouts: &project_handouts,
         project_items: &project_items,
         items_by_id: &items_by_id,
+        agent_families: &agent_families,
+        eligible_project_agents: &eligible_project_agents,
     };
 
     let mut handed = 0usize;

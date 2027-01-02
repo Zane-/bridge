@@ -2581,6 +2581,7 @@ fn build_pr_create_input(
         blocked_by: Vec::new(),
         acceptance_criteria: Vec::new(),
         external_readonly: false,
+        needs_human: false,
         milestone_id: None,
         from_github_sync: true,
         // Fork PRs (`isCrossRepository != Some(false)`) must never trigger CI autopilot wakeups

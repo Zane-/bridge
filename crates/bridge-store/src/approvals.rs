@@ -2151,6 +2151,7 @@ mod tests {
                 blocked_by: Vec::new(),
                 acceptance_criteria: Vec::new(),
                 external_readonly: false,
+                needs_human: false,
                 milestone_id: None,
                 from_github_sync: true,
                 allow_checks_event: false,

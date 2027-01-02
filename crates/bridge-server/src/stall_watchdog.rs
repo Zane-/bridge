@@ -1381,7 +1381,7 @@ async fn maybe_post_stall_wakeup(
     let Some(item) = store.get_item(&stalled.item_id).await? else {
         return Ok(false);
     };
-    if item.is_fork {
+    if item.is_fork || item.needs_human {
         return Ok(false);
     }
     let attempt = history
@@ -1745,6 +1745,7 @@ mod tests {
             blocked_by: Vec::new(),
             acceptance_criteria: Vec::new(),
             external_readonly: false,
+            needs_human: false,
             milestone_id: None,
             archived_at: None,
             created_at: format_timestamp(updated_at),

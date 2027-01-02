@@ -109,6 +109,36 @@ test('creates a qualitative checklist goal on fullscreen /goal/:id with tabs, se
   await page.getByRole('textbox', { name: 'Daily turn budget' }).fill('45');
   await page.getByRole('button', { name: 'Save goal settings' }).click();
   await expect(page.getByText('45 turns / day (UTC) · daily turn budget').first()).toBeVisible();
+  await expect(visibleText(page, '0/45 turns')).toBeVisible();
+
+  // Set, verify persistence, and clear Steering Focus inline on Overview.
+  await page.getByRole('button', { name: 'Set Focus' }).click();
+  await page
+    .getByRole('textbox', { name: 'Steering focus' })
+    .fill('Prioritize input latency before secondary visual polish');
+  await page.getByRole('button', { name: 'Save Focus' }).click();
+  await expect(page.getByRole('button', { name: 'Edit Steering Focus' })).toBeVisible();
+  await expect(
+    visibleText(page, 'Prioritize input latency before secondary visual polish'),
+  ).toBeVisible();
+
+  const focusSavedRes = await page.request.get(`${hub.url}/api/goals/${created!.id}`);
+  expect(focusSavedRes.ok()).toBe(true);
+  const focusSavedGoal = (await focusSavedRes.json()) as { steering_focus?: string | null };
+  expect(focusSavedGoal.steering_focus).toBe(
+    'Prioritize input latency before secondary visual polish',
+  );
+
+  await page.getByRole('button', { name: 'Edit Steering Focus' }).click();
+  await page.getByRole('button', { name: 'Clear', exact: true }).click();
+  await expect(page.getByRole('button', { name: 'Set Focus' })).toBeVisible();
+  await expect(
+    page.getByText('Prioritize input latency before secondary visual polish'),
+  ).toHaveCount(0);
+  const focusClearedRes = await page.request.get(`${hub.url}/api/goals/${created!.id}`);
+  expect(focusClearedRes.ok()).toBe(true);
+  const focusClearedGoal = (await focusClearedRes.json()) as { steering_focus?: string | null };
+  expect(focusClearedGoal.steering_focus ?? null).toBeNull();
 
   // Open the Goal actions dropdown menu to activate the goal, then confirm Round 1 check-in kicks off.
   await actionsBtn.click();
@@ -187,12 +217,38 @@ test('creates a qualitative checklist goal on fullscreen /goal/:id with tabs, se
   });
   expect(msLinkRes.ok()).toBe(true);
 
-  // Check the Work tab surfaces BOTH directly linked items and tasks inside linked milestones.
+  // Check the Work tab groups tasks under linked Milestones + Unassigned / Direct Tasks.
   await page.reload();
   await tab(page, 'Work').click();
   await expect(page.getByText('Input Latency Wave').first()).toBeVisible();
+  await expect(page.getByText('0/1 done').first()).toBeVisible();
+  await expect(page.getByText('Unassigned / Direct Tasks').first()).toBeVisible();
   await expect(page.getByText('Optimize brush frame pacing').first()).toBeVisible();
   await expect(page.getByText('Trim scroll event overhead').first()).toBeVisible();
+
+  // Flag a linked item as Needs Human in Work, verify it surfaces in Overview "Your Turn", then hand back.
+  await page
+    .getByRole('button', { name: 'Mark Optimize brush frame pacing as Needs Human' })
+    .click();
+  await expect(
+    page.getByRole('button', { name: 'Return Optimize brush frame pacing to Auto-Drive' }),
+  ).toBeVisible();
+  const humanItemRes = await page.request.get(`${hub.url}/api/items/${linkedItem.id}`);
+  expect(humanItemRes.ok()).toBe(true);
+  const humanItem = (await humanItemRes.json()) as { needs_human?: boolean };
+  expect(humanItem.needs_human).toBe(true);
+
+  await tab(page, 'Overview').click();
+  await expect(visibleText(page, 'Your Turn (1)')).toBeVisible();
+  await expect(visibleText(page, 'Optimize brush frame pacing')).toBeVisible();
+  await page
+    .getByRole('button', { name: 'Hand back Optimize brush frame pacing to agents' })
+    .click();
+  await expect(page.getByText('Your Turn (1)')).toHaveCount(0);
+  const autoDriveItemRes = await page.request.get(`${hub.url}/api/items/${linkedItem.id}`);
+  expect(autoDriveItemRes.ok()).toBe(true);
+  const autoDriveItem = (await autoDriveItemRes.json()) as { needs_human?: boolean };
+  expect(autoDriveItem.needs_human).toBe(false);
 
   // Check the Meetings tab displays scheduled meetings and allows adding a new repeatable meeting.
   await tab(page, 'Meetings').click();
@@ -392,4 +448,95 @@ test('crafts a goal with multiple agents as a Goals draft card hidden from Threa
   await page.goto(`${hub.url}/chat`);
   await tab(page, 'Threads').click();
   await expect(page.getByText('Crisp frame pacing').first()).toBeVisible();
+});
+
+test('displays live turn burn and per-agent breakdown on goal detail and goal cards', async ({
+  page,
+  hub,
+}) => {
+  await signIn(page, hub);
+  for (const agent of [
+    { agent_id: 'dev-a', display_name: 'Agent A' },
+    { agent_id: 'dev-b', display_name: 'Agent B' },
+  ]) {
+    const res = await page.request.post(`${hub.url}/api/agents`, { data: agent });
+    expect(res.ok()).toBe(true);
+  }
+
+  const createRes = await page.request.post(`${hub.url}/api/projects/smoke/goals`, {
+    data: {
+      title: 'Live burn telemetry goal',
+      statement: 'Verify live turn burn bar and per-agent chips.',
+      kind: 'checklist',
+      status: 'active',
+      daily_turn_budget: 40,
+      checklist: [{ text: 'Benchmark harness green' }],
+    },
+  });
+  expect(createRes.ok()).toBe(true);
+  const created = (await createRes.json()) as { id: string };
+
+  // Upload a tiny 1x1 PNG and attach it to goal evidence to verify the Proof & Renders Gallery.
+  const tinyPngBase64 =
+    'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO7Z0WQAAAAASUVORK5CYII=';
+  const uploadRes = await page.request.post(`${hub.url}/api/attachments`, {
+    data: {
+      project_slug: 'smoke',
+      filename: 'render-proof.png',
+      content_type: 'image/png',
+      data_base64: tinyPngBase64,
+    },
+  });
+  expect(uploadRes.ok()).toBe(true);
+  const uploaded = (await uploadRes.json()) as { id: string };
+  const evRes = await page.request.post(`${hub.url}/api/goals/${created.id}/evidence`, {
+    data: {
+      source: 'hypothesis',
+      summary: 'Reference render capture',
+      attachment_id: uploaded.id,
+    },
+  });
+  expect(evRes.ok()).toBe(true);
+
+  const augmentTurnBurn = (goalObj: Record<string, unknown>) =>
+    goalObj.id === created.id
+      ? {
+          ...goalObj,
+          turns_used_today: 23,
+          turns_by_agent: { 'dev-a': 14, 'dev-b': 9 },
+        }
+      : goalObj;
+
+  await page.route(`**/api/goals/${created.id}`, async (route) => {
+    if (route.request().method() !== 'GET') return route.fallback();
+    const res = await route.fetch();
+    const json = (await res.json()) as Record<string, unknown>;
+    return route.fulfill({ response: res, json: augmentTurnBurn(json) });
+  });
+  await page.route('**/api/projects/smoke/goals*', async (route) => {
+    if (route.request().method() !== 'GET') return route.fallback();
+    const res = await route.fetch();
+    const json = (await res.json()) as Record<string, unknown>[];
+    return route.fulfill({ response: res, json: json.map(augmentTurnBurn) });
+  });
+
+  await page.goto(`${hub.url}/goal/${created.id}`);
+  await expect(visibleText(page, '23/40 turns')).toBeVisible();
+  await expect(visibleText(page, 'Agent A 14')).toBeVisible();
+  await expect(visibleText(page, 'Agent B 9')).toBeVisible();
+
+  // Compact Proof & Renders strip appears on Overview and jumps to Experiments full gallery + lightbox.
+  await expect(visibleText(page, 'PROOF & RENDERS (1)')).toBeVisible();
+  await page.getByRole('button', { name: 'View all proof and renders' }).click();
+  await expect(visibleText(page, 'PROOF & RENDERS (1)')).toBeVisible();
+  await page.getByRole('button', { name: /Open proof Evidence: Reference render capture/ }).click();
+  await expect(page.getByRole('button', { name: 'Close proof preview' })).toBeVisible();
+  await page.getByRole('button', { name: 'Close proof preview' }).click();
+  await expect(page.getByRole('button', { name: 'Close proof preview' })).toHaveCount(0);
+
+  await page.getByRole('button', { name: 'All Goals' }).click();
+  await expect(visibleText(page, 'Live burn telemetry goal')).toBeVisible();
+  await expect(visibleText(page, '23/40 turns')).toBeVisible();
+  await expect(visibleText(page, 'Agent A 14')).toBeVisible();
+  await expect(visibleText(page, 'Agent B 9')).toBeVisible();
 });

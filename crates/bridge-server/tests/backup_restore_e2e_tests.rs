@@ -134,6 +134,7 @@ async fn seed_hub(
             blocked_by: vec![],
             acceptance_criteria: vec![],
             external_readonly: false,
+            needs_human: false,
             milestone_id: None,
             from_github_sync: false,
             allow_checks_event: false,

@@ -20,8 +20,8 @@ use crate::approvals::{
     cancel_pending_goal_decision_cards_in_tx, create_approval_in_tx, fetch_approval_by_id,
 };
 use crate::goals::{
-    EVIDENCE_COLUMNS, GOAL_COLUMNS, attach_links_for_goals, fetch_goal_raw, list_goal_links,
-    row_to_evidence, row_to_goal, verify_and_apply_hub_measurement,
+    EVIDENCE_COLUMNS, GOAL_COLUMNS, attach_links_for_goals, attach_live_turn_usage, fetch_goal_raw,
+    list_goal_links, row_to_evidence, row_to_goal, verify_and_apply_hub_measurement,
 };
 use crate::helpers::{
     bool_to_i64, decode_json, encode_json, map_sqlite_err, normalize_tags, parse_stored_enum,
@@ -124,7 +124,9 @@ pub(crate) fn list_active_goals_for_checkin(conn: &Connection) -> BridgeResult<V
     for row in rows {
         goals.push(row.map_err(|err| map_sqlite_err("read active goal row", &err))??);
     }
-    attach_links_for_goals(conn, goals)
+    let mut goals = attach_links_for_goals(conn, goals)?;
+    attach_live_turn_usage(conn, &mut goals)?;
+    Ok(goals)
 }
 
 pub(crate) fn list_goal_checkins(
@@ -1032,6 +1034,7 @@ pub(crate) fn finalize_goal_checkin(
     let mut updated_goal = fetch_goal_raw(&tx, &goal_after.id)?
         .ok_or_else(|| BridgeError::Storage("goal vanished after finalize".into()))?;
     updated_goal.links = list_goal_links(&tx, &updated_goal.id)?;
+    attach_live_turn_usage(&tx, std::slice::from_mut(&mut updated_goal))?;
     tx.commit()
         .map_err(|err| map_sqlite_err("commit finalize_goal_checkin tx", &err))?;
     Ok(Some(FinalizeGoalCheckinOutcome {
@@ -1429,6 +1432,7 @@ pub(crate) fn apply_goal_checkin_decision(
     let mut refreshed = fetch_goal_raw(&tx, &goal.id)?
         .ok_or_else(|| BridgeError::Storage("goal vanished after applying decision".into()))?;
     refreshed.links = list_goal_links(&tx, &goal.id)?;
+    attach_live_turn_usage(&tx, std::slice::from_mut(&mut refreshed))?;
     tx.commit()
         .map_err(|err| map_sqlite_err("commit apply_goal_checkin_decision tx", &err))?;
     Ok((Some(refreshed), cancelled))

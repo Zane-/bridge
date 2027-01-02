@@ -282,6 +282,9 @@ pub struct CreateItem {
     /// When `true`, marks this item as a read-only mirror of an external tracker (e.g. git tasks).
     #[serde(default)]
     pub external_readonly: bool,
+    /// When `true`, marks this item as requiring human operator attention.
+    #[serde(default)]
+    pub needs_human: bool,
     /// Optional roadmap milestone ID (must belong to the same project).
     #[serde(default)]
     pub milestone_id: Option<String>,
@@ -386,6 +389,9 @@ pub struct UpdateItem {
     /// Soft-archive (`Some(true)`) or restore (`Some(false)`) the item.
     #[serde(default)]
     pub archived: Option<bool>,
+    /// Mark (`Some(true)`) or clear (`Some(false)`) the human-required flag.
+    #[serde(default)]
+    pub needs_human: Option<bool>,
     /// Server-side `author_id` reassignment when attaching a PR for the first time to a task/bug
     /// filed by someone else (e.g. human or another agent); never deserialized from external APIs.
     #[serde(skip)]
@@ -1412,6 +1418,16 @@ pub trait BridgeStore: Send + Sync {
 
     /// Applies partial updates to an existing work item and broadcasts [`HubEvent::ItemUpdated`].
     async fn update_item(&self, item_id: &str, patch: UpdateItem) -> BridgeResult<WorkItem>;
+
+    /// Atomically transitions a backlog work item to `ready` when `needs_human = false`,
+    /// `archived_at` is `None`, `pr_number` is `None`, and `external_readonly = false`,
+    /// returning `Ok(Some(item))` and broadcasting [`HubEvent::ItemUpdated`] when promoted.
+    async fn promote_backlog_item_to_ready(&self, item_id: &str) -> BridgeResult<Option<WorkItem>> {
+        let _ = item_id;
+        Err(crate::BridgeError::Storage(
+            "promote_backlog_item_to_ready is not implemented for this store".to_string(),
+        ))
+    }
 
     /// Permanently deletes a work item along with its discussion messages and broadcasts
     /// [`HubEvent::ItemDeleted`].
@@ -3675,6 +3691,15 @@ pub trait BridgeStore: Send + Sync {
         Ok(Vec::new())
     }
 
+    /// Returns the latest `completed_at` RFC 3339 UTC timestamp across all `completed` meetings
+    /// on `goal_id`, if any (used for cross-meeting cooldowns).
+    async fn last_goal_meeting_completed_at(&self, goal_id: &str) -> BridgeResult<Option<String>> {
+        let _ = goal_id;
+        Err(crate::BridgeError::Storage(
+            "last_goal_meeting_completed_at is not implemented for this store".to_string(),
+        ))
+    }
+
     /// Applies an incremental state-machine update to a [`crate::GoalMeeting`].
     async fn advance_goal_meeting(
         &self,
@@ -4920,6 +4945,9 @@ pub trait BridgeStore: Send + Sync {
 
     /// Subscribes to live [`HubEvent`] notifications for SSE streams and `bridge_wait`.
     fn subscribe(&self) -> broadcast::Receiver<HubEvent>;
+
+    /// Broadcasts a live [`HubEvent`] to subscribers without mutating storage.
+    fn emit_event(&self, _event: HubEvent) {}
 }
 
 fn calls_unsupported() -> crate::BridgeError {

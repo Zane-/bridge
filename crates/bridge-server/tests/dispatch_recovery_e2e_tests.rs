@@ -1684,6 +1684,7 @@ async fn a_claimed_in_progress_worktree_task_requeues_after_restart_despite_inte
             blocked_by: vec![],
             acceptance_criteria: vec![],
             external_readonly: false,
+            needs_human: false,
             milestone_id: None,
             from_github_sync: false,
             allow_checks_event: false,

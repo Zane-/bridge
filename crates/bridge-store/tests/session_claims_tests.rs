@@ -61,6 +61,7 @@ async fn make_item(
             blocked_by,
             acceptance_criteria: Vec::new(),
             external_readonly: false,
+            needs_human: false,
             milestone_id: None,
             from_github_sync: false,
             allow_checks_event: false,

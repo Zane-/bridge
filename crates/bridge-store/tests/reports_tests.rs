@@ -335,6 +335,7 @@ fn pr_item(slug: &str, title: &str, pr_number: u64) -> CreateItem {
         blocked_by: vec![],
         acceptance_criteria: vec![],
         external_readonly: false,
+        needs_human: false,
         milestone_id: None,
         from_github_sync: false,
         allow_checks_event: false,

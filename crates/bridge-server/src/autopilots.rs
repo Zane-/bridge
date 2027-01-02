@@ -1001,6 +1001,7 @@ mod tests {
                 blocked_by: vec![],
                 acceptance_criteria: vec![],
                 external_readonly: false,
+                needs_human: false,
                 milestone_id: None,
                 from_github_sync: false,
                 allow_checks_event: false,
@@ -1083,6 +1084,7 @@ mod tests {
                 blocked_by: vec![],
                 acceptance_criteria: vec![],
                 external_readonly: false,
+                needs_human: false,
                 milestone_id: None,
                 from_github_sync: false,
                 allow_checks_event: false,
@@ -1223,35 +1225,7 @@ mod tests {
             .unwrap();
 
         let sha = "d".repeat(40);
-        let item = state
-            .store
-            .create_item(CreateItem {
-                project_slug: "bridge".to_string(),
-                external_id: None,
-                title: "Fix auth".to_string(),
-                kind: ItemKind::Pr,
-                status: Some(ItemStatus::InReview),
-                priority: Priority::P1,
-                description: String::new(),
-                author_id: "neon-mac".to_string(),
-                author_model: Some("gemini-neon-high".to_string()),
-                pr_number: Some(44),
-                pr_url: None,
-                branch: None,
-                head_sha: Some(sha.clone()),
-                checks_status: None,
-                is_draft: false,
-                is_fork: false,
-                parent_id: None,
-                blocked_by: vec![],
-                acceptance_criteria: vec![],
-                external_readonly: false,
-                milestone_id: None,
-                from_github_sync: false,
-                allow_checks_event: false,
-            })
-            .await
-            .unwrap();
+        let item = create_test_pr(&state, 44, "Fix auth", sha.clone()).await;
 
         let rev1 = state
             .store
@@ -1338,6 +1312,7 @@ mod tests {
                 blocked_by: vec![],
                 acceptance_criteria: vec![],
                 external_readonly: false,
+                needs_human: false,
                 milestone_id: None,
                 from_github_sync: false,
                 allow_checks_event: false,
@@ -1524,6 +1499,7 @@ mod tests {
                 blocked_by: vec![],
                 acceptance_criteria: vec![],
                 external_readonly: false,
+                needs_human: false,
                 from_github_sync: false,
                 allow_checks_event: false,
                 milestone_id: None,
@@ -1635,6 +1611,7 @@ mod tests {
                 blocked_by: vec![],
                 acceptance_criteria: vec![],
                 external_readonly: false,
+                needs_human: false,
                 from_github_sync: true,
                 allow_checks_event: false,
                 milestone_id: None,
@@ -1761,6 +1738,7 @@ mod tests {
                 blocked_by: vec![],
                 acceptance_criteria: vec![],
                 external_readonly: false,
+                needs_human: false,
                 from_github_sync: false,
                 allow_checks_event: false,
                 milestone_id: None,

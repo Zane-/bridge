@@ -2317,6 +2317,7 @@ async fn reconcile_stale_merge_approvals_cancels_merged_prs_and_keeps_open_ones(
             blocked_by: vec![],
             acceptance_criteria: vec![],
             external_readonly: false,
+            needs_human: false,
             milestone_id: None,
             from_github_sync: true,
             allow_checks_event: false,

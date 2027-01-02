@@ -11,12 +11,12 @@ use bridge_core::{
     GoalLink, GoalLinkKind, GoalStatus, GoalStopReason, MAX_GOAL_CHECKLIST_ITEMS,
     MAX_GOAL_CHECKLIST_PROOF_CHARS, MAX_GOAL_CHECKLIST_TEXT_CHARS, MAX_GOAL_DAILY_TURN_BUDGET,
     MAX_GOAL_EVIDENCE_LIMIT, MAX_GOAL_EVIDENCE_SUMMARY_CHARS, MAX_GOAL_METRIC_NAME_CHARS,
-    MAX_GOAL_METRIC_UNIT_CHARS, MAX_GOAL_STATEMENT_CHARS, MAX_GOAL_SUITE_NAME_CHARS,
-    MAX_GOAL_TITLE_CHARS, MAX_GOALS_PER_PROJECT, MAX_STOP_AFTER_FLAT_CHECKINS, RecordGoalEvidence,
-    SYSTEM_AUTHOR_ID, THREAD_CATEGORY_GOALS, THREAD_TAG_GOAL_DRAFT, ThreadWakeMode, UpdateGoal,
-    UpdateGoalAutonomy, VerificationState, apply_goal_autonomy_patch, authorize_goal_update,
-    compute_goal_progress, is_full_commit_sha, now_rfc3339, validate_finite_number,
-    validate_numeric_bounds,
+    MAX_GOAL_METRIC_UNIT_CHARS, MAX_GOAL_STATEMENT_CHARS, MAX_GOAL_STEERING_FOCUS_CHARS,
+    MAX_GOAL_SUITE_NAME_CHARS, MAX_GOAL_TITLE_CHARS, MAX_GOALS_PER_PROJECT,
+    MAX_STOP_AFTER_FLAT_CHECKINS, RecordGoalEvidence, SYSTEM_AUTHOR_ID, THREAD_CATEGORY_GOALS,
+    THREAD_TAG_GOAL_DRAFT, ThreadWakeMode, UpdateGoal, UpdateGoalAutonomy, VerificationState,
+    apply_goal_autonomy_patch, authorize_goal_update, compute_goal_progress, is_full_commit_sha,
+    now_rfc3339, now_utc, start_of_utc_day, validate_finite_number, validate_numeric_bounds,
 };
 use rusqlite::{
     Connection, OptionalExtension, Row, TransactionBehavior, params, params_from_iter, types::Value,
@@ -32,7 +32,7 @@ pub(crate) const GOAL_COLUMNS: &str = "id, project_slug, title, statement, kind,
      metric_unit, direction, verify_suite, baseline_value, current_value, target_value, \
      checklist_json, daily_turn_budget, checkin_cadence, stop_after_flat_checkins, thread_id, \
      created_by, created_at, updated_at, agent_edits, auto_merge, autonomy_level, auto_drive, \
-     auto_resume_daily, max_concurrent_tasks, crew_json, paused_reason, paused_at";
+     auto_resume_daily, max_concurrent_tasks, crew_json, paused_reason, paused_at, steering_focus";
 
 pub(crate) const EVIDENCE_COLUMNS: &str = "id, goal_id, project_slug, source, value, verification_run_id, \
      commit_sha, attachment_id, summary, recorded_by, created_at";
@@ -258,6 +258,9 @@ pub(crate) fn row_to_goal(row: &Row<'_>) -> BridgeResult<Goal> {
         autonomy,
         paused_reason,
         paused_at: get_opt_str(29, "paused_at")?,
+        steering_focus: get_opt_str(30, "steering_focus")?,
+        turns_used_today: 0,
+        turns_by_agent: BTreeMap::new(),
         created_by: get_str(18, "created_by")?,
         created_at: get_str(19, "created_at")?,
         updated_at: get_str(20, "updated_at")?,
@@ -444,6 +447,80 @@ fn attach_links(conn: &Connection, mut goals: Vec<Goal>) -> BridgeResult<Vec<Goa
     Ok(goals)
 }
 
+/// Populates live UTC-day turn totals (`turns_used_today` and `turns_by_agent`) from
+/// `dispatch_runs` (`started_at >= start_of_utc_day(now_utc())`, `state != 'retired'`) across
+/// each goal's [`crate::claim_guards::goal_scope_keys`].
+pub(crate) fn attach_live_turn_usage(conn: &Connection, goals: &mut [Goal]) -> BridgeResult<()> {
+    if goals.is_empty() {
+        return Ok(());
+    }
+    let since = start_of_utc_day(now_utc());
+    let unique_projects: BTreeSet<String> = goals.iter().map(|g| g.project_slug.clone()).collect();
+    let mut by_project: BTreeMap<String, BTreeMap<String, Vec<(String, u32)>>> = BTreeMap::new();
+    for project_slug in unique_projects {
+        let mut stmt = conn
+            .prepare(
+                "SELECT scope_key, agent_id, COUNT(*)
+                 FROM dispatch_runs
+                 WHERE project_slug = ?1
+                   AND started_at >= ?2
+                   AND state != 'retired'
+                 GROUP BY scope_key, agent_id",
+            )
+            .map_err(|err| map_sqlite_err("prepare live goal turn usage", &err))?;
+        let rows = stmt
+            .query_map(params![project_slug, since], |row| {
+                Ok((
+                    row.get::<_, String>(0)?,
+                    row.get::<_, String>(1)?,
+                    row.get::<_, i64>(2)?,
+                ))
+            })
+            .map_err(|err| map_sqlite_err("query live goal turn usage", &err))?;
+        let mut by_scope: BTreeMap<String, Vec<(String, u32)>> = BTreeMap::new();
+        for row in rows {
+            let (scope_key, agent_id, count_i64) =
+                row.map_err(|err| map_sqlite_err("read live goal turn usage row", &err))?;
+            let count = u32::try_from(count_i64.max(0)).unwrap_or(u32::MAX);
+            if count > 0 {
+                by_scope
+                    .entry(scope_key.trim().to_string())
+                    .or_default()
+                    .push((agent_id, count));
+            }
+        }
+        by_project.insert(project_slug, by_scope);
+    }
+
+    for goal in goals {
+        goal.turns_used_today = 0;
+        goal.turns_by_agent.clear();
+        let Some(by_scope) = by_project.get(&goal.project_slug) else {
+            continue;
+        };
+        if by_scope.is_empty() {
+            continue;
+        }
+        let scopes: BTreeSet<String> = crate::claim_guards::goal_scope_keys(conn, &goal.id)?
+            .into_iter()
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+            .collect();
+        let mut total = 0u32;
+        for scope in scopes {
+            if let Some(entries) = by_scope.get(&scope) {
+                for (agent_id, count) in entries {
+                    let entry = goal.turns_by_agent.entry(agent_id.clone()).or_insert(0);
+                    *entry = entry.saturating_add(*count);
+                    total = total.saturating_add(*count);
+                }
+            }
+        }
+        goal.turns_used_today = total;
+    }
+    Ok(())
+}
+
 pub(crate) fn list_goals(conn: &Connection, filter: &GoalFilter) -> BridgeResult<Vec<Goal>> {
     let project_slug = require_non_empty("project_slug", &filter.project_slug)?;
     let mut sql = format!("SELECT {GOAL_COLUMNS} FROM goals WHERE project_slug = ?1");
@@ -463,7 +540,9 @@ pub(crate) fn list_goals(conn: &Connection, filter: &GoalFilter) -> BridgeResult
     for row in rows {
         goals.push(row.map_err(|err| map_sqlite_err("read goals row", &err))??);
     }
-    attach_links(conn, goals)
+    let mut goals = attach_links(conn, goals)?;
+    attach_live_turn_usage(conn, &mut goals)?;
+    Ok(goals)
 }
 
 pub(crate) fn get_goal(conn: &Connection, goal_id: &str) -> BridgeResult<Option<Goal>> {
@@ -471,6 +550,7 @@ pub(crate) fn get_goal(conn: &Connection, goal_id: &str) -> BridgeResult<Option<
         return Ok(None);
     };
     goal.links = list_goal_links(conn, &goal.id)?;
+    attach_live_turn_usage(conn, std::slice::from_mut(&mut goal))?;
     Ok(Some(goal))
 }
 
@@ -965,8 +1045,9 @@ pub(crate) fn create_goal(
         ],
     )
     .map_err(|err| map_sqlite_err("insert goal", &err))?;
-    let goal = fetch_goal_raw(&tx, &id)?
+    let mut goal = fetch_goal_raw(&tx, &id)?
         .ok_or_else(|| BridgeError::Storage("goal vanished after insert".to_string()))?;
+    attach_live_turn_usage(&tx, std::slice::from_mut(&mut goal))?;
     tx.commit()
         .map_err(|err| map_sqlite_err("commit create_goal tx", &err))?;
     Ok((goal, touched_threads))
@@ -1087,6 +1168,12 @@ fn apply_goal_patch(tx: &Connection, g: &mut Goal, patch: UpdateGoal) -> BridgeR
         }
         g.thread_id = cleaned;
     }
+    if patch.clear_steering_focus {
+        g.steering_focus = None;
+    } else if let Some(focus) = patch.steering_focus {
+        g.steering_focus =
+            clean_opt_bounded("steering_focus", Some(focus), MAX_GOAL_STEERING_FOCUS_CHARS)?;
+    }
     Ok(())
 }
 
@@ -1116,8 +1203,9 @@ pub(crate) fn update_goal(
          SET title = ?1, statement = ?2, status = ?3, metric_name = ?4, metric_unit = ?5,
              direction = ?6, verify_suite = ?7, baseline_value = ?8, target_value = ?9,
              checklist_json = ?10, daily_turn_budget = ?11, checkin_cadence = ?12,
-             stop_after_flat_checkins = ?13, thread_id = ?14, updated_at = ?15
-         WHERE id = ?16",
+             stop_after_flat_checkins = ?13, thread_id = ?14, steering_focus = ?15,
+             updated_at = ?16
+         WHERE id = ?17",
         params![
             g.title,
             g.statement,
@@ -1133,6 +1221,7 @@ pub(crate) fn update_goal(
             g.checkin_cadence.as_str(),
             i64::from(g.stop_after_flat_checkins),
             g.thread_id,
+            g.steering_focus,
             now,
             g.id,
         ],
@@ -1192,6 +1281,7 @@ pub(crate) fn update_goal(
     let mut refreshed = fetch_goal_raw(&tx, &g.id)?
         .ok_or_else(|| BridgeError::Storage("goal vanished after update".to_string()))?;
     refreshed.links = list_goal_links(&tx, &g.id)?;
+    attach_live_turn_usage(&tx, std::slice::from_mut(&mut refreshed))?;
     tx.commit()
         .map_err(|err| map_sqlite_err("commit update_goal tx", &err))?;
     Ok((refreshed, cancelled_cards))
@@ -1428,6 +1518,7 @@ pub(crate) fn set_goal_autonomy(
     let mut goal =
         fetch_goal_raw(&tx, &id)?.ok_or_else(|| BridgeError::NotFound(format!("goal '{id}'")))?;
     goal.links = list_goal_links(&tx, &id)?;
+    attach_live_turn_usage(&tx, std::slice::from_mut(&mut goal))?;
     tx.commit()
         .map_err(|err| map_sqlite_err("commit set_goal_autonomy tx", &err))?;
     Ok(goal)
@@ -1718,6 +1809,7 @@ pub(crate) fn record_goal_evidence(
     let mut updated_goal = fetch_goal_raw(&tx, &goal.id)?
         .ok_or_else(|| BridgeError::Storage("goal vanished after evidence insert".to_string()))?;
     updated_goal.links = list_goal_links(&tx, &goal.id)?;
+    attach_live_turn_usage(&tx, std::slice::from_mut(&mut updated_goal))?;
     tx.commit()
         .map_err(|err| map_sqlite_err("commit record_goal_evidence tx", &err))?;
     Ok((evidence, updated_goal))

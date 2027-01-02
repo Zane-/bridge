@@ -1746,6 +1746,7 @@ async fn an_owner_message_releases_a_turn_held_on_a_spent_goal_budget() -> Resul
             blocked_by: Vec::new(),
             acceptance_criteria: Vec::new(),
             external_readonly: false,
+            needs_human: false,
             milestone_id: None,
             from_github_sync: false,
             allow_checks_event: false,

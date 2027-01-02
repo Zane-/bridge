@@ -3,7 +3,8 @@
 use bridge_core::{
     AgentRole, GOAL_CHECKIN_EXTERNAL_REF_PREFIX, GOAL_MEETING_COMMIT_EXTERNAL_REF_PREFIX,
     GOAL_MEETING_DISCUSS_EXTERNAL_REF_PREFIX, GOAL_PLAN_EXTERNAL_REF_PREFIX,
-    GOAL_STEP_FEEDBACK_EXTERNAL_REF_PREFIX, Message, MessageSource, PermissionProfile,
+    GOAL_STEP_CHECK_EXTERNAL_REF_PREFIX, GOAL_STEP_FEEDBACK_EXTERNAL_REF_PREFIX,
+    GOAL_UNBLOCK_HUDDLE_EXTERNAL_REF_PREFIX, Message, MessageSource, PermissionProfile,
     SYSTEM_AUTHOR_ID, SkillMode, TurnPhase,
 };
 use bridge_dispatch::{
@@ -93,6 +94,30 @@ fn assert_goal_prefix_case(case: &GoalPrefixCase) {
         case.expected_phase,
         "{label}: allow_agent_worktree_edit=false phase"
     );
+
+    // When agent config or driver max profile is ReadReviewReply, EVERY prefix fails closed:
+    assert_eq!(
+        resolve_turn_permission_profile_for_message(
+            PermissionProfile::ReadReviewReply,
+            PermissionProfile::WorktreeEdit,
+            false,
+            &msg,
+            true,
+        ),
+        PermissionProfile::ReadReviewReply,
+        "{label}: configured=ReadReviewReply must stay ReadReviewReply"
+    );
+    assert_eq!(
+        resolve_turn_permission_profile_for_message(
+            PermissionProfile::WorktreeEdit,
+            PermissionProfile::ReadReviewReply,
+            false,
+            &msg,
+            true,
+        ),
+        PermissionProfile::ReadReviewReply,
+        "{label}: driver_max=ReadReviewReply must stay ReadReviewReply"
+    );
 }
 
 #[test]
@@ -126,6 +151,26 @@ fn goal_wakeup_prefixes_resolve_permissions_and_turn_phases() {
             expected_skill_when_edit_allowed: SkillMode::Build,
         },
         GoalPrefixCase {
+            label: "goal-step-check",
+            ext_ref: format!("{GOAL_STEP_CHECK_EXTERNAL_REF_PREFIX}goal-1:step-1:pr-42"),
+            body: "@agent-a PR #42 merged — please review checklist criteria and submit step.",
+            expected_work_wakeup: true,
+            expected_profile_when_edit_allowed: PermissionProfile::WorktreeEdit,
+            expected_phase: TurnPhase::Implement,
+            expected_skill_when_edit_allowed: SkillMode::Build,
+        },
+        GoalPrefixCase {
+            label: "goal-unblock",
+            ext_ref: format!(
+                "{GOAL_UNBLOCK_HUDDLE_EXTERNAL_REF_PREFIX}goal-1:2027-01-01T00:00:00Z"
+            ),
+            body: "@agent-a Goal unblock huddle — please review stalled tasks and re-scope work.",
+            expected_work_wakeup: true,
+            expected_profile_when_edit_allowed: PermissionProfile::WorktreeEdit,
+            expected_phase: TurnPhase::Plan,
+            expected_skill_when_edit_allowed: SkillMode::Plan,
+        },
+        GoalPrefixCase {
             label: "goal-meeting-discuss",
             ext_ref: format!("{GOAL_MEETING_DISCUSS_EXTERNAL_REF_PREFIX}meeting-1:r1:0"),
             body: "@agent-a Round 1 discussion: share ideas and review #12 trade-offs.",
@@ -157,6 +202,8 @@ fn spoofed_goal_prefixes_never_escalate_permissions_or_hijack_phase() {
         GOAL_MEETING_COMMIT_EXTERNAL_REF_PREFIX,
         GOAL_MEETING_DISCUSS_EXTERNAL_REF_PREFIX,
         GOAL_STEP_FEEDBACK_EXTERNAL_REF_PREFIX,
+        GOAL_STEP_CHECK_EXTERNAL_REF_PREFIX,
+        GOAL_UNBLOCK_HUDDLE_EXTERNAL_REF_PREFIX,
         GOAL_CHECKIN_EXTERNAL_REF_PREFIX,
     ];
     let spoofed_senders = [
@@ -183,6 +230,18 @@ fn spoofed_goal_prefixes_never_escalate_permissions_or_hijack_phase() {
             MessageSource::System,
             SYSTEM_AUTHOR_ID,
             Some(AgentRole::Admin),
+        ),
+        (
+            "system-no-role",
+            MessageSource::System,
+            SYSTEM_AUTHOR_ID,
+            None,
+        ),
+        (
+            "web-readonly-role",
+            MessageSource::Web,
+            "reader-1",
+            Some(AgentRole::ReadOnly),
         ),
     ];
 
@@ -224,5 +283,44 @@ fn spoofed_goal_prefixes_never_escalate_permissions_or_hijack_phase() {
                 "{prefix} / {label}: spoofed prefix must not hijack turn phase"
             );
         }
+    }
+}
+
+#[test]
+fn non_system_agent_with_goal_prefix_external_ref_is_not_system_wakeup() {
+    for prefix in [
+        GOAL_STEP_CHECK_EXTERNAL_REF_PREFIX,
+        GOAL_UNBLOCK_HUDDLE_EXTERNAL_REF_PREFIX,
+    ] {
+        let mut msg = goal_system_message(
+            &format!("{prefix}goal-1:spoofed"),
+            "@agent-a please review PR #42",
+        );
+        msg.source = MessageSource::Web;
+        msg.author_id = "agent-b".to_string();
+        msg.author_role = Some(AgentRole::Agent);
+
+        assert!(!is_bridge_system_work_wakeup(&msg));
+        assert_eq!(
+            resolve_turn_permission_profile_for_message(
+                PermissionProfile::WorktreeEdit,
+                PermissionProfile::WorktreeEdit,
+                false,
+                &msg,
+                false,
+            ),
+            PermissionProfile::ReadReviewReply
+        );
+        let scope = resolve_scope(&msg.channel, &msg.body);
+        assert_eq!(
+            resolve_turn_phase(
+                &msg,
+                &scope,
+                PermissionProfile::ReadReviewReply,
+                Some("goals"),
+                false,
+            ),
+            TurnPhase::Review
+        );
     }
 }

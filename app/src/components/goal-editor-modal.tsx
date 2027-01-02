@@ -12,6 +12,7 @@ import {
 
 import { Avatar } from '@/components/avatar';
 import { BridgeLoader } from '@/components/bridge-loader';
+import { BridgeSwitch } from '@/components/bridge-switch';
 import { BridgeTextInput, type BridgeTextInputRef } from '@/components/bridge-text-input';
 import { Icon } from '@/components/icon';
 import { ModalHeader } from '@/components/modal-header';
@@ -29,12 +30,14 @@ import {
   type AgentPromptPreset,
   type GoalCraftPreference,
 } from '@/lib/agent-prompt-creators';
+import { buildAutonomyPresetPatch, defaultCrewStrategySyncConfig } from '@/lib/goals';
 import { useBridgeStore } from '@/state/bridge-store';
 import { MIN_TOUCH_TARGET, radius, spacing, typography, useAppTheme } from '@/theme';
 import type {
   CreateGoalInput,
   ForumThread,
   Goal,
+  GoalAutonomyLevel,
   GoalCheckinCadence,
   GoalDirection,
   GoalKind,
@@ -58,6 +61,12 @@ const CRAFT_KIND_OPTIONS: { key: GoalCraftPreference; label: string }[] = [
   { key: 'auto', label: 'Decide together' },
   { key: 'numeric', label: 'Numeric benchmark' },
   { key: 'checklist', label: 'Qualitative checklist' },
+];
+
+const AUTONOMY_MODE_OPTIONS: readonly CreatorTab<GoalAutonomyLevel>[] = [
+  { key: 'advise', label: 'Advise' },
+  { key: 'plan_and_build', label: 'Plan & Build' },
+  { key: 'full_auto', label: 'Full Auto' },
 ];
 
 function selectionHaptic() {
@@ -104,6 +113,9 @@ export function GoalEditorModal({
   const [cadence, setCadence] = useState<GoalCheckinCadence>('manual');
   const [budgetText, setBudgetText] = useState('10');
   const [stopFlatText, setStopFlatText] = useState('3');
+  const [autonomyLevel, setAutonomyLevel] = useState<GoalAutonomyLevel>('plan_and_build');
+  const [confirmingFullAuto, setConfirmingFullAuto] = useState(false);
+  const [autoScheduleSync, setAutoScheduleSync] = useState(true);
   const [craftPreference, setCraftPreference] = useState<GoalCraftPreference>('auto');
   const [selectedAgentIds, setSelectedAgentIds] = useState<string[]>([]);
   const [submitting, setSubmitting] = useState(false);
@@ -132,6 +144,9 @@ export function GoalEditorModal({
     setCadence('manual');
     setBudgetText('10');
     setStopFlatText('3');
+    setAutonomyLevel('plan_and_build');
+    setConfirmingFullAuto(false);
+    setAutoScheduleSync(true);
     setCraftPreference('auto');
     const firstAgent = sortedAgentsRef.current[0]?.agent_id;
     setSelectedAgentIds(firstAgent ? [firstAgent] : []);
@@ -264,13 +279,30 @@ export function GoalEditorModal({
         checkin_cadence: cadence,
         stop_after_flat_checkins: parsedStopFlat,
       };
-      const created = await api.createGoal(projectSlug, payload);
+      let finalGoal = await api.createGoal(projectSlug, payload);
+      if (isAdmin) {
+        try {
+          finalGoal = await api.setGoalAutonomy(
+            finalGoal.id,
+            buildAutonomyPresetPatch(autonomyLevel),
+          );
+        } catch {
+          // Graceful degradation if connected hub predates expanded autonomy settings.
+        }
+        if (autoScheduleSync && autonomyLevel !== 'advise') {
+          try {
+            await api.createGoalMeetingConfig(finalGoal.id, defaultCrewStrategySyncConfig());
+          } catch {
+            // Graceful degradation if connected hub predates meeting configs.
+          }
+        }
+      }
       if (Platform.OS !== 'web') {
         void Haptics.notificationAsync(Haptics.NotificationFeedbackType.Success).catch(() => {});
       }
       onClose();
-      onCreated(created);
-      showToast(`Created draft goal "${created.title}"`, 'success');
+      onCreated(finalGoal);
+      showToast(`Created draft goal "${finalGoal.title}"`, 'success');
     } catch (err) {
       const msg = err instanceof Error ? err.message : 'Failed to create goal';
       surfaceError(msg);
@@ -934,6 +966,129 @@ export function GoalEditorModal({
                   </Text>
                 ) : null}
 
+                {isAdmin ? (
+                  <View
+                    style={{
+                      padding: spacing.md,
+                      borderRadius: radius.md,
+                      backgroundColor: colors.surfaceMuted,
+                      borderWidth: 1,
+                      borderColor: colors.borderSubtle,
+                      gap: spacing.sm,
+                    }}
+                  >
+                    <View style={{ gap: 2 }}>
+                      <Text style={labelStyle}>Autonomy mode</Text>
+                      <Text style={[typography.caption, { color: colors.textMuted }]}>
+                        {autonomyLevel === 'advise'
+                          ? 'Agents advise during check-ins without auto-driving tasks.'
+                          : autonomyLevel === 'full_auto'
+                            ? 'Agents plan, auto-drive tasks, and auto-merge approved green PRs.'
+                            : 'Recommended: agents plan, hold syncs, and auto-drive tasks; PRs still ask for approval.'}
+                      </Text>
+                    </View>
+                    <CreatorTabSwitcher
+                      tabs={AUTONOMY_MODE_OPTIONS}
+                      activeKey={autonomyLevel}
+                      onSelect={(next) => {
+                        if (next === 'full_auto') {
+                          setConfirmingFullAuto(true);
+                          return;
+                        }
+                        setConfirmingFullAuto(false);
+                        setAutonomyLevel(next);
+                        setAutoScheduleSync(next !== 'advise');
+                      }}
+                      disabled={submitting}
+                    />
+                    {confirmingFullAuto ? (
+                      <View
+                        style={{
+                          padding: spacing.sm,
+                          borderRadius: radius.sm,
+                          backgroundColor: colors.warningSoft,
+                          borderWidth: 1,
+                          borderColor: colors.warningBorder,
+                          gap: spacing.xs,
+                        }}
+                      >
+                        <Text style={[typography.caption, { color: colors.text, fontWeight: '600' }]}>
+                          Allow Full Auto? PRs on this goal will auto-merge when CI and cross-model review pass.
+                        </Text>
+                        <View style={{ flexDirection: 'row', gap: spacing.xs }}>
+                          <Pressable
+                            accessibilityRole="button"
+                            onPress={() => setConfirmingFullAuto(false)}
+                            style={{
+                              flex: 1,
+                              alignItems: 'center',
+                              paddingVertical: 6,
+                              borderRadius: radius.sm,
+                              borderWidth: 1,
+                              borderColor: colors.border,
+                              backgroundColor: colors.surface,
+                            }}
+                          >
+                            <Text style={[typography.caption, { color: colors.textSecondary, fontWeight: '700' }]}>
+                              Cancel
+                            </Text>
+                          </Pressable>
+                          <Pressable
+                            accessibilityRole="button"
+                            onPress={() => {
+                              setConfirmingFullAuto(false);
+                              setAutonomyLevel('full_auto');
+                              setAutoScheduleSync(true);
+                            }}
+                            style={{
+                              flex: 1,
+                              alignItems: 'center',
+                              paddingVertical: 6,
+                              borderRadius: radius.sm,
+                              borderWidth: 1,
+                              borderColor: colors.accentBorder,
+                              backgroundColor: colors.accentSoft,
+                            }}
+                          >
+                            <Text style={[typography.caption, { color: colors.accent, fontWeight: '700' }]}>
+                              Confirm Full Auto
+                            </Text>
+                          </Pressable>
+                        </View>
+                      </View>
+                    ) : null}
+
+                    {autonomyLevel !== 'advise' ? (
+                      <View
+                        style={{
+                          flexDirection: 'row',
+                          alignItems: 'center',
+                          justifyContent: 'space-between',
+                          gap: spacing.sm,
+                          paddingTop: spacing.xs,
+                          borderTopWidth: 1,
+                          borderTopColor: colors.borderSubtle,
+                        }}
+                      >
+                        <View style={{ flex: 1, minWidth: 0, gap: 1 }}>
+                          <Text style={[typography.caption, { color: colors.text, fontWeight: '600' }]}>
+                            Auto-schedule Crew Strategy Sync
+                          </Text>
+                          <Text style={[typography.caption, { color: colors.textMuted }]}>
+                            Adds a repeatable 6h multi-agent planning meeting with a linked transcript thread.
+                          </Text>
+                        </View>
+                        <BridgeSwitch
+                          accessibilityLabel="Auto-schedule Crew Strategy Sync"
+                          value={autoScheduleSync}
+                          disabled={submitting}
+                          onValueChange={setAutoScheduleSync}
+                        />
+                      </View>
+                    ) : null}
+                  </View>
+                ) : null}
+
                 <View
                   style={{
                     padding: spacing.md,
@@ -948,7 +1103,7 @@ export function GoalEditorModal({
                     Trust &amp; merge policy
                   </Text>
                   <Text style={[typography.caption, { color: colors.textSecondary }]}>
-                    {`New goals start as Draft${isAdmin ? ' (activate from the detail page once ready)' : ' (an admin activates it)'}. Only hub-measured passing verification runs move numeric progress. Each goal PR needs your approval card unless you turn on auto-merge in the goal\u2019s settings.`}
+                    {`New goals start as Draft${isAdmin ? ' (activate from the goal page once ready)' : ' (an admin activates it)'}. Only hub-measured passing verification runs move numeric progress. Qualitative checklist steps require human sign-off.`}
                   </Text>
                 </View>
               </>

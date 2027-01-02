@@ -20,6 +20,7 @@ mod findings;
 mod floor;
 mod flows;
 mod goal_checkins;
+mod goal_meetings;
 mod goals;
 mod helpers;
 mod invites;

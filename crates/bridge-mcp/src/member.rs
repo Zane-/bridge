@@ -134,6 +134,8 @@ enum Row {
     Approval,
     Milestone,
     Goal,
+    GoalMeeting,
+    GoalExperiment,
     Autopilot,
     Run,
     Route,
@@ -144,13 +146,15 @@ enum Row {
 /// Keys that point at a stored row, whatever the rule.
 const fn referenced_row(key: &str) -> Option<Row> {
     match key.as_bytes() {
-        b"item_id" | b"parent_id" | b"blocked_by" => Some(Row::Item),
+        b"item_id" | b"item_ids" | b"parent_id" | b"blocked_by" => Some(Row::Item),
         b"thread_id" => Some(Row::Thread),
         b"seq" | b"seqs" | b"trigger_seq" | b"coalesced_seqs" => Some(Row::Message),
-        b"attachment_id" => Some(Row::Attachment),
+        b"attachment_id" | b"attachment_ids" => Some(Row::Attachment),
         b"approval_id" => Some(Row::Approval),
         b"milestone_id" => Some(Row::Milestone),
         b"goal_id" => Some(Row::Goal),
+        b"meeting_id" => Some(Row::GoalMeeting),
+        b"experiment_id" => Some(Row::GoalExperiment),
         b"verification_run_id" => Some(Row::Verification),
         b"call_id" => Some(Row::Call),
         _ => None,
@@ -295,6 +299,8 @@ async fn row_project(store: &dyn BridgeStore, row: Row, id: &str) -> BridgeResul
         Row::Approval => store.get_approval(id).await?.map(|r| r.project_slug),
         Row::Milestone => store.get_milestone(id).await?.map(|r| r.project_slug),
         Row::Goal => store.get_goal(id).await?.map(|r| r.project_slug),
+        Row::GoalMeeting => store.get_goal_meeting(id).await?.map(|r| r.project_slug),
+        Row::GoalExperiment => store.get_goal_experiment(id).await?.map(|r| r.project_slug),
         Row::Autopilot => store.get_autopilot_rule(id).await?.map(|r| r.project_slug),
         Row::Run => store
             .get_dispatch_run(id)
@@ -369,8 +375,10 @@ async fn reached_projects(
                 let row = referenced_row(key);
                 let is_anchor = row.is_some_and(|row| match from {
                     ProjectFrom::HandoffTarget => key == "item_id" || key == "thread_id",
+                    ProjectFrom::Goal => matches!(row, Row::Goal | Row::GoalMeeting),
                     _ => {
-                        anchor_row(from) == Some(row) && !matches!(key, "parent_id" | "blocked_by")
+                        anchor_row(from) == Some(row)
+                            && !matches!(key, "parent_id" | "blocked_by" | "item_ids")
                     }
                 });
                 (row, is_anchor)

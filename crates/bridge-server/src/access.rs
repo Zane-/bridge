@@ -285,6 +285,18 @@ pub const ROUTE_ACCESS: &[(Method, &str, MemberAccess)] = &[
     (Method::POST, "/api/goals/{id}/evidence", Project(Goal, Contributor)),
     (Method::GET, "/api/goals/{id}/checkins", Project(Goal, Viewer)),
     (Method::POST, "/api/goals/{id}/checkin", OwnerOnly),
+    (Method::GET, "/api/goals/{id}/meeting-configs", Project(Goal, Viewer)),
+    (Method::POST, "/api/goals/{id}/meeting-configs", OwnerOnly),
+    (Method::PATCH, "/api/goals/{id}/meeting-configs/{config_id}", OwnerOnly),
+    (Method::DELETE, "/api/goals/{id}/meeting-configs/{config_id}", OwnerOnly),
+    (Method::GET, "/api/goals/{id}/meetings", Project(Goal, Viewer)),
+    (Method::POST, "/api/goals/{id}/meetings/start", OwnerOnly),
+    (Method::POST, "/api/goals/{id}/meetings/{meeting_id}/cancel", OwnerOnly),
+    (Method::POST, "/api/goals/{id}/plan", OwnerOnly),
+    (Method::GET, "/api/goals/{id}/step-submissions", Project(Goal, Viewer)),
+    (Method::POST, "/api/goals/{id}/step-submissions", Project(Goal, Contributor)),
+    (Method::GET, "/api/goals/{id}/experiments", Project(Goal, Viewer)),
+    (Method::POST, "/api/goals/{id}/experiments", Project(Goal, Contributor)),
 
     // Task file sync. It runs a command on the hub machine, and its errors quote the output.
     (Method::GET, "/api/projects/{slug}/task-sync", OwnerOnly),

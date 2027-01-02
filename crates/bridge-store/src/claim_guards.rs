@@ -19,14 +19,25 @@ pub(crate) fn goal_scope_keys(conn: &Connection, goal_id: &str) -> BridgeResult<
              FROM goal_links l JOIN goals g ON g.id = l.goal_id
              WHERE l.goal_id = ?1 AND trim(l.target_id) != ''
          ),
+         direct_and_milestone_items AS (
+             SELECT w.id, w.pr_number, w.project_slug FROM linked
+             JOIN work_items w ON LOWER(w.project_slug) = LOWER(linked.project_slug)
+                 AND (
+                     (linked.kind = 'item' AND (w.id = linked.id OR w.parent_id = linked.id))
+                     OR (linked.kind = 'milestone' AND w.milestone_id = linked.id)
+                 )
+         ),
          items AS (
-             SELECT w.id, w.pr_number FROM linked
-             JOIN work_items w ON w.project_slug = linked.project_slug
-                 AND (w.id = linked.id OR w.parent_id = linked.id)
-             WHERE linked.kind = 'item'
+             SELECT id, pr_number FROM direct_and_milestone_items
+             UNION
+             SELECT child.id, child.pr_number FROM direct_and_milestone_items parent
+             JOIN work_items child ON LOWER(child.project_slug) = LOWER(parent.project_slug)
+                 AND child.parent_id = parent.id
          )
          SELECT 'thread:' || trim(thread_id) FROM goals
          WHERE id = ?1 AND trim(COALESCE(thread_id, '')) != ''
+         UNION SELECT 'thread:' || trim(transcript_thread_id) FROM goal_meetings
+         WHERE goal_id = ?1 AND trim(COALESCE(transcript_thread_id, '')) != ''
          UNION SELECT kind || ':' || id FROM linked WHERE kind IN ('thread', 'item')
          UNION SELECT 'item:' || id FROM items
          UNION SELECT 'pr:' || pr_number FROM items WHERE pr_number IS NOT NULL

@@ -3,13 +3,24 @@ import { expect, type Page } from '@playwright/test';
 import { signIn, test } from './fixtures';
 
 const tab = (page: Page, name: string) =>
-  page.getByRole('tab', { name: new RegExp(`^${name}\\b`) }).first();
+  page.getByRole('tab', { name: new RegExp(`^${name}\\b`) }).filter({ visible: true }).first();
 
-test('creates a qualitative checklist goal with Every 6h cadence and opens its Goal Thread', async ({
+const visibleText = (page: Page, text: string | RegExp) =>
+  page.getByText(text).filter({ visible: true }).first();
+
+test('creates a qualitative checklist goal on fullscreen /goal/:id with tabs, settings, work, meetings, and Goal Thread', async ({
   page,
   hub,
 }) => {
   await signIn(page, hub);
+  for (const agent of [
+    { agent_id: 'dev-a', display_name: 'Agent A' },
+    { agent_id: 'dev-b', display_name: 'Agent B' },
+  ]) {
+    const res = await page.request.post(`${hub.url}/api/agents`, { data: agent });
+    expect(res.ok()).toBe(true);
+  }
+
   await page.goto(`${hub.url}/board`);
   await tab(page, 'Goals').click();
 
@@ -28,13 +39,22 @@ test('creates a qualitative checklist goal with Every 6h cadence and opens its G
     .fill('Zero dropped input frames\nConsistent 60fps scroll');
   await page.getByRole('button', { name: 'Every 6h' }).click();
 
-  // Submit the draft goal.
-  await page.getByRole('button', { name: 'Create goal' }).click();
+  // Default autonomy mode on Create modal is Plan & Build with Crew Strategy Sync enabled.
+  await expect(page.getByRole('tab', { name: 'Plan & Build' })).toHaveAttribute(
+    'aria-selected',
+    'true',
+  );
 
-  // Lands on the created goal's detail page with Every 6h badge, checklist, and Goal Thread button.
-  await expect(page.getByText('Polish editor responsiveness').first()).toBeVisible();
-  await expect(page.getByText('Every 6h').first()).toBeVisible();
-  await expect(page.getByText('Zero dropped input frames').first()).toBeVisible();
+  // Submit the draft goal and wait for navigation to the fullscreen /goal/:id route.
+  await page.getByRole('button', { name: 'Create goal' }).click();
+  await expect(page).toHaveURL(/\/goal\/[^/?#]+$/);
+  await expect(visibleText(page, 'Polish editor responsiveness')).toBeVisible();
+  await expect(visibleText(page, 'Every 6h')).toBeVisible();
+  await expect(visibleText(page, 'Zero dropped input frames')).toBeVisible();
+  await expect(tab(page, 'Overview')).toBeVisible();
+  await expect(tab(page, 'Work')).toBeVisible();
+  await expect(tab(page, 'Meetings')).toBeVisible();
+  await expect(tab(page, 'Experiments')).toBeVisible();
 
   // Verify persistence on the hub with canonical `every_6h` cadence.
   const listRes = await page.request.get(`${hub.url}/api/projects/smoke/goals`);
@@ -44,16 +64,33 @@ test('creates a qualitative checklist goal with Every 6h cadence and opens its G
     title: string;
     checkin_cadence: string;
     thread_id?: string | null;
+    autonomy?: {
+      autonomy_level?: string;
+      auto_drive?: boolean;
+      auto_resume_daily?: boolean;
+      max_concurrent_tasks?: number;
+    };
   }[];
   const created = goals.find((g) => g.title === 'Polish editor responsiveness');
   expect(created).toBeTruthy();
   expect(created?.checkin_cadence).toBe('every_6h');
   expect(created?.thread_id).toBeTruthy();
+  await expect(page).toHaveURL(new RegExp(`/goal/${created!.id}$`));
 
-  // Open Goal Settings to edit daily turn budget and confirm it is titled Goal Settings.
+  // Open Goal Settings to inspect Autonomy Level, Goal Crew, and edit daily turn budget.
   await page.getByRole('button', { name: 'Goal settings' }).click();
   await expect(page.getByText('Goal Settings').first()).toBeVisible();
   await expect(page.getByText('Goal Autonomy')).toHaveCount(0);
+  await expect(page.getByText('AUTONOMY LEVEL').first()).toBeVisible();
+  await expect(page.getByText('GOAL CREW').first()).toBeVisible();
+
+  // Assign Agent A to Goal Crew and cycle role chip.
+  const crewA = page.getByRole('checkbox', { name: 'Assign Agent A to goal crew' });
+  await crewA.click();
+  await expect(page.getByRole('button', { name: 'Role for Agent A: Lead' })).toBeVisible();
+  await page.getByRole('button', { name: 'Role for Agent A: Lead' }).click();
+  await expect(page.getByRole('button', { name: 'Role for Agent A: Builder' })).toBeVisible();
+
   await page.getByRole('textbox', { name: 'Daily turn budget' }).fill('45');
   await page.getByRole('button', { name: 'Save goal settings' }).click();
   await expect(page.getByText('45 turns / day (UTC) · daily turn budget').first()).toBeVisible();
@@ -70,7 +107,7 @@ test('creates a qualitative checklist goal with Every 6h cadence and opens its G
     })
     .toBe(1);
 
-  // Create and link an in-progress work item, then return to Goals list and verify the card shows active work.
+  // Create and link an in-progress work item plus a milestone with a nested ready task.
   const itemRes = await page.request.post(`${hub.url}/api/items`, {
     data: {
       project_slug: 'smoke',
@@ -87,13 +124,63 @@ test('creates a qualitative checklist goal with Every 6h cadence and opens its G
   });
   expect(linkRes.ok()).toBe(true);
 
-  await page.getByRole('button', { name: 'All Goals' }).click();
-  await expect(page.getByText('45 turns/day').first()).toBeVisible();
-  await expect(page.getByText('1 in progress').first()).toBeVisible();
-  await expect(page.getByText('Optimize brush frame pacing').first()).toBeVisible();
+  const msRes = await page.request.post(`${hub.url}/api/projects/smoke/milestones`, {
+    data: { title: 'Input Latency Wave', status: 'active' },
+  });
+  expect(msRes.ok()).toBe(true);
+  const linkedMs = (await msRes.json()) as { id: string };
+  const msItemRes = await page.request.post(`${hub.url}/api/items`, {
+    data: {
+      project_slug: 'smoke',
+      title: 'Trim scroll event overhead',
+      kind: 'task',
+      status: 'ready',
+      priority: 'P2',
+      milestone_id: linkedMs.id,
+    },
+  });
+  expect(msItemRes.ok()).toBe(true);
+  const msLinkRes = await page.request.post(`${hub.url}/api/goals/${created!.id}/links`, {
+    data: { target_kind: 'milestone', target_id: linkedMs.id },
+  });
+  expect(msLinkRes.ok()).toBe(true);
 
-  // Re-open the goal detail and open its dedicated conversation thread.
+  // Check the Work tab surfaces BOTH directly linked items and tasks inside linked milestones.
+  await page.reload();
+  await tab(page, 'Work').click();
+  await expect(page.getByText('Input Latency Wave').first()).toBeVisible();
+  await expect(page.getByText('Optimize brush frame pacing').first()).toBeVisible();
+  await expect(page.getByText('Trim scroll event overhead').first()).toBeVisible();
+
+  // Check the Meetings tab displays scheduled meetings and allows adding a new repeatable meeting.
+  await tab(page, 'Meetings').click();
+  await expect(page.getByText('Crew Strategy Sync').first()).toBeVisible();
+  await page.getByRole('button', { name: 'Add Meeting' }).click();
+  await expect(page.getByText('New Goal Meeting').first()).toBeVisible();
+  await page.getByRole('textbox', { name: 'Meeting title' }).fill('Blocker Standup');
+  await page.getByRole('button', { name: 'When queue empties' }).click();
+  await page.getByRole('button', { name: 'Create meeting' }).click();
+  await expect(page.getByText('Blocker Standup').first()).toBeVisible();
+
+  // Check the Experiments tab renders and logs an experiment.
+  await tab(page, 'Experiments').click();
+  await page.getByRole('button', { name: 'Log Experiment' }).click();
+  await page.getByRole('textbox', { name: 'Experiment title' }).fill('Batch gesture updates');
+  await page
+    .getByRole('textbox', { name: 'Experiment hypothesis' })
+    .fill('Coalescing touch events reduces main-thread jank.');
+  await page.getByRole('button', { name: 'Save Experiment' }).click();
+  await expect(page.getByText('Batch gesture updates').first()).toBeVisible();
+
+  // Return to Goals list and verify the card shows updated budget and active work.
+  await page.getByRole('button', { name: 'All Goals' }).click();
+  await expect(visibleText(page, '45 turns/day')).toBeVisible();
+  await expect(visibleText(page, '1 in progress')).toBeVisible();
+  await expect(visibleText(page, 'Optimize brush frame pacing')).toBeVisible();
+
+  // Re-open the fullscreen goal detail page and jump to its dedicated conversation thread.
   await page.getByRole('button', { name: 'Open goal Polish editor responsiveness' }).click();
+  await expect(page).toHaveURL(new RegExp(`/goal/${created!.id}$`));
   await page
     .getByRole('button', { name: 'Open discussion thread for Polish editor responsiveness' })
     .click();
@@ -217,7 +304,7 @@ test('crafts a goal with multiple agents as a Goals draft card hidden from Threa
   const promotedRes = await page.request.post(`${hub.url}/api/projects/smoke/goals`, {
     data: {
       title: 'Crisp frame pacing',
-      statement: 'Hold 120fps across desktop and mobile rendering.',
+      statement: 'Hold smooth frame pacing across desktop and mobile rendering.',
       kind: 'checklist',
       status: 'draft',
       thread_id: secondDraft.id,

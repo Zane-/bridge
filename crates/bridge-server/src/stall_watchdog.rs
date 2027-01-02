@@ -10,12 +10,12 @@ use bridge_core::{
     AUTOPILOT_EXTERNAL_REF_PREFIX, AUTOPILOT_WORK_EXTERNAL_REF_PREFIX, AgentPresence, AgentRole,
     ApprovalFilter, ApprovalState, BridgeResult, BridgeStore, ChecksStatusClass,
     DEFAULT_DAILY_STALL_WAKEUP_CAP, DispatchRouteFilter, DispatchRun, DispatchRunFilter,
-    DispatchRunState, ItemFilter, ItemKind, ItemStatus, MAX_MESSAGE_LIMIT, Message, MessageSource,
-    MilestoneStatus, PermissionProfile, PostMessage, ProjectDispatchSettings, ReadMessagesFilter,
-    ReviewRecord, ReviewVerdict, SYSTEM_AUTHOR_ID, SessionRoute, StallKind, StalledItem,
-    UsageLimit, WorkItem, ac_open_on_merge_pr_external_ref, classify_checks_status,
-    extract_pr_numbers, format_timestamp, is_expired, is_full_commit_sha, model_family,
-    parse_timestamp, utc_date_key,
+    DispatchRunState, Goal, GoalLinkKind, GoalStatus, ItemFilter, ItemKind, ItemStatus,
+    MAX_MESSAGE_LIMIT, Message, MessageSource, MilestoneStatus, PermissionProfile, PostMessage,
+    ProjectDispatchSettings, ReadMessagesFilter, ReviewRecord, ReviewVerdict, SYSTEM_AUTHOR_ID,
+    SessionRoute, StallKind, StalledItem, UsageLimit, WorkItem, ac_open_on_merge_pr_external_ref,
+    classify_checks_status, extract_pr_numbers, format_timestamp, is_expired, is_full_commit_sha,
+    model_family, parse_timestamp, utc_date_key,
 };
 use jiff::{Timestamp, ToSpan};
 use tokio::sync::watch;
@@ -1447,6 +1447,144 @@ async fn maybe_post_stall_wakeup(
     Ok(true)
 }
 
+/// Resolves all item IDs belonging to any active `auto_drive` goal (direct item links, items
+/// belonging to linked milestones, and child items of either).
+fn resolve_auto_drive_goal_items(goals: &[Goal], all_items: &[WorkItem]) -> BTreeSet<String> {
+    let mut covered = BTreeSet::new();
+    for goal in goals {
+        let direct_ids: BTreeSet<&str> = goal
+            .links
+            .iter()
+            .filter(|l| l.target_kind == GoalLinkKind::Item)
+            .map(|l| l.target_id.trim())
+            .filter(|s| !s.is_empty())
+            .collect();
+        let milestone_ids: BTreeSet<&str> = goal
+            .links
+            .iter()
+            .filter(|l| l.target_kind == GoalLinkKind::Milestone)
+            .map(|l| l.target_id.trim())
+            .filter(|s| !s.is_empty())
+            .collect();
+
+        let mut roots: BTreeSet<String> = direct_ids.iter().map(|s| (*s).to_string()).collect();
+        for item in all_items {
+            if !item.project_slug.eq_ignore_ascii_case(&goal.project_slug) {
+                continue;
+            }
+            if direct_ids.contains(item.id.as_str())
+                || item
+                    .milestone_id
+                    .as_deref()
+                    .map(str::trim)
+                    .is_some_and(|mid| milestone_ids.contains(mid))
+            {
+                roots.insert(item.id.clone());
+            }
+        }
+        covered.extend(roots.iter().cloned());
+        for item in all_items {
+            if !item.project_slug.eq_ignore_ascii_case(&goal.project_slug) {
+                continue;
+            }
+            if item
+                .parent_id
+                .as_deref()
+                .map(str::trim)
+                .is_some_and(|pid| roots.contains(pid))
+            {
+                covered.insert(item.id.clone());
+            }
+        }
+    }
+    covered
+}
+
+async fn goal_budget_allows_stall_wakeup(
+    store: &dyn BridgeStore,
+    stalled: &StalledItem,
+) -> BridgeResult<bool> {
+    let item_scope = format!("item:{}", stalled.item_id);
+    if store
+        .goal_budget_spent(&stalled.project_slug, &item_scope, Vec::new())
+        .await?
+    {
+        return Ok(false);
+    }
+    if let Some(pr_num) = stalled.pr_number
+        && store
+            .goal_budget_spent(&stalled.project_slug, &format!("pr:{pr_num}"), Vec::new())
+            .await?
+    {
+        return Ok(false);
+    }
+    Ok(true)
+}
+
+struct AutoDriveStallContext {
+    active_shift_projects: BTreeSet<String>,
+    auto_drive_milestones: BTreeSet<String>,
+    item_auto_drive_milestone: BTreeMap<String, String>,
+    auto_drive_goal_items: BTreeSet<String>,
+}
+
+async fn load_auto_drive_stall_context(
+    store: &dyn BridgeStore,
+    now_str: &str,
+) -> BridgeResult<AutoDriveStallContext> {
+    let active_shift_projects: BTreeSet<String> = store
+        .list_work_queue_shifts()
+        .await?
+        .into_iter()
+        .filter(|s| s.is_active(now_str))
+        .map(|s| s.project_slug.to_ascii_lowercase())
+        .collect();
+
+    let auto_drive_milestones: BTreeSet<String> = store
+        .list_all_milestones()
+        .await?
+        .into_iter()
+        .filter(|m| m.status == MilestoneStatus::Active && m.auto_drive)
+        .map(|m| m.id)
+        .collect();
+
+    let auto_drive_goals: Vec<Goal> = store
+        .list_active_goals_for_checkin()
+        .await?
+        .into_iter()
+        .filter(|g| {
+            g.status == GoalStatus::Active && g.autonomy.auto_drive && g.autonomy.agent_edits
+        })
+        .collect();
+
+    let all_items = if auto_drive_milestones.is_empty() && auto_drive_goals.is_empty() {
+        Vec::new()
+    } else {
+        store.list_items(ItemFilter::default()).await?
+    };
+    let item_auto_drive_milestone: BTreeMap<String, String> = if auto_drive_milestones.is_empty() {
+        BTreeMap::new()
+    } else {
+        all_items
+            .iter()
+            .filter_map(|it| {
+                let mid = it.milestone_id.as_ref()?;
+                auto_drive_milestones
+                    .contains(mid)
+                    .then_some((it.id.clone(), mid.clone()))
+            })
+            .collect()
+    };
+    let auto_drive_goal_items = resolve_auto_drive_goal_items(&auto_drive_goals, &all_items);
+
+    Ok(AutoDriveStallContext {
+        active_shift_projects,
+        auto_drive_milestones,
+        item_auto_drive_milestone,
+        auto_drive_goal_items,
+    })
+}
+
 /// Runs one stall-watchdog pass across all enabled projects as of `now`, posting backoff-gated,
 /// daily-budgeted nudges and returning how many stall wakeups were posted.
 ///
@@ -1467,42 +1605,13 @@ pub async fn run_stall_watchdog_pass(
         .map(|s| (s.project_slug.to_ascii_lowercase(), s))
         .collect();
 
-    let now_str = format_timestamp(now);
-    let active_shift_projects: BTreeSet<String> = store
-        .list_work_queue_shifts()
-        .await?
-        .into_iter()
-        .filter(|s| s.is_active(&now_str))
-        .map(|s| s.project_slug.to_ascii_lowercase())
-        .collect();
-
-    let auto_drive_milestones: BTreeSet<String> = store
-        .list_all_milestones()
-        .await?
-        .into_iter()
-        .filter(|m| m.status == MilestoneStatus::Active && m.auto_drive)
-        .map(|m| m.id)
-        .collect();
-
     let stalled_items = detect_stalled_items(store, None, now).await?;
     if stalled_items.is_empty() {
         return Ok(0);
     }
 
-    let item_auto_drive_milestone: BTreeMap<String, String> = if auto_drive_milestones.is_empty() {
-        BTreeMap::new()
-    } else {
-        store
-            .list_items(ItemFilter::default())
-            .await?
-            .into_iter()
-            .filter_map(|it| {
-                let mid = it.milestone_id?;
-                auto_drive_milestones.contains(&mid).then_some((it.id, mid))
-            })
-            .collect()
-    };
-
+    let now_str = format_timestamp(now);
+    let drive_ctx = load_auto_drive_stall_context(store, &now_str).await?;
     let agents = store.list_agents().await?;
     let today_ymd = utc_date_key(now);
     let pass_ctx = WakeupPassContext {
@@ -1524,25 +1633,30 @@ pub async fn run_stall_watchdog_pass(
         let auto_drive_mid = stalled
             .milestone_id
             .as_deref()
-            .filter(|mid| auto_drive_milestones.contains(*mid));
+            .filter(|mid| drive_ctx.auto_drive_milestones.contains(*mid));
+        let in_auto_drive_goal = drive_ctx.auto_drive_goal_items.contains(&stalled.item_id);
 
         // ExpiredLease and QuietInProgress wakeups only fire automatically when the project has
-        // an active WorkQueueShift OR the item belongs to an Active auto_drive milestone.
+        // an active WorkQueueShift OR the item belongs to an Active auto_drive milestone or goal.
         if matches!(
             stalled.kind,
             StallKind::ExpiredLease | StallKind::QuietInProgress
-        ) {
-            let has_shift = active_shift_projects.contains(&proj_key);
-            if !has_shift && auto_drive_mid.is_none() {
-                continue;
-            }
+        ) && !drive_ctx.active_shift_projects.contains(&proj_key)
+            && auto_drive_mid.is_none()
+            && !in_auto_drive_goal
+        {
+            continue;
+        }
+
+        if !goal_budget_allows_stall_wakeup(store, stalled).await? {
+            continue;
         }
 
         if !history_by_project.contains_key(&proj_key) {
             let loaded = load_project_wakeup_history(
                 store,
                 &stalled.project_slug,
-                &item_auto_drive_milestone,
+                &drive_ctx.item_auto_drive_milestone,
                 now,
                 &today_ymd,
             )

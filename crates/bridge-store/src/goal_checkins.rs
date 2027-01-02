@@ -6,11 +6,11 @@ use bridge_core::{
     ApprovalKind, ApprovalRequest, ApprovalState, BridgeError, BridgeResult, CreateApproval,
     CreateGoalCheckin, CreateThread, DEFAULT_GOAL_CHECKINS_LIMIT, DEFAULT_THREAD_CATEGORY,
     FinalizeGoalCheckin, ForumThread, GOAL_CHECKIN_EXTERNAL_REF_PREFIX, Goal, GoalCheckin,
-    GoalCheckinHistory, GoalCheckinStatus, GoalCheckinTrigger, GoalDirection, GoalEvidence,
-    GoalKind, GoalStatus, GoalStopReason, MAX_GOAL_CHECKINS_LIMIT, MessageSource, PostMessage,
-    SYSTEM_AUTHOR_ID, evaluate_goal_checkin, format_timestamp, goal_observed_value,
-    goal_target_met, is_full_commit_sha, now_rfc3339, now_utc, resolve_goal_decision_transition,
-    validate_checkin_summary, validate_finite_number,
+    GoalCheckinActivityContext, GoalCheckinHistory, GoalCheckinStatus, GoalCheckinTrigger,
+    GoalDirection, GoalEvidence, GoalKind, GoalStatus, GoalStopReason, MAX_GOAL_CHECKINS_LIMIT,
+    MessageSource, PostMessage, SYSTEM_AUTHOR_ID, evaluate_goal_checkin_with_activity,
+    format_timestamp, goal_observed_value, goal_target_met, is_full_commit_sha, now_rfc3339,
+    now_utc, resolve_goal_decision_transition, validate_checkin_summary, validate_finite_number,
 };
 use rusqlite::types::Value;
 use rusqlite::{Connection, OptionalExtension, Row, TransactionBehavior, params, params_from_iter};
@@ -711,7 +711,227 @@ pub(crate) struct FinalizeGoalCheckinOutcome {
     pub(crate) cancelled_cards: Vec<ApprovalRequest>,
 }
 
-#[allow(clippy::too_many_lines)]
+/// Computes live work-item and step-submission activity around `goal` (including items belonging
+/// to linked milestones and their children) inside the finalize transaction.
+fn compute_checkin_activity_context(
+    tx: &Connection,
+    goal: &Goal,
+    last_completed_at: Option<&str>,
+) -> BridgeResult<GoalCheckinActivityContext> {
+    const LINKED_ITEMS_CTE: &str = "WITH linked_items AS (
+        SELECT w.id, w.status, w.archived_at, w.updated_at
+        FROM work_items w
+        WHERE w.project_slug = ?1
+          AND (
+              w.id IN (SELECT target_id FROM goal_links WHERE goal_id = ?2 AND target_kind = 'item')
+              OR w.parent_id IN (SELECT target_id FROM goal_links WHERE goal_id = ?2 AND target_kind = 'item')
+              OR w.milestone_id IN (SELECT target_id FROM goal_links WHERE goal_id = ?2 AND target_kind = 'milestone')
+              OR w.parent_id IN (
+                  SELECT p.id FROM work_items p
+                  WHERE p.project_slug = ?1
+                    AND p.milestone_id IN (SELECT target_id FROM goal_links WHERE goal_id = ?2 AND target_kind = 'milestone')
+              )
+          )
+    )";
+
+    let has_active_linked_work: bool = tx
+        .query_row(
+            &format!(
+                "{LINKED_ITEMS_CTE}
+                 SELECT EXISTS(
+                     SELECT 1 FROM linked_items
+                     WHERE archived_at IS NULL AND status IN ('in_progress', 'in_review')
+                 )"
+            ),
+            params![goal.project_slug, goal.id],
+            |row| row.get(0),
+        )
+        .map_err(|err| map_sqlite_err("check active linked goal work", &err))?;
+
+    let merged_items_since_prev: u32 = if let Some(prev_ts) = last_completed_at {
+        let count: i64 = tx
+            .query_row(
+                &format!(
+                    "{LINKED_ITEMS_CTE}
+                     SELECT COUNT(*) FROM linked_items li
+                     LEFT JOIN item_merge_times m ON m.item_id = li.id
+                     WHERE li.status = 'merged'
+                       AND COALESCE(m.merged_at, li.updated_at) > ?3"
+                ),
+                params![goal.project_slug, goal.id, prev_ts],
+                |row| row.get(0),
+            )
+            .map_err(|err| map_sqlite_err("count merged linked goal items", &err))?;
+        u32::try_from(count.max(0)).unwrap_or(u32::MAX)
+    } else {
+        0
+    };
+
+    let pending_raw: i64 = tx
+        .query_row(
+            "SELECT COUNT(*) FROM goal_step_submissions
+             WHERE goal_id = ?1 AND status = 'pending_review'",
+            params![goal.id],
+            |row| row.get(0),
+        )
+        .map_err(|err| map_sqlite_err("count pending goal step submissions", &err))?;
+    let pending_step_submissions = u32::try_from(pending_raw.max(0)).unwrap_or(u32::MAX);
+
+    Ok(GoalCheckinActivityContext {
+        has_active_linked_work,
+        merged_items_since_prev,
+        pending_step_submissions,
+    })
+}
+
+fn cancel_goal_checkin_in_tx(
+    tx: &Connection,
+    checkin_id: &str,
+    mut goal: Goal,
+    summary: String,
+    now: &str,
+) -> BridgeResult<FinalizeGoalCheckinOutcome> {
+    let cancel_note = if summary.is_empty() {
+        format!("Cancelled: goal is '{}'", goal.status)
+    } else {
+        summary
+    };
+    tx.execute(
+        "UPDATE goal_checkins
+         SET status = 'cancelled', summary = ?1, completed_at = ?2
+         WHERE id = ?3",
+        params![cancel_note, now, checkin_id],
+    )
+    .map_err(|err| map_sqlite_err("cancel goal_checkin", &err))?;
+    let checkin = fetch_checkin_by_id(tx, checkin_id)?
+        .ok_or_else(|| BridgeError::Storage("goal_checkin vanished after cancel".into()))?;
+    goal.links = list_goal_links(tx, &goal.id)?;
+    Ok(FinalizeGoalCheckinOutcome {
+        checkin,
+        goal,
+        evidence: None,
+        cancelled_cards: Vec::new(),
+    })
+}
+
+fn apply_checkin_stop_status(
+    tx: &Connection,
+    goal_id: &str,
+    stop_reason: Option<GoalStopReason>,
+    now: &str,
+) -> BridgeResult<GoalCheckinStatus> {
+    let (next_checkin_status, next_goal_status) = match stop_reason {
+        None => (GoalCheckinStatus::Completed, None),
+        // TargetMet pauses for human sign-off; never auto-flips to Met.
+        Some(GoalStopReason::TargetMet | GoalStopReason::BudgetExhausted) => {
+            (GoalCheckinStatus::Stopped, Some(GoalStatus::Paused))
+        }
+        Some(GoalStopReason::FlatStreak) => (GoalCheckinStatus::Stopped, Some(GoalStatus::Stalled)),
+    };
+    if let Some(new_status) = next_goal_status {
+        let (paused_reason, paused_at) = if new_status == GoalStatus::Paused {
+            (stop_reason.map(GoalStopReason::as_str), Some(now))
+        } else {
+            (None, None)
+        };
+        tx.execute(
+            "UPDATE goals
+             SET status = ?1, paused_reason = ?2, paused_at = ?3, updated_at = ?4
+             WHERE id = ?5",
+            params![new_status.as_str(), paused_reason, paused_at, now, goal_id],
+        )
+        .map_err(|err| map_sqlite_err("update goal status on check-in stop", &err))?;
+    }
+    Ok(next_checkin_status)
+}
+
+struct FinalizeCheckinRow<'a> {
+    checkin_id: &'a str,
+    status: GoalCheckinStatus,
+    evidence_id: Option<&'a str>,
+    goal: &'a Goal,
+    previous_value: Option<f64>,
+    measured_value: Option<f64>,
+    eval: bridge_core::CheckinEvaluation,
+    turns_used_today: u32,
+    summary: &'a str,
+    now: &'a str,
+}
+
+fn write_finalized_checkin_row(tx: &Connection, row: &FinalizeCheckinRow<'_>) -> BridgeResult<()> {
+    tx.execute(
+        "UPDATE goal_checkins
+         SET status = ?1, evidence_id = ?2, baseline_value = ?3, previous_value = ?4,
+             measured_value = ?5, delta = ?6, flat_streak = ?7, turns_used_today = ?8,
+             daily_turn_budget = ?9, regressed = ?10, stop_reason = ?11, summary = ?12,
+             completed_at = ?13
+         WHERE id = ?14",
+        params![
+            row.status.as_str(),
+            row.evidence_id,
+            row.goal.baseline_value,
+            row.previous_value,
+            row.measured_value,
+            row.eval.delta,
+            i64::from(row.eval.flat_streak),
+            i64::from(row.turns_used_today),
+            i64::from(row.goal.daily_turn_budget),
+            bool_to_i64(row.eval.regressed),
+            row.eval.stop_reason.map(GoalStopReason::as_str),
+            row.summary,
+            row.now,
+            row.checkin_id,
+        ],
+    )
+    .map_err(|err| map_sqlite_err("finalize goal_checkin row", &err))?;
+    Ok(())
+}
+
+fn maybe_record_checkin_measurement(
+    tx: &Connection,
+    goal_before: &Goal,
+    input: &FinalizeGoalCheckin,
+    stored_target_sha: Option<&str>,
+    expected_cmd_raw: &str,
+    evidence_summary: &str,
+    now: &str,
+) -> BridgeResult<Option<GoalEvidence>> {
+    let run_id_clean = input
+        .verification_run_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let Some((measured, run_id)) = input.parsed_metric.zip(run_id_clean) else {
+        return Ok(None);
+    };
+    let expected_command: Vec<String> =
+        decode_json("goal_checkins.expected_command_json", expected_cmd_raw)?;
+    let expected_sha = input
+        .expected_sha
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .or(stored_target_sha);
+    let ev_summary = if evidence_summary.is_empty() {
+        format!("Hub check-in measurement from verification run {run_id}")
+    } else {
+        evidence_summary.to_string()
+    };
+    record_hub_measured_once(
+        tx,
+        &HubMeasurement {
+            goal: goal_before,
+            measured,
+            run_id,
+            expected_sha,
+            expected_command: &expected_command,
+            summary: &ev_summary,
+            recorded_by: &input.recorded_by,
+            now,
+        },
+    )
+}
+
 pub(crate) fn finalize_goal_checkin(
     conn: &mut Connection,
     input: &FinalizeGoalCheckin,
@@ -737,80 +957,32 @@ pub(crate) fn finalize_goal_checkin(
             "goal check-in '{checkin_id}'"
         )));
     };
-    let status = parse_stored_enum::<GoalCheckinStatus>("goal_checkins.status", &status_raw)?;
-    if status != GoalCheckinStatus::AwaitingMeasurement {
+    if parse_stored_enum::<GoalCheckinStatus>("goal_checkins.status", &status_raw)?
+        != GoalCheckinStatus::AwaitingMeasurement
+    {
         return Ok(None);
     }
 
     let goal_before = fetch_goal_raw(&tx, &goal_id)?
         .ok_or_else(|| BridgeError::NotFound(format!("goal '{goal_id}'")))?;
     let now = now_rfc3339();
-
     if input.cancel || goal_before.status != GoalStatus::Active {
-        let cancel_note = if summary.is_empty() {
-            format!("Cancelled: goal is '{}'", goal_before.status)
-        } else {
-            summary
-        };
-        tx.execute(
-            "UPDATE goal_checkins
-             SET status = 'cancelled', summary = ?1, completed_at = ?2
-             WHERE id = ?3",
-            params![cancel_note, now, checkin_id],
-        )
-        .map_err(|err| map_sqlite_err("cancel goal_checkin", &err))?;
-        let checkin = fetch_checkin_by_id(&tx, &checkin_id)?
-            .ok_or_else(|| BridgeError::Storage("goal_checkin vanished after cancel".into()))?;
-        let mut goal = goal_before;
-        goal.links = list_goal_links(&tx, &goal.id)?;
+        let outcome = cancel_goal_checkin_in_tx(&tx, &checkin_id, goal_before, summary, &now)?;
         tx.commit()
             .map_err(|err| map_sqlite_err("commit cancel goal_checkin tx", &err))?;
-        return Ok(Some(FinalizeGoalCheckinOutcome {
-            checkin,
-            goal,
-            evidence: None,
-            cancelled_cards: Vec::new(),
-        }));
+        return Ok(Some(outcome));
     }
 
     let previous_value = goal_observed_value(&goal_before);
-    let expected_command: Vec<String> =
-        decode_json("goal_checkins.expected_command_json", &expected_cmd_raw)?;
-    let expected_sha = input
-        .expected_sha
-        .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .or(stored_target_sha.as_deref());
-    let run_id_clean = input
-        .verification_run_id
-        .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty());
-
-    let fresh_evidence = if let (Some(measured), Some(run_id)) = (input.parsed_metric, run_id_clean)
-    {
-        let ev_summary = if evidence_summary.is_empty() {
-            format!("Hub check-in measurement from verification run {run_id}")
-        } else {
-            evidence_summary
-        };
-        record_hub_measured_once(
-            &tx,
-            &HubMeasurement {
-                goal: &goal_before,
-                measured,
-                run_id,
-                expected_sha,
-                expected_command: &expected_command,
-                summary: &ev_summary,
-                recorded_by: &input.recorded_by,
-                now: &now,
-            },
-        )?
-    } else {
-        None
-    };
+    let fresh_evidence = maybe_record_checkin_measurement(
+        &tx,
+        &goal_before,
+        input,
+        stored_target_sha.as_deref(),
+        &expected_cmd_raw,
+        &evidence_summary,
+        &now,
+    )?;
 
     let goal_after = fetch_goal_raw(&tx, &goal_before.id)?
         .ok_or_else(|| BridgeError::Storage("goal vanished during finalize".into()))?;
@@ -822,9 +994,10 @@ pub(crate) fn finalize_goal_checkin(
         )
         .map_err(|err| map_sqlite_err("read goals.checkin_reset_round", &err))?;
     let history = load_checkin_history(&tx, &goal_after, reset_round)?;
+    let activity =
+        compute_checkin_activity_context(&tx, &goal_after, history.last_completed_at.as_deref())?;
     let measured_value = goal_observed_value(&goal_after);
-
-    let eval = evaluate_goal_checkin(
+    let eval = evaluate_goal_checkin_with_activity(
         &goal_after,
         previous_value,
         measured_value,
@@ -832,69 +1005,33 @@ pub(crate) fn finalize_goal_checkin(
         input.turns_used_today,
         &history,
         input.allow_flat_increment,
+        &activity,
     );
-
-    let (next_checkin_status, next_goal_status) = match eval.stop_reason {
-        None => (GoalCheckinStatus::Completed, None),
-        // TargetMet pauses for human sign-off; never auto-flips to Met.
-        Some(GoalStopReason::TargetMet | GoalStopReason::BudgetExhausted) => {
-            (GoalCheckinStatus::Stopped, Some(GoalStatus::Paused))
-        }
-        Some(GoalStopReason::FlatStreak) => (GoalCheckinStatus::Stopped, Some(GoalStatus::Stalled)),
-    };
-
-    if let Some(new_status) = next_goal_status {
-        tx.execute(
-            "UPDATE goals SET status = ?1, updated_at = ?2 WHERE id = ?3",
-            params![new_status.as_str(), now, goal_after.id],
-        )
-        .map_err(|err| map_sqlite_err("update goal status on check-in stop", &err))?;
-    }
-
-    tx.execute(
-        "UPDATE goal_checkins
-         SET status = ?1,
-             evidence_id = ?2,
-             baseline_value = ?3,
-             previous_value = ?4,
-             measured_value = ?5,
-             delta = ?6,
-             flat_streak = ?7,
-             turns_used_today = ?8,
-             daily_turn_budget = ?9,
-             regressed = ?10,
-             stop_reason = ?11,
-             summary = ?12,
-             completed_at = ?13
-         WHERE id = ?14",
-        params![
-            next_checkin_status.as_str(),
-            fresh_evidence.as_ref().map(|ev| ev.id.as_str()),
-            goal_after.baseline_value,
+    let next_checkin_status =
+        apply_checkin_stop_status(&tx, &goal_after.id, eval.stop_reason, &now)?;
+    write_finalized_checkin_row(
+        &tx,
+        &FinalizeCheckinRow {
+            checkin_id: &checkin_id,
+            status: next_checkin_status,
+            evidence_id: fresh_evidence.as_ref().map(|ev| ev.id.as_str()),
+            goal: &goal_after,
             previous_value,
             measured_value,
-            eval.delta,
-            i64::from(eval.flat_streak),
-            i64::from(input.turns_used_today),
-            i64::from(goal_after.daily_turn_budget),
-            bool_to_i64(eval.regressed),
-            eval.stop_reason.map(GoalStopReason::as_str),
-            summary,
-            now,
-            checkin_id,
-        ],
-    )
-    .map_err(|err| map_sqlite_err("finalize goal_checkin row", &err))?;
+            eval,
+            turns_used_today: input.turns_used_today,
+            summary: &summary,
+            now: &now,
+        },
+    )?;
 
     let cancelled_cards =
         cancel_pending_goal_decision_cards_in_tx(&tx, &goal_after.id, None, &now)?;
-
     let updated_checkin = fetch_checkin_by_id(&tx, &checkin_id)?
         .ok_or_else(|| BridgeError::Storage("goal_checkin vanished after finalize".into()))?;
     let mut updated_goal = fetch_goal_raw(&tx, &goal_after.id)?
         .ok_or_else(|| BridgeError::Storage("goal vanished after finalize".into()))?;
     updated_goal.links = list_goal_links(&tx, &updated_goal.id)?;
-
     tx.commit()
         .map_err(|err| map_sqlite_err("commit finalize_goal_checkin tx", &err))?;
     Ok(Some(FinalizeGoalCheckinOutcome {
@@ -1258,9 +1395,16 @@ pub(crate) fn apply_goal_checkin_decision(
         return Ok((None, Vec::new()));
     };
 
+    let paused_at_val = if next_status == GoalStatus::Paused {
+        Some(now.as_str())
+    } else {
+        None
+    };
     tx.execute(
-        "UPDATE goals SET status = ?1, updated_at = ?2 WHERE id = ?3",
-        params![next_status.as_str(), now, goal.id],
+        "UPDATE goals
+         SET status = ?1, paused_reason = NULL, paused_at = ?2, updated_at = ?3
+         WHERE id = ?4",
+        params![next_status.as_str(), paused_at_val, now, goal.id],
     )
     .map_err(|err| map_sqlite_err("apply goal decision status update", &err))?;
 

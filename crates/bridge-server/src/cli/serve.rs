@@ -382,6 +382,7 @@ pub(super) async fn run_serve(args: ServeArgs) -> Result<()> {
     let state_for_autopilots = state.clone();
     let state_for_flows = state.clone();
     let state_for_goal_checkins = state.clone();
+    let state_for_goal_meetings = state.clone();
     let state_for_work_queue = state.clone();
     let state_for_task_sync = state.clone();
     let voice_on = state.voice.is_some();
@@ -517,6 +518,13 @@ pub(super) async fn run_serve(args: ServeArgs) -> Result<()> {
         let gc_rx = shutdown_rx.clone();
         bridge_handles.push(tokio::spawn(async move {
             crate::goal_checkins::run_goal_checkin_worker(state_for_goal_checkins, gc_rx).await;
+        }));
+    }
+
+    {
+        let gm_rx = shutdown_rx.clone();
+        bridge_handles.push(tokio::spawn(async move {
+            crate::goal_meetings::run_goal_meetings_worker(state_for_goal_meetings, gm_rx).await;
         }));
     }
 

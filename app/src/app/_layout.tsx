@@ -210,6 +210,7 @@ function AppNavigator() {
             >
               <Stack.Screen name="(tabs)" />
               <Stack.Screen name="thread/[id]" />
+              <Stack.Screen name="goal/[id]" />
               <Stack.Screen
                 name="new-thread"
                 options={{ presentation: 'modal' }}

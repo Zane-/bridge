@@ -144,6 +144,13 @@ async fn extract_request_fields(
             // `project_slug: ""` while still checking any non-empty body slug for cross-project mismatches.
             map.remove("project_slug");
         }
+        if path == "/api/goals/{id}/experiments"
+            && let Some(experiment_id) = map.remove("id")
+        {
+            // Path `{id}` is the goal ID (`Row::Goal`); remap optional body `id` to
+            // `experiment_id` so member/held-turn auth checks it against `Row::GoalExperiment`.
+            fields.push(("experiment_id".to_string(), experiment_id));
+        }
         fields.extend(map);
     }
     Ok((parts, bytes, fields))

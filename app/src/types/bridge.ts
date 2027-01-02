@@ -2597,6 +2597,14 @@ export type GoalStatus = 'draft' | 'active' | 'met' | 'stalled' | 'paused' | 'ar
 export type GoalLinkKind = 'milestone' | 'item' | 'thread';
 export type GoalEvidenceSource = 'hub_measured' | 'hypothesis' | 'checklist';
 export type GoalCheckinCadence = 'manual' | 'every_6h' | 'daily' | 'on_merge';
+export type GoalStopReason = 'target_met' | 'budget_exhausted' | 'flat_streak';
+export type GoalAutonomyLevel = 'advise' | 'plan_and_build' | 'full_auto';
+export type GoalCrewRole = 'lead' | 'builder' | 'critic' | 'researcher' | 'general';
+
+export interface GoalCrewMember {
+  agent_id: string;
+  role: GoalCrewRole;
+}
 
 export interface GoalChecklistItem {
   id: string;
@@ -2609,13 +2617,19 @@ export interface GoalLink {
   goal_id: string;
   target_kind: GoalLinkKind;
   target_id: string;
+  checklist_item_id?: string | null;
   created_by: string;
   created_at: string;
 }
 
 export interface GoalAutonomy {
+  autonomy_level: GoalAutonomyLevel;
   agent_edits: boolean;
+  auto_drive: boolean;
   auto_merge: boolean;
+  auto_resume_daily: boolean;
+  max_concurrent_tasks: number;
+  crew: GoalCrewMember[];
 }
 
 export type UpdateGoalAutonomyInput = Partial<GoalAutonomy>;
@@ -2638,6 +2652,8 @@ export interface Goal {
   daily_turn_budget: number;
   checkin_cadence: GoalCheckinCadence;
   stop_after_flat_checkins: number;
+  paused_reason?: GoalStopReason | null;
+  paused_at?: string | null;
   thread_id?: string | null;
   /** Absent on hubs older than per-goal autonomy. */
   autonomy?: GoalAutonomy;
@@ -2740,7 +2756,7 @@ export interface GoalCheckin {
   turns_used_today: number;
   daily_turn_budget: number;
   regressed: boolean;
-  stop_reason?: 'target_met' | 'budget_exhausted' | 'flat_streak' | null;
+  stop_reason?: GoalStopReason | null;
   decision_id?: string | null;
   summary: string;
   created_at: string;
@@ -2750,6 +2766,177 @@ export interface GoalCheckin {
 export interface RunGoalCheckinResponse {
   checkin: GoalCheckin;
   goal: Goal;
+}
+
+export type GoalMeetingScheduleKind = 'interval' | 'on_queue_empty' | 'on_merge' | 'manual';
+export type GoalMeetingPostMode = 'linked_thread_with_recap' | 'goal_thread_inline';
+export type GoalMeetingStatus =
+  | 'discussing'
+  | 'committing'
+  | 'completed'
+  | 'cancelled'
+  | 'failed';
+
+export interface GoalMeetingConfig {
+  id: string;
+  goal_id: string;
+  title: string;
+  enabled: boolean;
+  schedule_kind: GoalMeetingScheduleKind;
+  interval_mins?: number | null;
+  participants: GoalCrewMember[];
+  scribe_agent_id?: string | null;
+  agenda_prompt: string;
+  discussion_rounds: number;
+  max_turns: number;
+  allow_actions: boolean;
+  post_mode: GoalMeetingPostMode;
+  last_run_at?: string | null;
+  created_at: string;
+  updated_at: string;
+}
+
+export interface UpsertGoalMeetingConfigInput {
+  title?: string;
+  enabled?: boolean;
+  schedule_kind?: GoalMeetingScheduleKind;
+  interval_mins?: number | null;
+  participants?: GoalCrewMember[];
+  scribe_agent_id?: string | null;
+  agenda_prompt?: string;
+  discussion_rounds?: number;
+  max_turns?: number;
+  allow_actions?: boolean;
+  post_mode?: GoalMeetingPostMode;
+}
+
+export interface GoalMeetingRecap {
+  summary: string;
+  decisions: string[];
+  tasks_created: string[];
+  blockers: string[];
+  experiments_proposed: string[];
+  needs_human: string[];
+}
+
+export interface GoalMeeting {
+  id: string;
+  goal_id: string;
+  config_id?: string | null;
+  project_slug: string;
+  title: string;
+  trigger_kind: string;
+  trigger_ref: string;
+  status: GoalMeetingStatus;
+  post_mode?: GoalMeetingPostMode;
+  transcript_thread_id?: string | null;
+  recap_message_seq?: number | null;
+  participants: GoalCrewMember[];
+  scribe_agent_id?: string | null;
+  agenda_prompt?: string;
+  discussion_rounds: number;
+  max_turns: number;
+  allow_actions?: boolean;
+  current_round: number;
+  speaker_index: number;
+  turns_taken: number;
+  active_run_id?: string | null;
+  recap?: GoalMeetingRecap | null;
+  started_at: string;
+  completed_at?: string | null;
+  error?: string | null;
+}
+
+export interface StartGoalMeetingInput {
+  config_id?: string;
+  title?: string;
+  agenda_prompt?: string;
+  participants?: GoalCrewMember[];
+  scribe_agent_id?: string;
+  discussion_rounds?: number;
+  max_turns?: number;
+  allow_actions?: boolean;
+  post_mode?: GoalMeetingPostMode;
+}
+
+export interface TriggerGoalPlanResponse {
+  triggered: boolean;
+  message_seq?: number | null;
+  meeting_id?: string | null;
+}
+
+export type GoalStepSubmissionStatus =
+  | 'pending_review'
+  | 'approved'
+  | 'changes_requested'
+  | 'deferred';
+
+export interface GoalStepSubmission {
+  id: string;
+  goal_id: string;
+  checklist_item_id: string;
+  project_slug: string;
+  submitted_by: string;
+  summary: string;
+  proof?: string | null;
+  attachment_ids: string[];
+  item_ids: string[];
+  approval_id?: string | null;
+  status: GoalStepSubmissionStatus;
+  reviewer_notes?: string | null;
+  created_at: string;
+  decided_at?: string | null;
+}
+
+export interface SubmitGoalStepInput {
+  checklist_item_id: string;
+  summary: string;
+  proof?: string;
+  attachment_ids?: string[];
+  item_ids?: string[];
+}
+
+export type GoalExperimentStatus =
+  | 'proposed'
+  | 'running'
+  | 'kept'
+  | 'discarded'
+  | 'inconclusive';
+
+export interface GoalExperiment {
+  id: string;
+  goal_id: string;
+  project_slug: string;
+  title: string;
+  hypothesis: string;
+  status: GoalExperimentStatus;
+  branch?: string | null;
+  item_id?: string | null;
+  pr_number?: number | null;
+  baseline_value?: number | null;
+  result_value?: number | null;
+  delta?: number | null;
+  attachment_ids: string[];
+  outcome_notes?: string | null;
+  memory_id?: string | null;
+  proposed_by: string;
+  created_at: string;
+  updated_at: string;
+}
+
+export interface UpsertGoalExperimentInput {
+  id?: string;
+  title: string;
+  hypothesis?: string;
+  status?: GoalExperimentStatus;
+  branch?: string | null;
+  item_id?: string | null;
+  pr_number?: number | null;
+  baseline_value?: number | null;
+  result_value?: number | null;
+  delta?: number | null;
+  attachment_ids?: string[];
+  outcome_notes?: string | null;
 }
 
 export type ParticipantKind = 'human' | 'agent';

@@ -5,11 +5,14 @@
 use bridge_core::{
     ActingSession, AgentRole, BridgeError, BridgeStore, ClaimDispatch, ClaimDispatchOutcome,
     CloseHandout, CompleteDispatchRun, CreateInvite, CreateItem, CreateMilestone, CreateToken,
-    DelegationGrant, HUB_OWNER_GRANTEE, HandOutTask, HandoutState, ItemStatus,
-    MEMBER_LIMIT_CLAIM_REASON, MemberRole, MemberWorkGrant, MessageSource, MilestoneStatus, Origin,
-    PermissionProfile, PostMessage, ReadMessagesFilter, RedeemInvite, ReleaseItem, ReviewVerdict,
-    SessionRoute, SessionState, SubmitReview, TALK_ONLY_CLAIM_REASON, UpdateDispatchRunWorkspace,
-    UpdateItem, UpsertProject, WORK_QUEUE_EXTERNAL_REF_PREFIX, milestone_auto_drive_shift_id,
+    DelegationGrant, GOAL_MEETING_COMMIT_EXTERNAL_REF_PREFIX,
+    GOAL_MEETING_DISCUSS_EXTERNAL_REF_PREFIX, GOAL_PLAN_EXTERNAL_REF_PREFIX,
+    GOAL_STEP_FEEDBACK_EXTERNAL_REF_PREFIX, HUB_OWNER_GRANTEE, HandOutTask, HandoutState,
+    ItemStatus, MEMBER_LIMIT_CLAIM_REASON, MemberRole, MemberWorkGrant, MessageSource,
+    MilestoneStatus, Origin, PermissionProfile, PostMessage, ReadMessagesFilter, RedeemInvite,
+    ReleaseItem, ReviewVerdict, SessionRoute, SessionState, SubmitReview, TALK_ONLY_CLAIM_REASON,
+    UpdateDispatchRunWorkspace, UpdateItem, UpsertProject, WORK_QUEUE_EXTERNAL_REF_PREFIX,
+    milestone_auto_drive_shift_id,
 };
 use bridge_store::SqliteStore;
 use serde_json::json;
@@ -1055,6 +1058,7 @@ async fn a_work_queue_handout_is_the_owners_until_a_member_joins() {
             agent_id: "opus-mac".to_string(),
             lease_secs: 600,
             allow_milestone_auto_drive: false,
+            allow_goal_auto_drive: false,
         })
         .await
         .unwrap()
@@ -1279,6 +1283,7 @@ async fn try_auto_handout(
             agent_id: "opus-mac".to_string(),
             lease_secs: 600,
             allow_milestone_auto_drive,
+            allow_goal_auto_drive: false,
         })
         .await
         .unwrap()
@@ -1491,4 +1496,85 @@ async fn milestone_auto_drive_handout_enforces_delegation_and_origin_on_shared_p
             unrecorded: false,
         })
     );
+}
+
+#[tokio::test]
+async fn goal_wakeup_refs_stamp_owner_origin_on_unshared_project_with_members() {
+    let store = SqliteStore::open_in_memory().unwrap();
+    project(&store).await;
+    another_project(&store, "owner-solo", Some("acme/solo")).await;
+    let _sam = join(&store, "sam", MemberRole::Contributor).await;
+
+    for (idx, prefix) in [
+        GOAL_PLAN_EXTERNAL_REF_PREFIX,
+        GOAL_MEETING_DISCUSS_EXTERNAL_REF_PREFIX,
+        GOAL_MEETING_COMMIT_EXTERNAL_REF_PREFIX,
+        GOAL_STEP_FEEDBACK_EXTERNAL_REF_PREFIX,
+    ]
+    .iter()
+    .enumerate()
+    {
+        let solo_ref = format!("{prefix}solo-{idx}");
+        let (solo_seq, solo_origin) = hub_post(&store, "owner-solo", &solo_ref).await;
+        assert_eq!(
+            solo_origin,
+            Some(Origin::owner()),
+            "{prefix} on unshared owner project must stamp Origin::owner()"
+        );
+        // Verify WorktreeEdit dispatch claim succeeds on unshared owner project.
+        let outcome = store
+            .claim_dispatch(ClaimDispatch {
+                agent_id: "owner-bot".to_string(),
+                project_slug: "owner-solo".to_string(),
+                scope_key: "general".to_string(),
+                reply_channel: "general".to_string(),
+                runtime: "mock".to_string(),
+                cwd: "/tmp".to_string(),
+                worktree_branch: Some(format!("goal/solo-{idx}")),
+                permission_profile: PermissionProfile::WorktreeEdit,
+                preassigned_session_id: None,
+                trigger_seq: solo_seq,
+                trigger_source: MessageSource::System,
+                trigger_author_id: "bridge".to_string(),
+                trigger_author_role: Some(AgentRole::Agent),
+                coalesced_seqs: Vec::new(),
+                worker_id: format!("w-{idx}"),
+                force_rotate: false,
+                streams_events: false,
+            })
+            .await
+            .unwrap();
+        assert!(
+            outcome.claimed,
+            "WorktreeEdit claim must be permitted for {prefix} on unshared project: {outcome:?}"
+        );
+        if let Some(run) = outcome.run {
+            store
+                .complete_dispatch_run(CompleteDispatchRun {
+                    run_id: run.id,
+                    run_state: bridge_core::DispatchRunState::Succeeded,
+                    session_state: SessionState::Idle,
+                    session_id: None,
+                    clear_session_id: false,
+                    last_dispatched_seq: Some(solo_seq),
+                    human_triggered: false,
+                    summary: None,
+                    error: None,
+                    expected_agent_id: None,
+                    expected_worker_id: None,
+                    worktree_branch: None,
+                    usage: None,
+                })
+                .await
+                .unwrap();
+        }
+
+        // Shared project still stays fail-closed (Origin = None).
+        let shared_ref = format!("{prefix}shared-{idx}");
+        let (_, shared_origin) = hub_post(&store, "bridge", &shared_ref).await;
+        assert_eq!(
+            shared_origin, None,
+            "{prefix} on shared project must not stamp Origin::owner()"
+        );
+    }
 }

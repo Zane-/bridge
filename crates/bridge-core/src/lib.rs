@@ -20,6 +20,7 @@ pub mod flow;
 pub mod github_repo;
 pub mod goal;
 pub mod goal_checkin;
+pub mod goal_meetings;
 pub mod handoff;
 pub mod harnesses;
 pub mod masking;
@@ -158,23 +159,51 @@ pub use github_repo::{
 };
 pub use goal::{
     AddGoalLink, CreateGoal, DEFAULT_GOAL_DAILY_TURN_BUDGET, DEFAULT_GOAL_EVIDENCE_LIMIT,
-    DEFAULT_STOP_AFTER_FLAT_CHECKINS, Goal, GoalAutonomy, GoalCheckinCadence, GoalChecklistItem,
+    DEFAULT_GOAL_MAX_CONCURRENT_TASKS, DEFAULT_STOP_AFTER_FLAT_CHECKINS, Goal, GoalAutonomy,
+    GoalAutonomyLevel, GoalCheckinCadence, GoalChecklistItem, GoalCrewMember, GoalCrewRole,
     GoalDirection, GoalEvidence, GoalEvidenceSource, GoalFilter, GoalKind, GoalLink, GoalLinkKind,
     GoalStatus, LOG_SCALE_RATIO_THRESHOLD, MAX_GOAL_CHECKLIST_ITEMS,
-    MAX_GOAL_CHECKLIST_PROOF_CHARS, MAX_GOAL_CHECKLIST_TEXT_CHARS, MAX_GOAL_DAILY_TURN_BUDGET,
-    MAX_GOAL_EVIDENCE_LIMIT, MAX_GOAL_EVIDENCE_SUMMARY_CHARS, MAX_GOAL_METRIC_NAME_CHARS,
+    MAX_GOAL_CHECKLIST_PROOF_CHARS, MAX_GOAL_CHECKLIST_TEXT_CHARS, MAX_GOAL_CREW_AGENT_ID_CHARS,
+    MAX_GOAL_CREW_MEMBERS, MAX_GOAL_DAILY_TURN_BUDGET, MAX_GOAL_EVIDENCE_LIMIT,
+    MAX_GOAL_EVIDENCE_SUMMARY_CHARS, MAX_GOAL_MAX_CONCURRENT_TASKS, MAX_GOAL_METRIC_NAME_CHARS,
     MAX_GOAL_METRIC_UNIT_CHARS, MAX_GOAL_STATEMENT_CHARS, MAX_GOAL_SUITE_NAME_CHARS,
-    MAX_GOAL_TITLE_CHARS, MAX_GOALS_PER_PROJECT, MAX_STOP_AFTER_FLAT_CHECKINS, RecordGoalEvidence,
-    UpdateGoal, UpdateGoalAutonomy, authorize_goal_create, authorize_goal_evidence,
-    authorize_goal_update, compute_goal_progress, validate_finite_number, validate_numeric_bounds,
+    MAX_GOAL_TITLE_CHARS, MAX_GOALS_PER_PROJECT, MAX_STOP_AFTER_FLAT_CHECKINS,
+    MIN_GOAL_MAX_CONCURRENT_TASKS, RecordGoalEvidence, UpdateGoal, UpdateGoalAutonomy,
+    apply_goal_autonomy_patch, authorize_goal_create, authorize_goal_evidence,
+    authorize_goal_update, compute_goal_progress, normalize_goal_crew, validate_finite_number,
+    validate_max_concurrent_tasks, validate_numeric_bounds,
 };
 pub use goal_checkin::{
     CheckinEvaluation, CreateGoalCheckin, DEFAULT_GOAL_CHECKINS_LIMIT, FinalizeGoalCheckin,
     GOAL_CHECKIN_DAILY_SECS, GOAL_CHECKIN_EVERY6H_SECS, GOAL_CHECKIN_EXTERNAL_REF_PREFIX,
-    GoalCheckin, GoalCheckinHistory, GoalCheckinStatus, GoalCheckinTrigger, GoalStopReason,
-    MAX_GOAL_CHECKIN_SUMMARY_CHARS, MAX_GOAL_CHECKINS_LIMIT, evaluate_goal_checkin,
-    goal_observed_value, goal_target_met, is_metric_improvement, is_metric_regression,
-    parse_metric_from_log, resolve_goal_decision_transition, validate_checkin_summary,
+    GoalCheckin, GoalCheckinActivityContext, GoalCheckinHistory, GoalCheckinStatus,
+    GoalCheckinTrigger, GoalStopReason, MAX_GOAL_CHECKIN_SUMMARY_CHARS, MAX_GOAL_CHECKINS_LIMIT,
+    evaluate_goal_checkin, evaluate_goal_checkin_with_activity, goal_observed_value,
+    goal_target_met, is_metric_improvement, is_metric_regression, parse_metric_from_log,
+    resolve_goal_decision_transition, validate_checkin_summary,
+};
+pub use goal_meetings::{
+    AdvanceGoalMeeting, CreateGoalMeeting, DEFAULT_GOAL_EXPERIMENTS_LIMIT,
+    DEFAULT_GOAL_MEETING_DISCUSSION_ROUNDS, DEFAULT_GOAL_MEETING_MAX_TURNS,
+    DEFAULT_GOAL_MEETINGS_LIMIT, GOAL_AUTO_RESUME_EXTERNAL_REF_PREFIX,
+    GOAL_MEETING_COMMIT_EXTERNAL_REF_PREFIX, GOAL_MEETING_DISCUSS_EXTERNAL_REF_PREFIX,
+    GOAL_MEETING_NOTE_EXTERNAL_REF_PREFIX, GOAL_MEETING_RECAP_EXTERNAL_REF_PREFIX,
+    GOAL_PLAN_EXTERNAL_REF_PREFIX, GOAL_STEP_FEEDBACK_EXTERNAL_REF_PREFIX,
+    GOAL_STEP_SIGNOFF_ACTION_KIND, GOAL_STEP_SIGNOFF_APPROVE_OPTION,
+    GOAL_STEP_SIGNOFF_DEFER_OPTION, GOAL_STEP_SIGNOFF_ITERATE_OPTION,
+    GOAL_STEP_SIGNOFF_TARGET_PREFIX, GoalExperiment, GoalExperimentStatus, GoalMeeting,
+    GoalMeetingConfig, GoalMeetingPostMode, GoalMeetingRecap, GoalMeetingScheduleKind,
+    GoalMeetingStatus, GoalMeetingTriggerKind, GoalStepDecisionOutcome, GoalStepSubmission,
+    GoalStepSubmissionStatus, MAX_GOAL_ATTACHMENT_IDS, MAX_GOAL_EXPERIMENT_HYPOTHESIS_CHARS,
+    MAX_GOAL_EXPERIMENT_NOTES_CHARS, MAX_GOAL_EXPERIMENT_TITLE_CHARS, MAX_GOAL_EXPERIMENTS_LIMIT,
+    MAX_GOAL_MEETING_AGENDA_CHARS, MAX_GOAL_MEETING_CONFIGS_PER_GOAL,
+    MAX_GOAL_MEETING_DISCUSSION_ROUNDS, MAX_GOAL_MEETING_INTERVAL_MINS, MAX_GOAL_MEETING_MAX_TURNS,
+    MAX_GOAL_MEETING_TITLE_CHARS, MAX_GOAL_MEETINGS_LIMIT, MAX_GOAL_STEP_ITEM_IDS,
+    MAX_GOAL_STEP_PROOF_CHARS, MAX_GOAL_STEP_SUMMARY_CHARS, MIN_GOAL_MEETING_DISCUSSION_ROUNDS,
+    MIN_GOAL_MEETING_INTERVAL_MINS, MIN_GOAL_MEETING_MAX_TURNS, SubmitGoalStep,
+    THREAD_TAG_GOAL_MEETING, UpsertGoalExperiment, UpsertGoalMeetingConfig,
+    ValidatedGoalMeetingConfig, goal_step_signoff_target, validate_goal_meeting_config,
+    validate_meeting_agenda, validate_meeting_bounds, validate_meeting_title,
 };
 pub use handoff::{
     DEFAULT_HANDOFF_MAX_CHARS, HandoffScope, MAX_HANDOFF_MAX_CHARS, MIN_HANDOFF_MAX_CHARS,
@@ -360,9 +389,10 @@ pub use voice_settings::{
     CallActions, MAX_CALL_INSTRUCTIONS_CHARS, VoiceSettings, VoiceSettingsPatch,
 };
 pub use work_queue::{
-    CloseHandout, HandOutTask, HandoutState, MAX_AUTO_DRIVE_FINISHED_ATTEMPTS,
-    MAX_WORK_QUEUE_RETURNS, MILESTONE_AUTO_DRIVE_SHIFT_PREFIX, MILESTONE_HUMAN_CHECK_ACTION_KIND,
-    MILESTONE_HUMAN_CHECK_PAUSE_OPTION, MILESTONE_HUMAN_CHECK_RESUME_OPTION,
-    WORK_QUEUE_EXTERNAL_REF_PREFIX, WorkQueueAgentOptIn, WorkQueueHandout, WorkQueueShift,
-    is_work_queue_item_blocked, milestone_auto_drive_shift_id,
+    CloseHandout, GOAL_AUTO_DRIVE_SHIFT_PREFIX, HandOutTask, HandoutState,
+    MAX_AUTO_DRIVE_FINISHED_ATTEMPTS, MAX_WORK_QUEUE_RETURNS, MILESTONE_AUTO_DRIVE_SHIFT_PREFIX,
+    MILESTONE_HUMAN_CHECK_ACTION_KIND, MILESTONE_HUMAN_CHECK_PAUSE_OPTION,
+    MILESTONE_HUMAN_CHECK_RESUME_OPTION, WORK_QUEUE_EXTERNAL_REF_PREFIX, WorkQueueAgentOptIn,
+    WorkQueueHandout, WorkQueueShift, goal_auto_drive_shift_id, is_work_queue_item_blocked,
+    milestone_auto_drive_shift_id,
 };

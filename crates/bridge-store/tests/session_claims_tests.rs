@@ -971,6 +971,7 @@ async fn work_queue_handout_binds_item_scope_and_clears_on_close() {
             agent_id: "opus-mac".into(),
             lease_secs: 3600,
             allow_milestone_auto_drive: false,
+            allow_goal_auto_drive: false,
         })
         .await
         .unwrap()
@@ -1410,6 +1411,7 @@ async fn release_without_actor_succeeds_on_scoped_work_queue_handout() {
             agent_id: "opus-mac".into(),
             lease_secs: 3600,
             allow_milestone_auto_drive: false,
+            allow_goal_auto_drive: false,
         })
         .await
         .unwrap()

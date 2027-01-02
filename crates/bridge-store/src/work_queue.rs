@@ -7,12 +7,13 @@ use std::collections::BTreeSet;
 
 use bridge_core::{
     AC_OPEN_ON_MERGE_EXTERNAL_REF_PREFIX, AgentRole, BridgeError, BridgeResult, CloseHandout,
-    HandOutTask, HandoutState, ItemKind, ItemStatus, MAX_AUTO_DRIVE_FINISHED_ATTEMPTS,
-    MAX_WORK_QUEUE_RETURNS, MILESTONE_AUTO_DRIVE_SHIFT_PREFIX, MessageSource, MilestoneStatus,
-    Origin, PostMessage, PrState, SYSTEM_AUTHOR_ID, WORK_QUEUE_EXTERNAL_REF_PREFIX, WorkItem,
-    WorkQueueAgentOptIn, WorkQueueHandout, WorkQueueShift, ac_open_on_merge_children_external_ref,
-    format_timestamp, has_unchecked_acceptance_criteria, is_expired, milestone_auto_drive_shift_id,
-    now_rfc3339, now_utc, parse_timestamp, rfc3339_after_secs_from,
+    GOAL_AUTO_DRIVE_SHIFT_PREFIX, GoalStatus, HandOutTask, HandoutState, ItemKind, ItemStatus,
+    MAX_AUTO_DRIVE_FINISHED_ATTEMPTS, MAX_WORK_QUEUE_RETURNS, MILESTONE_AUTO_DRIVE_SHIFT_PREFIX,
+    MessageSource, MilestoneStatus, Origin, PostMessage, PrState, SYSTEM_AUTHOR_ID,
+    WORK_QUEUE_EXTERNAL_REF_PREFIX, WorkItem, WorkQueueAgentOptIn, WorkQueueHandout,
+    WorkQueueShift, ac_open_on_merge_children_external_ref, format_timestamp,
+    goal_auto_drive_shift_id, has_unchecked_acceptance_criteria, is_expired,
+    milestone_auto_drive_shift_id, now_rfc3339, now_utc, parse_timestamp, rfc3339_after_secs_from,
 };
 use jiff::SignedDuration;
 use rusqlite::{Connection, OptionalExtension, Row, TransactionBehavior, params};
@@ -405,6 +406,16 @@ fn is_free_to_take(conn: &Connection, item: &WorkItem) -> BridgeResult<bool> {
     if is_kept_open_for_acs(conn, item)? {
         return Ok(false);
     }
+    let has_open_handout: bool = conn
+        .query_row(
+            "SELECT EXISTS(SELECT 1 FROM work_queue_handouts WHERE item_id = ?1 AND state = 'open')",
+            params![item.id],
+            |row| row.get(0),
+        )
+        .map_err(|err| map_sqlite_err("check open work_queue_handout", &err))?;
+    if has_open_handout {
+        return Ok(false);
+    }
     if item.assignee_id.is_some() {
         match item.lease_expires_at.as_deref() {
             Some(expires_at) if is_expired(expires_at, now_utc())? => {}
@@ -498,7 +509,9 @@ fn already_offered(conn: &Connection, shift_id: &str, item: &WorkItem) -> Bridge
     if finished_count == 0 {
         return Ok(false);
     }
-    if !shift_id.starts_with(MILESTONE_AUTO_DRIVE_SHIFT_PREFIX) {
+    if !shift_id.starts_with(MILESTONE_AUTO_DRIVE_SHIFT_PREFIX)
+        && !shift_id.starts_with(GOAL_AUTO_DRIVE_SHIFT_PREFIX)
+    {
         return Ok(true);
     }
     if finished_count >= MAX_AUTO_DRIVE_FINISHED_ATTEMPTS {
@@ -753,6 +766,25 @@ fn milestone_handout_body(agent: &str, item: &WorkItem, milestone_title: &str) -
     )
 }
 
+fn goal_handout_body(agent: &str, item: &WorkItem, goal_id: &str, goal_title: &str) -> String {
+    let synced = if item.external_readonly {
+        "\nThis task is synced from the repository's task files, so change its status there, in \
+         your pull request."
+    } else {
+        ""
+    };
+    let clean_goal = defang_mentions(&goal_title.replace(['\r', '\n'], " "));
+    format!(
+        "@{agent} [Goal Auto-Drive] {title}\nItem: {id} · Priority: {priority} · Goal: {clean_goal} ({goal_id})\n\
+         This task is claimed for you under goal autonomous drive; check it still is before \
+         you start. Do the work on your own branch, open a pull request and report here. If you \
+         cannot do it, release the claim and say why.{synced}",
+        title = defang_mentions(&item.title),
+        id = item.id,
+        priority = item.priority.as_str(),
+    )
+}
+
 enum HandoutSource {
     Shift {
         shift_id: String,
@@ -762,12 +794,19 @@ enum HandoutSource {
         shift_id: String,
         milestone_title: String,
     },
+    GoalAutoDrive {
+        shift_id: String,
+        goal_id: String,
+        goal_title: String,
+    },
 }
 
 impl HandoutSource {
     fn shift_id(&self) -> &str {
         match self {
-            Self::Shift { shift_id, .. } | Self::MilestoneAutoDrive { shift_id, .. } => shift_id,
+            Self::Shift { shift_id, .. }
+            | Self::MilestoneAutoDrive { shift_id, .. }
+            | Self::GoalAutoDrive { shift_id, .. } => shift_id,
         }
     }
 
@@ -775,6 +814,7 @@ impl HandoutSource {
         match self {
             Self::Shift { .. } => "Handed out by the work queue",
             Self::MilestoneAutoDrive { .. } => "Handed out by milestone auto-drive",
+            Self::GoalAutoDrive { .. } => "Handed out by goal auto-drive",
         }
     }
 
@@ -784,27 +824,20 @@ impl HandoutSource {
             Self::MilestoneAutoDrive {
                 milestone_title, ..
             } => milestone_handout_body(agent, item, milestone_title),
+            Self::GoalAutoDrive {
+                goal_id,
+                goal_title,
+                ..
+            } => goal_handout_body(agent, item, goal_id, goal_title),
         }
     }
 }
 
-fn resolve_handout_source(
+fn resolve_milestone_handout_source(
     tx: &Connection,
     input: &HandOutTask,
     item: &WorkItem,
-    now_str: &str,
 ) -> BridgeResult<Option<HandoutSource>> {
-    if let Some(shift) = get_shift(tx, &item.project_slug)?
-        .filter(|s| s.id == input.shift_id && s.is_active(now_str))
-    {
-        return Ok(Some(HandoutSource::Shift {
-            shift_id: shift.id,
-            stop_at: shift.stop_at,
-        }));
-    }
-    if !input.allow_milestone_auto_drive {
-        return Ok(None);
-    }
     let Some(milestone_id) = item
         .milestone_id
         .as_deref()
@@ -839,6 +872,109 @@ fn resolve_handout_source(
         shift_id: expected_shift_id,
         milestone_title,
     }))
+}
+
+fn item_belongs_to_goal(tx: &Connection, goal_id: &str, item: &WorkItem) -> BridgeResult<bool> {
+    let parent_id = item
+        .parent_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let milestone_id = item
+        .milestone_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    tx.query_row(
+        "SELECT EXISTS(
+             SELECT 1 FROM goal_links l
+             WHERE l.goal_id = ?1
+               AND (
+                   (l.target_kind = 'item' AND (trim(l.target_id) = ?2 OR (?3 IS NOT NULL AND trim(l.target_id) = ?3)))
+                   OR (l.target_kind = 'milestone' AND (
+                       (?4 IS NOT NULL AND trim(l.target_id) = ?4)
+                       OR (?3 IS NOT NULL AND EXISTS (
+                           SELECT 1 FROM work_items p
+                           WHERE p.id = ?3
+                             AND LOWER(p.project_slug) = LOWER(?5)
+                             AND trim(COALESCE(p.milestone_id, '')) = trim(l.target_id)
+                       ))
+                   ))
+               )
+         )",
+        params![goal_id, item.id, parent_id, milestone_id, item.project_slug],
+        |row| row.get(0),
+    )
+    .map_err(|err| map_sqlite_err("verify item belongs to auto_drive goal", &err))
+}
+
+fn resolve_goal_handout_source(
+    tx: &Connection,
+    input: &HandOutTask,
+    item: &WorkItem,
+) -> BridgeResult<Option<HandoutSource>> {
+    let requested_shift = input.shift_id.trim();
+    let Some(goal_id) = requested_shift
+        .strip_prefix(GOAL_AUTO_DRIVE_SHIFT_PREFIX)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    else {
+        return Ok(None);
+    };
+    let expected_shift_id = goal_auto_drive_shift_id(goal_id);
+    if requested_shift != expected_shift_id {
+        return Ok(None);
+    }
+    let row: Option<(String, String, i64, i64)> = tx
+        .query_row(
+            "SELECT title, status, auto_drive, agent_edits
+             FROM goals
+             WHERE id = ?1 AND LOWER(project_slug) = LOWER(?2)",
+            params![goal_id, item.project_slug],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+        )
+        .optional()
+        .map_err(|err| map_sqlite_err("query auto_drive goal for handout", &err))?;
+    let Some((goal_title, status_raw, auto_drive_raw, agent_edits_raw)) = row else {
+        return Ok(None);
+    };
+    let status = parse_stored_enum::<GoalStatus>("goals.status", &status_raw)?;
+    if status != GoalStatus::Active || auto_drive_raw == 0 || agent_edits_raw == 0 {
+        return Ok(None);
+    }
+    if !item_belongs_to_goal(tx, goal_id, item)? {
+        return Ok(None);
+    }
+    Ok(Some(HandoutSource::GoalAutoDrive {
+        shift_id: expected_shift_id,
+        goal_id: goal_id.to_string(),
+        goal_title,
+    }))
+}
+
+fn resolve_handout_source(
+    tx: &Connection,
+    input: &HandOutTask,
+    item: &WorkItem,
+    now_str: &str,
+) -> BridgeResult<Option<HandoutSource>> {
+    if let Some(shift) = get_shift(tx, &item.project_slug)?
+        .filter(|s| s.id == input.shift_id && s.is_active(now_str))
+    {
+        return Ok(Some(HandoutSource::Shift {
+            shift_id: shift.id,
+            stop_at: shift.stop_at,
+        }));
+    }
+    if input.allow_milestone_auto_drive
+        && let Some(source) = resolve_milestone_handout_source(tx, input, item)?
+    {
+        return Ok(Some(source));
+    }
+    if input.allow_goal_auto_drive {
+        return resolve_goal_handout_source(tx, input, item);
+    }
+    Ok(None)
 }
 
 /// Resolves the authorized origin for a handout on a hub with members, returning `Ok(None)` when
@@ -1071,7 +1207,8 @@ pub(crate) fn close_handout(
                 released = fetch_item_by_id(&tx, &item_id)?;
             }
         } else if input.state == HandoutState::Finished
-            && shift_id.starts_with(MILESTONE_AUTO_DRIVE_SHIFT_PREFIX)
+            && (shift_id.starts_with(MILESTONE_AUTO_DRIVE_SHIFT_PREFIX)
+                || shift_id.starts_with(GOAL_AUTO_DRIVE_SHIFT_PREFIX))
             && let Some(item) = fetch_item_by_id(&tx, &item_id)?
             && item.status == ItemStatus::Ready
             && item.pr_number.is_none()

@@ -64,6 +64,7 @@ CREATE TABLE IF NOT EXISTS work_items (
     claim_session TEXT,
     pr_number INTEGER,
     pr_url TEXT,
+    pr_state TEXT,
     branch TEXT,
     head_sha TEXT,
     checks_status TEXT,
@@ -2329,6 +2330,10 @@ fn ensure_work_item_task_columns(conn: &Connection) -> BridgeResult<()> {
             "claim_session",
             "ALTER TABLE work_items ADD COLUMN claim_session TEXT",
         ),
+        (
+            "pr_state",
+            "ALTER TABLE work_items ADD COLUMN pr_state TEXT",
+        ),
     ];
     for (column, ddl) in migrations {
         if !columns.contains(column) {
@@ -2336,6 +2341,7 @@ fn ensure_work_item_task_columns(conn: &Connection) -> BridgeResult<()> {
                 .map_err(|err| map_sqlite_err(&format!("migrate work_items.{column}"), &err))?;
         }
     }
+    backfill_work_item_pr_states(conn)?;
     conn.execute(
         "CREATE INDEX IF NOT EXISTS idx_work_items_parent ON work_items (parent_id) WHERE parent_id IS NOT NULL",
         [],
@@ -2346,6 +2352,41 @@ fn ensure_work_item_task_columns(conn: &Connection) -> BridgeResult<()> {
         [],
     )
     .map_err(|err| map_sqlite_err("create idx_work_items_milestone", &err))?;
+    Ok(())
+}
+
+/// Idempotently backfills `work_items.pr_state` for existing PR-backed rows that predate the
+/// column: terminal status rows and tasks kept open for unchecked acceptance criteria after merge.
+fn backfill_work_item_pr_states(conn: &Connection) -> BridgeResult<()> {
+    conn.execute(
+        "UPDATE work_items
+         SET pr_state = 'merged', is_draft = 0
+         WHERE pr_number IS NOT NULL AND pr_state IS NULL AND status = 'merged'",
+        [],
+    )
+    .map_err(|err| map_sqlite_err("backfill work_items.pr_state merged", &err))?;
+    conn.execute(
+        "UPDATE work_items
+         SET pr_state = 'closed', is_draft = 0
+         WHERE pr_number IS NOT NULL AND pr_state IS NULL AND status = 'closed'",
+        [],
+    )
+    .map_err(|err| map_sqlite_err("backfill work_items.pr_state closed", &err))?;
+    conn.execute(
+        "UPDATE work_items
+         SET pr_state = 'merged',
+             is_draft = 0,
+             has_conflicts = CASE WHEN has_conflicts = 1 THEN 0 ELSE has_conflicts END
+         WHERE pr_number IS NOT NULL
+           AND pr_state IS NULL
+           AND EXISTS (
+               SELECT 1 FROM messages m
+               WHERE m.source = 'system'
+                 AND m.external_ref = 'ac-open-on-merge:' || work_items.id || ':pr:' || work_items.pr_number
+           )",
+        [],
+    )
+    .map_err(|err| map_sqlite_err("backfill work_items.pr_state ac-open-on-merge", &err))?;
     Ok(())
 }
 

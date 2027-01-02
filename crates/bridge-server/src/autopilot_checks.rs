@@ -8,7 +8,7 @@ use std::time::Duration;
 use bridge_core::{
     AUTOPILOT_WORK_EXTERNAL_REF_PREFIX, AgentRole, AutopilotAction, AutopilotRule,
     AutopilotRunOutcome, AutopilotTrigger, BridgeError, BridgeStore, ChecksStatusClass,
-    FailedCheck, ItemStatus, MessageSource, PostMessage, PrMergeMethod, ReviewRecord,
+    FailedCheck, ItemStatus, MessageSource, PostMessage, PrMergeMethod, PrState, ReviewRecord,
     ReviewVerdict, SYSTEM_AUTHOR_ID, WorkItem, ac_open_on_merge_pr_external_ref,
     classify_checks_status, is_full_commit_sha, model_family,
 };
@@ -30,17 +30,20 @@ const MAX_FAILED_CHECKS_IN_SUMMARY: usize = 5;
 const MAX_LOG_TAIL_LINES_PER_CHECK: usize = 8;
 const MAX_LOG_TAIL_CHARS_PER_CHECK: usize = 450;
 
-/// Returns `true` when GitHub sync already recorded that `pr_number` merged while `item_id` was
-/// kept open for unchecked acceptance criteria.
+/// Returns `true` when GitHub sync already recorded that `pr_number` merged/closed while `item`
+/// was kept open (via `pr_state` or legacy `ac-open-on-merge:<id>:pr:<num>` marker).
 pub(crate) async fn pr_already_merged_open_for_acs(
     store: &dyn BridgeStore,
-    item_id: &str,
+    item: &WorkItem,
     pr_number: u64,
 ) -> bool {
+    if item.pr_state.is_some_and(PrState::is_terminal) {
+        return true;
+    }
     store
         .message_exists_by_external_ref(
             MessageSource::System,
-            &ac_open_on_merge_pr_external_ref(item_id, pr_number),
+            &ac_open_on_merge_pr_external_ref(&item.id, pr_number),
         )
         .await
         .unwrap_or(false)
@@ -64,7 +67,7 @@ pub(crate) async fn on_pr_checks_changed(
         || item.is_draft
         || item.pr_number != Some(pr_number)
         || matches!(item.status, ItemStatus::Merged | ItemStatus::Closed)
-        || pr_already_merged_open_for_acs(state.store.as_ref(), &item.id, pr_number).await
+        || pr_already_merged_open_for_acs(state.store.as_ref(), &item, pr_number).await
     {
         return;
     }
@@ -116,7 +119,7 @@ pub(crate) async fn on_review_approved(state: &AppState, review: ReviewRecord) {
             item.status,
             ItemStatus::Blocked | ItemStatus::Closed | ItemStatus::Merged
         )
-        || pr_already_merged_open_for_acs(state.store.as_ref(), &item.id, pr_number).await
+        || pr_already_merged_open_for_acs(state.store.as_ref(), &item, pr_number).await
     {
         return;
     }
@@ -197,7 +200,7 @@ pub(crate) async fn execute_auto_merge(
             "Skipped: work item has no PR number to auto-merge".to_string(),
         );
     };
-    if pr_already_merged_open_for_acs(state.store.as_ref(), &item.id, pr_number).await {
+    if pr_already_merged_open_for_acs(state.store.as_ref(), item, pr_number).await {
         return (
             AutopilotRunOutcome::SkippedUnconfigured,
             format!(
@@ -681,7 +684,7 @@ pub(crate) async fn maybe_post_ready_to_merge_wakeup(
         return false;
     };
     if item.is_fork
-        || pr_already_merged_open_for_acs(state.store.as_ref(), &item.id, pr_number).await
+        || pr_already_merged_open_for_acs(state.store.as_ref(), item, pr_number).await
         || is_dispatch_paused(state).await
         || is_project_dispatch_disabled(state, &item.project_slug).await
     {
@@ -824,7 +827,7 @@ pub(crate) async fn maybe_post_needs_review_wakeup(state: &AppState, item: &Work
             .head_sha
             .as_deref()
             .is_some_and(|h| h.trim().eq_ignore_ascii_case(sha))
-        || pr_already_merged_open_for_acs(state.store.as_ref(), &item.id, pr_number).await
+        || pr_already_merged_open_for_acs(state.store.as_ref(), item, pr_number).await
         || is_dispatch_paused(state).await
         || is_project_dispatch_disabled(state, &item.project_slug).await
     {

@@ -9,7 +9,7 @@ use bridge_core::{
     AC_OPEN_ON_MERGE_EXTERNAL_REF_PREFIX, AgentRole, BridgeError, BridgeResult, CloseHandout,
     HandOutTask, HandoutState, ItemKind, ItemStatus, MAX_AUTO_DRIVE_FINISHED_ATTEMPTS,
     MAX_WORK_QUEUE_RETURNS, MILESTONE_AUTO_DRIVE_SHIFT_PREFIX, MessageSource, MilestoneStatus,
-    Origin, PostMessage, SYSTEM_AUTHOR_ID, WORK_QUEUE_EXTERNAL_REF_PREFIX, WorkItem,
+    Origin, PostMessage, PrState, SYSTEM_AUTHOR_ID, WORK_QUEUE_EXTERNAL_REF_PREFIX, WorkItem,
     WorkQueueAgentOptIn, WorkQueueHandout, WorkQueueShift, ac_open_on_merge_children_external_ref,
     format_timestamp, has_unchecked_acceptance_criteria, is_expired, milestone_auto_drive_shift_id,
     now_rfc3339, now_utc, parse_timestamp, rfc3339_after_secs_from,
@@ -366,6 +366,9 @@ fn is_kept_open_for_acs(conn: &Connection, item: &WorkItem) -> BridgeResult<bool
     if item.kind == ItemKind::Pr || !has_unchecked_acceptance_criteria(item) {
         return Ok(false);
     }
+    if item.pr_state == Some(PrState::Merged) {
+        return Ok(true);
+    }
     let children_marker = ac_open_on_merge_children_external_ref(&item.id);
     conn.query_row(
         "SELECT EXISTS(
@@ -539,6 +542,7 @@ const HAS_OPEN_PR_TASK_REF_SQL: &str = "EXISTS (
                 AND pr.pr_number = r.pr_number
                 AND pr.archived_at IS NULL
                 AND pr.status NOT IN ('merged', 'closed')
+                AND COALESCE(pr.pr_state, 'open') NOT IN ('merged', 'closed')
                 AND NOT EXISTS (
                     SELECT 1 FROM messages m
                     WHERE m.source = 'system'

@@ -111,7 +111,8 @@ pub(crate) async fn execute_health_check(
             ));
         }
 
-        if item.kind != ItemKind::Pr {
+        if item.kind != ItemKind::Pr || item.pr_state.is_some_and(bridge_core::PrState::is_terminal)
+        {
             continue;
         }
 
@@ -155,7 +156,7 @@ pub(crate) async fn execute_health_check(
                     summary.review_status
                 ));
             }
-            ReviewBucket::Ready => {
+            ReviewBucket::Ready if summary.merge_gate_passed => {
                 let short_sha = item
                     .head_sha
                     .as_deref()
@@ -174,7 +175,7 @@ pub(crate) async fn execute_health_check(
                     "- {item_label} — approved @ `{short_sha}` ({age_label}){ping}"
                 ));
             }
-            ReviewBucket::NeedsOwner | ReviewBucket::Running => {}
+            ReviewBucket::Ready | ReviewBucket::NeedsOwner | ReviewBucket::Running => {}
         }
     }
 
@@ -495,6 +496,7 @@ mod tests {
             claim_scope: None,
             pr_number: Some(1),
             pr_url: None,
+            pr_state: Some(bridge_core::PrState::Open),
             branch: branch.map(str::to_string),
             head_sha: None,
             checks_status: None,

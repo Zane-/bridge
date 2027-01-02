@@ -760,4 +760,85 @@ async fn reconcile_closed_prs_keeps_direct_pr_task_with_unchecked_acs_open_witho
     assert_eq!(report3.merged, 1);
     assert_status(&store, &claimed_task.id, ItemStatus::Merged).await;
     assert_status(&store, &unclaimed_task.id, ItemStatus::Ready).await;
+    let unclaimed_after = store.get_item(&unclaimed_task.id).await.unwrap().unwrap();
+    assert_eq!(unclaimed_after.pr_state, Some(bridge_core::PrState::Merged));
+}
+
+#[tokio::test]
+async fn reconcile_backfills_pr_state_on_legacy_ac_open_on_merge_and_mirrored_tasks() {
+    let store = InMemoryStore::new();
+    let mut legacy_ac_input = task_item(
+        "Legacy open-for-AC task",
+        ItemStatus::Ready,
+        Some(267),
+        None,
+    );
+    legacy_ac_input.acceptance_criteria = vec![ac("ac-1", "Verify on iPhone", false)];
+    legacy_ac_input.is_draft = true;
+    let legacy_ac_task = store.create_item(legacy_ac_input).await.unwrap();
+    // Simulate a pre-existing `[Open ACs Remaining]` note from before `pr_state` existed.
+    store
+        .post_message(bridge_core::PostMessage {
+            project_slug: "bridge".to_string(),
+            channel: format!("item:{}", legacy_ac_task.id),
+            author_id: bridge_core::SYSTEM_AUTHOR_ID.to_string(),
+            author_display: Some("Bridge".to_string()),
+            author_role: Some(bridge_core::AgentRole::Agent),
+            body: "[Open ACs Remaining] PR #267 merged".to_string(),
+            mentions: Vec::new(),
+            source: bridge_core::MessageSource::System,
+            external_ref: Some(bridge_core::ac_open_on_merge_pr_external_ref(
+                &legacy_ac_task.id,
+                267,
+            )),
+        })
+        .await
+        .unwrap();
+
+    let mut mirrored_input = task_item("Mirrored task", ItemStatus::InProgress, Some(268), None);
+    mirrored_input.external_readonly = true;
+    let mirrored_task = store.create_item(mirrored_input).await.unwrap();
+
+    let merged_list = serde_json::json!([
+        {
+            "number": 267,
+            "mergedAt": "2026-12-31T05:49:31Z",
+            "headRefOid": "1354659e00000000000000000000000000000000"
+        },
+        {
+            "number": 268,
+            "mergedAt": "2026-12-31T05:50:00Z",
+            "headRefOid": "2354659e00000000000000000000000000000000"
+        }
+    ])
+    .to_string();
+
+    // Sync 1: open list `[]` + merged list reconciles pr_state = Merged on both tasks.
+    // Sync 2: open list `[]` ONLY — both now have terminal pr_state, so zero extra gh lookups!
+    let runner = FakeCommandRunner::new(vec![
+        Ok(ok_out("[]".to_string())),
+        Ok(ok_out(merged_list)),
+        Ok(ok_out("[]".to_string())),
+    ]);
+    let gh = GitHubBridge::new(store.clone(), runner.clone());
+
+    gh.sync_open_prs("bridge", "org/bridge", None)
+        .await
+        .unwrap();
+    let ac_after = store.get_item(&legacy_ac_task.id).await.unwrap().unwrap();
+    assert_eq!(ac_after.status, ItemStatus::Ready);
+    assert_eq!(ac_after.pr_state, Some(bridge_core::PrState::Merged));
+    assert!(!ac_after.is_draft);
+
+    let mirrored_after = store.get_item(&mirrored_task.id).await.unwrap().unwrap();
+    assert_eq!(mirrored_after.status, ItemStatus::InProgress);
+    assert_eq!(mirrored_after.pr_state, Some(bridge_core::PrState::Merged));
+
+    let calls_after_sync1 = runner.calls().len();
+    assert_eq!(calls_after_sync1, 2);
+
+    gh.sync_open_prs("bridge", "org/bridge", None)
+        .await
+        .unwrap();
+    assert_eq!(runner.calls().len(), calls_after_sync1 + 1);
 }

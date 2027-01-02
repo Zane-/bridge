@@ -107,9 +107,10 @@ async fn classify_merged_items<'a>(
             && !item_has_assignee(item);
         if let Some(pr_number) = item.pr_number.filter(|&n| n > 0) {
             let marker = ac_open_on_merge_pr_external_ref(&item.id, pr_number);
-            if store
-                .message_exists_by_external_ref(MessageSource::System, &marker)
-                .await?
+            if item.pr_state == Some(bridge_core::PrState::Merged)
+                || store
+                    .message_exists_by_external_ref(MessageSource::System, &marker)
+                    .await?
             {
                 finished_pr_item_ids.insert(item.id.as_str());
                 if awaiting_human_acs {
@@ -141,12 +142,13 @@ async fn classify_merged_items<'a>(
             continue;
         }
         if let Some(pr_number) = sub.pr_number.filter(|&n| n > 0)
-            && store
-                .message_exists_by_external_ref(
-                    MessageSource::System,
-                    &ac_open_on_merge_pr_external_ref(&sub.id, pr_number),
-                )
-                .await?
+            && (sub.pr_state == Some(bridge_core::PrState::Merged)
+                || store
+                    .message_exists_by_external_ref(
+                        MessageSource::System,
+                        &ac_open_on_merge_pr_external_ref(&sub.id, pr_number),
+                    )
+                    .await?)
         {
             finished_pr_item_ids.insert(sub.id.as_str());
         }
@@ -158,7 +160,9 @@ async fn classify_merged_items<'a>(
 }
 
 fn item_has_open_pr(item: &WorkItem, finished_pr_item_ids: &BTreeSet<&str>) -> bool {
-    item.pr_number.is_some() && !finished_pr_item_ids.contains(item.id.as_str())
+    item.pr_number.is_some()
+        && !item.pr_state.is_some_and(bridge_core::PrState::is_terminal)
+        && !finished_pr_item_ids.contains(item.id.as_str())
 }
 
 fn item_is_active_automated_work(

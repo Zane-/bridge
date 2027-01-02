@@ -72,6 +72,10 @@ pub const TOOL_ACCESS: [(&str, MemberAccess); TOOL_NAMES.len()] = [
     ("bridge_goal_upsert", Project(Goal, Contributor)),
     ("bridge_goal_link", Project(Goal, Contributor)),
     ("bridge_goal_evidence_record", Project(Goal, Contributor)),
+    ("bridge_goal_step_submit", Project(Goal, Contributor)),
+    ("bridge_goal_experiment_upsert", Project(Goal, Contributor)),
+    ("bridge_goal_experiment_list", Project(Goal, Viewer)),
+    ("bridge_goal_meeting_finalize", Project(Goal, Contributor)),
     // CI logs can say more than the diff does, so viewers don't get them.
     ("bridge_pr_checks", Project(Item, Contributor)),
     // Hub-wide run/session/lease observability, dispatch control, and subagent orchestration.

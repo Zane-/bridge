@@ -59,6 +59,18 @@ fn readonly_write_calls() -> Vec<(&'static str, serde_json::Value)> {
             json!({ "thread_id": "thr-1", "pinned": true }),
         ),
         (
+            "bridge_goal_step_submit",
+            json!({ "goal_id": "goal-1", "checklist_item_id": "chk-1", "summary": "Verified step" }),
+        ),
+        (
+            "bridge_goal_experiment_upsert",
+            json!({ "goal_id": "goal-1", "title": "Batch writes", "hypothesis": "Faster commits" }),
+        ),
+        (
+            "bridge_goal_meeting_finalize",
+            json!({ "meeting_id": "mtg-1", "summary": "Agreed on next milestone" }),
+        ),
+        (
             "bridge_memory_remember",
             json!({ "project": "x", "title": "T", "body": "B" }),
         ),
@@ -171,6 +183,74 @@ async fn dev_no_auth_defaults_caller_to_anonymous_agent() {
     assert_eq!(claimed["assignee_id"], "anonymous");
 }
 
+fn dispatched_readonly_blocked_calls(
+    project: serde_json::Value,
+) -> Vec<(&'static str, serde_json::Value)> {
+    vec![
+        ("bridge_project_upsert", project),
+        ("bridge_claim", json!({ "item_id": "item-1" })),
+        (
+            "bridge_review_submit",
+            json!({ "item_id": "item-1", "head_sha": "abc", "verdict": "approved", "summary": "ok" }),
+        ),
+        (
+            "bridge_approval_request",
+            json!({ "project_slug": "x", "channel": "general", "title": "T", "target": "t", "action_kind": "merge" }),
+        ),
+        ("bridge_approval_consume", json!({ "approval_id": "a" })),
+        (
+            "bridge_goal_step_submit",
+            json!({ "goal_id": "goal-1", "checklist_item_id": "chk-1", "summary": "Verified step" }),
+        ),
+        (
+            "bridge_goal_experiment_upsert",
+            json!({ "goal_id": "goal-1", "title": "Batch writes", "hypothesis": "Faster commits" }),
+        ),
+        (
+            "bridge_goal_meeting_finalize",
+            json!({ "meeting_id": "mtg-1", "summary": "Agreed on next milestone" }),
+        ),
+        (
+            "bridge_memory_remember",
+            json!({ "project": "x", "title": "T", "body": "B" }),
+        ),
+        (
+            "bridge_memory_update",
+            json!({ "project": "x", "id": "mem-1", "title": "T2" }),
+        ),
+        (
+            "bridge_memory_forget",
+            json!({ "project": "x", "id": "mem-1" }),
+        ),
+        (
+            "bridge_memory_checkpoint",
+            json!({ "project": "x", "workstream": "m3", "title": "T", "body": "B" }),
+        ),
+        (
+            "bridge_skill_promote_from_playbook",
+            json!({ "project": "x", "memory_id": "mem-1" }),
+        ),
+        (
+            "bridge_skill_create",
+            json!({ "project": "x", "name": "N", "body": "B" }),
+        ),
+        (
+            "bridge_skill_update",
+            json!({ "id": "s", "enabled": false }),
+        ),
+        ("bridge_skill_delete", json!({ "id": "s" })),
+        (
+            "bridge_autopilot_create",
+            json!({ "project": "x", "name": "N", "trigger": "checks_passed", "action": "auto_merge" }),
+        ),
+        (
+            "bridge_autopilot_update",
+            json!({ "id": "r", "enabled": false }),
+        ),
+        ("bridge_autopilot_delete", json!({ "id": "r" })),
+    ]
+}
+
 #[tokio::test]
 async fn dispatched_session_posts_are_marked_and_it_cannot_act_for_the_agent() {
     let store = Arc::new(MockStore::new());
@@ -220,57 +300,7 @@ async fn dispatched_session_posts_are_marked_and_it_cannot_act_for_the_agent() {
         assert_eq!(message["mentions"], mentions);
     }
 
-    for (tool, args) in [
-        ("bridge_project_upsert", project),
-        ("bridge_claim", json!({ "item_id": "item-1" })),
-        (
-            "bridge_review_submit",
-            json!({ "item_id": "item-1", "head_sha": "abc", "verdict": "approved", "summary": "ok" }),
-        ),
-        (
-            "bridge_approval_request",
-            json!({ "project_slug": "x", "channel": "general", "title": "T", "target": "t", "action_kind": "merge" }),
-        ),
-        ("bridge_approval_consume", json!({ "approval_id": "a" })),
-        (
-            "bridge_memory_remember",
-            json!({ "project": "x", "title": "T", "body": "B" }),
-        ),
-        (
-            "bridge_memory_update",
-            json!({ "project": "x", "id": "mem-1", "title": "T2" }),
-        ),
-        (
-            "bridge_memory_forget",
-            json!({ "project": "x", "id": "mem-1" }),
-        ),
-        (
-            "bridge_memory_checkpoint",
-            json!({ "project": "x", "workstream": "m3", "title": "T", "body": "B" }),
-        ),
-        (
-            "bridge_skill_promote_from_playbook",
-            json!({ "project": "x", "memory_id": "mem-1" }),
-        ),
-        (
-            "bridge_skill_create",
-            json!({ "project": "x", "name": "N", "body": "B" }),
-        ),
-        (
-            "bridge_skill_update",
-            json!({ "id": "s", "enabled": false }),
-        ),
-        ("bridge_skill_delete", json!({ "id": "s" })),
-        (
-            "bridge_autopilot_create",
-            json!({ "project": "x", "name": "N", "trigger": "checks_passed", "action": "auto_merge" }),
-        ),
-        (
-            "bridge_autopilot_update",
-            json!({ "id": "r", "enabled": false }),
-        ),
-        ("bridge_autopilot_delete", json!({ "id": "r" })),
-    ] {
+    for (tool, args) in dispatched_readonly_blocked_calls(project) {
         let (is_err, body) = call_tool(&dispatched, &base, tool, args).await.unwrap();
         assert!(is_err, "{tool}");
         assert!(
@@ -329,6 +359,18 @@ async fn dispatched_worktree_edit_profile_permits_work_tools_and_blocks_admin_to
         (
             "bridge_review_submit",
             json!({ "item_id": item_id, "head_sha": "abc1234", "verdict": "approved", "summary": "ok" }),
+        ),
+        (
+            "bridge_goal_step_submit",
+            json!({ "goal_id": "goal-1", "checklist_item_id": "chk-1", "summary": "Verified step" }),
+        ),
+        (
+            "bridge_goal_experiment_upsert",
+            json!({ "goal_id": "goal-1", "title": "Batch writes", "hypothesis": "Faster commits" }),
+        ),
+        (
+            "bridge_goal_meeting_finalize",
+            json!({ "meeting_id": "mtg-1", "summary": "Agreed on next milestone" }),
         ),
         (
             "bridge_approval_request",

@@ -191,6 +191,15 @@ const EXPECTED_LISTED_TOOLS: &[&str] = &[
     "bridge_approval_cancel",
     "bridge_verify",
     "bridge_verification_list",
+    "bridge_goal_list",
+    "bridge_goal_get",
+    "bridge_goal_upsert",
+    "bridge_goal_link",
+    "bridge_goal_evidence_record",
+    "bridge_goal_step_submit",
+    "bridge_goal_experiment_upsert",
+    "bridge_goal_experiment_list",
+    "bridge_goal_meeting_finalize",
     "bridge_pr_checks",
     "bridge_runs_list",
     "bridge_run_inspect",
@@ -258,7 +267,7 @@ async fn tools_list_exposes_all_21_valid_strict_schemas() {
     let tools = resp["result"]["tools"]
         .as_array()
         .expect("tools array missing");
-    assert_eq!(tools.len(), 95);
+    assert_eq!(tools.len(), 99);
 
     for name in EXPECTED_LISTED_TOOLS {
         assert!(

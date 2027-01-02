@@ -57,8 +57,8 @@ pub use work::{
     authorize_project_codepaths, authorize_project_default_branch, authorize_project_repo,
 };
 
-/// All supported MCP tool names in deterministic order (95 tools).
-pub const TOOL_NAMES: [&str; 95] = [
+/// All supported MCP tool names in deterministic order (99 tools).
+pub const TOOL_NAMES: [&str; 99] = [
     "bridge_register",
     "bridge_agent_avatar_set",
     "bridge_who",
@@ -109,6 +109,10 @@ pub const TOOL_NAMES: [&str; 95] = [
     "bridge_goal_upsert",
     "bridge_goal_link",
     "bridge_goal_evidence_record",
+    "bridge_goal_step_submit",
+    "bridge_goal_experiment_upsert",
+    "bridge_goal_experiment_list",
+    "bridge_goal_meeting_finalize",
     "bridge_pr_checks",
     "bridge_runs_list",
     "bridge_run_inspect",
@@ -201,6 +205,9 @@ pub fn is_mutating_tool(tool_name: &str) -> bool {
             | "bridge_goal_upsert"
             | "bridge_goal_link"
             | "bridge_goal_evidence_record"
+            | "bridge_goal_step_submit"
+            | "bridge_goal_experiment_upsert"
+            | "bridge_goal_meeting_finalize"
             | "bridge_run_cancel"
             | "bridge_run_steer"
             | "bridge_lease_cancel"
@@ -281,6 +288,9 @@ pub fn is_dispatched_session_tool_for_profile(tool_name: &str, profile: Permissi
                 | "bridge_goal_upsert"
                 | "bridge_goal_link"
                 | "bridge_goal_evidence_record"
+                | "bridge_goal_step_submit"
+                | "bridge_goal_experiment_upsert"
+                | "bridge_goal_meeting_finalize"
                 | "bridge_run_cancel"
                 | "bridge_run_steer"
                 | "bridge_lease_cancel"
@@ -479,7 +489,10 @@ pub(crate) async fn dispatch_tool(
     }
     let outcome = match invoke_config_tool(state, caller, name, raw_args).await {
         Ok(outcome) => outcome,
-        Err(raw_args) => invoke_json_tool(state, caller, name, raw_args).await?,
+        Err(raw_args) => match invoke_goal_and_memory_tool(state, caller, name, raw_args).await {
+            Ok(outcome) => outcome,
+            Err(raw_args) => invoke_json_tool(state, caller, name, raw_args).await?,
+        },
     };
 
     Ok(match outcome {
@@ -571,6 +584,47 @@ async fn invoke_config_tool(
     })
 }
 
+/// Runs the goal and project-memory tools, handing `raw_args` back for every other tool.
+async fn invoke_goal_and_memory_tool(
+    state: &McpState,
+    caller: &McpCaller,
+    name: &str,
+    raw_args: Value,
+) -> Result<bridge_core::BridgeResult<Value>, Value> {
+    Ok(match name {
+        "bridge_goal_list" => goals::handle_goal_list(state, raw_args).await,
+        "bridge_goal_get" => goals::handle_goal_get(state, raw_args).await,
+        "bridge_goal_upsert" => goals::handle_goal_upsert(state, caller, raw_args).await,
+        "bridge_goal_link" => goals::handle_goal_link(state, caller, raw_args).await,
+        "bridge_goal_evidence_record" => {
+            goals::handle_goal_evidence_record(state, caller, raw_args).await
+        }
+        "bridge_goal_step_submit" => goals::handle_goal_step_submit(state, caller, raw_args).await,
+        "bridge_goal_experiment_upsert" => {
+            goals::handle_goal_experiment_upsert(state, caller, raw_args).await
+        }
+        "bridge_goal_experiment_list" => {
+            goals::handle_goal_experiment_list(state, caller, raw_args).await
+        }
+        "bridge_goal_meeting_finalize" => {
+            goals::handle_goal_meeting_finalize(state, caller, raw_args).await
+        }
+        "bridge_memory_remember" => memory::handle_memory_remember(state, caller, raw_args).await,
+        "bridge_memory_search" => memory::handle_memory_search(state, caller, raw_args).await,
+        "bridge_memory_get" => memory::handle_memory_get(state, caller, raw_args).await,
+        "bridge_memory_index" => memory::handle_memory_index(state, caller, raw_args).await,
+        "bridge_memory_update" => memory::handle_memory_update(state, caller, raw_args).await,
+        "bridge_memory_forget" => memory::handle_memory_forget(state, caller, raw_args).await,
+        "bridge_memory_checkpoint" => {
+            memory_checkpoint::handle_memory_checkpoint(state, caller, raw_args).await
+        }
+        "bridge_skill_promote_from_playbook" => {
+            memory_promote::handle_skill_promote_from_playbook(state, caller, raw_args).await
+        }
+        _ => return Err(raw_args),
+    })
+}
+
 async fn invoke_json_tool(
     state: &McpState,
     caller: &McpCaller,
@@ -631,13 +685,6 @@ async fn invoke_json_tool(
         "bridge_verify" => verify::handle_verify(state, caller, raw_args).await,
         "bridge_verification_list" => verify::handle_verification_list(state, raw_args).await,
         "bridge_pr_checks" => checks::handle_pr_checks(state, raw_args).await,
-        "bridge_goal_list" => goals::handle_goal_list(state, raw_args).await,
-        "bridge_goal_get" => goals::handle_goal_get(state, raw_args).await,
-        "bridge_goal_upsert" => goals::handle_goal_upsert(state, caller, raw_args).await,
-        "bridge_goal_link" => goals::handle_goal_link(state, caller, raw_args).await,
-        "bridge_goal_evidence_record" => {
-            goals::handle_goal_evidence_record(state, caller, raw_args).await
-        }
         "bridge_runs_list" => orchestrator::handle_runs_list(state, caller, raw_args).await,
         "bridge_run_inspect" => orchestrator::handle_run_inspect(state, caller, raw_args).await,
         "bridge_sessions_list" => orchestrator::handle_sessions_list(state, caller, raw_args).await,
@@ -657,18 +704,6 @@ async fn invoke_json_tool(
         "bridge_subagent_wait" => orchestrator::handle_subagent_wait(state, caller, raw_args).await,
         "bridge_subagent_cancel" => {
             orchestrator::handle_subagent_cancel(state, caller, raw_args).await
-        }
-        "bridge_memory_remember" => memory::handle_memory_remember(state, caller, raw_args).await,
-        "bridge_memory_search" => memory::handle_memory_search(state, caller, raw_args).await,
-        "bridge_memory_get" => memory::handle_memory_get(state, caller, raw_args).await,
-        "bridge_memory_index" => memory::handle_memory_index(state, caller, raw_args).await,
-        "bridge_memory_update" => memory::handle_memory_update(state, caller, raw_args).await,
-        "bridge_memory_forget" => memory::handle_memory_forget(state, caller, raw_args).await,
-        "bridge_memory_checkpoint" => {
-            memory_checkpoint::handle_memory_checkpoint(state, caller, raw_args).await
-        }
-        "bridge_skill_promote_from_playbook" => {
-            memory_promote::handle_skill_promote_from_playbook(state, caller, raw_args).await
         }
         _ => return Err((ERR_INVALID_PARAMS, format!("unknown tool: '{name}'"))),
     })

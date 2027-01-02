@@ -1,30 +1,66 @@
 import * as Haptics from 'expo-haptics';
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
-  KeyboardAvoidingView,
-  Modal,
+  Keyboard,
   Platform,
   Pressable,
   ScrollView,
+  StyleSheet,
   Text,
+  useWindowDimensions,
   View,
+  type ViewStyle,
 } from 'react-native';
+import { Gesture, GestureDetector } from 'react-native-gesture-handler';
+import Animated, {
+  Extrapolation,
+  interpolate,
+  ReduceMotion,
+  useAnimatedStyle,
+  useReducedMotion,
+  useSharedValue,
+  withSpring,
+} from 'react-native-reanimated';
+import { useSafeAreaInsets } from 'react-native-safe-area-context';
+import { scheduleOnRN } from 'react-native-worklets';
 
 import { Avatar } from '@/components/avatar';
 import { Badge } from '@/components/badge';
 import { BridgeLoader } from '@/components/bridge-loader';
 import { BridgeTextInput, type BridgeTextInputRef } from '@/components/bridge-text-input';
 import { Icon } from '@/components/icon';
+import { KeyboardSpacer } from '@/components/keyboard-spacer';
 import { RelativeTime } from '@/components/relative-time';
 import { sortSelectableAgents } from '@/lib/agent-prompt-creators';
+import {
+  type CopilotDrawerBounds,
+  type FlowCopilotDrawerDetent,
+  clampCopilotDrawerHeight,
+  computeCopilotDrawerBounds,
+  computeCopilotTabBarClearance,
+  resolveCopilotDrawerSnap,
+} from '@/lib/flows-helpers';
 import { useBridgeStore } from '@/state/bridge-store';
 import { MIN_TOUCH_TARGET, radius, spacing, typography, useAppTheme } from '@/theme';
 import type { AgentPresence, Message } from '@/types/bridge';
 import type { FlowDraft, FlowRecord, FlowStepDiffKind } from '@/types/flows';
 
+export type { FlowCopilotDrawerDetent };
+
 export interface FlowCopilotPanelProps {
   visible: boolean;
   inline?: boolean;
+  /**
+   * Keep mounted as a persistent resizable bottom drawer on mobile even when minimized (`visible={false}`).
+   * Defaults to `true` when `!inline`.
+   */
+  persistentDrawer?: boolean;
+  /** Target detent when opened programmatically (`'half' | 'expanded'`). Defaults to `'half'`. */
+  defaultOpenDetent?: 'half' | 'expanded';
+  /** Imperative snap trigger from parent (increment `nonce` to snap even if already open). */
+  snapRequest?: { detent: FlowCopilotDrawerDetent; nonce: number } | null;
+  /** Notifies parent whenever the drawer settles into a detent via drag or tap. */
+  onDetentChange?: (detent: FlowCopilotDrawerDetent) => void;
   projectSlug: string;
   activeFlow?: FlowRecord | null;
   draft: FlowDraft | null;
@@ -39,6 +75,8 @@ export interface FlowCopilotPanelProps {
   onDiscardDraft: () => Promise<void>;
   onOpenDraftThread?: (threadId: string) => void;
 }
+
+const DRAWER_HEADER_HEIGHT = 64;
 
 const STARTER_PROMPTS = [
   {
@@ -65,10 +103,85 @@ const REFINEMENT_CHIPS = [
   { label: '+ Notify #reviews', prompt: 'Post a concise summary to #reviews when the flow finishes.' },
 ];
 
+const WEB_HANDLE_STYLE: ViewStyle | undefined =
+  Platform.OS === 'web'
+    ? ({
+        cursor: 'ns-resize',
+        touchAction: 'none',
+        userSelect: 'none',
+      } as unknown as ViewStyle)
+    : undefined;
+
 function selectionHaptic() {
   if (Platform.OS !== 'web') {
     void Haptics.selectionAsync().catch(() => {});
   }
+}
+
+function detentSnapHaptic() {
+  if (Platform.OS !== 'web') {
+    void Haptics.impactAsync(Haptics.ImpactFeedbackStyle.Light).catch(() => {});
+  }
+}
+
+/** UI-thread worklet mirror of `resolveCopilotDrawerSnap` for zero-lag 120fps drawer release. */
+function resolveSnapWorklet(
+  currentHeight: number,
+  velocityY: number,
+  collapsedHeight: number,
+  minOpenHeight: number,
+  halfHeight: number,
+  maxHeight: number,
+): { detentCode: number; height: number } {
+  'worklet';
+  const h = Math.max(collapsedHeight, Math.min(maxHeight, Math.round(currentHeight)));
+  const v = Number.isFinite(velocityY) ? velocityY : 0;
+
+  if (v < -520) {
+    if (h >= halfHeight - 24 || v < -1300) {
+      return { detentCode: 2, height: maxHeight };
+    }
+    return { detentCode: 1, height: halfHeight };
+  }
+
+  if (v > 520) {
+    if (h <= halfHeight + 24 || v > 1300) {
+      return { detentCode: 0, height: collapsedHeight };
+    }
+    return { detentCode: 1, height: halfHeight };
+  }
+
+  const collapseCutoff =
+    collapsedHeight + Math.min(64, (minOpenHeight - collapsedHeight) * 0.65);
+  if (h <= collapseCutoff) {
+    return { detentCode: 0, height: collapsedHeight };
+  }
+
+  if (Math.abs(h - maxHeight) <= 28) {
+    return { detentCode: 2, height: maxHeight };
+  }
+  if (Math.abs(h - halfHeight) <= 28) {
+    return { detentCode: 1, height: halfHeight };
+  }
+
+  const customHeight = Math.max(minOpenHeight, Math.min(maxHeight, h));
+  const midpoint = (halfHeight + maxHeight) * 0.5;
+  return {
+    detentCode: customHeight >= midpoint ? 2 : 1,
+    height: customHeight,
+  };
+}
+
+function detentFromCode(code: number): FlowCopilotDrawerDetent {
+  if (code <= 0) return 'collapsed';
+  if (code === 1) return 'half';
+  return 'expanded';
+}
+
+function heightForDetent(detent: FlowCopilotDrawerDetent, bounds: CopilotDrawerBounds): number {
+  if (detent === 'collapsed') return bounds.collapsedHeight;
+  if (detent === 'half') return bounds.halfHeight;
+  return bounds.maxHeight;
 }
 
 function isCanvasSyncMessage(msg: Message): boolean {
@@ -101,6 +214,10 @@ function diffBadgeSpec(kind: FlowStepDiffKind): {
 export function FlowCopilotPanel({
   visible,
   inline = false,
+  persistentDrawer = true,
+  defaultOpenDetent = 'half',
+  snapRequest = null,
+  onDetentChange,
   projectSlug,
   activeFlow = null,
   draft,
@@ -117,6 +234,10 @@ export function FlowCopilotPanel({
 }: FlowCopilotPanelProps) {
   const { colors } = useAppTheme();
   const { humanMembersById } = useBridgeStore();
+  const insets = useSafeAreaInsets();
+  const { height: windowHeight } = useWindowDimensions();
+  const reducedMotion = Boolean(useReducedMotion());
+
   const scrollRef = useRef<React.ComponentRef<typeof ScrollView>>(null);
   const inputRef = useRef<BridgeTextInputRef | null>(null);
 
@@ -125,6 +246,402 @@ export function FlowCopilotPanel({
   const [submitting, setSubmitting] = useState(false);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
 
+  // Mobile persistent resizable drawer geometry & state
+  const estimatedContainerHeight = Math.max(
+    420,
+    windowHeight - (Platform.OS === 'web' ? 112 : insets.top + 52),
+  );
+  const [containerHeight, setContainerHeight] = useState<number>(estimatedContainerHeight);
+
+  const tabBarClearance = useMemo(
+    () => computeCopilotTabBarClearance(Platform.OS, insets.bottom),
+    [insets.bottom],
+  );
+
+  const bounds = useMemo(
+    () => computeCopilotDrawerBounds(containerHeight, tabBarClearance, DRAWER_HEADER_HEIGHT),
+    [containerHeight, tabBarClearance],
+  );
+  const boundsRef = useRef(bounds);
+  boundsRef.current = bounds;
+
+  const initialDetent: FlowCopilotDrawerDetent = visible ? defaultOpenDetent : 'collapsed';
+  const [detent, setDetent] = useState<FlowCopilotDrawerDetent>(initialDetent);
+  const detentRef = useRef<FlowCopilotDrawerDetent>(initialDetent);
+  detentRef.current = detent;
+
+  const customHeightRef = useRef<number | null>(null);
+
+  const drawerHeightSV = useSharedValue(heightForDetent(initialDetent, bounds));
+  const dragStartHeightSV = useSharedValue(heightForDetent(initialDetent, bounds));
+  const isDraggingSV = useSharedValue(false);
+  const dragZoneSV = useSharedValue(initialDetent === 'collapsed' ? 0 : initialDetent === 'half' ? 1 : 2);
+  const boundsCollapsedSV = useSharedValue(bounds.collapsedHeight);
+  const boundsMinOpenSV = useSharedValue(bounds.minOpenHeight);
+  const boundsHalfSV = useSharedValue(bounds.halfHeight);
+  const boundsMaxSV = useSharedValue(bounds.maxHeight);
+
+  // Keep UI-thread bounds synced and adjust resting height on viewport resize/orientation change.
+  useEffect(() => {
+    boundsCollapsedSV.set(bounds.collapsedHeight);
+    boundsMinOpenSV.set(bounds.minOpenHeight);
+    boundsHalfSV.set(bounds.halfHeight);
+    boundsMaxSV.set(bounds.maxHeight);
+
+    if (!isDraggingSV.get()) {
+      const targetH =
+        detentRef.current === 'collapsed'
+          ? bounds.collapsedHeight
+          : customHeightRef.current !== null
+            ? clampCopilotDrawerHeight(customHeightRef.current, bounds)
+            : heightForDetent(detentRef.current, bounds);
+      drawerHeightSV.set(targetH);
+    }
+  }, [
+    bounds,
+    boundsCollapsedSV,
+    boundsHalfSV,
+    boundsMaxSV,
+    boundsMinOpenSV,
+    drawerHeightSV,
+    isDraggingSV,
+  ]);
+
+  const onCloseRef = useRef(onClose);
+  onCloseRef.current = onClose;
+  const onDetentChangeRef = useRef(onDetentChange);
+  onDetentChangeRef.current = onDetentChange;
+
+  const animateDrawerTo = useCallback(
+    (
+      nextDetent: FlowCopilotDrawerDetent,
+      explicitHeight?: number,
+      opts?: { velocity?: number; notifyParent?: boolean; haptic?: boolean },
+    ) => {
+      const b = boundsRef.current;
+      const targetHeight = clampCopilotDrawerHeight(
+        explicitHeight ?? heightForDetent(nextDetent, b),
+        b,
+      );
+      customHeightRef.current =
+        nextDetent === 'collapsed' || explicitHeight === undefined ? null : targetHeight;
+
+      if (nextDetent === 'collapsed') {
+        Keyboard.dismiss();
+      }
+
+      if (reducedMotion) {
+        drawerHeightSV.set(targetHeight);
+      } else {
+        drawerHeightSV.set(
+          withSpring(targetHeight, {
+            duration: 300,
+            dampingRatio: 0.85,
+            ...(opts?.velocity !== undefined ? { velocity: opts.velocity } : {}),
+            reduceMotion: ReduceMotion.System,
+          }),
+        );
+      }
+
+      setDetent(nextDetent);
+      detentRef.current = nextDetent;
+      dragZoneSV.set(nextDetent === 'collapsed' ? 0 : nextDetent === 'half' ? 1 : 2);
+
+      if (opts?.haptic) {
+        detentSnapHaptic();
+      }
+      if (opts?.notifyParent !== false) {
+        onDetentChangeRef.current?.(nextDetent);
+        if (nextDetent === 'collapsed') {
+          onCloseRef.current();
+        }
+      }
+    },
+    [dragZoneSV, drawerHeightSV, reducedMotion],
+  );
+
+  const animateDrawerToRef = useRef(animateDrawerTo);
+  animateDrawerToRef.current = animateDrawerTo;
+
+  // Sync external `visible` prop flips with drawer detent.
+  const prevVisibleRef = useRef(visible);
+  useEffect(() => {
+    if (inline) return;
+    if (visible !== prevVisibleRef.current) {
+      prevVisibleRef.current = visible;
+      if (visible) {
+        if (detentRef.current === 'collapsed') {
+          animateDrawerTo(defaultOpenDetent, undefined, { notifyParent: false });
+        }
+      } else if (detentRef.current !== 'collapsed') {
+        animateDrawerTo('collapsed', undefined, { notifyParent: false });
+      }
+    }
+  }, [animateDrawerTo, defaultOpenDetent, inline, visible]);
+
+  // Handle imperative snap requests from parent (e.g. tapping Co-pilot / Draft buttons).
+  const lastSnapNonceRef = useRef<number | null>(null);
+  useEffect(() => {
+    if (inline || !snapRequest) return;
+    if (lastSnapNonceRef.current === snapRequest.nonce) return;
+    lastSnapNonceRef.current = snapRequest.nonce;
+    animateDrawerTo(snapRequest.detent, undefined, { haptic: true });
+  }, [animateDrawerTo, inline, snapRequest]);
+
+  // Ensure drawer expands smoothly when keyboard rises on native while chatting at half height.
+  useEffect(() => {
+    if (inline || Platform.OS === 'web') return;
+    const sub = Keyboard.addListener('keyboardWillShow', () => {
+      if (detentRef.current === 'half') {
+        animateDrawerTo('expanded', undefined, { notifyParent: true });
+      }
+    });
+    return () => sub.remove();
+  }, [animateDrawerTo, inline]);
+
+  const handleGestureCommit = useCallback((detentCode: number, settledHeight: number) => {
+    const nextDetent = detentFromCode(detentCode);
+    customHeightRef.current = nextDetent === 'collapsed' ? null : settledHeight;
+    if (nextDetent === 'collapsed') {
+      Keyboard.dismiss();
+    }
+    setDetent(nextDetent);
+    detentRef.current = nextDetent;
+    detentSnapHaptic();
+    onDetentChangeRef.current?.(nextDetent);
+    if (nextDetent === 'collapsed') {
+      onCloseRef.current();
+    }
+  }, []);
+
+  // Native 120fps Pan Gesture on the top grab handle + header bar.
+  const nativeHeaderPanGesture = useMemo(() => {
+    return Gesture.Pan()
+      .enabled(Platform.OS !== 'web' && !inline)
+      .minDistance(4)
+      .shouldCancelWhenOutside(false)
+      .onStart(() => {
+        isDraggingSV.set(true);
+        dragStartHeightSV.set(drawerHeightSV.get());
+      })
+      .onUpdate((e) => {
+        const minH = boundsCollapsedSV.get();
+        const halfH = boundsHalfSV.get();
+        const maxH = boundsMaxSV.get();
+        const raw = dragStartHeightSV.get() - e.translationY;
+        let nextH = raw;
+        if (raw > maxH) {
+          nextH = maxH + (raw - maxH) * 0.16;
+        } else if (raw < minH) {
+          nextH = minH - (minH - raw) * 0.12;
+        }
+        drawerHeightSV.set(nextH);
+
+        const zone =
+          nextH <= minH + 40
+            ? 0
+            : nextH >= (halfH + maxH) * 0.5
+              ? 2
+              : 1;
+        if (zone !== dragZoneSV.get()) {
+          dragZoneSV.set(zone);
+          scheduleOnRN(selectionHaptic);
+        }
+      })
+      .onEnd((e) => {
+        isDraggingSV.set(false);
+        const snap = resolveSnapWorklet(
+          drawerHeightSV.get(),
+          e.velocityY,
+          boundsCollapsedSV.get(),
+          boundsMinOpenSV.get(),
+          boundsHalfSV.get(),
+          boundsMaxSV.get(),
+        );
+        drawerHeightSV.set(
+          withSpring(snap.height, {
+            duration: 300,
+            dampingRatio: 0.85,
+            velocity: -e.velocityY,
+            reduceMotion: ReduceMotion.System,
+          }),
+        );
+        dragZoneSV.set(snap.detentCode);
+        scheduleOnRN(handleGestureCommit, snap.detentCode, snap.height);
+      })
+      .onFinalize(() => {
+        if (isDraggingSV.get()) {
+          isDraggingSV.set(false);
+          const snap = resolveSnapWorklet(
+            drawerHeightSV.get(),
+            0,
+            boundsCollapsedSV.get(),
+            boundsMinOpenSV.get(),
+            boundsHalfSV.get(),
+            boundsMaxSV.get(),
+          );
+          drawerHeightSV.set(
+            withSpring(snap.height, {
+              duration: 300,
+              dampingRatio: 0.85,
+              reduceMotion: ReduceMotion.System,
+            }),
+          );
+          dragZoneSV.set(snap.detentCode);
+          scheduleOnRN(handleGestureCommit, snap.detentCode, snap.height);
+        }
+      });
+  }, [
+    boundsCollapsedSV,
+    boundsHalfSV,
+    boundsMaxSV,
+    boundsMinOpenSV,
+    dragStartHeightSV,
+    dragZoneSV,
+    drawerHeightSV,
+    handleGestureCommit,
+    inline,
+    isDraggingSV,
+  ]);
+
+  // Web DOM pointer drag handler (attached directly via ref because react-native-web strips onPointerDown JSX props).
+  const drawerHandleRef = useRef<React.ComponentRef<typeof View> | null>(null);
+  const webDragRef = useRef<{
+    active: boolean;
+    moved: boolean;
+    startY: number;
+    startHeight: number;
+    lastY: number;
+    lastTs: number;
+    velocityY: number;
+  }>({
+    active: false,
+    moved: false,
+    startY: 0,
+    startHeight: 0,
+    lastY: 0,
+    lastTs: 0,
+    velocityY: 0,
+  });
+
+  const isWebDrawerMounted = Platform.OS === 'web' && !inline && (persistentDrawer || visible);
+
+  useEffect(() => {
+    if (!isWebDrawerMounted || typeof window === 'undefined') return;
+    const el = drawerHandleRef.current as unknown as HTMLElement | null;
+    if (!el || typeof el.addEventListener !== 'function') return;
+
+    let activeMove: ((ev: PointerEvent) => void) | null = null;
+    let activeUp: (() => void) | null = null;
+
+    const cleanupWindowListeners = () => {
+      if (activeMove) {
+        window.removeEventListener('pointermove', activeMove);
+        activeMove = null;
+      }
+      if (activeUp) {
+        window.removeEventListener('pointerup', activeUp);
+        window.removeEventListener('pointercancel', activeUp);
+        activeUp = null;
+      }
+    };
+
+    const onPointerDown = (ev: PointerEvent) => {
+      if (ev.pointerType === 'mouse' && ev.button !== 0) return;
+      const target = ev.target as HTMLElement | null;
+      if (
+        target?.closest?.(
+          '[data-testid="copilot-drawer-minimize-btn"], [data-testid="copilot-drawer-expand-btn"]',
+        )
+      ) {
+        return;
+      }
+
+      cleanupWindowListeners();
+      const now = Date.now();
+      const startHeight = drawerHeightSV.get();
+      webDragRef.current = {
+        active: true,
+        moved: false,
+        startY: ev.clientY,
+        startHeight,
+        lastY: ev.clientY,
+        lastTs: now,
+        velocityY: 0,
+      };
+      isDraggingSV.set(true);
+
+      const onMove = (moveEv: PointerEvent) => {
+        const st = webDragRef.current;
+        if (!st.active) return;
+        const dy = moveEv.clientY - st.startY;
+        if (Math.abs(dy) >= 4) {
+          st.moved = true;
+          moveEv.preventDefault();
+        }
+        const dt = Math.max(1, Date.now() - st.lastTs);
+        st.velocityY = ((moveEv.clientY - st.lastY) / dt) * 1000;
+        st.lastY = moveEv.clientY;
+        st.lastTs = Date.now();
+
+        const b = boundsRef.current;
+        const nextH = clampCopilotDrawerHeight(st.startHeight - dy, b);
+        drawerHeightSV.set(nextH);
+      };
+
+      const onUp = () => {
+        const st = webDragRef.current;
+        if (!st.active) return;
+        st.active = false;
+        isDraggingSV.set(false);
+        cleanupWindowListeners();
+
+        if (!st.moved) return;
+        const b = boundsRef.current;
+        const snap = resolveCopilotDrawerSnap(drawerHeightSV.get(), st.velocityY, b);
+        animateDrawerToRef.current(snap.detent, snap.height, {
+          velocity: -st.velocityY,
+          notifyParent: true,
+          haptic: false,
+        });
+        // Reset moved flag after any trailing click event settles.
+        setTimeout(() => {
+          webDragRef.current.moved = false;
+        }, 50);
+      };
+
+      activeMove = onMove;
+      activeUp = onUp;
+      window.addEventListener('pointermove', onMove, { passive: false });
+      window.addEventListener('pointerup', onUp);
+      window.addEventListener('pointercancel', onUp);
+    };
+
+    el.addEventListener('pointerdown', onPointerDown);
+    return () => {
+      el.removeEventListener('pointerdown', onPointerDown);
+      cleanupWindowListeners();
+    };
+  }, [drawerHeightSV, isDraggingSV, isWebDrawerMounted]);
+
+  const drawerAnimStyle = useAnimatedStyle(() => {
+    'worklet';
+    return {
+      height: drawerHeightSV.get(),
+    };
+  }, [drawerHeightSV]);
+
+  // Smoothly cross-fade drawer content in at 120fps as user pulls the drawer above its collapsed cap,
+  // keeping the skirt behind the iOS Liquid Glass navbar 100% clean solid surface when minimized.
+  const bodyRevealStyle = useAnimatedStyle(() => {
+    'worklet';
+    const minH = boundsCollapsedSV.get();
+    const h = drawerHeightSV.get();
+    const opacity = interpolate(h, [minH + 6, minH + 44], [0, 1], Extrapolation.CLAMP);
+    return { opacity };
+  }, [boundsCollapsedSV, drawerHeightSV]);
+
+  // Agent roster + linked thread messages
   const selectableAgents = useMemo(
     () => sortSelectableAgents(agents, { humanIds: humanMembersById.keys() }),
     [agents, humanMembersById],
@@ -146,7 +663,6 @@ export function FlowCopilotPanel({
     });
   }, [draft?.assigned_agent_id, selectableAgents]);
 
-  // Filter messages to this draft's linked thread if present.
   const threadMessages = useMemo(() => {
     if (!draft) return [];
     if (!draft.thread_id) return messages;
@@ -158,13 +674,13 @@ export function FlowCopilotPanel({
   }, [draft, messages]);
 
   useEffect(() => {
-    if (threadMessages.length > 0) {
+    if (threadMessages.length > 0 && (inline || detent !== 'collapsed')) {
       const id = setTimeout(() => {
         scrollRef.current?.scrollToEnd({ animated: true });
       }, 60);
       return () => clearTimeout(id);
     }
-  }, [threadMessages.length, draft?.revision]);
+  }, [detent, inline, threadMessages.length, draft?.revision]);
 
   const activeAgent = useMemo(
     () => selectableAgents.find((a) => a.agent_id === selectedAgentId) ?? selectableAgents[0] ?? null,
@@ -206,7 +722,7 @@ export function FlowCopilotPanel({
 
   const isLastPatchFromCanvas = useMemo(() => {
     const lp = draft?.last_patch as Record<string, unknown> | null | undefined;
-    return lp?.source === 'canvas' || lp?.actor_kind === 'human';
+    return lp?.source === 'canvas' || lp?.actor_kind === 'human' || lp?.actor_kind === 'user_canvas';
   }, [draft?.last_patch]);
 
   const showSyntheticSyncBanner = useMemo(() => {
@@ -347,179 +863,189 @@ export function FlowCopilotPanel({
   const renderPanelBody = () => {
     if (!draft) {
       return (
-        <ScrollView
-          style={{ flex: 1 }}
-          contentContainerStyle={{ padding: spacing.lg, gap: spacing.md }}
-          keyboardShouldPersistTaps="handled"
-        >
-          {/* Intro Card */}
-          <View
-            style={{
-              padding: spacing.md,
-              borderRadius: radius.md,
-              borderWidth: 1,
-              borderColor: colors.accentBorder,
-              backgroundColor: colors.accentSoft,
-              gap: spacing.sm,
-            }}
+        <View style={{ flex: 1 }}>
+          <ScrollView
+            style={{ flex: 1 }}
+            contentContainerStyle={{ padding: spacing.lg, gap: spacing.md }}
+            keyboardShouldPersistTaps="handled"
           >
-            <View style={{ flexDirection: 'row', alignItems: 'center', gap: 6 }}>
-              <Icon name="sparkles" size={16} color={colors.accent} />
-              <Text style={[typography.headline, { color: colors.text, fontSize: 15 }]}>
-                Conversational Flow Co-pilot
-              </Text>
-            </View>
-            <Text style={[typography.caption, { color: colors.textSecondary, lineHeight: 18 }]}>
-              Describe a workflow in plain English — an agent drafts typed triggers, steps, and
-              custom YAML+MD blocks live on the canvas. Switch between chatting and dragging cards
-              manually with automatic revision sync.
-            </Text>
-            {activeFlow ? (
-              <View style={{ flexDirection: 'row', flexWrap: 'wrap', gap: spacing.xs + 2 }}>
-                <Pressable
-                  accessibilityRole="button"
-                  disabled={isBusy}
-                  onPress={() => void handleStartRefineCurrent()}
-                  style={({ pressed }) => ({
-                    flexDirection: 'row',
-                    alignItems: 'center',
-                    gap: 6,
-                    minHeight: 34,
-                    paddingHorizontal: spacing.md,
-                    borderRadius: radius.sm,
-                    backgroundColor: colors.accent,
-                    opacity: isBusy ? 0.6 : pressed ? 0.85 : 1,
-                  })}
-                >
-                  {isBusy ? (
-                    <BridgeLoader size="xs" color={colors.onAccent} />
-                  ) : (
-                    <Icon name="sparkles" size={13} color={colors.onAccent} />
-                  )}
-                  <Text style={[typography.caption, { color: colors.onAccent, fontWeight: '700' }]}>
-                    Refine &ldquo;{activeFlow.name}&rdquo;
-                  </Text>
-                </Pressable>
+            {/* Intro Card */}
+            <View
+              style={{
+                padding: spacing.md,
+                borderRadius: radius.md,
+                borderWidth: 1,
+                borderColor: colors.accentBorder,
+                backgroundColor: colors.accentSoft,
+                gap: spacing.sm,
+              }}
+            >
+              <View style={{ flexDirection: 'row', alignItems: 'center', gap: 6 }}>
+                <Icon name="sparkles" size={16} color={colors.accent} />
+                <Text style={[typography.headline, { color: colors.text, fontSize: 15 }]}>
+                  Conversational Flow Co-pilot
+                </Text>
               </View>
-            ) : null}
-          </View>
+              <Text style={[typography.caption, { color: colors.textSecondary, lineHeight: 18 }]}>
+                Describe a workflow in plain English — an agent drafts typed triggers, steps, and
+                custom YAML+MD blocks live on the canvas. Switch between chatting and dragging cards
+                manually with automatic revision sync.
+              </Text>
+              {activeFlow ? (
+                <View style={{ flexDirection: 'row', flexWrap: 'wrap', gap: spacing.xs + 2 }}>
+                  <Pressable
+                    accessibilityRole="button"
+                    disabled={isBusy}
+                    onPress={() => void handleStartRefineCurrent()}
+                    style={({ pressed }) => ({
+                      flexDirection: 'row',
+                      alignItems: 'center',
+                      gap: 6,
+                      minHeight: 34,
+                      paddingHorizontal: spacing.md,
+                      borderRadius: radius.sm,
+                      backgroundColor: colors.accent,
+                      opacity: isBusy ? 0.6 : pressed ? 0.85 : 1,
+                    })}
+                  >
+                    {isBusy ? (
+                      <BridgeLoader size="xs" color={colors.onAccent} />
+                    ) : (
+                      <Icon name="sparkles" size={13} color={colors.onAccent} />
+                    )}
+                    <Text style={[typography.caption, { color: colors.onAccent, fontWeight: '700' }]}>
+                      Refine &ldquo;{activeFlow.name}&rdquo;
+                    </Text>
+                  </Pressable>
+                </View>
+              ) : null}
+            </View>
 
-          {/* Agent Picker */}
-          <View style={{ gap: spacing.xs }}>
-            <Text style={[typography.caption, { color: colors.textSecondary, fontWeight: '700' }]}>
-              Authoring Agent ({projectSlug})
-            </Text>
-            {renderAgentSelector()}
-          </View>
+            {/* Agent Picker */}
+            <View style={{ gap: spacing.xs }}>
+              <Text style={[typography.caption, { color: colors.textSecondary, fontWeight: '700' }]}>
+                Authoring Agent ({projectSlug})
+              </Text>
+              {renderAgentSelector()}
+            </View>
 
-          {/* Starter Prompts */}
-          <View style={{ gap: spacing.xs + 2 }}>
-            <Text style={[typography.sectionTitle, { color: colors.textMuted, fontSize: 11 }]}>
-              One-Tap Starters
-            </Text>
+            {/* Starter Prompts */}
             <View style={{ gap: spacing.xs + 2 }}>
-              {STARTER_PROMPTS.map((starter) => (
-                <Pressable
-                  key={starter.label}
-                  accessibilityRole="button"
-                  disabled={isBusy}
-                  onPress={() => {
-                    selectionHaptic();
-                    void handleSubmit(starter.prompt);
-                  }}
-                  style={({ pressed }) => ({
-                    padding: spacing.sm + 4,
+              <Text style={[typography.sectionTitle, { color: colors.textMuted, fontSize: 11 }]}>
+                One-Tap Starters
+              </Text>
+              <View style={{ gap: spacing.xs + 2 }}>
+                {STARTER_PROMPTS.map((starter) => (
+                  <Pressable
+                    key={starter.label}
+                    accessibilityRole="button"
+                    disabled={isBusy}
+                    onPress={() => {
+                      selectionHaptic();
+                      void handleSubmit(starter.prompt);
+                    }}
+                    style={({ pressed }) => ({
+                      padding: spacing.sm + 4,
+                      borderRadius: radius.md,
+                      borderWidth: 1,
+                      borderColor: colors.border,
+                      backgroundColor: pressed ? colors.surfaceRaised : colors.canvas,
+                      gap: 3,
+                      opacity: isBusy ? 0.6 : 1,
+                    })}
+                  >
+                    <View style={{ flexDirection: 'row', alignItems: 'center', gap: 6 }}>
+                      <Icon name="sparkles" size={12} color={colors.accent} />
+                      <Text style={[typography.caption, { color: colors.text, fontWeight: '700' }]}>
+                        {starter.label}
+                      </Text>
+                    </View>
+                    <Text
+                      numberOfLines={2}
+                      style={[typography.caption, { color: colors.textMuted, lineHeight: 16 }]}
+                    >
+                      {starter.prompt}
+                    </Text>
+                  </Pressable>
+                ))}
+              </View>
+            </View>
+
+            {/* Natural-Language Draft Composer */}
+            <View style={{ gap: spacing.xs + 2 }}>
+              <Text style={[typography.caption, { color: colors.textSecondary, fontWeight: '700' }]}>
+                Describe your Flow
+              </Text>
+              <BridgeTextInput
+                ref={inputRef}
+                value={promptInput}
+                onChangeText={(txt) => {
+                  setPromptInput(txt);
+                  if (errorMsg) setErrorMsg(null);
+                }}
+                placeholder="e.g. When a PR opens, run tests, review the diff with an opposite model, and request approval on high findings…"
+                placeholderTextColor={colors.textMuted}
+                multiline
+                numberOfLines={4}
+                editable={!isBusy}
+                style={[
+                  typography.subhead,
+                  {
+                    minHeight: 92,
+                    paddingHorizontal: spacing.md,
+                    paddingVertical: spacing.sm,
                     borderRadius: radius.md,
                     borderWidth: 1,
                     borderColor: colors.border,
-                    backgroundColor: pressed ? colors.surfaceRaised : colors.canvas,
-                    gap: 3,
-                    opacity: isBusy ? 0.6 : 1,
-                  })}
-                >
-                  <View style={{ flexDirection: 'row', alignItems: 'center', gap: 6 }}>
-                    <Icon name="sparkles" size={12} color={colors.accent} />
-                    <Text style={[typography.caption, { color: colors.text, fontWeight: '700' }]}>
-                      {starter.label}
-                    </Text>
-                  </View>
-                  <Text
-                    numberOfLines={2}
-                    style={[typography.caption, { color: colors.textMuted, lineHeight: 16 }]}
-                  >
-                    {starter.prompt}
-                  </Text>
-                </Pressable>
-              ))}
+                    backgroundColor: colors.canvas,
+                    color: colors.text,
+                    textAlignVertical: 'top',
+                  },
+                ]}
+              />
+              {errorMsg ? (
+                <Text style={[typography.caption, { color: colors.danger }]}>{errorMsg}</Text>
+              ) : null}
+              <Pressable
+                accessibilityRole="button"
+                accessibilityLabel="Draft Flow with Agent"
+                disabled={isBusy || !promptInput.trim()}
+                onPress={() => void handleSubmit()}
+                style={({ pressed }) => ({
+                  flexDirection: 'row',
+                  alignItems: 'center',
+                  justifyContent: 'center',
+                  gap: 6,
+                  minHeight: MIN_TOUCH_TARGET - 4,
+                  borderRadius: radius.sm,
+                  backgroundColor: colors.accent,
+                  opacity: isBusy || !promptInput.trim() ? 0.5 : pressed ? 0.84 : 1,
+                })}
+              >
+                {isBusy ? (
+                  <BridgeLoader size="xs" color={colors.onAccent} />
+                ) : (
+                  <Icon name="sparkles" size={14} color={colors.onAccent} />
+                )}
+                <Text style={[typography.caption, { color: colors.onAccent, fontWeight: '700' }]}>
+                  {isBusy
+                    ? 'Drafting Flow…'
+                    : activeAgent
+                      ? `Draft with ${activeAgent.display_name || `@${activeAgent.agent_id}`}`
+                      : 'Draft Flow with Agent'}
+                </Text>
+              </Pressable>
             </View>
-          </View>
-
-          {/* Natural-Language Draft Composer */}
-          <View style={{ gap: spacing.xs + 2 }}>
-            <Text style={[typography.caption, { color: colors.textSecondary, fontWeight: '700' }]}>
-              Describe your Flow
-            </Text>
-            <BridgeTextInput
-              ref={inputRef}
-              value={promptInput}
-              onChangeText={(txt) => {
-                setPromptInput(txt);
-                if (errorMsg) setErrorMsg(null);
-              }}
-              placeholder="e.g. When a PR opens, run tests, review the diff with an opposite model, and request approval on high findings…"
-              placeholderTextColor={colors.textMuted}
-              multiline
-              numberOfLines={4}
-              editable={!isBusy}
-              style={[
-                typography.subhead,
-                {
-                  minHeight: 92,
-                  paddingHorizontal: spacing.md,
-                  paddingVertical: spacing.sm,
-                  borderRadius: radius.md,
-                  borderWidth: 1,
-                  borderColor: colors.border,
-                  backgroundColor: colors.canvas,
-                  color: colors.text,
-                  textAlignVertical: 'top',
-                },
-              ]}
+          </ScrollView>
+          {!inline && detent !== 'collapsed' ? (
+            <KeyboardSpacer closedHeight={tabBarClearance} backgroundColor={colors.surface} />
+          ) : !inline && tabBarClearance > 0 ? (
+            <View
+              pointerEvents="none"
+              style={{ height: tabBarClearance, backgroundColor: colors.surface }}
             />
-            {errorMsg ? (
-              <Text style={[typography.caption, { color: colors.danger }]}>{errorMsg}</Text>
-            ) : null}
-            <Pressable
-              accessibilityRole="button"
-              accessibilityLabel="Draft Flow with Agent"
-              disabled={isBusy || !promptInput.trim()}
-              onPress={() => void handleSubmit()}
-              style={({ pressed }) => ({
-                flexDirection: 'row',
-                alignItems: 'center',
-                justifyContent: 'center',
-                gap: 6,
-                minHeight: MIN_TOUCH_TARGET - 4,
-                borderRadius: radius.sm,
-                backgroundColor: colors.accent,
-                opacity: isBusy || !promptInput.trim() ? 0.5 : pressed ? 0.84 : 1,
-              })}
-            >
-              {isBusy ? (
-                <BridgeLoader size="xs" color={colors.onAccent} />
-              ) : (
-                <Icon name="sparkles" size={14} color={colors.onAccent} />
-              )}
-              <Text style={[typography.caption, { color: colors.onAccent, fontWeight: '700' }]}>
-                {isBusy
-                  ? 'Drafting Flow…'
-                  : activeAgent
-                    ? `Draft with ${activeAgent.display_name || `@${activeAgent.agent_id}`}`
-                    : 'Draft Flow with Agent'}
-              </Text>
-            </Pressable>
-          </View>
-        </ScrollView>
+          ) : null}
+        </View>
       );
     }
 
@@ -910,103 +1436,254 @@ export function FlowCopilotPanel({
             </Pressable>
           </View>
         </View>
+
+        {!inline && detent !== 'collapsed' ? (
+          <KeyboardSpacer closedHeight={tabBarClearance} backgroundColor={colors.surface} />
+        ) : !inline && tabBarClearance > 0 ? (
+          <View
+            pointerEvents="none"
+            style={{ height: tabBarClearance, backgroundColor: colors.surface }}
+          />
+        ) : null}
       </View>
     );
   };
 
+  // Desktop inline dock pane
   if (inline) {
     return <View style={{ flex: 1, backgroundColor: colors.surface }}>{renderPanelBody()}</View>;
   }
 
-  return (
-    <Modal
-      visible={visible}
-      transparent
-      animationType="slide"
-      onRequestClose={onClose}
+  // Non-persistent drawer hidden when closed
+  if (!persistentDrawer && !visible) {
+    return null;
+  }
+
+  const isCollapsed = detent === 'collapsed';
+  const isExpanded = detent === 'expanded';
+
+  const drawerHeader = (
+    <View
+      ref={drawerHandleRef}
+      testID="copilot-drawer-handle"
+      accessibilityLabel="Drag to resize Flow Co-pilot drawer"
+      style={[
+        {
+          height: DRAWER_HEADER_HEIGHT,
+          backgroundColor: colors.surface,
+          borderBottomWidth: isCollapsed ? 0 : 1,
+          borderBottomColor: colors.border,
+          paddingHorizontal: spacing.lg,
+          justifyContent: 'center',
+          gap: 4,
+        },
+        WEB_HANDLE_STYLE,
+      ]}
     >
-      <KeyboardAvoidingView
-        behavior={Platform.OS === 'ios' ? 'padding' : undefined}
+      {/* Tactile Centered Grab Handle Pill */}
+      <View style={{ alignItems: 'center', paddingTop: 4 }}>
+        <View
+          style={{
+            width: 40,
+            height: 4.5,
+            borderRadius: 3,
+            backgroundColor: isCollapsed ? colors.accentBorder : colors.neutralBorder,
+          }}
+        />
+      </View>
+
+      {/* Header Row: Title/Status on Left + Minimize/Expand Glyph ONLY on Right */}
+      <View
         style={{
-          flex: 1,
-          backgroundColor: colors.overlay,
-          justifyContent: 'flex-end',
+          flexDirection: 'row',
+          alignItems: 'center',
+          justifyContent: 'space-between',
+          gap: spacing.sm,
+          minHeight: 40,
         }}
       >
         <Pressable
           accessibilityRole="button"
-          accessibilityLabel="Minimize Flow Co-pilot"
-          onPress={onClose}
-          style={{ flex: 1 }}
-        />
-        <View
+          accessibilityLabel={
+            isCollapsed
+              ? 'Expand Flow Co-pilot drawer'
+              : 'Flow Co-pilot drawer header'
+          }
+          onPress={() => {
+            if (webDragRef.current.moved) {
+              webDragRef.current.moved = false;
+              return;
+            }
+            if (isCollapsed) {
+              animateDrawerTo(defaultOpenDetent, undefined, { haptic: true });
+            }
+          }}
           style={{
-            height: '82%',
-            backgroundColor: colors.surface,
-            borderTopLeftRadius: radius.lg,
-            borderTopRightRadius: radius.lg,
-            borderTopWidth: 1,
-            borderColor: colors.border,
-            overflow: 'hidden',
+            flexDirection: 'row',
+            alignItems: 'center',
+            gap: 8,
+            flex: 1,
+            minWidth: 0,
+            paddingVertical: 2,
           }}
         >
-          <View style={{ alignItems: 'center', paddingTop: spacing.sm }}>
-            <View
-              style={{
-                width: 38,
-                height: 4,
-                borderRadius: 2,
-                backgroundColor: colors.neutralBorder,
-              }}
-            />
-          </View>
-
           <View
             style={{
-              flexDirection: 'row',
+              width: 28,
+              height: 28,
+              borderRadius: radius.sm,
+              backgroundColor: colors.accentSoft,
+              borderWidth: 1,
+              borderColor: colors.accentBorder,
               alignItems: 'center',
-              justifyContent: 'space-between',
-              paddingHorizontal: spacing.lg,
-              paddingVertical: spacing.sm + 2,
-              borderBottomWidth: 1,
-              borderBottomColor: colors.border,
-              gap: spacing.sm,
+              justifyContent: 'center',
+              flexShrink: 0,
             }}
           >
-            <View style={{ flexDirection: 'row', alignItems: 'center', gap: 6, flex: 1, minWidth: 0 }}>
-              <Icon name="sparkles" size={16} color={colors.accent} />
-              <Text numberOfLines={1} style={[typography.headline, { color: colors.text }]}>
+            <Icon name="sparkles" size={14} color={colors.accent} />
+          </View>
+          <View style={{ flex: 1, minWidth: 0 }}>
+            <View style={{ flexDirection: 'row', alignItems: 'center', gap: 6 }}>
+              <Text
+                numberOfLines={1}
+                style={[
+                  typography.headline,
+                  { color: colors.text, fontSize: 14.5, flexShrink: 1 },
+                ]}
+              >
                 Flow Co-pilot
               </Text>
               {draft ? (
                 <Badge label={`rev ${draft.revision}`} tone="accent" mono />
               ) : null}
             </View>
-            <Pressable
-              accessibilityRole="button"
-              accessibilityLabel="Minimize to Canvas"
-              onPress={onClose}
-              style={({ pressed }) => ({
-                minHeight: 34,
-                paddingHorizontal: spacing.sm + 4,
-                borderRadius: radius.sm,
-                borderWidth: 1,
-                borderColor: colors.accentBorder,
-                backgroundColor: colors.accentSoft,
-                alignItems: 'center',
-                justifyContent: 'center',
-                opacity: pressed ? 0.8 : 1,
-              })}
-            >
-              <Text style={[typography.caption, { color: colors.accent, fontWeight: '700' }]}>
-                Minimize
+            {isCollapsed ? (
+              <Text
+                numberOfLines={1}
+                style={[typography.caption, { color: colors.textMuted, fontSize: 11 }]}
+              >
+                {draft
+                  ? 'Drag up to resize or continue refining'
+                  : 'Drag up or tap to draft with an agent'}
               </Text>
-            </Pressable>
+            ) : null}
           </View>
+        </Pressable>
 
-          <View style={{ flex: 1 }}>{renderPanelBody()}</View>
-        </View>
-      </KeyboardAvoidingView>
-    </Modal>
+        {/* Glyph-only Minimize / Expand Control (no "Minimize" text button!) */}
+        <Pressable
+          testID={isCollapsed ? 'copilot-drawer-expand-btn' : 'copilot-drawer-minimize-btn'}
+          accessibilityRole="button"
+          accessibilityLabel={
+            isCollapsed ? 'Expand Flow Co-pilot' : 'Minimize Flow Co-pilot'
+          }
+          hitSlop={8}
+          onPress={(e) => {
+            e.stopPropagation?.();
+            if (isCollapsed) {
+              animateDrawerTo(defaultOpenDetent, undefined, { haptic: true });
+            } else {
+              animateDrawerTo('collapsed', undefined, { haptic: true });
+            }
+          }}
+          style={({ pressed }) => ({
+            width: 34,
+            height: 34,
+            borderRadius: radius.full,
+            borderWidth: 1,
+            borderColor: isCollapsed ? colors.accentBorder : colors.border,
+            backgroundColor: isCollapsed
+              ? colors.accentSoft
+              : pressed
+                ? colors.surfaceRaised
+                : colors.canvas,
+            alignItems: 'center',
+            justifyContent: 'center',
+            opacity: pressed ? 0.78 : 1,
+            flexShrink: 0,
+          })}
+        >
+          <Icon
+            name={isCollapsed ? 'chevron-up' : 'chevron-down'}
+            size={17}
+            color={isCollapsed ? colors.accent : colors.textSecondary}
+          />
+        </Pressable>
+      </View>
+    </View>
+  );
+
+  return (
+    <View
+      pointerEvents="box-none"
+      onLayout={(ev) => {
+        const h = ev.nativeEvent.layout.height;
+        if (h > 200 && Math.abs(h - containerHeight) > 2) {
+          setContainerHeight(h);
+        }
+      }}
+      style={[
+        StyleSheet.absoluteFill,
+        {
+          justifyContent: 'flex-end',
+          zIndex: 40,
+        },
+      ]}
+    >
+      {/* Subtle tap-to-half scrim ONLY when fully expanded; canvas stays 100% interactive in Collapsed & Half! */}
+      {isExpanded ? (
+        <Pressable
+          accessibilityRole="button"
+          accessibilityLabel="Resize Flow Co-pilot to half height"
+          onPress={() => animateDrawerTo('half', undefined, { haptic: true })}
+          style={[
+            StyleSheet.absoluteFill,
+            {
+              backgroundColor: colors.overlay,
+              opacity: 0.35,
+            },
+          ]}
+        />
+      ) : null}
+
+      {/* Persistent Resizable Bottom Drawer (skirt extends seamlessly behind iOS floating glass navbar) */}
+      <Animated.View
+        testID="copilot-drawer"
+        style={[
+          {
+            width: '100%',
+            backgroundColor: colors.surface,
+            borderTopLeftRadius: 18,
+            borderTopRightRadius: 18,
+            borderCurve: 'continuous',
+            borderTopWidth: 1,
+            borderLeftWidth: 1,
+            borderRightWidth: 1,
+            borderColor: isCollapsed ? colors.accentBorder : colors.border,
+            overflow: 'hidden',
+            shadowColor: '#000000',
+            shadowOffset: { width: 0, height: -4 },
+            shadowOpacity: 0.24,
+            shadowRadius: 14,
+            elevation: 16,
+          },
+          drawerAnimStyle,
+        ]}
+      >
+        {Platform.OS === 'web' ? (
+          drawerHeader
+        ) : (
+          <GestureDetector gesture={nativeHeaderPanGesture}>{drawerHeader}</GestureDetector>
+        )}
+
+        {/* Drawer Content (smoothly fades in on UI thread as user drags upward; 0 opacity behind glass when minimized) */}
+        <Animated.View
+          pointerEvents={isCollapsed ? 'none' : 'auto'}
+          style={[{ flex: 1, minHeight: 0 }, bodyRevealStyle]}
+        >
+          {renderPanelBody()}
+        </Animated.View>
+      </Animated.View>
+    </View>
   );
 }

@@ -980,3 +980,128 @@ export function formatLastEventSummary(event?: FlowLastTriggerEvent | null): str
           : event.trigger_id || event.run_id;
   return `${detail} · ${event.run_id}`;
 }
+
+export type FlowCopilotDrawerDetent = 'collapsed' | 'half' | 'expanded';
+
+export interface CopilotDrawerBounds {
+  tabBarClearance: number;
+  headerHeight: number;
+  collapsedHeight: number;
+  minOpenHeight: number;
+  halfHeight: number;
+  maxHeight: number;
+}
+
+/**
+ * Computes bottom clearance needed so the minimized Co-pilot drawer header sits
+ * cleanly ABOVE the floating iOS 26 Liquid Glass tab bar (~84pt from screen bottom)
+ * while the drawer skirt extends smoothly to `bottom: 0` behind the glass.
+ */
+export function computeCopilotTabBarClearance(platform: string, bottomInset: number): number {
+  const safeInset = Number.isFinite(bottomInset) && bottomInset > 0 ? Math.round(bottomInset) : 0;
+  if (platform === 'ios') {
+    return Math.max(safeInset + 54, 88);
+  }
+  if (platform === 'android') {
+    return Math.max(safeInset, 12);
+  }
+  // On Mobile Web, `(tabs)/_layout.web.tsx` renders the bottom bar as a non-overlapping flex sibling.
+  return 0;
+}
+
+/**
+ * Computes deterministic vertical heights for the persistent resizable Co-pilot drawer:
+ * `collapsedHeight < minOpenHeight <= halfHeight <= maxHeight`.
+ */
+export function computeCopilotDrawerBounds(
+  containerHeight: number,
+  tabBarClearance: number,
+  headerHeight = 60,
+): CopilotDrawerBounds {
+  const safeContainer =
+    Number.isFinite(containerHeight) && containerHeight > 0 ? Math.round(containerHeight) : 760;
+  const safeClearance =
+    Number.isFinite(tabBarClearance) && tabBarClearance >= 0 ? Math.round(tabBarClearance) : 0;
+  const safeHeader =
+    Number.isFinite(headerHeight) && headerHeight >= 44 ? Math.round(headerHeight) : 60;
+
+  const collapsedHeight = safeClearance + safeHeader;
+  const idealMax = Math.min(Math.round(safeContainer * 0.86), safeContainer - 24);
+  const maxHeight = Math.max(collapsedHeight + 160, idealMax);
+  const idealHalf = Math.round(safeContainer * 0.52);
+  const halfHeight = Math.max(
+    collapsedHeight + 120,
+    Math.min(idealHalf, Math.max(collapsedHeight + 120, maxHeight - 48)),
+  );
+  const minOpenHeight = Math.max(
+    collapsedHeight + 96,
+    Math.min(collapsedHeight + 120, halfHeight),
+  );
+
+  return {
+    tabBarClearance: safeClearance,
+    headerHeight: safeHeader,
+    collapsedHeight,
+    minOpenHeight,
+    halfHeight,
+    maxHeight,
+  };
+}
+
+/** Clamps a dragged drawer height between its collapsed resting cap and max expanded height. */
+export function clampCopilotDrawerHeight(
+  height: number,
+  bounds: Pick<CopilotDrawerBounds, 'collapsedHeight' | 'maxHeight'>,
+): number {
+  if (!Number.isFinite(height)) return bounds.collapsedHeight;
+  return Math.max(bounds.collapsedHeight, Math.min(bounds.maxHeight, Math.round(height)));
+}
+
+/**
+ * Resolves the resting height and semantic detent after a drag/flick gesture.
+ * - Fast vertical flicks (`|velocityY| > 520` px/s, negative = up, positive = down) snap between detents.
+ * - Gentle drags allow free custom resizing between `minOpenHeight..maxHeight` with subtle 28pt
+ *   magnetic detents around `halfHeight` and `maxHeight`, and collapse cleanly near the bottom.
+ */
+export function resolveCopilotDrawerSnap(
+  currentHeight: number,
+  velocityY: number,
+  bounds: CopilotDrawerBounds,
+): { detent: FlowCopilotDrawerDetent; height: number } {
+  const h = clampCopilotDrawerHeight(currentHeight, bounds);
+  const v = Number.isFinite(velocityY) ? velocityY : 0;
+
+  if (v < -520) {
+    if (h >= bounds.halfHeight - 24 || v < -1300) {
+      return { detent: 'expanded', height: bounds.maxHeight };
+    }
+    return { detent: 'half', height: bounds.halfHeight };
+  }
+
+  if (v > 520) {
+    if (h <= bounds.halfHeight + 24 || v > 1300) {
+      return { detent: 'collapsed', height: bounds.collapsedHeight };
+    }
+    return { detent: 'half', height: bounds.halfHeight };
+  }
+
+  const collapseCutoff =
+    bounds.collapsedHeight + Math.min(64, (bounds.minOpenHeight - bounds.collapsedHeight) * 0.65);
+  if (h <= collapseCutoff) {
+    return { detent: 'collapsed', height: bounds.collapsedHeight };
+  }
+
+  if (Math.abs(h - bounds.maxHeight) <= 28) {
+    return { detent: 'expanded', height: bounds.maxHeight };
+  }
+  if (Math.abs(h - bounds.halfHeight) <= 28) {
+    return { detent: 'half', height: bounds.halfHeight };
+  }
+
+  const customHeight = Math.max(bounds.minOpenHeight, Math.min(bounds.maxHeight, h));
+  const midpoint = (bounds.halfHeight + bounds.maxHeight) / 2;
+  return {
+    detent: customHeight >= midpoint ? 'expanded' : 'half',
+    height: customHeight,
+  };
+}

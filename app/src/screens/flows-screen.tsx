@@ -14,6 +14,7 @@ import { FlowReplayInspector } from '@/components/flows/flow-replay-inspector';
 import { FlowRunsView } from '@/components/flows/flow-runs-view';
 import { FlowsListView } from '@/components/flows/flows-list-view';
 import { Icon } from '@/components/icon';
+import type { FlowCopilotDrawerDetent } from '@/lib/flows-helpers';
 import { useBridgeStore } from '@/state/bridge-store';
 import { DESKTOP_BREAKPOINT, radius, spacing, typography, useAppTheme } from '@/theme';
 import type { Message } from '@/types/bridge';
@@ -170,8 +171,28 @@ export function FlowsScreen() {
   const [activeDraft, setActiveDraft] = useState<FlowDraft | null>(null);
   const [draftMessages, setDraftMessages] = useState<Message[]>([]);
   const [copilotOpen, setCopilotOpen] = useState(false);
+  const [copilotSnapRequest, setCopilotSnapRequest] = useState<{
+    detent: FlowCopilotDrawerDetent;
+    nonce: number;
+  } | null>(null);
   const [copilotBusy, setCopilotBusy] = useState(false);
   const [lastRealEvent, setLastRealEvent] = useState<FlowLastTriggerEvent | null>(null);
+
+  const requestCopilotDetent = useCallback((detent: FlowCopilotDrawerDetent) => {
+    setCopilotOpen(detent !== 'collapsed');
+    setCopilotSnapRequest((prev) => ({
+      detent,
+      nonce: (prev?.nonce ?? 0) + 1,
+    }));
+  }, []);
+
+  const handleCopilotDetentChange = useCallback((detent: FlowCopilotDrawerDetent) => {
+    setCopilotOpen(detent !== 'collapsed');
+  }, []);
+
+  const handleCopilotClose = useCallback(() => {
+    setCopilotOpen(false);
+  }, []);
 
   // Replay & Debug state
   const [replayDetail, setReplayDetail] = useState<FlowRunDetail | null>(null);
@@ -374,21 +395,27 @@ export function FlowsScreen() {
     [flowsApi, showToast],
   );
 
-  const handleOpenBuilder = useCallback((flow: FlowRecord) => {
-    setActiveFlowRecord(flow);
-    setActiveDraft(null);
-    setEditingSpec(JSON.parse(JSON.stringify(flow.spec)) as FlowSpec);
-    setCopilotOpen(false);
-    setScreenMode('builder');
-  }, []);
+  const handleOpenBuilder = useCallback(
+    (flow: FlowRecord) => {
+      setActiveFlowRecord(flow);
+      setActiveDraft(null);
+      setEditingSpec(JSON.parse(JSON.stringify(flow.spec)) as FlowSpec);
+      requestCopilotDetent('collapsed');
+      setScreenMode('builder');
+    },
+    [requestCopilotDetent],
+  );
 
-  const handleResumeDraft = useCallback((draft: FlowDraft) => {
-    setActiveDraft(draft);
-    setActiveFlowRecord(null);
-    setEditingSpec(JSON.parse(JSON.stringify(draft.spec)) as FlowSpec);
-    setCopilotOpen(true);
-    setScreenMode('builder');
-  }, []);
+  const handleResumeDraft = useCallback(
+    (draft: FlowDraft) => {
+      setActiveDraft(draft);
+      setActiveFlowRecord(null);
+      setEditingSpec(JSON.parse(JSON.stringify(draft.spec)) as FlowSpec);
+      requestCopilotDetent('half');
+      setScreenMode('builder');
+    },
+    [requestCopilotDetent],
+  );
 
   const handleCreateBlankFlow = useCallback(() => {
     const newId = `flow-${Math.floor(1000 + Math.random() * 8999)}`;
@@ -407,9 +434,9 @@ export function FlowsScreen() {
     setActiveFlowRecord(null);
     setActiveDraft(null);
     setEditingSpec(blank);
-    setCopilotOpen(false);
+    requestCopilotDetent('collapsed');
     setScreenMode('builder');
-  }, []);
+  }, [requestCopilotDetent]);
 
   const handleToggleEnabled = useCallback(
     async (flow: FlowRecord, enabled: boolean) => {
@@ -565,7 +592,7 @@ export function FlowsScreen() {
         setActiveFlowRecord(null);
         setEditingSpec(draft.spec);
         setScreenMode('builder');
-        setCopilotOpen(true);
+        requestCopilotDetent('half');
         bumpFlowsRevision();
         showToast(`Draft session started (rev ${draft.revision})`, 'success');
       } catch (err) {
@@ -574,7 +601,7 @@ export function FlowsScreen() {
         setCopilotBusy(false);
       }
     },
-    [projectSlug, agents, flowsApi, bumpFlowsRevision, showToast],
+    [projectSlug, agents, flowsApi, bumpFlowsRevision, requestCopilotDetent, showToast],
   );
 
   const handleSendRefinement = useCallback(
@@ -728,7 +755,7 @@ export function FlowsScreen() {
       setActiveDraft(null);
       setActiveFlowRecord(published);
       setEditingSpec(published.spec);
-      setCopilotOpen(false);
+      requestCopilotDetent('collapsed');
       bumpFlowsRevision();
       showToast(`Published "${published.name}"`, 'success');
     } catch (err) {
@@ -736,7 +763,7 @@ export function FlowsScreen() {
     } finally {
       setBuilderBusy(false);
     }
-  }, [activeDraft, flowsApi, bumpFlowsRevision, showToast]);
+  }, [activeDraft, flowsApi, bumpFlowsRevision, requestCopilotDetent, showToast]);
 
   const handleDiscardDraft = useCallback(async () => {
     if (!activeDraft) return;
@@ -744,7 +771,7 @@ export function FlowsScreen() {
     try {
       await flowsApi.discardFlowDraft(activeDraft.id);
       setActiveDraft(null);
-      setCopilotOpen(false);
+      requestCopilotDetent('collapsed');
       setScreenMode('home');
       bumpFlowsRevision();
       showToast('Discarded draft', 'info');
@@ -753,7 +780,7 @@ export function FlowsScreen() {
     } finally {
       setBuilderBusy(false);
     }
-  }, [activeDraft, flowsApi, bumpFlowsRevision, showToast]);
+  }, [activeDraft, flowsApi, bumpFlowsRevision, requestCopilotDetent, showToast]);
 
   const handleInsertBlockIntoSpec = useCallback(
     (block: FlowBlockDefinition) => {
@@ -901,7 +928,7 @@ export function FlowsScreen() {
         agents={agents}
         messages={draftMessages}
         busy={copilotBusy}
-        onClose={() => setCopilotOpen(false)}
+        onClose={handleCopilotClose}
         onStartDraft={handleStartDraft}
         onSendRefinement={handleSendRefinement}
         onDryRunDraft={handleDryRunDraft}
@@ -917,6 +944,7 @@ export function FlowsScreen() {
       agents,
       draftMessages,
       copilotBusy,
+      handleCopilotClose,
       handleStartDraft,
       handleSendRefinement,
       handleDryRunDraft,
@@ -974,7 +1002,7 @@ export function FlowsScreen() {
           busy={builderBusy}
           onBack={() => {
             setScreenMode('home');
-            setCopilotOpen(false);
+            requestCopilotDetent('collapsed');
           }}
           onSpecChange={handleSpecChange}
           onSaveFlow={handleSaveSpec}
@@ -1007,25 +1035,29 @@ export function FlowsScreen() {
           onOpenBlockYaml={(block) =>
             setCustomBlockModal({ visible: true, editingBlock: block })
           }
-          onOpenCopilot={() => setCopilotOpen(true)}
+          onOpenCopilot={() => requestCopilotDetent('half')}
           onPublishDraft={activeDraft ? handlePublishDraft : undefined}
           onDiscardDraft={activeDraft ? handleDiscardDraft : undefined}
           onDryRunDraft={activeDraft ? handleDryRunDraft : undefined}
           renderCopilotDock={isDesktop ? renderCopilotInline : undefined}
         />
 
-        {/* Mobile Co-pilot Bottom Sheet */}
+        {/* Mobile Persistent Resizable Co-pilot Drawer (peeks cleanly above iOS Liquid Glass navbar when minimized) */}
         {!isDesktop ? (
           <FlowCopilotPanel
             visible={copilotOpen}
             inline={false}
+            persistentDrawer={true}
+            defaultOpenDetent="half"
+            snapRequest={copilotSnapRequest}
+            onDetentChange={handleCopilotDetentChange}
             projectSlug={projectSlug}
             activeFlow={activeFlowRecord}
             draft={activeDraft}
             agents={agents}
             messages={draftMessages}
             busy={copilotBusy}
-            onClose={() => setCopilotOpen(false)}
+            onClose={handleCopilotClose}
             onStartDraft={handleStartDraft}
             onSendRefinement={handleSendRefinement}
             onDryRunDraft={handleDryRunDraft}

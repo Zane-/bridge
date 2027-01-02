@@ -25,6 +25,7 @@ import Animated, {
   withSpring,
 } from 'react-native-reanimated';
 import { scheduleOnRN } from 'react-native-worklets';
+import { useSafeAreaInsets } from 'react-native-safe-area-context';
 
 import { Badge } from '@/components/badge';
 import { BridgeLoader } from '@/components/bridge-loader';
@@ -39,6 +40,7 @@ import {
   FLOW_SIDE_EFFECT_META,
   FLOW_STATE_META,
   buildFlowGraphLayout,
+  computeCopilotTabBarClearance,
   formatFlowBudgetSummary,
   formatLastEventSummary,
   getStepLanes,
@@ -1784,6 +1786,11 @@ export function FlowBuilderView({
   renderCopilotDock,
 }: FlowBuilderViewProps) {
   const { colors } = useAppTheme();
+  const insets = useSafeAreaInsets();
+  const mobileBottomClearance = useMemo(
+    () => computeCopilotTabBarClearance(Platform.OS, insets.bottom) + 92,
+    [insets.bottom],
+  );
   const [canvasMode, setCanvasMode] = useState<BuilderCanvasMode>('cards');
   const [selectedStepId, setSelectedStepId] = useState<string | null>(null);
   const [dockTab, setDockTab] = useState<DesktopDockTab>('inspector');
@@ -2624,7 +2631,7 @@ export function FlowBuilderView({
             scrollEnabled={!nativeDragActive}
             contentContainerStyle={{
               padding: spacing.lg,
-              paddingBottom: isDesktop ? spacing.xxl : 104,
+              paddingBottom: isDesktop ? spacing.xxl : mobileBottomClearance,
             }}
           >
             {canvasMode === 'cards' ? (
@@ -2778,58 +2785,6 @@ export function FlowBuilderView({
           </View>
         ) : null}
       </View>
-
-      {/* Mobile Floating Co-pilot Bar */}
-      {!isDesktop ? (
-        <View
-          style={{
-            position: 'absolute',
-            left: spacing.md,
-            right: spacing.md,
-            bottom: spacing.md,
-            flexDirection: 'row',
-            alignItems: 'center',
-            justifyContent: 'space-between',
-            gap: spacing.sm,
-            paddingHorizontal: spacing.md,
-            paddingVertical: spacing.sm,
-            borderRadius: radius.lg,
-            borderWidth: 1,
-            borderColor: colors.accentBorder,
-            backgroundColor: colors.surface,
-          }}
-        >
-          <View style={{ flex: 1, minWidth: 0 }}>
-            <Text numberOfLines={1} style={[typography.caption, { color: colors.text, fontWeight: '700' }]}>
-              {draft ? `Flow Co-pilot · rev ${draft.revision}` : 'Draft & Refine with Agent'}
-            </Text>
-            <Text numberOfLines={1} style={[typography.caption, { color: colors.textMuted, fontSize: 11 }]}>
-              {draft
-                ? 'Tap to refine in chat or hold cards to drag'
-                : 'Add steps, gates, or custom YAML+MD blocks'}
-            </Text>
-          </View>
-          <Pressable
-            accessibilityRole="button"
-            onPress={handleOpenCopilotAction}
-            style={({ pressed }) => ({
-              flexDirection: 'row',
-              alignItems: 'center',
-              gap: 5,
-              minHeight: 36,
-              paddingHorizontal: spacing.md,
-              borderRadius: radius.full,
-              backgroundColor: colors.accent,
-              opacity: pressed ? 0.84 : 1,
-            })}
-          >
-            <Icon name="sparkles" size={13} color={colors.onAccent} />
-            <Text style={[typography.caption, { color: colors.onAccent, fontWeight: '700' }]}>
-              {draft ? 'Refine' : 'Co-pilot'}
-            </Text>
-          </Pressable>
-        </View>
-      ) : null}
 
       {/* Mobile Step Config Bottom Sheet */}
       {!isDesktop ? (

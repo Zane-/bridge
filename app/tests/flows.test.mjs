@@ -8,6 +8,9 @@ import {
   FLOW_SIDE_EFFECT_META,
   FLOW_STATE_META,
   buildFlowGraphLayout,
+  clampCopilotDrawerHeight,
+  computeCopilotDrawerBounds,
+  computeCopilotTabBarClearance,
   computeDragTargetIndex,
   countNeedsYouFlows,
   deriveFlowRuntime,
@@ -25,6 +28,7 @@ import {
   getUpstreamMagicVariables,
   insertMagicVariableValue,
   reorderTopLevelSteps,
+  resolveCopilotDrawerSnap,
   serializeFlowSpecToYaml,
   validateFlowSpec,
 } from '../src/lib/flows-helpers.ts';
@@ -746,4 +750,97 @@ test('serializeFlowSpecToYaml emits budget and cooldown limits when present', ()
   assert.match(yaml, /max_daily_cost_usd: 4\.5/);
   assert.match(yaml, /cooldown_secs: 120/);
   assert.match(yaml, /on_budget_exceeded: "?pause"?/);
+});
+
+// ---------- 7. Resizable Mobile Co-pilot Drawer Math & Navbar Clearance ----------
+
+test('computeCopilotTabBarClearance clears iOS Liquid Glass pill while staying 0 on Web', () => {
+  // iPhone 17 Pro (`insets.bottom = 34pt`, glass pill top rim at ~83-84pt -> 88pt clearance)
+  assert.equal(computeCopilotTabBarClearance('ios', 34), 88);
+  // Smaller/zero inset iOS still guarantees >= 88pt minimum clearance
+  assert.equal(computeCopilotTabBarClearance('ios', 0), 88);
+  assert.equal(computeCopilotTabBarClearance('ios', 44), 98);
+  // Android respects gesture nav inset with 12pt minimum
+  assert.equal(computeCopilotTabBarClearance('android', 24), 24);
+  assert.equal(computeCopilotTabBarClearance('android', 0), 12);
+  // Mobile Web renders bottom tab bar as a non-overlapping flex sibling
+  assert.equal(computeCopilotTabBarClearance('web', 34), 0);
+  assert.equal(computeCopilotTabBarClearance('web', 0), 0);
+});
+
+test('computeCopilotDrawerBounds and clampCopilotDrawerHeight enforce strict vertical invariants', () => {
+  // iPhone 17 Pro portrait inside TabScreenFrame (~760pt height, 88pt clearance, 64pt header)
+  const iosBounds = computeCopilotDrawerBounds(760, 88, 64);
+  assert.equal(iosBounds.collapsedHeight, 152);
+  assert.ok(iosBounds.collapsedHeight < iosBounds.minOpenHeight);
+  assert.ok(iosBounds.minOpenHeight <= iosBounds.halfHeight);
+  assert.ok(iosBounds.halfHeight < iosBounds.maxHeight);
+  assert.ok(iosBounds.maxHeight <= 760);
+
+  // Mobile Web 390x844 (~720px content height, 0 clearance, 64px header)
+  const webBounds = computeCopilotDrawerBounds(720, 0, 64);
+  assert.equal(webBounds.collapsedHeight, 64);
+  assert.ok(webBounds.halfHeight >= 300 && webBounds.halfHeight <= 420);
+
+  // Height clamping
+  assert.equal(clampCopilotDrawerHeight(20, iosBounds), iosBounds.collapsedHeight);
+  assert.equal(clampCopilotDrawerHeight(9999, iosBounds), iosBounds.maxHeight);
+  assert.equal(clampCopilotDrawerHeight(Number.NaN, iosBounds), iosBounds.collapsedHeight);
+  assert.equal(clampCopilotDrawerHeight(420.6, iosBounds), 421);
+});
+
+test('resolveCopilotDrawerSnap handles velocity flicks, magnetic detents, and free custom resize', () => {
+  const bounds = computeCopilotDrawerBounds(760, 88, 64);
+
+  // Fast flick UP from collapsed -> half; very strong flick UP -> expanded
+  assert.deepEqual(
+    resolveCopilotDrawerSnap(bounds.collapsedHeight + 30, -700, bounds),
+    { detent: 'half', height: bounds.halfHeight },
+  );
+  assert.deepEqual(
+    resolveCopilotDrawerSnap(bounds.collapsedHeight + 30, -1600, bounds),
+    { detent: 'expanded', height: bounds.maxHeight },
+  );
+  // Fast flick UP from half -> expanded
+  assert.deepEqual(
+    resolveCopilotDrawerSnap(bounds.halfHeight, -700, bounds),
+    { detent: 'expanded', height: bounds.maxHeight },
+  );
+
+  // Fast flick DOWN from expanded -> half; very strong flick DOWN -> collapsed
+  assert.deepEqual(
+    resolveCopilotDrawerSnap(bounds.maxHeight, 700, bounds),
+    { detent: 'half', height: bounds.halfHeight },
+  );
+  assert.deepEqual(
+    resolveCopilotDrawerSnap(bounds.maxHeight, 1600, bounds),
+    { detent: 'collapsed', height: bounds.collapsedHeight },
+  );
+  // Fast flick DOWN from half -> collapsed
+  assert.deepEqual(
+    resolveCopilotDrawerSnap(bounds.halfHeight, 700, bounds),
+    { detent: 'collapsed', height: bounds.collapsedHeight },
+  );
+
+  // Gentle drag near bottom collapses cleanly
+  assert.deepEqual(
+    resolveCopilotDrawerSnap(bounds.collapsedHeight + 25, 0, bounds),
+    { detent: 'collapsed', height: bounds.collapsedHeight },
+  );
+
+  // Gentle drag within 28pt magnetic zone snaps cleanly to half / expanded
+  assert.deepEqual(
+    resolveCopilotDrawerSnap(bounds.halfHeight + 15, 0, bounds),
+    { detent: 'half', height: bounds.halfHeight },
+  );
+  assert.deepEqual(
+    resolveCopilotDrawerSnap(bounds.maxHeight - 15, 0, bounds),
+    { detent: 'expanded', height: bounds.maxHeight },
+  );
+
+  // Gentle drag to custom mid-open height preserves exact resized height (free resize!)
+  const customH = Math.round((bounds.halfHeight + bounds.maxHeight) / 2) + 10;
+  const customSnap = resolveCopilotDrawerSnap(customH, 0, bounds);
+  assert.equal(customSnap.height, customH);
+  assert.equal(customSnap.detent, 'expanded');
 });

@@ -1815,25 +1815,74 @@
   .graph-node.state-failed { border-color: var(--danger); box-shadow: 0 0 0 3px var(--danger-soft); }
   .graph-node.state-skipped { opacity: 0.42; border-style: dashed; }
 
-  /* ===== MOBILE FLOATING COPILOT BAR & SHEETS ===== */
-  .copilot-fab {
+  /* ===== MOBILE RESIZABLE COPILOT DRAWER ===== */
+  .copilot-drawer {
     position: absolute;
-    left: 12px;
-    right: 12px;
-    bottom: 10px;
-    z-index: 20;
+    left: 0;
+    right: 0;
+    bottom: 0;
+    z-index: 25;
     background: var(--surface);
-    border: 1px solid var(--accent-border);
-    border-radius: 14px;
-    padding: 9px 12px;
+    border-top: 1px solid var(--accent-border);
+    border-top-left-radius: 18px;
+    border-top-right-radius: 18px;
+    box-shadow: 0 -10px 32px rgba(0, 0, 0, 0.45);
+    display: flex;
+    flex-direction: column;
+    overflow: hidden;
+    transition: height 0.22s cubic-bezier(0.22, 1, 0.36, 1);
+  }
+
+  .copilot-drawer.dragging {
+    transition: none;
+    user-select: none;
+  }
+
+  .copilot-drawer-handle {
+    padding: 7px 12px 6px;
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    gap: 5px;
+    cursor: ns-resize;
+    touch-action: none;
+    flex-shrink: 0;
+    border-bottom: 1px solid var(--border-subtle);
+    background: var(--surface);
+  }
+
+  .copilot-drawer.collapsed .copilot-drawer-handle {
+    border-bottom: none;
+  }
+
+  .drawer-grabber-pill {
+    width: 36px;
+    height: 4px;
+    border-radius: 999px;
+    background: var(--border-strong);
+  }
+
+  .copilot-drawer-headrow {
+    width: 100%;
     display: flex;
     align-items: center;
     justify-content: space-between;
     gap: 8px;
-    box-shadow: 0 10px 30px rgba(0, 0, 0, 0.45);
   }
 
-  .mode-desktop .copilot-fab {
+  .copilot-drawer-body {
+    flex: 1;
+    min-height: 0;
+    display: flex;
+    flex-direction: column;
+    overflow: hidden;
+  }
+
+  .copilot-drawer.collapsed .copilot-drawer-body {
+    display: none;
+  }
+
+  .mode-desktop .copilot-drawer {
     display: none;
   }
 
@@ -4105,6 +4154,7 @@
     // Conversational Flow Co-pilot / Draft session
     draftSession: null,        // { draftId, flowId, revision, agentId, messages[], isNewDraft, customBlockIds[], openMobile }
     copilotInput: '',
+    copilotDrawerHeight: 64,   // 64 (collapsed grabbable bar above navbar) | 310 (half) | 520 (expanded)
 
     // Live / Dry Run Animation State
     liveRun: null,             // { isDryRun, status, stepStates: {}, progressIdx, totalSteps, activeStepName, mutationPlan: [], awaitingApproval: null, runId }
@@ -5456,21 +5506,32 @@
     // Desktop right dock
     const dockHtml = state.viewport === 'desktop' ? renderDesktopBuilderDock(flow, validation, lr) : '';
 
-    // Mobile floating Co-pilot bar (when in builder and sheet isn't blocking)
-    const mobCopilotFab = state.viewport === 'mobile' ? `
-      <div class="copilot-fab">
-        <div style="display:flex;align-items:center;gap:7px;min-width:0;flex:1;">
-          <span class="agent-orb claude" style="width:24px;height:24px;">CL</span>
-          <div style="min-width:0;">
-            <div style="font-size:12px;font-weight:700;color:var(--text);white-space:nowrap;overflow:hidden;text-overflow:ellipsis;">
-              ${isDraft ? `Flow Co-pilot · rev ${ds.revision}` : 'Draft & Refine with Agent'}
+    // Mobile persistent resizable Co-pilot bottom drawer (sits cleanly above mobile tab bar, never blocking canvas when collapsed/half)
+    const drawerCollapsed = state.copilotDrawerHeight <= 84;
+    const mobCopilotDrawer = state.viewport === 'mobile' ? `
+      <div class="copilot-drawer ${drawerCollapsed ? 'collapsed' : ''}" id="mobile-copilot-drawer" style="height:${state.copilotDrawerHeight}px;">
+        <div class="copilot-drawer-handle" id="copilot-drawer-handle" title="Drag up or down to resize Flow Co-pilot">
+          <div class="drawer-grabber-pill"></div>
+          <div class="copilot-drawer-headrow">
+            <div style="display:flex;align-items:center;gap:7px;min-width:0;flex:1;" data-action="${drawerCollapsed ? 'expand-copilot-drawer' : 'toggle-copilot-drawer'}">
+              <span class="agent-orb claude" style="width:22px;height:22px;font-size:9px;">CL</span>
+              <div style="min-width:0;">
+                <div style="font-size:12px;font-weight:700;color:var(--text);white-space:nowrap;overflow:hidden;text-overflow:ellipsis;">
+                  ${isDraft ? `Flow Co-pilot · rev ${ds.revision}` : 'Flow Co-pilot'}
+                </div>
+                <div style="font-size:10px;color:var(--text-muted);white-space:nowrap;overflow:hidden;text-overflow:ellipsis;">
+                  ${drawerCollapsed ? 'Drag up or tap to draft & refine' : 'Drag handle to resize · canvas above stays live'}
+                </div>
+              </div>
             </div>
-            <div style="font-size:10.5px;color:var(--text-muted);white-space:nowrap;overflow:hidden;text-overflow:ellipsis;">
-              ${isDraft ? 'Tap to refine or drag cards above' : 'Add steps, gates, or custom blocks'}
-            </div>
+            <button class="btn icon-only sm" data-action="${drawerCollapsed ? 'expand-copilot-drawer' : 'minimize-copilot-drawer'}" aria-label="${drawerCollapsed ? 'Expand Flow Co-pilot' : 'Minimize Flow Co-pilot'}" title="${drawerCollapsed ? 'Expand Flow Co-pilot' : 'Minimize Flow Co-pilot'}">
+              ${icon(drawerCollapsed ? 'chevron-up' : 'chevron-down', 15)}
+            </button>
           </div>
         </div>
-        <button class="btn primary pill sm" data-action="open-copilot-sheet">${icon('sparkles', 12)} ${isDraft ? 'Refine' : 'Co-pilot'}</button>
+        <div class="copilot-drawer-body">
+          ${renderCopilotBody(flow)}
+        </div>
       </div>` : '';
 
     return `
@@ -5499,11 +5560,11 @@
       ${draftRibbon}
       ${runStrip}
       <div class="workspace-split">
-        <div class="workspace-scroll" id="builder-scroll">
+        <div class="workspace-scroll" id="builder-scroll" style="${state.viewport === 'mobile' ? 'padding-bottom:84px;' : ''}">
           ${canvasInner}
         </div>
         ${dockHtml}
-        ${mobCopilotFab}
+        ${mobCopilotDrawer}
       </div>`;
   }
 
@@ -6845,7 +6906,7 @@
         const f = state.flows.find((x) => x.id === el.getAttribute('data-flow-id')) || getActiveFlow();
         state.modal = null;
         startCopilotDraft('', f);
-        if (state.viewport === 'mobile') state.modal = { type: 'copilot_sheet' };
+        if (state.viewport === 'mobile') state.copilotDrawerHeight = 360;
         render();
         break;
       }
@@ -7171,7 +7232,7 @@
         const prompt = (inp ? inp.value : state.composeInput).trim() || 'Watch PRs touching crates/, run tests, review with Claude, and gate high findings behind my approval';
         state.composeInput = '';
         startCopilotDraft(prompt, null);
-        if (state.viewport === 'mobile') state.modal = { type: 'copilot_sheet' };
+        if (state.viewport === 'mobile') state.copilotDrawerHeight = 360;
         render();
         scrollCopilotToBottom();
         break;
@@ -7180,7 +7241,7 @@
       case 'quick-compose-starter': {
         const prompt = el.getAttribute('data-prompt');
         startCopilotDraft(prompt, null);
-        if (state.viewport === 'mobile') state.modal = { type: 'copilot_sheet' };
+        if (state.viewport === 'mobile') state.copilotDrawerHeight = 360;
         render();
         scrollCopilotToBottom();
         break;
@@ -7188,27 +7249,38 @@
 
       case 'open-copilot-new':
         startCopilotDraft('', null);
-        if (state.viewport === 'mobile') state.modal = { type: 'copilot_sheet' };
+        if (state.viewport === 'mobile') state.copilotDrawerHeight = 360;
         render();
         break;
 
       case 'start-copilot-on-current':
         startCopilotDraft('', getActiveFlow());
-        if (state.viewport === 'mobile') state.modal = { type: 'copilot_sheet' };
+        if (state.viewport === 'mobile') state.copilotDrawerHeight = 360;
         render();
         break;
 
       case 'open-copilot-sheet':
+      case 'expand-copilot-drawer':
         if (!state.draftSession) {
           startCopilotDraft('', getActiveFlow());
         }
         if (state.viewport === 'mobile') {
-          state.modal = { type: 'copilot_sheet' };
+          state.copilotDrawerHeight = state.copilotDrawerHeight < 300 ? 340 : 500;
         } else {
           state.desktopDockTab = 'copilot';
         }
         render();
         scrollCopilotToBottom();
+        break;
+
+      case 'minimize-copilot-drawer':
+        state.copilotDrawerHeight = 64;
+        render();
+        break;
+
+      case 'toggle-copilot-drawer':
+        state.copilotDrawerHeight = state.copilotDrawerHeight <= 84 ? 340 : 64;
+        render();
         break;
 
       case 'set-copilot-agent':
@@ -7620,7 +7692,8 @@
         stopRunSimulation();
         stopReplayPlayback();
         startCopilotDraft('Watch PRs touching crates/, run tests, review with Claude, and gate high findings behind my approval', null);
-        state.modal = state.viewport === 'mobile' ? { type: 'copilot_sheet' } : null;
+        state.modal = null;
+        if (state.viewport === 'mobile') state.copilotDrawerHeight = 360;
         render();
         scrollCopilotToBottom();
         break;
@@ -7763,6 +7836,41 @@
       e.preventDefault();
       const btn = document.querySelector('[data-action="submit-home-compose"]');
       if (btn) btn.click();
+    }
+  });
+
+  // Pointer drag-to-resize on mobile Co-pilot drawer handle
+  let drawerDrag = null;
+  document.addEventListener('pointerdown', (e) => {
+    const handle = e.target.closest('#copilot-drawer-handle');
+    if (!handle || e.target.closest('button')) return;
+    const drawer = document.getElementById('mobile-copilot-drawer');
+    if (!drawer) return;
+    drawerDrag = { startY: e.clientY, startH: drawer.getBoundingClientRect().height, moved: false };
+    drawer.classList.add('dragging');
+  });
+  document.addEventListener('pointermove', (e) => {
+    if (!drawerDrag) return;
+    const dy = drawerDrag.startY - e.clientY;
+    if (Math.abs(dy) > 4) drawerDrag.moved = true;
+    const nextH = Math.max(64, Math.min(540, Math.round(drawerDrag.startH + dy)));
+    state.copilotDrawerHeight = nextH;
+    const drawer = document.getElementById('mobile-copilot-drawer');
+    if (drawer) {
+      drawer.style.height = `${nextH}px`;
+      drawer.classList.toggle('collapsed', nextH <= 84);
+    }
+  });
+  document.addEventListener('pointerup', () => {
+    if (!drawerDrag) return;
+    const drawer = document.getElementById('mobile-copilot-drawer');
+    if (drawer) drawer.classList.remove('dragging');
+    const wasMoved = drawerDrag.moved;
+    drawerDrag = null;
+    if (wasMoved) {
+      // Snap cleanly to Collapsed if near bottom, else preserve custom height / detents
+      if (state.copilotDrawerHeight < 115) state.copilotDrawerHeight = 64;
+      render();
     }
   });
 

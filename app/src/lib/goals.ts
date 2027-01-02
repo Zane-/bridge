@@ -1,12 +1,25 @@
 import type { BadgeTone } from '@/components/badge';
+import type { IconName } from '@/components/icon';
 import type {
   DispatchRun,
   Goal,
+  GoalAutonomy,
+  GoalAutonomyLevel,
   GoalCheckinCadence,
+  GoalCrewMember,
+  GoalCrewRole,
   GoalEvidence,
   GoalEvidenceSource,
+  GoalExperiment,
+  GoalExperimentStatus,
+  GoalMeeting,
+  GoalMeetingConfig,
+  GoalMeetingStatus,
   GoalStatus,
   ItemStatus,
+  Milestone,
+  UpdateGoalAutonomyInput,
+  UpsertGoalMeetingConfigInput,
   WorkItem,
 } from '@/types/bridge';
 
@@ -255,6 +268,379 @@ export const MIN_GOAL_DAILY_TURN_BUDGET = 1;
 export const MAX_GOAL_DAILY_TURN_BUDGET = 500;
 export const MIN_GOAL_FLAT_CHECKINS = 1;
 export const MAX_GOAL_FLAT_CHECKINS = 50;
+export const MIN_GOAL_MAX_CONCURRENT_TASKS = 1;
+export const MAX_GOAL_MAX_CONCURRENT_TASKS = 8;
+export const DEFAULT_GOAL_MAX_CONCURRENT_TASKS = 2;
+export const MIN_MEETING_INTERVAL_MINS = 60;
+export const MAX_MEETING_INTERVAL_MINS = 10080;
+export const MIN_MEETING_ROUNDS = 1;
+export const MAX_MEETING_ROUNDS = 3;
+export const MIN_MEETING_MAX_TURNS = 2;
+export const MAX_MEETING_MAX_TURNS = 20;
+
+export const GOAL_CREW_ROLES: readonly GoalCrewRole[] = [
+  'lead',
+  'builder',
+  'critic',
+  'researcher',
+  'general',
+];
+
+export const GOAL_STEP_SIGNOFF_APPROVE_DECISION = 'Verify & check off';
+export const GOAL_STEP_SIGNOFF_ITERATE_DECISION = 'Request iteration';
+export const GOAL_STEP_SIGNOFF_DEFER_DECISION = 'Defer for now';
+
+export function normalizeGoalAutonomy(
+  autonomy?: Partial<GoalAutonomy> | null,
+): GoalAutonomy {
+  const agentEdits = Boolean(autonomy?.agent_edits);
+  const autoMerge = Boolean(autonomy?.auto_merge);
+  const rawLevel = autonomy?.autonomy_level;
+  const autonomy_level: GoalAutonomyLevel =
+    rawLevel === 'advise' || rawLevel === 'plan_and_build' || rawLevel === 'full_auto'
+      ? rawLevel
+      : !agentEdits
+        ? 'advise'
+        : autoMerge
+          ? 'full_auto'
+          : 'plan_and_build';
+  const rawConcurrent = autonomy?.max_concurrent_tasks;
+  const max_concurrent_tasks =
+    typeof rawConcurrent === 'number' && Number.isFinite(rawConcurrent)
+      ? Math.max(
+          MIN_GOAL_MAX_CONCURRENT_TASKS,
+          Math.min(MAX_GOAL_MAX_CONCURRENT_TASKS, Math.round(rawConcurrent)),
+        )
+      : DEFAULT_GOAL_MAX_CONCURRENT_TASKS;
+  return {
+    autonomy_level,
+    agent_edits: autonomy_level !== 'advise' || agentEdits,
+    auto_drive: Boolean(autonomy?.auto_drive),
+    auto_merge: autoMerge,
+    auto_resume_daily: Boolean(autonomy?.auto_resume_daily),
+    max_concurrent_tasks,
+    crew: Array.isArray(autonomy?.crew) ? autonomy.crew : [],
+  };
+}
+
+export function buildAutonomyPresetPatch(level: GoalAutonomyLevel): UpdateGoalAutonomyInput {
+  switch (level) {
+    case 'advise':
+      return {
+        autonomy_level: 'advise',
+        agent_edits: false,
+        auto_drive: false,
+        auto_merge: false,
+      };
+    case 'plan_and_build':
+      return {
+        autonomy_level: 'plan_and_build',
+        agent_edits: true,
+        auto_drive: true,
+        auto_merge: false,
+        auto_resume_daily: true,
+        max_concurrent_tasks: DEFAULT_GOAL_MAX_CONCURRENT_TASKS,
+      };
+    case 'full_auto':
+      return {
+        autonomy_level: 'full_auto',
+        agent_edits: true,
+        auto_drive: true,
+        auto_merge: true,
+        auto_resume_daily: true,
+        max_concurrent_tasks: DEFAULT_GOAL_MAX_CONCURRENT_TASKS,
+      };
+  }
+}
+
+export function goalAutonomyLevelLabel(level: GoalAutonomyLevel): string {
+  switch (level) {
+    case 'advise':
+      return 'Advise';
+    case 'plan_and_build':
+      return 'Plan & Build';
+    case 'full_auto':
+      return 'Full Auto';
+  }
+}
+
+export function goalAutonomyLevelTone(level: GoalAutonomyLevel): BadgeTone {
+  switch (level) {
+    case 'advise':
+      return 'neutral';
+    case 'plan_and_build':
+      return 'accent';
+    case 'full_auto':
+      return 'warning';
+  }
+}
+
+export function goalCrewRoleLabel(role: GoalCrewRole): string {
+  switch (role) {
+    case 'lead':
+      return 'Lead';
+    case 'builder':
+      return 'Builder';
+    case 'critic':
+      return 'Critic';
+    case 'researcher':
+      return 'Researcher';
+    case 'general':
+      return 'General';
+  }
+}
+
+export function nextGoalCrewRole(role: GoalCrewRole): GoalCrewRole {
+  const idx = GOAL_CREW_ROLES.indexOf(role);
+  return GOAL_CREW_ROLES[(idx + 1) % GOAL_CREW_ROLES.length] ?? 'general';
+}
+
+export function goalMeetingStatusLabel(status: GoalMeetingStatus): string {
+  switch (status) {
+    case 'discussing':
+      return 'Discussing';
+    case 'committing':
+      return 'Scribe Committing';
+    case 'completed':
+      return 'Completed';
+    case 'cancelled':
+      return 'Cancelled';
+    case 'failed':
+      return 'Failed';
+  }
+}
+
+export function goalMeetingStatusTone(status: GoalMeetingStatus): BadgeTone {
+  switch (status) {
+    case 'discussing':
+    case 'committing':
+      return 'accent';
+    case 'completed':
+      return 'success';
+    case 'cancelled':
+      return 'neutral';
+    case 'failed':
+      return 'danger';
+  }
+}
+
+export function isGoalMeetingActive(meeting: Pick<GoalMeeting, 'status'>): boolean {
+  return meeting.status === 'discussing' || meeting.status === 'committing';
+}
+
+export function formatMeetingSchedule(
+  config: Pick<GoalMeetingConfig, 'schedule_kind' | 'interval_mins'>,
+): string {
+  switch (config.schedule_kind) {
+    case 'interval': {
+      const mins = config.interval_mins ?? 360;
+      if (mins === 1440) return 'Daily';
+      if (mins % 1440 === 0) return `Every ${mins / 1440}d`;
+      if (mins % 60 === 0) return `Every ${mins / 60}h`;
+      return `Every ${mins}m`;
+    }
+    case 'on_queue_empty':
+      return 'When queue empties';
+    case 'on_merge':
+      return 'On PR merge';
+    case 'manual':
+      return 'Manual only';
+  }
+}
+
+export function defaultCrewStrategySyncConfig(
+  participants: GoalCrewMember[] = [],
+): UpsertGoalMeetingConfigInput {
+  return {
+    title: 'Crew Strategy Sync',
+    enabled: true,
+    schedule_kind: 'interval',
+    interval_mins: 360,
+    participants,
+    agenda_prompt:
+      'Review current goal progress, share ideas and critique assumptions, unblock stuck tasks, and commit the highest-leverage next wave of milestones, tasks, and experiments.',
+    discussion_rounds: 2,
+    max_turns: 8,
+    allow_actions: true,
+    post_mode: 'linked_thread_with_recap',
+  };
+}
+
+export function goalExperimentStatusLabel(status: GoalExperimentStatus): string {
+  switch (status) {
+    case 'proposed':
+      return 'Proposed';
+    case 'running':
+      return 'Running';
+    case 'kept':
+      return 'Kept';
+    case 'discarded':
+      return 'Discarded';
+    case 'inconclusive':
+      return 'Inconclusive';
+  }
+}
+
+export function goalExperimentStatusTone(status: GoalExperimentStatus): BadgeTone {
+  switch (status) {
+    case 'proposed':
+      return 'neutral';
+    case 'running':
+      return 'accent';
+    case 'kept':
+      return 'success';
+    case 'discarded':
+      return 'danger';
+    case 'inconclusive':
+      return 'warning';
+  }
+}
+
+export function formatExperimentDelta(
+  exp: Pick<GoalExperiment, 'delta' | 'baseline_value' | 'result_value'>,
+  unit?: string | null,
+): string | null {
+  const delta =
+    typeof exp.delta === 'number' && Number.isFinite(exp.delta)
+      ? exp.delta
+      : typeof exp.result_value === 'number' &&
+          Number.isFinite(exp.result_value) &&
+          typeof exp.baseline_value === 'number' &&
+          Number.isFinite(exp.baseline_value)
+        ? exp.result_value - exp.baseline_value
+        : null;
+  if (delta === null) return null;
+  const sign = delta > 0 ? '+' : '';
+  return `${sign}${formatMetricValue(delta, unit)}`;
+}
+
+export interface GoalMissionState {
+  label: string;
+  detail?: string;
+  tone: BadgeTone;
+  icon: IconName;
+}
+
+export function describeGoalMissionState({
+  goal,
+  activeWork,
+  activeMeeting,
+  pendingSubmissionsCount = 0,
+}: {
+  goal: Pick<Goal, 'status' | 'paused_reason' | 'checkin_cadence' | 'autonomy'>;
+  activeWork: Pick<GoalActiveWork, 'liveRuns' | 'activeItems' | 'readyItems' | 'blockedItems'>;
+  activeMeeting?: Pick<
+    GoalMeeting,
+    'status' | 'current_round' | 'discussion_rounds' | 'turns_taken' | 'max_turns' | 'title'
+  > | null;
+  pendingSubmissionsCount?: number;
+}): GoalMissionState {
+  const autonomy = normalizeGoalAutonomy(goal.autonomy);
+
+  if (activeMeeting && isGoalMeetingActive(activeMeeting)) {
+    if (activeMeeting.status === 'committing') {
+      return {
+        label: 'Meeting committing · Scribe finalizing',
+        detail: `${activeMeeting.title} · ${activeMeeting.turns_taken}/${activeMeeting.max_turns} turns`,
+        tone: 'accent',
+        icon: 'sparkles',
+      };
+    }
+    return {
+      label: `Meeting in progress · Round ${Math.max(1, activeMeeting.current_round)}/${Math.max(1, activeMeeting.discussion_rounds)}`,
+      detail: `${activeMeeting.title} · ${activeMeeting.turns_taken}/${activeMeeting.max_turns} turns`,
+      tone: 'accent',
+      icon: 'message',
+    };
+  }
+
+  if (
+    goal.status === 'paused' &&
+    goal.paused_reason === 'budget_exhausted' &&
+    autonomy.auto_resume_daily
+  ) {
+    return {
+      label: 'Budget sleeping · resumes UTC 00:00',
+      tone: 'warning',
+      icon: 'clock',
+    };
+  }
+
+  if (goal.status === 'paused' && goal.paused_reason === 'target_met') {
+    return {
+      label: 'Target reached · awaiting sign-off',
+      tone: 'success',
+      icon: 'check-circle',
+    };
+  }
+
+  if (pendingSubmissionsCount > 0) {
+    return {
+      label: `${pendingSubmissionsCount} step${pendingSubmissionsCount === 1 ? '' : 's'} awaiting your sign-off`,
+      tone: 'warning',
+      icon: 'alert',
+    };
+  }
+
+  if (goal.status === 'active' && autonomy.auto_drive) {
+    const activeCount = Math.max(activeWork.liveRuns.length, activeWork.activeItems.length);
+    if (activeCount > 0) {
+      return {
+        label: `Auto-driving · ${activeCount} active task${activeCount === 1 ? '' : 's'}`,
+        tone: 'success',
+        icon: 'now',
+      };
+    }
+    if (activeWork.readyItems.length > 0) {
+      return {
+        label: `Auto-driving · ${activeWork.readyItems.length} ready`,
+        tone: 'accent',
+        icon: 'play',
+      };
+    }
+    return {
+      label: 'Auto-driving · ready for next wave',
+      tone: 'accent',
+      icon: 'sparkles',
+    };
+  }
+
+  if (activeWork.liveRuns.length > 0) {
+    return {
+      label: `${activeWork.liveRuns.length} agent${activeWork.liveRuns.length === 1 ? '' : 's'} working`,
+      tone: 'accent',
+      icon: 'now',
+    };
+  }
+
+  switch (goal.status) {
+    case 'draft':
+      return { label: 'Draft · ready to activate', tone: 'neutral', icon: 'edit' };
+    case 'met':
+      return { label: 'Goal met', tone: 'success', icon: 'check-circle' };
+    case 'stalled':
+      return { label: 'Stalled · needs direction', tone: 'danger', icon: 'alert' };
+    case 'paused':
+      return {
+        label:
+          goal.paused_reason === 'budget_exhausted'
+            ? 'Paused · daily budget reached'
+            : goal.paused_reason === 'flat_streak'
+              ? 'Paused · flat check-in streak'
+              : 'Paused',
+        tone: 'warning',
+        icon: 'pause',
+      };
+    case 'archived':
+      return { label: 'Archived', tone: 'neutral', icon: 'archive' };
+    case 'active':
+      return {
+        label: `Active · ${goalCadenceLabel(goal.checkin_cadence)}`,
+        tone: 'success',
+        icon: 'now',
+      };
+  }
+}
 
 export function parseGoalDailyTurnBudget(raw: string): number | null {
   const trimmed = raw.trim();
@@ -310,6 +696,7 @@ export function resolveGoalActiveWork(
   goal: Pick<Goal, 'project_slug' | 'thread_id' | 'links'>,
   projectItems: readonly WorkItem[],
   activeRuns: readonly DispatchRun[],
+  meetingThreadIds: readonly string[] = [],
 ): GoalActiveWork {
   const slugLower = goal.project_slug.trim().toLowerCase();
   const scopeKeys = new Set<string>();
@@ -318,6 +705,9 @@ export function resolveGoalActiveWork(
 
   if (goal.thread_id?.trim()) {
     scopeKeys.add(`thread:${goal.thread_id.trim()}`);
+  }
+  for (const tid of meetingThreadIds) {
+    if (tid?.trim()) scopeKeys.add(`thread:${tid.trim()}`);
   }
   for (const link of goal.links ?? []) {
     const targetId = link.target_id.trim();
@@ -383,6 +773,77 @@ export function resolveGoalActiveWork(
   };
 }
 
+export interface GoalWorkSummary extends GoalActiveWork {
+  allItems: WorkItem[];
+  mergedItems: WorkItem[];
+  directItemIds: Set<string>;
+  milestoneItemIds: Set<string>;
+  linkedMilestones: Milestone[];
+  checklistStepByTarget: Map<string, string>;
+}
+
+/**
+ * Full work breakdown for a Goal's Work tab, combining directly linked items, subtasks,
+ * and every item belonging to a linked milestone.
+ */
+export function computeGoalWorkSummary(
+  goal: Pick<Goal, 'project_slug' | 'thread_id' | 'links'>,
+  projectItems: readonly WorkItem[],
+  projectMilestones: readonly Milestone[],
+  activeRuns: readonly DispatchRun[],
+  meetings: readonly Pick<GoalMeeting, 'transcript_thread_id'>[] = [],
+): GoalWorkSummary {
+  const meetingThreadIds = meetings
+    .map((m) => m.transcript_thread_id ?? '')
+    .filter((id): id is string => Boolean(id));
+  const base = resolveGoalActiveWork(goal, projectItems, activeRuns, meetingThreadIds);
+
+  const slugLower = goal.project_slug.trim().toLowerCase();
+  const directItemIds = new Set<string>();
+  const linkedMilestoneIds = new Set<string>();
+  const checklistStepByTarget = new Map<string, string>();
+
+  for (const link of goal.links ?? []) {
+    const targetId = link.target_id.trim();
+    if (!targetId) continue;
+    if (link.checklist_item_id?.trim()) {
+      checklistStepByTarget.set(`${link.target_kind}:${targetId}`, link.checklist_item_id.trim());
+    }
+    if (link.target_kind === 'item') directItemIds.add(targetId);
+    else if (link.target_kind === 'milestone') linkedMilestoneIds.add(targetId);
+  }
+
+  const linkedMilestones = projectMilestones.filter(
+    (m) =>
+      m.project_slug.trim().toLowerCase() === slugLower && linkedMilestoneIds.has(m.id),
+  );
+
+  const allItems: WorkItem[] = [];
+  const milestoneItemIds = new Set<string>();
+  for (const item of projectItems) {
+    if (item.archived_at) continue;
+    if (item.project_slug.trim().toLowerCase() !== slugLower) continue;
+    const isDirect =
+      directItemIds.has(item.id) || Boolean(item.parent_id && directItemIds.has(item.parent_id));
+    const isViaMilestone = Boolean(item.milestone_id && linkedMilestoneIds.has(item.milestone_id));
+    if (!isDirect && !isViaMilestone) continue;
+    allItems.push(item);
+    if (isViaMilestone) milestoneItemIds.add(item.id);
+  }
+
+  const mergedItems = allItems.filter((i) => i.status === 'merged' || i.status === 'closed');
+
+  return {
+    ...base,
+    allItems,
+    mergedItems,
+    directItemIds,
+    milestoneItemIds,
+    linkedMilestones,
+    checklistStepByTarget,
+  };
+}
+
 /** Concise one-line summary of linked work currently in flight or queued for a goal. */
 export function formatGoalActiveWorkSummary(work: GoalActiveWork): string | null {
   const parts: string[] = [];
@@ -402,6 +863,7 @@ export function resolveGoalRunTargetLabel(
   run: Pick<DispatchRun, 'scope_key'>,
   goal: Pick<Goal, 'thread_id'>,
   projectItems: readonly WorkItem[],
+  meetings: readonly Pick<GoalMeeting, 'title' | 'transcript_thread_id'>[] = [],
 ): string {
   const scope = run.scope_key.trim();
   if (scope.startsWith('item:')) {
@@ -421,6 +883,8 @@ export function resolveGoalRunTargetLabel(
   if (scope.startsWith('thread:')) {
     const tid = scope.slice('thread:'.length);
     if (goal.thread_id && tid === goal.thread_id) return 'Goal thread';
+    const meeting = meetings.find((m) => m.transcript_thread_id === tid);
+    if (meeting) return `Meeting · ${meeting.title}`;
     return 'Linked thread';
   }
   return scope;

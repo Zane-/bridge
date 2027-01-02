@@ -2,6 +2,11 @@ import { requireOptionalNativeModule } from 'expo-modules-core';
 import { Platform } from 'react-native';
 
 import { formatDictationError } from '@/lib/dictation';
+import {
+  disambiguateTranscript,
+  type DictationContextHints,
+  type DictationSegmentAlternative,
+} from '@/lib/dictation-context';
 
 export interface DictationCallbacks {
   onListening: () => void;
@@ -16,9 +21,21 @@ export interface DictationSession {
   cancel: () => void;
 }
 
+export interface DictationStartOptions {
+  locale?: string;
+  context?: DictationContextHints | null;
+  draftPrefix?: string;
+}
+
+interface BridgeLiveDictationStartOptions {
+  locale?: string;
+  contextualStrings?: string[];
+  customPhrases?: string[];
+}
+
 interface BridgeLiveDictationNativeModule {
   isAvailable?: () => boolean;
-  start: (locale?: string) => Promise<void>;
+  start: (options?: BridgeLiveDictationStartOptions) => Promise<void>;
   stop: () => Promise<void>;
   cancel: () => Promise<void>;
   addListener: (
@@ -31,6 +48,51 @@ const nativeModule =
   Platform.OS === 'ios'
     ? requireOptionalNativeModule<BridgeLiveDictationNativeModule>('BridgeLiveDictation')
     : null;
+
+function parseSegments(raw: unknown): DictationSegmentAlternative[] {
+  if (!Array.isArray(raw) || raw.length === 0) return [];
+  const out: DictationSegmentAlternative[] = [];
+  for (const entry of raw) {
+    if (!entry || typeof entry !== 'object') continue;
+    const record = entry as Record<string, unknown>;
+    const substring = typeof record.substring === 'string' ? record.substring : '';
+    const rawAlternatives = Array.isArray(record.alternatives) ? record.alternatives : [];
+    const alternatives: string[] = [];
+    for (const alt of rawAlternatives) {
+      if (typeof alt === 'string' && alt.length > 0) {
+        alternatives.push(alt);
+      }
+    }
+    if (!substring && alternatives.length === 0) continue;
+    const confidence =
+      typeof record.confidence === 'number' && Number.isFinite(record.confidence)
+        ? record.confidence
+        : undefined;
+    out.push(
+      confidence !== undefined
+        ? { substring, alternatives, confidence }
+        : { substring, alternatives },
+    );
+  }
+  return out;
+}
+
+function buildNativeStartOptions(
+  options?: DictationStartOptions,
+): BridgeLiveDictationStartOptions | undefined {
+  if (!options) return undefined;
+  const payload: BridgeLiveDictationStartOptions = {};
+  if (typeof options.locale === 'string' && options.locale.trim().length > 0) {
+    payload.locale = options.locale.trim();
+  }
+  if (options.context?.contextualStrings && options.context.contextualStrings.length > 0) {
+    payload.contextualStrings = options.context.contextualStrings;
+  }
+  if (options.context?.customPhrases && options.context.customPhrases.length > 0) {
+    payload.customPhrases = options.context.customPhrases;
+  }
+  return Object.keys(payload).length > 0 ? payload : undefined;
+}
 
 export function isDictationSupported(): boolean {
   if (!nativeModule) return false;
@@ -45,7 +107,10 @@ export function isDictationSupported(): boolean {
  * Starts native iOS live speech dictation (`SFSpeechRecognizer` + `AVAudioEngine` live RMS meter)
  * when running in the compiled native iOS build. Gracefully reports `unsupported` otherwise.
  */
-export function startLiveDictation(callbacks: DictationCallbacks): DictationSession {
+export function startLiveDictation(
+  callbacks: DictationCallbacks,
+  options?: DictationStartOptions,
+): DictationSession {
   if (!nativeModule) {
     callbacks.onError('unsupported', formatDictationError('unsupported'));
     return { stop: () => {}, cancel: () => {} };
@@ -54,6 +119,19 @@ export function startLiveDictation(callbacks: DictationCallbacks): DictationSess
   let closed = false;
   let stopSafetyTimer: ReturnType<typeof setTimeout> | null = null;
   const subs: { remove: () => void }[] = [];
+
+  const applyDisambiguation = (
+    text: string,
+    segments: readonly DictationSegmentAlternative[],
+  ): string => {
+    if (!text) return '';
+    if (!options?.context && segments.length === 0) return text;
+    return disambiguateTranscript(text, {
+      context: options?.context,
+      segments,
+      draftPrefix: options?.draftPrefix,
+    });
+  };
 
   const teardown = () => {
     if (stopSafetyTimer) {
@@ -76,8 +154,11 @@ export function startLiveDictation(callbacks: DictationCallbacks): DictationSess
     }),
     nativeModule.addListener('onTranscript', (ev) => {
       if (closed) return;
-      const finalized = typeof ev.finalized === 'string' ? ev.finalized : '';
-      const interim = typeof ev.interim === 'string' ? ev.interim : '';
+      const segments = parseSegments(ev.segments);
+      const rawFinalized = typeof ev.finalized === 'string' ? ev.finalized : '';
+      const rawInterim = typeof ev.interim === 'string' ? ev.interim : '';
+      const finalized = applyDisambiguation(rawFinalized, segments);
+      const interim = applyDisambiguation(rawInterim, segments);
       callbacks.onTranscript(finalized, interim);
     }),
     nativeModule.addListener('onLevel', (ev) => {
@@ -89,7 +170,9 @@ export function startLiveDictation(callbacks: DictationCallbacks): DictationSess
       if (closed) return;
       closed = true;
       teardown();
-      const finalized = typeof ev.finalized === 'string' ? ev.finalized : '';
+      const segments = parseSegments(ev.segments);
+      const rawFinalized = typeof ev.finalized === 'string' ? ev.finalized : '';
+      const finalized = applyDisambiguation(rawFinalized, segments);
       callbacks.onEnd(finalized);
     }),
     nativeModule.addListener('onError', (ev) => {
@@ -101,7 +184,7 @@ export function startLiveDictation(callbacks: DictationCallbacks): DictationSess
     }),
   );
 
-  void nativeModule.start().catch((err: unknown) => {
+  void nativeModule.start(buildNativeStartOptions(options)).catch((err: unknown) => {
     if (closed) return;
     closed = true;
     teardown();

@@ -2104,14 +2104,53 @@ async fn goal_step_submissions_deduplicate_and_reconcile_approve_and_iterate() {
 
     let mut saw_approval = false;
     let mut saw_goal = false;
+    let mut step_submitted_events = 0usize;
     while let Ok(evt) = rx.try_recv() {
         match evt {
             HubEvent::ApprovalUpdated(_) => saw_approval = true,
             HubEvent::GoalUpdated { goal_id, .. } if goal_id == goal.id => saw_goal = true,
+            HubEvent::GoalEvent {
+                project_slug,
+                goal_id,
+                event_kind,
+                payload,
+            } if project_slug == "bridge"
+                && goal_id == goal.id
+                && event_kind == "step_submitted" =>
+            {
+                assert!(payload["submission_id"].is_string());
+                assert!(payload["checklist_item_id"].is_string());
+                assert!(payload["submitted_by"].is_string());
+                assert!(payload["approval_id"].is_string());
+                step_submitted_events += 1;
+            }
             _ => {}
         }
     }
     assert!(saw_approval && saw_goal);
+    // Step-a initial + step-a resubmission after iterate + step-b (deduped retry must NOT emit!).
+    assert_eq!(step_submitted_events, 3);
+
+    // BridgeStore::emit_event broadcasts directly to live subscribers.
+    store.emit_event(HubEvent::GoalEvent {
+        project_slug: "bridge".to_string(),
+        goal_id: goal.id.clone(),
+        event_kind: "pr_merged".to_string(),
+        payload: serde_json::json!({ "pr_number": 99 }),
+    });
+    let emitted = rx.try_recv().expect("emit_event should deliver HubEvent");
+    assert!(matches!(
+        emitted,
+        HubEvent::GoalEvent {
+            ref project_slug,
+            ref goal_id,
+            ref event_kind,
+            ref payload,
+        } if project_slug == "bridge"
+            && goal_id == &goal.id
+            && event_kind == "pr_merged"
+            && payload["pr_number"] == 99
+    ));
 }
 
 #[tokio::test]

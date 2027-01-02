@@ -4846,6 +4846,9 @@ pub trait BridgeStore: Send + Sync {
 
     /// Subscribes to live [`HubEvent`] notifications for SSE streams and `bridge_wait`.
     fn subscribe(&self) -> broadcast::Receiver<HubEvent>;
+
+    /// Broadcasts a live [`HubEvent`] to subscribers without mutating storage.
+    fn emit_event(&self, _event: HubEvent) {}
 }
 
 fn calls_unsupported() -> crate::BridgeError {

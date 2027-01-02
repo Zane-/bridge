@@ -6,6 +6,8 @@ export type IconName =
   | 'chat'
   | 'reviews'
   | 'board'
+  | 'flows'
+  | 'play'
   | 'hub'
   | 'check'
   | 'check-circle'
@@ -80,6 +82,8 @@ const SF_MAP: Record<IconName, { default: SFSymbol; filled?: SFSymbol }> = {
   chat: { default: 'bubble.left.and.bubble.right', filled: 'bubble.left.and.bubble.right.fill' },
   reviews: { default: 'checkmark.shield', filled: 'checkmark.shield.fill' },
   board: { default: 'rectangle.split.3x1', filled: 'rectangle.split.3x1.fill' },
+  flows: { default: 'arrow.triangle.branch', filled: 'arrow.triangle.branch' },
+  play: { default: 'play', filled: 'play.fill' },
   hub: { default: 'person.2.circle', filled: 'person.2.circle.fill' },
   check: { default: 'checkmark' },
   'check-circle': { default: 'checkmark.circle.fill' },

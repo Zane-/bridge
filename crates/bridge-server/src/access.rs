@@ -314,6 +314,40 @@ pub const ROUTE_ACCESS: &[(Method, &str, MemberAccess)] = &[
     (Method::POST, "/api/autopilots/{id}/run", OwnerOnly),
     (Method::GET, "/api/autopilots/{id}/runs", Project(Autopilot, Viewer)),
 
+    // Bridge Flows. Listing flows, blocks, drafts, and runs and reading a project-scoped flow are
+    // open to project viewers (handlers filter to the caller's visible projects); single-draft and
+    // single-run inspection (which can carry full hub execution transcripts or agent drafting
+    // state), creating, editing, running, replaying, approving, debugging, and webhooks stay
+    // owner-only.
+    (Method::GET, "/api/flows", MemberProjects(Viewer)),
+    (Method::POST, "/api/flows", OwnerOnly),
+    (Method::GET, "/api/flows/blocks", MemberProjects(Viewer)),
+    (Method::POST, "/api/flows/blocks", OwnerOnly),
+    (Method::POST, "/api/flows/blocks/test", OwnerOnly),
+    (Method::DELETE, "/api/flows/blocks/{id}", OwnerOnly),
+    (Method::GET, "/api/flows/drafts", MemberProjects(Viewer)),
+    (Method::POST, "/api/flows/drafts", OwnerOnly),
+    (Method::GET, "/api/flows/drafts/{draft_id}", OwnerOnly),
+    (Method::POST, "/api/flows/drafts/{draft_id}/patch", OwnerOnly),
+    (Method::POST, "/api/flows/drafts/{draft_id}/dry-run", OwnerOnly),
+    (Method::GET, "/api/flows/drafts/{draft_id}/last-event", OwnerOnly),
+    (Method::POST, "/api/flows/drafts/{draft_id}/publish", OwnerOnly),
+    (Method::POST, "/api/flows/drafts/{draft_id}/discard", OwnerOnly),
+    (Method::GET, "/api/flows/runs", MemberProjects(Viewer)),
+    (Method::GET, "/api/flows/runs/{run_id}", OwnerOnly),
+    (Method::POST, "/api/flows/runs/{run_id}/replay", OwnerOnly),
+    (Method::POST, "/api/flows/runs/{run_id}/approve", OwnerOnly),
+    (Method::POST, "/api/flows/runs/{run_id}/cancel", OwnerOnly),
+    (Method::POST, "/api/flows/runs/{run_id}/debug", OwnerOnly),
+    (Method::POST, "/api/flows/webhooks/{project}/{hook_id}", OwnerOnly),
+    (Method::GET, "/api/flows/{id}", Project(Named, Viewer)),
+    (Method::PUT, "/api/flows/{id}", OwnerOnly),
+    (Method::DELETE, "/api/flows/{id}", OwnerOnly),
+    (Method::POST, "/api/flows/{id}/toggle", OwnerOnly),
+    (Method::POST, "/api/flows/{id}/clone", OwnerOnly),
+    (Method::POST, "/api/flows/{id}/run", OwnerOnly),
+    (Method::GET, "/api/flows/{id}/last-event", Project(Named, Viewer)),
+
     // Agent runs. Transcripts can quote files from the owner's machine; steering is delegation.
     // Run memory recall traces for non-subagent runs are readable by project viewers (subagent
     // runs are filtered out by `ProjectFrom::Run` and the handler).

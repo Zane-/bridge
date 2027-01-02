@@ -7,6 +7,8 @@ mod checks;
 mod config_authority;
 mod dispatched_run;
 mod findings;
+mod flows;
+mod flows_schemas;
 mod forum;
 mod git_ops;
 mod goals;
@@ -44,6 +46,7 @@ use crate::protocol::{ERR_INVALID_PARAMS, ToolCallResult};
 use crate::state::{McpCaller, McpState};
 
 pub use checks::read_item_checks;
+pub use flows::normalize_flow_patch_ops;
 pub use goals::{authorize_goal_create, authorize_goal_evidence, authorize_goal_update};
 pub use merge::execute_auto_merge_for_pr;
 pub use messaging::WAIT_PRESENCE_HEARTBEAT_INTERVAL;
@@ -54,8 +57,8 @@ pub use work::{
     authorize_project_codepaths, authorize_project_default_branch, authorize_project_repo,
 };
 
-/// All supported MCP tool names in deterministic order (79 tools).
-pub const TOOL_NAMES: [&str; 79] = [
+/// All supported MCP tool names in deterministic order (95 tools).
+pub const TOOL_NAMES: [&str; 95] = [
     "bridge_register",
     "bridge_agent_avatar_set",
     "bridge_who",
@@ -135,6 +138,22 @@ pub const TOOL_NAMES: [&str; 79] = [
     "bridge_autopilot_create",
     "bridge_autopilot_update",
     "bridge_autopilot_delete",
+    "bridge_flow_list",
+    "bridge_flow_get",
+    "bridge_flow_upsert",
+    "bridge_flow_run",
+    "bridge_flow_run_inspect",
+    "bridge_flow_run_replay",
+    "bridge_flow_run_debug",
+    "bridge_flow_block_list",
+    "bridge_flow_block_upsert",
+    "bridge_flow_block_test",
+    "bridge_flow_draft_create",
+    "bridge_flow_draft_get",
+    "bridge_flow_draft_patch",
+    "bridge_flow_draft_dry_run",
+    "bridge_flow_draft_publish",
+    "bridge_flow_draft_discard",
 ];
 
 pub use bridge_core::{CALL_ACTION_TOOLS, CALL_SESSION_TOOLS};
@@ -199,6 +218,16 @@ pub fn is_mutating_tool(tool_name: &str) -> bool {
             | "bridge_autopilot_create"
             | "bridge_autopilot_update"
             | "bridge_autopilot_delete"
+            | "bridge_flow_upsert"
+            | "bridge_flow_run"
+            | "bridge_flow_run_replay"
+            | "bridge_flow_run_debug"
+            | "bridge_flow_block_upsert"
+            | "bridge_flow_draft_create"
+            | "bridge_flow_draft_patch"
+            | "bridge_flow_draft_dry_run"
+            | "bridge_flow_draft_publish"
+            | "bridge_flow_draft_discard"
     )
 }
 
@@ -269,6 +298,16 @@ pub fn is_dispatched_session_tool_for_profile(tool_name: &str, profile: Permissi
                 | "bridge_autopilot_create"
                 | "bridge_autopilot_update"
                 | "bridge_autopilot_delete"
+                | "bridge_flow_upsert"
+                | "bridge_flow_run"
+                | "bridge_flow_run_replay"
+                | "bridge_flow_run_debug"
+                | "bridge_flow_block_upsert"
+                | "bridge_flow_draft_create"
+                | "bridge_flow_draft_patch"
+                | "bridge_flow_draft_dry_run"
+                | "bridge_flow_draft_publish"
+                | "bridge_flow_draft_discard"
         ),
     }
 }
@@ -449,7 +488,38 @@ pub(crate) async fn dispatch_tool(
     })
 }
 
-/// Runs the skill and autopilot tools, handing `raw_args` back for every other tool.
+/// Dispatches a Bridge MCP tool directly from the Hub Flow execution engine (`mcp://bridge/<tool>`).
+///
+/// # Errors
+/// Returns [`BridgeError`] when the tool name is unknown, forbidden, or fails execution.
+pub async fn dispatch_tool_for_flow(
+    state: &McpState,
+    caller: &McpCaller,
+    name: &str,
+    arguments: Value,
+) -> bridge_core::BridgeResult<Value> {
+    let result = dispatch_tool(state, caller, name, Some(arguments))
+        .await
+        .map_err(|(_, msg)| BridgeError::InvalidInput(msg))?;
+    let text = result
+        .content
+        .first()
+        .and_then(|c| c.text.as_deref())
+        .unwrap_or("{}");
+    let parsed: Value =
+        serde_json::from_str(text).unwrap_or_else(|_| Value::String(text.to_string()));
+    if result.is_error {
+        let msg = parsed
+            .get("message")
+            .or_else(|| parsed.get("error"))
+            .and_then(Value::as_str)
+            .unwrap_or(text);
+        return Err(BridgeError::InvalidInput(msg.to_string()));
+    }
+    Ok(parsed)
+}
+
+/// Runs the skill, autopilot, and flow tools, handing `raw_args` back for every other tool.
 async fn invoke_config_tool(
     state: &McpState,
     caller: &McpCaller,
@@ -470,6 +540,32 @@ async fn invoke_config_tool(
         }
         "bridge_autopilot_delete" => {
             autopilots::handle_autopilot_delete(state, caller, raw_args).await
+        }
+        "bridge_flow_list" => flows::handle_flow_list(state, caller, raw_args).await,
+        "bridge_flow_get" => flows::handle_flow_get(state, caller, raw_args).await,
+        "bridge_flow_upsert" => flows::handle_flow_upsert(state, caller, raw_args).await,
+        "bridge_flow_run" => flows::handle_flow_run(state, caller, raw_args).await,
+        "bridge_flow_run_inspect" => flows::handle_flow_run_inspect(state, caller, raw_args).await,
+        "bridge_flow_run_replay" => flows::handle_flow_run_replay(state, caller, raw_args).await,
+        "bridge_flow_run_debug" => flows::handle_flow_run_debug(state, caller, raw_args).await,
+        "bridge_flow_block_list" => flows::handle_flow_block_list(state, caller, raw_args).await,
+        "bridge_flow_block_upsert" => {
+            flows::handle_flow_block_upsert(state, caller, raw_args).await
+        }
+        "bridge_flow_block_test" => flows::handle_flow_block_test(state, caller, raw_args).await,
+        "bridge_flow_draft_create" => {
+            flows::handle_flow_draft_create(state, caller, raw_args).await
+        }
+        "bridge_flow_draft_get" => flows::handle_flow_draft_get(state, caller, raw_args).await,
+        "bridge_flow_draft_patch" => flows::handle_flow_draft_patch(state, caller, raw_args).await,
+        "bridge_flow_draft_dry_run" => {
+            flows::handle_flow_draft_dry_run(state, caller, raw_args).await
+        }
+        "bridge_flow_draft_publish" => {
+            flows::handle_flow_draft_publish(state, caller, raw_args).await
+        }
+        "bridge_flow_draft_discard" => {
+            flows::handle_flow_draft_discard(state, caller, raw_args).await
         }
         _ => return Err(raw_args),
     })

@@ -246,9 +246,15 @@ pub const DEFAULT_THREAD_CATEGORY: &str = "general";
 pub const THREAD_CATEGORY_MILESTONES: &str = "milestones";
 /// Dedicated forum thread category for goal tracking & check-in threads.
 pub const THREAD_CATEGORY_GOALS: &str = "goals";
+/// Dedicated forum thread category for conversational Flow drafting and failed-run debugging threads.
+pub const THREAD_CATEGORY_FLOWS: &str = "flows";
 /// Tag applied to ephemeral collaborative goal-drafting sessions shown as Draft cards in Goals
 /// and hidden from the Threads tab and chat search.
 pub const THREAD_TAG_GOAL_DRAFT: &str = "goal-draft";
+/// Tag applied to collaborative Flow drafting threads linked to a [`crate::FlowDraft`].
+pub const THREAD_TAG_FLOW_DRAFT: &str = "flow-draft";
+/// Tag applied to failed-run diagnostic threads created by "Debug with Agent".
+pub const THREAD_TAG_FLOW_DEBUG: &str = "flow-debug";
 
 /// `action_kind` values accepted as a PR merge approval (normalized lowercase, `-` → `_`).
 pub const MERGE_APPROVAL_ACTION_KINDS: [&str; 3] = ["merge_pr", "pr_merge", "merge"];
@@ -1305,6 +1311,51 @@ pub enum HubEvent {
         /// Deleted memory ID.
         memory_id: String,
     },
+    /// A Flow was created, updated, cloned, or toggled.
+    FlowUpdated(crate::flow::FlowRecord),
+    /// A Flow was deleted.
+    FlowDeleted {
+        /// Owning project slug.
+        project_slug: String,
+        /// Deleted Flow ID.
+        flow_id: String,
+    },
+    /// A conversational Flow Draft was created, patched, published, or discarded.
+    FlowDraftUpdated(crate::flow::FlowDraft),
+    /// A Flow execution run was created, progressed, paused, or finished.
+    FlowRunUpdated(crate::flow::FlowRun),
+    /// A step execution event was appended to a Flow run.
+    FlowStepEventRecorded {
+        /// Owning project slug.
+        project_slug: String,
+        /// Flow ID being executed.
+        flow_id: String,
+        /// Recorded step event.
+        event: crate::flow::FlowStepEvent,
+    },
+    /// A custom YAML+Markdown Trigger or Action block was created, updated, or deleted.
+    FlowBlockUpdated {
+        /// Owning project slug.
+        project_slug: String,
+        /// Affected block ID.
+        block_id: String,
+        /// Trigger or Action.
+        kind: crate::flow::BlockKind,
+    },
+    /// A live streaming trace entry was appended to an in-flight Flow step (`tool_call`,
+    /// `schema_validation`, `schema_retry`, etc.).
+    FlowStepTraceAppended {
+        /// Owning project slug.
+        project_slug: String,
+        /// Owning Flow ID.
+        flow_id: String,
+        /// Active Flow run ID.
+        run_id: String,
+        /// Step ID emitting the trace entry.
+        step_id: String,
+        /// Secret-redacted trace entry payload (`FlowStepTraceEntry` JSON).
+        entry: serde_json::Value,
+    },
 }
 
 impl HubEvent {
@@ -1344,6 +1395,13 @@ impl HubEvent {
             Self::PrChecksChanged { .. } => "pr_checks_changed",
             Self::MemoryUpdated { .. } => "memory_updated",
             Self::MemoryDeleted { .. } => "memory_deleted",
+            Self::FlowUpdated(_) => "flow_updated",
+            Self::FlowDeleted { .. } => "flow_deleted",
+            Self::FlowDraftUpdated(_) => "flow_draft_updated",
+            Self::FlowRunUpdated(_) => "flow_run_updated",
+            Self::FlowStepEventRecorded { .. } => "flow_step_event",
+            Self::FlowBlockUpdated { .. } => "flow_block_updated",
+            Self::FlowStepTraceAppended { .. } => "flow_step_trace_appended",
         }
     }
 
@@ -1366,7 +1424,14 @@ impl HubEvent {
             | Self::GoalEvidenceRecorded { project_slug, .. }
             | Self::PrChecksChanged { project_slug, .. }
             | Self::MemoryUpdated { project_slug, .. }
-            | Self::MemoryDeleted { project_slug, .. } => Some(project_slug.as_str()),
+            | Self::MemoryDeleted { project_slug, .. }
+            | Self::FlowDeleted { project_slug, .. }
+            | Self::FlowStepEventRecorded { project_slug, .. }
+            | Self::FlowBlockUpdated { project_slug, .. }
+            | Self::FlowStepTraceAppended { project_slug, .. } => Some(project_slug.as_str()),
+            Self::FlowUpdated(flow) => Some(flow.project_slug.as_str()),
+            Self::FlowDraftUpdated(draft) => Some(draft.project_slug.as_str()),
+            Self::FlowRunUpdated(run) => Some(run.project_slug.as_str()),
             Self::SessionUpdated(route) => Some(route.project_slug.as_str()),
             Self::ApprovalUpdated(approval) => Some(approval.project_slug.as_str()),
             Self::RunUpdated(run) => Some(run.project_slug.as_str()),

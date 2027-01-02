@@ -1,0 +1,38 @@
+schema: bridge-flow/v1
+id: cleanup-worktrees
+version: "1.0.0"
+name: Auto-Clean Stale Worktrees
+description: Deterministically removes clean, idle merged/squash-merged/closed ephemeral worktrees and detached review/sync checkouts, then prunes git metadata.
+enabled: true
+source: builtin
+builtin_id: cleanup-worktrees
+category: bridge
+tags:
+  - autopilot
+  - maintenance
+  - onboarding
+  - worktrees
+  - hygiene
+concurrency:
+  key: "cleanup-worktrees:{{flow.project_slug}}"
+  policy: skip_if_running
+  max_active: 1
+limits:
+  max_steps_executed: 10
+  max_duration_secs: 300
+  max_subflow_depth: 3
+  cooldown_secs: 1800
+trigger:
+  use: schedule.cron
+  with:
+    cron: "0 */2 * * *"
+    timezone: UTC
+    skip_if_running: true
+    respect_dispatch_pause: true
+steps:
+  - id: prune_worktrees
+    name: Prune Idle Merged & Review Worktrees
+    use: bridge.cleanup_worktrees
+    with:
+      project_slug: "{{flow.project_slug}}"
+      min_idle_mins: 60

@@ -1,0 +1,39 @@
+schema: bridge-flow/v1
+id: python-cleanup-caches
+version: "1.0.0"
+name: Python Test & Lint Cache Cleanup
+description: Removes stale .pytest_cache, .mypy_cache, .ruff_cache, and __pycache__ directories across idle worktrees.
+enabled: true
+source: builtin
+builtin_id: python-cleanup-caches
+category: bridge
+toolchain: python
+tags:
+  - autopilot
+  - maintenance
+  - onboarding
+  - caches
+  - python
+concurrency:
+  key: "python-cleanup-caches:{{flow.project_slug}}"
+  policy: skip_if_running
+  max_active: 1
+limits:
+  max_steps_executed: 10
+  max_duration_secs: 600
+  max_subflow_depth: 3
+  cooldown_secs: 3600
+trigger:
+  use: schedule.cron
+  with:
+    cron: "0 */12 * * *"
+    timezone: UTC
+    skip_if_running: true
+    respect_dispatch_pause: true
+steps:
+  - id: sweep_caches
+    name: "Sweep Idle Python Test & Lint Cache Cleanup"
+    use: bridge.cleanup_caches
+    with:
+      project_slug: "{{flow.project_slug}}"
+      toolchain: python

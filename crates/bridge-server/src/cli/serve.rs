@@ -375,6 +375,7 @@ pub(super) async fn run_serve(args: ServeArgs) -> Result<()> {
             .with_shutdown(shutdown_rx.clone()),
     ));
     let state_for_autopilots = state.clone();
+    let state_for_flows = state.clone();
     let state_for_goal_checkins = state.clone();
     let state_for_work_queue = state.clone();
     let state_for_task_sync = state.clone();
@@ -451,6 +452,13 @@ pub(super) async fn run_serve(args: ServeArgs) -> Result<()> {
         let ap_rx = shutdown_rx.clone();
         bridge_handles.push(tokio::spawn(async move {
             crate::autopilots::run_autopilot_worker(state_for_autopilots, ap_rx).await;
+        }));
+    }
+
+    {
+        let flows_rx = shutdown_rx.clone();
+        bridge_handles.push(tokio::spawn(async move {
+            crate::flows::run_flow_trigger_worker(state_for_flows, flows_rx).await;
         }));
     }
 

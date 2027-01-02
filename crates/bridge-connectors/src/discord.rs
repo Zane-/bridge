@@ -317,7 +317,14 @@ impl DiscordBridge {
             | HubEvent::SubagentUpdated(_)
             | HubEvent::PrChecksChanged { .. }
             | HubEvent::MemoryUpdated { .. }
-            | HubEvent::MemoryDeleted { .. } => Ok(None),
+            | HubEvent::MemoryDeleted { .. }
+            | HubEvent::FlowUpdated(_)
+            | HubEvent::FlowDeleted { .. }
+            | HubEvent::FlowDraftUpdated(_)
+            | HubEvent::FlowRunUpdated(_)
+            | HubEvent::FlowStepEventRecorded { .. }
+            | HubEvent::FlowBlockUpdated { .. }
+            | HubEvent::FlowStepTraceAppended { .. } => Ok(None),
         }
     }
 

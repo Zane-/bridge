@@ -493,7 +493,8 @@ impl MemberScope {
             HubEvent::SessionUpdated(_)
             | HubEvent::DispatchControlUpdated(_)
             | HubEvent::BuildLeasesUpdated(_)
-            | HubEvent::SubagentUpdated(_) => return Ok(false),
+            | HubEvent::SubagentUpdated(_)
+            | HubEvent::FlowStepTraceAppended { .. } => return Ok(false),
             // Internal subagent channels, typing, and child runs are strictly owner-only.
             HubEvent::MessagePosted(msg) | HubEvent::MessageUpdated(msg)
                 if is_subagent_channel(&msg.channel) =>

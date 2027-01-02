@@ -1,0 +1,157 @@
+schema: bridge-flow/v1
+id: pr-guardian
+version: "1.0.0"
+name: PR Guardian
+description: Deterministic hub verification and cross-model security & architecture review gate for every non-draft PR head.
+enabled: true
+source: builtin
+builtin_id: pr-guardian
+category: github
+tags:
+  - workflow
+  - flagship
+  - pr
+  - security
+  - review
+  - verification
+concurrency:
+  key: "pr:{{trigger.pr.number}}"
+  policy: cancel_previous
+  max_active: 4
+limits:
+  max_steps_executed: 100
+  max_duration_secs: 1800
+  max_subflow_depth: 3
+  cooldown_secs: 60
+  max_runs_per_day: 40
+  max_daily_cost_usd: 15.0
+  on_budget_exceeded: skip
+trigger:
+  use: github.pr_event
+  with:
+    events:
+      - opened
+      - synchronize
+    ignore_drafts: true
+    ignore_forks: true
+    base_branches:
+      - main
+    cooldown_secs: 60
+steps:
+  - id: fetch_pr
+    name: Fetch Live PR Snapshot
+    use: github.fetch_pr
+    with:
+      project_slug: "{{flow.project_slug}}"
+      pr_number: "{{trigger.pr.number}}"
+  - id: diff
+    name: Compute Redacted Diff Summary
+    use: git.diff_summary
+    with:
+      item_id: "{{trigger.pr.item_id}}"
+      head_sha: "{{steps.fetch_pr.output.pr.head_sha}}"
+      max_files: 50
+  - id: verify
+    name: Run Hub Verification Suites
+    use: tests.run_suite
+    with:
+      sha: "{{steps.fetch_pr.output.pr.head_sha}}"
+      suites:
+        - lint
+        - unit
+      force: false
+      wait_for_completion: true
+  - id: review
+    name: Cross-Model Security & Architecture Review
+    use: agent.review_diff
+    with:
+      diff: "{{steps.diff.output.diff}}"
+      pr: "{{steps.fetch_pr.output.pr}}"
+      focus_areas:
+        - security
+        - architecture
+        - correctness
+      cross_model_from: "{{steps.fetch_pr.output.pr.author_model}}"
+  - id: risk_gate
+    name: High-Severity or Test Failure Gate
+    use: logic.if_else
+    with:
+      condition: "{{steps.review.output.max_severity in ['critical', 'high'] || !steps.verify.output.all_passed}}"
+    branches:
+      then:
+        - id: post_changes
+          name: Request Changes on GitHub & Bridge
+          use: github.post_review
+          with:
+            item_id: "{{trigger.pr.item_id}}"
+            head_sha: "{{steps.fetch_pr.output.pr.head_sha}}"
+            verdict: changes_requested
+            summary: |
+              **PR Guardian blocked merge** (max severity: `{{steps.review.output.max_severity}}`, verify green: `{{steps.verify.output.all_passed}}`).
+
+              {{steps.review.output.summary}}
+            findings: "{{steps.review.output.findings}}"
+            post_to_github: true
+        - id: record_findings
+          name: Track Individual Findings
+          use: logic.for_each
+          with:
+            items: "{{steps.review.output.findings}}"
+            max_concurrency: 1
+            max_iterations: 20
+          body:
+            - id: add_finding
+              name: Register Finding
+              use: bridge.finding_add
+              with:
+                item_id: "{{trigger.pr.item_id}}"
+                review_id: "{{steps.post_changes.output.review_id}}"
+                severity: "{{item.severity}}"
+                file_line: "{{item.file_line}}"
+                summary: "{{item.summary}}"
+                fix: "{{item.fix}}"
+                state: open
+        - id: human_signoff
+          name: Request Human Override Sign-Off
+          use: logic.approval_gate
+          with:
+            kind: approval
+            action_kind: override_pr_block
+            title: "Review PR Guardian block on PR #{{trigger.pr.number}}"
+            target: "{{trigger.repo}} PR #{{trigger.pr.number}} @ {{steps.fetch_pr.output.pr.head_sha}}"
+            details: |
+              - Findings: {{len(steps.review.output.findings)}} (max: **{{steps.review.output.max_severity}}**, risk score: {{steps.review.output.risk_score}}/100)
+              - Failed verify suites: {{steps.verify.output.failed_suites}}
+              - Reviewer model: `{{steps.review.output.reviewer_model}}`
+            channel: "item:{{trigger.pr.item_id}}"
+            options:
+              - label: "Acknowledge & Keep Blocked"
+                approves: false
+                recommended: true
+                description: "Author must push a fix commit."
+              - label: "Override Gate"
+                approves: true
+                description: "Accept residual risk and record operator override."
+            on_reject: continue
+      else:
+        - id: post_approve
+          name: Submit Cross-Model Approval
+          use: github.post_review
+          with:
+            item_id: "{{trigger.pr.item_id}}"
+            head_sha: "{{steps.fetch_pr.output.pr.head_sha}}"
+            verdict: approved
+            summary: |
+              PR Guardian verified all suites green and found no high/critical defects.
+
+              {{steps.review.output.summary}}
+            findings: "{{steps.review.output.findings}}"
+            post_to_github: true
+        - id: notify_ready
+          name: Announce Ready in Reviews Channel
+          use: bridge.thread_post
+          with:
+            channel: reviews
+            body: "PR #{{trigger.pr.number}} (`{{steps.fetch_pr.output.pr.title}}`) passed verification and cross-model review (`{{steps.review.output.reviewer_model}}`)."
+            wake: false
+            external_ref: "flow:pr-guardian:{{trigger.pr.item_id}}:{{steps.fetch_pr.output.pr.head_sha}}"

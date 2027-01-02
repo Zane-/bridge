@@ -1,0 +1,38 @@
+schema: bridge-flow/v1
+id: daily-health
+version: "1.0.0"
+name: Daily Stale-PR Health Check
+description: Audits open PRs, review queues, blocked items, expired leases, and pending decisions — pings exact authors & reviewers only when action is owed.
+enabled: true
+source: builtin
+builtin_id: daily-health
+category: bridge
+tags:
+  - autopilot
+  - workflow
+  - schedule
+  - health
+concurrency:
+  key: "daily-health:{{flow.project_slug}}"
+  policy: skip_if_running
+  max_active: 1
+limits:
+  max_steps_executed: 10
+  max_duration_secs: 300
+  max_subflow_depth: 3
+  cooldown_secs: 3600
+trigger:
+  use: schedule.cron
+  with:
+    cron: "0 9 * * *"
+    timezone: UTC
+    skip_if_running: true
+    respect_dispatch_pause: true
+steps:
+  - id: audit_project
+    name: Run Deterministic Hub Health Audit
+    use: bridge.health_check
+    with:
+      project_slug: "{{flow.project_slug}}"
+      quiet_when_clean: true
+      channel: general

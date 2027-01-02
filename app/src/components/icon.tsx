@@ -10,6 +10,8 @@ const FALLBACK_GLYPH: Record<IconName, string> = {
   chat: '●',
   reviews: '✓',
   board: '▤',
+  flows: '⎇',
+  play: '▶',
   hub: '◉',
   check: '✓',
   'check-circle': '✓',

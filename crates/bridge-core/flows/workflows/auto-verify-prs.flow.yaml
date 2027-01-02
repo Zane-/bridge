@@ -1,0 +1,44 @@
+schema: bridge-flow/v1
+id: auto-verify-prs
+version: "1.0.0"
+name: Auto-Verify New PR Heads
+description: Queue configured hub verification suites automatically whenever an open non-draft PR pushes a new commit.
+enabled: true
+source: builtin
+builtin_id: auto-verify-prs
+category: dev
+tags:
+  - autopilot
+  - workflow
+  - pr
+  - verification
+concurrency:
+  key: "auto-verify:{{trigger.pr.number}}"
+  policy: cancel_previous
+  max_active: 4
+limits:
+  max_steps_executed: 10
+  max_duration_secs: 1800
+  max_subflow_depth: 3
+  cooldown_secs: 60
+  max_runs_per_day: 60
+  on_budget_exceeded: skip
+trigger:
+  use: github.pr_event
+  with:
+    events:
+      - opened
+      - synchronize
+    ignore_drafts: true
+    ignore_forks: true
+    cooldown_secs: 60
+steps:
+  - id: run_verify
+    name: Queue Hub Verification Suites
+    use: tests.run_suite
+    with:
+      project_slug: "{{flow.project_slug}}"
+      sha: "{{trigger.pr.head_sha}}"
+      suites: []
+      force: false
+      wait_for_completion: false

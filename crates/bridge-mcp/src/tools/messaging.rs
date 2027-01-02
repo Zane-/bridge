@@ -639,7 +639,14 @@ impl WaitMatcher {
             | HubEvent::SubagentUpdated(_)
             | HubEvent::PrChecksChanged { .. }
             | HubEvent::MemoryUpdated { .. }
-            | HubEvent::MemoryDeleted { .. } => Ok(false),
+            | HubEvent::MemoryDeleted { .. }
+            | HubEvent::FlowUpdated(_)
+            | HubEvent::FlowDeleted { .. }
+            | HubEvent::FlowDraftUpdated(_)
+            | HubEvent::FlowRunUpdated(_)
+            | HubEvent::FlowStepEventRecorded { .. }
+            | HubEvent::FlowStepTraceAppended { .. }
+            | HubEvent::FlowBlockUpdated { .. } => Ok(false),
         }
     }
 

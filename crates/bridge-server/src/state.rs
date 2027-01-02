@@ -20,6 +20,7 @@ use crate::context::{
     AutoCaptureHook, CheckpointHook, ContextHookRegistry, MemoryRecallHook,
     register_builtin_context_hooks,
 };
+use crate::flows::{FlowEngine, ServerFlowRuntimeHooks};
 use crate::hooks::BridgeRuntimeStatus;
 use crate::item_diff::GithubDiffCache;
 use crate::memory::{EmbeddingConfig, MemoryEngine};
@@ -76,6 +77,8 @@ pub struct AppState {
     /// Project-isolated skill trigger engine (dedicated skill vectors, query cache, and
     /// precision-first trigger matching), sharing the Hub's embedding registry.
     pub skill_engine: Arc<SkillEngine>,
+    /// Modular Bridge Flows execution, dry-run, approval-resume, and replay engine.
+    pub flow_engine: Arc<FlowEngine>,
     /// Updates the hub and the iOS app from Settings; disabled unless `serve` attaches one.
     pub updater: Arc<Updater>,
 }
@@ -351,6 +354,7 @@ impl AppState {
             cache_registry,
             context_hooks,
             skill_engine,
+            flow_engine: Arc::new(FlowEngine::new()),
             updater: Arc::new(Updater::disabled()),
         }
     }
@@ -495,12 +499,14 @@ impl AppState {
         self
     }
 
-    /// Builds the [`McpState`] sharing this server's `store`, `hooks`, and `memory_throttler`.
+    /// Builds the [`McpState`] sharing this server's `store`, `hooks`, `memory_throttler`, and
+    /// `flow_engine` runtime hooks.
     #[must_use]
     pub fn mcp_state(&self) -> Arc<McpState> {
         Arc::new(
             McpState::with_hooks(Arc::clone(&self.store), Arc::clone(&self.hooks))
-                .with_throttler(Arc::clone(&self.memory_throttler)),
+                .with_throttler(Arc::clone(&self.memory_throttler))
+                .with_flow_hooks(Arc::new(ServerFlowRuntimeHooks::new(self.clone()))),
         )
     }
 }

@@ -18,6 +18,7 @@ mod dispatch;
 mod files;
 mod findings;
 mod floor;
+mod flows;
 mod goal_checkins;
 mod goals;
 mod helpers;

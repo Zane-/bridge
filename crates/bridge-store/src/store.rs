@@ -44,11 +44,11 @@ use crate::messages::{Mentions, Serving};
 use crate::voice_health::VoiceHealth;
 use crate::{
     agent_voices, approvals, attachments, autopilots, call_wrapup, calls, claim_guards,
-    context_hooks, delegation, dispatch, files, findings, floor, goal_checkins, goals, invites,
-    items, locks, members, memories, messages, milestones, not_started, notifications, origin,
-    profiles, projects, proposals, releases, reports, reviews, routing, runs, schema, search,
-    skills, subagents, task_sync, threads, tokens, transcript, verifications, voice_settings,
-    work_queue,
+    context_hooks, delegation, dispatch, files, findings, floor, flows, goal_checkins, goals,
+    invites, items, locks, members, memories, messages, milestones, not_started, notifications,
+    origin, profiles, projects, proposals, releases, reports, reviews, routing, runs, schema,
+    search, skills, subagents, task_sync, threads, tokens, transcript, verifications,
+    voice_settings, work_queue,
 };
 
 /// Broadcast channel capacity for live [`HubEvent`] notifications.
@@ -380,6 +380,47 @@ impl SqliteStore {
         for outcome in wakeups {
             self.emit(HubEvent::MessagePosted(outcome.message));
         }
+    }
+
+    /// Resolves a Flow trigger or action block across layers
+    /// (`builtin < __hub__ < project_db < draft`).
+    ///
+    /// # Errors
+    /// Returns [`BridgeError::InvalidInput`] or [`BridgeError::Storage`] on validation or `SQLite`
+    /// failure.
+    pub async fn resolve_flow_block(
+        &self,
+        project_slug: &str,
+        block_id: &str,
+        draft_id: Option<&str>,
+    ) -> BridgeResult<Option<bridge_core::FlowBlockDefinition>> {
+        let slug = project_slug.to_string();
+        let id = block_id.to_string();
+        let draft = draft_id.map(ToString::to_string);
+        self.with_conn(move |conn| {
+            flows::resolve_flow_block_layered(conn, &slug, &id, draft.as_deref())
+        })
+        .await
+    }
+
+    /// Lists all Flow trigger and/or action blocks visible to `(project_slug, draft_id)` across
+    /// all layers (`builtin < __hub__ < project_db < draft`).
+    ///
+    /// # Errors
+    /// Returns [`BridgeError::InvalidInput`] or [`BridgeError::Storage`] on validation or `SQLite`
+    /// failure.
+    pub async fn list_layered_flow_blocks(
+        &self,
+        project_slug: &str,
+        draft_id: Option<&str>,
+        kind: Option<bridge_core::BlockKind>,
+    ) -> BridgeResult<Vec<bridge_core::FlowBlockDefinition>> {
+        let slug = project_slug.to_string();
+        let draft = draft_id.map(ToString::to_string);
+        self.with_conn(move |conn| {
+            flows::list_layered_flow_blocks(conn, &slug, draft.as_deref(), kind)
+        })
+        .await
     }
 }
 
@@ -4128,6 +4169,412 @@ impl BridgeStore for SqliteStore {
             context_hooks::delete_project_hook_setting(conn, &project_slug, &hook_id)
         })
         .await
+    }
+
+    // --- Bridge Flows ---
+
+    async fn list_flows(
+        &self,
+        project_slug: &str,
+        filter: bridge_core::FlowListFilter,
+    ) -> BridgeResult<Vec<bridge_core::FlowRecord>> {
+        let project_slug = project_slug.to_string();
+        self.with_conn(move |conn| flows::list_flows(conn, &project_slug, filter))
+            .await
+    }
+
+    async fn get_flow(
+        &self,
+        project_slug: &str,
+        flow_id: &str,
+    ) -> BridgeResult<Option<bridge_core::FlowRecord>> {
+        let project_slug = project_slug.to_string();
+        let flow_id = flow_id.to_string();
+        self.with_conn(move |conn| flows::get_flow(conn, &project_slug, &flow_id))
+            .await
+    }
+
+    async fn upsert_flow(
+        &self,
+        input: bridge_core::UpsertFlowInput,
+    ) -> BridgeResult<bridge_core::FlowRecord> {
+        let saved = self
+            .with_conn(move |conn| flows::upsert_flow(conn, &input))
+            .await?;
+        self.emit(HubEvent::FlowUpdated(saved.clone()));
+        Ok(saved)
+    }
+
+    async fn set_flow_enabled(
+        &self,
+        project_slug: &str,
+        flow_id: &str,
+        enabled: bool,
+    ) -> BridgeResult<bridge_core::FlowRecord> {
+        let project_slug = project_slug.to_string();
+        let flow_id = flow_id.to_string();
+        let updated = self
+            .with_conn(move |conn| flows::set_flow_enabled(conn, &project_slug, &flow_id, enabled))
+            .await?;
+        self.emit(HubEvent::FlowUpdated(updated.clone()));
+        Ok(updated)
+    }
+
+    async fn delete_flow(&self, project_slug: &str, flow_id: &str) -> BridgeResult<bool> {
+        let slug_norm = project_slug.trim().to_ascii_lowercase();
+        let id_norm = flow_id.trim().to_string();
+        let slug_for_conn = slug_norm.clone();
+        let id_for_conn = id_norm.clone();
+        let deleted = self
+            .with_conn(move |conn| flows::delete_flow(conn, &slug_for_conn, &id_for_conn))
+            .await?;
+        if deleted {
+            self.emit(HubEvent::FlowDeleted {
+                project_slug: slug_norm,
+                flow_id: id_norm,
+            });
+        }
+        Ok(deleted)
+    }
+
+    async fn clone_builtin_flow(
+        &self,
+        project_slug: &str,
+        builtin_id: &str,
+        new_name: Option<&str>,
+        new_id: Option<&str>,
+        created_by: &str,
+    ) -> BridgeResult<bridge_core::FlowRecord> {
+        let project_slug = project_slug.to_string();
+        let builtin_id = builtin_id.to_string();
+        let new_name = new_name.map(ToString::to_string);
+        let new_id = new_id.map(ToString::to_string);
+        let created_by = created_by.to_string();
+        let cloned = self
+            .with_conn(move |conn| {
+                flows::clone_builtin_flow(
+                    conn,
+                    &project_slug,
+                    &builtin_id,
+                    new_name.as_deref(),
+                    new_id.as_deref(),
+                    &created_by,
+                )
+            })
+            .await?;
+        self.emit(HubEvent::FlowUpdated(cloned.clone()));
+        Ok(cloned)
+    }
+
+    async fn list_flow_blocks(
+        &self,
+        project_slug: &str,
+        kind: Option<bridge_core::BlockKind>,
+    ) -> BridgeResult<Vec<bridge_core::StoredFlowBlock>> {
+        let project_slug = project_slug.to_string();
+        self.with_conn(move |conn| flows::list_flow_blocks(conn, &project_slug, kind))
+            .await
+    }
+
+    async fn get_flow_block(
+        &self,
+        project_slug: &str,
+        block_id: &str,
+    ) -> BridgeResult<Option<bridge_core::StoredFlowBlock>> {
+        let project_slug = project_slug.to_string();
+        let block_id = block_id.to_string();
+        self.with_conn(move |conn| flows::get_flow_block(conn, &project_slug, &block_id))
+            .await
+    }
+
+    async fn upsert_flow_block(
+        &self,
+        input: bridge_core::UpsertFlowBlockInput,
+    ) -> BridgeResult<bridge_core::StoredFlowBlock> {
+        let saved = self
+            .with_conn(move |conn| flows::upsert_flow_block(conn, &input))
+            .await?;
+        self.emit(HubEvent::FlowBlockUpdated {
+            project_slug: saved.project_slug.clone(),
+            block_id: saved.id.clone(),
+            kind: saved.kind,
+        });
+        Ok(saved)
+    }
+
+    async fn delete_flow_block(&self, project_slug: &str, block_id: &str) -> BridgeResult<bool> {
+        let slug_norm = project_slug.trim().to_ascii_lowercase();
+        let id_norm = block_id.trim().to_string();
+        let slug_for_conn = slug_norm.clone();
+        let id_for_conn = id_norm.clone();
+        let deleted_kind = self
+            .with_conn(move |conn| flows::delete_flow_block(conn, &slug_for_conn, &id_for_conn))
+            .await?;
+        if let Some(kind) = deleted_kind {
+            self.emit(HubEvent::FlowBlockUpdated {
+                project_slug: slug_norm,
+                block_id: id_norm,
+                kind,
+            });
+            Ok(true)
+        } else {
+            Ok(false)
+        }
+    }
+
+    async fn create_flow_draft(
+        &self,
+        input: bridge_core::CreateFlowDraftInput,
+    ) -> BridgeResult<bridge_core::FlowDraft> {
+        let created = self
+            .with_conn(move |conn| flows::create_flow_draft(conn, &input))
+            .await?;
+        self.emit(HubEvent::FlowDraftUpdated(created.clone()));
+        Ok(created)
+    }
+
+    async fn get_flow_draft(&self, draft_id: &str) -> BridgeResult<Option<bridge_core::FlowDraft>> {
+        let draft_id = draft_id.to_string();
+        self.with_conn(move |conn| flows::get_flow_draft(conn, &draft_id))
+            .await
+    }
+
+    async fn list_active_flow_drafts(
+        &self,
+        project_slug: &str,
+    ) -> BridgeResult<Vec<bridge_core::FlowDraft>> {
+        let project_slug = project_slug.to_string();
+        self.with_conn(move |conn| flows::list_active_flow_drafts(conn, &project_slug))
+            .await
+    }
+
+    async fn apply_flow_draft_patch(
+        &self,
+        draft_id: &str,
+        base_revision: u64,
+        ops: &[bridge_core::FlowPatchOp],
+        actor_kind: bridge_core::DraftActorKind,
+        actor_id: &str,
+    ) -> BridgeResult<(bridge_core::FlowDraft, bridge_core::FlowDraftPatchSummary)> {
+        let draft_id = draft_id.to_string();
+        let ops = ops.to_vec();
+        let actor_id = actor_id.to_string();
+        let (draft, summary) = self
+            .with_conn(move |conn| {
+                flows::apply_flow_draft_patch(
+                    conn,
+                    &draft_id,
+                    base_revision,
+                    &ops,
+                    actor_kind,
+                    &actor_id,
+                )
+            })
+            .await?;
+        self.emit(HubEvent::FlowDraftUpdated(draft.clone()));
+        Ok((draft, summary))
+    }
+
+    async fn update_flow_draft_status(
+        &self,
+        draft_id: &str,
+        status: bridge_core::FlowDraftStatus,
+        flow_id: Option<&str>,
+    ) -> BridgeResult<bridge_core::FlowDraft> {
+        let draft_id = draft_id.to_string();
+        let flow_id = flow_id.map(ToString::to_string);
+        let updated = self
+            .with_conn(move |conn| {
+                flows::update_flow_draft_status(conn, &draft_id, status, flow_id.as_deref())
+            })
+            .await?;
+        self.emit(HubEvent::FlowDraftUpdated(updated.clone()));
+        Ok(updated)
+    }
+
+    async fn set_flow_draft_thread_id(
+        &self,
+        draft_id: &str,
+        thread_id: &str,
+    ) -> BridgeResult<bridge_core::FlowDraft> {
+        let draft_id = draft_id.to_string();
+        let thread_id = thread_id.to_string();
+        let updated = self
+            .with_conn(move |conn| flows::set_flow_draft_thread_id(conn, &draft_id, &thread_id))
+            .await?;
+        self.emit(HubEvent::FlowDraftUpdated(updated.clone()));
+        Ok(updated)
+    }
+
+    async fn create_flow_run(
+        &self,
+        input: bridge_core::CreateFlowRunInput,
+    ) -> BridgeResult<bridge_core::FlowRun> {
+        let created = self
+            .with_conn(move |conn| flows::create_flow_run(conn, &input))
+            .await?;
+        self.emit(HubEvent::FlowRunUpdated(created.clone()));
+        Ok(created)
+    }
+
+    async fn update_flow_run(
+        &self,
+        run_id: &str,
+        patch: bridge_core::UpdateFlowRunInput,
+    ) -> BridgeResult<bridge_core::FlowRun> {
+        let run_id = run_id.to_string();
+        let updated = self
+            .with_conn(move |conn| flows::update_flow_run(conn, &run_id, &patch))
+            .await?;
+        self.emit(HubEvent::FlowRunUpdated(updated.clone()));
+        Ok(updated)
+    }
+
+    async fn list_flow_runs(
+        &self,
+        filter: bridge_core::FlowRunFilter,
+    ) -> BridgeResult<Vec<bridge_core::FlowRun>> {
+        self.with_conn(move |conn| flows::list_flow_runs(conn, &filter))
+            .await
+    }
+
+    async fn get_flow_run_with_events(
+        &self,
+        run_id: &str,
+    ) -> BridgeResult<Option<bridge_core::FlowRunWithEvents>> {
+        let run_id = run_id.to_string();
+        self.with_conn(move |conn| flows::get_flow_run_with_events(conn, &run_id))
+            .await
+    }
+
+    async fn append_flow_step_event(
+        &self,
+        input: bridge_core::AppendFlowStepEventInput,
+    ) -> BridgeResult<bridge_core::FlowStepEvent> {
+        let (event, project_slug, flow_id) = self
+            .with_conn(move |conn| flows::append_flow_step_event(conn, &input))
+            .await?;
+        self.emit(HubEvent::FlowStepEventRecorded {
+            project_slug,
+            flow_id,
+            event: event.clone(),
+        });
+        Ok(event)
+    }
+
+    async fn set_flow_run_debug_thread(
+        &self,
+        run_id: &str,
+        thread_id: &str,
+    ) -> BridgeResult<bridge_core::FlowRun> {
+        let run_id = run_id.to_string();
+        let thread_id = thread_id.to_string();
+        let updated = self
+            .with_conn(move |conn| flows::set_flow_run_debug_thread(conn, &run_id, &thread_id))
+            .await?;
+        self.emit(HubEvent::FlowRunUpdated(updated.clone()));
+        Ok(updated)
+    }
+
+    async fn build_flow_run_debug_context(
+        &self,
+        run_id: &str,
+        step_id: Option<&str>,
+    ) -> BridgeResult<bridge_core::FlowDebugContext> {
+        let run_id = run_id.to_string();
+        let step_id = step_id.map(ToString::to_string);
+        self.with_conn(move |conn| {
+            flows::build_flow_run_debug_context(conn, &run_id, step_id.as_deref())
+        })
+        .await
+    }
+
+    async fn get_flow_trigger_state(
+        &self,
+        flow_id: &str,
+        trigger_key: &str,
+    ) -> BridgeResult<Option<bridge_core::FlowTriggerState>> {
+        let flow_id = flow_id.to_string();
+        let trigger_key = trigger_key.to_string();
+        self.with_conn(move |conn| flows::get_flow_trigger_state(conn, &flow_id, &trigger_key))
+            .await
+    }
+
+    async fn upsert_flow_trigger_state(
+        &self,
+        state: bridge_core::FlowTriggerState,
+    ) -> BridgeResult<bridge_core::FlowTriggerState> {
+        self.with_conn(move |conn| flows::upsert_flow_trigger_state(conn, &state))
+            .await
+    }
+
+    async fn has_fired_flow_dedupe_key(
+        &self,
+        flow_id: &str,
+        dedupe_key: &str,
+    ) -> BridgeResult<bool> {
+        let flow_id = flow_id.to_string();
+        let dedupe_key = dedupe_key.to_string();
+        self.with_conn(move |conn| flows::has_fired_flow_dedupe_key(conn, &flow_id, &dedupe_key))
+            .await
+    }
+
+    async fn count_needs_you_flows(
+        &self,
+        project_slug: Option<&str>,
+    ) -> BridgeResult<bridge_core::FlowNeedsYouCounts> {
+        let project_slug = project_slug.map(ToString::to_string);
+        self.with_conn(move |conn| flows::count_needs_you_flows(conn, project_slug.as_deref()))
+            .await
+    }
+
+    async fn get_flow_daily_usage(
+        &self,
+        project_slug: &str,
+        flow_id: &str,
+    ) -> BridgeResult<bridge_core::FlowUsageSummary> {
+        let project_slug = project_slug.to_string();
+        let flow_id = flow_id.to_string();
+        self.with_conn(move |conn| flows::get_flow_daily_usage(conn, &project_slug, &flow_id))
+            .await
+    }
+
+    async fn get_last_real_trigger_event(
+        &self,
+        project_slug: &str,
+        flow_id: &str,
+        trigger_id: &str,
+    ) -> BridgeResult<Option<bridge_core::FlowLastTriggerEvent>> {
+        let project_slug = project_slug.to_string();
+        let flow_id = flow_id.to_string();
+        let trigger_id = trigger_id.to_string();
+        self.with_conn(move |conn| {
+            flows::get_last_real_trigger_event(conn, &project_slug, &flow_id, &trigger_id)
+        })
+        .await
+    }
+
+    async fn append_flow_step_trace(
+        &self,
+        run_id: &str,
+        step_id: &str,
+        entry: serde_json::Value,
+    ) -> BridgeResult<()> {
+        let run_id_owned = run_id.to_string();
+        let step_id_owned = step_id.to_string();
+        let (project_slug, flow_id, redacted_entry) = self
+            .with_conn(move |conn| {
+                flows::append_flow_step_trace(conn, &run_id_owned, &step_id_owned, &entry)
+            })
+            .await?;
+        self.emit(HubEvent::FlowStepTraceAppended {
+            project_slug,
+            flow_id,
+            run_id: run_id.trim().to_string(),
+            step_id: step_id.trim().to_string(),
+            entry: redacted_entry,
+        });
+        Ok(())
     }
 
     fn subscribe(&self) -> broadcast::Receiver<HubEvent> {

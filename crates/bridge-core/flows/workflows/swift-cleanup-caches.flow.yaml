@@ -1,0 +1,39 @@
+schema: bridge-flow/v1
+id: swift-cleanup-caches
+version: "1.0.0"
+name: Swift / iOS Build Cache Cleanup
+description: Clears stale SwiftPM .build directories in idle worktrees and temporary project DerivedData folders in /tmp.
+enabled: true
+source: builtin
+builtin_id: swift-cleanup-caches
+category: bridge
+toolchain: swift_ios
+tags:
+  - autopilot
+  - maintenance
+  - onboarding
+  - caches
+  - swift_ios
+concurrency:
+  key: "swift-cleanup-caches:{{flow.project_slug}}"
+  policy: skip_if_running
+  max_active: 1
+limits:
+  max_steps_executed: 10
+  max_duration_secs: 600
+  max_subflow_depth: 3
+  cooldown_secs: 3600
+trigger:
+  use: schedule.cron
+  with:
+    cron: "0 */4 * * *"
+    timezone: UTC
+    skip_if_running: true
+    respect_dispatch_pause: true
+steps:
+  - id: sweep_caches
+    name: "Sweep Idle Swift / iOS Build Cache Cleanup"
+    use: bridge.cleanup_caches
+    with:
+      project_slug: "{{flow.project_slug}}"
+      toolchain: swift_ios

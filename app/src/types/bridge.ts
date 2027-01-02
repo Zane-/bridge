@@ -2394,6 +2394,63 @@ export type HubEvent =
         project_slug: string;
         memory_id: string;
       };
+    }
+  | {
+      type: 'flow_updated';
+      data: {
+        project_slug?: string;
+        flow_id?: string;
+        id?: string;
+      };
+    }
+  | {
+      type: 'flow_deleted';
+      data: {
+        project_slug?: string;
+        flow_id?: string;
+        id?: string;
+      };
+    }
+  | {
+      type: 'flow_block_updated';
+      data: {
+        project_slug?: string;
+        block_id?: string;
+      };
+    }
+  | {
+      type: 'flow_draft_updated';
+      data: {
+        project_slug?: string;
+        draft_id?: string;
+        revision?: number;
+      };
+    }
+  | {
+      type: 'flow_run_updated';
+      data: Record<string, unknown>;
+    }
+  | {
+      type: 'flow_step_event';
+      data: Record<string, unknown>;
+    }
+  | {
+      type: 'flow_step_event_recorded';
+      data: Record<string, unknown>;
+    }
+  | {
+      type: 'flow_step_trace_appended';
+      data: {
+        project_slug?: string;
+        flow_id?: string;
+        run_id?: string;
+        step_id?: string;
+        entry?: unknown;
+      };
+    }
+  | {
+      type: 'flow_step_updated';
+      data: Record<string, unknown>;
     };
 
 export type DiffSource = 'local_git' | 'github';

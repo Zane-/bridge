@@ -1,5 +1,5 @@
 import React, { useEffect, useMemo } from 'react';
-import { Platform, Pressable, View } from 'react-native';
+import { Platform, Pressable, Text, View } from 'react-native';
 import Animated, {
   cancelAnimation,
   Easing,
@@ -13,9 +13,10 @@ import Animated, {
   withTiming,
 } from 'react-native-reanimated';
 
+import { BridgeLoader } from '@/components/bridge-loader';
 import { Icon } from '@/components/icon';
 import type { DictationStatus } from '@/lib/dictation';
-import { radius, useAppTheme } from '@/theme';
+import { radius, typography, useAppTheme } from '@/theme';
 
 export interface DictationWaveformProps {
   /** Real-time normalized vocal level in [0, 1], driven on the UI thread. */
@@ -189,6 +190,7 @@ export interface DictationCapsuleControlProps {
   status: DictationStatus;
   level: SharedValue<number>;
   disabled?: boolean;
+  refining?: boolean;
   onToggle: () => void;
   onCancel: () => void;
 }
@@ -198,7 +200,7 @@ const ACTIVE_CAPSULE_WIDTH = 92;
 
 /**
  * Option 2 ("Right Capsule") live dictation control for the composer's bottom row:
- * - Idle: compact 36×36 mic button sitting beside Send.
+ * - Idle: compact 36×36 mic button sitting beside Send (with a subtle accent tint while refining).
  * - Active: springs open into a glowing cyan Symmetric Bars capsule with a stop dot,
  *   paired with a compact Discard (×) button on its left.
  */
@@ -206,6 +208,7 @@ export function DictationCapsuleControl({
   status,
   level,
   disabled = false,
+  refining = false,
   onToggle,
   onCancel,
 }: DictationCapsuleControlProps) {
@@ -300,12 +303,13 @@ export function DictationCapsuleControl({
             height: '100%',
             borderRadius: radius.full,
             borderWidth: 1,
-            borderColor: isActive ? colors.accentBorder : 'transparent',
-            backgroundColor: isActive
-              ? colors.accentSoft
-              : pressed
-                ? colors.neutralSoft
-                : 'transparent',
+            borderColor: isActive || refining ? colors.accentBorder : 'transparent',
+            backgroundColor:
+              isActive || refining
+                ? colors.accentSoft
+                : pressed
+                  ? colors.neutralSoft
+                  : 'transparent',
             flexDirection: 'row',
             alignItems: 'center',
             justifyContent: 'center',
@@ -348,10 +352,115 @@ export function DictationCapsuleControl({
               </View>
             </>
           ) : (
-            <Icon name="mic" size={18} color={colors.textSecondary} />
+            <Icon name="mic" size={18} color={refining ? colors.accent : colors.textSecondary} />
           )}
         </Pressable>
       </Animated.View>
+    </View>
+  );
+}
+
+export type DictationPolishVisualState = 'idle' | 'refining' | 'polished';
+
+export interface DictationPolishStatusProps {
+  state: DictationPolishVisualState;
+  onUndo: () => void;
+}
+
+/**
+ * Compact, non-blocking inline pill displayed inside the composer card while Layer-2 dictation
+ * polish is in flight ("Refining…") or immediately after it applies a change ("Polished · Undo").
+ */
+export function DictationPolishStatus({ state, onUndo }: DictationPolishStatusProps) {
+  const { colors } = useAppTheme();
+
+  if (state === 'idle') return null;
+
+  return (
+    <View
+      style={{
+        flexDirection: 'row',
+        alignItems: 'center',
+        paddingHorizontal: 14,
+        paddingTop: 2,
+        paddingBottom: 2,
+      }}
+    >
+      {state === 'refining' ? (
+        <View
+          testID="dictation-polish-refining"
+          accessibilityLiveRegion="polite"
+          style={{
+            flexDirection: 'row',
+            alignItems: 'center',
+            gap: 6,
+            paddingHorizontal: 10,
+            paddingVertical: 4,
+            minHeight: 26,
+            borderRadius: radius.full,
+            backgroundColor: colors.accentSoft,
+            borderWidth: 1,
+            borderColor: colors.accentBorder,
+            maxWidth: '100%',
+            flexShrink: 1,
+          }}
+        >
+          <BridgeLoader size="xs" color={colors.accent} accessibilityLabel="Refining dictation" />
+          <Text
+            numberOfLines={1}
+            style={[
+              typography.caption,
+              { color: colors.accent, fontWeight: '600', fontSize: 12, flexShrink: 1 },
+            ]}
+          >
+            Refining…
+          </Text>
+        </View>
+      ) : (
+        <Pressable
+          testID="dictation-polish-undo-button"
+          accessibilityRole="button"
+          accessibilityLabel="Undo dictation polish"
+          hitSlop={6}
+          onPress={onUndo}
+          style={({ pressed }) => ({
+            flexDirection: 'row',
+            alignItems: 'center',
+            gap: 5,
+            paddingHorizontal: 10,
+            paddingVertical: 4,
+            minHeight: 28,
+            borderRadius: radius.full,
+            backgroundColor: colors.accentSoft,
+            borderWidth: 1,
+            borderColor: colors.accentBorder,
+            maxWidth: '100%',
+            flexShrink: 1,
+            opacity: pressed ? 0.72 : 1,
+          })}
+        >
+          <Icon name="sparkles" size={12} color={colors.accent} />
+          <Text
+            numberOfLines={1}
+            style={[
+              typography.caption,
+              { color: colors.textSecondary, fontWeight: '600', fontSize: 12, flexShrink: 1 },
+            ]}
+          >
+            Polished
+          </Text>
+          <Text style={[typography.caption, { color: colors.textMuted, fontSize: 12 }]}>·</Text>
+          <Text
+            numberOfLines={1}
+            style={[
+              typography.caption,
+              { color: colors.accent, fontWeight: '700', fontSize: 12 },
+            ]}
+          >
+            Undo
+          </Text>
+        </Pressable>
+      )}
     </View>
   );
 }

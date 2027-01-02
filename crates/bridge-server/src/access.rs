@@ -183,6 +183,8 @@ pub const ROUTE_ACCESS: &[(Method, &str, MemberAccess)] = &[
     (Method::POST, "/api/messages/{seq}/send-to", Project(Message, Contributor)),
     (Method::GET, "/api/typing", MemberProjects(Viewer)),
     (Method::POST, "/api/typing", Project(Named, Contributor)),
+    // Live dictation transcript polishing: stateless helper scoped to caller's projects.
+    (Method::POST, "/api/dictation/polish", MemberProjects(Contributor)),
     (Method::GET, "/api/channels", Project(Named, Viewer)),
     (Method::POST, "/api/channels", Project(Named, Contributor)),
     (Method::GET, "/api/threads", MemberProjects(Viewer)),

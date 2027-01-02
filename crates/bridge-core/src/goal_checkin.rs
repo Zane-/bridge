@@ -269,6 +269,20 @@ pub struct FinalizeGoalCheckin {
     pub allow_flat_increment: bool,
 }
 
+/// Live work activity around a goal used to avoid false `flat_streak` stalls while agents are
+/// actively building, merging PRs, or awaiting human sign-off on submitted checklist steps.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GoalCheckinActivityContext {
+    /// Whether at least one linked work item (directly or via a linked milestone) is currently
+    /// `in_progress` or `in_review`.
+    pub has_active_linked_work: bool,
+    /// Number of linked work items (directly or via a linked milestone) merged since the previous
+    /// finalized check-in round.
+    pub merged_items_since_prev: u32,
+    /// Number of qualitative checklist step submissions currently awaiting human sign-off.
+    pub pending_step_submissions: u32,
+}
+
 /// Outcome returned from [`evaluate_goal_checkin`].
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct CheckinEvaluation {
@@ -583,7 +597,9 @@ pub fn resolve_goal_decision_transition(
 ) -> Option<(GoalStatus, GoalStatus)> {
     match (action_kind, selected_option.trim()) {
         ("goal_met_signoff", "Mark met") => Some((GoalStatus::Paused, GoalStatus::Met)),
-        ("goal_met_signoff", "Resume goal") => Some((GoalStatus::Paused, GoalStatus::Active)),
+        ("goal_met_signoff" | "goal_budget_exhausted", "Resume goal") => {
+            Some((GoalStatus::Paused, GoalStatus::Active))
+        }
         ("goal_stalled", "Resume and pivot") => Some((GoalStatus::Stalled, GoalStatus::Active)),
         ("goal_stalled", "Archive goal") => Some((GoalStatus::Stalled, GoalStatus::Archived)),
         ("goal_regression", "Pause goal") => Some((GoalStatus::Active, GoalStatus::Paused)),
@@ -691,6 +707,33 @@ pub fn evaluate_goal_checkin(
     history: &GoalCheckinHistory,
     allow_flat_increment: bool,
 ) -> CheckinEvaluation {
+    evaluate_goal_checkin_with_activity(
+        goal,
+        previous_value,
+        measured_value,
+        fresh_measurement,
+        turns_used_today,
+        history,
+        allow_flat_increment,
+        &GoalCheckinActivityContext::default(),
+    )
+}
+
+/// Evaluates delta, flat streak, regression, and stop condition for one finalized check-in round,
+/// skipping `flat_streak` increments when linked work is actively in progress/review or (for
+/// checklist goals) linked items merged since the previous check-in or step sign-offs are pending.
+#[must_use]
+#[allow(clippy::too_many_arguments)]
+pub fn evaluate_goal_checkin_with_activity(
+    goal: &Goal,
+    previous_value: Option<f64>,
+    measured_value: Option<f64>,
+    fresh_measurement: bool,
+    turns_used_today: u32,
+    history: &GoalCheckinHistory,
+    allow_flat_increment: bool,
+    activity: &GoalCheckinActivityContext,
+) -> CheckinEvaluation {
     let delta = match (previous_value, measured_value) {
         (Some(prev), Some(curr)) if prev.is_finite() && curr.is_finite() => Some(curr - prev),
         _ => None,
@@ -705,6 +748,10 @@ pub fn evaluate_goal_checkin(
         false
     };
 
+    let active_work_shields_flat = activity.has_active_linked_work
+        || (goal.kind == GoalKind::Checklist
+            && (activity.merged_items_since_prev > 0 || activity.pending_step_submissions > 0));
+
     let flat_streak =
         if !allow_flat_increment || (goal.kind == GoalKind::Numeric && goal.direction.is_none()) {
             history.prev_flat_streak
@@ -714,6 +761,8 @@ pub fn evaluate_goal_checkin(
             } else if let Some(best) = history.best_value_since_reset {
                 if is_metric_improvement(goal.kind, goal.direction, best, curr) {
                     0
+                } else if active_work_shields_flat {
+                    history.prev_flat_streak
                 } else {
                     history.prev_flat_streak.saturating_add(1)
                 }
@@ -782,6 +831,8 @@ mod tests {
             stop_after_flat_checkins: 3,
             thread_id: None,
             autonomy: crate::goal::GoalAutonomy::default(),
+            paused_reason: None,
+            paused_at: None,
             created_by: "zane".to_string(),
             created_at: String::new(),
             updated_at: String::new(),
@@ -1001,5 +1052,107 @@ BRIDGE_METRIC[p95_latency]=68.4 ms
         ] {
             assert_eq!(r.as_str().parse::<GoalStopReason>().unwrap(), r);
         }
+    }
+
+    #[test]
+    fn activity_context_shields_flat_streak_and_budget_resume_decision_maps() {
+        let hist = GoalCheckinHistory {
+            last_completed_at: Some("2026-01-01T00:00:00Z".into()),
+            best_value_since_reset: Some(150.0),
+            prev_flat_streak: 2,
+            has_baseline_round_since_reset: true,
+        };
+        let numeric = numeric_goal(GoalDirection::Lower, 10.0, Some(150.0));
+
+        // Active linked work shields numeric goals from stalling.
+        let shielded = evaluate_goal_checkin_with_activity(
+            &numeric,
+            Some(150.0),
+            Some(150.0),
+            false,
+            2,
+            &hist,
+            true,
+            &GoalCheckinActivityContext {
+                has_active_linked_work: true,
+                merged_items_since_prev: 0,
+                pending_step_submissions: 0,
+            },
+        );
+        assert_eq!(shielded.flat_streak, 2);
+        assert_eq!(shielded.stop_reason, None);
+
+        // Merged items alone do NOT shield numeric goals without metric improvement.
+        let unshielded_num = evaluate_goal_checkin_with_activity(
+            &numeric,
+            Some(150.0),
+            Some(150.0),
+            false,
+            2,
+            &hist,
+            true,
+            &GoalCheckinActivityContext {
+                has_active_linked_work: false,
+                merged_items_since_prev: 1,
+                pending_step_submissions: 1,
+            },
+        );
+        assert_eq!(unshielded_num.flat_streak, 3);
+        assert_eq!(unshielded_num.stop_reason, Some(GoalStopReason::FlatStreak));
+
+        // Checklist goals ARE shielded by merged items or pending step submissions.
+        let mut chk = numeric_goal(GoalDirection::Higher, 1.0, None);
+        chk.kind = GoalKind::Checklist;
+        chk.checklist = vec![GoalChecklistItem {
+            id: "s1".into(),
+            text: "Step 1".into(),
+            done: false,
+            proof: None,
+        }];
+        let chk_hist = GoalCheckinHistory {
+            last_completed_at: Some("2026-01-01T00:00:00Z".into()),
+            best_value_since_reset: Some(0.0),
+            prev_flat_streak: 2,
+            has_baseline_round_since_reset: true,
+        };
+        let chk_merged = evaluate_goal_checkin_with_activity(
+            &chk,
+            Some(0.0),
+            Some(0.0),
+            false,
+            2,
+            &chk_hist,
+            true,
+            &GoalCheckinActivityContext {
+                has_active_linked_work: false,
+                merged_items_since_prev: 1,
+                pending_step_submissions: 0,
+            },
+        );
+        assert_eq!(chk_merged.flat_streak, 2);
+        assert_eq!(chk_merged.stop_reason, None);
+
+        let chk_pending = evaluate_goal_checkin_with_activity(
+            &chk,
+            Some(0.0),
+            Some(0.0),
+            false,
+            2,
+            &chk_hist,
+            true,
+            &GoalCheckinActivityContext {
+                has_active_linked_work: false,
+                merged_items_since_prev: 0,
+                pending_step_submissions: 1,
+            },
+        );
+        assert_eq!(chk_pending.flat_streak, 2);
+        assert_eq!(chk_pending.stop_reason, None);
+
+        // Decision card transition for budget exhaustion.
+        assert_eq!(
+            resolve_goal_decision_transition("goal_budget_exhausted", "Resume goal"),
+            Some((GoalStatus::Paused, GoalStatus::Active))
+        );
     }
 }

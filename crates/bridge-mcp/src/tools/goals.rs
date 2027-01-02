@@ -364,6 +364,7 @@ pub(crate) async fn handle_goal_link(
                     goal_id,
                     target_kind: args.target_kind,
                     target_id,
+                    checklist_item_id: None,
                     created_by: caller.agent_id.clone(),
                 })
                 .await?;
@@ -451,6 +452,8 @@ mod tests {
             stop_after_flat_checkins: 3,
             thread_id: None,
             autonomy: bridge_core::GoalAutonomy::default(),
+            paused_reason: None,
+            paused_at: None,
             created_by: "neon-mac".to_string(),
             created_at: String::new(),
             updated_at: String::new(),

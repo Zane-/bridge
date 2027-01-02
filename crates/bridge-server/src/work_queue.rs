@@ -817,6 +817,7 @@ async fn try_hand_out_item(
             agent_id: workers[idx].agent_id.clone(),
             lease_secs: LEASE_SECS,
             allow_milestone_auto_drive,
+            allow_goal_auto_drive: false,
         };
         if store.hand_out_task(task).await?.is_some() {
             info!(

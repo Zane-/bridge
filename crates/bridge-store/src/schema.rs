@@ -873,6 +873,114 @@ CREATE INDEX IF NOT EXISTS idx_goal_checkins_pending_run
     ON goal_checkins (verification_run_id)
     WHERE status = 'awaiting_measurement';
 
+CREATE TABLE IF NOT EXISTS goal_meeting_configs (
+    id TEXT PRIMARY KEY NOT NULL,
+    goal_id TEXT NOT NULL REFERENCES goals(id) ON DELETE CASCADE,
+    title TEXT NOT NULL,
+    enabled INTEGER NOT NULL DEFAULT 1,
+    schedule_kind TEXT NOT NULL DEFAULT 'manual',
+    interval_mins INTEGER,
+    participants_json TEXT NOT NULL DEFAULT '[]',
+    scribe_agent_id TEXT,
+    agenda_prompt TEXT NOT NULL DEFAULT '',
+    discussion_rounds INTEGER NOT NULL DEFAULT 2,
+    max_turns INTEGER NOT NULL DEFAULT 8,
+    allow_actions INTEGER NOT NULL DEFAULT 1,
+    post_mode TEXT NOT NULL DEFAULT 'linked_thread_with_recap',
+    last_run_at TEXT,
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_goal_meeting_configs_goal_enabled
+    ON goal_meeting_configs (goal_id, enabled);
+
+CREATE TABLE IF NOT EXISTS goal_meetings (
+    id TEXT PRIMARY KEY NOT NULL,
+    goal_id TEXT NOT NULL REFERENCES goals(id) ON DELETE CASCADE,
+    config_id TEXT REFERENCES goal_meeting_configs(id) ON DELETE SET NULL,
+    project_slug TEXT NOT NULL,
+    title TEXT NOT NULL,
+    trigger_kind TEXT NOT NULL,
+    trigger_ref TEXT NOT NULL,
+    status TEXT NOT NULL DEFAULT 'discussing',
+    post_mode TEXT NOT NULL DEFAULT 'linked_thread_with_recap',
+    transcript_thread_id TEXT,
+    recap_message_seq INTEGER,
+    participants_json TEXT NOT NULL DEFAULT '[]',
+    scribe_agent_id TEXT,
+    agenda_prompt TEXT NOT NULL DEFAULT '',
+    allow_actions INTEGER NOT NULL DEFAULT 1,
+    discussion_rounds INTEGER NOT NULL DEFAULT 2,
+    max_turns INTEGER NOT NULL DEFAULT 8,
+    current_round INTEGER NOT NULL DEFAULT 1,
+    speaker_index INTEGER NOT NULL DEFAULT 0,
+    turns_taken INTEGER NOT NULL DEFAULT 0,
+    active_run_id TEXT,
+    recap_json TEXT,
+    started_at TEXT NOT NULL,
+    completed_at TEXT,
+    error TEXT
+);
+
+CREATE UNIQUE INDEX IF NOT EXISTS idx_goal_meetings_goal_trigger
+    ON goal_meetings (goal_id, trigger_ref);
+
+CREATE INDEX IF NOT EXISTS idx_goal_meetings_goal_started
+    ON goal_meetings (goal_id, started_at DESC, id DESC);
+
+CREATE INDEX IF NOT EXISTS idx_goal_meetings_active
+    ON goal_meetings (goal_id, status)
+    WHERE status IN ('discussing', 'committing');
+
+CREATE TABLE IF NOT EXISTS goal_step_submissions (
+    id TEXT PRIMARY KEY NOT NULL,
+    goal_id TEXT NOT NULL REFERENCES goals(id) ON DELETE CASCADE,
+    checklist_item_id TEXT NOT NULL,
+    project_slug TEXT NOT NULL,
+    submitted_by TEXT NOT NULL,
+    summary TEXT NOT NULL,
+    proof TEXT,
+    attachment_ids_json TEXT NOT NULL DEFAULT '[]',
+    item_ids_json TEXT NOT NULL DEFAULT '[]',
+    approval_id TEXT,
+    status TEXT NOT NULL DEFAULT 'pending_review',
+    reviewer_notes TEXT,
+    created_at TEXT NOT NULL,
+    decided_at TEXT
+);
+
+CREATE INDEX IF NOT EXISTS idx_goal_step_submissions_goal_step_created
+    ON goal_step_submissions (goal_id, checklist_item_id, created_at DESC);
+
+CREATE UNIQUE INDEX IF NOT EXISTS idx_goal_step_submissions_approval
+    ON goal_step_submissions (approval_id)
+    WHERE approval_id IS NOT NULL;
+
+CREATE TABLE IF NOT EXISTS goal_experiments (
+    id TEXT PRIMARY KEY NOT NULL,
+    goal_id TEXT NOT NULL REFERENCES goals(id) ON DELETE CASCADE,
+    project_slug TEXT NOT NULL,
+    title TEXT NOT NULL,
+    hypothesis TEXT NOT NULL DEFAULT '',
+    status TEXT NOT NULL DEFAULT 'proposed',
+    branch TEXT,
+    item_id TEXT,
+    pr_number INTEGER,
+    baseline_value REAL,
+    result_value REAL,
+    delta REAL,
+    attachment_ids_json TEXT NOT NULL DEFAULT '[]',
+    outcome_notes TEXT,
+    memory_id TEXT,
+    proposed_by TEXT NOT NULL,
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_goal_experiments_goal_status_updated
+    ON goal_experiments (goal_id, status, updated_at DESC, id DESC);
+
 CREATE TABLE IF NOT EXISTS user_profiles (
     handle TEXT PRIMARY KEY NOT NULL,
     display_name TEXT,
@@ -1424,6 +1532,7 @@ pub(crate) fn init_schema(conn: &Connection) -> BridgeResult<()> {
     ensure_daily_report_columns(conn)?;
     ensure_item_merge_times(conn)?;
     ensure_goal_autonomy_columns(conn)?;
+    ensure_goal_link_columns(conn)?;
     ensure_session_route_columns(conn)?;
     ensure_dispatch_control_columns(conn)?;
     ensure_attachments_columns(conn)?;
@@ -2349,85 +2458,130 @@ fn ensure_work_item_task_columns(conn: &Connection) -> BridgeResult<()> {
     Ok(())
 }
 
+const GOAL_MERGE_HOLDS_SQL: &str = "
+CREATE TABLE IF NOT EXISTS goal_item_holds (
+    item_id TEXT NOT NULL,
+    goal_id TEXT NOT NULL,
+    PRIMARY KEY (item_id, goal_id)
+);
+
+CREATE TABLE IF NOT EXISTS goal_thread_holds (
+    thread_id TEXT NOT NULL,
+    goal_id TEXT NOT NULL,
+    PRIMARY KEY (thread_id, goal_id)
+);
+
+CREATE TABLE IF NOT EXISTS pr_task_refs (
+    project_slug TEXT NOT NULL,
+    pr_number INTEGER NOT NULL,
+    item_id TEXT NOT NULL,
+    PRIMARY KEY (project_slug, pr_number, item_id)
+);
+
+CREATE TRIGGER IF NOT EXISTS goal_holds_link_ai AFTER INSERT ON goal_links
+WHEN new.target_kind = 'item' BEGIN
+    INSERT OR IGNORE INTO goal_item_holds (item_id, goal_id)
+    SELECT id, new.goal_id FROM work_items
+    WHERE id = new.target_id OR parent_id = new.target_id;
+END;
+
+DROP TRIGGER IF EXISTS goal_holds_milestone_link_ai;
+CREATE TRIGGER goal_holds_milestone_link_ai AFTER INSERT ON goal_links
+WHEN new.target_kind = 'milestone' BEGIN
+    INSERT OR IGNORE INTO goal_item_holds (item_id, goal_id)
+    SELECT w.id, new.goal_id FROM work_items w
+    WHERE w.milestone_id = new.target_id
+       OR w.parent_id IN (SELECT p.id FROM work_items p WHERE p.milestone_id = new.target_id);
+END;
+
+CREATE TRIGGER IF NOT EXISTS goal_holds_thread_link_ai AFTER INSERT ON goal_links
+WHEN new.target_kind = 'thread' BEGIN
+    INSERT OR IGNORE INTO goal_thread_holds (thread_id, goal_id)
+    VALUES (new.target_id, new.goal_id);
+END;
+
+CREATE TRIGGER IF NOT EXISTS goal_holds_goal_ai AFTER INSERT ON goals
+WHEN new.thread_id IS NOT NULL BEGIN
+    INSERT OR IGNORE INTO goal_thread_holds (thread_id, goal_id)
+    VALUES (new.thread_id, new.id);
+END;
+
+CREATE TRIGGER IF NOT EXISTS goal_holds_goal_au AFTER UPDATE OF thread_id ON goals
+WHEN new.thread_id IS NOT NULL BEGIN
+    INSERT OR IGNORE INTO goal_thread_holds (thread_id, goal_id)
+    VALUES (new.thread_id, new.id);
+END;
+
+CREATE TRIGGER IF NOT EXISTS goal_holds_meeting_ai AFTER INSERT ON goal_meetings
+WHEN new.transcript_thread_id IS NOT NULL BEGIN
+    INSERT OR IGNORE INTO goal_thread_holds (thread_id, goal_id)
+    VALUES (new.transcript_thread_id, new.goal_id);
+END;
+
+CREATE TRIGGER IF NOT EXISTS goal_holds_meeting_au
+AFTER UPDATE OF transcript_thread_id ON goal_meetings
+WHEN new.transcript_thread_id IS NOT NULL BEGIN
+    INSERT OR IGNORE INTO goal_thread_holds (thread_id, goal_id)
+    VALUES (new.transcript_thread_id, new.goal_id);
+END;
+
+DROP TRIGGER IF EXISTS goal_holds_item_ai;
+CREATE TRIGGER goal_holds_item_ai AFTER INSERT ON work_items BEGIN
+    INSERT OR IGNORE INTO goal_item_holds (item_id, goal_id)
+    SELECT new.id, goal_id FROM goal_item_holds WHERE item_id = new.parent_id;
+    INSERT OR IGNORE INTO goal_item_holds (item_id, goal_id)
+    SELECT new.id, l.goal_id FROM goal_links l
+    WHERE new.milestone_id IS NOT NULL
+      AND l.target_kind = 'milestone'
+      AND l.target_id = new.milestone_id;
+    INSERT OR IGNORE INTO pr_task_refs (project_slug, pr_number, item_id)
+    SELECT new.project_slug, new.pr_number, new.id WHERE new.pr_number IS NOT NULL;
+END;
+
+DROP TRIGGER IF EXISTS goal_holds_item_au;
+CREATE TRIGGER goal_holds_item_au
+AFTER UPDATE OF parent_id, pr_number, milestone_id ON work_items BEGIN
+    INSERT OR IGNORE INTO goal_item_holds (item_id, goal_id)
+    SELECT new.id, goal_id FROM goal_item_holds WHERE item_id = new.parent_id;
+    INSERT OR IGNORE INTO goal_item_holds (item_id, goal_id)
+    SELECT w.id, l.goal_id FROM goal_links l
+    JOIN work_items w ON w.id = new.id OR w.parent_id = new.id
+    WHERE new.milestone_id IS NOT NULL
+      AND l.target_kind = 'milestone'
+      AND l.target_id = new.milestone_id;
+    INSERT OR IGNORE INTO pr_task_refs (project_slug, pr_number, item_id)
+    SELECT new.project_slug, new.pr_number, new.id WHERE new.pr_number IS NOT NULL;
+END;
+
+INSERT OR IGNORE INTO goal_item_holds (item_id, goal_id)
+SELECT w.id, l.goal_id FROM goal_links l
+JOIN work_items w ON w.id = l.target_id OR w.parent_id = l.target_id
+WHERE l.target_kind = 'item';
+
+INSERT OR IGNORE INTO goal_item_holds (item_id, goal_id)
+SELECT w.id, l.goal_id FROM goal_links l
+JOIN work_items w ON w.milestone_id = l.target_id
+   OR w.parent_id IN (SELECT p.id FROM work_items p WHERE p.milestone_id = l.target_id)
+WHERE l.target_kind = 'milestone';
+
+INSERT OR IGNORE INTO goal_thread_holds (thread_id, goal_id)
+SELECT target_id, goal_id FROM goal_links WHERE target_kind = 'thread'
+UNION SELECT thread_id, id FROM goals WHERE thread_id IS NOT NULL
+UNION SELECT transcript_thread_id, goal_id FROM goal_meetings
+      WHERE transcript_thread_id IS NOT NULL;
+
+INSERT OR IGNORE INTO pr_task_refs (project_slug, pr_number, item_id)
+SELECT project_slug, pr_number, id FROM work_items WHERE pr_number IS NOT NULL;
+";
+
 /// Records, permanently, which work items and threads have belonged to a goal and which items each
 /// PR has been tied to, so a goal's autonomy settings cannot be shed. The tables are append-only:
 /// unlinking or deleting a goal, re-parenting a task, or moving a PR number never releases a hold.
 /// Triggers cover every write path; the trailing inserts backfill rows written before they existed.
 /// One level of parents is enough: `items::validate_parent_id` rejects anything deeper.
 fn ensure_goal_merge_holds(conn: &Connection) -> BridgeResult<()> {
-    conn.execute_batch(
-        "CREATE TABLE IF NOT EXISTS goal_item_holds (
-            item_id TEXT NOT NULL,
-            goal_id TEXT NOT NULL,
-            PRIMARY KEY (item_id, goal_id)
-        );
-
-        CREATE TABLE IF NOT EXISTS goal_thread_holds (
-            thread_id TEXT NOT NULL,
-            goal_id TEXT NOT NULL,
-            PRIMARY KEY (thread_id, goal_id)
-        );
-
-        CREATE TABLE IF NOT EXISTS pr_task_refs (
-            project_slug TEXT NOT NULL,
-            pr_number INTEGER NOT NULL,
-            item_id TEXT NOT NULL,
-            PRIMARY KEY (project_slug, pr_number, item_id)
-        );
-
-        CREATE TRIGGER IF NOT EXISTS goal_holds_link_ai AFTER INSERT ON goal_links
-        WHEN new.target_kind = 'item' BEGIN
-            INSERT OR IGNORE INTO goal_item_holds (item_id, goal_id)
-            SELECT id, new.goal_id FROM work_items
-            WHERE id = new.target_id OR parent_id = new.target_id;
-        END;
-
-        CREATE TRIGGER IF NOT EXISTS goal_holds_thread_link_ai AFTER INSERT ON goal_links
-        WHEN new.target_kind = 'thread' BEGIN
-            INSERT OR IGNORE INTO goal_thread_holds (thread_id, goal_id)
-            VALUES (new.target_id, new.goal_id);
-        END;
-
-        CREATE TRIGGER IF NOT EXISTS goal_holds_goal_ai AFTER INSERT ON goals
-        WHEN new.thread_id IS NOT NULL BEGIN
-            INSERT OR IGNORE INTO goal_thread_holds (thread_id, goal_id)
-            VALUES (new.thread_id, new.id);
-        END;
-
-        CREATE TRIGGER IF NOT EXISTS goal_holds_goal_au AFTER UPDATE OF thread_id ON goals
-        WHEN new.thread_id IS NOT NULL BEGIN
-            INSERT OR IGNORE INTO goal_thread_holds (thread_id, goal_id)
-            VALUES (new.thread_id, new.id);
-        END;
-
-        CREATE TRIGGER IF NOT EXISTS goal_holds_item_ai AFTER INSERT ON work_items BEGIN
-            INSERT OR IGNORE INTO goal_item_holds (item_id, goal_id)
-            SELECT new.id, goal_id FROM goal_item_holds WHERE item_id = new.parent_id;
-            INSERT OR IGNORE INTO pr_task_refs (project_slug, pr_number, item_id)
-            SELECT new.project_slug, new.pr_number, new.id WHERE new.pr_number IS NOT NULL;
-        END;
-
-        CREATE TRIGGER IF NOT EXISTS goal_holds_item_au
-        AFTER UPDATE OF parent_id, pr_number ON work_items BEGIN
-            INSERT OR IGNORE INTO goal_item_holds (item_id, goal_id)
-            SELECT new.id, goal_id FROM goal_item_holds WHERE item_id = new.parent_id;
-            INSERT OR IGNORE INTO pr_task_refs (project_slug, pr_number, item_id)
-            SELECT new.project_slug, new.pr_number, new.id WHERE new.pr_number IS NOT NULL;
-        END;
-
-        INSERT OR IGNORE INTO goal_item_holds (item_id, goal_id)
-        SELECT w.id, l.goal_id FROM goal_links l
-        JOIN work_items w ON w.id = l.target_id OR w.parent_id = l.target_id
-        WHERE l.target_kind = 'item';
-
-        INSERT OR IGNORE INTO goal_thread_holds (thread_id, goal_id)
-        SELECT target_id, goal_id FROM goal_links WHERE target_kind = 'thread'
-        UNION SELECT thread_id, id FROM goals WHERE thread_id IS NOT NULL;
-
-        INSERT OR IGNORE INTO pr_task_refs (project_slug, pr_number, item_id)
-        SELECT project_slug, pr_number, id FROM work_items WHERE pr_number IS NOT NULL;",
-    )
-    .map_err(|err| map_sqlite_err("init goal merge holds", &err))
+    conn.execute_batch(GOAL_MERGE_HOLDS_SQL)
+        .map_err(|err| map_sqlite_err("init goal merge holds", &err))
 }
 
 /// Ensures `daily_reports` rows record whether they include agent or goal data. Defaults to `1`
@@ -2482,18 +2636,74 @@ fn ensure_item_merge_times(conn: &Connection) -> BridgeResult<()> {
     .map_err(|err| map_sqlite_err("init item merge times", &err))
 }
 
-/// Ensures `goals` tables written before per-goal autonomy gain its columns. The defaults keep
-/// existing goals as they were: agent edits follow the project, and PRs need an approval card.
+/// Ensures `goals` tables gain per-goal autonomy, crew, and pause-tracking columns.
+/// Conservative defaults keep existing goals unchanged (`plan_and_build` when `agent_edits = 1`,
+/// `advise` when `agent_edits = 0`; `auto_drive = 0`, `auto_merge = 0`, `auto_resume_daily = 0`).
 fn ensure_goal_autonomy_columns(conn: &Connection) -> BridgeResult<()> {
     let columns = table_columns(conn, "goals")?;
-    for (name, default) in [("agent_edits", 1), ("auto_merge", 0)] {
+    for (name, ddl) in [
+        (
+            "agent_edits",
+            "ALTER TABLE goals ADD COLUMN agent_edits INTEGER NOT NULL DEFAULT 1",
+        ),
+        (
+            "auto_merge",
+            "ALTER TABLE goals ADD COLUMN auto_merge INTEGER NOT NULL DEFAULT 0",
+        ),
+        (
+            "autonomy_level",
+            "ALTER TABLE goals ADD COLUMN autonomy_level TEXT NOT NULL DEFAULT 'plan_and_build'",
+        ),
+        (
+            "auto_drive",
+            "ALTER TABLE goals ADD COLUMN auto_drive INTEGER NOT NULL DEFAULT 0",
+        ),
+        (
+            "auto_resume_daily",
+            "ALTER TABLE goals ADD COLUMN auto_resume_daily INTEGER NOT NULL DEFAULT 0",
+        ),
+        (
+            "max_concurrent_tasks",
+            "ALTER TABLE goals ADD COLUMN max_concurrent_tasks INTEGER NOT NULL DEFAULT 2",
+        ),
+        (
+            "crew_json",
+            "ALTER TABLE goals ADD COLUMN crew_json TEXT NOT NULL DEFAULT '[]'",
+        ),
+        (
+            "paused_reason",
+            "ALTER TABLE goals ADD COLUMN paused_reason TEXT",
+        ),
+        ("paused_at", "ALTER TABLE goals ADD COLUMN paused_at TEXT"),
+    ] {
         if !columns.contains(name) {
-            conn.execute(
-                &format!("ALTER TABLE goals ADD COLUMN {name} INTEGER NOT NULL DEFAULT {default}"),
-                [],
-            )
-            .map_err(|err| map_sqlite_err("migrate goals autonomy columns", &err))?;
+            conn.execute(ddl, [])
+                .map_err(|err| map_sqlite_err(&format!("migrate goals.{name}"), &err))?;
+            if name == "autonomy_level" {
+                conn.execute(
+                    "UPDATE goals
+                     SET autonomy_level = CASE
+                         WHEN agent_edits = 0 THEN 'advise'
+                         ELSE 'plan_and_build'
+                     END",
+                    [],
+                )
+                .map_err(|err| map_sqlite_err("backfill goals.autonomy_level", &err))?;
+            }
         }
+    }
+    Ok(())
+}
+
+/// Ensures `goal_links` gains the optional `checklist_item_id` column.
+fn ensure_goal_link_columns(conn: &Connection) -> BridgeResult<()> {
+    let columns = table_columns(conn, "goal_links")?;
+    if !columns.contains("checklist_item_id") {
+        conn.execute(
+            "ALTER TABLE goal_links ADD COLUMN checklist_item_id TEXT",
+            [],
+        )
+        .map_err(|err| map_sqlite_err("migrate goal_links.checklist_item_id", &err))?;
     }
     Ok(())
 }
@@ -2740,9 +2950,12 @@ mod tests {
         // Recreate a database written by a hub that had goals but no holds.
         conn.execute_batch(
             "DROP TRIGGER goal_holds_link_ai;
+             DROP TRIGGER goal_holds_milestone_link_ai;
              DROP TRIGGER goal_holds_thread_link_ai;
              DROP TRIGGER goal_holds_goal_ai;
              DROP TRIGGER goal_holds_goal_au;
+             DROP TRIGGER goal_holds_meeting_ai;
+             DROP TRIGGER goal_holds_meeting_au;
              DROP TRIGGER goal_holds_item_ai;
              DROP TRIGGER goal_holds_item_au;
              DROP TABLE goal_item_holds;
@@ -3253,5 +3466,175 @@ mod tests {
         assert_eq!(thread_count(), 6);
         assert_eq!(thread_id_of("g-tagged"), tagged_tid);
         assert_eq!(thread_id_of("g-legacy"), legacy_tid);
+    }
+
+    const LEGACY_GOAL_AUTONOMY_AND_MILESTONE_SQL: &str = "
+        CREATE TABLE goals (
+            id TEXT PRIMARY KEY NOT NULL,
+            project_slug TEXT NOT NULL,
+            title TEXT NOT NULL,
+            statement TEXT NOT NULL DEFAULT '',
+            kind TEXT NOT NULL DEFAULT 'numeric',
+            status TEXT NOT NULL DEFAULT 'active',
+            metric_name TEXT,
+            metric_unit TEXT,
+            direction TEXT,
+            verify_suite TEXT,
+            baseline_value REAL,
+            current_value REAL,
+            target_value REAL,
+            checklist_json TEXT NOT NULL DEFAULT '[]',
+            daily_turn_budget INTEGER NOT NULL DEFAULT 10,
+            checkin_cadence TEXT NOT NULL DEFAULT 'manual',
+            stop_after_flat_checkins INTEGER NOT NULL DEFAULT 3,
+            thread_id TEXT,
+            created_by TEXT NOT NULL,
+            created_at TEXT NOT NULL,
+            updated_at TEXT NOT NULL,
+            agent_edits INTEGER NOT NULL DEFAULT 1,
+            auto_merge INTEGER NOT NULL DEFAULT 0
+        );
+        CREATE TABLE goal_links (
+            goal_id TEXT NOT NULL REFERENCES goals(id) ON DELETE CASCADE,
+            target_kind TEXT NOT NULL,
+            target_id TEXT NOT NULL,
+            created_by TEXT NOT NULL,
+            created_at TEXT NOT NULL,
+            PRIMARY KEY (goal_id, target_kind, target_id)
+        );
+        CREATE TABLE work_items (
+            id TEXT PRIMARY KEY NOT NULL,
+            project_slug TEXT NOT NULL,
+            external_id TEXT,
+            title TEXT NOT NULL,
+            kind TEXT NOT NULL,
+            status TEXT NOT NULL,
+            priority TEXT NOT NULL,
+            description TEXT NOT NULL DEFAULT '',
+            author_id TEXT NOT NULL,
+            author_model TEXT,
+            assignee_id TEXT,
+            claimed_at TEXT,
+            lease_expires_at TEXT,
+            lease_note TEXT,
+            claim_scope TEXT,
+            claim_session TEXT,
+            pr_number INTEGER,
+            pr_url TEXT,
+            branch TEXT,
+            head_sha TEXT,
+            checks_status TEXT,
+            is_draft INTEGER NOT NULL DEFAULT 0,
+            is_fork INTEGER NOT NULL DEFAULT 0,
+            parent_id TEXT,
+            blocked_by_json TEXT NOT NULL DEFAULT '[]',
+            acceptance_criteria_json TEXT NOT NULL DEFAULT '[]',
+            external_readonly INTEGER NOT NULL DEFAULT 0,
+            milestone_id TEXT,
+            created_at TEXT NOT NULL,
+            updated_at TEXT NOT NULL
+        );
+        INSERT INTO goals (id, project_slug, title, created_by, created_at, updated_at, agent_edits, auto_merge)
+        VALUES
+            ('g-advise', 'alpha', 'Advised', 'operator', '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z', 0, 0),
+            ('g-build', 'alpha', 'Build', 'operator', '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z', 1, 0);
+        INSERT INTO work_items (id, project_slug, title, kind, status, priority, author_id, parent_id, pr_number, milestone_id, created_at, updated_at)
+        VALUES
+            ('ms-parent', 'alpha', 'Milestone parent', 'task', 'ready', 'P1', 'agent-a', NULL, 21, 'ms-1', '', ''),
+            ('ms-child', 'alpha', 'Milestone child', 'pr', 'ready', 'P1', 'agent-a', 'ms-parent', 22, NULL, '', '');
+        INSERT INTO goal_links (goal_id, target_kind, target_id, created_by, created_at)
+        VALUES ('g-advise', 'milestone', 'ms-1', 'operator', '');";
+
+    #[test]
+    fn init_schema_migrates_goal_autonomy_columns_and_milestone_holds_transitivity() {
+        let conn = Connection::open_in_memory().unwrap();
+        conn.execute_batch(LEGACY_GOAL_AUTONOMY_AND_MILESTONE_SQL)
+            .unwrap();
+        init_schema(&conn).unwrap();
+        init_schema(&conn).unwrap();
+
+        let goal_cols = table_columns(&conn, "goals").unwrap();
+        for col in [
+            "autonomy_level",
+            "auto_drive",
+            "auto_resume_daily",
+            "max_concurrent_tasks",
+            "crew_json",
+            "paused_reason",
+            "paused_at",
+        ] {
+            assert!(goal_cols.contains(col), "missing goals.{col}");
+        }
+        assert!(
+            table_columns(&conn, "goal_links")
+                .unwrap()
+                .contains("checklist_item_id")
+        );
+
+        let level_of = |id: &str| -> String {
+            conn.query_row(
+                "SELECT autonomy_level FROM goals WHERE id = ?1",
+                [id],
+                |r| r.get(0),
+            )
+            .unwrap()
+        };
+        assert_eq!(level_of("g-advise"), "advise");
+        assert_eq!(level_of("g-build"), "plan_and_build");
+
+        // Pre-existing milestone-linked parent & child PRs are backfilled into goal_item_holds.
+        let held = Some("g-advise".to_string());
+        assert_eq!(
+            crate::goals::goal_holding_pr(&conn, "alpha", 21).unwrap(),
+            held
+        );
+        assert_eq!(
+            crate::goals::goal_holding_pr(&conn, "alpha", 22).unwrap(),
+            held
+        );
+        assert!(
+            !crate::goals::goal_scope_allows_agent_edits(&conn, "alpha", "item:ms-parent").unwrap()
+        );
+        assert!(
+            !crate::goals::goal_scope_allows_agent_edits(&conn, "alpha", "item:ms-child").unwrap()
+        );
+
+        // New item inserted directly into the linked milestone inherits holds immediately.
+        conn.execute(
+            "INSERT INTO work_items (id, project_slug, title, kind, status, priority, author_id, pr_number, milestone_id, created_at, updated_at)
+             VALUES ('ms-new', 'alpha', 'Later task', 'task', 'ready', 'P1', 'agent-a', 23, 'ms-1', '', '')",
+            [],
+        )
+        .unwrap();
+        assert_eq!(
+            crate::goals::goal_holding_pr(&conn, "alpha", 23).unwrap(),
+            held
+        );
+
+        // Existing unlinked item + child moved into the linked milestone inherit holds immediately.
+        conn.execute_batch(
+            "INSERT INTO work_items (id, project_slug, title, kind, status, priority, author_id, parent_id, pr_number, milestone_id, created_at, updated_at)
+             VALUES
+                ('moved-parent', 'alpha', 'Moved', 'task', 'ready', 'P1', 'agent-a', NULL, 24, NULL, '', ''),
+                ('moved-child', 'alpha', 'Moved child', 'pr', 'ready', 'P1', 'agent-a', 'moved-parent', 25, NULL, '', '');",
+        )
+        .unwrap();
+        assert_eq!(
+            crate::goals::goal_holding_pr(&conn, "alpha", 24).unwrap(),
+            None
+        );
+        conn.execute(
+            "UPDATE work_items SET milestone_id = 'ms-1' WHERE id = 'moved-parent'",
+            [],
+        )
+        .unwrap();
+        assert_eq!(
+            crate::goals::goal_holding_pr(&conn, "alpha", 24).unwrap(),
+            held
+        );
+        assert_eq!(
+            crate::goals::goal_holding_pr(&conn, "alpha", 25).unwrap(),
+            held
+        );
     }
 }

@@ -1055,6 +1055,7 @@ async fn a_work_queue_handout_is_the_owners_until_a_member_joins() {
             agent_id: "opus-mac".to_string(),
             lease_secs: 600,
             allow_milestone_auto_drive: false,
+            allow_goal_auto_drive: false,
         })
         .await
         .unwrap()
@@ -1279,6 +1280,7 @@ async fn try_auto_handout(
             agent_id: "opus-mac".to_string(),
             lease_secs: 600,
             allow_milestone_auto_drive,
+            allow_goal_auto_drive: false,
         })
         .await
         .unwrap()

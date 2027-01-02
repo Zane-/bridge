@@ -3590,6 +3590,201 @@ pub trait BridgeStore: Send + Sync {
         ))
     }
 
+    // --- Goal meetings, checklist step submissions, experiments, and daily budget auto-resume ---
+
+    /// Lists repeatable meeting configurations for `goal_id`, ordered by creation time.
+    async fn list_goal_meeting_configs(
+        &self,
+        goal_id: &str,
+    ) -> BridgeResult<Vec<crate::GoalMeetingConfig>> {
+        let _ = goal_id;
+        Ok(Vec::new())
+    }
+
+    /// Fetches a single repeatable meeting configuration by ID.
+    async fn get_goal_meeting_config(
+        &self,
+        config_id: &str,
+    ) -> BridgeResult<Option<crate::GoalMeetingConfig>> {
+        let _ = config_id;
+        Ok(None)
+    }
+
+    /// Creates or updates a repeatable meeting configuration on a goal.
+    async fn upsert_goal_meeting_config(
+        &self,
+        input: crate::UpsertGoalMeetingConfig,
+    ) -> BridgeResult<crate::GoalMeetingConfig> {
+        let _ = input;
+        Err(goal_meetings_unsupported())
+    }
+
+    /// Deletes a repeatable meeting configuration on `goal_id`, returning `true` if a row existed.
+    async fn delete_goal_meeting_config(
+        &self,
+        goal_id: &str,
+        config_id: &str,
+    ) -> BridgeResult<bool> {
+        let _ = (goal_id, config_id);
+        Err(goal_meetings_unsupported())
+    }
+
+    /// Lists all enabled meeting configurations belonging to currently `active` goals across projects.
+    async fn list_enabled_goal_meeting_configs(
+        &self,
+    ) -> BridgeResult<Vec<(crate::Goal, crate::GoalMeetingConfig)>> {
+        Ok(Vec::new())
+    }
+
+    /// Opens a new multi-agent [`crate::GoalMeeting`] run idempotently on `(goal_id, trigger_ref)`.
+    /// Returns `Ok(None)` when deduplicated or skipped because another meeting is already active.
+    async fn create_goal_meeting(
+        &self,
+        input: crate::CreateGoalMeeting,
+    ) -> BridgeResult<Option<crate::GoalMeeting>> {
+        let _ = input;
+        Err(goal_meetings_unsupported())
+    }
+
+    /// Fetches a single [`crate::GoalMeeting`] run by ID.
+    async fn get_goal_meeting(&self, meeting_id: &str) -> BridgeResult<Option<crate::GoalMeeting>> {
+        let _ = meeting_id;
+        Ok(None)
+    }
+
+    /// Lists [`crate::GoalMeeting`] runs for `goal_id`, newest first.
+    async fn list_goal_meetings(
+        &self,
+        goal_id: &str,
+        limit: usize,
+    ) -> BridgeResult<Vec<crate::GoalMeeting>> {
+        let _ = (goal_id, limit);
+        Ok(Vec::new())
+    }
+
+    /// Lists all active (`discussing` / `committing`) meetings across all projects.
+    async fn list_active_goal_meetings(&self) -> BridgeResult<Vec<crate::GoalMeeting>> {
+        Ok(Vec::new())
+    }
+
+    /// Applies an incremental state-machine update to a [`crate::GoalMeeting`].
+    async fn advance_goal_meeting(
+        &self,
+        meeting_id: &str,
+        patch: crate::AdvanceGoalMeeting,
+    ) -> BridgeResult<crate::GoalMeeting> {
+        let _ = (meeting_id, patch);
+        Err(goal_meetings_unsupported())
+    }
+
+    /// Atomically marks a [`crate::GoalMeeting`] completed with its structured recap and optional
+    /// tracking-thread recap message sequence.
+    async fn finalize_goal_meeting(
+        &self,
+        meeting_id: &str,
+        recap: crate::GoalMeetingRecap,
+        recap_message_seq: Option<i64>,
+    ) -> BridgeResult<crate::GoalMeeting> {
+        let _ = (meeting_id, recap, recap_message_seq);
+        Err(goal_meetings_unsupported())
+    }
+
+    /// Atomically cancels an active [`crate::GoalMeeting`] with an optional reason.
+    async fn cancel_goal_meeting(
+        &self,
+        meeting_id: &str,
+        error: Option<&str>,
+    ) -> BridgeResult<crate::GoalMeeting> {
+        let _ = (meeting_id, error);
+        Err(goal_meetings_unsupported())
+    }
+
+    /// Submits a qualitative checklist step for human sign-off, creating (or reusing) a
+    /// deduplicated `goal_step_signoff` Decision card.
+    async fn create_goal_step_submission(
+        &self,
+        input: crate::SubmitGoalStep,
+    ) -> BridgeResult<crate::GoalStepSubmission> {
+        let _ = input;
+        Err(goal_meetings_unsupported())
+    }
+
+    /// Lists checklist step submissions for `goal_id`, optionally filtered by status, newest first.
+    async fn list_goal_step_submissions(
+        &self,
+        goal_id: &str,
+        status: Option<crate::GoalStepSubmissionStatus>,
+    ) -> BridgeResult<Vec<crate::GoalStepSubmission>> {
+        let _ = (goal_id, status);
+        Ok(Vec::new())
+    }
+
+    /// Lists approval IDs of decided `goal_step_signoff` cards whose submissions are still
+    /// `pending_review`.
+    async fn list_unapplied_goal_step_signoff_decisions(&self) -> BridgeResult<Vec<String>> {
+        Ok(Vec::new())
+    }
+
+    /// Atomically reconciles a decided `goal_step_signoff` Decision card, ticking the checklist
+    /// item and recording checklist audit evidence when approved.
+    async fn apply_goal_step_signoff_decision(
+        &self,
+        approval_id: &str,
+    ) -> BridgeResult<Option<crate::GoalStepDecisionOutcome>> {
+        let _ = approval_id;
+        Ok(None)
+    }
+
+    /// Creates or updates a structured [`crate::GoalExperiment`] on a goal.
+    async fn upsert_goal_experiment(
+        &self,
+        input: crate::UpsertGoalExperiment,
+    ) -> BridgeResult<crate::GoalExperiment> {
+        let _ = input;
+        Err(goal_meetings_unsupported())
+    }
+
+    /// Lists experiments for `goal_id`, optionally filtered by status, most recently updated first.
+    async fn list_goal_experiments(
+        &self,
+        goal_id: &str,
+        status: Option<crate::GoalExperimentStatus>,
+        limit: usize,
+    ) -> BridgeResult<Vec<crate::GoalExperiment>> {
+        let _ = (goal_id, status, limit);
+        Ok(Vec::new())
+    }
+
+    /// Fetches a single [`crate::GoalExperiment`] by ID.
+    async fn get_goal_experiment(
+        &self,
+        experiment_id: &str,
+    ) -> BridgeResult<Option<crate::GoalExperiment>> {
+        let _ = experiment_id;
+        Ok(None)
+    }
+
+    /// Lists goals paused due to `budget_exhausted` with `auto_resume_daily = true` whose
+    /// `paused_at` UTC date is strictly before `today_utc_date` (`YYYY-MM-DD`).
+    async fn list_budget_paused_goals_due_for_daily_resume(
+        &self,
+        today_utc_date: &str,
+    ) -> BridgeResult<Vec<crate::Goal>> {
+        let _ = today_utc_date;
+        Ok(Vec::new())
+    }
+
+    /// Atomically resumes a `budget_exhausted`-paused goal with `auto_resume_daily = true` when
+    /// its `paused_at` UTC date is strictly before `today_utc_date`.
+    async fn auto_resume_budget_paused_goal(
+        &self,
+        goal_id: &str,
+        today_utc_date: &str,
+    ) -> BridgeResult<Option<crate::Goal>> {
+        let _ = (goal_id, today_utc_date);
+        Ok(None)
+    }
+
     /// Fetches raw icon image bytes for a project slug, if a custom icon is stored.
     async fn get_project_icon(&self, slug: &str) -> BridgeResult<Option<crate::StoredProjectIcon>> {
         let _ = slug;
@@ -4640,4 +4835,8 @@ fn context_hooks_unsupported() -> crate::BridgeError {
 
 fn flows_unsupported() -> crate::BridgeError {
     crate::BridgeError::Storage("flows are not implemented for this store".to_string())
+}
+
+fn goal_meetings_unsupported() -> crate::BridgeError {
+    crate::BridgeError::Storage("goal meetings are not implemented for this store".to_string())
 }

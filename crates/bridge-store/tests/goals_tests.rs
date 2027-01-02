@@ -8,12 +8,18 @@
 )]
 
 use bridge_core::{
-    AddGoalLink, AgentRole, BridgeError, BridgeStore, ChatSearchQuery, CreateAttachment,
-    CreateGoal, CreateItem, CreateMilestone, CreateThread, CreateVerificationRun, ForumThread,
-    GoalCheckinCadence, GoalChecklistItem, GoalDirection, GoalEvidenceSource, GoalFilter, GoalKind,
-    GoalLinkKind, GoalStatus, HubEvent, ItemKind, ItemStatus, MessageSource, PostMessage, Priority,
-    RecordGoalEvidence, SearchScope, THREAD_CATEGORY_GOALS, THREAD_TAG_GOAL_DRAFT, UpdateGoal,
-    UpdateGoalAutonomy, UpdateVerificationRun, UpsertProject, VerificationState, thread_channel,
+    AddGoalLink, AdvanceGoalMeeting, AgentRole, BridgeError, BridgeStore, ChatSearchQuery,
+    CreateAttachment, CreateGoal, CreateGoalCheckin, CreateGoalMeeting, CreateItem,
+    CreateMilestone, CreateThread, CreateVerificationRun, DecideApproval, FinalizeGoalCheckin,
+    ForumThread, GOAL_STEP_SIGNOFF_APPROVE_OPTION, GOAL_STEP_SIGNOFF_ITERATE_OPTION,
+    GoalAutonomyLevel, GoalCheckinCadence, GoalCheckinTrigger, GoalChecklistItem, GoalCrewMember,
+    GoalCrewRole, GoalDirection, GoalEvidenceSource, GoalExperimentStatus, GoalFilter, GoalKind,
+    GoalLinkKind, GoalMeetingPostMode, GoalMeetingRecap, GoalMeetingScheduleKind,
+    GoalMeetingStatus, GoalMeetingTriggerKind, GoalStatus, GoalStepSubmissionStatus,
+    GoalStopReason, HubEvent, ItemKind, ItemStatus, MessageSource, PostMessage, Priority,
+    RecordGoalEvidence, SearchScope, SubmitGoalStep, THREAD_CATEGORY_GOALS, THREAD_TAG_GOAL_DRAFT,
+    UpdateGoal, UpdateGoalAutonomy, UpdateItem, UpdateVerificationRun, UpsertGoalExperiment,
+    UpsertGoalMeetingConfig, UpsertProject, VerificationState, thread_channel,
 };
 use bridge_store::SqliteStore;
 
@@ -498,6 +504,7 @@ async fn goal_links_enforce_same_project_and_are_idempotent() {
                 goal_id: goal.id.clone(),
                 target_kind: GoalLinkKind::Item,
                 target_id: other_item.id,
+                checklist_item_id: None,
                 created_by: "neon-mac".to_string(),
             })
             .await,
@@ -516,6 +523,7 @@ async fn goal_links_enforce_same_project_and_are_idempotent() {
                 goal_id: goal.id.clone(),
                 target_kind: kind,
                 target_id: tid.to_string(),
+                checklist_item_id: None,
                 created_by: "neon-mac".to_string(),
             })
             .await
@@ -694,6 +702,7 @@ async fn first_measurement_past_target_does_not_lock_goal_and_delete_milestone_c
             goal_id: goal.id.clone(),
             target_kind: GoalLinkKind::Milestone,
             target_id: ms.id.clone(),
+            checklist_item_id: None,
             created_by: "zane".to_string(),
         })
         .await
@@ -942,6 +951,7 @@ async fn goal_pr_hold_is_permanent_and_follows_tasks_and_prs() {
             goal_id: goal.id.clone(),
             target_kind: GoalLinkKind::Item,
             target_id: task.id.clone(),
+            checklist_item_id: None,
             created_by: "zane".to_string(),
         })
         .await
@@ -1080,6 +1090,7 @@ async fn goal_autonomy_applies_to_its_scopes_and_one_strict_goal_wins() {
                 goal_id: goal.id.clone(),
                 target_kind: kind,
                 target_id: target.clone(),
+                checklist_item_id: None,
                 created_by: "zane".to_string(),
             })
             .await
@@ -1115,11 +1126,12 @@ async fn goal_autonomy_applies_to_its_scopes_and_one_strict_goal_wins() {
         strict.id.clone(),
         UpdateGoalAutonomy {
             agent_edits: Some(false),
-            auto_merge: None,
+            ..Default::default()
         },
     )
     .await;
     assert!(!updated.autonomy.agent_edits && !updated.autonomy.auto_merge);
+    assert_eq!(updated.autonomy.autonomy_level, GoalAutonomyLevel::Advise);
     for scope in &scopes {
         assert!(!allows(scope.clone()).await, "{scope}");
     }
@@ -1149,10 +1161,10 @@ async fn goal_autonomy_applies_to_its_scopes_and_one_strict_goal_wins() {
 
     // Auto-merge needs every goal behind the PR to opt in.
     let opt_in = UpdateGoalAutonomy {
-        agent_edits: None,
         auto_merge: Some(true),
+        ..Default::default()
     };
-    set(open.id.clone(), opt_in).await;
+    set(open.id.clone(), opt_in.clone()).await;
     assert_eq!(
         store.goal_holding_pr("bridge", 9).await.unwrap(),
         Some(strict.id.clone())
@@ -1486,5 +1498,894 @@ async fn delete_goal_archives_attached_goal_draft_thread_but_preserves_normal_go
             .archived_at
             .is_none(),
         "regular goal tracking thread should stay unarchived"
+    );
+}
+
+#[tokio::test]
+async fn goal_autonomy_crew_and_checklist_link_tagging_persist_cleanly() {
+    let store = setup_store().await;
+    let goal = store
+        .create_goal(CreateGoal {
+            project_slug: "bridge".to_string(),
+            title: "Autonomous checklist goal".to_string(),
+            statement: "Ship verified milestones.".to_string(),
+            kind: GoalKind::Checklist,
+            status: Some(GoalStatus::Active),
+            metric_name: None,
+            metric_unit: None,
+            direction: None,
+            verify_suite: None,
+            baseline_value: None,
+            target_value: None,
+            checklist: vec![
+                GoalChecklistItem {
+                    id: "step-1".to_string(),
+                    text: "Implement core engine".to_string(),
+                    done: false,
+                    proof: None,
+                },
+                GoalChecklistItem {
+                    id: "step-2".to_string(),
+                    text: "Verify end to end".to_string(),
+                    done: false,
+                    proof: None,
+                },
+            ],
+            daily_turn_budget: Some(15),
+            checkin_cadence: Some(GoalCheckinCadence::Every6h),
+            stop_after_flat_checkins: Some(3),
+            thread_id: None,
+            created_by: "operator".to_string(),
+        })
+        .await
+        .expect("create goal");
+
+    let updated = store
+        .set_goal_autonomy(
+            &goal.id,
+            UpdateGoalAutonomy {
+                autonomy_level: Some(GoalAutonomyLevel::FullAuto),
+                max_concurrent_tasks: Some(3),
+                crew: Some(vec![
+                    GoalCrewMember {
+                        agent_id: "Agent-A".to_string(),
+                        role: GoalCrewRole::Lead,
+                    },
+                    GoalCrewMember {
+                        agent_id: "agent-a".to_string(),
+                        role: GoalCrewRole::Critic,
+                    },
+                    GoalCrewMember {
+                        agent_id: "agent-b".to_string(),
+                        role: GoalCrewRole::Builder,
+                    },
+                ]),
+                ..Default::default()
+            },
+        )
+        .await
+        .expect("set full auto autonomy");
+    assert_eq!(updated.autonomy.autonomy_level, GoalAutonomyLevel::FullAuto);
+    assert!(updated.autonomy.agent_edits);
+    assert!(updated.autonomy.auto_drive);
+    assert!(updated.autonomy.auto_merge);
+    assert!(updated.autonomy.auto_resume_daily);
+    assert_eq!(updated.autonomy.max_concurrent_tasks, 3);
+    assert_eq!(updated.autonomy.crew.len(), 2);
+    assert_eq!(updated.autonomy.crew[0].agent_id, "Agent-A");
+    assert_eq!(updated.autonomy.crew[1].role, GoalCrewRole::Builder);
+
+    // Link a task to a specific checklist step; invalid checklist ID is rejected.
+    let task = store
+        .create_item(CreateItem {
+            project_slug: "bridge".to_string(),
+            external_id: None,
+            title: "Build core".to_string(),
+            kind: ItemKind::Task,
+            status: Some(ItemStatus::Ready),
+            priority: Priority::P1,
+            description: String::new(),
+            author_id: "agent-a".to_string(),
+            author_model: None,
+            pr_number: None,
+            pr_url: None,
+            branch: None,
+            head_sha: None,
+            checks_status: None,
+            is_draft: false,
+            is_fork: false,
+            parent_id: None,
+            blocked_by: Vec::new(),
+            acceptance_criteria: Vec::new(),
+            external_readonly: false,
+            milestone_id: None,
+            from_github_sync: false,
+            allow_checks_event: false,
+        })
+        .await
+        .expect("create task");
+    assert!(matches!(
+        store
+            .add_goal_link(AddGoalLink {
+                goal_id: goal.id.clone(),
+                target_kind: GoalLinkKind::Item,
+                target_id: task.id.clone(),
+                checklist_item_id: Some("missing-step".to_string()),
+                created_by: "agent-a".to_string(),
+            })
+            .await,
+        Err(BridgeError::InvalidInput(_))
+    ));
+    let link = store
+        .add_goal_link(AddGoalLink {
+            goal_id: goal.id.clone(),
+            target_kind: GoalLinkKind::Item,
+            target_id: task.id.clone(),
+            checklist_item_id: Some("step-1".to_string()),
+            created_by: "agent-a".to_string(),
+        })
+        .await
+        .expect("add link with checklist_item_id");
+    assert_eq!(link.checklist_item_id.as_deref(), Some("step-1"));
+    // Re-adding without checklist_item_id preserves existing checklist_item_id.
+    let kept = store
+        .add_goal_link(AddGoalLink {
+            goal_id: goal.id.clone(),
+            target_kind: GoalLinkKind::Item,
+            target_id: task.id,
+            checklist_item_id: None,
+            created_by: "agent-a".to_string(),
+        })
+        .await
+        .expect("idempotent relink");
+    assert_eq!(kept.checklist_item_id.as_deref(), Some("step-1"));
+}
+
+#[tokio::test]
+async fn goal_meeting_configs_and_meeting_lifecycle_crud_and_dedup() {
+    let store = setup_store().await;
+    let goal = store
+        .create_goal(CreateGoal {
+            project_slug: "bridge".to_string(),
+            title: "Meeting test goal".to_string(),
+            statement: String::new(),
+            kind: GoalKind::Checklist,
+            status: Some(GoalStatus::Active),
+            metric_name: None,
+            metric_unit: None,
+            direction: None,
+            verify_suite: None,
+            baseline_value: None,
+            target_value: None,
+            checklist: Vec::new(),
+            daily_turn_budget: Some(20),
+            checkin_cadence: None,
+            stop_after_flat_checkins: None,
+            thread_id: None,
+            created_by: "operator".to_string(),
+        })
+        .await
+        .expect("create goal");
+
+    let cfg = store
+        .upsert_goal_meeting_config(UpsertGoalMeetingConfig {
+            id: None,
+            goal_id: goal.id.clone(),
+            title: "Crew Strategy Sync".to_string(),
+            enabled: true,
+            schedule_kind: GoalMeetingScheduleKind::Interval,
+            interval_mins: Some(360),
+            participants: vec![
+                GoalCrewMember {
+                    agent_id: "agent-a".to_string(),
+                    role: GoalCrewRole::Lead,
+                },
+                GoalCrewMember {
+                    agent_id: "agent-b".to_string(),
+                    role: GoalCrewRole::Builder,
+                },
+            ],
+            scribe_agent_id: Some("agent-a".to_string()),
+            agenda_prompt: "Review blockers and plan next wave.".to_string(),
+            discussion_rounds: 2,
+            max_turns: 8,
+            allow_actions: true,
+            post_mode: GoalMeetingPostMode::LinkedThreadWithRecap,
+        })
+        .await
+        .expect("upsert meeting config");
+    assert_eq!(cfg.title, "Crew Strategy Sync");
+    assert_eq!(cfg.interval_mins, Some(360));
+    assert_eq!(
+        store
+            .list_goal_meeting_configs(&goal.id)
+            .await
+            .unwrap()
+            .len(),
+        1
+    );
+    assert_eq!(
+        store
+            .list_enabled_goal_meeting_configs()
+            .await
+            .unwrap()
+            .len(),
+        1
+    );
+
+    // Update existing config in place.
+    let updated_cfg = store
+        .upsert_goal_meeting_config(UpsertGoalMeetingConfig {
+            id: Some(cfg.id.clone()),
+            goal_id: goal.id.clone(),
+            title: "Crew Sync v2".to_string(),
+            enabled: true,
+            schedule_kind: GoalMeetingScheduleKind::OnQueueEmpty,
+            interval_mins: None,
+            participants: cfg.participants.clone(),
+            scribe_agent_id: cfg.scribe_agent_id.clone(),
+            agenda_prompt: cfg.agenda_prompt.clone(),
+            discussion_rounds: 2,
+            max_turns: 10,
+            allow_actions: true,
+            post_mode: GoalMeetingPostMode::LinkedThreadWithRecap,
+        })
+        .await
+        .expect("update meeting config");
+    assert_eq!(updated_cfg.id, cfg.id);
+    assert_eq!(updated_cfg.title, "Crew Sync v2");
+
+    // Start a meeting run; duplicate trigger_ref and skip_if_active deduplicate cleanly.
+    let meeting = store
+        .create_goal_meeting(CreateGoalMeeting {
+            goal_id: goal.id.clone(),
+            config_id: Some(cfg.id.clone()),
+            title: updated_cfg.title.clone(),
+            trigger_kind: GoalMeetingTriggerKind::Manual,
+            trigger_ref: "manual:1".to_string(),
+            post_mode: GoalMeetingPostMode::LinkedThreadWithRecap,
+            transcript_thread_id: None,
+            participants: updated_cfg.participants.clone(),
+            scribe_agent_id: updated_cfg.scribe_agent_id.clone(),
+            agenda_prompt: updated_cfg.agenda_prompt.clone(),
+            allow_actions: true,
+            discussion_rounds: 2,
+            max_turns: 10,
+            skip_if_active: true,
+        })
+        .await
+        .expect("create meeting")
+        .expect("new meeting");
+    assert_eq!(meeting.status, GoalMeetingStatus::Discussing);
+    assert_eq!(meeting.current_round, 1);
+    assert_eq!(store.list_active_goal_meetings().await.unwrap().len(), 1);
+    // Starting updates config.last_run_at.
+    assert!(
+        store
+            .get_goal_meeting_config(&cfg.id)
+            .await
+            .unwrap()
+            .unwrap()
+            .last_run_at
+            .is_some()
+    );
+    // Second active meeting skipped when skip_if_active = true.
+    assert!(
+        store
+            .create_goal_meeting(CreateGoalMeeting {
+                goal_id: goal.id.clone(),
+                config_id: Some(cfg.id.clone()),
+                title: "Duplicate".to_string(),
+                trigger_kind: GoalMeetingTriggerKind::Manual,
+                trigger_ref: "manual:2".to_string(),
+                post_mode: GoalMeetingPostMode::LinkedThreadWithRecap,
+                transcript_thread_id: None,
+                participants: Vec::new(),
+                scribe_agent_id: None,
+                agenda_prompt: String::new(),
+                allow_actions: true,
+                discussion_rounds: 1,
+                max_turns: 4,
+                skip_if_active: true,
+            })
+            .await
+            .unwrap()
+            .is_none()
+    );
+
+    // Advance meeting through discussion -> committing -> finalized with recap.
+    let committing = store
+        .advance_goal_meeting(
+            &meeting.id,
+            AdvanceGoalMeeting {
+                status: Some(GoalMeetingStatus::Committing),
+                current_round: Some(2),
+                speaker_index: Some(0),
+                turns_taken: Some(4),
+                active_run_id: Some("run-scribe-1".to_string()),
+                ..Default::default()
+            },
+        )
+        .await
+        .expect("advance to committing");
+    assert_eq!(committing.status, GoalMeetingStatus::Committing);
+    assert_eq!(committing.active_run_id.as_deref(), Some("run-scribe-1"));
+
+    let recap = GoalMeetingRecap {
+        summary: "Agreed on milestone breakdown.".to_string(),
+        decisions: vec!["Split parser and storage".to_string()],
+        tasks_created: vec!["task-1".to_string()],
+        blockers: Vec::new(),
+        experiments_proposed: vec!["Test batch inserts".to_string()],
+        needs_human: Vec::new(),
+    };
+    let finalized = store
+        .finalize_goal_meeting(&meeting.id, recap.clone(), Some(42))
+        .await
+        .expect("finalize meeting");
+    assert_eq!(finalized.status, GoalMeetingStatus::Completed);
+    assert_eq!(finalized.recap, Some(recap));
+    assert_eq!(finalized.recap_message_seq, Some(42));
+    assert!(finalized.active_run_id.is_none());
+    assert!(finalized.completed_at.is_some());
+    assert!(store.list_active_goal_meetings().await.unwrap().is_empty());
+
+    // Cancelling an already completed meeting returns Conflict; cancelling an active meeting works.
+    assert!(matches!(
+        store.cancel_goal_meeting(&meeting.id, None).await,
+        Err(BridgeError::Conflict(_))
+    ));
+    let m2 = store
+        .create_goal_meeting(CreateGoalMeeting {
+            goal_id: goal.id.clone(),
+            config_id: None,
+            title: "Cancelable".to_string(),
+            trigger_kind: GoalMeetingTriggerKind::Manual,
+            trigger_ref: "manual:cancel".to_string(),
+            post_mode: GoalMeetingPostMode::GoalThreadInline,
+            transcript_thread_id: None,
+            participants: Vec::new(),
+            scribe_agent_id: None,
+            agenda_prompt: String::new(),
+            allow_actions: false,
+            discussion_rounds: 1,
+            max_turns: 4,
+            skip_if_active: true,
+        })
+        .await
+        .unwrap()
+        .unwrap();
+    let cancelled = store
+        .cancel_goal_meeting(&m2.id, Some("Operator cancelled"))
+        .await
+        .expect("cancel active meeting");
+    assert_eq!(cancelled.status, GoalMeetingStatus::Cancelled);
+    assert_eq!(cancelled.error.as_deref(), Some("Operator cancelled"));
+
+    // Deleting the config preserves historical meetings (ON DELETE SET NULL).
+    assert!(
+        store
+            .delete_goal_meeting_config(&goal.id, &cfg.id)
+            .await
+            .unwrap()
+    );
+    let historic = store.get_goal_meeting(&meeting.id).await.unwrap().unwrap();
+    assert!(historic.config_id.is_none());
+}
+
+#[tokio::test]
+async fn goal_step_submissions_deduplicate_and_reconcile_approve_and_iterate() {
+    let store = setup_store().await;
+    let mut rx = store.subscribe();
+    let goal = store
+        .create_goal(CreateGoal {
+            project_slug: "bridge".to_string(),
+            title: "Qualitative delivery".to_string(),
+            statement: "Complete both checklist steps.".to_string(),
+            kind: GoalKind::Checklist,
+            status: Some(GoalStatus::Active),
+            metric_name: None,
+            metric_unit: None,
+            direction: None,
+            verify_suite: None,
+            baseline_value: None,
+            target_value: None,
+            checklist: vec![
+                GoalChecklistItem {
+                    id: "step-a".to_string(),
+                    text: "Ship onboarding flow".to_string(),
+                    done: false,
+                    proof: None,
+                },
+                GoalChecklistItem {
+                    id: "step-b".to_string(),
+                    text: "Ship billing checks".to_string(),
+                    done: false,
+                    proof: None,
+                },
+            ],
+            daily_turn_budget: Some(10),
+            checkin_cadence: None,
+            stop_after_flat_checkins: None,
+            thread_id: None,
+            created_by: "operator".to_string(),
+        })
+        .await
+        .expect("create checklist goal");
+
+    // 1. Submit step-a; second submission while pending deduplicates to same card.
+    let sub_a = store
+        .create_goal_step_submission(SubmitGoalStep {
+            goal_id: goal.id.clone(),
+            checklist_item_id: "step-a".to_string(),
+            submitted_by: "agent-a".to_string(),
+            summary: "Implemented and verified onboarding flow.".to_string(),
+            proof: Some("commit abcdef123".to_string()),
+            attachment_ids: Vec::new(),
+            item_ids: Vec::new(),
+        })
+        .await
+        .expect("submit step-a");
+    assert_eq!(sub_a.status, GoalStepSubmissionStatus::PendingReview);
+    let apr_a = sub_a.approval_id.clone().expect("approval_id");
+
+    let dup_a = store
+        .create_goal_step_submission(SubmitGoalStep {
+            goal_id: goal.id.clone(),
+            checklist_item_id: "step-a".to_string(),
+            submitted_by: "agent-b".to_string(),
+            summary: "Duplicate submission".to_string(),
+            proof: None,
+            attachment_ids: Vec::new(),
+            item_ids: Vec::new(),
+        })
+        .await
+        .expect("deduped submission");
+    assert_eq!(dup_a.id, sub_a.id);
+    assert_eq!(dup_a.approval_id.as_deref(), Some(apr_a.as_str()));
+
+    // 2. Human requests iteration with feedback.
+    store
+        .decide_approval(DecideApproval {
+            approval_id: apr_a.clone(),
+            decision: GOAL_STEP_SIGNOFF_ITERATE_OPTION.to_string(),
+            selected_options: vec![GOAL_STEP_SIGNOFF_ITERATE_OPTION.to_string()],
+            other_text: None,
+            note: Some("Please add empty-state screenshot.".to_string()),
+            allowed_command: None,
+            decided_by: "operator".to_string(),
+            decided_by_role: Some(AgentRole::Admin),
+            source: MessageSource::Web,
+        })
+        .await
+        .expect("decide iterate");
+    assert_eq!(
+        store
+            .list_unapplied_goal_step_signoff_decisions()
+            .await
+            .unwrap(),
+        vec![apr_a.clone()]
+    );
+    let iter_outcome = store
+        .apply_goal_step_signoff_decision(&apr_a)
+        .await
+        .expect("reconcile iterate")
+        .expect("outcome");
+    assert_eq!(
+        iter_outcome.submission.status,
+        GoalStepSubmissionStatus::ChangesRequested
+    );
+    assert_eq!(
+        iter_outcome.submission.reviewer_notes.as_deref(),
+        Some("Please add empty-state screenshot.")
+    );
+    assert!(!iter_outcome.goal.checklist[0].done);
+    assert!(!iter_outcome.target_met);
+
+    // 3. Agent resubmits step-a and human verifies & checks off.
+    let sub_a2 = store
+        .create_goal_step_submission(SubmitGoalStep {
+            goal_id: goal.id.clone(),
+            checklist_item_id: "step-a".to_string(),
+            submitted_by: "agent-a".to_string(),
+            summary: "Added screenshot and re-ran suite.".to_string(),
+            proof: Some("commit fedcba987".to_string()),
+            attachment_ids: Vec::new(),
+            item_ids: Vec::new(),
+        })
+        .await
+        .expect("resubmit step-a");
+    assert_ne!(sub_a2.id, sub_a.id);
+    let apr_a2 = sub_a2.approval_id.clone().expect("approval_id 2");
+    store
+        .decide_approval(DecideApproval {
+            approval_id: apr_a2.clone(),
+            decision: GOAL_STEP_SIGNOFF_APPROVE_OPTION.to_string(),
+            selected_options: vec![GOAL_STEP_SIGNOFF_APPROVE_OPTION.to_string()],
+            other_text: None,
+            note: Some("Looks good!".to_string()),
+            allowed_command: None,
+            decided_by: "operator".to_string(),
+            decided_by_role: Some(AgentRole::Admin),
+            source: MessageSource::Web,
+        })
+        .await
+        .expect("approve step-a");
+    let approved_a = store
+        .apply_goal_step_signoff_decision(&apr_a2)
+        .await
+        .expect("reconcile approve")
+        .expect("outcome");
+    assert_eq!(
+        approved_a.submission.status,
+        GoalStepSubmissionStatus::Approved
+    );
+    assert!(approved_a.goal.checklist[0].done);
+    assert_eq!(
+        approved_a.goal.checklist[0].proof.as_deref(),
+        Some("commit fedcba987")
+    );
+    assert_eq!(approved_a.goal.progress_pct, Some(50));
+    assert!(!approved_a.target_met);
+    assert_eq!(
+        store
+            .list_goal_evidence(&goal.id, Some(GoalEvidenceSource::Checklist), 10)
+            .await
+            .unwrap()
+            .len(),
+        1
+    );
+
+    // Submitting an already-done step returns Conflict.
+    assert!(matches!(
+        store
+            .create_goal_step_submission(SubmitGoalStep {
+                goal_id: goal.id.clone(),
+                checklist_item_id: "step-a".to_string(),
+                submitted_by: "agent-a".to_string(),
+                summary: "Already done".to_string(),
+                proof: None,
+                attachment_ids: Vec::new(),
+                item_ids: Vec::new(),
+            })
+            .await,
+        Err(BridgeError::Conflict(_))
+    ));
+
+    // Approving final step sets target_met = true.
+    let sub_b = store
+        .create_goal_step_submission(SubmitGoalStep {
+            goal_id: goal.id.clone(),
+            checklist_item_id: "step-b".to_string(),
+            submitted_by: "agent-b".to_string(),
+            summary: "Billing checks verified.".to_string(),
+            proof: Some("pytest green".to_string()),
+            attachment_ids: Vec::new(),
+            item_ids: Vec::new(),
+        })
+        .await
+        .expect("submit step-b");
+    let apr_b = sub_b.approval_id.clone().expect("apr_b");
+    store
+        .decide_approval(DecideApproval {
+            approval_id: apr_b.clone(),
+            decision: GOAL_STEP_SIGNOFF_APPROVE_OPTION.to_string(),
+            selected_options: vec![GOAL_STEP_SIGNOFF_APPROVE_OPTION.to_string()],
+            other_text: None,
+            note: None,
+            allowed_command: None,
+            decided_by: "operator".to_string(),
+            decided_by_role: Some(AgentRole::Admin),
+            source: MessageSource::Web,
+        })
+        .await
+        .expect("approve step-b");
+    let approved_b = store
+        .apply_goal_step_signoff_decision(&apr_b)
+        .await
+        .expect("reconcile step-b")
+        .expect("outcome b");
+    assert!(approved_b.target_met);
+    assert_eq!(approved_b.goal.progress_pct, Some(100));
+
+    let mut saw_approval = false;
+    let mut saw_goal = false;
+    while let Ok(evt) = rx.try_recv() {
+        match evt {
+            HubEvent::ApprovalUpdated(_) => saw_approval = true,
+            HubEvent::GoalUpdated { goal_id, .. } if goal_id == goal.id => saw_goal = true,
+            _ => {}
+        }
+    }
+    assert!(saw_approval && saw_goal);
+}
+
+#[tokio::test]
+async fn goal_experiments_and_daily_budget_auto_resume_and_activity_flat_streak() {
+    let store = setup_store().await;
+    let goal = store
+        .create_goal(CreateGoal {
+            project_slug: "bridge".to_string(),
+            title: "Checklist with activity and budget".to_string(),
+            statement: String::new(),
+            kind: GoalKind::Checklist,
+            status: Some(GoalStatus::Active),
+            metric_name: None,
+            metric_unit: None,
+            direction: None,
+            verify_suite: None,
+            baseline_value: None,
+            target_value: None,
+            checklist: vec![GoalChecklistItem {
+                id: "s1".to_string(),
+                text: "Ship feature".to_string(),
+                done: false,
+                proof: None,
+            }],
+            daily_turn_budget: Some(5),
+            checkin_cadence: Some(GoalCheckinCadence::Manual),
+            stop_after_flat_checkins: Some(2),
+            thread_id: None,
+            created_by: "operator".to_string(),
+        })
+        .await
+        .expect("create goal");
+    store
+        .set_goal_autonomy(
+            &goal.id,
+            UpdateGoalAutonomy {
+                auto_resume_daily: Some(true),
+                ..Default::default()
+            },
+        )
+        .await
+        .expect("enable auto_resume_daily");
+
+    // 1. Experiments CRUD + delta calculation + memory_id preservation.
+    let exp = store
+        .upsert_goal_experiment(UpsertGoalExperiment {
+            id: None,
+            goal_id: goal.id.clone(),
+            title: "Batch index updates".to_string(),
+            hypothesis: "Cuts write latency in half.".to_string(),
+            status: GoalExperimentStatus::Running,
+            branch: Some("exp/batch-idx".to_string()),
+            item_id: None,
+            pr_number: Some(42),
+            baseline_value: Some(100.0),
+            result_value: Some(48.5),
+            attachment_ids: Vec::new(),
+            outcome_notes: None,
+            memory_id: None,
+            proposed_by: "agent-a".to_string(),
+        })
+        .await
+        .expect("create experiment");
+    assert_eq!(exp.delta, Some(-51.5));
+
+    let kept = store
+        .upsert_goal_experiment(UpsertGoalExperiment {
+            id: Some(exp.id.clone()),
+            goal_id: goal.id.clone(),
+            title: exp.title.clone(),
+            hypothesis: exp.hypothesis.clone(),
+            status: GoalExperimentStatus::Kept,
+            branch: exp.branch.clone(),
+            item_id: None,
+            pr_number: Some(42),
+            baseline_value: Some(100.0),
+            result_value: Some(48.5),
+            attachment_ids: Vec::new(),
+            outcome_notes: Some("Confirmed 2x speedup on main.".to_string()),
+            memory_id: Some("mem-123".to_string()),
+            proposed_by: "agent-a".to_string(),
+        })
+        .await
+        .expect("update experiment");
+    assert_eq!(kept.status, GoalExperimentStatus::Kept);
+    assert_eq!(kept.memory_id.as_deref(), Some("mem-123"));
+    assert_eq!(
+        store
+            .list_goal_experiments(&goal.id, Some(GoalExperimentStatus::Kept), 20)
+            .await
+            .unwrap()
+            .len(),
+        1
+    );
+
+    // 2. Active linked work inside a linked milestone prevents flat_streak increment on finalize.
+    let ms = store
+        .create_milestone(CreateMilestone {
+            project_slug: "bridge".to_string(),
+            title: "Wave 1".to_string(),
+            description: String::new(),
+            status: None,
+            target_date: None,
+            sort_order: None,
+            auto_drive: false,
+            created_by: "operator".to_string(),
+        })
+        .await
+        .expect("milestone");
+    store
+        .add_goal_link(AddGoalLink {
+            goal_id: goal.id.clone(),
+            target_kind: GoalLinkKind::Milestone,
+            target_id: ms.id.clone(),
+            checklist_item_id: None,
+            created_by: "operator".to_string(),
+        })
+        .await
+        .expect("link milestone");
+    let active_task = store
+        .create_item(CreateItem {
+            project_slug: "bridge".to_string(),
+            external_id: None,
+            title: "Active work".to_string(),
+            kind: ItemKind::Task,
+            status: Some(ItemStatus::InProgress),
+            priority: Priority::P1,
+            description: String::new(),
+            author_id: "agent-a".to_string(),
+            author_model: None,
+            pr_number: None,
+            pr_url: None,
+            branch: None,
+            head_sha: None,
+            checks_status: None,
+            is_draft: false,
+            is_fork: false,
+            parent_id: None,
+            blocked_by: Vec::new(),
+            acceptance_criteria: Vec::new(),
+            external_readonly: false,
+            milestone_id: Some(ms.id.clone()),
+            from_github_sync: false,
+            allow_checks_event: false,
+        })
+        .await
+        .expect("active task");
+
+    // Round 1 establishes baseline; Round 2 sees active linked milestone task so flat_streak stays 0.
+    for round in 1..=2 {
+        let c = store
+            .create_goal_checkin(CreateGoalCheckin {
+                goal_id: goal.id.clone(),
+                trigger_kind: GoalCheckinTrigger::Manual,
+                trigger_ref: format!("manual:{round}"),
+                target_sha: None,
+                verification_run_id: None,
+                expected_command: Vec::new(),
+                turns_used_today: 1,
+                summary: String::new(),
+                skip_if_pending: false,
+            })
+            .await
+            .unwrap()
+            .unwrap();
+        let (fin, g, _) = store
+            .finalize_goal_checkin(FinalizeGoalCheckin {
+                checkin_id: c.id,
+                parsed_metric: None,
+                verification_run_id: None,
+                evidence_summary: String::new(),
+                expected_sha: None,
+                recorded_by: "bridge".to_string(),
+                turns_used_today: 1,
+                summary: format!("Round {round}"),
+                cancel: false,
+                allow_flat_increment: true,
+            })
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(fin.flat_streak, 0, "round {round} should not stall");
+        assert_eq!(g.status, GoalStatus::Active);
+    }
+
+    // Mark task ready (no longer active) and exhaust daily budget -> paused with BudgetExhausted.
+    store
+        .update_item(
+            &active_task.id,
+            UpdateItem {
+                status: Some(ItemStatus::Ready),
+                ..Default::default()
+            },
+        )
+        .await
+        .expect("idle task");
+    let c3 = store
+        .create_goal_checkin(CreateGoalCheckin {
+            goal_id: goal.id.clone(),
+            trigger_kind: GoalCheckinTrigger::Manual,
+            trigger_ref: "manual:budget".to_string(),
+            target_sha: None,
+            verification_run_id: None,
+            expected_command: Vec::new(),
+            turns_used_today: 5,
+            summary: String::new(),
+            skip_if_pending: false,
+        })
+        .await
+        .unwrap()
+        .unwrap();
+    let (_, paused_goal, _) = store
+        .finalize_goal_checkin(FinalizeGoalCheckin {
+            checkin_id: c3.id,
+            parsed_metric: None,
+            verification_run_id: None,
+            evidence_summary: String::new(),
+            expected_sha: None,
+            recorded_by: "bridge".to_string(),
+            turns_used_today: 5,
+            summary: "Budget hit".to_string(),
+            cancel: false,
+            allow_flat_increment: true,
+        })
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(paused_goal.status, GoalStatus::Paused);
+    assert_eq!(
+        paused_goal.paused_reason,
+        Some(GoalStopReason::BudgetExhausted)
+    );
+    let paused_at = paused_goal.paused_at.clone().expect("paused_at recorded");
+    let same_day = &paused_at[..10];
+
+    // Same UTC date: NOT due for auto-resume.
+    assert!(
+        store
+            .list_budget_paused_goals_due_for_daily_resume(same_day)
+            .await
+            .unwrap()
+            .is_empty()
+    );
+    assert!(
+        store
+            .auto_resume_budget_paused_goal(&goal.id, same_day)
+            .await
+            .unwrap()
+            .is_none()
+    );
+
+    // Future UTC date: due for auto-resume, and atomically resumes with cleared pause metadata.
+    let due = store
+        .list_budget_paused_goals_due_for_daily_resume("2099-01-01")
+        .await
+        .unwrap();
+    assert_eq!(due.len(), 1);
+    assert_eq!(due[0].id, goal.id);
+    assert_eq!(due[0].links.len(), 1);
+
+    let resumed = store
+        .auto_resume_budget_paused_goal(&goal.id, "2099-01-01")
+        .await
+        .unwrap()
+        .expect("auto-resumed");
+    assert_eq!(resumed.status, GoalStatus::Active);
+    assert_eq!(resumed.paused_reason, None);
+    assert_eq!(resumed.paused_at, None);
+
+    // A manual human pause has paused_reason = None and is NEVER auto-resumed.
+    let manually_paused = store
+        .update_goal(
+            &goal.id,
+            UpdateGoal {
+                status: Some(GoalStatus::Paused),
+                ..Default::default()
+            },
+            "operator",
+            true,
+        )
+        .await
+        .expect("manual pause");
+    assert_eq!(manually_paused.paused_reason, None);
+    assert!(
+        store
+            .list_budget_paused_goals_due_for_daily_resume("2099-01-01")
+            .await
+            .unwrap()
+            .is_empty()
     );
 }

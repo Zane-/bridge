@@ -2100,6 +2100,8 @@ mod tests {
             stop_after_flat_checkins: 3,
             thread_id: Some("t-1".to_string()),
             autonomy: bridge_core::GoalAutonomy::default(),
+            paused_reason: None,
+            paused_at: None,
             created_by: "zane".to_string(),
             created_at: String::new(),
             updated_at: String::new(),

@@ -1779,6 +1779,7 @@ async fn an_owner_message_releases_a_turn_held_on_a_spent_goal_budget() -> Resul
             goal_id: goal.id,
             target_kind: GoalLinkKind::Item,
             target_id: task.id.clone(),
+            checklist_item_id: None,
             created_by: "zane".to_string(),
         })
         .await?;

@@ -44,11 +44,11 @@ use crate::messages::{Mentions, Serving};
 use crate::voice_health::VoiceHealth;
 use crate::{
     agent_voices, approvals, attachments, autopilots, call_wrapup, calls, claim_guards,
-    context_hooks, delegation, dispatch, files, findings, floor, flows, goal_checkins, goals,
-    invites, items, locks, members, memories, messages, milestones, not_started, notifications,
-    origin, profiles, projects, proposals, releases, reports, reviews, routing, runs, schema,
-    search, skills, subagents, task_sync, threads, tokens, transcript, verifications,
-    voice_settings, work_queue,
+    context_hooks, delegation, dispatch, files, findings, floor, flows, goal_checkins,
+    goal_meetings, goals, invites, items, locks, members, memories, messages, milestones,
+    not_started, notifications, origin, profiles, projects, proposals, releases, reports, reviews,
+    routing, runs, schema, search, skills, subagents, task_sync, threads, tokens, transcript,
+    verifications, voice_settings, work_queue,
 };
 
 /// Broadcast channel capacity for live [`HubEvent`] notifications.
@@ -3147,7 +3147,7 @@ impl BridgeStore for SqliteStore {
     ) -> BridgeResult<bridge_core::Goal> {
         let id = goal_id.to_string();
         let goal = self
-            .with_conn(move |conn| goals::set_goal_autonomy(conn, &id, patch))
+            .with_conn(move |conn| goals::set_goal_autonomy(conn, &id, &patch))
             .await?;
         self.emit(HubEvent::GoalUpdated {
             project_slug: goal.project_slug.clone(),
@@ -3749,6 +3749,300 @@ impl BridgeStore for SqliteStore {
             )
         })
         .await
+    }
+
+    async fn list_goal_meeting_configs(
+        &self,
+        goal_id: &str,
+    ) -> BridgeResult<Vec<bridge_core::GoalMeetingConfig>> {
+        let gid = goal_id.to_string();
+        self.with_conn(move |conn| goal_meetings::list_goal_meeting_configs(conn, &gid))
+            .await
+    }
+
+    async fn get_goal_meeting_config(
+        &self,
+        config_id: &str,
+    ) -> BridgeResult<Option<bridge_core::GoalMeetingConfig>> {
+        let cid = config_id.to_string();
+        self.with_conn(move |conn| goal_meetings::get_goal_meeting_config(conn, &cid))
+            .await
+    }
+
+    async fn upsert_goal_meeting_config(
+        &self,
+        input: bridge_core::UpsertGoalMeetingConfig,
+    ) -> BridgeResult<bridge_core::GoalMeetingConfig> {
+        let input = mask_agent_text(input);
+        let (project_slug, config) = self
+            .with_conn(move |conn| goal_meetings::upsert_goal_meeting_config(conn, &input))
+            .await?;
+        self.emit(HubEvent::GoalUpdated {
+            project_slug,
+            goal_id: config.goal_id.clone(),
+        });
+        Ok(config)
+    }
+
+    async fn delete_goal_meeting_config(
+        &self,
+        goal_id: &str,
+        config_id: &str,
+    ) -> BridgeResult<bool> {
+        let gid = goal_id.to_string();
+        let cid = config_id.to_string();
+        let (project_slug, removed) = self
+            .with_conn(move |conn| goal_meetings::delete_goal_meeting_config(conn, &gid, &cid))
+            .await?;
+        if removed {
+            self.emit(HubEvent::GoalUpdated {
+                project_slug,
+                goal_id: goal_id.trim().to_string(),
+            });
+        }
+        Ok(removed)
+    }
+
+    async fn list_enabled_goal_meeting_configs(
+        &self,
+    ) -> BridgeResult<Vec<(bridge_core::Goal, bridge_core::GoalMeetingConfig)>> {
+        self.with_conn(|conn| goal_meetings::list_enabled_goal_meeting_configs(conn))
+            .await
+    }
+
+    async fn create_goal_meeting(
+        &self,
+        input: bridge_core::CreateGoalMeeting,
+    ) -> BridgeResult<Option<bridge_core::GoalMeeting>> {
+        let input = mask_agent_text(input);
+        let created = self
+            .with_conn(move |conn| goal_meetings::create_goal_meeting(conn, &input))
+            .await?;
+        if let Some(ref meeting) = created {
+            self.emit(HubEvent::GoalUpdated {
+                project_slug: meeting.project_slug.clone(),
+                goal_id: meeting.goal_id.clone(),
+            });
+        }
+        Ok(created)
+    }
+
+    async fn get_goal_meeting(
+        &self,
+        meeting_id: &str,
+    ) -> BridgeResult<Option<bridge_core::GoalMeeting>> {
+        let mid = meeting_id.to_string();
+        self.with_conn(move |conn| goal_meetings::get_goal_meeting(conn, &mid))
+            .await
+    }
+
+    async fn list_goal_meetings(
+        &self,
+        goal_id: &str,
+        limit: usize,
+    ) -> BridgeResult<Vec<bridge_core::GoalMeeting>> {
+        let gid = goal_id.to_string();
+        self.with_conn(move |conn| goal_meetings::list_goal_meetings(conn, &gid, limit))
+            .await
+    }
+
+    async fn list_active_goal_meetings(&self) -> BridgeResult<Vec<bridge_core::GoalMeeting>> {
+        self.with_conn(|conn| goal_meetings::list_active_goal_meetings(conn))
+            .await
+    }
+
+    async fn advance_goal_meeting(
+        &self,
+        meeting_id: &str,
+        patch: bridge_core::AdvanceGoalMeeting,
+    ) -> BridgeResult<bridge_core::GoalMeeting> {
+        let patch = mask_agent_text(patch);
+        let mid = meeting_id.to_string();
+        let meeting = self
+            .with_conn(move |conn| goal_meetings::advance_goal_meeting(conn, &mid, &patch))
+            .await?;
+        self.emit(HubEvent::GoalUpdated {
+            project_slug: meeting.project_slug.clone(),
+            goal_id: meeting.goal_id.clone(),
+        });
+        Ok(meeting)
+    }
+
+    async fn finalize_goal_meeting(
+        &self,
+        meeting_id: &str,
+        recap: bridge_core::GoalMeetingRecap,
+        recap_message_seq: Option<i64>,
+    ) -> BridgeResult<bridge_core::GoalMeeting> {
+        let recap = mask_agent_text(recap);
+        let mid = meeting_id.to_string();
+        let meeting = self
+            .with_conn(move |conn| {
+                goal_meetings::finalize_goal_meeting(conn, &mid, &recap, recap_message_seq)
+            })
+            .await?;
+        self.emit(HubEvent::GoalUpdated {
+            project_slug: meeting.project_slug.clone(),
+            goal_id: meeting.goal_id.clone(),
+        });
+        Ok(meeting)
+    }
+
+    async fn cancel_goal_meeting(
+        &self,
+        meeting_id: &str,
+        error: Option<&str>,
+    ) -> BridgeResult<bridge_core::GoalMeeting> {
+        let mid = meeting_id.to_string();
+        let err_owned = error.map(|s| mask_agent_text(s.to_string()));
+        let meeting = self
+            .with_conn(move |conn| {
+                goal_meetings::cancel_goal_meeting(conn, &mid, err_owned.as_deref())
+            })
+            .await?;
+        self.emit(HubEvent::GoalUpdated {
+            project_slug: meeting.project_slug.clone(),
+            goal_id: meeting.goal_id.clone(),
+        });
+        Ok(meeting)
+    }
+
+    async fn create_goal_step_submission(
+        &self,
+        input: bridge_core::SubmitGoalStep,
+    ) -> BridgeResult<bridge_core::GoalStepSubmission> {
+        let input = mask_agent_text(input);
+        let outcome = self
+            .with_conn(move |conn| goal_meetings::create_goal_step_submission(conn, &input))
+            .await?;
+        if let Some(posted) = outcome.posted_message
+            && posted.is_new
+        {
+            self.emit(HubEvent::MessagePosted(posted.message));
+            if let Some(updated_thread) = posted.updated_thread {
+                self.emit(HubEvent::ThreadUpdated(updated_thread));
+            }
+        }
+        if let Some(card) = outcome.created_approval {
+            self.emit(HubEvent::ApprovalUpdated(card));
+            self.emit(HubEvent::GoalUpdated {
+                project_slug: outcome.submission.project_slug.clone(),
+                goal_id: outcome.submission.goal_id.clone(),
+            });
+        }
+        Ok(outcome.submission)
+    }
+
+    async fn list_goal_step_submissions(
+        &self,
+        goal_id: &str,
+        status: Option<bridge_core::GoalStepSubmissionStatus>,
+    ) -> BridgeResult<Vec<bridge_core::GoalStepSubmission>> {
+        let gid = goal_id.to_string();
+        self.with_conn(move |conn| goal_meetings::list_goal_step_submissions(conn, &gid, status))
+            .await
+    }
+
+    async fn list_unapplied_goal_step_signoff_decisions(&self) -> BridgeResult<Vec<String>> {
+        self.with_conn(|conn| goal_meetings::list_unapplied_goal_step_signoff_decisions(conn))
+            .await
+    }
+
+    async fn apply_goal_step_signoff_decision(
+        &self,
+        approval_id: &str,
+    ) -> BridgeResult<Option<bridge_core::GoalStepDecisionOutcome>> {
+        let aid = approval_id.to_string();
+        let Some((outcome, evidence)) = self
+            .with_conn(move |conn| goal_meetings::apply_goal_step_signoff_decision(conn, &aid))
+            .await?
+        else {
+            return Ok(None);
+        };
+        if let Some(ev) = evidence {
+            self.emit(HubEvent::GoalEvidenceRecorded {
+                project_slug: ev.project_slug,
+                goal_id: ev.goal_id,
+                evidence_id: ev.id,
+                source: ev.source,
+            });
+        }
+        self.emit(HubEvent::GoalUpdated {
+            project_slug: outcome.goal.project_slug.clone(),
+            goal_id: outcome.goal.id.clone(),
+        });
+        Ok(Some(outcome))
+    }
+
+    async fn upsert_goal_experiment(
+        &self,
+        input: bridge_core::UpsertGoalExperiment,
+    ) -> BridgeResult<bridge_core::GoalExperiment> {
+        let input = mask_agent_text(input);
+        let experiment = self
+            .with_conn(move |conn| goal_meetings::upsert_goal_experiment(conn, &input))
+            .await?;
+        self.emit(HubEvent::GoalUpdated {
+            project_slug: experiment.project_slug.clone(),
+            goal_id: experiment.goal_id.clone(),
+        });
+        Ok(experiment)
+    }
+
+    async fn list_goal_experiments(
+        &self,
+        goal_id: &str,
+        status: Option<bridge_core::GoalExperimentStatus>,
+        limit: usize,
+    ) -> BridgeResult<Vec<bridge_core::GoalExperiment>> {
+        let gid = goal_id.to_string();
+        self.with_conn(move |conn| goal_meetings::list_goal_experiments(conn, &gid, status, limit))
+            .await
+    }
+
+    async fn get_goal_experiment(
+        &self,
+        experiment_id: &str,
+    ) -> BridgeResult<Option<bridge_core::GoalExperiment>> {
+        let eid = experiment_id.to_string();
+        self.with_conn(move |conn| goal_meetings::get_goal_experiment(conn, &eid))
+            .await
+    }
+
+    async fn list_budget_paused_goals_due_for_daily_resume(
+        &self,
+        today_utc_date: &str,
+    ) -> BridgeResult<Vec<bridge_core::Goal>> {
+        let today = today_utc_date.to_string();
+        self.with_conn(move |conn| {
+            goal_meetings::list_budget_paused_goals_due_for_daily_resume(conn, &today)
+        })
+        .await
+    }
+
+    async fn auto_resume_budget_paused_goal(
+        &self,
+        goal_id: &str,
+        today_utc_date: &str,
+    ) -> BridgeResult<Option<bridge_core::Goal>> {
+        let gid = goal_id.to_string();
+        let today = today_utc_date.to_string();
+        let Some((goal, cancelled_cards)) = self
+            .with_conn(move |conn| {
+                goal_meetings::auto_resume_budget_paused_goal(conn, &gid, &today)
+            })
+            .await?
+        else {
+            return Ok(None);
+        };
+        for card in cancelled_cards {
+            self.emit(HubEvent::ApprovalUpdated(card));
+        }
+        self.emit(HubEvent::GoalUpdated {
+            project_slug: goal.project_slug.clone(),
+            goal_id: goal.id.clone(),
+        });
+        Ok(Some(goal))
     }
 
     async fn get_user_profile(&self, handle: &str) -> BridgeResult<Option<UserProfile>> {

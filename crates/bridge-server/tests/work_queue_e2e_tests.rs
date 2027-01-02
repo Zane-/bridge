@@ -228,6 +228,7 @@ async fn hands_out_no_more_goal_tasks_than_the_goal_has_turns_for() -> Result<()
                 goal_id: goal.id.clone(),
                 target_kind: GoalLinkKind::Item,
                 target_id: work.id,
+                checklist_item_id: None,
                 created_by: "zane".to_string(),
             })
             .await?;

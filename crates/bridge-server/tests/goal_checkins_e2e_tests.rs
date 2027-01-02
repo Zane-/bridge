@@ -392,6 +392,7 @@ async fn checkin_measures_default_branch_ignores_side_branch_and_stops_when_met(
                 goal_id: goal.id.clone(),
                 target_kind: GoalLinkKind::Item,
                 target_id: id.clone(),
+                checklist_item_id: None,
                 created_by: "zane".to_string(),
             })
             .await?;
@@ -720,6 +721,7 @@ async fn budget_exhaustion_stops_goal_counting_only_today_non_retired_goal_turns
             goal_id: goal.id.clone(),
             target_kind: GoalLinkKind::Item,
             target_id: task.id.clone(),
+            checklist_item_id: None,
             created_by: "zane".to_string(),
         })
         .await?;
@@ -891,6 +893,7 @@ async fn on_merge_checkin_respects_pause_and_unparseable_metric_does_not_stall()
             goal_id: goal.id.clone(),
             target_kind: GoalLinkKind::Item,
             target_id: pr.id.clone(),
+            checklist_item_id: None,
             created_by: "zane".to_string(),
         })
         .await?;
@@ -964,6 +967,7 @@ async fn on_merge_checkin_respects_pause_and_unparseable_metric_does_not_stall()
             goal_id: goal.id.clone(),
             target_kind: GoalLinkKind::Item,
             target_id: pr2.id.clone(),
+            checklist_item_id: None,
             created_by: "zane".to_string(),
         })
         .await?;
@@ -1056,6 +1060,7 @@ async fn mk_item(srv: &GoalTestServer, goal_id: &str, kind: ItemKind, pr: u64) -
             goal_id: goal_id.into(),
             target_kind: GoalLinkKind::Item,
             target_id: it.id.clone(),
+            checklist_item_id: None,
             created_by: "zane".into(),
         })
         .await?;

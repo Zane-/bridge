@@ -256,6 +256,7 @@ async fn add_goal_link(
             goal_id: id.trim().to_string(),
             target_kind: body.target_kind,
             target_id: body.target_id,
+            checklist_item_id: None,
             created_by: caller.agent_id.clone(),
         })
         .await?;

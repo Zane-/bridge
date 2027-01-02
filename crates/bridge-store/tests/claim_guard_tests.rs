@@ -171,6 +171,7 @@ async fn goal(store: &SqliteStore, budget: u32, item_id: &str) -> String {
             goal_id: goal.id.clone(),
             target_kind: GoalLinkKind::Item,
             target_id: item_id.into(),
+            checklist_item_id: None,
             created_by: "zane".into(),
         })
         .await

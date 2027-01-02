@@ -3,11 +3,11 @@
 use std::collections::{BTreeSet, VecDeque};
 
 use bridge_core::{
-    AUTOCLOSE_EXTERNAL_REF_PREFIX, AcceptanceCriterion, ActingSession, AgentRole, BridgeError,
-    BridgeResult, ClaimItem, CreateItem, DEFAULT_LEASE_SECS, ItemFilter, ItemKind, ItemStatus,
-    MessageSource, Origin, PermissionProfile, PostMessage, Priority, ReleaseItem, SYSTEM_AUTHOR_ID,
-    UpdateItem, WorkItem, format_timestamp, has_unchecked_acceptance_criteria, is_expired,
-    now_rfc3339, now_utc, rfc3339_after_secs_from,
+    AUTOCLOSE_EXTERNAL_REF_PREFIX, AcceptanceCriterion, ActingSession, AgentRole, ApprovalRequest,
+    BridgeError, BridgeResult, ClaimItem, CreateItem, DEFAULT_LEASE_SECS, ItemFilter, ItemKind,
+    ItemStatus, MessageSource, Origin, PermissionProfile, PostMessage, PrState, Priority,
+    ReleaseItem, SYSTEM_AUTHOR_ID, UpdateItem, WorkItem, format_timestamp,
+    has_unchecked_acceptance_criteria, is_expired, now_rfc3339, now_utc, rfc3339_after_secs_from,
 };
 use rusqlite::types::Value;
 use rusqlite::{Connection, OptionalExtension, Row, TransactionBehavior, params, params_from_iter};
@@ -40,6 +40,7 @@ pub(crate) struct ItemMutationOutcome {
     pub(crate) auto_completed: Vec<WorkItem>,
     pub(crate) wakeups: Vec<PostedMessageOutcome>,
     pub(crate) checks_changed: Option<PrChecksTransition>,
+    pub(crate) cancelled_approvals: Vec<ApprovalRequest>,
 }
 
 pub(crate) const MAX_BLOCKERS_PER_ITEM: usize = 20;
@@ -53,7 +54,7 @@ pub(crate) const ITEM_COLUMNS: &str = "
     pr_number, pr_url, branch, head_sha, checks_status,
     parent_id, blocked_by_json, acceptance_criteria_json, external_readonly,
     created_at, updated_at, claimed_at, is_draft, milestone_id, archived_at,
-    has_conflicts, is_fork, claim_scope
+    has_conflicts, is_fork, claim_scope, pr_state
 ";
 
 fn item_col<T: rusqlite::types::FromSql>(row: &Row<'_>, idx: usize, name: &str) -> BridgeResult<T> {
@@ -74,6 +75,13 @@ pub(crate) fn row_to_item(row: &Row<'_>) -> BridgeResult<WorkItem> {
     let external_readonly_raw: i64 = item_col(row, 21, "external_readonly")?;
     let is_draft_raw: i64 = item_col(row, 25, "is_draft")?;
     let is_fork_raw: i64 = item_col(row, 29, "is_fork")?;
+    let pr_state_raw: Option<String> = item_col(row, 31, "pr_state")?;
+    let pr_state = pr_state_raw
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(|s| parse_stored_enum::<PrState>("work_items.pr_state", s))
+        .transpose()?;
 
     Ok(WorkItem {
         id: item_col(row, 0, "id")?,
@@ -93,6 +101,7 @@ pub(crate) fn row_to_item(row: &Row<'_>) -> BridgeResult<WorkItem> {
         claim_scope: item_col(row, 30, "claim_scope")?,
         pr_number,
         pr_url: item_col(row, 14, "pr_url")?,
+        pr_state,
         branch: item_col(row, 15, "branch")?,
         head_sha: item_col(row, 16, "head_sha")?,
         checks_status: item_col(row, 17, "checks_status")?,
@@ -315,16 +324,45 @@ fn validate_milestone_id(
 
 fn reject_forged_pr_merge(
     pr_number: Option<u64>,
+    existing_pr_state: Option<PrState>,
     next_status: Option<ItemStatus>,
+    next_pr_state: Option<PrState>,
     from_github_sync: bool,
 ) -> BridgeResult<()> {
-    if pr_number.is_some() && next_status == Some(ItemStatus::Merged) && !from_github_sync {
+    if from_github_sync {
+        return Ok(());
+    }
+    if next_pr_state == Some(PrState::Merged) {
+        return Err(BridgeError::InvalidInput(
+            "PR merge state is server-derived from GitHub sync and cannot be set manually"
+                .to_string(),
+        ));
+    }
+    if pr_number.is_some()
+        && next_status == Some(ItemStatus::Merged)
+        && existing_pr_state != Some(PrState::Merged)
+    {
         return Err(BridgeError::InvalidInput(
             "PR merge status is server-derived from GitHub sync and cannot be set manually"
                 .to_string(),
         ));
     }
     Ok(())
+}
+
+fn has_open_blockers(tx: &Connection, blocked_by: &[String]) -> BridgeResult<bool> {
+    for bid in blocked_by {
+        let trimmed = bid.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        if let Some(blocker) = fetch_item_by_id(tx, trimmed)?
+            && !resolves_blockers(blocker.status)
+        {
+            return Ok(true);
+        }
+    }
+    Ok(false)
 }
 
 /// Inserts a new work item.
@@ -338,81 +376,110 @@ pub(crate) fn create_item(conn: &mut Connection, input: CreateItem) -> BridgeRes
     Ok(item)
 }
 
+fn clear_claim_lease_fields(item: &mut WorkItem) {
+    item.assignee_id = None;
+    item.claimed_at = None;
+    item.lease_expires_at = None;
+    item.lease_note = None;
+    item.claim_scope = None;
+}
+
+fn initial_pr_state(pr_number: Option<u64>, status: ItemStatus) -> Option<PrState> {
+    pr_number.map(|_| match status {
+        ItemStatus::Merged => PrState::Merged,
+        ItemStatus::Closed => PrState::Closed,
+        _ => PrState::Open,
+    })
+}
+
+fn persist_new_item(tx: &Connection, item: &WorkItem) -> BridgeResult<()> {
+    let pr_number_i64 = item
+        .pr_number
+        .map(|num| u64_to_i64("pr_number", num))
+        .transpose()?;
+    let blocked_by_json = encode_json("work_items.blocked_by_json", &item.blocked_by)?;
+    let ac_json = encode_json(
+        "work_items.acceptance_criteria_json",
+        &item.acceptance_criteria,
+    )?;
+    let insert_result = tx.execute(
+        "INSERT INTO work_items (
+            id, project_slug, external_id, title, kind, status, priority, description,
+            author_id, author_model, assignee_id, lease_expires_at, lease_note,
+            pr_number, pr_url, pr_state, branch, head_sha, checks_status, is_draft, is_fork,
+            parent_id, blocked_by_json, acceptance_criteria_json, external_readonly,
+            created_at, updated_at, milestone_id
+        ) VALUES (
+            ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8,
+            ?9, ?10, NULL, NULL, NULL,
+            ?11, ?12, ?25, ?13, ?14, ?15, ?16, ?24,
+            ?17, ?18, ?19, ?20,
+            ?21, ?22, ?23
+        )",
+        params![
+            item.id,
+            item.project_slug,
+            item.external_id,
+            item.title,
+            item.kind.as_str(),
+            item.status.as_str(),
+            item.priority.as_str(),
+            item.description,
+            item.author_id,
+            item.author_model,
+            pr_number_i64,
+            item.pr_url,
+            item.branch,
+            item.head_sha,
+            item.checks_status,
+            i64::from(item.is_draft),
+            item.parent_id,
+            blocked_by_json,
+            ac_json,
+            i64::from(item.external_readonly),
+            item.created_at,
+            item.updated_at,
+            item.milestone_id,
+            i64::from(item.is_fork),
+            item.pr_state.map(PrState::as_str),
+        ],
+    );
+    if let Err(err) = insert_result {
+        if is_unique_violation(&err) {
+            return Err(BridgeError::InvalidInput(format!(
+                "work item already exists for project '{}' PR {:?}",
+                item.project_slug, item.pr_number
+            )));
+        }
+        return Err(map_sqlite_err("insert work item", &err));
+    }
+    Ok(())
+}
+
 /// Validates and inserts a new work item inside the caller's write transaction.
 pub(crate) fn insert_item(tx: &Connection, input: CreateItem) -> BridgeResult<WorkItem> {
     let project_slug = require_non_empty("project_slug", &input.project_slug)?.to_string();
     let title = require_non_empty("title", &input.title)?.to_string();
     let author_id = require_non_empty("author_id", &input.author_id)?.to_string();
     let status = input.status.unwrap_or(ItemStatus::Ready);
-    reject_forged_pr_merge(input.pr_number, Some(status), input.from_github_sync)?;
-    let pr_number_i64 = input
-        .pr_number
-        .map(|num| u64_to_i64("pr_number", num))
-        .transpose()?;
+    reject_forged_pr_merge(
+        input.pr_number,
+        None,
+        Some(status),
+        None,
+        input.from_github_sync,
+    )?;
+    let pr_state = initial_pr_state(input.pr_number, status);
+    let is_draft = !pr_state.is_some_and(PrState::is_terminal) && input.is_draft;
     let acceptance_criteria = normalize_acceptance_criteria(&input.acceptance_criteria)?;
 
     let id = Uuid::new_v4().to_string();
     let now = now_rfc3339();
-
     let parent_id = validate_parent_id(tx, Some(&id), &project_slug, input.parent_id.as_deref())?;
     let blocked_by = validate_blocked_by(tx, Some(&id), &project_slug, &input.blocked_by)?;
     let milestone_id = validate_milestone_id(tx, &project_slug, input.milestone_id.as_deref())?;
-    let blocked_by_json = encode_json("work_items.blocked_by_json", &blocked_by)?;
-    let ac_json = encode_json("work_items.acceptance_criteria_json", &acceptance_criteria)?;
 
-    let insert_result = tx.execute(
-        "INSERT INTO work_items (
-            id, project_slug, external_id, title, kind, status, priority, description,
-            author_id, author_model, assignee_id, lease_expires_at, lease_note,
-            pr_number, pr_url, branch, head_sha, checks_status, is_draft, is_fork,
-            parent_id, blocked_by_json, acceptance_criteria_json, external_readonly,
-            created_at, updated_at, milestone_id
-        ) VALUES (
-            ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8,
-            ?9, ?10, NULL, NULL, NULL,
-            ?11, ?12, ?13, ?14, ?15, ?16, ?24,
-            ?17, ?18, ?19, ?20,
-            ?21, ?22, ?23
-        )",
-        params![
-            id,
-            project_slug,
-            input.external_id,
-            title,
-            input.kind.as_str(),
-            status.as_str(),
-            input.priority.as_str(),
-            input.description,
-            author_id,
-            input.author_model,
-            pr_number_i64,
-            input.pr_url,
-            input.branch,
-            input.head_sha,
-            input.checks_status,
-            i64::from(input.is_draft),
-            parent_id,
-            blocked_by_json,
-            ac_json,
-            i64::from(input.external_readonly),
-            now,
-            now,
-            milestone_id,
-            i64::from(input.is_fork),
-        ],
-    );
-
-    if let Err(err) = insert_result {
-        if is_unique_violation(&err) {
-            return Err(BridgeError::InvalidInput(format!(
-                "work item already exists for project '{project_slug}' PR {:?}",
-                input.pr_number
-            )));
-        }
-        return Err(map_sqlite_err("insert work item", &err));
-    }
-
-    Ok(WorkItem {
+    let item = WorkItem {
         id,
         project_slug,
         external_id: input.external_id,
@@ -430,10 +497,11 @@ pub(crate) fn insert_item(tx: &Connection, input: CreateItem) -> BridgeResult<Wo
         claim_scope: None,
         pr_number: input.pr_number,
         pr_url: input.pr_url,
+        pr_state,
         branch: input.branch,
         head_sha: input.head_sha,
         checks_status: input.checks_status,
-        is_draft: input.is_draft,
+        is_draft,
         is_fork: input.is_fork,
         has_conflicts: None,
         parent_id,
@@ -444,33 +512,93 @@ pub(crate) fn insert_item(tx: &Connection, input: CreateItem) -> BridgeResult<Wo
         archived_at: None,
         created_at: now.clone(),
         updated_at: now,
-    })
+    };
+    persist_new_item(tx, &item)?;
+    Ok(item)
+}
+
+fn apply_pr_update_fields(item: &mut WorkItem, patch: &mut UpdateItem) {
+    if let Some(pr_number) = patch.pr_number.take() {
+        if item.pr_number != Some(pr_number) {
+            item.has_conflicts = None;
+            item.is_fork = false;
+            item.pr_state = Some(PrState::Open);
+        }
+        item.pr_number = Some(pr_number);
+    }
+    if let Some(pr_url) = patch.pr_url.take() {
+        item.pr_url = Some(pr_url);
+    }
+    if let Some(pr_state) = patch.pr_state.take() {
+        if item.pr_number.is_some() {
+            item.pr_state = Some(pr_state);
+        }
+    } else if patch.from_github_sync && item.pr_number.is_some() {
+        match patch.status {
+            Some(ItemStatus::Merged) => item.pr_state = Some(PrState::Merged),
+            Some(ItemStatus::Closed) => item.pr_state = Some(PrState::Closed),
+            _ => {}
+        }
+    }
+    if let Some(branch) = patch.branch.take() {
+        item.branch = Some(branch);
+    }
+    if let Some(head_sha) = patch.head_sha.take() {
+        // A checks verdict belongs to the commit it ran on. Until the new head reports, a PR that
+        // had checks is pending, not whatever the old head was (`None` would pass the merge gate).
+        let moved = item.head_sha.as_ref().is_some_and(|old| *old != head_sha);
+        if moved && item.checks_status.is_some() {
+            item.checks_status = Some("pending".to_string());
+        }
+        item.head_sha = Some(head_sha);
+    }
+    if let Some(checks_status) = patch.checks_status.take() {
+        item.checks_status = Some(checks_status);
+    }
+    if let Some(is_draft) = patch.is_draft.take() {
+        item.is_draft = is_draft;
+    }
+    if let Some(is_fork) = patch.is_fork.take() {
+        item.is_fork = is_fork;
+    }
+    if let Some(has_conflicts) = patch.has_conflicts.take() {
+        item.has_conflicts = Some(has_conflicts);
+    }
+    if item.pr_state.is_some_and(PrState::is_terminal) {
+        item.is_draft = false;
+        if item.has_conflicts == Some(true) {
+            item.has_conflicts = Some(false);
+        }
+    }
 }
 
 fn apply_update_fields(
     tx: &Connection,
     item: &mut WorkItem,
-    patch: UpdateItem,
+    mut patch: UpdateItem,
 ) -> BridgeResult<()> {
-    if let Some(title) = patch.title {
+    if let Some(title) = patch.title.take() {
         item.title = require_non_empty("title", &title)?.to_string();
     }
-    if let Some(kind) = patch.kind {
+    if let Some(kind) = patch.kind.take() {
         item.kind = kind;
     }
     if let Some(status) = patch.status {
         item.status = status;
     }
-    if let Some(priority) = patch.priority {
+    if let Some(priority) = patch.priority.take() {
         item.priority = priority;
     }
-    if let Some(description) = patch.description {
+    if let Some(description) = patch.description.take() {
         item.description = description;
     }
-    if let Some(author_id) = patch.author_id {
+    if let Some(author_id) = patch.author_id.take() {
         item.author_id = require_non_empty("author_id", &author_id)?.to_string();
     }
-    match patch.author_model {
+    match std::mem::replace(
+        &mut patch.author_model,
+        bridge_core::AuthorModelPatch::Unchanged,
+    ) {
         bridge_core::AuthorModelPatch::Unchanged => {}
         bridge_core::AuthorModelPatch::Clear => item.author_model = None,
         bridge_core::AuthorModelPatch::Set(model) => {
@@ -480,43 +608,10 @@ fn apply_update_fields(
             }
         }
     }
-    if let Some(external_id) = patch.external_id {
+    if let Some(external_id) = patch.external_id.take() {
         item.external_id = Some(external_id);
     }
-    if let Some(pr_number) = patch.pr_number {
-        if item.pr_number != Some(pr_number) {
-            item.has_conflicts = None;
-            item.is_fork = false;
-        }
-        item.pr_number = Some(pr_number);
-    }
-    if let Some(pr_url) = patch.pr_url {
-        item.pr_url = Some(pr_url);
-    }
-    if let Some(branch) = patch.branch {
-        item.branch = Some(branch);
-    }
-    if let Some(head_sha) = patch.head_sha {
-        // A checks verdict belongs to the commit it ran on. Until the new head reports, a PR that
-        // had checks is pending, not whatever the old head was (`None` would pass the merge gate).
-        let moved = item.head_sha.as_ref().is_some_and(|old| *old != head_sha);
-        if moved && item.checks_status.is_some() {
-            item.checks_status = Some("pending".to_string());
-        }
-        item.head_sha = Some(head_sha);
-    }
-    if let Some(checks_status) = patch.checks_status {
-        item.checks_status = Some(checks_status);
-    }
-    if let Some(is_draft) = patch.is_draft {
-        item.is_draft = is_draft;
-    }
-    if let Some(is_fork) = patch.is_fork {
-        item.is_fork = is_fork;
-    }
-    if let Some(has_conflicts) = patch.has_conflicts {
-        item.has_conflicts = Some(has_conflicts);
-    }
+    apply_pr_update_fields(item, &mut patch);
     if patch.clear_parent {
         item.parent_id = None;
     } else if let Some(raw_parent) = patch.parent_id {
@@ -555,6 +650,7 @@ const fn is_archive_only_patch(patch: &UpdateItem) -> bool {
         && patch.external_id.is_none()
         && patch.pr_number.is_none()
         && patch.pr_url.is_none()
+        && patch.pr_state.is_none()
         && patch.branch.is_none()
         && patch.head_sha.is_none()
         && patch.checks_status.is_none()
@@ -745,6 +841,11 @@ fn detect_pr_checks_transition(
     previous_checks_status: Option<String>,
     previous_head_sha: Option<&str>,
 ) -> Option<PrChecksTransition> {
+    if matches!(item.status, ItemStatus::Merged | ItemStatus::Closed)
+        || item.pr_state.is_some_and(PrState::is_terminal)
+    {
+        return None;
+    }
     let pr_number = item.pr_number?;
     let head_sha = item
         .head_sha
@@ -789,7 +890,7 @@ fn persist_updated_item(tx: &Connection, item: &WorkItem) -> BridgeResult<()> {
              head_sha = ?10, checks_status = ?11, is_draft = ?12, parent_id = ?13,
              blocked_by_json = ?14, acceptance_criteria_json = ?15, updated_at = ?16,
              milestone_id = ?18, author_model = ?19, author_id = ?20, archived_at = ?21,
-             has_conflicts = ?22, is_fork = ?23
+             has_conflicts = ?22, is_fork = ?23, pr_state = ?24
          WHERE id = ?17",
         params![
             item.title,
@@ -815,6 +916,7 @@ fn persist_updated_item(tx: &Connection, item: &WorkItem) -> BridgeResult<()> {
             item.archived_at,
             item.has_conflicts,
             i64::from(item.is_fork),
+            item.pr_state.map(PrState::as_str),
         ],
     );
 
@@ -828,6 +930,82 @@ fn persist_updated_item(tx: &Connection, item: &WorkItem) -> BridgeResult<()> {
         return Err(map_sqlite_err("update work item", &err));
     }
     Ok(())
+}
+
+fn maybe_autoclose_on_ac_completion(
+    tx: &Connection,
+    item: &mut WorkItem,
+    patch_status_was_none: bool,
+    had_unchecked_ac: bool,
+) -> BridgeResult<Option<u64>> {
+    let Some(pr_number) = item.pr_number else {
+        return Ok(None);
+    };
+    if item.external_readonly
+        || item.kind == ItemKind::Pr
+        || item.pr_state != Some(PrState::Merged)
+        || matches!(item.status, ItemStatus::Merged | ItemStatus::Closed)
+        || !patch_status_was_none
+        || !had_unchecked_ac
+        || has_unchecked_acceptance_criteria(item)
+        || has_open_blockers(tx, &item.blocked_by)?
+    {
+        return Ok(None);
+    }
+    item.status = ItemStatus::Merged;
+    clear_claim_lease_fields(item);
+    Ok(Some(pr_number))
+}
+
+fn reconcile_approvals_if_terminal_pr(
+    tx: &Connection,
+    item: &WorkItem,
+    previous_status: ItemStatus,
+    previous_pr_state: Option<PrState>,
+) -> BridgeResult<Vec<ApprovalRequest>> {
+    let was_terminal = matches!(previous_status, ItemStatus::Merged | ItemStatus::Closed)
+        || previous_pr_state.is_some_and(PrState::is_terminal);
+    let is_terminal = matches!(item.status, ItemStatus::Merged | ItemStatus::Closed)
+        || item.pr_state.is_some_and(PrState::is_terminal);
+    if item.pr_number.is_some() && !was_terminal && is_terminal {
+        crate::approvals::reconcile_stale_merge_approvals_in_tx(tx, Some(&item.project_slug))
+    } else {
+        Ok(Vec::new())
+    }
+}
+
+fn finish_ac_autoclose(
+    tx: &Connection,
+    item: &WorkItem,
+    pr_number: u64,
+    actor: Option<&Origin>,
+) -> BridgeResult<Option<PostedMessageOutcome>> {
+    tx.execute(
+        "UPDATE work_items
+         SET assignee_id = NULL, claimed_at = NULL, lease_expires_at = NULL,
+             lease_note = NULL, claim_scope = NULL, claim_session = NULL
+         WHERE id = ?1",
+        params![item.id],
+    )
+    .map_err(|err| map_sqlite_err("clear claim lease on AC auto-close", &err))?;
+    let audit = insert_caused_message_in_tx(
+        tx,
+        PostMessage {
+            project_slug: item.project_slug.clone(),
+            channel: format!("item:{}", item.id),
+            author_id: SYSTEM_AUTHOR_ID.to_string(),
+            author_display: Some("Bridge".to_string()),
+            author_role: Some(AgentRole::Agent),
+            body: format!(
+                "[Auto-Completed] Marked merged after PR #{pr_number} merged and all acceptance criteria were completed."
+            ),
+            mentions: Vec::new(),
+            source: MessageSource::System,
+            external_ref: Some(format!("ac-autoclose:{}:pr:{pr_number}", item.id)),
+        },
+        actor,
+    )?;
+    Ok(audit.is_new.then_some(audit))
 }
 
 /// Applies a partial update patch to an existing work item. When the update resolves the item
@@ -853,35 +1031,62 @@ pub(crate) fn update_item(
     }
 
     let effective_pr = patch.pr_number.or(item.pr_number);
-    reject_forged_pr_merge(effective_pr, patch.status, patch.from_github_sync)?;
+    let pr_changed = patch
+        .pr_number
+        .is_some_and(|next_pr| item.pr_number != Some(next_pr));
+    let existing_pr_state_for_pr = if pr_changed { None } else { item.pr_state };
+    reject_forged_pr_merge(
+        effective_pr,
+        existing_pr_state_for_pr,
+        patch.status,
+        patch.pr_state,
+        patch.from_github_sync,
+    )?;
 
     let previous_status = item.status;
+    let previous_pr_state = item.pr_state;
     let previous_parent_id = item.parent_id.clone();
     let previous_checks_status = item.checks_status.clone();
     let previous_head_sha = item.head_sha.clone();
     let had_conflicts = item.has_conflicts == Some(true);
+    let had_unchecked_ac = has_unchecked_acceptance_criteria(&item);
+    let patch_status_was_none = patch.status.is_none();
     let wake_author_on_conflicts = patch.wake_author_on_conflicts;
     let emit_checks = !patch.from_github_sync || patch.allow_checks_event;
     let set_to_ready = patch.status == Some(ItemStatus::Ready);
     let actor = actor_origin(&tx, patch.actor.as_ref())?;
     apply_update_fields(&tx, &mut item, patch)?;
 
+    let ac_autoclose_pr =
+        maybe_autoclose_on_ac_completion(&tx, &mut item, patch_status_was_none, had_unchecked_ac)?;
+
     let base_now = now_rfc3339();
-    item.updated_at = if set_to_ready {
+    item.updated_at = if set_to_ready && item.status == ItemStatus::Ready {
         crate::work_queue::bump_past_closed_handouts(&tx, &item.id, base_now)?
     } else {
         base_now
     };
     persist_updated_item(&tx, &item)?;
+    let mut wakeups = Vec::new();
+    if let Some(pr_number) = ac_autoclose_pr
+        && let Some(audit) = finish_ac_autoclose(&tx, &item, pr_number, actor.as_ref())?
+    {
+        wakeups.push(audit);
+    }
 
-    let (auto_completed, mut wakeups) = finalize_item_transitions(
+    let (auto_completed, transition_wakeups) = finalize_item_transitions(
         &tx,
         &item,
         previous_status,
         previous_parent_id.as_deref(),
         actor.as_ref(),
     )?;
-    if wake_author_on_conflicts && !had_conflicts && item.has_conflicts == Some(true) {
+    wakeups.extend(transition_wakeups);
+    if wake_author_on_conflicts
+        && !had_conflicts
+        && item.has_conflicts == Some(true)
+        && !item.pr_state.is_some_and(PrState::is_terminal)
+    {
         wakeups.extend(wake_conflicting_author(&tx, &item)?);
     }
 
@@ -891,6 +1096,9 @@ pub(crate) fn update_item(
         None
     };
 
+    let cancelled_approvals =
+        reconcile_approvals_if_terminal_pr(&tx, &item, previous_status, previous_pr_state)?;
+
     tx.commit()
         .map_err(|err| map_sqlite_err("commit update_item tx", &err))?;
     Ok(ItemMutationOutcome {
@@ -898,6 +1106,7 @@ pub(crate) fn update_item(
         auto_completed,
         wakeups,
         checks_changed,
+        cancelled_approvals,
     })
 }
 
@@ -1496,7 +1705,13 @@ pub(crate) fn release_item(
             "work item '{item_id}' is external_readonly and its status cannot be changed on release"
         )));
     }
-    reject_forged_pr_merge(item.pr_number, input.next_status, false)?;
+    reject_forged_pr_merge(
+        item.pr_number,
+        item.pr_state,
+        input.next_status,
+        None,
+        false,
+    )?;
 
     let now = now_utc();
     if let Some(ref holder) = item.assignee_id
@@ -1535,11 +1750,7 @@ pub(crate) fn release_item(
     }
 
     let previous_status = item.status;
-    item.assignee_id = None;
-    item.claimed_at = None;
-    item.lease_expires_at = None;
-    item.lease_note = None;
-    item.claim_scope = None;
+    clear_claim_lease_fields(&mut item);
     if let Some(next_status) = input.next_status {
         item.status = next_status;
     }
@@ -1574,6 +1785,9 @@ pub(crate) fn release_item(
         }
     }
 
+    let cancelled_approvals =
+        reconcile_approvals_if_terminal_pr(&tx, &item, previous_status, item.pr_state)?;
+
     tx.commit()
         .map_err(|err| map_sqlite_err("commit release_item tx", &err))?;
     Ok(ItemMutationOutcome {
@@ -1581,5 +1795,6 @@ pub(crate) fn release_item(
         auto_completed,
         wakeups,
         checks_changed: None,
+        cancelled_approvals,
     })
 }

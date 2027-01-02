@@ -1482,34 +1482,31 @@ fn fetch_pending_approval_rows(
 }
 
 /// Inspects pending PR-merge approval cards and qualifying PR-close/merge decision cards
-/// (optionally scoped to `project_slug`) and auto-cancels any whose target PR is already marked
-/// `merged` or `closed` (with no open item remaining for that PR number).
-pub(crate) fn reconcile_stale_merge_approvals(
-    conn: &mut Connection,
+/// (optionally scoped to `project_slug`) inside an existing write transaction and auto-cancels
+/// any whose target PR is already marked `merged` or `closed` (with no open item remaining for
+/// that PR number).
+pub(crate) fn reconcile_stale_merge_approvals_in_tx(
+    tx: &Connection,
     project_slug: Option<&str>,
 ) -> BridgeResult<Vec<ApprovalRequest>> {
     let slug = project_slug.map(str::trim).filter(|s| !s.is_empty());
     let now = now_rfc3339();
-    let tx = conn
-        .transaction_with_behavior(TransactionBehavior::Immediate)
-        .map_err(|err| map_sqlite_err("begin reconcile_stale_merge_approvals tx", &err))?;
-
-    let pending = fetch_pending_approval_rows(&tx, slug)?;
+    let pending = fetch_pending_approval_rows(tx, slug)?;
     let mut cancelled = Vec::new();
     for card in pending {
         let Some(pr_number) = bridge_core::reconcilable_pr_number(&card) else {
             continue;
         };
-        let statuses: Vec<String> = {
+        let states: Vec<(String, Option<String>)> = {
             let mut stmt = tx
                 .prepare(
-                    "SELECT status FROM work_items
+                    "SELECT status, pr_state FROM work_items
                      WHERE project_slug = ?1 AND pr_number = ?2",
                 )
                 .map_err(|err| map_sqlite_err("prepare merge approval PR status lookup", &err))?;
             let rows = stmt
                 .query_map(params![card.project_slug, pr_number.cast_signed()], |row| {
-                    row.get::<_, String>(0)
+                    Ok((row.get::<_, String>(0)?, row.get::<_, Option<String>>(1)?))
                 })
                 .map_err(|err| map_sqlite_err("query merge approval PR status", &err))?;
             let mut out = Vec::new();
@@ -1518,14 +1515,17 @@ pub(crate) fn reconcile_stale_merge_approvals(
             }
             out
         };
-        if statuses.is_empty()
-            || statuses
-                .iter()
-                .any(|s| !matches!(s.as_str(), "merged" | "closed"))
-        {
+        let is_terminal = |(status, pr_state): &(String, Option<String>)| {
+            matches!(status.as_str(), "merged" | "closed")
+                || matches!(pr_state.as_deref(), Some("merged" | "closed"))
+        };
+        if states.is_empty() || states.iter().any(|row| !is_terminal(row)) {
             continue;
         }
-        let terminal = if statuses.iter().any(|s| s == "merged") {
+        let terminal = if states
+            .iter()
+            .any(|(status, pr_state)| status == "merged" || pr_state.as_deref() == Some("merged"))
+        {
             "merged"
         } else {
             "closed"
@@ -1542,11 +1542,24 @@ pub(crate) fn reconcile_stale_merge_approvals(
             params![now, note, card.id],
         )
         .map_err(|err| map_sqlite_err("auto-cancel stale merge approval", &err))?;
-        if let Some(updated) = fetch_approval_by_id(&tx, &card.id)? {
+        if let Some(updated) = fetch_approval_by_id(tx, &card.id)? {
             cancelled.push(updated);
         }
     }
+    Ok(cancelled)
+}
 
+/// Inspects pending PR-merge approval cards and qualifying PR-close/merge decision cards
+/// (optionally scoped to `project_slug`) and auto-cancels any whose target PR is already marked
+/// `merged` or `closed` (with no open item remaining for that PR number).
+pub(crate) fn reconcile_stale_merge_approvals(
+    conn: &mut Connection,
+    project_slug: Option<&str>,
+) -> BridgeResult<Vec<ApprovalRequest>> {
+    let tx = conn
+        .transaction_with_behavior(TransactionBehavior::Immediate)
+        .map_err(|err| map_sqlite_err("begin reconcile_stale_merge_approvals tx", &err))?;
+    let cancelled = reconcile_stale_merge_approvals_in_tx(&tx, project_slug)?;
     tx.commit()
         .map_err(|err| map_sqlite_err("commit reconcile_stale_merge_approvals tx", &err))?;
     Ok(cancelled)

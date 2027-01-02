@@ -231,6 +231,59 @@ impl FromStr for ItemStatus {
     }
 }
 
+/// Lifecycle state of an item's attached GitHub pull request, tracked independently of the item's
+/// own [`ItemStatus`] so tasks kept open (e.g. for unchecked acceptance criteria or external
+/// mirroring) never appear as open or merge-ready PRs after their PR has merged or closed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PrState {
+    /// Pull request is currently open on GitHub.
+    Open,
+    /// Pull request has been merged on GitHub.
+    Merged,
+    /// Pull request was closed without merging on GitHub.
+    Closed,
+}
+
+impl PrState {
+    /// Canonical lowercase string identifier (`"open"`, `"merged"`, `"closed"`).
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Open => "open",
+            Self::Merged => "merged",
+            Self::Closed => "closed",
+        }
+    }
+
+    /// Returns `true` when the PR has reached a terminal GitHub state (`merged` or `closed`).
+    #[must_use]
+    pub const fn is_terminal(self) -> bool {
+        matches!(self, Self::Merged | Self::Closed)
+    }
+}
+
+impl fmt::Display for PrState {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+impl FromStr for PrState {
+    type Err = BridgeError;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "open" => Ok(Self::Open),
+            "merged" => Ok(Self::Merged),
+            "closed" => Ok(Self::Closed),
+            other => Err(BridgeError::InvalidInput(format!(
+                "unknown PR state: '{other}'"
+            ))),
+        }
+    }
+}
+
 /// Scheduling priority (`P0` highest through `P3` lowest).
 #[derive(
     Debug, Clone, Copy, Default, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize,

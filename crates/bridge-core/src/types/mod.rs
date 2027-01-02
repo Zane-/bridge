@@ -7,8 +7,8 @@ mod models;
 pub use enums::{
     AgentRole, ApprovalKind, ApprovalState, DISPATCHED_PROFILE_HEADER, DISPATCHED_RUN_HEADER,
     DISPATCHED_SESSION_HEADER, DispatchRunState, FindingSeverity, ItemKind, ItemStatus, MemberRole,
-    MessageSource, PermissionProfile, PrMergeMethod, PrStateAction, Priority, ReviewVerdict,
-    SessionState,
+    MessageSource, PermissionProfile, PrMergeMethod, PrState, PrStateAction, Priority,
+    ReviewVerdict, SessionState,
 };
 pub use findings::{FindingState, FindingUpdate, MAX_FINDING_NOTE_CHARS};
 pub use models::{

@@ -3,7 +3,7 @@
 use std::collections::BTreeMap;
 
 use bridge_core::{
-    ItemStatus, ModelFamily, ReviewRecord, ReviewVerdict, WorkItem, known_model_family,
+    ItemStatus, ModelFamily, PrState, ReviewRecord, ReviewVerdict, WorkItem, known_model_family,
 };
 use serde::{Deserialize, Serialize};
 
@@ -337,6 +337,8 @@ struct GateContext<'a> {
     is_draft: bool,
     has_conflicts: bool,
     status: ItemStatus,
+    pr_state: Option<PrState>,
+    unchecked_ac_count: usize,
     has_open_dependency: bool,
     head_sha: Option<&'a str>,
     last_reviewed_sha: Option<&'a str>,
@@ -351,6 +353,21 @@ fn classify_review_outcome(ctx: &GateContext<'_>) -> (String, ReviewBucket) {
     }
     if ctx.status == ItemStatus::Closed {
         return ("Closed".to_string(), ReviewBucket::Ready);
+    }
+    if ctx.pr_state == Some(PrState::Merged) {
+        let label = if ctx.unchecked_ac_count > 0 {
+            format!(
+                "PR merged · {} AC{} remaining",
+                ctx.unchecked_ac_count,
+                if ctx.unchecked_ac_count == 1 { "" } else { "s" }
+            )
+        } else {
+            "PR merged".to_string()
+        };
+        return (label, ReviewBucket::Ready);
+    }
+    if ctx.pr_state == Some(PrState::Closed) {
+        return ("PR closed".to_string(), ReviewBucket::Ready);
     }
     if ctx.status == ItemStatus::Blocked {
         if ctx.has_open_dependency {
@@ -421,7 +438,9 @@ fn pending_blocker(ctx: &GateContext<'_>, unverified_approval: bool) -> String {
 
 #[allow(clippy::too_many_lines)] // One block per blocker
 fn compute_gate_details(ctx: &GateContext<'_>) -> (bool, Vec<String>, Option<String>) {
-    if matches!(ctx.status, ItemStatus::Merged | ItemStatus::Closed) {
+    if matches!(ctx.status, ItemStatus::Merged | ItemStatus::Closed)
+        || ctx.pr_state.is_some_and(PrState::is_terminal)
+    {
         return (false, Vec::new(), None);
     }
 
@@ -652,14 +671,23 @@ pub fn compute_review_summary_with_dependency_state(
         evaluate_head_reviews(&eligible_reviews, head_sha, unverified_approval);
 
     let is_pr = item.kind == bridge_core::ItemKind::Pr;
-    let is_draft = is_pr && (item.is_draft || item.status == ItemStatus::InProgress);
+    let pr_terminal = item.pr_state.is_some_and(PrState::is_terminal);
+    let is_draft =
+        is_pr && !pr_terminal && (item.is_draft || item.status == ItemStatus::InProgress);
     let expected_reviewer = expected_reviewer_name(author_slot, &gemini_mark);
+    let unchecked_ac_count = item
+        .acceptance_criteria
+        .iter()
+        .filter(|ac| !ac.done)
+        .count();
 
     let ctx = GateContext {
         is_pr,
         is_draft,
-        has_conflicts: item.has_conflicts == Some(true),
+        has_conflicts: item.has_conflicts == Some(true) && !pr_terminal,
         status: item.status,
+        pr_state: item.pr_state,
+        unchecked_ac_count,
         has_open_dependency,
         head_sha,
         last_reviewed_sha: last_reviewed_sha.as_deref(),
@@ -692,7 +720,9 @@ pub fn compute_review_summary_with_dependency_state(
 mod tests {
     use std::collections::BTreeMap;
 
-    use bridge_core::{ItemKind, ItemStatus, Priority, ReviewRecord, ReviewVerdict, WorkItem};
+    use bridge_core::{
+        ItemKind, ItemStatus, PrState, Priority, ReviewRecord, ReviewVerdict, WorkItem,
+    };
 
     use super::{MarkState, ReviewBucket, compute_review_summary};
 
@@ -715,6 +745,11 @@ mod tests {
             claim_scope: None,
             pr_number: Some(1524),
             pr_url: Some("https://github.com/acme/orbit/pull/1524".to_string()),
+            pr_state: Some(match status {
+                ItemStatus::Merged => PrState::Merged,
+                ItemStatus::Closed => PrState::Closed,
+                _ => PrState::Open,
+            }),
             branch: Some("fix/retry".to_string()),
             head_sha: Some("1234567890abcdef".to_string()),
             checks_status: Some("passing".to_string()),
@@ -1265,5 +1300,68 @@ mod tests {
                     .contains(&"Conflicts with the base branch".to_string())
             );
         }
+    }
+
+    #[test]
+    fn merged_pr_kept_open_for_acs_never_reports_ready_to_merge() {
+        let mut task = sample_pr("opus-mac", "Claude Opus", ItemStatus::Ready);
+        task.kind = ItemKind::Task;
+        task.pr_state = Some(PrState::Merged);
+        task.is_draft = true;
+        task.has_conflicts = Some(true);
+        task.acceptance_criteria = vec![
+            bridge_core::AcceptanceCriterion {
+                id: "ac-1".to_string(),
+                text: "Unit tests".to_string(),
+                done: true,
+                proof: None,
+            },
+            bridge_core::AcceptanceCriterion {
+                id: "ac-2".to_string(),
+                text: "Manual QA".to_string(),
+                done: false,
+                proof: None,
+            },
+        ];
+        let rev = sample_review(
+            "r1",
+            "neon-mac",
+            "Gemini",
+            "1234567890abcdef",
+            ReviewVerdict::Approved,
+            "2026-12-25T21:00:00Z",
+        );
+
+        let one_ac = compute_review_summary(&task, std::slice::from_ref(&rev));
+        assert_eq!(one_ac.review_status, "PR merged · 1 AC remaining");
+        assert!(!one_ac.merge_gate_passed);
+        assert_eq!(one_ac.gate_blockers, Vec::<String>::new());
+        assert_eq!(one_ac.next_actor, None);
+        assert!(!one_ac.is_draft);
+
+        task.acceptance_criteria
+            .push(bridge_core::AcceptanceCriterion {
+                id: "ac-3".to_string(),
+                text: "Release notes".to_string(),
+                done: false,
+                proof: None,
+            });
+        let two_acs = compute_review_summary(&task, std::slice::from_ref(&rev));
+        assert_eq!(two_acs.review_status, "PR merged · 2 ACs remaining");
+        assert!(!two_acs.merge_gate_passed);
+
+        for ac in &mut task.acceptance_criteria {
+            ac.done = true;
+        }
+        let zero_acs = compute_review_summary(&task, std::slice::from_ref(&rev));
+        assert_eq!(zero_acs.review_status, "PR merged");
+        assert!(!zero_acs.merge_gate_passed);
+
+        task.pr_state = Some(PrState::Closed);
+        let closed = compute_review_summary(&task, &[rev]);
+        assert_eq!(closed.review_status, "PR closed");
+        assert!(!closed.merge_gate_passed);
+        assert_eq!(closed.gate_blockers, Vec::<String>::new());
+        assert_eq!(closed.next_actor, None);
     }
 }

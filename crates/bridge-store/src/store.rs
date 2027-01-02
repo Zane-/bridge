@@ -1054,6 +1054,9 @@ impl BridgeStore for SqliteStore {
             .await?;
         let mut milestones_to_emit = vec![outcome.item.milestone_id.clone(), previous_milestone];
         self.emit(HubEvent::ItemUpdated(outcome.item.clone()));
+        for approval in outcome.cancelled_approvals {
+            self.emit(HubEvent::ApprovalUpdated(approval));
+        }
         if let Some(transition) = outcome.checks_changed {
             self.emit(HubEvent::PrChecksChanged {
                 project_slug: transition.project_slug,
@@ -1386,6 +1389,9 @@ impl BridgeStore for SqliteStore {
             .await?;
         let mut milestones_to_emit = vec![outcome.item.milestone_id.clone()];
         self.emit(HubEvent::ItemUpdated(outcome.item.clone()));
+        for approval in outcome.cancelled_approvals {
+            self.emit(HubEvent::ApprovalUpdated(approval));
+        }
         for parent in outcome.auto_completed {
             milestones_to_emit.push(parent.milestone_id.clone());
             self.emit(HubEvent::ItemUpdated(parent));

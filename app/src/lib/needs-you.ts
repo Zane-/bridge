@@ -1,4 +1,5 @@
 import { countOpenDependencyBlockers, itemNeedsOperator } from '@/lib/format';
+import { formatTerminalPrStatus, isTerminalPr } from '@/lib/pr-lifecycle';
 import type {
   ApprovalRequest,
   CallerInfo,
@@ -17,6 +18,24 @@ type StatusById = ReadonlyMap<string, ItemStatus>;
 
 /** Client-side stand-in until the server's review summary for `item` arrives. */
 export function fallbackReviewSummary(item: WorkItem, statusById: StatusById): ReviewSummary {
+  const terminalStatus = formatTerminalPrStatus(item);
+  if (terminalStatus) {
+    return {
+      review_status: terminalStatus,
+      review_bucket: 'ready',
+      review_marks: {
+        gemini: { state: 'waiting', label: 'Waiting', stale: false },
+        claude: { state: 'waiting', label: 'Waiting', stale: false },
+        checks: { state: 'none', label: 'No checks', stale: false },
+      },
+      head_sha: item.head_sha ?? null,
+      is_draft: false,
+      merge_gate_passed: false,
+      gate_blockers: [],
+      next_actor: null,
+      last_reviewed_sha: null,
+    };
+  }
   const isDraft = item.kind === 'pr' && item.status === 'in_progress';
   const hasOpenDep =
     item.status === 'blocked' && countOpenDependencyBlockers(item, statusById) > 0;
@@ -58,6 +77,7 @@ export function fallbackReviewSummary(item: WorkItem, statusById: StatusById): R
 }
 
 export function isDraftReviewItem(item: WorkItem, summary: ReviewSummary): boolean {
+  if (isTerminalPr(item)) return false;
   return Boolean(
     item.is_draft ||
       summary.is_draft ||
@@ -66,7 +86,8 @@ export function isDraftReviewItem(item: WorkItem, summary: ReviewSummary): boole
 }
 
 /**
- * Reviews only surfaces items that are actively in review — never unstarted backlog/ready
+ * Reviews only surfaces items that are actively in review — never unstarted backlog/ready,
+ * already-merged/closed PRs (including tasks kept open for remaining acceptance criteria),
  * or non-PR in-progress tasks (which belong on the Work tab). Draft/WIP PRs are hidden from
  * the default "Ready" view and shown only when the user opts into "+ Drafts".
  */
@@ -77,8 +98,7 @@ export function isItemInReviewView(
 ): boolean {
   if (
     item.archived_at ||
-    item.status === 'merged' ||
-    item.status === 'closed' ||
+    isTerminalPr(item) ||
     item.status === 'backlog' ||
     item.status === 'ready'
   ) {
@@ -175,6 +195,7 @@ export function countNeedsYou({
         if (sameId(item.author_id, caller.agent_id)) reviews += 1;
         break;
       case 'ready': {
+        if (!summary.merge_gate_passed) break;
         const autoMerges =
           !dispatchPaused &&
           projectDispatchSettings.some(

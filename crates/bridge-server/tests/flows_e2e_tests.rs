@@ -379,7 +379,8 @@ Evaluate release readiness for {{inputs.project_slug}} and return JSON {score, r
         .as_str()
         .context("published flow id")?;
 
-    // Verify promoted block appears in block catalog and Flow executes live!
+    // Verify promoted block appears in block catalog, and live execution refuses to return
+    // `dry_run.mock_output` when no real agent output is supplied.
     let blocks_resp = server
         .get_json("/api/flows/blocks?project=acme", Some(&token))
         .await?;
@@ -397,7 +398,20 @@ Evaluate release readiness for {{inputs.project_slug}} and return JSON {score, r
             StatusCode::CREATED,
         )
         .await?;
-    assert_eq!(live_run["run"]["status"], "succeeded");
+    assert_eq!(live_run["run"]["status"], "failed");
+    assert_eq!(live_run["run"]["failed_step_id"], "score");
+    assert_eq!(
+        live_run["run"]["error"]["code"],
+        "agent_dispatch_unavailable"
+    );
+    let msgs_after_live = server
+        .get_json("/api/messages?project=acme&channel=general", Some(&token))
+        .await?;
+    assert_eq!(
+        msgs_after_live.as_array().map(Vec::len),
+        Some(0),
+        "live flow must not post downstream messages from dry_run.mock_output"
+    );
 
     Ok(())
 }
@@ -430,6 +444,9 @@ inputs:
   topic:
     type: string
     required: true
+  agent_output:
+    type: json
+    required: false
 outputs:
   headline:
     type: string
@@ -492,6 +509,7 @@ steps:
     use: custom.summarize_note
     with:
       topic: "{{vars.topic}}"
+      agent_output: "{{trigger.agent_output}}"
   - id: gate
     name: Human Approval Gate
     use: logic.approval_gate
@@ -569,7 +587,10 @@ steps:
             json!({
                 "project_slug": "acme",
                 "dry_run": false,
-                "inputs": { "topic": "Q4 Launch" }
+                "inputs": {
+                    "topic": "Q4 Launch",
+                    "agent_output": { "headline": "Summary for Q4 Launch", "ok": true }
+                }
             }),
             StatusCode::CREATED,
         )
@@ -1441,6 +1462,251 @@ steps:
     .await?;
     assert!(!is_err, "bridge_flow_draft_dry_run error: {mcp_draft}");
     assert_eq!(mcp_draft["replayed_from_run_id"], real_run_id);
+
+    Ok(())
+}
+
+#[tokio::test]
+async fn live_agent_step_fails_instead_of_returning_mock_output() -> Result<()> {
+    let server = TestServer::spawn(AuthConfig::fail_closed(), Vec::new()).await?;
+    let token = setup_project(&server, "acme").await?;
+
+    // 1. All built-in flows that use `agent.*` default to disabled until live agent dispatch lands.
+    for flow_id in [
+        "pr-guardian",
+        "ci-failure-self-healer",
+        "nightly-release-digest",
+    ] {
+        let fetched = server
+            .get_json(&format!("/api/flows/{flow_id}?project=acme"), Some(&token))
+            .await?;
+        assert_eq!(
+            fetched["flow"]["enabled"], false,
+            "built-in flow '{flow_id}' uses agent.* and must default to disabled"
+        );
+    }
+
+    // 2. A custom agentic block with `dry_run.mock_output` and an explicit `channel` target:
+    //    - dry run succeeds as `simulated` with `dry_run.mock_output`
+    //    - live run fails with `agent_dispatch_unavailable`, posts zero wakeup or downstream messages,
+    //      and never emits `dry_run.mock_output`
+    let block_md = r##"---
+schema: bridge-flow-action/v1
+id: custom.mocked_agent
+version: 1.0.0
+kind: action
+name: Mocked Agent
+description: Agentic block with dry_run.mock_output fixture.
+category: agent
+icon: sparkles
+color: "#38bdf8"
+runtime: agentic
+handler: null
+side_effects: read_only
+dry_run:
+  mode: execute_readonly
+  summary_template: "Would run mocked agent"
+  mock_output:
+    verdict: "fabricated_mock_verdict"
+    branch: "bridge/claude-dev/ci-fix-pr-412"
+inputs:
+  channel:
+    type: string
+    required: false
+  agent_output:
+    type: json
+    required: false
+outputs:
+  verdict:
+    type: string
+  branch:
+    type: string
+---
+
+## Execution Prompt
+Return structured verdict JSON.
+"##;
+
+    server
+        .post_expect_json(
+            "/api/flows/blocks",
+            Some(&token),
+            json!({ "project_slug": "acme", "markdown": block_md }),
+            StatusCode::CREATED,
+        )
+        .await?;
+
+    let flow_yaml = r#"schema: bridge-flow/v1
+id: mocked-agent-guard
+version: 1.0.0
+name: Mocked Agent Guard
+description: Verifies live runs never return dry_run.mock_output.
+enabled: true
+trigger:
+  use: manual.run
+  with: {}
+steps:
+  - id: agent_step
+    name: Run Mocked Agent
+    use: custom.mocked_agent
+    with:
+      channel: general
+      agent_output: "{{trigger.agent_output}}"
+  - id: notify
+    name: Downstream Post
+    use: bridge.thread_post
+    with:
+      channel: general
+      body: "Verdict: {{steps.agent_step.output.verdict}}"
+      wake: false
+"#;
+
+    server
+        .post_expect_json(
+            "/api/flows",
+            Some(&token),
+            json!({ "project_slug": "acme", "spec_yaml": flow_yaml }),
+            StatusCode::CREATED,
+        )
+        .await?;
+
+    let dry_run = server
+        .post_expect_json(
+            "/api/flows/mocked-agent-guard/run",
+            Some(&token),
+            json!({ "project_slug": "acme", "dry_run": true, "inputs": {} }),
+            StatusCode::CREATED,
+        )
+        .await?;
+    assert_eq!(dry_run["run"]["status"], "simulated");
+    let dry_step = dry_run["events"]
+        .as_array()
+        .and_then(|arr| arr.iter().find(|e| e["step_id"] == "agent_step"))
+        .context("missing dry-run agent_step event")?;
+    assert_eq!(dry_step["output"]["verdict"], "fabricated_mock_verdict");
+
+    let live_run = server
+        .post_expect_json(
+            "/api/flows/mocked-agent-guard/run",
+            Some(&token),
+            json!({ "project_slug": "acme", "dry_run": false, "inputs": {} }),
+            StatusCode::CREATED,
+        )
+        .await?;
+    assert_eq!(live_run["run"]["status"], "failed");
+    assert_eq!(live_run["run"]["failed_step_id"], "agent_step");
+    assert_eq!(
+        live_run["run"]["error"]["code"],
+        "agent_dispatch_unavailable"
+    );
+    assert!(
+        live_run["run"]["error"]["message"]
+            .as_str()
+            .is_some_and(|m| m.contains("dry_run.mock_output")),
+        "expected clear error message, got {:?}",
+        live_run["run"]["error"]
+    );
+    let live_step = live_run["events"]
+        .as_array()
+        .and_then(|arr| arr.iter().find(|e| e["step_id"] == "agent_step"))
+        .context("missing live agent_step event")?;
+    assert_eq!(live_step["state"], "failed");
+    assert!(live_step["output"].is_null());
+    assert!(!live_run.to_string().contains("fabricated_mock_verdict"));
+
+    let msgs = server
+        .get_json("/api/messages?project=acme&channel=general", Some(&token))
+        .await?;
+    assert_eq!(
+        msgs.as_array().map(Vec::len),
+        Some(0),
+        "live failing agent step must post neither wakeup nor downstream messages"
+    );
+
+    // 3. Even if `pr-guardian` is triggered manually with a real PR item whose verify step passes,
+    //    it fails at `review` (`agent.review_diff`) and posts ZERO fabricated reviews.
+    let pr_item = server
+        .store
+        .create_item(bridge_core::CreateItem {
+            project_slug: "acme".to_string(),
+            title: "Real PR".to_string(),
+            kind: bridge_core::ItemKind::Pr,
+            status: Some(bridge_core::ItemStatus::InReview),
+            priority: bridge_core::Priority::P2,
+            description: String::new(),
+            author_id: "owner-admin".to_string(),
+            author_model: Some("gpt-5".to_string()),
+            external_id: None,
+            pr_number: Some(307),
+            pr_url: None,
+            branch: Some("bridge/owner-admin/real-pr".to_string()),
+            head_sha: Some("shortsha".to_string()),
+            checks_status: None,
+            is_draft: false,
+            is_fork: false,
+            from_github_sync: false,
+            allow_checks_event: false,
+            parent_id: None,
+            blocked_by: Vec::new(),
+            acceptance_criteria: Vec::new(),
+            external_readonly: false,
+            milestone_id: None,
+        })
+        .await?;
+
+    let pg_live = server
+        .post_expect_json(
+            "/api/flows/pr-guardian/run",
+            Some(&token),
+            json!({
+                "project_slug": "acme",
+                "dry_run": false,
+                "inputs": {
+                    "pr": {
+                        "item_id": pr_item.id,
+                        "number": 307
+                    }
+                }
+            }),
+            StatusCode::CREATED,
+        )
+        .await?;
+    assert_eq!(pg_live["run"]["status"], "failed");
+    assert_eq!(pg_live["run"]["failed_step_id"], "review");
+    assert_eq!(
+        pg_live["run"]["error"]["code"],
+        "agent_dispatch_unavailable"
+    );
+    let reviews = server
+        .get_json(&format!("/api/items/{}/reviews", pr_item.id), Some(&token))
+        .await?;
+    assert_eq!(
+        reviews.as_array().map(Vec::len),
+        Some(0),
+        "pr-guardian must not post fabricated mock review on live run"
+    );
+
+    // 4. `POST /api/flows/blocks/test` with `dry_run: false` refuses to return `mock_output`.
+    let live_block_test = server
+        .post_expect_json(
+            "/api/flows/blocks/test",
+            Some(&token),
+            json!({
+                "project_slug": "acme",
+                "block_id": "custom.mocked_agent",
+                "inputs": {},
+                "dry_run": false
+            }),
+            StatusCode::OK,
+        )
+        .await?;
+    assert_eq!(live_block_test["valid"], false);
+    assert!(live_block_test["output"].is_null());
+    assert!(
+        live_block_test["error"]
+            .as_str()
+            .is_some_and(|e| e.contains("dry_run.mock_output"))
+    );
 
     Ok(())
 }

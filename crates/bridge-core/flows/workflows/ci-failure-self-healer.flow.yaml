@@ -3,7 +3,7 @@ id: ci-failure-self-healer
 version: "1.0.0"
 name: CI Failure Self-Healer
 description: Triages failed PR CI checks, retries flakes automatically, and opens verified draft fix PRs for regressions.
-enabled: true
+enabled: false
 source: builtin
 builtin_id: ci-failure-self-healer
 category: agent

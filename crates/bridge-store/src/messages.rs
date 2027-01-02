@@ -12,10 +12,10 @@ use bridge_core::{
     GOAL_MEETING_NOTE_EXTERNAL_REF_PREFIX, GOAL_MEETING_RECAP_EXTERNAL_REF_PREFIX,
     GOAL_PLAN_EXTERNAL_REF_PREFIX, GOAL_STEP_FEEDBACK_EXTERNAL_REF_PREFIX,
     HEALTH_ALERT_EXTERNAL_REF_PREFIX, MAX_MESSAGE_LIMIT, Message, MessageRead, MessageReadEvent,
-    MessageSource, ORCH_STEER_EXTERNAL_REF_PREFIX, Origin, PostMessage, ReadMessagesFilter,
-    SUBAGENT_READ_EXTERNAL_REF_PREFIX, SUBAGENT_WORK_EXTERNAL_REF_PREFIX, SYSTEM_AUTHOR_ID,
-    WAKEUP_EXTERNAL_REF_PREFIX, WORK_QUEUE_EXTERNAL_REF_PREFIX, extract_mentions, now_rfc3339,
-    resolve_mentions_against_agents,
+    MessageSource, ORCH_STEER_EXTERNAL_REF_PREFIX, Origin, PostMessage,
+    RESTART_DROP_EXTERNAL_REF_PREFIX, ReadMessagesFilter, SUBAGENT_READ_EXTERNAL_REF_PREFIX,
+    SUBAGENT_WORK_EXTERNAL_REF_PREFIX, SYSTEM_AUTHOR_ID, WAKEUP_EXTERNAL_REF_PREFIX,
+    WORK_QUEUE_EXTERNAL_REF_PREFIX, extract_mentions, now_rfc3339, resolve_mentions_against_agents,
 };
 use rusqlite::types::Value;
 use rusqlite::{Connection, OptionalExtension, Row, TransactionBehavior, params, params_from_iter};
@@ -492,6 +492,7 @@ pub(crate) fn post_message(
                 SUBAGENT_READ_EXTERNAL_REF_PREFIX,
                 ORCH_STEER_EXTERNAL_REF_PREFIX,
                 AC_OPEN_ON_MERGE_EXTERNAL_REF_PREFIX,
+                RESTART_DROP_EXTERNAL_REF_PREFIX,
                 GOAL_PLAN_EXTERNAL_REF_PREFIX,
                 GOAL_MEETING_DISCUSS_EXTERNAL_REF_PREFIX,
                 GOAL_MEETING_COMMIT_EXTERNAL_REF_PREFIX,

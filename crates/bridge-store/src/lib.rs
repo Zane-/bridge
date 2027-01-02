@@ -38,6 +38,7 @@ mod projects;
 mod proposals;
 mod releases;
 mod reports;
+mod restart_drop;
 mod reviews;
 mod routing;
 mod runs;

@@ -72,6 +72,10 @@ pub const DAILY_REPORT_EXTERNAL_REF_PREFIX: &str = "daily-report:";
 /// post it, so nobody can take an episode's ref and silence that alert.
 pub const HEALTH_ALERT_EXTERNAL_REF_PREFIX: &str = "health-alert:";
 
+/// Prefix for the note that a restart cut off a turn which will not run again:
+/// `restart-drop:<run_id>`. Only the hub may post it, so it is said once and can't be faked.
+pub const RESTART_DROP_EXTERNAL_REF_PREFIX: &str = "restart-drop:";
+
 /// Returns the canonical `external_ref` for a forum thread's opening-post mention message.
 #[must_use]
 pub fn thread_op_external_ref(thread_id: &str) -> String {

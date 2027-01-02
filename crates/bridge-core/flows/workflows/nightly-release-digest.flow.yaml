@@ -3,7 +3,7 @@ id: nightly-release-digest
 version: "1.0.0"
 name: Nightly Release & Triage Digest
 description: Synthesizes weekday merged PRs and open blockers into a concise changelog, tracking item, and project checkpoint.
-enabled: true
+enabled: false
 source: builtin
 builtin_id: nightly-release-digest
 category: core

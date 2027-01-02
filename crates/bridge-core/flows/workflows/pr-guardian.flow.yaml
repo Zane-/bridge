@@ -3,7 +3,7 @@ id: pr-guardian
 version: "1.0.0"
 name: PR Guardian
 description: Deterministic hub verification and cross-model security & architecture review gate for every non-draft PR head.
-enabled: true
+enabled: false
 source: builtin
 builtin_id: pr-guardian
 category: github

@@ -1992,6 +1992,25 @@ impl ActionExecutor for AgentPromptExecutor {
             .unwrap_or_else(|| raw_prompt.to_string());
         let safe_prompt = redact_secrets(&rendered_prompt);
 
+        let resolved_agent_output = ctx
+            .resolved_inputs
+            .get("agent_output")
+            .filter(|v| !v.is_null())
+            .map(|raw| resolve_template_value(raw, &prompt_env).unwrap_or_else(|_| raw.clone()))
+            .filter(|v| !v.is_null());
+
+        if !ctx.is_dry_run && resolved_agent_output.is_none() {
+            let err = live_agent_unavailable_error(ctx);
+            let _ = ctx
+                .emit_live_trace(
+                    StepTraceEntry::error("error", err.message.clone(), None)
+                        .with_attempt(1)
+                        .with_metadata(&json!({ "code": err.code })),
+                )
+                .await;
+            return Err(err);
+        }
+
         let mut trace = vec![
             ctx.emit_live_trace(
                 StepTraceEntry::info(
@@ -2054,7 +2073,8 @@ impl ActionExecutor for AgentPromptExecutor {
         }
 
         // Attempt 1: produce candidate structured output and validate strictly with `bridge-core`.
-        let attempt1_output = produce_initial_agent_output(ctx, &prompt_env, &safe_prompt);
+        let attempt1_output =
+            produce_initial_agent_output(ctx, &prompt_env, &safe_prompt, resolved_agent_output)?;
         let approx_tokens = u64::try_from((safe_prompt.len() / 4).max(32)).unwrap_or(32);
         let base_cost_usd = estimate_agent_cost_usd(ctx, approx_tokens);
 
@@ -2155,7 +2175,13 @@ impl ActionExecutor for AgentPromptExecutor {
                     resolve_template_value(explicit_repair, &prompt_env)
                         .unwrap_or_else(|_| explicit_repair.clone())
                 } else {
-                    repair_structured_output(ctx.block, &attempt1_output, &prompt_env, &safe_prompt)
+                    repair_structured_output(
+                        ctx.block,
+                        &attempt1_output,
+                        &prompt_env,
+                        &safe_prompt,
+                        ctx.is_dry_run,
+                    )
                 };
 
                 let retry_tokens = u64::try_from((repair_prompt.len() / 4).max(32)).unwrap_or(32);
@@ -2249,22 +2275,34 @@ fn estimate_agent_cost_usd(ctx: &ActionContext<'_>, tokens: u64) -> f64 {
     }
 }
 
+fn live_agent_unavailable_error(ctx: &ActionContext<'_>) -> FlowErrorInfo {
+    step_error(
+        ctx.step_id,
+        "agent_dispatch_unavailable",
+        format!(
+            "live agent execution is not yet implemented for block '{}'; refusing to return dry_run.mock_output in a live run",
+            ctx.block.id
+        ),
+        false,
+    )
+}
+
 fn produce_initial_agent_output(
     ctx: &ActionContext<'_>,
     prompt_env: &FlowEvalEnv,
     safe_prompt: &str,
-) -> Value {
-    if let Some(raw_agent) = ctx
-        .resolved_inputs
-        .get("agent_output")
-        .filter(|v| !v.is_null())
-    {
-        return resolve_template_value(raw_agent, prompt_env).unwrap_or_else(|_| raw_agent.clone());
+    explicit_agent_output: Option<Value>,
+) -> Result<Value, FlowErrorInfo> {
+    if let Some(val) = explicit_agent_output.filter(|v| !v.is_null()) {
+        return Ok(val);
+    }
+    if !ctx.is_dry_run {
+        return Err(live_agent_unavailable_error(ctx));
     }
     if let Some(ref mock) = ctx.block.dry_run.mock_output {
-        return resolve_template_value(mock, prompt_env).unwrap_or_else(|_| mock.clone());
+        return Ok(resolve_template_value(mock, prompt_env).unwrap_or_else(|_| mock.clone()));
     }
-    synthesize_typed_output(ctx.block, prompt_env, safe_prompt)
+    Ok(synthesize_typed_output(ctx.block, prompt_env, safe_prompt))
 }
 
 fn repair_structured_output(
@@ -2272,6 +2310,7 @@ fn repair_structured_output(
     invalid: &Value,
     env: &FlowEvalEnv,
     rendered_prompt: &str,
+    allow_mock: bool,
 ) -> Value {
     let mut obj = invalid.as_object().cloned().unwrap_or_default();
     for (port_name, port_spec) in &block.outputs {
@@ -2284,7 +2323,11 @@ fn repair_structured_output(
         obj.insert(port_name.clone(), repaired_val);
     }
     if obj.is_empty() {
-        return synthesize_typed_output(block, env, rendered_prompt);
+        return if allow_mock {
+            synthesize_typed_output(block, env, rendered_prompt)
+        } else {
+            Value::Object(obj)
+        };
     }
     Value::Object(obj)
 }

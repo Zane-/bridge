@@ -328,38 +328,55 @@ async fn flows_crud_builtin_catalog_overrides_cloning_and_project_isolation() {
         Vec::new()
     );
 
-    // 3. Per-project enable override on a built-in flow does not leak to other projects.
+    // 3. Agent-dependent built-ins default to disabled until live agent dispatch exists.
+    for agent_builtin in [
+        "pr-guardian",
+        "ci-failure-self-healer",
+        "nightly-release-digest",
+    ] {
+        let rec = store
+            .get_flow("alpha", agent_builtin)
+            .await
+            .expect("get agent builtin")
+            .expect("exists");
+        assert!(
+            !rec.enabled,
+            "agent-dependent built-in '{agent_builtin}' must default to disabled"
+        );
+    }
+
+    // Per-project enable override on a built-in flow does not leak to other projects.
     let disabled = store
-        .set_flow_enabled("alpha", "pr-guardian", false)
+        .set_flow_enabled("alpha", "daily-health", false)
         .await
         .expect("disable builtin in alpha");
     assert!(!disabled.enabled);
     assert_eq!(disabled.source, FlowSource::Builtin);
-    assert_eq!(disabled.builtin_id.as_deref(), Some("pr-guardian"));
+    assert_eq!(disabled.builtin_id.as_deref(), Some("daily-health"));
 
-    let alpha_pg = store
-        .get_flow("alpha", "pr-guardian")
+    let alpha_dh = store
+        .get_flow("alpha", "daily-health")
         .await
-        .expect("get alpha pr-guardian")
+        .expect("get alpha daily-health")
         .expect("exists");
-    assert!(!alpha_pg.enabled);
+    assert!(!alpha_dh.enabled);
 
-    let beta_pg = store
-        .get_flow("beta", "pr-guardian")
+    let beta_dh = store
+        .get_flow("beta", "daily-health")
         .await
-        .expect("get beta pr-guardian")
+        .expect("get beta daily-health")
         .expect("exists");
-    assert!(beta_pg.enabled, "beta built-in must remain enabled");
+    assert!(beta_dh.enabled, "beta built-in must remain enabled");
 
     // Deleting the built-in override in alpha restores default enabled=true.
     assert!(
         store
-            .delete_flow("alpha", "pr-guardian")
+            .delete_flow("alpha", "daily-health")
             .await
             .expect("reset builtin override")
     );
     let restored = store
-        .get_flow("alpha", "pr-guardian")
+        .get_flow("alpha", "daily-health")
         .await
         .expect("get restored")
         .expect("still in catalog");

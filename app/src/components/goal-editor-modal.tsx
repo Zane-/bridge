@@ -313,7 +313,7 @@ export function GoalEditorModal({
       onClose();
       onStartedThread?.(thread);
       showToast(
-        summary ? `Started goal thread with ${summary}` : 'Started goal thread',
+        summary ? `Started goal draft with ${summary}` : 'Started goal draft',
         'success',
       );
     } catch (err) {
@@ -723,12 +723,12 @@ export function GoalEditorModal({
                   }}
                 >
                   <Text style={[typography.caption, { color: colors.text, fontWeight: '700' }]}>
-                    Craft &amp; agree in a Goals thread
+                    Craft &amp; agree in a draft session
                   </Text>
                   <Text style={[typography.caption, { color: colors.textSecondary, lineHeight: 17 }]}>
-                    Opens a dedicated Goals thread mentioning every agent you selected so they can
-                    collaborate with you directly. Once you agree on the spec, they&apos;ll save it as
-                    a Draft goal linked right back to that thread.
+                    Starts a live draft session mentioning every agent you selected — shown as a
+                    Draft card right in Goals and kept out of Threads. Once you agree on the spec,
+                    they&apos;ll save it as a Draft goal.
                   </Text>
                 </View>
 
@@ -751,7 +751,7 @@ export function GoalEditorModal({
                   })}
                 >
                   {submitting ? (
-                    <BridgeLoader size="xs" color={colors.onAccent} accessibilityLabel="Starting goal thread" />
+                    <BridgeLoader size="xs" color={colors.onAccent} accessibilityLabel="Starting goal draft" />
                   ) : (
                     <Icon name="sparkles" size={16} color={colors.onAccent} />
                   )}

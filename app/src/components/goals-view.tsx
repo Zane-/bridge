@@ -14,12 +14,18 @@ import { Badge } from '@/components/badge';
 import type { BridgeFilterSection } from '@/components/bridge-filter-dropdown';
 import { BridgeLoader } from '@/components/bridge-loader';
 import { BridgeRefreshScrollView } from '@/components/bridge-refresh-scroll-view';
-import { GoalEditorModal, type GoalEditorMode } from '@/components/goal-editor-modal';
+import { GoalEditorModal } from '@/components/goal-editor-modal';
 import { GoalSettingsModal } from '@/components/goal-settings-modal';
 import { GoalsTrendChart } from '@/components/goals-trend-chart';
 import { Icon } from '@/components/icon';
 import { ListFilterHeader } from '@/components/list-filter-header';
 import { ModalHeader } from '@/components/modal-header';
+import {
+  extractGoalDraftAgents,
+  extractGoalDraftExcerpt,
+  formatGoalDraftTitle,
+  isGoalDraftSessionThread,
+} from '@/lib/agent-prompt-creators';
 import { ApiError } from '@/lib/api';
 import {
   formatGoalHeadlineValue,
@@ -69,6 +75,7 @@ export function GoalsView({
     threads,
     projectDispatchSettings,
     goalsRevision,
+    deleteThread,
     showToast,
   } = useBridgeStore();
   const isAdmin = caller?.role === 'admin';
@@ -100,14 +107,10 @@ export function GoalsView({
   const gearRef = useRef<React.ComponentRef<typeof View>>(null);
 
   const [createOpen, setCreateOpen] = useState(false);
-  const [createInitialMode, setCreateInitialMode] = useState<GoalEditorMode>('manual');
+  const [confirmDiscardDraftId, setConfirmDiscardDraftId] = useState<string | null>(null);
+  const [discardingDraftId, setDiscardingDraftId] = useState<string | null>(null);
   const [linkPickerOpen, setLinkPickerOpen] = useState(false);
   const [linkKind, setLinkKind] = useState<GoalLinkKind>('item');
-
-  const openGoalCreator = useCallback((initialMode: GoalEditorMode) => {
-    setCreateInitialMode(initialMode);
-    setCreateOpen(true);
-  }, []);
 
   const listReqRef = useRef(0);
   const detailReqRef = useRef(0);
@@ -366,6 +369,44 @@ export function GoalsView({
     }
   }, [fetchDetail, fetchGoals]);
 
+  const projectMilestones = useMemo(
+    () => milestones.filter((m) => m.project_slug === projectSlug),
+    [milestones, projectSlug],
+  );
+  const projectItems = useMemo(
+    () => items.filter((i) => i.project_slug === projectSlug),
+    [items, projectSlug],
+  );
+  const projectThreads = useMemo(
+    () => threads.filter((t) => t.project_slug === projectSlug),
+    [threads, projectSlug],
+  );
+  const linkableProjectThreads = useMemo(
+    () => projectThreads.filter((t) => !t.archived_at && !isGoalDraftSessionThread(t)),
+    [projectThreads],
+  );
+  const linkedGoalThreadIds = useMemo(() => {
+    const ids = new Set<string>();
+    for (const g of goals) {
+      if (g.thread_id) ids.add(g.thread_id);
+    }
+    return ids;
+  }, [goals]);
+  const draftSessions = useMemo(
+    () =>
+      projectThreads
+        .filter(
+          (t) =>
+            !t.archived_at &&
+            isGoalDraftSessionThread(t) &&
+            !linkedGoalThreadIds.has(t.id),
+        )
+        .sort((a, b) =>
+          (b.last_activity_at || b.created_at).localeCompare(a.last_activity_at || a.created_at),
+        ),
+    [linkedGoalThreadIds, projectThreads],
+  );
+
   const queryMatchedGoals = useMemo(() => {
     const q = query.trim().toLowerCase();
     if (!q) return goals;
@@ -377,16 +418,43 @@ export function GoalsView({
     );
   }, [goals, query]);
 
+  const queryMatchedDraftSessions = useMemo(() => {
+    const q = query.trim().toLowerCase();
+    if (!q) return draftSessions;
+    return draftSessions.filter((t) =>
+      [
+        formatGoalDraftTitle(t.title),
+        extractGoalDraftExcerpt(t.body),
+        extractGoalDraftAgents(t.body).join(' '),
+        'draft',
+      ]
+        .join(' ')
+        .toLowerCase()
+        .includes(q),
+    );
+  }, [draftSessions, query]);
+
   const filteredGoals = useMemo(() => {
     if (statusFilter.includes('all') || statusFilter.length === 0) return queryMatchedGoals;
     return queryMatchedGoals.filter((g) => statusFilter.includes(g.status));
   }, [queryMatchedGoals, statusFilter]);
 
+  const filteredDraftSessions = useMemo(() => {
+    if (
+      statusFilter.includes('all') ||
+      statusFilter.length === 0 ||
+      statusFilter.includes('draft')
+    ) {
+      return queryMatchedDraftSessions;
+    }
+    return [];
+  }, [queryMatchedDraftSessions, statusFilter]);
+
   const displayedEvidence = evidenceFilter === 'all' ? evidence : (timelineEvidence ?? []);
 
   const kpis = useMemo(() => {
     const active = goals.filter((g) => g.status === 'active').length;
-    const drafts = goals.filter((g) => g.status === 'draft').length;
+    const drafts = goals.filter((g) => g.status === 'draft').length + draftSessions.length;
     const paused = goals.filter((g) => g.status === 'paused').length;
     const stalled = goals.filter((g) => g.status === 'stalled').length;
     const met = goals.filter((g) => g.status === 'met').length;
@@ -395,11 +463,11 @@ export function GoalsView({
       .filter((g) => g.status === 'active')
       .reduce((sum, g) => sum + g.daily_turn_budget, 0);
     return { active, drafts, paused, stalled, met, archived, totalBudget };
-  }, [goals]);
+  }, [draftSessions.length, goals]);
 
   const queryCounts = useMemo(() => {
     let active = 0;
-    let drafts = 0;
+    let drafts = queryMatchedDraftSessions.length;
     let paused = 0;
     let stalled = 0;
     let met = 0;
@@ -412,8 +480,16 @@ export function GoalsView({
       else if (g.status === 'met') met += 1;
       else if (g.status === 'archived') archived += 1;
     }
-    return { all: queryMatchedGoals.length, active, drafts, paused, stalled, met, archived };
-  }, [queryMatchedGoals]);
+    return {
+      all: queryMatchedGoals.length + queryMatchedDraftSessions.length,
+      active,
+      drafts,
+      paused,
+      stalled,
+      met,
+      archived,
+    };
+  }, [queryMatchedDraftSessions.length, queryMatchedGoals]);
 
   const goalFilterSections = useMemo<BridgeFilterSection[]>(
     () => [
@@ -442,17 +518,21 @@ export function GoalsView({
   const hasActiveGoalFilter =
     Boolean(query.trim()) || !(statusFilter.length === 1 && statusFilter[0] === 'all');
 
-  const projectMilestones = useMemo(
-    () => milestones.filter((m) => m.project_slug === projectSlug),
-    [milestones, projectSlug],
-  );
-  const projectItems = useMemo(
-    () => items.filter((i) => i.project_slug === projectSlug),
-    [items, projectSlug],
-  );
-  const projectThreads = useMemo(
-    () => threads.filter((t) => t.project_slug === projectSlug),
-    [threads, projectSlug],
+  const handleDiscardDraftSession = useCallback(
+    async (threadId: string) => {
+      if (discardingDraftId) return;
+      setDiscardingDraftId(threadId);
+      try {
+        await deleteThread(threadId);
+        setConfirmDiscardDraftId((cur) => (cur === threadId ? null : cur));
+        showToast('Discarded goal draft', 'info');
+      } catch (err) {
+        showToast(err instanceof Error ? err.message : 'Failed to discard goal draft', 'danger');
+      } finally {
+        setDiscardingDraftId(null);
+      }
+    },
+    [deleteThread, discardingDraftId, showToast],
   );
 
   const resolveLinkLabel = useCallback(
@@ -675,7 +755,6 @@ export function GoalsView({
       visible={createOpen}
       projectSlug={projectSlug}
       projectName={projectName}
-      initialMode={createInitialMode}
       onClose={() => setCreateOpen(false)}
       onCreated={(created) => {
         setGoals((prev) => [created, ...prev.filter((g) => g.id !== created.id)]);
@@ -718,7 +797,7 @@ export function GoalsView({
       linkKind === 'milestone'
         ? projectMilestones.map((m) => ({ id: m.id, title: m.title, subtitle: m.status }))
         : linkKind === 'thread'
-          ? projectThreads.map((t) => ({ id: t.id, title: t.title, subtitle: t.category }))
+          ? linkableProjectThreads.map((t) => ({ id: t.id, title: t.title, subtitle: t.category }))
           : projectItems.map((i) => ({
               id: i.id,
               title: i.pr_number ? `PR #${i.pr_number} · ${i.title}` : i.title,
@@ -1666,39 +1745,13 @@ export function GoalsView({
         placeholder="Search goals, metrics…"
         clearLabel="Clear goal search"
         filterSections={goalFilterSections}
-        secondaryControl={
-          canWrite ? (
-            <Pressable
-              accessibilityRole="button"
-              accessibilityLabel="Craft goal with agents"
-              onPress={() => openGoalCreator('agents')}
-              style={({ pressed }) => ({
-                flexDirection: 'row',
-                alignItems: 'center',
-                gap: 5,
-                minHeight: 32,
-                paddingHorizontal: spacing.sm + 4,
-                borderRadius: radius.full,
-                backgroundColor: colors.accentSoft,
-                borderWidth: 1,
-                borderColor: colors.accentBorder,
-                opacity: pressed ? 0.8 : 1,
-              })}
-            >
-              <Icon name="sparkles" size={13} color={colors.accent} />
-              <Text style={[typography.caption, { color: colors.accent, fontWeight: '700' }]}>
-                Craft with Agents
-              </Text>
-            </Pressable>
-          ) : null
-        }
-        summary={`${filteredGoals.length} shown · ${kpis.active} active · ${kpis.totalBudget} turns/day`}
+        summary={`${filteredGoals.length + filteredDraftSessions.length} shown · ${kpis.active} active · ${kpis.totalBudget} turns/day`}
         rightAction={
           canWrite ? (
             <Pressable
               accessibilityRole="button"
               accessibilityLabel="New Goal"
-              onPress={() => openGoalCreator('manual')}
+              onPress={() => setCreateOpen(true)}
               style={({ pressed }) => ({
                 flexDirection: 'row',
                 alignItems: 'center',
@@ -1794,7 +1847,7 @@ export function GoalsView({
             </Text>
           </Pressable>
         </View>
-      ) : filteredGoals.length === 0 ? (
+      ) : filteredGoals.length === 0 && filteredDraftSessions.length === 0 ? (
         <View style={[cardStyle, { alignItems: 'center', padding: spacing.xxl, gap: spacing.sm }]}>
           <Icon
             name={hasActiveGoalFilter ? 'search' : 'sparkles'}
@@ -1802,67 +1855,16 @@ export function GoalsView({
             color={colors.textMuted}
           />
           <Text style={[typography.headline, { color: colors.text }]}>
-            {goals.length === 0 ? 'No goals yet' : 'No matching goals'}
+            {goals.length === 0 && draftSessions.length === 0 ? 'No goals yet' : 'No matching goals'}
           </Text>
           <Text style={[typography.subhead, { color: colors.textMuted, textAlign: 'center' }]}>
-            {goals.length === 0
+            {goals.length === 0 && draftSessions.length === 0
               ? 'Define long-running objectives with hub-measured metrics or human checklists.'
               : query.trim()
                 ? `No goals match "${query.trim()}".`
                 : 'Try switching the status filter above.'}
           </Text>
-          {goals.length === 0 && canWrite ? (
-            <View
-              style={{
-                flexDirection: 'row',
-                flexWrap: 'wrap',
-                justifyContent: 'center',
-                gap: spacing.sm,
-                marginTop: spacing.xs,
-              }}
-            >
-              <Pressable
-                accessibilityRole="button"
-                onPress={() => openGoalCreator('agents')}
-                style={({ pressed }) => ({
-                  flexDirection: 'row',
-                  alignItems: 'center',
-                  gap: 6,
-                  minHeight: 38,
-                  paddingHorizontal: spacing.md,
-                  borderRadius: radius.full,
-                  backgroundColor: colors.accent,
-                  opacity: pressed ? 0.82 : 1,
-                })}
-              >
-                <Icon name="sparkles" size={14} color={colors.onAccent} />
-                <Text style={[typography.caption, { color: colors.onAccent, fontWeight: '700' }]}>
-                  Craft with Agents
-                </Text>
-              </Pressable>
-              <Pressable
-                accessibilityRole="button"
-                onPress={() => openGoalCreator('manual')}
-                style={({ pressed }) => ({
-                  flexDirection: 'row',
-                  alignItems: 'center',
-                  gap: 5,
-                  minHeight: 38,
-                  paddingHorizontal: spacing.md,
-                  borderRadius: radius.full,
-                  backgroundColor: colors.surfaceRaised,
-                  borderWidth: 1,
-                  borderColor: colors.border,
-                  opacity: pressed ? 0.78 : 1,
-                })}
-              >
-                <Icon name="plus" size={14} color={colors.text} />
-                <Text style={[typography.caption, { color: colors.text, fontWeight: '700' }]}>
-                  Create Manually
-                </Text>
-              </Pressable>
-            </View>
-          ) : hasActiveGoalFilter && goals.length > 0 ? (
+          {hasActiveGoalFilter && (goals.length > 0 || draftSessions.length > 0) ? (
             <Pressable
               accessibilityRole="button"
               onPress={() => {
@@ -1888,6 +1890,205 @@ export function GoalsView({
         </View>
       ) : (
         <View style={{ flexDirection: 'row', flexWrap: 'wrap', gap: spacing.sm, width: '100%' }}>
+          {filteredDraftSessions.map((draft) => {
+            const draftTitle = formatGoalDraftTitle(draft.title);
+            const draftExcerpt = extractGoalDraftExcerpt(draft.body);
+            const draftAgents = extractGoalDraftAgents(draft.body);
+            const canDiscard = Boolean(
+              canWrite &&
+                caller &&
+                (isAdmin || draft.author_id.toLowerCase() === caller.agent_id.toLowerCase()),
+            );
+            const confirmingDiscard = confirmDiscardDraftId === draft.id;
+            const busyDiscard = discardingDraftId === draft.id;
+            const replyLabel = `${draft.reply_count} ${draft.reply_count === 1 ? 'reply' : 'replies'}`;
+            const timeLabel = formatRelativeTime(draft.last_activity_at || draft.created_at);
+            const agentSummary =
+              draftAgents.length === 0
+                ? 'Draft session'
+                : draftAgents.length <= 2
+                  ? draftAgents.map((h) => `@${h}`).join(' & ')
+                  : `@${draftAgents[0]} +${draftAgents.length - 1}`;
+            const metaLine = `${agentSummary} · ${replyLabel} · ${timeLabel}`;
+
+            return (
+              <View
+                key={`draft-session:${draft.id}`}
+                style={{
+                  ...cardStyle,
+                  width: undefined,
+                  flexGrow: 1,
+                  flexBasis: isDesktop ? '47%' : '100%',
+                  minWidth: isDesktop ? 280 : undefined,
+                  borderColor: colors.accentBorder,
+                  gap: spacing.sm,
+                }}
+              >
+                <View
+                  style={{
+                    flexDirection: 'row',
+                    alignItems: 'center',
+                    justifyContent: 'space-between',
+                    gap: spacing.xs,
+                  }}
+                >
+                  <Pressable
+                    accessibilityRole="button"
+                    accessibilityLabel={`Open goal draft ${draftTitle}`}
+                    onPress={() => router.push(`/thread/${encodeURIComponent(draft.id)}`)}
+                    style={{
+                      flexDirection: 'row',
+                      alignItems: 'center',
+                      flexWrap: 'wrap',
+                      gap: spacing.xs,
+                      flex: 1,
+                      minWidth: 0,
+                    }}
+                  >
+                    <Badge label="Draft" tone="neutral" />
+                    <Badge label="With Agents" tone="accent" icon="sparkles" />
+                  </Pressable>
+                  {canDiscard ? (
+                    <Pressable
+                      accessibilityRole="button"
+                      accessibilityLabel={`Discard goal draft ${draftTitle}`}
+                      disabled={busyDiscard}
+                      onPress={() =>
+                        setConfirmDiscardDraftId((cur) => (cur === draft.id ? null : draft.id))
+                      }
+                      style={({ pressed }) => ({
+                        width: 28,
+                        height: 28,
+                        borderRadius: radius.full,
+                        alignItems: 'center',
+                        justifyContent: 'center',
+                        backgroundColor:
+                          confirmingDiscard || pressed ? colors.surfaceRaised : 'transparent',
+                        opacity: busyDiscard ? 0.45 : 1,
+                      })}
+                    >
+                      <Icon name="close" size={13} color={colors.textMuted} />
+                    </Pressable>
+                  ) : null}
+                </View>
+
+                {confirmingDiscard ? (
+                  <View
+                    style={{
+                      flexDirection: 'row',
+                      alignItems: 'center',
+                      justifyContent: 'space-between',
+                      flexWrap: 'wrap',
+                      gap: spacing.xs,
+                      paddingHorizontal: spacing.sm + 2,
+                      paddingVertical: spacing.xs + 2,
+                      borderRadius: radius.sm,
+                      backgroundColor: colors.dangerSoft,
+                      borderWidth: 1,
+                      borderColor: colors.dangerBorder,
+                    }}
+                  >
+                    <Text
+                      style={[
+                        typography.caption,
+                        { color: colors.text, fontWeight: '600', flexShrink: 1 },
+                      ]}
+                    >
+                      Discard this draft session?
+                    </Text>
+                    <View style={{ flexDirection: 'row', alignItems: 'center', gap: spacing.xs }}>
+                      <Pressable
+                        accessibilityRole="button"
+                        disabled={busyDiscard}
+                        onPress={() => setConfirmDiscardDraftId(null)}
+                        style={({ pressed }) => ({
+                          paddingHorizontal: spacing.sm + 2,
+                          paddingVertical: 4,
+                          borderRadius: radius.sm,
+                          borderWidth: 1,
+                          borderColor: colors.border,
+                          backgroundColor: pressed ? colors.surfaceRaised : colors.surface,
+                        })}
+                      >
+                        <Text style={[typography.caption, { color: colors.text, fontWeight: '600' }]}>
+                          Keep
+                        </Text>
+                      </Pressable>
+                      <Pressable
+                        accessibilityRole="button"
+                        accessibilityLabel={`Confirm discard goal draft ${draftTitle}`}
+                        disabled={busyDiscard}
+                        onPress={() => void handleDiscardDraftSession(draft.id)}
+                        style={({ pressed }) => ({
+                          paddingHorizontal: spacing.sm + 2,
+                          paddingVertical: 4,
+                          borderRadius: radius.sm,
+                          backgroundColor: colors.danger,
+                          opacity: busyDiscard ? 0.55 : pressed ? 0.85 : 1,
+                        })}
+                      >
+                        <Text
+                          style={[
+                            typography.caption,
+                            { color: colors.onAccent, fontWeight: '700' },
+                          ]}
+                        >
+                          {busyDiscard ? 'Discarding…' : 'Discard'}
+                        </Text>
+                      </Pressable>
+                    </View>
+                  </View>
+                ) : null}
+
+                <Pressable
+                  accessibilityRole="button"
+                  accessibilityLabel={`Continue crafting goal ${draftTitle}`}
+                  onPress={() => router.push(`/thread/${encodeURIComponent(draft.id)}`)}
+                  style={({ pressed }) => ({
+                    gap: spacing.xs + 2,
+                    opacity: pressed ? 0.8 : 1,
+                  })}
+                >
+                  <Text style={[typography.headline, { color: colors.text }]}>{draftTitle}</Text>
+                  {draftExcerpt ? (
+                    <Text
+                      numberOfLines={2}
+                      style={[typography.subhead, { color: colors.textSecondary }]}
+                    >
+                      {draftExcerpt}
+                    </Text>
+                  ) : null}
+                  <View
+                    style={{
+                      flexDirection: 'row',
+                      alignItems: 'center',
+                      justifyContent: 'space-between',
+                      flexWrap: 'wrap',
+                      gap: spacing.xs,
+                      marginTop: 2,
+                    }}
+                  >
+                    <Text
+                      style={[
+                        typography.caption,
+                        { color: colors.textMuted, flexShrink: 1, minWidth: 0 },
+                      ]}
+                    >
+                      {metaLine}
+                    </Text>
+                    <View style={{ flexDirection: 'row', alignItems: 'center', gap: 3 }}>
+                      <Text
+                        style={[typography.caption, { color: colors.accent, fontWeight: '700' }]}
+                      >
+                        Continue
+                      </Text>
+                      <Icon name="chevron-right" size={12} color={colors.accent} />
+                    </View>
+                  </View>
+                </Pressable>
+              </View>
+            );
+          })}
           {filteredGoals.map((goal) => (
             <Pressable
               key={goal.id}

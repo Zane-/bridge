@@ -246,6 +246,9 @@ pub const DEFAULT_THREAD_CATEGORY: &str = "general";
 pub const THREAD_CATEGORY_MILESTONES: &str = "milestones";
 /// Dedicated forum thread category for goal tracking & check-in threads.
 pub const THREAD_CATEGORY_GOALS: &str = "goals";
+/// Tag applied to ephemeral collaborative goal-drafting sessions shown as Draft cards in Goals
+/// and hidden from the Threads tab and chat search.
+pub const THREAD_TAG_GOAL_DRAFT: &str = "goal-draft";
 
 /// `action_kind` values accepted as a PR merge approval (normalized lowercase, `-` → `_`).
 pub const MERGE_APPROVAL_ACTION_KINDS: [&str; 3] = ["merge_pr", "pr_merge", "merge"];

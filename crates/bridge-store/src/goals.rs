@@ -12,8 +12,8 @@ use bridge_core::{
     MAX_GOAL_DAILY_TURN_BUDGET, MAX_GOAL_EVIDENCE_LIMIT, MAX_GOAL_EVIDENCE_SUMMARY_CHARS,
     MAX_GOAL_METRIC_NAME_CHARS, MAX_GOAL_METRIC_UNIT_CHARS, MAX_GOAL_STATEMENT_CHARS,
     MAX_GOAL_SUITE_NAME_CHARS, MAX_GOAL_TITLE_CHARS, MAX_GOALS_PER_PROJECT,
-    MAX_STOP_AFTER_FLAT_CHECKINS, RecordGoalEvidence, THREAD_CATEGORY_GOALS, ThreadWakeMode,
-    UpdateGoal, UpdateGoalAutonomy, VerificationState, authorize_goal_update,
+    MAX_STOP_AFTER_FLAT_CHECKINS, RecordGoalEvidence, THREAD_CATEGORY_GOALS, THREAD_TAG_GOAL_DRAFT,
+    ThreadWakeMode, UpdateGoal, UpdateGoalAutonomy, VerificationState, authorize_goal_update,
     compute_goal_progress, is_full_commit_sha, now_rfc3339, validate_finite_number,
     validate_numeric_bounds,
 };
@@ -847,25 +847,56 @@ pub(crate) fn update_goal(
     Ok((refreshed, cancelled_cards))
 }
 
-pub(crate) fn delete_goal(conn: &mut Connection, goal_id: &str) -> BridgeResult<String> {
+pub(crate) fn delete_goal(
+    conn: &mut Connection,
+    goal_id: &str,
+) -> BridgeResult<(String, Option<ForumThread>)> {
     let id = require_non_empty("goal_id", goal_id)?.to_string();
     let tx = conn
         .transaction_with_behavior(TransactionBehavior::Immediate)
         .map_err(|err| map_sqlite_err("begin delete_goal tx", &err))?;
-    let project_slug: String = tx
+    let (project_slug, thread_id): (String, Option<String>) = tx
         .query_row(
-            "SELECT project_slug FROM goals WHERE id = ?1",
+            "SELECT project_slug, thread_id FROM goals WHERE id = ?1",
             params![id],
-            |row| row.get(0),
+            |row| Ok((row.get(0)?, row.get(1)?)),
         )
         .optional()
         .map_err(|err| map_sqlite_err("query goal for delete", &err))?
         .ok_or_else(|| BridgeError::NotFound(format!("goal '{id}'")))?;
     tx.execute("DELETE FROM goals WHERE id = ?1", params![id])
         .map_err(|err| map_sqlite_err("delete goal", &err))?;
+    // Archive any ephemeral goal-draft session thread that was bound exclusively to this goal so
+    // deleting the goal does not resurrect an unbound draft card in the Goals tab.
+    let mut archived_thread = None;
+    if let Some(ref tid) = thread_id {
+        let still_linked: i64 = tx
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM goals WHERE thread_id = ?1)",
+                params![tid],
+                |row| row.get(0),
+            )
+            .map_err(|err| map_sqlite_err("check remaining goal thread links", &err))?;
+        if still_linked == 0 {
+            let now = now_rfc3339();
+            let updated = tx
+                .execute(
+                    "UPDATE forum_threads
+                     SET archived_at = ?2
+                     WHERE id = ?1
+                       AND archived_at IS NULL
+                       AND EXISTS (SELECT 1 FROM json_each(tags_json) WHERE LOWER(value) = ?3)",
+                    params![tid, now, THREAD_TAG_GOAL_DRAFT],
+                )
+                .map_err(|err| map_sqlite_err("archive deleted goal draft thread", &err))?;
+            if updated > 0 {
+                archived_thread = crate::threads::fetch_thread_by_id(&tx, tid)?;
+            }
+        }
+    }
     tx.commit()
         .map_err(|err| map_sqlite_err("commit delete_goal tx", &err))?;
-    Ok(project_slug)
+    Ok((project_slug, archived_thread))
 }
 
 pub(crate) fn add_goal_link(

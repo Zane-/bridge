@@ -1,3 +1,5 @@
+import { isGoalDraftSessionThread } from '@/lib/agent-prompt-creators';
+
 export interface FuzzySnippetSegment {
   text: string;
   matched: boolean;
@@ -389,6 +391,7 @@ export function fuzzySearchWorkspaceLocal({
   if (scope === 'all' || scope === 'threads') {
     for (const t of threads) {
       if (projectSlug && t.project_slug !== projectSlug) continue;
+      if (isGoalDraftSessionThread(t)) continue;
       const authorDisplay = agentsById.get(t.author_id.toLowerCase())?.display_name ?? null;
       const titleFlat = t.title.replace(/\s+/g, ' ').trim();
       const bodyFlat = t.body.replace(/\s+/g, ' ').trim();
@@ -452,6 +455,7 @@ export function fuzzySearchWorkspaceLocal({
 
     const threadId = isThreadReply ? m.channel.slice('thread:'.length) : null;
     const parentThread = threadId ? threadById.get(threadId) : undefined;
+    if (isThreadReply && isGoalDraftSessionThread(parentThread)) continue;
     const authorDisplay =
       m.author_display || agentsById.get(m.author_id.toLowerCase())?.display_name || null;
     const bodyFlat = m.body.replace(/\s+/g, ' ').trim();

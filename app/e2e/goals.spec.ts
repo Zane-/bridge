@@ -57,7 +57,7 @@ test('creates a qualitative checklist goal with Every 6h cadence and opens its G
   await expect(page).toHaveURL(new RegExp(`/thread/${created!.thread_id}$`));
 });
 
-test('crafts a goal with multiple agents in a dedicated Goals conversation thread', async ({
+test('crafts a goal with multiple agents as a Goals draft card hidden from Threads', async ({
   page,
   hub,
 }) => {
@@ -73,9 +73,12 @@ test('crafts a goal with multiple agents in a dedicated Goals conversation threa
   await page.goto(`${hub.url}/board`);
   await tab(page, 'Goals').click();
 
-  // Open directly in collaborative "With Agents" mode.
-  await page.getByRole('button', { name: 'Craft goal with agents' }).first().click();
-  await expect(page.getByText('Craft & agree in a conversation').first()).toBeVisible();
+  // Main page keeps a single "New Goal" entry point; collaborative crafting lives in the modal tab.
+  await expect(page.getByRole('button', { name: 'Craft goal with agents' })).toHaveCount(0);
+  await expect(page.getByRole('button', { name: 'Craft with Agents' })).toHaveCount(0);
+  await page.getByRole('button', { name: 'New Goal' }).first().click();
+  await page.getByRole('tab', { name: 'With Agents' }).click();
+  await expect(page.getByText('Craft & agree in a draft session').first()).toBeVisible();
 
   // First agent is pre-selected; toggle the second agent on to collaborate with multiple agents.
   const boxA = page.getByRole('checkbox', { name: /^Agent A\b/ });
@@ -96,20 +99,61 @@ test('crafts a goal with multiple agents in a dedicated Goals conversation threa
 
   await page.getByRole('button', { name: /Craft Goal with @/ }).click();
 
-  // Navigates straight into the newly created Goals forum thread mentioning both agents.
+  // Navigates straight into the newly created draft session mentioning both agents.
   await expect(page).toHaveURL(/\/thread\/[^/?#]+$/);
+  await expect(page.getByText('Goal Draft').first()).toBeVisible();
   await expect(page.getByText('Goal: Ultra-responsive editor').first()).toBeVisible();
-  await expect(page.getByText(/@dev-a/).first()).toBeVisible();
-  await expect(page.getByText(/@dev-b/).first()).toBeVisible();
+  await expect(page.locator('text=/@dev-a/ >> visible=true').first()).toBeVisible();
+  await expect(page.locator('text=/@dev-b/ >> visible=true').first()).toBeVisible();
 
-  // Confirm the server created a `goals` category thread with explicit mentions for both agents.
+  // Confirm the server tagged the draft session with `goal-draft` and excluded it from chat search.
   const threadsRes = await page.request.get(`${hub.url}/api/threads?project=smoke&category=goals`);
   expect(threadsRes.ok()).toBe(true);
-  const threads = (await threadsRes.json()) as { id: string; title: string; body: string }[];
+  const threads = (await threadsRes.json()) as {
+    id: string;
+    title: string;
+    body: string;
+    tags: string[];
+  }[];
   const craftThread = threads.find((t) => t.title === 'Goal: Ultra-responsive editor');
   expect(craftThread).toBeTruthy();
+  expect(craftThread?.tags).toContain('goal-draft');
   expect(craftThread?.body).toContain('@dev-a');
   expect(craftThread?.body).toContain('@dev-b');
   expect(craftThread?.body).not.toContain('@all');
   expect(craftThread?.body).toContain('bridge_goal_upsert');
+
+  const searchRes = await page.request.get(
+    `${hub.url}/api/search?project=smoke&q=${encodeURIComponent('Ultra-responsive editor')}`,
+  );
+  expect(searchRes.ok()).toBe(true);
+  const searchPayload = (await searchRes.json()) as { hits: unknown[] };
+  expect(searchPayload.hits).toHaveLength(0);
+
+  // Visit Chat -> Threads and confirm the ephemeral draft session is hidden from Threads.
+  await page.goto(`${hub.url}/chat`);
+  await tab(page, 'Threads').click();
+  await expect(page.getByText('Goal: Ultra-responsive editor')).toHaveCount(0);
+  await expect(page.getByText('Ultra-responsive editor')).toHaveCount(0);
+
+  // Visit Work -> Goals and confirm it shows as a Draft card right in the main Goals tab.
+  await page.goto(`${hub.url}/board`);
+  await tab(page, 'Goals').click();
+  await expect(page.getByText('Ultra-responsive editor').first()).toBeVisible();
+  await expect(page.getByText('With Agents').first()).toBeVisible();
+  await expect(page.getByText('Continue').first()).toBeVisible();
+
+  // Tapping the Draft card reopens the collaborative session.
+  await page.getByRole('button', { name: 'Continue crafting goal Ultra-responsive editor' }).click();
+  await expect(page).toHaveURL(new RegExp(`/thread/${craftThread!.id}$`));
+
+  // Back in Goals, discarding an ephemeral draft session removes its card cleanly.
+  await page.goto(`${hub.url}/board`);
+  await tab(page, 'Goals').click();
+  await page.getByRole('button', { name: 'Discard goal draft Ultra-responsive editor' }).click();
+  await expect(page.getByText('Discard this draft session?').first()).toBeVisible();
+  await page
+    .getByRole('button', { name: 'Confirm discard goal draft Ultra-responsive editor' })
+    .click();
+  await expect(page.getByText('Ultra-responsive editor')).toHaveCount(0);
 });

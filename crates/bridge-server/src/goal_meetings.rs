@@ -17,7 +17,7 @@ use bridge_core::{
     GoalChecklistItem, GoalCrewMember, GoalCrewRole, GoalFilter, GoalKind, GoalLinkKind,
     GoalMeeting, GoalMeetingConfig, GoalMeetingPostMode, GoalMeetingRecap, GoalMeetingScheduleKind,
     GoalMeetingStatus, GoalMeetingTriggerKind, GoalStatus, GoalStepDecisionOutcome,
-    GoalStepSubmissionStatus, HubEvent, ItemFilter, ItemStatus, Message, MessageSource,
+    GoalStepSubmissionStatus, HubEvent, ItemFilter, ItemKind, ItemStatus, Message, MessageSource,
     PostMessage, ProjectDispatchSettings, ReadMessagesFilter, SYSTEM_AUTHOR_ID,
     THREAD_TAG_GOAL_MEETING, WorkItem, goal_target_met, normalize_goal_crew, now_utc,
     parse_timestamp, thread_channel, utc_date_key, validate_meeting_agenda,
@@ -1081,12 +1081,11 @@ async fn finalize_after_scribe_turn(
         _ => extract_fallback_recap(state, &latest, finished_run).await,
     };
 
-    let (recap_seq, _) = post_meeting_recap_card(state, goal, &latest, &recap, new_turns).await;
-    let completed = state
+    let recap_seq = post_meeting_recap_card(state, goal, &latest, &recap, new_turns).await;
+    let _ = state
         .store
-        .finalize_goal_meeting(&latest.id, recap.clone(), recap_seq)
+        .finalize_goal_meeting(&latest.id, recap, recap_seq)
         .await?;
-    emit_meeting_completed_event(state, goal, &completed, &recap, new_turns, recap_seq);
     state.work_queue_wake.notify_one();
     Ok(())
 }
@@ -1113,43 +1112,13 @@ async fn finalize_without_commit(
         summary: note.to_string(),
         ..Default::default()
     };
-    let (recap_seq, _) = post_meeting_recap_card(state, goal, meeting, &recap, turns_taken).await;
-    let completed = state
+    let recap_seq = post_meeting_recap_card(state, goal, meeting, &recap, turns_taken).await;
+    let _ = state
         .store
-        .finalize_goal_meeting(&meeting.id, recap.clone(), recap_seq)
+        .finalize_goal_meeting(&meeting.id, recap, recap_seq)
         .await?;
-    emit_meeting_completed_event(state, goal, &completed, &recap, turns_taken, recap_seq);
     state.work_queue_wake.notify_one();
     Ok(())
-}
-
-fn emit_meeting_completed_event(
-    state: &AppState,
-    goal: &Goal,
-    meeting: &GoalMeeting,
-    recap: &GoalMeetingRecap,
-    turns_taken: u32,
-    recap_seq: Option<i64>,
-) {
-    state.store.emit_event(HubEvent::GoalEvent {
-        project_slug: goal.project_slug.clone(),
-        goal_id: goal.id.clone(),
-        event_kind: "meeting_completed".to_string(),
-        payload: json!({
-            "meeting_id": meeting.id,
-            "title": meeting.title,
-            "config_id": meeting.config_id,
-            "trigger_kind": meeting.trigger_kind,
-            "turns_taken": turns_taken,
-            "recap_message_seq": recap_seq,
-            "transcript_thread_id": meeting.transcript_thread_id,
-            "summary": recap.summary,
-            "decisions_count": recap.decisions.len(),
-            "tasks_created_count": recap.tasks_created.len(),
-            "blockers_count": recap.blockers.len(),
-            "needs_human_count": recap.needs_human.len(),
-        }),
-    });
 }
 
 async fn check_round_converged(
@@ -1583,16 +1552,16 @@ async fn post_meeting_recap_card(
     meeting: &GoalMeeting,
     recap: &GoalMeetingRecap,
     turns_taken: u32,
-) -> (Option<i64>, bool) {
+) -> Option<i64> {
     let tracking = match ensure_goal_tracking_thread(state, goal).await {
         Ok(t) if !t.locked => t,
-        _ => return (None, false),
+        _ => return None,
     };
     let ext_ref = format!("{GOAL_MEETING_RECAP_EXTERNAL_REF_PREFIX}{}", meeting.id);
     if let Ok(Some(existing)) = state.store.message_by_external_ref(&ext_ref).await
         && is_hub_system_message(&existing)
     {
-        return (Some(existing.seq), false);
+        return Some(existing.seq);
     }
     let body = render_meeting_recap_card(meeting, recap, turns_taken);
     match state
@@ -1610,10 +1579,10 @@ async fn post_meeting_recap_card(
         })
         .await
     {
-        Ok(msg) => (Some(msg.seq), true),
+        Ok(msg) => Some(msg.seq),
         Err(err) => {
             warn!(meeting = %meeting.id, error = %err, "failed to post goal meeting recap card");
-            (None, false)
+            None
         }
     }
 }
@@ -1684,7 +1653,7 @@ async fn post_pending_recap_for_meeting(state: &AppState, meeting: &GoalMeeting)
         ),
         ..Default::default()
     });
-    if let (Some(seq), posted_new) =
+    if let Some(seq) =
         post_meeting_recap_card(state, &goal, meeting, &recap, meeting.turns_taken).await
     {
         let _ = state
@@ -1697,16 +1666,6 @@ async fn post_pending_recap_for_meeting(state: &AppState, meeting: &GoalMeeting)
                 },
             )
             .await;
-        if posted_new {
-            emit_meeting_completed_event(
-                state,
-                &goal,
-                meeting,
-                &recap,
-                meeting.turns_taken,
-                Some(seq),
-            );
-        }
         state.work_queue_wake.notify_one();
     }
 }
@@ -1744,29 +1703,33 @@ async fn on_item_merged(state: &AppState, item: &WorkItem) {
         .filter(|g| item_matches_goal_with_parent(g, item, parent_item.as_ref()))
         .collect();
 
+    let is_pr = item.kind == ItemKind::Pr || item.pr_number.is_some();
+
     if !matched_goals.is_empty() {
         if promote_unblocked_backlog_dependents(state, item).await > 0 {
             state.work_queue_wake.notify_one();
         }
-        for goal in &matched_goals {
-            state.store.emit_event(HubEvent::GoalEvent {
-                project_slug: goal.project_slug.clone(),
-                goal_id: goal.id.clone(),
-                event_kind: "pr_merged".to_string(),
-                payload: json!({
-                    "item_id": item.id,
-                    "pr_number": item.pr_number,
-                    "title": item.title,
-                    "head_sha": item.head_sha,
-                    "author_id": item.author_id,
-                    "assignee_id": item.assignee_id,
-                    "parent_id": item.parent_id,
-                }),
-            });
+        if is_pr {
+            for goal in &matched_goals {
+                state.store.emit_event(HubEvent::GoalEvent {
+                    project_slug: goal.project_slug.clone(),
+                    goal_id: goal.id.clone(),
+                    event_kind: "pr_merged".to_string(),
+                    payload: json!({
+                        "item_id": item.id,
+                        "pr_number": item.pr_number,
+                        "title": item.title,
+                        "head_sha": item.head_sha,
+                        "author_id": item.author_id,
+                        "assignee_id": item.assignee_id,
+                        "parent_id": item.parent_id,
+                    }),
+                });
+            }
         }
     }
 
-    if is_dispatch_paused(state).await {
+    if !is_pr || is_dispatch_paused(state).await {
         return;
     }
 
@@ -1788,17 +1751,20 @@ async fn promote_unblocked_backlog_dependents(state: &AppState, merged_item: &Wo
     else {
         return 0;
     };
-    let mut just_resolved = BTreeSet::new();
-    just_resolved.insert(merged_item.id.as_str());
-    if let Some(ref pid) = merged_item.parent_id
-        && !pid.trim().is_empty()
-    {
-        just_resolved.insert(pid.as_str());
-    }
     let status_by_id: BTreeMap<&str, ItemStatus> = project_items
         .iter()
         .map(|i| (i.id.as_str(), i.status))
         .collect();
+    let mut just_resolved = BTreeSet::new();
+    just_resolved.insert(merged_item.id.as_str());
+    if let Some(ref pid) = merged_item.parent_id
+        && !pid.trim().is_empty()
+        && status_by_id
+            .get(pid.as_str())
+            .is_some_and(|st| matches!(st, ItemStatus::Merged | ItemStatus::Closed))
+    {
+        just_resolved.insert(pid.as_str());
+    }
 
     let mut promoted = 0usize;
     for dep in &project_items {

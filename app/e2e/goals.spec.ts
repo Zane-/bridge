@@ -117,6 +117,7 @@ test('creates a qualitative checklist goal on fullscreen /goal/:id with tabs, se
     .getByRole('textbox', { name: 'Steering focus' })
     .fill('Prioritize input latency before secondary visual polish');
   await page.getByRole('button', { name: 'Save Focus' }).click();
+  await expect(page.getByRole('button', { name: 'Edit Steering Focus' })).toBeVisible();
   await expect(
     visibleText(page, 'Prioritize input latency before secondary visual polish'),
   ).toBeVisible();
@@ -130,6 +131,7 @@ test('creates a qualitative checklist goal on fullscreen /goal/:id with tabs, se
 
   await page.getByRole('button', { name: 'Edit Steering Focus' }).click();
   await page.getByRole('button', { name: 'Clear', exact: true }).click();
+  await expect(page.getByRole('button', { name: 'Set Focus' })).toBeVisible();
   await expect(
     page.getByText('Prioritize input latency before secondary visual polish'),
   ).toHaveCount(0);

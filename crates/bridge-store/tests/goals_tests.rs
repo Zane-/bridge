@@ -3075,3 +3075,95 @@ async fn last_goal_meeting_completed_at_tracks_max_across_completed_meetings() {
         Some(ts2.as_str())
     );
 }
+
+#[tokio::test]
+async fn finalize_goal_meeting_emits_meeting_completed_once_on_active_transition() {
+    let store = setup_store().await;
+
+    let goal = store
+        .create_goal(CreateGoal {
+            project_slug: "bridge".into(),
+            title: "Meeting completion event dedup".into(),
+            statement: "Emit meeting_completed strictly once".into(),
+            kind: GoalKind::Checklist,
+            status: Some(GoalStatus::Active),
+            metric_name: None,
+            metric_unit: None,
+            direction: None,
+            verify_suite: None,
+            baseline_value: None,
+            target_value: None,
+            checklist: vec![GoalChecklistItem {
+                id: "s1".into(),
+                text: "Ship".into(),
+                done: false,
+                proof: None,
+            }],
+            daily_turn_budget: Some(20),
+            checkin_cadence: Some(GoalCheckinCadence::Manual),
+            stop_after_flat_checkins: Some(3),
+            thread_id: None,
+            created_by: "operator".into(),
+        })
+        .await
+        .expect("create goal");
+
+    let meeting = store
+        .create_goal_meeting(CreateGoalMeeting {
+            goal_id: goal.id.clone(),
+            config_id: None,
+            title: "Sync".into(),
+            trigger_kind: GoalMeetingTriggerKind::Manual,
+            trigger_ref: "manual:event-dedup".into(),
+            post_mode: GoalMeetingPostMode::GoalThreadInline,
+            transcript_thread_id: None,
+            participants: Vec::new(),
+            scribe_agent_id: None,
+            agenda_prompt: String::new(),
+            allow_actions: true,
+            discussion_rounds: 1,
+            max_turns: 4,
+            skip_if_active: false,
+        })
+        .await
+        .expect("create meeting")
+        .expect("meeting");
+
+    let mut rx = store.subscribe();
+    let recap = GoalMeetingRecap {
+        summary: "Decided on implementation".into(),
+        decisions: vec!["Ship v2".into()],
+        ..Default::default()
+    };
+
+    // First finalize transitions active -> completed and emits exactly one meeting_completed event.
+    store
+        .finalize_goal_meeting(&meeting.id, recap.clone(), None)
+        .await
+        .expect("first finalize");
+    // Second idempotent finalize (e.g. recap_message_seq backfill) must NOT re-emit meeting_completed.
+    store
+        .finalize_goal_meeting(&meeting.id, recap, Some(99))
+        .await
+        .expect("second finalize");
+
+    let mut completed_events = Vec::new();
+    while let Ok(ev) = rx.try_recv() {
+        if let HubEvent::GoalEvent {
+            project_slug,
+            goal_id,
+            event_kind,
+            payload,
+        } = ev
+            && event_kind == "meeting_completed"
+        {
+            assert_eq!(project_slug, "bridge");
+            assert_eq!(goal_id, goal.id);
+            completed_events.push(payload);
+        }
+    }
+    assert_eq!(completed_events.len(), 1);
+    assert_eq!(completed_events[0]["meeting_id"], meeting.id);
+    assert_eq!(completed_events[0]["summary"], "Decided on implementation");
+    assert_eq!(completed_events[0]["decisions_count"], 1);
+}

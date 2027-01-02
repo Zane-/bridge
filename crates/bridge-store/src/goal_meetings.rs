@@ -823,7 +823,7 @@ pub(crate) fn finalize_goal_meeting(
     meeting_id: &str,
     recap: &GoalMeetingRecap,
     recap_message_seq: Option<i64>,
-) -> BridgeResult<GoalMeeting> {
+) -> BridgeResult<(GoalMeeting, bool)> {
     let mid = require_non_empty("meeting_id", meeting_id)?.to_string();
     let tx = conn
         .transaction_with_behavior(TransactionBehavior::Immediate)
@@ -839,6 +839,7 @@ pub(crate) fn finalize_goal_meeting(
             existing.status
         )));
     }
+    let transitioned_from_active = existing.status.is_active();
     let recap_json = encode_json("goal_meetings.recap_json", recap)?;
     let now = now_rfc3339();
     tx.execute(
@@ -856,7 +857,7 @@ pub(crate) fn finalize_goal_meeting(
         .ok_or_else(|| BridgeError::Storage("goal_meeting vanished after finalize".into()))?;
     tx.commit()
         .map_err(|err| map_sqlite_err("commit finalize_goal_meeting tx", &err))?;
-    Ok(updated)
+    Ok((updated, transitioned_from_active))
 }
 
 pub(crate) fn cancel_goal_meeting(

@@ -3917,7 +3917,7 @@ impl BridgeStore for SqliteStore {
     ) -> BridgeResult<bridge_core::GoalMeeting> {
         let recap = mask_agent_text(recap);
         let mid = meeting_id.to_string();
-        let meeting = self
+        let (meeting, transitioned_from_active) = self
             .with_conn(move |conn| {
                 goal_meetings::finalize_goal_meeting(conn, &mid, &recap, recap_message_seq)
             })
@@ -3926,6 +3926,28 @@ impl BridgeStore for SqliteStore {
             project_slug: meeting.project_slug.clone(),
             goal_id: meeting.goal_id.clone(),
         });
+        if transitioned_from_active {
+            let recap_ref = meeting.recap.as_ref();
+            self.emit(HubEvent::GoalEvent {
+                project_slug: meeting.project_slug.clone(),
+                goal_id: meeting.goal_id.clone(),
+                event_kind: "meeting_completed".to_string(),
+                payload: serde_json::json!({
+                    "meeting_id": meeting.id,
+                    "title": meeting.title,
+                    "config_id": meeting.config_id,
+                    "trigger_kind": meeting.trigger_kind,
+                    "turns_taken": meeting.turns_taken,
+                    "recap_message_seq": meeting.recap_message_seq,
+                    "transcript_thread_id": meeting.transcript_thread_id,
+                    "summary": recap_ref.map_or("", |r| r.summary.as_str()),
+                    "decisions_count": recap_ref.map_or(0, |r| r.decisions.len()),
+                    "tasks_created_count": recap_ref.map_or(0, |r| r.tasks_created.len()),
+                    "blockers_count": recap_ref.map_or(0, |r| r.blockers.len()),
+                    "needs_human_count": recap_ref.map_or(0, |r| r.needs_human.len()),
+                }),
+            });
+        }
         Ok(meeting)
     }
 

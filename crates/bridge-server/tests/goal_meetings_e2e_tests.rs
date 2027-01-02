@@ -15,16 +15,16 @@ use bridge_core::{
     AddGoalLink, AgentRole, ApprovalFilter, ApprovalState, BridgeStore, ClaimDispatch,
     CompleteDispatchRun, CreateGoal, CreateItem, CreateMilestone, CreateToken, DispatchRunState,
     GOAL_MEETING_COMMIT_EXTERNAL_REF_PREFIX, GOAL_MEETING_DISCUSS_EXTERNAL_REF_PREFIX,
-    GOAL_PLAN_EXTERNAL_REF_PREFIX, GOAL_STEP_CHECK_EXTERNAL_REF_PREFIX,
-    GOAL_STEP_FEEDBACK_EXTERNAL_REF_PREFIX, GOAL_STEP_SIGNOFF_ACTION_KIND,
-    GOAL_STEP_SIGNOFF_APPROVE_OPTION, GOAL_STEP_SIGNOFF_ITERATE_OPTION, GoalAutonomyLevel,
-    GoalCheckinCadence, GoalChecklistItem, GoalCrewMember, GoalCrewRole, GoalEvidenceSource,
-    GoalKind, GoalLinkKind, GoalMeetingPostMode, GoalMeetingRecap, GoalMeetingScheduleKind,
-    GoalMeetingStatus, GoalStatus, GoalStopReason, HubEvent, ItemKind, ItemStatus, MemberRole,
-    MemoryFilter, MemoryRecallMode, MessageSource, PermissionProfile, PostMessage, Priority,
-    ReadMessagesFilter, RegisterAgent, SessionState, THREAD_TAG_GOAL_MEETING, UpdateGoal,
-    UpdateGoalAutonomy, UpdateItem, UpsertGoalMeetingConfig, UpsertProject, now_utc,
-    thread_channel, utc_date_key,
+    GOAL_MEETING_RECAP_EXTERNAL_REF_PREFIX, GOAL_PLAN_EXTERNAL_REF_PREFIX,
+    GOAL_STEP_CHECK_EXTERNAL_REF_PREFIX, GOAL_STEP_FEEDBACK_EXTERNAL_REF_PREFIX,
+    GOAL_STEP_SIGNOFF_ACTION_KIND, GOAL_STEP_SIGNOFF_APPROVE_OPTION,
+    GOAL_STEP_SIGNOFF_ITERATE_OPTION, GoalAutonomyLevel, GoalCheckinCadence, GoalChecklistItem,
+    GoalCrewMember, GoalCrewRole, GoalEvidenceSource, GoalKind, GoalLinkKind, GoalMeetingPostMode,
+    GoalMeetingRecap, GoalMeetingScheduleKind, GoalMeetingStatus, GoalStatus, GoalStopReason,
+    HubEvent, ItemKind, ItemStatus, MemberRole, MemoryFilter, MemoryRecallMode, MessageSource,
+    PermissionProfile, PostMessage, Priority, ReadMessagesFilter, RegisterAgent, SessionState,
+    THREAD_TAG_GOAL_MEETING, UpdateGoal, UpdateGoalAutonomy, UpdateItem, UpdateThread,
+    UpsertGoalMeetingConfig, UpsertProject, now_utc, thread_channel, utc_date_key,
 };
 use bridge_server::{
     AppState, AuthConfig, BridgeRuntimeStatus, DiscordBridgeStatus, GitHubBridgeHooks,
@@ -2700,32 +2700,34 @@ async fn pr_merge_on_checklist_goal_promotes_unblocked_backlog_and_posts_deduped
         ItemStatus::Backlog
     );
 
-    // 3. Verify `HubEvent::GoalEvent(pr_merged)` was emitted for the matched goal.
-    let mut saw_pr_merged_event = false;
-    let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+    // 3. Verify `HubEvent::GoalEvent(pr_merged)` was emitted EXACTLY ONCE (for `pr_item.id` only,
+    //    never duplicated when `parent_task` auto-completes to Merged).
+    let mut pr_merged_events: Vec<Value> = Vec::new();
+    let deadline = tokio::time::Instant::now() + Duration::from_millis(600);
     while tokio::time::Instant::now() < deadline {
-        if let Ok(Ok(HubEvent::GoalEvent {
-            project_slug,
-            goal_id,
-            event_kind,
-            payload,
-        })) = tokio::time::timeout(Duration::from_millis(100), events_rx.recv()).await
-            && event_kind == "pr_merged"
-            && goal_id == goal.id
-        {
-            assert_eq!(project_slug, "signoff-merge");
-            assert_eq!(payload["item_id"], pr_item.id);
-            assert_eq!(payload["pr_number"], 77);
-            saw_pr_merged_event = true;
-            break;
+        match tokio::time::timeout(Duration::from_millis(80), events_rx.recv()).await {
+            Ok(Ok(HubEvent::GoalEvent {
+                project_slug,
+                goal_id,
+                event_kind,
+                payload,
+            })) if event_kind == "pr_merged" && goal_id == goal.id => {
+                assert_eq!(project_slug, "signoff-merge");
+                pr_merged_events.push(payload);
+            }
+            Ok(Ok(_) | Err(_)) | Err(_) => {}
         }
     }
-    ensure!(
-        saw_pr_merged_event,
-        "linked PR merge must emit HubEvent::GoalEvent(pr_merged)"
+    assert_eq!(
+        pr_merged_events.len(),
+        1,
+        "parent auto-completion must not emit a second pr_merged GoalEvent: {pr_merged_events:?}"
     );
+    assert_eq!(pr_merged_events[0]["item_id"], pr_item.id);
+    assert_eq!(pr_merged_events[0]["pr_number"], 77);
 
-    // 4. Re-updating the already-merged PR must NOT post a duplicate `goal-step-check:` message.
+    // 4. Re-updating the already-merged PR must NOT post a duplicate `goal-step-check:` message,
+    //    and auto-completing `parent_task` must NOT post a second `goal-step-check:` for the parent.
     srv.store
         .update_item(
             &pr_item.id,
@@ -2746,13 +2748,446 @@ async fn pr_merge_on_checklist_goal_promotes_unblocked_backlog_and_posts_deduped
             ..Default::default()
         })
         .await?;
-    let step_check_count = msgs
+    let all_step_check_refs: Vec<&str> = msgs
         .iter()
-        .filter(|m| m.external_ref.as_deref() == Some(step_check_ref.as_str()))
-        .count();
+        .filter_map(|m| m.external_ref.as_deref())
+        .filter(|r| r.starts_with(GOAL_STEP_CHECK_EXTERNAL_REF_PREFIX))
+        .collect();
     assert_eq!(
-        step_check_count, 1,
-        "step-check prompt must be deduplicated"
+        all_step_check_refs,
+        vec![step_check_ref.as_str()],
+        "step-check prompt must be emitted once for the PR only (never duplicated for parent task)"
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn pr_merge_does_not_promote_backlog_dependent_until_parent_task_completes() -> Result<()> {
+    let srv = MeetingsTestServer::spawn().await?;
+    srv.setup_project_and_agents("multi-pr-parent").await?;
+
+    let goal = srv
+        .store
+        .create_goal(CreateGoal {
+            project_slug: "multi-pr-parent".into(),
+            title: "Ship two-part refactor".into(),
+            statement: "Complete both child PRs before starting follow-up wave".into(),
+            kind: GoalKind::Checklist,
+            status: Some(GoalStatus::Active),
+            metric_name: None,
+            metric_unit: None,
+            direction: None,
+            verify_suite: None,
+            baseline_value: None,
+            target_value: None,
+            checklist: vec![GoalChecklistItem {
+                id: "step-1".into(),
+                text: "Both PRs merged cleanly".into(),
+                done: false,
+                proof: None,
+            }],
+            daily_turn_budget: Some(25),
+            checkin_cadence: Some(GoalCheckinCadence::Manual),
+            stop_after_flat_checkins: Some(3),
+            thread_id: None,
+            created_by: "operator".into(),
+        })
+        .await?;
+
+    let parent_task = srv
+        .store
+        .create_item(CreateItem {
+            project_slug: "multi-pr-parent".into(),
+            external_id: None,
+            title: "Two-PR parent feature".into(),
+            kind: ItemKind::Task,
+            status: Some(ItemStatus::InProgress),
+            priority: Priority::P1,
+            description: String::new(),
+            author_id: "lead-a".into(),
+            author_model: None,
+            pr_number: None,
+            pr_url: None,
+            branch: None,
+            head_sha: None,
+            checks_status: None,
+            is_draft: false,
+            is_fork: false,
+            parent_id: None,
+            blocked_by: Vec::new(),
+            acceptance_criteria: Vec::new(),
+            external_readonly: false,
+            needs_human: false,
+            milestone_id: None,
+            from_github_sync: false,
+            allow_checks_event: false,
+        })
+        .await?;
+    srv.store
+        .add_goal_link(AddGoalLink {
+            goal_id: goal.id.clone(),
+            target_kind: GoalLinkKind::Item,
+            target_id: parent_task.id.clone(),
+            checklist_item_id: None,
+            created_by: "operator".into(),
+        })
+        .await?;
+
+    let make_child_pr = |title: &str, pr_num: u64, sha: &str| CreateItem {
+        project_slug: "multi-pr-parent".into(),
+        external_id: None,
+        title: title.into(),
+        kind: ItemKind::Pr,
+        status: Some(ItemStatus::InReview),
+        priority: Priority::P1,
+        description: String::new(),
+        author_id: "lead-a".into(),
+        author_model: None,
+        pr_number: Some(pr_num),
+        pr_url: None,
+        branch: Some(format!("bridge/lead-a/pr-{pr_num}")),
+        head_sha: Some(sha.into()),
+        checks_status: None,
+        is_draft: false,
+        is_fork: false,
+        parent_id: Some(parent_task.id.clone()),
+        blocked_by: Vec::new(),
+        acceptance_criteria: Vec::new(),
+        external_readonly: false,
+        needs_human: false,
+        milestone_id: None,
+        from_github_sync: false,
+        allow_checks_event: false,
+    };
+
+    let pr1 = srv
+        .store
+        .create_item(make_child_pr(
+            "Part 1 PR",
+            101,
+            "1111111111111111111111111111111111111111",
+        ))
+        .await?;
+    let pr2 = srv
+        .store
+        .create_item(make_child_pr(
+            "Part 2 PR",
+            102,
+            "2222222222222222222222222222222222222222",
+        ))
+        .await?;
+
+    let dependent = srv
+        .store
+        .create_item(CreateItem {
+            project_slug: "multi-pr-parent".into(),
+            external_id: None,
+            title: "Wave 2 dependent task".into(),
+            kind: ItemKind::Task,
+            status: Some(ItemStatus::Backlog),
+            priority: Priority::P1,
+            description: String::new(),
+            author_id: "lead-a".into(),
+            author_model: None,
+            pr_number: None,
+            pr_url: None,
+            branch: None,
+            head_sha: None,
+            checks_status: None,
+            is_draft: false,
+            is_fork: false,
+            parent_id: None,
+            blocked_by: vec![parent_task.id.clone()],
+            acceptance_criteria: Vec::new(),
+            external_readonly: false,
+            needs_human: false,
+            milestone_id: None,
+            from_github_sync: false,
+            allow_checks_event: false,
+        })
+        .await?;
+
+    // Merge PR #1 while PR #2 is still open -> parent stays InProgress, dependent MUST stay Backlog.
+    srv.store
+        .update_item(
+            &pr1.id,
+            UpdateItem {
+                status: Some(ItemStatus::Merged),
+                from_github_sync: true,
+                ..Default::default()
+            },
+        )
+        .await?;
+    tokio::time::sleep(Duration::from_millis(250)).await;
+
+    assert_eq!(
+        srv.store
+            .get_item(&parent_task.id)
+            .await?
+            .expect("parent_task")
+            .status,
+        ItemStatus::InProgress,
+        "parent with remaining open sibling PR must stay in_progress"
+    );
+    assert_eq!(
+        srv.store
+            .get_item(&dependent.id)
+            .await?
+            .expect("dependent")
+            .status,
+        ItemStatus::Backlog,
+        "backlog dependent must NOT promote while parent task is still open"
+    );
+
+    // Merge PR #2 -> parent auto-completes to Merged and dependent promotes to Ready.
+    srv.store
+        .update_item(
+            &pr2.id,
+            UpdateItem {
+                status: Some(ItemStatus::Merged),
+                from_github_sync: true,
+                ..Default::default()
+            },
+        )
+        .await?;
+
+    let mut promoted = false;
+    for _ in 0..80 {
+        if let Some(updated) = srv.store.get_item(&dependent.id).await?
+            && updated.status == ItemStatus::Ready
+        {
+            promoted = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    ensure!(
+        promoted,
+        "backlog dependent must promote to ready once final child PR completes parent task"
+    );
+    assert_eq!(
+        srv.store
+            .get_item(&parent_task.id)
+            .await?
+            .expect("parent_task")
+            .status,
+        ItemStatus::Merged
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn mcp_finalize_and_scribe_turn_emit_single_meeting_completed_including_locked_thread()
+-> Result<()> {
+    let srv = MeetingsTestServer::spawn().await?;
+    srv.setup_project_and_agents("mtg-once").await?;
+    let admin = srv.mint_token("operator", AgentRole::Admin).await?;
+
+    let goal = srv
+        .store
+        .create_goal(CreateGoal {
+            project_slug: "mtg-once".into(),
+            title: "Deterministic meeting completion events".into(),
+            statement: "Ensure meeting_completed emits exactly once in all finalize paths".into(),
+            kind: GoalKind::Checklist,
+            status: Some(GoalStatus::Active),
+            metric_name: None,
+            metric_unit: None,
+            direction: None,
+            verify_suite: None,
+            baseline_value: None,
+            target_value: None,
+            checklist: vec![GoalChecklistItem {
+                id: "step-1".into(),
+                text: "Verify single event".into(),
+                done: false,
+                proof: None,
+            }],
+            daily_turn_budget: Some(30),
+            checkin_cadence: Some(GoalCheckinCadence::Manual),
+            stop_after_flat_checkins: Some(3),
+            thread_id: None,
+            created_by: "operator".into(),
+        })
+        .await?;
+
+    // Part 1: Scribe calls MCP `finalize_goal_meeting` right before its turn completes.
+    let start_resp = srv
+        .client
+        .post(format!(
+            "{}/api/goals/{}/meetings/start",
+            srv.base_url, goal.id
+        ))
+        .bearer_auth(&admin)
+        .json(&json!({
+            "title": "Race Guard Sync",
+            "participants": [
+                { "agent_id": "lead-a", "role": "lead" },
+                { "agent_id": "critic-b", "role": "critic" }
+            ],
+            "scribe_agent_id": "lead-a",
+            "discussion_rounds": 1,
+            "max_turns": 4,
+            "allow_actions": true
+        }))
+        .send()
+        .await?;
+    assert_eq!(start_resp.status(), StatusCode::CREATED);
+    let mtg1: Value = start_resp.json().await?;
+    let mtg1_id = mtg1["id"].as_str().expect("mtg1 id").to_string();
+    let transcript1 = mtg1["transcript_thread_id"]
+        .as_str()
+        .expect("transcript1")
+        .to_string();
+
+    let r1s0 = srv
+        .wait_for_external_ref(&format!(
+            "{GOAL_MEETING_DISCUSS_EXTERNAL_REF_PREFIX}{mtg1_id}:r1:s0"
+        ))
+        .await?;
+    srv.simulate_agent_turn("mtg-once", &transcript1, "lead-a", r1s0.seq, "Plan A")
+        .await?;
+    let r1s1 = srv
+        .wait_for_external_ref(&format!(
+            "{GOAL_MEETING_DISCUSS_EXTERNAL_REF_PREFIX}{mtg1_id}:r1:s1"
+        ))
+        .await?;
+    srv.simulate_agent_turn("mtg-once", &transcript1, "critic-b", r1s1.seq, "Agreed")
+        .await?;
+    let commit_prompt = srv
+        .wait_for_external_ref(&format!(
+            "{GOAL_MEETING_COMMIT_EXTERNAL_REF_PREFIX}{mtg1_id}"
+        ))
+        .await?;
+
+    let mut events_rx = srv.store.subscribe();
+
+    // Scribe finalizes via MCP path (`recap_message_seq = None`) before turn ends.
+    srv.store
+        .finalize_goal_meeting(
+            &mtg1_id,
+            GoalMeetingRecap {
+                summary: "Committed via MCP tool.".into(),
+                decisions: vec!["Ship atomic event".into()],
+                ..Default::default()
+            },
+            None,
+        )
+        .await?;
+
+    // Wait for GoalUpdated handler to post the recap card.
+    let _recap_msg = srv
+        .wait_for_external_ref(&format!(
+            "{GOAL_MEETING_RECAP_EXTERNAL_REF_PREFIX}{mtg1_id}"
+        ))
+        .await?;
+
+    // Now the Scribe's dispatch turn finishes, invoking `finalize_after_scribe_turn`.
+    srv.simulate_agent_turn(
+        "mtg-once",
+        &transcript1,
+        "lead-a",
+        commit_prompt.seq,
+        "Finalized via MCP.",
+    )
+    .await?;
+    tokio::time::sleep(Duration::from_millis(250)).await;
+
+    let mut mtg1_completed_events = 0usize;
+    while let Ok(ev) = events_rx.try_recv() {
+        if let HubEvent::GoalEvent {
+            goal_id,
+            event_kind,
+            payload,
+            ..
+        } = ev
+            && goal_id == goal.id
+            && event_kind == "meeting_completed"
+            && payload["meeting_id"] == mtg1_id
+        {
+            mtg1_completed_events += 1;
+        }
+    }
+    assert_eq!(
+        mtg1_completed_events, 1,
+        "MCP finalize + scribe turn completion must emit meeting_completed exactly once"
+    );
+
+    // Part 2: Tracking thread is locked -> MCP finalize must STILL emit meeting_completed once.
+    let start_resp2 = srv
+        .client
+        .post(format!(
+            "{}/api/goals/{}/meetings/start",
+            srv.base_url, goal.id
+        ))
+        .bearer_auth(&admin)
+        .json(&json!({
+            "title": "Locked Thread Sync",
+            "participants": [
+                { "agent_id": "lead-a", "role": "lead" }
+            ],
+            "scribe_agent_id": "lead-a",
+            "discussion_rounds": 1,
+            "max_turns": 3,
+            "allow_actions": true
+        }))
+        .send()
+        .await?;
+    assert_eq!(start_resp2.status(), StatusCode::CREATED);
+    let mtg2: Value = start_resp2.json().await?;
+    let mtg2_id = mtg2["id"].as_str().expect("mtg2 id").to_string();
+
+    let tracking_tid = goal.thread_id.clone().expect("tracking thread id");
+    srv.store
+        .update_thread(
+            &tracking_tid,
+            UpdateThread {
+                locked: Some(true),
+                ..Default::default()
+            },
+        )
+        .await?;
+
+    let mut locked_events_rx = srv.store.subscribe();
+    srv.store
+        .finalize_goal_meeting(
+            &mtg2_id,
+            GoalMeetingRecap {
+                summary: "Finalized while tracking thread locked.".into(),
+                ..Default::default()
+            },
+            None,
+        )
+        .await?;
+    tokio::time::sleep(Duration::from_millis(250)).await;
+
+    let mut mtg2_completed_events = 0usize;
+    while let Ok(ev) = locked_events_rx.try_recv() {
+        if let HubEvent::GoalEvent {
+            goal_id,
+            event_kind,
+            payload,
+            ..
+        } = ev
+            && goal_id == goal.id
+            && event_kind == "meeting_completed"
+            && payload["meeting_id"] == mtg2_id
+        {
+            mtg2_completed_events += 1;
+        }
+    }
+    assert_eq!(
+        mtg2_completed_events, 1,
+        "MCP finalize must still emit meeting_completed once when tracking thread is locked"
+    );
+    assert!(
+        srv.store
+            .message_by_external_ref(&format!(
+                "{GOAL_MEETING_RECAP_EXTERNAL_REF_PREFIX}{mtg2_id}"
+            ))
+            .await?
+            .is_none(),
+        "locked tracking thread must not receive a recap card"
     );
     Ok(())
 }

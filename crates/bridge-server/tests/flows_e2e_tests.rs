@@ -2747,7 +2747,58 @@ steps:
         "pr-guardian must not post fabricated mock review on live run"
     );
 
-    // 4. `POST /api/flows/blocks/test` with `dry_run: false` refuses to return `mock_output`.
+    // 4. `POST /api/flows/runs/{dry_run_id}/replay` with `dry_run: false` (default) refuses to
+    //    hydrate simulated upstream agent output into a live run, and posts nothing!
+    let dry_run_id = dry_run["run"]["id"]
+        .as_str()
+        .context("missing dry-run id")?
+        .to_string();
+    let live_replay_resp = server
+        .post_json(
+            &format!("/api/flows/runs/{dry_run_id}/replay"),
+            Some(&token),
+            json!({ "from_step_id": "notify", "dry_run": false }),
+        )
+        .await?;
+    assert_eq!(live_replay_resp.status(), StatusCode::BAD_REQUEST);
+    let msgs_after_replay = server
+        .get_json("/api/messages?project=acme&channel=general", Some(&token))
+        .await?;
+    assert_eq!(
+        msgs_after_replay.as_array().map(Vec::len),
+        Some(0),
+        "live replay of a dry run must not post downstream messages from simulated agent output"
+    );
+
+    // Replaying the same dry run with `dry_run: true` remains allowed.
+    let dry_replay = server
+        .post_expect_json(
+            &format!("/api/flows/runs/{dry_run_id}/replay"),
+            Some(&token),
+            json!({ "from_step_id": "notify", "dry_run": true }),
+            StatusCode::CREATED,
+        )
+        .await?;
+    assert_eq!(dry_replay["run"]["status"], "simulated");
+
+    // Replaying the dry run live from step 1 (no upstream steps to copy) still hits the guard
+    // and fails with `agent_dispatch_unavailable`.
+    let live_from_start = server
+        .post_expect_json(
+            &format!("/api/flows/runs/{dry_run_id}/replay"),
+            Some(&token),
+            json!({ "from_step_id": "agent_step", "dry_run": false }),
+            StatusCode::CREATED,
+        )
+        .await?;
+    assert_eq!(live_from_start["run"]["status"], "failed");
+    assert_eq!(live_from_start["run"]["failed_step_id"], "agent_step");
+    assert_eq!(
+        live_from_start["run"]["error"]["code"],
+        "agent_dispatch_unavailable"
+    );
+
+    // 5. `POST /api/flows/blocks/test` with `dry_run: false` refuses to return `mock_output`.
     let live_block_test = server
         .post_expect_json(
             "/api/flows/blocks/test",

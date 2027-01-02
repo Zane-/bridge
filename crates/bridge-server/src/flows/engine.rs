@@ -686,6 +686,24 @@ impl FlowEngine {
             )));
         }
 
+        // Refuse live replays that would hydrate simulated/dry-run upstream step outputs
+        // (bypassing live executors such as AgentPromptExecutor).
+        let mut upstream_events = original
+            .events
+            .iter()
+            .take_while(|ev| ev.step_id != target_step);
+        let has_upstream_to_copy = upstream_events
+            .clone()
+            .any(|ev| matches!(ev.state, StepState::Succeeded | StepState::Simulated));
+        let has_simulated_upstream = upstream_events.any(|ev| ev.state == StepState::Simulated);
+        if !dry_run && ((original.run.is_dry_run && has_upstream_to_copy) || has_simulated_upstream)
+        {
+            return Err(BridgeError::InvalidInput(format!(
+                "cannot replay dry run '{}' live from step '{target_step}' because upstream steps were simulated; run the flow live from the beginning or replay with dry_run: true",
+                original.run.id
+            )));
+        }
+
         let registry = self
             .load_registry(state, &original.run.project_slug, &[])
             .await?;

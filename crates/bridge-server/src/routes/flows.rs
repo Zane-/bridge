@@ -1757,7 +1757,14 @@ async fn apply_proposal(
         })
         .await?;
 
-    let replay_detail = if let Some(ref step_id) = proposal.failed_step_id
+    let original_is_dry_run = state
+        .store
+        .get_flow_run_with_events(&proposal.run_id)
+        .await?
+        .is_some_and(|d| d.run.is_dry_run);
+
+    let replay_detail = if !original_is_dry_run
+        && let Some(ref step_id) = proposal.failed_step_id
         && find_step(&patched_spec.steps, step_id).is_some()
     {
         state

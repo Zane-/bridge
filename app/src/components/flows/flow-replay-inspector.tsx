@@ -20,8 +20,8 @@ import {
 } from '@/components/flows/flow-builder-view';
 import { Icon, type IconName } from '@/components/icon';
 import { RelativeTime } from '@/components/relative-time';
+import { useTabBarBottomInset } from '@/components/tab-screen-frame';
 import {
-  FLOW_RUNTIME_META,
   FLOW_SIDE_EFFECT_META,
   FLOW_STATE_META,
   formatDurationMs,
@@ -416,6 +416,7 @@ export function FlowReplayInspector({
   onOpenDebugThread,
 }: FlowReplayInspectorProps) {
   const { colors } = useAppTheme();
+  const tabBarInset = useTabBarBottomInset();
   const events = detail.events;
   const run = detail.run;
 
@@ -909,7 +910,6 @@ export function FlowReplayInspector({
     }
 
     const stMeta = FLOW_STATE_META[currentEvent.state] ?? FLOW_STATE_META.queued;
-    const rtMeta = FLOW_RUNTIME_META[currentEvent.runtime ?? 'deterministic'];
     const isStepFailed = currentEvent.state === 'failed' || Boolean(currentEvent.error);
     const redactedSecrets = Array.isArray(currentEvent.redacted_secrets)
       ? currentEvent.redacted_secrets
@@ -926,7 +926,6 @@ export function FlowReplayInspector({
         <View style={{ gap: 6 }}>
           <View style={{ flexDirection: 'row', flexWrap: 'wrap', alignItems: 'center', gap: 5 }}>
             <Badge label={stMeta.label} tone={stMeta.tone} />
-            <Badge label={rtMeta.short} tone={rtMeta.tone} />
             {hasSchemaAutoRecovery ? (
               <Badge label="Schema Auto-Repaired" tone="success" icon="refresh" />
             ) : null}
@@ -1194,7 +1193,7 @@ export function FlowReplayInspector({
               }}
             >
               <Text style={[typography.sectionTitle, { color: colors.textMuted, fontSize: 11 }]}>
-                Execution Trace ({rtMeta.label})
+                Execution Trace
               </Text>
               {isStepStreaming ? (
                 <View style={{ flexDirection: 'row', alignItems: 'center', gap: 5 }}>
@@ -1690,10 +1689,11 @@ export function FlowReplayInspector({
       <View style={{ flex: 1, flexDirection: isDesktop ? 'row' : 'column' }}>
         <ScrollView
           style={{ flex: 1 }}
+          scrollIndicatorInsets={{ bottom: isDesktop ? 0 : tabBarInset }}
           contentContainerStyle={{
             padding: spacing.lg,
             gap: spacing.md,
-            paddingBottom: spacing.xxl * 2,
+            paddingBottom: isDesktop ? spacing.xxl : Math.max(spacing.xxl * 2, tabBarInset + 24),
           }}
         >
           {renderApprovalGateCard()}

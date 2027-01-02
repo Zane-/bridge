@@ -7,17 +7,19 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::sync::OnceLock;
 
 use bridge_core::{
-    AppendFlowStepEventInput, BlockKind, BlockLayer, BridgeError, BridgeResult,
-    CreateFlowDraftInput, CreateFlowRunInput, DraftActorKind, DraftBlockEntry, FlowBlockDefinition,
-    FlowDebugContext, FlowDraft, FlowDraftPatchSummary, FlowDraftStatus, FlowErrorInfo,
-    FlowLastTriggerEvent, FlowLimitsConfig, FlowListFilter, FlowNeedsYouCounts, FlowPatchOp,
-    FlowRecord, FlowRegistry, FlowRun, FlowRunFilter, FlowRunState, FlowRunWithEvents, FlowSource,
-    FlowSpec, FlowStepEvent, FlowTriggerState, FlowUsageSummary, FlowValidationReport,
-    HUB_GLOBAL_SKILL_SCOPE, MutationPlanItem, SYSTEM_AUTHOR_ID, StepState, StoredFlowBlock,
+    AppendFlowStepEventInput, AutopilotAction, AutopilotRule, AutopilotTrigger, BlockKind,
+    BlockLayer, BridgeError, BridgeResult, CreateFlowDraftInput, CreateFlowRunInput,
+    DraftActorKind, DraftBlockEntry, FlowBlockDefinition, FlowDebugContext, FlowDraft,
+    FlowDraftPatchSummary, FlowDraftStatus, FlowErrorInfo, FlowLastTriggerEvent, FlowLimitsConfig,
+    FlowListFilter, FlowNeedsYouCounts, FlowPatchOp, FlowRecord, FlowRegistry, FlowRun,
+    FlowRunFilter, FlowRunState, FlowRunWithEvents, FlowSource, FlowSpec, FlowStepEvent,
+    FlowTriggerState, FlowUsageSummary, FlowValidationReport, HUB_GLOBAL_SKILL_SCOPE,
+    MutationPlanItem, SYSTEM_AUTHOR_ID, StepState, StoredFlowBlock, ToolchainPreset,
     UpdateAutopilotRule, UpdateFlowRunInput, UpsertFlowBlockInput, UpsertFlowInput,
     apply_flow_patch, autopilot_rule_to_flow_spec, find_step, now_rfc3339, now_utc,
-    parse_timestamp, redact_json_value, redact_secrets, render_flow_yaml, start_of_utc_day,
-    validate_block_id, validate_flow_spec,
+    parse_cache_cleanup_toolchain_filter, parse_timestamp, recommended_autopilot_recipes,
+    redact_json_value, redact_secrets, render_flow_yaml, start_of_utc_day, validate_block_id,
+    validate_flow_spec,
 };
 use rusqlite::types::Value as SqlValue;
 use rusqlite::{Connection, OptionalExtension, Row, TransactionBehavior, params, params_from_iter};
@@ -71,6 +73,179 @@ struct RawDailyUsage {
     runs_today: u32,
     cost_today_usd: f64,
     last_real_run_at: Option<String>,
+}
+
+#[derive(Debug, Default, Clone)]
+struct LegacyBuiltinOverlay {
+    any_enabled: bool,
+    fire_count: u64,
+    last_fired_at: Option<String>,
+}
+
+impl LegacyBuiltinOverlay {
+    fn merge_rule(&mut self, rule: &AutopilotRule) {
+        self.any_enabled |= rule.enabled;
+        self.fire_count = self.fire_count.saturating_add(rule.fire_count);
+        self.last_fired_at =
+            pick_newer_timestamp(self.last_fired_at.take(), rule.last_fired_at.clone());
+    }
+}
+
+fn pick_newer_timestamp(a: Option<String>, b: Option<String>) -> Option<String> {
+    match (a, b) {
+        (Some(lhs), Some(rhs)) => {
+            let rhs_newer = match (parse_timestamp(&lhs), parse_timestamp(&rhs)) {
+                (Ok(t_lhs), Ok(t_rhs)) => t_rhs > t_lhs,
+                _ => rhs > lhs,
+            };
+            if rhs_newer { Some(rhs) } else { Some(lhs) }
+        }
+        (Some(lhs), None) => Some(lhs),
+        (None, Some(rhs)) => Some(rhs),
+        (None, None) => None,
+    }
+}
+
+/// Maps a persisted legacy [`AutopilotRule`] to its ported built-in Flow ID (if any) so that
+/// built-in recipe rules merge into the existing built-in card instead of emitting duplicate
+/// `autopilot-<id>` entries. Custom/unmatched rules return `None` and stay `LegacyAutopilot`.
+fn match_legacy_autopilot_builtin_id(
+    rule: &AutopilotRule,
+    registry: &FlowRegistry,
+) -> Option<String> {
+    let trimmed_name = rule.name.trim();
+    for recipe in recommended_autopilot_recipes(ToolchainPreset::ALL) {
+        if recipe.spec.trigger == rule.trigger
+            && recipe.spec.action == rule.action
+            && (trimmed_name.eq_ignore_ascii_case(&recipe.key)
+                || trimmed_name.eq_ignore_ascii_case(&recipe.label)
+                || trimmed_name.eq_ignore_ascii_case(&recipe.spec.name))
+            && registry.get_builtin_flow(&recipe.key).is_some()
+        {
+            return Some(recipe.key);
+        }
+    }
+
+    let target = rule
+        .target_agent
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+
+    let matched = match (rule.trigger, rule.action) {
+        (AutopilotTrigger::Schedule, AutopilotAction::CleanupWorktrees) => {
+            Some("cleanup-worktrees")
+        }
+        (AutopilotTrigger::Schedule, AutopilotAction::HealthCheck) => Some("daily-health"),
+        (AutopilotTrigger::Schedule, AutopilotAction::CleanupCaches) => {
+            match parse_cache_cleanup_toolchain_filter(&rule.prompt_template) {
+                Some(ToolchainPreset::Rust) => Some("rust-cleanup-caches"),
+                Some(ToolchainPreset::Node) => Some("node-cleanup-caches"),
+                Some(ToolchainPreset::Python) => Some("python-cleanup-caches"),
+                Some(ToolchainPreset::SwiftIos) => Some("swift-cleanup-caches"),
+                Some(ToolchainPreset::Go) => Some("go-cleanup-caches"),
+                None => None,
+            }
+        }
+        (AutopilotTrigger::PrHeadUpdated, AutopilotAction::RunVerify) => Some("auto-verify-prs"),
+        (AutopilotTrigger::ChecksPassed, AutopilotAction::AutoMerge) => Some("auto-merge-ci-green"),
+        (AutopilotTrigger::VerificationFailed, AutopilotAction::PostWakeup)
+            if target.is_some_and(|t| t.eq_ignore_ascii_case("author")) =>
+        {
+            Some("wake-author-verify-fail")
+        }
+        (AutopilotTrigger::VerificationPassed, AutopilotAction::PostWakeup)
+            if target.is_some_and(|t| t.eq_ignore_ascii_case("opposite_reviewer")) =>
+        {
+            Some("wake-reviewer-verified")
+        }
+        (AutopilotTrigger::ChecksFailed, AutopilotAction::PostWakeup)
+            if target.is_some_and(|t| t.eq_ignore_ascii_case("author")) =>
+        {
+            Some("wake-author-ci-fail")
+        }
+        (AutopilotTrigger::ChangesRequested, AutopilotAction::PostWakeup)
+            if target.is_some_and(|t| t.eq_ignore_ascii_case("author")) =>
+        {
+            Some("wake-author-changes")
+        }
+        _ => None,
+    };
+
+    matched
+        .filter(|id| registry.get_builtin_flow(id).is_some())
+        .map(ToString::to_string)
+}
+
+fn normalize_persisted_builtin(record: &mut FlowRecord, registry: &FlowRegistry) {
+    if registry.get_builtin_flow(&record.id).is_some() {
+        record.source = FlowSource::Builtin;
+        record.spec.source = FlowSource::Builtin;
+        if record.builtin_id.is_none() {
+            record.builtin_id = Some(record.id.clone());
+        }
+        record.spec.builtin_id.clone_from(&record.builtin_id);
+    }
+}
+
+fn apply_legacy_overlay_to_builtin(
+    record: &mut FlowRecord,
+    overlay: &LegacyBuiltinOverlay,
+    has_persisted_override: bool,
+) {
+    record.run_count = record.run_count.saturating_add(overlay.fire_count);
+    record.last_run_at =
+        pick_newer_timestamp(record.last_run_at.take(), overlay.last_fired_at.clone());
+    if !has_persisted_override && record.enabled != overlay.any_enabled {
+        record.enabled = overlay.any_enabled;
+        record.spec.enabled = overlay.any_enabled;
+        if let Ok(yaml) = render_flow_yaml(&record.spec) {
+            record.spec_yaml = yaml;
+        }
+    }
+}
+
+fn load_legacy_overlay_for_builtin(
+    conn: &Connection,
+    project_slug: &str,
+    builtin_id: &str,
+    registry: &FlowRegistry,
+) -> BridgeResult<Option<LegacyBuiltinOverlay>> {
+    let rules = crate::autopilots::list_autopilot_rules(conn, Some(project_slug))?;
+    let mut overlay: Option<LegacyBuiltinOverlay> = None;
+    for rule in &rules {
+        if match_legacy_autopilot_builtin_id(rule, registry).as_deref() == Some(builtin_id) {
+            overlay
+                .get_or_insert_with(LegacyBuiltinOverlay::default)
+                .merge_rule(rule);
+        }
+    }
+    Ok(overlay)
+}
+
+fn sync_matching_legacy_autopilots_enabled(
+    conn: &Connection,
+    project_slug: &str,
+    builtin_id: &str,
+    enabled: bool,
+    registry: &FlowRegistry,
+) -> BridgeResult<()> {
+    let rules = crate::autopilots::list_autopilot_rules(conn, Some(project_slug))?;
+    for rule in &rules {
+        if match_legacy_autopilot_builtin_id(rule, registry).as_deref() == Some(builtin_id)
+            && rule.enabled != enabled
+        {
+            crate::autopilots::update_autopilot_rule(
+                conn,
+                &rule.id,
+                &UpdateAutopilotRule {
+                    enabled: Some(enabled),
+                    ..UpdateAutopilotRule::default()
+                },
+            )?;
+        }
+    }
+    Ok(())
 }
 
 fn embedded_registry() -> BridgeResult<&'static FlowRegistry> {
@@ -954,12 +1129,53 @@ fn hydrate_single_flow_usage(conn: &Connection, record: &mut FlowRecord) -> Brid
     Ok(())
 }
 
+fn merge_legacy_autopilots_into_map(
+    conn: &Connection,
+    slug: &str,
+    registry: &FlowRegistry,
+    run_stats: &BTreeMap<String, FlowRunStats>,
+    persisted_ids: &BTreeSet<String>,
+    merged: &mut BTreeMap<String, FlowRecord>,
+) -> BridgeResult<()> {
+    let legacy_rules = crate::autopilots::list_autopilot_rules(conn, Some(slug))?;
+    let mut builtin_overlays = BTreeMap::<String, LegacyBuiltinOverlay>::new();
+    for rule in &legacy_rules {
+        if let Some(builtin_id) = match_legacy_autopilot_builtin_id(rule, registry) {
+            builtin_overlays
+                .entry(builtin_id)
+                .or_default()
+                .merge_rule(rule);
+            continue;
+        }
+        let legacy_id = format!("autopilot-{}", rule.id);
+        if merged.contains_key(&legacy_id) {
+            continue;
+        }
+        let record = project_legacy_autopilot_record(rule, run_stats.get(&legacy_id))?;
+        merged.insert(record.id.clone(), record);
+    }
+
+    for (builtin_id, overlay) in &builtin_overlays {
+        if let Some(rec) = merged.get_mut(builtin_id) {
+            let has_persisted = persisted_ids.contains(&rec.id);
+            apply_legacy_overlay_to_builtin(rec, overlay, has_persisted);
+        } else if let Some(rec) = merged.values_mut().find(|rec| {
+            rec.source == FlowSource::Builtin && rec.builtin_id.as_deref() == Some(builtin_id)
+        }) {
+            let has_persisted = persisted_ids.contains(&rec.id);
+            apply_legacy_overlay_to_builtin(rec, overlay, has_persisted);
+        }
+    }
+    Ok(())
+}
+
 pub(crate) fn list_flows(
     conn: &Connection,
     project_slug: &str,
     filter: FlowListFilter,
 ) -> BridgeResult<Vec<FlowRecord>> {
     let slug = normalize_project_slug(project_slug)?;
+    let registry = embedded_registry()?;
     let persisted = list_persisted_flows(conn, &slug)?;
     let run_stats = load_flow_run_stats_for_project(conn, &slug)?;
     let now = now_utc();
@@ -967,12 +1183,16 @@ pub(crate) fn list_flows(
     let daily_usage = load_daily_usage_for_project(conn, &slug, &day_start)?;
 
     let mut merged: BTreeMap<String, FlowRecord> = BTreeMap::new();
+    let mut persisted_ids = BTreeSet::new();
     let mut overridden_builtins = BTreeSet::new();
     for mut rec in persisted {
-        if rec.source == FlowSource::Builtin
-            && let Some(ref bid) = rec.builtin_id
-        {
-            overridden_builtins.insert(bid.clone());
+        normalize_persisted_builtin(&mut rec, registry);
+        persisted_ids.insert(rec.id.clone());
+        if rec.source == FlowSource::Builtin {
+            overridden_builtins.insert(rec.id.clone());
+            if let Some(ref bid) = rec.builtin_id {
+                overridden_builtins.insert(bid.clone());
+            }
         }
         if let Some(stats) = run_stats.get(&rec.id)
             && stats.run_count > rec.run_count
@@ -986,7 +1206,6 @@ pub(crate) fn list_flows(
     }
 
     if filter != FlowListFilter::User {
-        let registry = embedded_registry()?;
         for (spec, yaml) in registry.builtin_flows() {
             if merged.contains_key(&spec.id) || overridden_builtins.contains(&spec.id) {
                 continue;
@@ -995,15 +1214,14 @@ pub(crate) fn list_flows(
             merged.insert(record.id.clone(), record);
         }
 
-        let legacy_rules = crate::autopilots::list_autopilot_rules(conn, Some(&slug))?;
-        for rule in &legacy_rules {
-            let legacy_id = format!("autopilot-{}", rule.id);
-            if merged.contains_key(&legacy_id) {
-                continue;
-            }
-            let record = project_legacy_autopilot_record(rule, run_stats.get(&legacy_id))?;
-            merged.insert(record.id.clone(), record);
-        }
+        merge_legacy_autopilots_into_map(
+            conn,
+            &slug,
+            registry,
+            &run_stats,
+            &persisted_ids,
+            &mut merged,
+        )?;
     }
 
     let mut results: Vec<FlowRecord> = merged
@@ -1055,7 +1273,9 @@ fn get_flow_unhydrated(
     slug: &str,
     id: &str,
 ) -> BridgeResult<Option<FlowRecord>> {
+    let registry = embedded_registry()?;
     if let Some(mut rec) = get_persisted_flow(conn, slug, id)? {
+        normalize_persisted_builtin(&mut rec, registry);
         let stats = load_flow_run_stats_for_flow(conn, slug, id)?;
         if stats.run_count > rec.run_count {
             rec.run_count = stats.run_count;
@@ -1063,18 +1283,22 @@ fn get_flow_unhydrated(
             rec.last_run_state = stats.last_run_state;
             rec.last_run_at = stats.last_run_at;
         }
+        if rec.source == FlowSource::Builtin {
+            let bid = rec.builtin_id.as_deref().unwrap_or(&rec.id).to_string();
+            if let Some(overlay) = load_legacy_overlay_for_builtin(conn, slug, &bid, registry)? {
+                apply_legacy_overlay_to_builtin(&mut rec, &overlay, true);
+            }
+        }
         return Ok(Some(rec));
     }
 
-    let registry = embedded_registry()?;
     if let Some((spec, yaml)) = registry.get_builtin_flow(id) {
         let stats = load_flow_run_stats_for_flow(conn, slug, id)?;
-        return Ok(Some(synthesize_builtin_record(
-            slug,
-            spec,
-            yaml,
-            Some(&stats),
-        )));
+        let mut rec = synthesize_builtin_record(slug, spec, yaml, Some(&stats));
+        if let Some(overlay) = load_legacy_overlay_for_builtin(conn, slug, &rec.id, registry)? {
+            apply_legacy_overlay_to_builtin(&mut rec, &overlay, false);
+        }
+        return Ok(Some(rec));
     }
 
     if let Some(rule_id) = id.strip_prefix("autopilot-")
@@ -1119,10 +1343,7 @@ struct PreparedFlowUpsert {
     created_by: String,
 }
 
-fn prepare_flow_upsert(input: &UpsertFlowInput) -> BridgeResult<PreparedFlowUpsert> {
-    let project_slug = normalize_project_slug(&input.project_slug)?;
-    let created_by = require_non_empty("created_by", &input.created_by)?.to_string();
-
+fn resolve_upsert_flow_id(input: &UpsertFlowInput) -> BridgeResult<String> {
     let raw_id = input
         .id
         .as_deref()
@@ -1132,10 +1353,20 @@ fn prepare_flow_upsert(input: &UpsertFlowInput) -> BridgeResult<PreparedFlowUpse
             let trimmed = input.spec.id.trim();
             (!trimmed.is_empty()).then_some(trimmed)
         });
-    let id = match raw_id {
-        Some(explicit) => validate_identifier("flow_id", explicit)?,
-        None => format!("flow-{}", Uuid::new_v4()),
-    };
+    match raw_id {
+        Some(explicit) => validate_identifier("flow_id", explicit),
+        None => Ok(format!("flow-{}", Uuid::new_v4())),
+    }
+}
+
+fn prepare_flow_upsert(
+    input: &UpsertFlowInput,
+    project_slug: String,
+    id: String,
+    prev: Option<&FlowRecord>,
+    is_embedded_builtin: bool,
+) -> BridgeResult<PreparedFlowUpsert> {
+    let created_by = require_non_empty("created_by", &input.created_by)?.to_string();
 
     let mut spec = input.spec.clone();
     spec.id.clone_from(&id);
@@ -1159,27 +1390,54 @@ fn prepare_flow_upsert(input: &UpsertFlowInput) -> BridgeResult<PreparedFlowUpse
 
     let enabled = input.enabled.unwrap_or(spec.enabled);
     spec.enabled = enabled;
-    spec.source = input.source;
 
-    let builtin_id = input
-        .builtin_id
-        .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(ToString::to_string)
-        .or_else(|| spec.builtin_id.clone())
-        .or_else(|| (input.source == FlowSource::Builtin).then(|| id.clone()));
+    // Never allow upserting over a built-in flow to flip its source from `Builtin` to `User`.
+    let preserve_builtin =
+        is_embedded_builtin || prev.is_some_and(|p| p.source == FlowSource::Builtin);
+    let effective_source = if preserve_builtin {
+        FlowSource::Builtin
+    } else {
+        input.source
+    };
+    spec.source = effective_source;
+
+    let builtin_id = if preserve_builtin {
+        prev.and_then(|p| p.builtin_id.clone())
+            .or_else(|| {
+                input
+                    .builtin_id
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(ToString::to_string)
+            })
+            .or_else(|| spec.builtin_id.clone())
+            .or_else(|| Some(id.clone()))
+    } else {
+        input
+            .builtin_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToString::to_string)
+            .or_else(|| spec.builtin_id.clone())
+            .or_else(|| (effective_source == FlowSource::Builtin).then(|| id.clone()))
+    };
     spec.builtin_id.clone_from(&builtin_id);
 
     let trigger_kind = require_non_empty("trigger.use", &spec.trigger.use_block)?.to_string();
-    let spec_yaml = match input
-        .spec_yaml
-        .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-    {
-        Some(yaml) => yaml.to_string(),
-        None => render_flow_yaml(&spec)?,
+    let spec_yaml = if preserve_builtin && input.source != FlowSource::Builtin {
+        render_flow_yaml(&spec)?
+    } else {
+        match input
+            .spec_yaml
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            Some(yaml) => yaml.to_string(),
+            None => render_flow_yaml(&spec)?,
+        }
     };
     let spec_json = encode_json("flows.spec_json", &spec)?;
 
@@ -1190,7 +1448,7 @@ fn prepare_flow_upsert(input: &UpsertFlowInput) -> BridgeResult<PreparedFlowUpse
         description,
         spec_yaml,
         spec_json,
-        source: input.source,
+        source: effective_source,
         builtin_id,
         enabled,
         trigger_kind,
@@ -1199,11 +1457,16 @@ fn prepare_flow_upsert(input: &UpsertFlowInput) -> BridgeResult<PreparedFlowUpse
 }
 
 fn upsert_flow_in_tx(conn: &Connection, input: &UpsertFlowInput) -> BridgeResult<FlowRecord> {
-    let p = prepare_flow_upsert(input)?;
+    let project_slug = normalize_project_slug(&input.project_slug)?;
+    let id = resolve_upsert_flow_id(input)?;
+    let registry = embedded_registry()?;
+    let prev = get_persisted_flow(conn, &project_slug, &id)?;
+    let is_embedded_builtin = registry.get_builtin_flow(&id).is_some();
+    let p = prepare_flow_upsert(input, project_slug, id, prev.as_ref(), is_embedded_builtin)?;
     let now = now_rfc3339();
 
     let (created_at, kept_created_by, last_run_id, last_run_state, last_run_at, run_count) =
-        if let Some(prev) = get_persisted_flow(conn, &p.project_slug, &p.id)? {
+        if let Some(prev) = prev {
             (
                 prev.created_at,
                 prev.created_by,
@@ -1266,8 +1529,21 @@ fn upsert_flow_in_tx(conn: &Connection, input: &UpsertFlowInput) -> BridgeResult
     )
     .map_err(|err| map_sqlite_err("upsert flows", &err))?;
 
+    if p.source == FlowSource::Builtin && input.enabled.is_some() {
+        let bid = p.builtin_id.as_deref().unwrap_or(&p.id);
+        sync_matching_legacy_autopilots_enabled(conn, &p.project_slug, bid, p.enabled, registry)?;
+    }
+
     let mut saved = get_persisted_flow(conn, &p.project_slug, &p.id)?
         .ok_or_else(|| BridgeError::Storage("flow row vanished after upsert".to_string()))?;
+    if saved.source == FlowSource::Builtin {
+        let bid = saved.builtin_id.as_deref().unwrap_or(&saved.id).to_string();
+        if let Some(overlay) =
+            load_legacy_overlay_for_builtin(conn, &saved.project_slug, &bid, registry)?
+        {
+            apply_legacy_overlay_to_builtin(&mut saved, &overlay, true);
+        }
+    }
     hydrate_single_flow_usage(conn, &mut saved)?;
     Ok(saved)
 }
@@ -1293,12 +1569,15 @@ pub(crate) fn set_flow_enabled(
 ) -> BridgeResult<FlowRecord> {
     let slug = normalize_project_slug(project_slug)?;
     let id = validate_identifier("flow_id", flow_id)?;
+    let registry = embedded_registry()?;
 
     let tx = conn
         .transaction_with_behavior(TransactionBehavior::Immediate)
         .map_err(|err| map_sqlite_err("begin set_flow_enabled tx", &err))?;
 
-    let updated = if let Some(mut existing) = get_persisted_flow(&tx, &slug, &id)? {
+    let mut updated = if let Some(mut existing) = get_persisted_flow(&tx, &slug, &id)? {
+        normalize_persisted_builtin(&mut existing, registry);
+        let is_builtin = existing.source == FlowSource::Builtin;
         existing.enabled = enabled;
         existing.spec.enabled = enabled;
         let spec_json = encode_json("flows.spec_json", &existing.spec)?;
@@ -1306,14 +1585,40 @@ pub(crate) fn set_flow_enabled(
         let now = now_rfc3339();
         tx.execute(
             "UPDATE flows
-             SET enabled = ?3, spec_json = ?4, spec_yaml = ?5, updated_at = ?6
+             SET enabled = ?3,
+                 spec_json = ?4,
+                 spec_yaml = ?5,
+                 source = ?6,
+                 builtin_id = ?7,
+                 updated_at = ?8
              WHERE project_slug = ?1 AND id = ?2",
-            params![slug, id, bool_to_i64(enabled), spec_json, spec_yaml, now],
+            params![
+                slug,
+                id,
+                bool_to_i64(enabled),
+                spec_json,
+                spec_yaml,
+                existing.source.as_str(),
+                existing.builtin_id,
+                now,
+            ],
         )
         .map_err(|err| map_sqlite_err("update flows.enabled", &err))?;
-        get_persisted_flow(&tx, &slug, &id)?
-            .ok_or_else(|| BridgeError::Storage("flow row vanished after toggle".to_string()))?
-    } else if let Some((spec, _yaml)) = embedded_registry()?.get_builtin_flow(&id) {
+        let mut reloaded = get_persisted_flow(&tx, &slug, &id)?
+            .ok_or_else(|| BridgeError::Storage("flow row vanished after toggle".to_string()))?;
+        if is_builtin {
+            let bid = reloaded
+                .builtin_id
+                .as_deref()
+                .unwrap_or(&reloaded.id)
+                .to_string();
+            sync_matching_legacy_autopilots_enabled(&tx, &slug, &bid, enabled, registry)?;
+            if let Some(overlay) = load_legacy_overlay_for_builtin(&tx, &slug, &bid, registry)? {
+                apply_legacy_overlay_to_builtin(&mut reloaded, &overlay, true);
+            }
+        }
+        reloaded
+    } else if let Some((spec, _yaml)) = registry.get_builtin_flow(&id) {
         let mut override_spec = spec.clone();
         override_spec.enabled = enabled;
         override_spec.source = FlowSource::Builtin;
@@ -1353,7 +1658,6 @@ pub(crate) fn set_flow_enabled(
         )));
     };
 
-    let mut updated = updated;
     hydrate_single_flow_usage(&tx, &mut updated)?;
     tx.commit()
         .map_err(|err| map_sqlite_err("commit set_flow_enabled tx", &err))?;
@@ -1404,7 +1708,9 @@ pub(crate) fn clone_builtin_flow(
 
     let target_id = if let Some(explicit) = new_id.map(str::trim).filter(|s| !s.is_empty()) {
         let valid = validate_identifier("new_id", explicit)?;
-        if get_persisted_flow(&tx, &slug, &valid)?.is_some() {
+        if get_persisted_flow(&tx, &slug, &valid)?.is_some()
+            || embedded_registry()?.get_builtin_flow(&valid).is_some()
+        {
             return Err(BridgeError::Conflict(format!(
                 "flow '{valid}' already exists in project '{slug}'"
             )));
@@ -2810,19 +3116,22 @@ fn collect_flow_ids_for_trigger(
 ) -> BridgeResult<BTreeSet<String>> {
     let mut matching = BTreeSet::new();
     let mut overridden_builtins = BTreeSet::new();
+    let registry = embedded_registry()?;
 
-    for rec in list_persisted_flows(conn, project_slug)? {
-        if rec.source == FlowSource::Builtin
-            && let Some(ref bid) = rec.builtin_id
-        {
-            overridden_builtins.insert(bid.clone());
+    for mut rec in list_persisted_flows(conn, project_slug)? {
+        normalize_persisted_builtin(&mut rec, registry);
+        if rec.source == FlowSource::Builtin {
+            overridden_builtins.insert(rec.id.clone());
+            if let Some(ref bid) = rec.builtin_id {
+                overridden_builtins.insert(bid.clone());
+            }
         }
         if rec.trigger_kind == trigger_id {
             matching.insert(rec.id);
         }
     }
 
-    for (spec, _) in embedded_registry()?.builtin_flows() {
+    for (spec, _) in registry.builtin_flows() {
         if overridden_builtins.contains(&spec.id) {
             continue;
         }

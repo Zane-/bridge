@@ -1,9 +1,10 @@
 import * as Haptics from 'expo-haptics';
-import React, { useCallback, useEffect, useRef, useState } from 'react';
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   Platform,
   ScrollView,
   type ScrollViewProps,
+  StyleSheet,
   type StyleProp,
   View,
   type ViewStyle,
@@ -22,6 +23,7 @@ import Animated, {
 import { scheduleOnRN } from 'react-native-worklets';
 
 import { BridgeLoader } from '@/components/bridge-loader';
+import { useTabBarBottomInset } from '@/components/tab-screen-frame';
 import { radius, useAppTheme } from '@/theme';
 
 const PULL_THRESHOLD = 68;
@@ -36,6 +38,11 @@ export interface BridgeRefreshScrollViewProps extends Omit<ScrollViewProps, 'ref
   onRefresh: () => void | Promise<void>;
   /** Optional style for the outer clipped wrapper (defaults to `{ flex: 1 }`). */
   containerStyle?: StyleProp<ViewStyle>;
+  /**
+   * Opt out of automatic bottom tab-bar clearance from `<TabScreenFrame>`.
+   * Leave `false` (default) so scrolled lists never get trapped behind the floating navbar.
+   */
+  disableTabBarInset?: boolean;
 }
 
 function triggerDetentHaptic() {
@@ -53,6 +60,9 @@ export function BridgeRefreshScrollView({
   refreshing,
   onRefresh,
   containerStyle,
+  disableTabBarInset = false,
+  contentContainerStyle,
+  scrollIndicatorInsets,
   style,
   children,
   bounces = true,
@@ -62,6 +72,26 @@ export function BridgeRefreshScrollView({
 }: BridgeRefreshScrollViewProps) {
   const { colors } = useAppTheme();
   const reducedMotion = Boolean(useReducedMotion());
+  const tabBarInset = useTabBarBottomInset();
+  const effectiveBottomInset = disableTabBarInset ? 0 : tabBarInset;
+
+  const mergedContentContainerStyle = useMemo<StyleProp<ViewStyle>>(() => {
+    if (effectiveBottomInset <= 0) return contentContainerStyle;
+    const flat = StyleSheet.flatten(contentContainerStyle) as ViewStyle | undefined;
+    const rawBottom = flat?.paddingBottom ?? flat?.paddingVertical ?? flat?.padding;
+    const existingBottom = typeof rawBottom === 'number' && Number.isFinite(rawBottom) ? rawBottom : 0;
+    const targetBottom = Math.max(existingBottom, effectiveBottomInset + 16);
+    return [contentContainerStyle, { paddingBottom: targetBottom }];
+  }, [contentContainerStyle, effectiveBottomInset]);
+
+  const mergedScrollIndicatorInsets = useMemo(() => {
+    if (effectiveBottomInset <= 0) return scrollIndicatorInsets;
+    const existingBottom = scrollIndicatorInsets?.bottom ?? 0;
+    return {
+      ...scrollIndicatorInsets,
+      bottom: Math.max(existingBottom, effectiveBottomInset),
+    };
+  }, [scrollIndicatorInsets, effectiveBottomInset]);
 
   const [pullActive, setPullActive] = useState(false);
 
@@ -257,7 +287,12 @@ export function BridgeRefreshScrollView({
 
   if (Platform.OS === 'web') {
     return (
-      <ScrollView style={style} {...rest}>
+      <ScrollView
+        style={style}
+        contentContainerStyle={mergedContentContainerStyle}
+        scrollIndicatorInsets={mergedScrollIndicatorInsets}
+        {...rest}
+      >
         {children}
       </ScrollView>
     );
@@ -306,6 +341,8 @@ export function BridgeRefreshScrollView({
 
       <Animated.ScrollView
         {...rest}
+        contentContainerStyle={mergedContentContainerStyle}
+        scrollIndicatorInsets={mergedScrollIndicatorInsets}
         style={[{ flex: 1 }, style, scrollShiftStyle]}
         bounces={bounces}
         alwaysBounceVertical={alwaysBounceVertical}

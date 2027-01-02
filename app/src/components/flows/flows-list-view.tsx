@@ -1,17 +1,14 @@
-import React, { useMemo, useState } from 'react';
-import { Pressable, ScrollView, Text, View } from 'react-native';
+import React, { useMemo } from 'react';
+import { Pressable, Text, View } from 'react-native';
 
 import { Badge } from '@/components/badge';
 import { BridgeLoader } from '@/components/bridge-loader';
 import { BridgeRefreshScrollView } from '@/components/bridge-refresh-scroll-view';
 import { BridgeSwitch } from '@/components/bridge-switch';
-import { BridgeTextInput } from '@/components/bridge-text-input';
 import { Icon, type IconName } from '@/components/icon';
 import {
   FLOW_CATEGORY_META,
-  FLOW_RUNTIME_META,
   FLOW_STATE_META,
-  deriveFlowRuntime,
   filterFlowsByTab,
   flattenFlowSteps,
   formatDurationMs,
@@ -24,24 +21,6 @@ import type {
   FlowListFilter,
   FlowRecord,
 } from '@/types/flows';
-
-const MAGIC_STARTERS: readonly { label: string; prompt: string }[] = [
-  {
-    label: 'Crates PR Guard',
-    prompt:
-      'Watch PRs touching crates/, run tests, review with opposite model, and gate high findings behind my approval',
-  },
-  {
-    label: 'Playwright Flake Healer',
-    prompt:
-      'When GitHub CI fails, detect flaky Playwright traces with a custom block and auto-fix regressions in a draft PR',
-  },
-  {
-    label: 'Slack Release Bot',
-    prompt:
-      'Every weekday at 9am, summarize merged PRs and post a changelog to Slack #releases',
-  },
-];
 
 function categoryIconName(cat?: string): IconName {
   switch (cat) {
@@ -67,12 +46,11 @@ export interface FlowsListViewProps {
   drafts: FlowDraft[];
   blocksById: ReadonlyMap<string, FlowBlockDefinition>;
   filter: FlowListFilter;
-  onChangeFilter: (next: FlowListFilter) => void;
+  search?: string;
   loading?: boolean;
   refreshing?: boolean;
   busyFlowId?: string | null;
   onRefresh: () => void;
-  onDraftWithAgent: (prompt: string) => void;
   onResumeDraft: (draft: FlowDraft) => void;
   onOpenBuilder: (flow: FlowRecord) => void;
   onToggleEnabled: (flow: FlowRecord, enabled: boolean) => void;
@@ -88,12 +66,11 @@ export function FlowsListView({
   drafts,
   blocksById,
   filter,
-  onChangeFilter,
+  search = '',
   loading = false,
   refreshing = false,
   busyFlowId = null,
   onRefresh,
-  onDraftWithAgent,
   onResumeDraft,
   onOpenBuilder,
   onToggleEnabled,
@@ -104,14 +81,6 @@ export function FlowsListView({
   onDebugFailedRun,
 }: FlowsListViewProps) {
   const { colors, mode } = useAppTheme();
-  const [composePrompt, setComposePrompt] = useState('');
-  const [search, setSearch] = useState('');
-
-  const counts = useMemo(() => {
-    const builtin = flows.filter((f) => f.source === 'builtin').length;
-    const user = flows.length - builtin;
-    return { all: flows.length, user, builtin };
-  }, [flows]);
 
   const visibleFlows = useMemo(
     () => filterFlowsByTab(flows, filter, search),
@@ -123,22 +92,6 @@ export function FlowsListView({
     [drafts],
   );
 
-  const filterPills: { key: FlowListFilter; label: string; count: number }[] = [
-    { key: 'all', label: 'All', count: counts.all },
-    { key: 'user', label: 'My Flows', count: counts.user },
-    { key: 'builtin', label: 'Built-ins', count: counts.builtin },
-  ];
-
-  const handleComposeSubmit = () => {
-    const trimmed = composePrompt.trim();
-    if (!trimmed) {
-      onDraftWithAgent('');
-      return;
-    }
-    setComposePrompt('');
-    onDraftWithAgent(trimmed);
-  };
-
   return (
     <BridgeRefreshScrollView
       refreshing={refreshing}
@@ -149,112 +102,6 @@ export function FlowsListView({
         paddingBottom: spacing.xxl,
       }}
     >
-      {/* Magic Compose AI Bar */}
-      <View
-        style={{
-          backgroundColor: colors.surface,
-          borderRadius: radius.lg,
-          borderCurve: 'continuous',
-          borderWidth: 1,
-          borderColor: colors.accentBorder,
-          padding: spacing.md,
-          gap: spacing.sm,
-        }}
-      >
-        <View
-          style={{
-            flexDirection: 'row',
-            alignItems: 'center',
-            justifyContent: 'space-between',
-            flexWrap: 'wrap',
-            gap: spacing.xs,
-          }}
-        >
-          <View style={{ flexDirection: 'row', alignItems: 'center', gap: 6 }}>
-            <Icon name="sparkles" size={15} color={colors.accent} />
-            <Text style={[typography.subhead, { color: colors.accent, fontWeight: '700' }]}>
-              Magic Compose
-            </Text>
-          </View>
-          <Badge label="Conversational Draft" tone="accent" />
-        </View>
-
-        <View style={{ flexDirection: 'row', alignItems: 'center', gap: spacing.xs }}>
-          <View style={{ flex: 1, minWidth: 0 }}>
-            <BridgeTextInput
-              value={composePrompt}
-              onChangeText={setComposePrompt}
-              onSubmitEditing={handleComposeSubmit}
-              placeholder="Describe a workflow to draft with an agent..."
-              placeholderTextColor={colors.textMuted}
-              returnKeyType="send"
-              style={[
-                typography.subhead,
-                {
-                  minHeight: 38,
-                  paddingHorizontal: spacing.sm + 2,
-                  borderRadius: radius.sm,
-                  borderWidth: 1,
-                  borderColor: colors.border,
-                  backgroundColor: colors.canvas,
-                  color: colors.text,
-                },
-              ]}
-            />
-          </View>
-          <Pressable
-            accessibilityRole="button"
-            accessibilityLabel="Draft workflow with agent"
-            onPress={handleComposeSubmit}
-            style={({ pressed }) => ({
-              flexDirection: 'row',
-              alignItems: 'center',
-              gap: 5,
-              minHeight: 38,
-              paddingHorizontal: spacing.md,
-              borderRadius: radius.sm,
-              backgroundColor: colors.accent,
-              opacity: pressed ? 0.82 : 1,
-            })}
-          >
-            <Icon name="sparkles" size={13} color={colors.onAccent} />
-            <Text style={[typography.caption, { color: colors.onAccent, fontWeight: '700' }]}>
-              Draft
-            </Text>
-          </Pressable>
-        </View>
-
-        <ScrollView
-          horizontal
-          showsHorizontalScrollIndicator={false}
-          contentContainerStyle={{ gap: 6 }}
-        >
-          {MAGIC_STARTERS.map((starter) => (
-            <Pressable
-              key={starter.label}
-              accessibilityRole="button"
-              onPress={() => onDraftWithAgent(starter.prompt)}
-              style={({ pressed }) => ({
-                flexDirection: 'row',
-                alignItems: 'center',
-                gap: 4,
-                paddingHorizontal: spacing.sm + 2,
-                paddingVertical: 5,
-                borderRadius: radius.full,
-                borderWidth: 1,
-                borderColor: colors.border,
-                backgroundColor: pressed ? colors.accentSoft : colors.surfaceRaised,
-              })}
-            >
-              <Icon name="plus" size={11} color={colors.textSecondary} />
-              <Text style={[typography.caption, { color: colors.textSecondary, fontWeight: '600' }]}>
-                {starter.label}
-              </Text>
-            </Pressable>
-          ))}
-        </ScrollView>
-      </View>
-
       {/* Active Drafts Banner */}
       {activeDrafts.length > 0 ? (
         <View style={{ gap: spacing.xs }}>
@@ -310,81 +157,6 @@ export function FlowsListView({
         </View>
       ) : null}
 
-      {/* Top Filter Pill Bar: All | My Flows | Built-ins + Search */}
-      <View style={{ gap: spacing.sm }}>
-        <View style={{ flexDirection: 'row', alignItems: 'center', gap: 6, flexWrap: 'wrap' }}>
-          {filterPills.map((pill) => {
-            const active = filter === pill.key;
-            return (
-              <Pressable
-                key={pill.key}
-                accessibilityRole="button"
-                accessibilityState={{ selected: active }}
-                onPress={() => onChangeFilter(pill.key)}
-                style={({ pressed }) => ({
-                  flexDirection: 'row',
-                  alignItems: 'center',
-                  gap: 5,
-                  minHeight: 32,
-                  paddingHorizontal: spacing.md,
-                  borderRadius: radius.full,
-                  borderWidth: 1,
-                  borderColor: active ? colors.accentBorder : colors.border,
-                  backgroundColor: active
-                    ? colors.accentSoft
-                    : pressed
-                      ? colors.surfaceRaised
-                      : colors.surface,
-                })}
-              >
-                <Text
-                  style={[
-                    typography.caption,
-                    {
-                      color: active ? colors.accent : colors.textSecondary,
-                      fontWeight: active ? '700' : '600',
-                    },
-                  ]}
-                >
-                  {pill.label}
-                </Text>
-                <Text
-                  style={[
-                    typography.caption,
-                    typography.tabular,
-                    {
-                      color: active ? colors.accent : colors.textMuted,
-                      fontSize: 11,
-                    },
-                  ]}
-                >
-                  {pill.count}
-                </Text>
-              </Pressable>
-            );
-          })}
-        </View>
-
-        <BridgeTextInput
-          value={search}
-          onChangeText={setSearch}
-          placeholder="Search flows, built-ins, triggers, or toolchains..."
-          placeholderTextColor={colors.textMuted}
-          style={[
-            typography.subhead,
-            {
-              minHeight: 36,
-              paddingHorizontal: spacing.sm + 2,
-              borderRadius: radius.sm,
-              borderWidth: 1,
-              borderColor: colors.border,
-              backgroundColor: colors.surface,
-              color: colors.text,
-            },
-          ]}
-        />
-      </View>
-
       {/* Flow Cards */}
       {loading && flows.length === 0 ? (
         <View style={{ paddingVertical: spacing.xl, alignItems: 'center', gap: spacing.sm }}>
@@ -414,18 +186,16 @@ export function FlowsListView({
             ]}
           >
             {filter === 'user'
-              ? 'Draft one with Magic Compose above, or clone any Built-in Flow to customize it.'
-              : 'Try switching filter pills or clearing your search query.'}
+              ? 'Tap + New Flow above to create one, or clone any Built-in Flow to customize it.'
+              : 'Try changing your filter or clearing your search query.'}
           </Text>
         </View>
       ) : (
         <View style={{ gap: spacing.md }}>
           {visibleFlows.map((flow) => {
-            const isBuiltin = flow.source === 'builtin';
+            const isBuiltin = flow.source === 'builtin' || flow.source === 'legacy_autopilot';
             const isLegacy = flow.source === 'legacy_autopilot';
             const busy = busyFlowId === flow.id;
-            const runtime = deriveFlowRuntime(flow.spec, blocksById);
-            const rtMeta = FLOW_RUNTIME_META[runtime];
             const flatSteps = flattenFlowSteps(flow.spec.steps);
             const trigBlock = blocksById.get(flow.spec.trigger.use);
             const trigCat = trigBlock?.category ?? 'core';
@@ -491,11 +261,6 @@ export function FlowsListView({
                       >
                         {flow.name}
                       </Text>
-                      <Badge
-                        label={rtMeta.label}
-                        tone={rtMeta.tone}
-                        icon={runtime === 'deterministic' ? 'now' : 'sparkles'}
-                      />
                       {isBuiltin ? <Badge label="Built-in" tone="neutral" /> : null}
                       {isLegacy ? <Badge label="Autopilot" tone="muted" /> : null}
                       {flow.toolchain ? <Badge label={flow.toolchain} tone="muted" /> : null}

@@ -17,7 +17,7 @@ use serde_json::{Value, json};
 
 use crate::auth::{require_admin, require_write};
 use crate::error::{ApiError, ApiResult};
-use crate::goal_checkins::trigger_goal_checkin_now;
+use crate::goal_checkins::{trigger_goal_checkin_now, trigger_goal_checkin_on_activate};
 use crate::routes::extract_caller;
 use crate::state::AppState;
 
@@ -169,10 +169,25 @@ async fn update_goal(
 ) -> ApiResult<Json<Goal>> {
     let caller = extract_caller(caller_ext)?;
     require_write(&caller)?;
+    let prev_status = state
+        .store
+        .get_goal(id.trim())
+        .await?
+        .map(|existing| existing.status);
     let goal = state
         .store
         .update_goal(id.trim(), patch, &caller.agent_id, caller.role.is_admin())
         .await?;
+    if caller.role.is_admin()
+        && prev_status == Some(GoalStatus::Draft)
+        && goal.status == GoalStatus::Active
+    {
+        let kickoff_state = state.clone();
+        let kickoff_goal = goal.clone();
+        tokio::spawn(async move {
+            trigger_goal_checkin_on_activate(&kickoff_state, &kickoff_goal).await;
+        });
+    }
     Ok(Json(goal))
 }
 

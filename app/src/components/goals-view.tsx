@@ -10,6 +10,7 @@ import {
   View,
 } from 'react-native';
 
+import { ActiveRunPill } from '@/components/active-run-pill';
 import { Badge } from '@/components/badge';
 import type { BridgeFilterSection } from '@/components/bridge-filter-dropdown';
 import { BridgeLoader } from '@/components/bridge-loader';
@@ -28,6 +29,7 @@ import {
 } from '@/lib/agent-prompt-creators';
 import { ApiError } from '@/lib/api';
 import {
+  formatGoalActiveWorkSummary,
   formatGoalHeadlineValue,
   formatGoalProgressNote,
   formatGoalTargetText,
@@ -36,6 +38,8 @@ import {
   goalEvidenceSourceLabel,
   goalStatusLabel,
   goalStatusTone,
+  resolveGoalActiveWork,
+  resolveGoalRunTargetLabel,
   shortSha,
 } from '@/lib/goals';
 import { formatRelativeTime } from '@/lib/format';
@@ -49,6 +53,7 @@ import type {
   GoalLinkKind,
   GoalStatus,
   UpdateGoalAutonomyInput,
+  UpdateGoalInput,
 } from '@/types/bridge';
 
 type EvidenceFilter = 'all' | GoalEvidenceSource;
@@ -68,6 +73,8 @@ export function GoalsView({
   const router = useRouter();
   const {
     api,
+    agents,
+    activeRuns,
     caller,
     items,
     milestones,
@@ -76,9 +83,17 @@ export function GoalsView({
     projectDispatchSettings,
     goalsRevision,
     deleteThread,
+    openRunInspector,
     showToast,
   } = useBridgeStore();
   const isAdmin = caller?.role === 'admin';
+  const agentLabelById = useMemo(() => {
+    const map = new Map<string, string>();
+    for (const a of agents) {
+      map.set(a.agent_id.toLowerCase(), a.display_name || a.agent_id);
+    }
+    return map;
+  }, [agents]);
   const projectName = useMemo(
     () => projects.find((p) => p.slug === projectSlug)?.name ?? projectSlug,
     [projectSlug, projects],
@@ -100,6 +115,7 @@ export function GoalsView({
   const [detailLoading, setDetailLoading] = useState(false);
   const [evidenceFilter, setEvidenceFilter] = useState<EvidenceFilter>('all');
   const [mutating, setMutating] = useState(false);
+  const [runningCheckin, setRunningCheckin] = useState(false);
   const [confirmDelete, setConfirmDelete] = useState(false);
   const [confirmPauseId, setConfirmPauseId] = useState<string | null>(null);
   // Screen offset of the settings dropdown; null while it is closed.
@@ -576,7 +592,12 @@ export function GoalsView({
         selectedGoalRef.current = updated;
       }
       setConfirmPauseId(null);
-      showToast(`Goal marked ${goalStatusLabel(nextStatus)}`, 'success');
+      showToast(
+        goal.status === 'draft' && nextStatus === 'active'
+          ? 'Goal activated — starting first check-in'
+          : `Goal marked ${goalStatusLabel(nextStatus)}`,
+        'success',
+      );
     } catch (err) {
       if (activeProjectRef.current === reqProject && activeGoalIdRef.current === reqGoalId) {
         showToast(err instanceof Error ? err.message : 'Status update failed', 'danger');
@@ -594,6 +615,58 @@ export function GoalsView({
       });
     } else {
       setSettingsTop(fallbackTop);
+    }
+  };
+
+  const handleSaveGoalSettings = async (goal: Goal, patch: UpdateGoalInput) => {
+    const reqProject = activeProjectRef.current;
+    const reqGoalId = goal.id;
+    setMutating(true);
+    try {
+      const updated = await api.updateGoal(reqGoalId, patch);
+      if (activeProjectRef.current !== reqProject) return;
+      setGoals((prev) => prev.map((g) => (g.id === updated.id ? updated : g)));
+      if (activeGoalIdRef.current === reqGoalId) {
+        setSelectedGoal(updated);
+        selectedGoalRef.current = updated;
+      }
+      setSettingsTop(null);
+      showToast('Goal settings saved', 'success');
+    } catch (err) {
+      if (activeProjectRef.current === reqProject && activeGoalIdRef.current === reqGoalId) {
+        showToast(err instanceof Error ? err.message : 'Settings update failed', 'danger');
+      }
+    } finally {
+      setMutating(false);
+    }
+  };
+
+  const handleRunCheckin = async (goal: Goal) => {
+    if (!isAdmin || runningCheckin || mutating) return;
+    const reqProject = activeProjectRef.current;
+    const reqGoalId = goal.id;
+    setRunningCheckin(true);
+    try {
+      const res = await api.runGoalCheckin(reqGoalId);
+      if (activeProjectRef.current !== reqProject) return;
+      setGoals((prev) => prev.map((g) => (g.id === res.goal.id ? res.goal : g)));
+      if (activeGoalIdRef.current === reqGoalId) {
+        setSelectedGoal(res.goal);
+        selectedGoalRef.current = res.goal;
+        void fetchDetail(reqGoalId, { isRefresh: true });
+      }
+      showToast(
+        res.checkin.status === 'awaiting_measurement'
+          ? `Started check-in round #${res.checkin.round_number}`
+          : `Check-in round #${res.checkin.round_number} posted`,
+        'success',
+      );
+    } catch (err) {
+      if (activeProjectRef.current === reqProject && activeGoalIdRef.current === reqGoalId) {
+        showToast(err instanceof Error ? err.message : 'Failed to run check-in', 'danger');
+      }
+    } finally {
+      setRunningCheckin(false);
     }
   };
 
@@ -869,14 +942,28 @@ export function GoalsView({
           </View>
         ) : (
           <>
-            {settingsTop !== null && goal.autonomy ? (
+            {(() => {
+              const canEditBudgetAndCadence = isAdmin || (canWrite && goal.status === 'draft');
+              const canEditAutonomy = Boolean(isAdmin && goal.autonomy);
+              const canOpenSettings = canEditBudgetAndCadence || canEditAutonomy;
+              const detailWork = resolveGoalActiveWork(goal, projectItems, activeRuns);
+              const detailWorkSummary = formatGoalActiveWorkSummary(detailWork);
+              return (
+                <>
+            {settingsTop !== null && canOpenSettings ? (
               <GoalSettingsModal
                 topOffset={settingsTop}
+                dailyTurnBudget={goal.daily_turn_budget}
+                checkinCadence={goal.checkin_cadence}
+                stopAfterFlatCheckins={goal.stop_after_flat_checkins}
+                canEditBudgetAndCadence={canEditBudgetAndCadence}
                 autonomy={goal.autonomy}
+                canEditAutonomy={canEditAutonomy}
                 projectAgentEdits={projectAgentEdits}
                 projectAutoMerge={projectSettings?.auto_merge === true}
                 saving={mutating}
-                onChange={(patch) => void handleAutonomyChange(goal, patch)}
+                onSaveGoalSettings={(patch) => void handleSaveGoalSettings(goal, patch)}
+                onChangeAutonomy={(patch) => void handleAutonomyChange(goal, patch)}
                 onClose={() => setSettingsTop(null)}
               />
             ) : null}
@@ -896,7 +983,7 @@ export function GoalsView({
                 {goal.verify_suite ? (
                   <Badge label={`suite: ${goal.verify_suite}`} tone="accent" mono />
                 ) : null}
-                {isAdmin && goal.autonomy ? (
+                {canOpenSettings ? (
                   <View ref={gearRef} collapsable={false} style={{ marginLeft: 'auto' }}>
                     <Pressable
                       accessibilityRole="button"
@@ -933,6 +1020,53 @@ export function GoalsView({
                   </Text>
                 ) : null}
               </View>
+
+              {detailWork.liveRuns.length > 0 || detailWorkSummary ? (
+                <View
+                  style={{
+                    padding: spacing.sm + 2,
+                    borderRadius: radius.md,
+                    backgroundColor:
+                      detailWork.liveRuns.length > 0 ? colors.accentSoft : colors.surfaceMuted,
+                    borderWidth: 1,
+                    borderColor:
+                      detailWork.liveRuns.length > 0 ? colors.accentBorder : colors.borderSubtle,
+                    gap: spacing.xs,
+                  }}
+                >
+                  {detailWork.liveRuns.length > 0 ? (
+                    <View style={{ flexDirection: 'row', flexWrap: 'wrap', gap: 6, alignItems: 'center' }}>
+                      {detailWork.liveRuns.slice(0, 4).map((run) => (
+                        <ActiveRunPill
+                          key={run.id}
+                          run={run}
+                          agentLabel={agentLabelById.get(run.agent_id.toLowerCase())}
+                          onPress={(runId) => openRunInspector(runId)}
+                        />
+                      ))}
+                      {detailWork.liveRuns.length > 4 ? (
+                        <Badge
+                          label={`+${detailWork.liveRuns.length - 4} more`}
+                          tone="accent"
+                        />
+                      ) : null}
+                    </View>
+                  ) : null}
+                  {detailWork.liveRuns.length > 0 ? (
+                    <Text
+                      numberOfLines={1}
+                      style={[typography.caption, { color: colors.textSecondary }]}
+                    >
+                      {`Working on ${resolveGoalRunTargetLabel(detailWork.liveRuns[0], goal, projectItems)}`}
+                    </Text>
+                  ) : null}
+                  {detailWorkSummary ? (
+                    <Text style={[typography.caption, { color: colors.textMuted, fontWeight: '600' }]}>
+                      {detailWorkSummary}
+                    </Text>
+                  ) : null}
+                </View>
+              ) : null}
 
               <View style={{ gap: 6 }}>
                 <View
@@ -1065,6 +1199,36 @@ export function GoalsView({
                     <Icon name="chat" size={14} color={colors.text} />
                     <Text style={[typography.caption, { color: colors.text, fontWeight: '700' }]}>
                       Goal Thread
+                    </Text>
+                  </Pressable>
+                ) : null}
+                {isAdmin && goal.status === 'active' ? (
+                  <Pressable
+                    accessibilityRole="button"
+                    accessibilityLabel={`Run check-in for ${goal.title}`}
+                    disabled={runningCheckin || mutating}
+                    onPress={() => void handleRunCheckin(goal)}
+                    style={({ pressed }) => ({
+                      flexDirection: 'row',
+                      alignItems: 'center',
+                      gap: 5,
+                      minHeight: 36,
+                      paddingHorizontal: spacing.md,
+                      justifyContent: 'center',
+                      borderRadius: radius.md,
+                      backgroundColor: colors.accentSoft,
+                      borderWidth: 1,
+                      borderColor: colors.accentBorder,
+                      opacity: runningCheckin || mutating ? 0.5 : pressed ? 0.78 : 1,
+                    })}
+                  >
+                    {runningCheckin ? (
+                      <BridgeLoader size={12} tone="accent" accessibilityLabel="Running check-in" />
+                    ) : (
+                      <Icon name="sparkles" size={13} color={colors.accent} />
+                    )}
+                    <Text style={[typography.caption, { color: colors.accent, fontWeight: '700' }]}>
+                      {runningCheckin ? 'Running…' : 'Run Check-in'}
                     </Text>
                   </Pressable>
                 ) : null}
@@ -1394,9 +1558,39 @@ export function GoalsView({
               {/* Secondary Column */}
               <View style={{ flex: isDesktop ? 1 : undefined, gap: spacing.md, minWidth: 0 }}>
                 <View style={subCardStyle}>
-                  <Text style={[typography.caption, { color: colors.textMuted, fontWeight: '700' }]}>
-                    BUDGET &amp; STOP CONDITIONS
-                  </Text>
+                  <View
+                    style={{
+                      flexDirection: 'row',
+                      justifyContent: 'space-between',
+                      alignItems: 'center',
+                      flexWrap: 'wrap',
+                      gap: spacing.xs,
+                    }}
+                  >
+                    <Text style={[typography.caption, { color: colors.textMuted, fontWeight: '700' }]}>
+                      BUDGET &amp; STOP CONDITIONS
+                    </Text>
+                    {canEditBudgetAndCadence ? (
+                      <Pressable
+                        accessibilityRole="button"
+                        accessibilityLabel="Edit goal budget and settings"
+                        onPress={handleOpenSettings}
+                        style={({ pressed }) => ({
+                          paddingHorizontal: spacing.sm,
+                          paddingVertical: 3,
+                          borderRadius: radius.full,
+                          borderWidth: 1,
+                          borderColor: colors.border,
+                          backgroundColor: colors.surface,
+                          opacity: pressed ? 0.75 : 1,
+                        })}
+                      >
+                        <Text style={[typography.caption, { color: colors.accent, fontWeight: '600' }]}>
+                          Edit
+                        </Text>
+                      </Pressable>
+                    ) : null}
+                  </View>
                   <Text style={[typography.subhead, typography.tabular, { color: colors.text, fontWeight: '700' }]}>
                     {`${goal.daily_turn_budget} turns / day (UTC) · daily turn budget`}
                   </Text>
@@ -1603,6 +1797,9 @@ export function GoalsView({
                 ) : null}
               </View>
             </View>
+                </>
+              );
+            })()}
           </>
         )}
 
@@ -2089,98 +2286,214 @@ export function GoalsView({
               </View>
             );
           })}
-          {filteredGoals.map((goal) => (
-            <Pressable
-              key={goal.id}
-              accessibilityRole="button"
-              accessibilityLabel={`Open goal ${goal.title}`}
-              onPress={() => setSelectedGoalId(goal.id)}
-              style={({ pressed }) => ({
-                ...cardStyle,
-                width: undefined,
-                flexGrow: 1,
-                flexBasis: isDesktop ? '47%' : '100%',
-                minWidth: isDesktop ? 280 : undefined,
-                gap: spacing.sm,
-                opacity: pressed ? 0.82 : 1,
-              })}
-            >
+          {filteredGoals.map((goal) => {
+            const work = resolveGoalActiveWork(goal, projectItems, activeRuns);
+            const activeSummary = formatGoalActiveWorkSummary(work);
+            const topActiveItem = work.activeItems[0] ?? work.readyItems[0] ?? work.blockedItems[0];
+            const hasLiveRuns = work.liveRuns.length > 0;
+            const showActivityStrip =
+              hasLiveRuns || activeSummary !== null || goal.status === 'active';
+
+            return (
               <View
+                key={goal.id}
                 style={{
-                  flexDirection: 'row',
-                  alignItems: 'center',
-                  justifyContent: 'space-between',
-                  flexWrap: 'wrap',
-                  gap: spacing.xs,
+                  ...cardStyle,
+                  width: undefined,
+                  flexGrow: 1,
+                  flexBasis: isDesktop ? '47%' : '100%',
+                  minWidth: isDesktop ? 280 : undefined,
+                  borderColor: hasLiveRuns ? colors.accentBorder : colors.border,
+                  gap: spacing.sm,
                 }}
               >
-                <Badge label={goalStatusLabel(goal.status)} tone={goalStatusTone(goal.status)} />
-                <Text style={[typography.caption, typography.mono, { color: colors.textMuted }]}>
-                  {`${goal.daily_turn_budget} turns/day`}
-                </Text>
-              </View>
-
-              <Text style={[typography.headline, { color: colors.text }]}>{goal.title}</Text>
-
-              <View
-                style={{
-                  flexDirection: 'row',
-                  alignItems: 'baseline',
-                  justifyContent: 'space-between',
-                  flexWrap: 'wrap',
-                  gap: spacing.xs,
-                }}
-              >
-                <Text style={[typography.headline, typography.tabular, { color: colors.text }]}>
-                  {formatGoalHeadlineValue(goal)}
-                </Text>
-                <Text style={[typography.caption, typography.tabular, { color: colors.textMuted }]}>
-                  {formatGoalTargetText(goal)}
-                </Text>
-              </View>
-
-              <View
-                style={{
-                  height: 7,
-                  borderRadius: radius.full,
-                  backgroundColor: colors.neutralSoft,
-                  overflow: 'hidden',
-                  width: '100%',
-                }}
-              >
-                <View
-                  style={{
-                    height: '100%',
-                    width: `${goal.progress_pct ?? 0}%`,
-                    borderRadius: radius.full,
-                    backgroundColor: goal.status === 'paused' ? colors.warning : colors.accent,
-                  }}
-                />
-              </View>
-
-              <View
-                style={{
-                  flexDirection: 'row',
-                  alignItems: 'center',
-                  justifyContent: 'space-between',
-                  flexWrap: 'wrap',
-                  gap: spacing.xs,
-                }}
-              >
-                <Text
-                  style={[typography.caption, { color: colors.textMuted, flexShrink: 1, minWidth: 0 }]}
+                <Pressable
+                  accessibilityRole="button"
+                  accessibilityLabel={`Open goal ${goal.title}`}
+                  onPress={() => setSelectedGoalId(goal.id)}
+                  style={({ pressed }) => ({
+                    gap: spacing.sm,
+                    opacity: pressed ? 0.82 : 1,
+                  })}
                 >
-                  {formatGoalProgressNote(goal)}
-                </Text>
-                <View style={{ flexDirection: 'row', alignItems: 'center', gap: 3 }}>
-                  <Text style={[typography.caption, { color: colors.accent, fontWeight: '700' }]}>
-                    Open
+                  <View
+                    style={{
+                      flexDirection: 'row',
+                      alignItems: 'center',
+                      justifyContent: 'space-between',
+                      flexWrap: 'wrap',
+                      gap: spacing.xs,
+                    }}
+                  >
+                    <Badge label={goalStatusLabel(goal.status)} tone={goalStatusTone(goal.status)} />
+                    <Text style={[typography.caption, typography.mono, { color: colors.textMuted }]}>
+                      {`${goal.daily_turn_budget} turns/day`}
+                    </Text>
+                  </View>
+
+                  <Text style={[typography.headline, { color: colors.text }]}>{goal.title}</Text>
+
+                  <View
+                    style={{
+                      flexDirection: 'row',
+                      alignItems: 'baseline',
+                      justifyContent: 'space-between',
+                      flexWrap: 'wrap',
+                      gap: spacing.xs,
+                    }}
+                  >
+                    <Text style={[typography.headline, typography.tabular, { color: colors.text }]}>
+                      {formatGoalHeadlineValue(goal)}
+                    </Text>
+                    <Text style={[typography.caption, typography.tabular, { color: colors.textMuted }]}>
+                      {formatGoalTargetText(goal)}
+                    </Text>
+                  </View>
+
+                  <View
+                    style={{
+                      height: 7,
+                      borderRadius: radius.full,
+                      backgroundColor: colors.neutralSoft,
+                      overflow: 'hidden',
+                      width: '100%',
+                    }}
+                  >
+                    <View
+                      style={{
+                        height: '100%',
+                        width: `${goal.progress_pct ?? 0}%`,
+                        borderRadius: radius.full,
+                        backgroundColor: goal.status === 'paused' ? colors.warning : colors.accent,
+                      }}
+                    />
+                  </View>
+                </Pressable>
+
+                {showActivityStrip ? (
+                  <View
+                    style={{
+                      paddingHorizontal: spacing.sm + 2,
+                      paddingVertical: spacing.xs + 3,
+                      borderRadius: radius.sm,
+                      backgroundColor: hasLiveRuns ? colors.accentSoft : colors.surfaceMuted,
+                      borderWidth: 1,
+                      borderColor: hasLiveRuns ? colors.accentBorder : colors.borderSubtle,
+                      gap: 5,
+                    }}
+                  >
+                    {hasLiveRuns ? (
+                      <>
+                        <View
+                          style={{
+                            flexDirection: 'row',
+                            flexWrap: 'wrap',
+                            alignItems: 'center',
+                            gap: 6,
+                          }}
+                        >
+                          {work.liveRuns.slice(0, 3).map((run) => (
+                            <ActiveRunPill
+                              key={run.id}
+                              run={run}
+                              agentLabel={agentLabelById.get(run.agent_id.toLowerCase())}
+                              onPress={(runId) => openRunInspector(runId)}
+                            />
+                          ))}
+                          {work.liveRuns.length > 3 ? (
+                            <Badge label={`+${work.liveRuns.length - 3}`} tone="accent" />
+                          ) : null}
+                        </View>
+                        <Text
+                          numberOfLines={1}
+                          style={[typography.caption, { color: colors.textSecondary }]}
+                        >
+                          {`Working on ${resolveGoalRunTargetLabel(work.liveRuns[0], goal, projectItems)}`}
+                        </Text>
+                      </>
+                    ) : null}
+
+                    {activeSummary ? (
+                      <Pressable
+                        accessibilityRole="button"
+                        onPress={() => setSelectedGoalId(goal.id)}
+                        style={({ pressed }) => ({
+                          gap: 2,
+                          opacity: pressed ? 0.78 : 1,
+                        })}
+                      >
+                        <Text
+                          style={[
+                            typography.caption,
+                            { color: colors.text, fontWeight: '600' },
+                          ]}
+                        >
+                          {activeSummary}
+                        </Text>
+                        {topActiveItem ? (
+                          <Text
+                            numberOfLines={1}
+                            style={[typography.caption, { color: colors.textMuted }]}
+                          >
+                            {topActiveItem.pr_number
+                              ? `PR #${topActiveItem.pr_number} · ${topActiveItem.title}`
+                              : topActiveItem.title}
+                          </Text>
+                        ) : null}
+                      </Pressable>
+                    ) : !hasLiveRuns ? (
+                      <Pressable
+                        accessibilityRole="button"
+                        onPress={() => setSelectedGoalId(goal.id)}
+                        style={({ pressed }) => ({
+                          flexDirection: 'row',
+                          alignItems: 'center',
+                          gap: 6,
+                          opacity: pressed ? 0.78 : 1,
+                        })}
+                      >
+                        <Icon name="clock" size={12} color={colors.textMuted} />
+                        <Text
+                          numberOfLines={1}
+                          style={[typography.caption, { color: colors.textMuted, flex: 1 }]}
+                        >
+                          {`No active work yet · check-in ${goalCadenceLabel(goal.checkin_cadence).toLowerCase()}`}
+                        </Text>
+                      </Pressable>
+                    ) : null}
+                  </View>
+                ) : null}
+
+                <Pressable
+                  accessibilityRole="button"
+                  onPress={() => setSelectedGoalId(goal.id)}
+                  style={({ pressed }) => ({
+                    flexDirection: 'row',
+                    alignItems: 'center',
+                    justifyContent: 'space-between',
+                    flexWrap: 'wrap',
+                    gap: spacing.xs,
+                    opacity: pressed ? 0.78 : 1,
+                  })}
+                >
+                  <Text
+                    style={[
+                      typography.caption,
+                      { color: colors.textMuted, flexShrink: 1, minWidth: 0 },
+                    ]}
+                  >
+                    {formatGoalProgressNote(goal)}
                   </Text>
-                  <Icon name="chevron-right" size={12} color={colors.accent} />
-                </View>
+                  <View style={{ flexDirection: 'row', alignItems: 'center', gap: 3 }}>
+                    <Text style={[typography.caption, { color: colors.accent, fontWeight: '700' }]}>
+                      Open
+                    </Text>
+                    <Icon name="chevron-right" size={12} color={colors.accent} />
+                  </View>
+                </Pressable>
               </View>
-            </Pressable>
-          ))}
+            );
+          })}
         </View>
       )}
 

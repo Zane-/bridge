@@ -50,7 +50,50 @@ test('creates a qualitative checklist goal with Every 6h cadence and opens its G
   expect(created?.checkin_cadence).toBe('every_6h');
   expect(created?.thread_id).toBeTruthy();
 
-  // Open the goal's dedicated conversation thread straight from the detail view.
+  // Open Goal Settings to edit daily turn budget and confirm it is titled Goal Settings.
+  await page.getByRole('button', { name: 'Goal settings' }).click();
+  await expect(page.getByText('Goal Settings').first()).toBeVisible();
+  await expect(page.getByText('Goal Autonomy')).toHaveCount(0);
+  await page.getByRole('textbox', { name: 'Daily turn budget' }).fill('45');
+  await page.getByRole('button', { name: 'Save goal settings' }).click();
+  await expect(page.getByText('45 turns / day (UTC) · daily turn budget').first()).toBeVisible();
+
+  // Activate the goal and confirm Round 1 check-in kicks off automatically.
+  await page.getByRole('button', { name: 'Activate Goal' }).click();
+  await expect(page.getByRole('button', { name: /Run check-in for Polish editor responsiveness/ })).toBeVisible();
+  await expect
+    .poll(async () => {
+      const res = await page.request.get(`${hub.url}/api/goals/${created!.id}/checkins`);
+      if (!res.ok()) return 0;
+      const rows = (await res.json()) as { round_number: number }[];
+      return rows.length;
+    })
+    .toBe(1);
+
+  // Create and link an in-progress work item, then return to Goals list and verify the card shows active work.
+  const itemRes = await page.request.post(`${hub.url}/api/items`, {
+    data: {
+      project_slug: 'smoke',
+      title: 'Optimize brush frame pacing',
+      kind: 'task',
+      status: 'in_progress',
+      priority: 'P1',
+    },
+  });
+  expect(itemRes.ok()).toBe(true);
+  const linkedItem = (await itemRes.json()) as { id: string };
+  const linkRes = await page.request.post(`${hub.url}/api/goals/${created!.id}/links`, {
+    data: { target_kind: 'item', target_id: linkedItem.id },
+  });
+  expect(linkRes.ok()).toBe(true);
+
+  await page.getByRole('button', { name: 'All Goals' }).click();
+  await expect(page.getByText('45 turns/day').first()).toBeVisible();
+  await expect(page.getByText('1 in progress').first()).toBeVisible();
+  await expect(page.getByText('Optimize brush frame pacing').first()).toBeVisible();
+
+  // Re-open the goal detail and open its dedicated conversation thread.
+  await page.getByRole('button', { name: 'Open goal Polish editor responsiveness' }).click();
   await page
     .getByRole('button', { name: 'Open discussion thread for Polish editor responsiveness' })
     .click();

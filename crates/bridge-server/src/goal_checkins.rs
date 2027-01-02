@@ -159,6 +159,28 @@ pub(crate) async fn trigger_goal_checkin_now(
     ))
 }
 
+/// Kicks off an immediate Round 1 check-in when an admin activates a `draft` goal for the first
+/// time, so agents wake up right away instead of waiting a full cadence interval.
+pub(crate) async fn trigger_goal_checkin_on_activate(state: &AppState, goal: &Goal) {
+    if goal.status != GoalStatus::Active || is_dispatch_paused(state).await {
+        return;
+    }
+    let has_any_checkin = state
+        .store
+        .list_goal_checkins(&goal.id, 1)
+        .await
+        .map_or(true, |rows| !rows.is_empty());
+    if has_any_checkin {
+        return;
+    }
+    let trigger_ref = format!("activate:{}", goal.id);
+    if let Err(err) =
+        start_goal_checkin(state, goal, GoalCheckinTrigger::Manual, &trigger_ref, false).await
+    {
+        warn!(goal = %goal.id, error = %err, "activation goal check-in failed");
+    }
+}
+
 async fn run_due_goal_checkins(state: &AppState) {
     if is_dispatch_paused(state).await {
         return;
@@ -182,18 +204,17 @@ async fn run_due_goal_checkins(state: &AppState) {
             ),
             GoalCheckinCadence::Manual | GoalCheckinCadence::OnMerge => continue,
         };
-        let last_ref = state
-            .store
-            .list_goal_checkins(&goal.id, 1)
-            .await
-            .ok()
-            .and_then(|rows| rows.into_iter().next())
-            .map_or_else(|| goal.created_at.clone(), |c| c.created_at);
-        let Ok(last_ts) = parse_timestamp(&last_ref) else {
-            continue;
+        let last_checkin = match state.store.list_goal_checkins(&goal.id, 1).await {
+            Ok(rows) => rows.into_iter().next(),
+            Err(_) => continue,
         };
-        if (now - last_ts).as_secs() < interval_secs {
-            continue;
+        if let Some(last) = last_checkin {
+            let Ok(last_ts) = parse_timestamp(&last.created_at) else {
+                continue;
+            };
+            if (now - last_ts).as_secs() < interval_secs {
+                continue;
+            }
         }
         if let Err(err) = start_goal_checkin(
             state,
@@ -1815,7 +1836,7 @@ pub(crate) fn render_checkin_message(
         let pings: Vec<String> = mentions.iter().map(|m| format!("@{m}")).collect();
         let _ = write!(
             body,
-            "\n\n**Structured check-in (read-only wakeup):** {} — file one concise report covering (1) evidence delta, (2) blockers, (3) ideas/hypotheses, and (4) next tasks to propose. No free-form back-and-forth.",
+            "\n\n**Structured check-in (read-only wakeup):** {} — file one concise report covering (1) evidence delta, (2) blockers, (3) ideas/hypotheses, and (4) concrete next tasks (create `ready` work items with `bridge_item_create` and link them with `bridge_goal_link` if actionable work is missing). No free-form back-and-forth.",
             pings.join(", ")
         );
     }
@@ -2926,5 +2947,50 @@ mod tests {
                 .status,
             GoalStatus::Met
         );
+    }
+
+    #[tokio::test]
+    async fn scheduled_daily_goal_with_zero_checkins_runs_immediately_then_waits_cadence() {
+        let repo = make_temp_repo("daily-kickoff", "BRIDGE_METRIC: 100 ms\n");
+        let (state, _tx, _worker) = spawn_in_process_state(&repo.0, false).await;
+        let goal = state
+            .store
+            .create_goal(bridge_core::CreateGoal {
+                project_slug: "bridge".into(),
+                title: "Daily kickoff check".into(),
+                statement: "Verify daily goals run Round 1 without waiting 24h.".into(),
+                kind: GoalKind::Checklist,
+                status: Some(GoalStatus::Active),
+                metric_name: None,
+                metric_unit: None,
+                direction: None,
+                verify_suite: None,
+                baseline_value: None,
+                target_value: None,
+                checklist: vec![bridge_core::GoalChecklistItem {
+                    id: String::new(),
+                    text: "Ship initial milestone".into(),
+                    done: false,
+                    proof: None,
+                }],
+                daily_turn_budget: Some(20),
+                checkin_cadence: Some(GoalCheckinCadence::Daily),
+                stop_after_flat_checkins: Some(3),
+                thread_id: None,
+                created_by: "operator".into(),
+            })
+            .await
+            .unwrap();
+
+        // First tick runs Round 1 immediately instead of sleeping 24h from `created_at`.
+        run_due_goal_checkins(&state).await;
+        let after_first = state.store.list_goal_checkins(&goal.id, 10).await.unwrap();
+        assert_eq!(after_first.len(), 1);
+        assert_eq!(after_first[0].round_number, 1);
+
+        // Immediate second tick respects the 24h daily interval and does not open Round 2.
+        run_due_goal_checkins(&state).await;
+        let after_second = state.store.list_goal_checkins(&goal.id, 10).await.unwrap();
+        assert_eq!(after_second.len(), 1);
     }
 }

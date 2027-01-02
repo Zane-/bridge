@@ -68,6 +68,8 @@ import type {
   CreateGoalInput,
   UpdateGoalInput,
   UpdateGoalAutonomyInput,
+  GoalCheckin,
+  RunGoalCheckinResponse,
   RecordGoalEvidenceInput,
   ItemChecks,
   ItemDiffResponse,
@@ -742,6 +744,18 @@ export function createBridgeApi(config: ApiClientConfig) {
         'POST',
         `/api/goals/${encodeURIComponent(id)}/evidence`,
         payload,
+      ),
+
+    listGoalCheckins: (id: string, limit?: number) =>
+      request<GoalCheckin[]>(
+        'GET',
+        `/api/goals/${encodeURIComponent(id)}/checkins${buildQuery({ limit })}`,
+      ),
+
+    runGoalCheckin: (id: string) =>
+      request<RunGoalCheckinResponse>(
+        'POST',
+        `/api/goals/${encodeURIComponent(id)}/checkin`,
       ),
 
     getHandoff: (params: {

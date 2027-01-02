@@ -2652,6 +2652,45 @@ export interface RecordGoalEvidenceInput {
   summary?: string;
 }
 
+export type GoalCheckinStatus =
+  | 'awaiting_measurement'
+  | 'completed'
+  | 'stopped'
+  | 'cancelled';
+
+export interface GoalCheckin {
+  id: string;
+  goal_id: string;
+  project_slug: string;
+  round_number: number;
+  trigger_kind: 'schedule' | 'on_merge' | 'manual';
+  trigger_ref: string;
+  thread_id?: string | null;
+  message_seq?: number | null;
+  status: GoalCheckinStatus;
+  target_sha?: string | null;
+  verification_run_id?: string | null;
+  evidence_id?: string | null;
+  baseline_value?: number | null;
+  previous_value?: number | null;
+  measured_value?: number | null;
+  delta?: number | null;
+  flat_streak: number;
+  turns_used_today: number;
+  daily_turn_budget: number;
+  regressed: boolean;
+  stop_reason?: 'target_met' | 'budget_exhausted' | 'flat_streak' | null;
+  decision_id?: string | null;
+  summary: string;
+  created_at: string;
+  completed_at?: string | null;
+}
+
+export interface RunGoalCheckinResponse {
+  checkin: GoalCheckin;
+  goal: Goal;
+}
+
 export type ParticipantKind = 'human' | 'agent';
 
 export type ServiceHealth = 'ok' | 'down';

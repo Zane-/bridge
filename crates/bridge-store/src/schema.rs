@@ -1299,6 +1299,7 @@ pub(crate) fn init_schema(conn: &Connection) -> BridgeResult<()> {
     ensure_search_fts(conn)?;
     ensure_memories_fts(conn)?;
     crate::milestones::backfill_milestone_threads(conn)?;
+    crate::goals::backfill_goal_tracking_threads(conn)?;
     ensure_shared_projects(conn)?;
     Ok(())
 }
@@ -2949,5 +2950,118 @@ mod tests {
 
         let cols = table_columns(&conn, "messages").unwrap();
         assert!(cols.contains("dispatch_run_id"));
+    }
+
+    fn assert_backfilled_goal_thread(
+        conn: &Connection,
+        tracking_tid: &str,
+        expected_title: &str,
+        draft_id: &str,
+    ) {
+        let (title, category, tags_json, body, archived_at): (
+            String,
+            String,
+            String,
+            String,
+            Option<String>,
+        ) = conn
+            .query_row(
+                "SELECT title, category, tags_json, body, archived_at
+                 FROM forum_threads WHERE id = ?1",
+                [tracking_tid],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
+            )
+            .unwrap();
+        assert_eq!(title, expected_title);
+        assert_eq!(category, bridge_core::THREAD_CATEGORY_GOALS);
+        assert_eq!(tags_json, "[\"goal\"]");
+        assert!(archived_at.is_none());
+        assert!(body.contains(&format!("bridge://thread/{draft_id}")));
+
+        let (draft_archived, draft_tags): (Option<String>, String) = conn
+            .query_row(
+                "SELECT archived_at, tags_json FROM forum_threads WHERE id = ?1",
+                [draft_id],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .unwrap();
+        assert!(draft_archived.is_some());
+        assert!(draft_tags.contains(bridge_core::THREAD_TAG_GOAL_DRAFT));
+    }
+
+    #[test]
+    fn init_schema_backfills_goal_tracking_threads_from_draft_sessions_idempotently() {
+        let conn = Connection::open_in_memory().unwrap();
+        init_schema(&conn).unwrap();
+
+        conn.execute_batch(
+            "INSERT INTO projects (id, slug, name, created_at)
+             VALUES ('p1', 'alpha', 'Alpha', '2026-12-01T00:00:00Z');
+             INSERT INTO forum_threads (
+                 id, project_slug, title, category, body, author_id, pinned, locked,
+                 tags_json, reply_count, last_activity_at, created_at
+             ) VALUES
+                 ('draft-tagged', 'alpha', 'Goal: Faster renderer', 'goals',
+                  'Collaborative draft', 'owner', 0, 0, '[\"goal\",\"goal-draft\"]',
+                  1, '2026-12-01T00:00:00Z', '2026-12-01T00:00:00Z'),
+                 ('draft-legacy', 'alpha', 'Goal: Legacy painting goal', 'goals',
+                  '@dev-a Let''s craft and agree on a new goal for **Alpha** (`alpha`) in this thread.',
+                  'owner', 0, 0, '[\"goal\"]', 2, '2026-12-01T00:01:00Z', '2026-12-01T00:01:00Z'),
+                 ('draft-archived-goal', 'alpha', 'Goal: Retired', 'goals',
+                  'Retired draft', 'owner', 0, 0, '[\"goal\",\"goal-draft\"]',
+                  0, '2026-12-01T00:02:00Z', '2026-12-01T00:02:00Z'),
+                 ('normal-tracking', 'alpha', 'Existing tracking', 'goals',
+                  'Already visible tracking thread.', 'owner', 0, 0, '[\"goal\"]',
+                  0, '2026-12-01T00:03:00Z', '2026-12-01T00:03:00Z');
+             INSERT INTO goals (
+                 id, project_slug, title, statement, kind, status, thread_id,
+                 created_by, created_at, updated_at
+             ) VALUES
+                 ('g-tagged', 'alpha', 'Faster renderer', 'Hit 120fps across scenes.',
+                  'checklist', 'active', 'draft-tagged', 'dev-a',
+                  '2026-12-01T00:00:00Z', '2026-12-01T00:00:00Z'),
+                 ('g-legacy', 'alpha', 'Realistic brush engine', 'Natural strokes across mediums.',
+                  'checklist', 'active', 'draft-legacy', 'dev-a',
+                  '2026-12-01T00:01:00Z', '2026-12-01T00:01:00Z'),
+                 ('g-archived', 'alpha', 'Retired goal', 'No longer needed.',
+                  'checklist', 'archived', 'draft-archived-goal', 'dev-a',
+                  '2026-12-01T00:02:00Z', '2026-12-01T00:02:00Z'),
+                 ('g-normal', 'alpha', 'Normal goal', 'Keep latency low.',
+                  'checklist', 'active', 'normal-tracking', 'dev-a',
+                  '2026-12-01T00:03:00Z', '2026-12-01T00:03:00Z');",
+        )
+        .unwrap();
+
+        let thread_id_of = |goal_id: &str| -> String {
+            conn.query_row(
+                "SELECT thread_id FROM goals WHERE id = ?1",
+                [goal_id],
+                |r| r.get(0),
+            )
+            .unwrap()
+        };
+        let thread_count = || -> i64 {
+            conn.query_row("SELECT COUNT(*) FROM forum_threads", [], |r| r.get(0))
+                .unwrap()
+        };
+
+        init_schema(&conn).unwrap();
+        assert_eq!(thread_count(), 6);
+
+        let tagged_tid = thread_id_of("g-tagged");
+        let legacy_tid = thread_id_of("g-legacy");
+        assert_ne!(tagged_tid, "draft-tagged");
+        assert_ne!(legacy_tid, "draft-legacy");
+        assert_eq!(thread_id_of("g-archived"), "draft-archived-goal");
+        assert_eq!(thread_id_of("g-normal"), "normal-tracking");
+
+        assert_backfilled_goal_thread(&conn, &tagged_tid, "Faster renderer", "draft-tagged");
+        assert_backfilled_goal_thread(&conn, &legacy_tid, "Realistic brush engine", "draft-legacy");
+
+        // Running init_schema again must be a no-op with zero duplicate threads.
+        init_schema(&conn).unwrap();
+        assert_eq!(thread_count(), 6);
+        assert_eq!(thread_id_of("g-tagged"), tagged_tid);
+        assert_eq!(thread_id_of("g-legacy"), legacy_tid);
     }
 }

@@ -337,6 +337,8 @@ test('buildGoalCraftPrompt mentions every selected agent explicitly (never @all)
   assert.ok(multi.includes('`bridge_goal_list` (`project_slug: "acme-app"`)'));
   assert.ok(multi.includes('`bridge_goal_upsert`'));
   assert.ok(multi.includes('`thread_id`'));
+  assert.ok(multi.includes('dedicated visible tracking thread'));
+  assert.ok(multi.includes('`bridge://thread/<thread_id>`'));
   assert.ok(multi.includes('`every_6h`'));
   assert.match(multi, /Wait until we agree before creating the goal/);
 

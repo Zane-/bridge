@@ -199,4 +199,64 @@ test('crafts a goal with multiple agents as a Goals draft card hidden from Threa
     .getByRole('button', { name: 'Confirm discard goal draft Ultra-responsive editor' })
     .click();
   await expect(page.getByText('Ultra-responsive editor')).toHaveCount(0);
+
+  // Start a second draft session and promote it into a real goal; verify the draft session is
+  // archived and a dedicated visible tracking thread appears in Chat -> Threads.
+  const draftRes = await page.request.post(`${hub.url}/api/threads`, {
+    data: {
+      project_slug: 'smoke',
+      title: 'Goal: Crisp frame pacing',
+      category: 'goals',
+      body: "@dev-a Let's craft and agree on a new goal for **Smoke** (`smoke`) in this thread.",
+      tags: ['goal', 'goal-draft'],
+    },
+  });
+  expect(draftRes.ok()).toBe(true);
+  const secondDraft = (await draftRes.json()) as { id: string };
+
+  const promotedRes = await page.request.post(`${hub.url}/api/projects/smoke/goals`, {
+    data: {
+      title: 'Crisp frame pacing',
+      statement: 'Hold 120fps across desktop and mobile rendering.',
+      kind: 'checklist',
+      status: 'draft',
+      thread_id: secondDraft.id,
+      checklist: [{ text: 'Zero dropped frames under load' }],
+    },
+  });
+  expect(promotedRes.ok()).toBe(true);
+  const promotedGoal = (await promotedRes.json()) as {
+    id: string;
+    title: string;
+    thread_id?: string | null;
+  };
+  expect(promotedGoal.thread_id).toBeTruthy();
+  expect(promotedGoal.thread_id).not.toBe(secondDraft.id);
+
+  // Superseded draft session is archived; Goals shows the real goal card and no With Agents draft card.
+  const afterThreadsRes = await page.request.get(`${hub.url}/api/threads?project=smoke&category=goals`);
+  expect(afterThreadsRes.ok()).toBe(true);
+  const afterThreads = (await afterThreadsRes.json()) as {
+    id: string;
+    title: string;
+    archived_at?: string | null;
+    tags: string[];
+  }[];
+  const archivedDraft = afterThreads.find((t) => t.id === secondDraft.id);
+  expect(archivedDraft?.archived_at).toBeTruthy();
+  const trackingThread = afterThreads.find((t) => t.id === promotedGoal.thread_id);
+  expect(trackingThread?.title).toBe('Crisp frame pacing');
+  expect(trackingThread?.archived_at).toBeFalsy();
+  expect(trackingThread?.tags).toContain('goal');
+  expect(trackingThread?.tags).not.toContain('goal-draft');
+
+  await page.goto(`${hub.url}/board`);
+  await tab(page, 'Goals').click();
+  await expect(page.getByText('Crisp frame pacing').first()).toBeVisible();
+  await expect(page.getByText('With Agents')).toHaveCount(0);
+
+  // The dedicated tracking thread is visible in Chat -> Threads for updates and conversations.
+  await page.goto(`${hub.url}/chat`);
+  await tab(page, 'Threads').click();
+  await expect(page.getByText('Crisp frame pacing').first()).toBeVisible();
 });

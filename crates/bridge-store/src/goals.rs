@@ -12,10 +12,10 @@ use bridge_core::{
     MAX_GOAL_DAILY_TURN_BUDGET, MAX_GOAL_EVIDENCE_LIMIT, MAX_GOAL_EVIDENCE_SUMMARY_CHARS,
     MAX_GOAL_METRIC_NAME_CHARS, MAX_GOAL_METRIC_UNIT_CHARS, MAX_GOAL_STATEMENT_CHARS,
     MAX_GOAL_SUITE_NAME_CHARS, MAX_GOAL_TITLE_CHARS, MAX_GOALS_PER_PROJECT,
-    MAX_STOP_AFTER_FLAT_CHECKINS, RecordGoalEvidence, THREAD_CATEGORY_GOALS, THREAD_TAG_GOAL_DRAFT,
-    ThreadWakeMode, UpdateGoal, UpdateGoalAutonomy, VerificationState, authorize_goal_update,
-    compute_goal_progress, is_full_commit_sha, now_rfc3339, validate_finite_number,
-    validate_numeric_bounds,
+    MAX_STOP_AFTER_FLAT_CHECKINS, RecordGoalEvidence, SYSTEM_AUTHOR_ID, THREAD_CATEGORY_GOALS,
+    THREAD_TAG_GOAL_DRAFT, ThreadWakeMode, UpdateGoal, UpdateGoalAutonomy, VerificationState,
+    authorize_goal_update, compute_goal_progress, is_full_commit_sha, now_rfc3339,
+    validate_finite_number, validate_numeric_bounds,
 };
 use rusqlite::{Connection, OptionalExtension, Row, TransactionBehavior, params, types::Value};
 use uuid::Uuid;
@@ -473,15 +473,119 @@ fn validate_create_goal(input: &CreateGoal) -> BridgeResult<ValidatedCreateGoal>
     })
 }
 
-fn build_goal_tracking_thread_body(spec: &ValidatedCreateGoal) -> String {
+struct GoalTrackingThreadSpec<'a> {
+    project_slug: &'a str,
+    title: &'a str,
+    statement: &'a str,
+    metric_name: Option<&'a str>,
+    metric_unit: Option<&'a str>,
+    baseline_value: Option<f64>,
+    target_value: Option<f64>,
+    created_by: &'a str,
+    draft_thread_id: Option<&'a str>,
+}
+
+impl<'a> GoalTrackingThreadSpec<'a> {
+    fn from_validated(spec: &'a ValidatedCreateGoal, draft_thread_id: Option<&'a str>) -> Self {
+        Self {
+            project_slug: &spec.project_slug,
+            title: &spec.title,
+            statement: &spec.statement,
+            metric_name: spec.metric_name.as_deref(),
+            metric_unit: spec.metric_unit.as_deref(),
+            baseline_value: spec.baseline_value,
+            target_value: spec.target_value,
+            created_by: &spec.created_by,
+            draft_thread_id,
+        }
+    }
+}
+
+fn is_legacy_goal_draft_body(body: &str) -> bool {
+    let lower = body.to_ascii_lowercase();
+    [
+        "let's craft and agree on a new goal for ",
+        "let\u{2019}s craft and agree on a new goal for ",
+        "let's collaborate to craft and agree on a new goal for ",
+        "let\u{2019}s collaborate to craft and agree on a new goal for ",
+    ]
+    .iter()
+    .any(|needle| lower.contains(needle))
+}
+
+fn is_goal_draft_thread_fields(category: &str, body: &str, tags_json: &str) -> BridgeResult<bool> {
+    let tags: Vec<String> = decode_json("forum_threads.tags", tags_json)?;
+    if tags
+        .iter()
+        .any(|t| t.trim().eq_ignore_ascii_case(THREAD_TAG_GOAL_DRAFT))
+    {
+        return Ok(true);
+    }
+    Ok(category.trim().eq_ignore_ascii_case(THREAD_CATEGORY_GOALS)
+        && is_legacy_goal_draft_body(body))
+}
+
+fn is_goal_draft_thread(tx: &Connection, thread_id: &str) -> BridgeResult<bool> {
+    let row: Option<(String, String, String)> = tx
+        .query_row(
+            "SELECT category, body, tags_json FROM forum_threads WHERE id = ?1",
+            params![thread_id],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+        )
+        .optional()
+        .map_err(|err| map_sqlite_err("check goal draft thread", &err))?;
+    match row {
+        Some((category, body, tags_json)) => {
+            is_goal_draft_thread_fields(&category, &body, &tags_json)
+        }
+        None => Ok(false),
+    }
+}
+
+fn archive_goal_draft_thread(
+    tx: &Connection,
+    thread_id: &str,
+    now: &str,
+) -> BridgeResult<Option<ForumThread>> {
+    let tags_raw: Option<String> = tx
+        .query_row(
+            "SELECT tags_json FROM forum_threads WHERE id = ?1",
+            params![thread_id],
+            |row| row.get(0),
+        )
+        .optional()
+        .map_err(|err| map_sqlite_err("read goal draft thread tags", &err))?;
+    let Some(tags_raw) = tags_raw else {
+        return Ok(None);
+    };
+    let mut tags: Vec<String> = decode_json("forum_threads.tags", &tags_raw)?;
+    if !tags
+        .iter()
+        .any(|t| t.trim().eq_ignore_ascii_case(THREAD_TAG_GOAL_DRAFT))
+    {
+        tags.push(THREAD_TAG_GOAL_DRAFT.to_string());
+    }
+    let next_tags_json = encode_json("forum_threads.tags", &tags)?;
+    tx.execute(
+        "UPDATE forum_threads
+         SET archived_at = COALESCE(archived_at, ?2),
+             tags_json = ?3
+         WHERE id = ?1",
+        params![thread_id, now, next_tags_json],
+    )
+    .map_err(|err| map_sqlite_err("archive goal draft thread", &err))?;
+    crate::threads::fetch_thread_by_id(tx, thread_id)
+}
+
+fn build_goal_tracking_thread_body(spec: &GoalTrackingThreadSpec<'_>) -> String {
     let trimmed = spec.statement.trim();
     let mut body = if trimmed.is_empty() {
         format!("Dedicated tracking thread for goal **{}**.", spec.title)
     } else {
         trimmed.to_string()
     };
-    if let Some(ref metric) = spec.metric_name {
-        let unit = spec.metric_unit.as_deref().unwrap_or("");
+    if let Some(metric) = spec.metric_name {
+        let unit = spec.metric_unit.unwrap_or("");
         let _ = write!(body, "\n\n**Metric:** {metric}");
         if let Some(base) = spec.baseline_value {
             let _ = write!(body, " · baseline `{base}{unit}`");
@@ -490,12 +594,18 @@ fn build_goal_tracking_thread_body(spec: &ValidatedCreateGoal) -> String {
             let _ = write!(body, " · target `{target}{unit}`");
         }
     }
+    if let Some(draft_tid) = spec.draft_thread_id {
+        let _ = write!(
+            body,
+            "\n\nCrafted in [draft session](bridge://thread/{draft_tid})."
+        );
+    }
     body
 }
 
 fn insert_goal_tracking_thread(
     tx: &Connection,
-    spec: &ValidatedCreateGoal,
+    spec: &GoalTrackingThreadSpec<'_>,
     now: &str,
 ) -> BridgeResult<ForumThread> {
     let tid = Uuid::new_v4().to_string();
@@ -521,11 +631,11 @@ fn insert_goal_tracking_thread(
     .map_err(|err| map_sqlite_err("insert goal tracking thread", &err))?;
     Ok(ForumThread {
         id: tid,
-        project_slug: spec.project_slug.clone(),
-        title: spec.title.clone(),
+        project_slug: spec.project_slug.to_string(),
+        title: spec.title.to_string(),
         category: THREAD_CATEGORY_GOALS.to_string(),
         body: thread_body,
-        author_id: spec.created_by.clone(),
+        author_id: spec.created_by.to_string(),
         author_model: None,
         pinned: false,
         locked: false,
@@ -538,10 +648,172 @@ fn insert_goal_tracking_thread(
     })
 }
 
+struct DraftBoundGoal {
+    id: String,
+    project_slug: String,
+    title: String,
+    statement: String,
+    metric_name: Option<String>,
+    metric_unit: Option<String>,
+    baseline_value: Option<f64>,
+    target_value: Option<f64>,
+    created_by: String,
+    draft_thread_id: String,
+}
+
+fn list_draft_bound_goals(conn: &Connection) -> BridgeResult<Vec<DraftBoundGoal>> {
+    let mut stmt = conn
+        .prepare(
+            "SELECT g.id, g.project_slug, g.title, g.statement, g.metric_name, g.metric_unit,
+                    g.baseline_value, g.target_value, g.created_by, g.thread_id,
+                    t.category, t.body, t.tags_json
+             FROM goals g
+             JOIN forum_threads t ON t.id = g.thread_id
+             WHERE g.status != 'archived'
+             ORDER BY g.created_at ASC, g.id ASC",
+        )
+        .map_err(|err| map_sqlite_err("prepare backfill goal tracking threads", &err))?;
+    let rows = stmt
+        .query_map([], |row| {
+            Ok((
+                DraftBoundGoal {
+                    id: row.get(0)?,
+                    project_slug: row.get(1)?,
+                    title: row.get(2)?,
+                    statement: row.get(3)?,
+                    metric_name: row.get(4)?,
+                    metric_unit: row.get(5)?,
+                    baseline_value: row.get(6)?,
+                    target_value: row.get(7)?,
+                    created_by: row.get(8)?,
+                    draft_thread_id: row.get(9)?,
+                },
+                row.get::<_, String>(10)?,
+                row.get::<_, String>(11)?,
+                row.get::<_, String>(12)?,
+            ))
+        })
+        .map_err(|err| map_sqlite_err("query goals needing tracking thread backfill", &err))?;
+
+    let mut pending = Vec::new();
+    for row in rows {
+        let (goal, category, body, tags_json) =
+            row.map_err(|err| map_sqlite_err("read goal for tracking thread backfill", &err))?;
+        if is_goal_draft_thread_fields(&category, &body, &tags_json)? {
+            pending.push(goal);
+        }
+    }
+    Ok(pending)
+}
+
+/// Idempotently creates a dedicated visible `goals` tracking thread for every non-archived goal
+/// whose `thread_id` still points to an ephemeral collaborative goal-draft session, updates
+/// `goals.thread_id`, and archives the superseded draft session.
+pub(crate) fn backfill_goal_tracking_threads(conn: &Connection) -> BridgeResult<usize> {
+    let pending = list_draft_bound_goals(conn)?;
+    if pending.is_empty() {
+        return Ok(0);
+    }
+
+    conn.execute_batch("SAVEPOINT backfill_goal_tracking_threads")
+        .map_err(|err| map_sqlite_err("begin backfill_goal_tracking_threads savepoint", &err))?;
+
+    let result = (|| -> BridgeResult<usize> {
+        let now = now_rfc3339();
+        let mut backfilled = 0usize;
+        for goal in pending {
+            let author_id = if goal.created_by.trim().is_empty() {
+                SYSTEM_AUTHOR_ID
+            } else {
+                goal.created_by.trim()
+            };
+            let tracking = insert_goal_tracking_thread(
+                conn,
+                &GoalTrackingThreadSpec {
+                    project_slug: &goal.project_slug,
+                    title: &goal.title,
+                    statement: &goal.statement,
+                    metric_name: goal.metric_name.as_deref(),
+                    metric_unit: goal.metric_unit.as_deref(),
+                    baseline_value: goal.baseline_value,
+                    target_value: goal.target_value,
+                    created_by: author_id,
+                    draft_thread_id: Some(&goal.draft_thread_id),
+                },
+                &now,
+            )?;
+            let updated = conn
+                .execute(
+                    "UPDATE goals
+                     SET thread_id = ?1, updated_at = ?2
+                     WHERE id = ?3 AND thread_id = ?4",
+                    params![tracking.id, now, goal.id, goal.draft_thread_id],
+                )
+                .map_err(|err| map_sqlite_err("update backfilled goal thread_id", &err))?;
+            if updated > 0 {
+                let _ = archive_goal_draft_thread(conn, &goal.draft_thread_id, &now)?;
+                backfilled += 1;
+            } else {
+                conn.execute(
+                    "DELETE FROM forum_threads WHERE id = ?1",
+                    params![tracking.id],
+                )
+                .map_err(|err| map_sqlite_err("delete orphan backfilled goal thread", &err))?;
+            }
+        }
+        Ok(backfilled)
+    })();
+
+    match result {
+        Ok(count) => {
+            conn.execute_batch("RELEASE SAVEPOINT backfill_goal_tracking_threads")
+                .map_err(|err| {
+                    map_sqlite_err("release backfill_goal_tracking_threads savepoint", &err)
+                })?;
+            Ok(count)
+        }
+        Err(err) => {
+            let _ = conn.execute_batch(
+                "ROLLBACK TO SAVEPOINT backfill_goal_tracking_threads;
+                 RELEASE SAVEPOINT backfill_goal_tracking_threads;",
+            );
+            Err(err)
+        }
+    }
+}
+
+fn resolve_goal_thread_for_create(
+    tx: &Connection,
+    spec: &ValidatedCreateGoal,
+    now: &str,
+) -> BridgeResult<(Option<String>, Vec<ForumThread>)> {
+    if let Some(ref tid) = spec.thread_id {
+        ensure_same_project_target(tx, "forum_threads", "id", "thread", tid, &spec.project_slug)?;
+        if is_goal_draft_thread(tx, tid)? {
+            let tracking = insert_goal_tracking_thread(
+                tx,
+                &GoalTrackingThreadSpec::from_validated(spec, Some(tid)),
+                now,
+            )?;
+            let archived_draft = archive_goal_draft_thread(tx, tid, now)?;
+            let tracking_id = tracking.id.clone();
+            let mut touched = vec![tracking];
+            if let Some(draft) = archived_draft {
+                touched.push(draft);
+            }
+            return Ok((Some(tracking_id), touched));
+        }
+        return Ok((Some(tid.clone()), Vec::new()));
+    }
+    let tracking =
+        insert_goal_tracking_thread(tx, &GoalTrackingThreadSpec::from_validated(spec, None), now)?;
+    Ok((Some(tracking.id.clone()), vec![tracking]))
+}
+
 pub(crate) fn create_goal(
     conn: &mut Connection,
     input: &CreateGoal,
-) -> BridgeResult<(Goal, Option<ForumThread>)> {
+) -> BridgeResult<(Goal, Vec<ForumThread>)> {
     let spec = validate_create_goal(input)?;
     let tx = conn
         .transaction_with_behavior(TransactionBehavior::Immediate)
@@ -575,20 +847,7 @@ pub(crate) fn create_goal(
 
     let id = Uuid::new_v4().to_string();
     let now = now_rfc3339();
-    let (resolved_thread_id, created_thread) = if let Some(ref tid) = spec.thread_id {
-        ensure_same_project_target(
-            &tx,
-            "forum_threads",
-            "id",
-            "thread",
-            tid,
-            &spec.project_slug,
-        )?;
-        (Some(tid.clone()), None)
-    } else {
-        let thread = insert_goal_tracking_thread(&tx, &spec, &now)?;
-        (Some(thread.id.clone()), Some(thread))
-    };
+    let (resolved_thread_id, touched_threads) = resolve_goal_thread_for_create(&tx, &spec, &now)?;
 
     let checklist_json = encode_json("goals.checklist_json", &spec.checklist)?;
     tx.execute(
@@ -628,7 +887,7 @@ pub(crate) fn create_goal(
         .ok_or_else(|| BridgeError::Storage("goal vanished after insert".to_string()))?;
     tx.commit()
         .map_err(|err| map_sqlite_err("commit create_goal tx", &err))?;
-    Ok((goal, created_thread))
+    Ok((goal, touched_threads))
 }
 
 fn checklist_done_delta(

@@ -3,6 +3,10 @@ import {
   formatDictationError,
   joinTranscriptChunks,
 } from '@/lib/dictation';
+import {
+  type DictationContextHints,
+  disambiguateTranscript,
+} from '@/lib/dictation-context';
 
 export interface DictationCallbacks {
   onListening: () => void;
@@ -17,8 +21,15 @@ export interface DictationSession {
   cancel: () => void;
 }
 
+export interface DictationStartOptions {
+  locale?: string;
+  context?: DictationContextHints | null;
+  draftPrefix?: string;
+}
+
 interface SpeechRecognitionAlternativeLike {
   transcript?: string;
+  confidence?: number;
 }
 
 interface SpeechRecognitionResultLike {
@@ -42,6 +53,7 @@ interface SpeechRecognitionErrorEventLike {
 interface SpeechRecognitionLike {
   continuous: boolean;
   interimResults: boolean;
+  maxAlternatives?: number;
   lang: string;
   onstart: (() => void) | null;
   onsoundstart?: (() => void) | null;
@@ -84,12 +96,19 @@ export function isDictationSupported(): boolean {
  * metering via Web Audio `AnalyserNode` where supported without contending with WebKit's
  * exclusive iOS audio session.
  */
-export function startLiveDictation(callbacks: DictationCallbacks): DictationSession {
+export function startLiveDictation(
+  callbacks: DictationCallbacks,
+  options?: DictationStartOptions,
+): DictationSession {
   const Ctor = getSpeechRecognitionCtor();
   if (!Ctor) {
     callbacks.onError('unsupported', formatDictationError('unsupported'));
     return { stop: () => {}, cancel: () => {} };
   }
+
+  const context = options?.context ?? null;
+  const baseDraftPrefix = options?.draftPrefix ?? '';
+  const requestedLocale = options?.locale?.trim() || '';
 
   let closed = false;
   let stopping = false;
@@ -110,12 +129,24 @@ export function startLiveDictation(callbacks: DictationCallbacks): DictationSess
   let stopSafetyTimer: ReturnType<typeof setTimeout> | null = null;
   let activeRec: SpeechRecognitionLike | null = null;
 
+  const buildPrefix = (parts: readonly string[]): string =>
+    parts.map((p) => p.trim()).filter(Boolean).join(' ');
+
+  const finalizeText = (raw: string): string => {
+    if (!context || !raw) return raw;
+    return disambiguateTranscript(raw, {
+      context,
+      draftPrefix: baseDraftPrefix || undefined,
+    });
+  };
+
   const combinedFinal = (): string => {
     const a = committedPrefix.trim();
     const b = sessionFinal.trim();
     if (!a) return b;
     if (!b) return a;
-    return `${a} ${b}`;
+    const joined = `${a} ${b}`;
+    return context ? finalizeText(joined) : joined;
   };
 
   const cleanupMeterResources = () => {
@@ -247,8 +278,10 @@ export function startLiveDictation(callbacks: DictationCallbacks): DictationSess
     hadResultInCycle = false;
     rec.continuous = true;
     rec.interimResults = true;
+    rec.maxAlternatives = 5;
     rec.lang =
-      typeof navigator !== 'undefined' && navigator.language ? navigator.language : 'en-US';
+      requestedLocale ||
+      (typeof navigator !== 'undefined' && navigator.language ? navigator.language : 'en-US');
 
     rec.onstart = () => {
       if (closed) return;
@@ -281,16 +314,50 @@ export function startLiveDictation(callbacks: DictationCallbacks): DictationSess
       const len = event.results?.length ?? 0;
       for (let i = 0; i < len; i += 1) {
         const res = event.results[i];
-        const piece = res?.[0]?.transcript ?? '';
-        if (!piece) continue;
+        const rawPiece = res?.[0]?.transcript ?? '';
+        if (!rawPiece) continue;
+        let piece = rawPiece;
+        if (context) {
+          const altCount = Math.min(res?.length ?? 0, 5);
+          const alternatives: string[] = [];
+          for (let j = 0; j < altCount; j += 1) {
+            const altText = res?.[j]?.transcript;
+            if (altText && altText.trim()) {
+              alternatives.push(altText);
+            }
+          }
+          const chunkPrefix = buildPrefix([
+            baseDraftPrefix,
+            committedPrefix,
+            ...finalChunks,
+            ...(res?.isFinal ? [] : interimChunks),
+          ]);
+          piece = disambiguateTranscript(rawPiece, {
+            context,
+            alternatives,
+            draftPrefix: chunkPrefix || undefined,
+          });
+        }
         if (res?.isFinal) {
           finalChunks.push(piece);
         } else {
           interimChunks.push(piece);
         }
       }
-      sessionFinal = joinTranscriptChunks(finalChunks);
-      sessionInterim = joinTranscriptChunks(interimChunks);
+      const joinedFinal = joinTranscriptChunks(finalChunks);
+      const joinedInterim = joinTranscriptChunks(interimChunks);
+      sessionFinal = context
+        ? disambiguateTranscript(joinedFinal, {
+            context,
+            draftPrefix: buildPrefix([baseDraftPrefix, committedPrefix]) || undefined,
+          })
+        : joinedFinal;
+      sessionInterim = context
+        ? disambiguateTranscript(joinedInterim, {
+            context,
+            draftPrefix: buildPrefix([baseDraftPrefix, committedPrefix, sessionFinal]) || undefined,
+          })
+        : joinedInterim;
       if (sessionFinal || sessionInterim) {
         hadResultInCycle = true;
         consecutiveEmptyRestarts = 0;
@@ -316,9 +383,10 @@ export function startLiveDictation(callbacks: DictationCallbacks): DictationSess
 
       // Commit everything captured by this recognizer cycle.
       const merged = combinedFinal();
-      committedPrefix = sessionInterim.trim()
+      const rawCommitted = sessionInterim.trim()
         ? `${merged}${merged ? ' ' : ''}${sessionInterim.trim()}`
         : merged;
+      committedPrefix = finalizeText(rawCommitted);
       sessionFinal = '';
       sessionInterim = '';
 
@@ -361,6 +429,13 @@ export function startLiveDictation(callbacks: DictationCallbacks): DictationSess
     }
   };
 
+  const emitStoppedEnd = () => {
+    const finalText = finalizeText(
+      [combinedFinal(), sessionInterim.trim()].filter(Boolean).join(' '),
+    );
+    callbacks.onEnd(finalText);
+  };
+
   launchRecognition();
 
   return {
@@ -384,8 +459,7 @@ export function startLiveDictation(callbacks: DictationCallbacks): DictationSess
             } catch {
               // ignore
             }
-            const finalText = [combinedFinal(), sessionInterim.trim()].filter(Boolean).join(' ');
-            callbacks.onEnd(finalText);
+            emitStoppedEnd();
           }
         }, 900);
         try {
@@ -393,14 +467,12 @@ export function startLiveDictation(callbacks: DictationCallbacks): DictationSess
         } catch {
           closed = true;
           cleanupAudio();
-          const finalText = [combinedFinal(), sessionInterim.trim()].filter(Boolean).join(' ');
-          callbacks.onEnd(finalText);
+          emitStoppedEnd();
         }
       } else {
         closed = true;
         cleanupAudio();
-        const finalText = [combinedFinal(), sessionInterim.trim()].filter(Boolean).join(' ');
-        callbacks.onEnd(finalText);
+        emitStoppedEnd();
       }
     },
     cancel: () => {

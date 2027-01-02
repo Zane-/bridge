@@ -34,6 +34,7 @@ import {
   configureForegroundNotificationHandler,
   resolveNotificationDeepLink,
 } from '@/lib/notifications';
+import { NotificationTapDeduper } from '@/lib/project-switch';
 import { BridgeStoreProvider, useBridgeStore } from '@/state/bridge-store';
 import { VoiceStoreProvider } from '@/state/voice-store';
 import { AppThemeProvider, useAppTheme } from '@/theme';
@@ -91,19 +92,51 @@ function AppNavigator() {
     }
   }, [inspectedRunId, inspectedRunNonce, router]);
 
+  const activeProjectSlugRef = useRef(activeProjectSlug);
+  activeProjectSlugRef.current = activeProjectSlug;
+  const notificationDeduperRef = useRef<NotificationTapDeduper | null>(null);
+  if (!notificationDeduperRef.current) {
+    notificationDeduperRef.current = new NotificationTapDeduper();
+  }
+
   useEffect(() => {
     if (authPhase !== 'authenticated' || Platform.OS === 'web') return undefined;
+    let cancelled = false;
 
-    const handleNotificationTap = (data: Record<string, unknown> | undefined) => {
+    const clearLastResponse = () => {
+      try {
+        if (typeof Notifications.clearLastNotificationResponse === 'function') {
+          Notifications.clearLastNotificationResponse();
+        } else if (typeof Notifications.clearLastNotificationResponseAsync === 'function') {
+          void Notifications.clearLastNotificationResponseAsync().catch(() => {});
+        }
+      } catch {
+        // Non-fatal on runtimes without clearLastNotificationResponse support.
+      }
+    };
+
+    const handleNotificationResponse = (
+      res: Notifications.NotificationResponse | null | undefined,
+    ) => {
+      if (cancelled || !res) return;
+      if (!notificationDeduperRef.current?.claim(res)) return;
+      clearLastResponse();
+      const data = res.notification?.request?.content?.data as
+        | Record<string, unknown>
+        | undefined;
       const target = resolveNotificationDeepLink(data);
       if (!target) return;
       const navigate = () => {
+        if (cancelled) return;
+        if (target.projectSlug && activeProjectSlugRef.current !== target.projectSlug) {
+          return;
+        }
         if (target.channel) {
           setActiveChannel(target.channel);
         }
         router.push(target.pathname as never);
       };
-      if (target.projectSlug && target.projectSlug !== activeProjectSlug) {
+      if (target.projectSlug && target.projectSlug !== activeProjectSlugRef.current) {
         void selectProject(target.projectSlug).finally(navigate);
       } else {
         navigate();
@@ -112,21 +145,18 @@ function AppNavigator() {
 
     void Notifications.getLastNotificationResponseAsync()
       .then((res) => {
-        if (res?.notification?.request?.content?.data) {
-          handleNotificationTap(
-            res.notification.request.content.data as Record<string, unknown>,
-          );
-        }
+        handleNotificationResponse(res);
       })
       .catch(() => {});
 
     const sub = Notifications.addNotificationResponseReceivedListener((res) => {
-      handleNotificationTap(
-        res.notification.request.content.data as Record<string, unknown> | undefined,
-      );
+      handleNotificationResponse(res);
     });
-    return () => sub.remove();
-  }, [activeProjectSlug, authPhase, router, selectProject, setActiveChannel]);
+    return () => {
+      cancelled = true;
+      sub.remove();
+    };
+  }, [authPhase, router, selectProject, setActiveChannel]);
 
   const splashHiddenRef = useRef(false);
   const hideNativeSplashOnce = useCallback(() => {

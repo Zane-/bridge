@@ -35,6 +35,7 @@ import {
 import { composerDrafts } from '@/lib/composer-drafts';
 import { sameNotStarted } from '@/lib/not-started';
 import { readPref, writePref } from '@/lib/prefs-storage';
+import { ProjectSwitchTracker } from '@/lib/project-switch';
 import {
   isSubagentActiveStatus,
   mergeSubagentList,
@@ -1005,6 +1006,11 @@ export function BridgeStoreProvider({ children }: { children: React.ReactNode })
   callerRef.current = caller;
   const toastIdRef = useRef(1);
   const summaryRefreshTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const authAttemptSeqRef = useRef(0);
+  const switchTrackerRef = useRef<ProjectSwitchTracker | null>(null);
+  if (!switchTrackerRef.current) {
+    switchTrackerRef.current = new ProjectSwitchTracker();
+  }
 
   serverUrlRef.current = serverUrl;
   tokenRef.current = token;
@@ -1041,6 +1047,13 @@ export function BridgeStoreProvider({ children }: { children: React.ReactNode })
   }, []);
 
   const handleUnauthorized = useCallback(() => {
+    authAttemptSeqRef.current += 1;
+    switchTrackerRef.current!.resetSession();
+    if (summaryRefreshTimerRef.current) {
+      clearTimeout(summaryRefreshTimerRef.current);
+      summaryRefreshTimerRef.current = null;
+    }
+    setLoading(false);
     setAuthPhase('unauthenticated');
     setConnectionState('offline');
   }, []);
@@ -1069,8 +1082,10 @@ export function BridgeStoreProvider({ children }: { children: React.ReactNode })
     async (projectOverride?: string): Promise<void> => {
       const slug = (projectOverride ?? activeProjectRef.current)?.trim();
       if (!slug) return;
+      const req = switchTrackerRef.current!.beginScopedRequest(slug);
       try {
         const fetched = await flowsApi.listFlowRuns({ project: slug, limit: 30 });
+        if (!switchTrackerRef.current!.isScopedRequestCurrent(req)) return;
         setFlowRuns((prev) => reconcileByJson(prev, fetched));
       } catch {
         // Older hub without /api/flows degrades cleanly.
@@ -1273,11 +1288,18 @@ export function BridgeStoreProvider({ children }: { children: React.ReactNode })
       if (summaryRefreshTimerRef.current) {
         clearTimeout(summaryRefreshTimerRef.current);
       }
+      const req = switchTrackerRef.current!.beginScopedRequest(projectSlug || null);
       summaryRefreshTimerRef.current = setTimeout(() => {
         summaryRefreshTimerRef.current = null;
+        if (!switchTrackerRef.current!.isScopedRequestCurrent(req)) {
+          return;
+        }
         void api
           .getBootstrap(projectSlug || undefined)
           .then((boot) => {
+            if (!switchTrackerRef.current!.isScopedRequestCurrent(req)) {
+              return;
+            }
             if (activeProjectRef.current && boot.active_project !== activeProjectRef.current) {
               return;
             }
@@ -1311,15 +1333,24 @@ export function BridgeStoreProvider({ children }: { children: React.ReactNode })
   const refreshAll = useCallback(
     async (projectOverride?: string) => {
       const targetProject = projectOverride ?? activeProjectRef.current;
+      const req = switchTrackerRef.current!.beginBootstrap(targetProject || null, {
+        tracksLoading: true,
+      });
       setLoading(true);
       try {
         const boot = await api.getBootstrap(targetProject || undefined);
+        const resolved = boot.active_project ?? boot.projects?.[0]?.slug ?? null;
+        if (!switchTrackerRef.current!.commitBootstrap(req, resolved)) {
+          return;
+        }
         applyBootstrap(boot);
         if (Platform.OS !== 'web') {
           setConnectionState('live');
         }
       } finally {
-        setLoading(false);
+        if (switchTrackerRef.current!.isLatestLoadingBootstrap(req)) {
+          setLoading(false);
+        }
       }
     },
     [api, applyBootstrap],
@@ -1348,12 +1379,15 @@ export function BridgeStoreProvider({ children }: { children: React.ReactNode })
       }
 
       try {
+        const req = switchTrackerRef.current!.beginBootstrap(savedProject || null);
         const data = await api.getBootstrap(savedProject || undefined, {
           skipAuthCallback: true,
           serverUrlOverride: resolvedUrl,
           tokenOverride: creds.token || undefined,
         });
         if (!mounted) return;
+        const resolved = data.active_project ?? data.projects?.[0]?.slug ?? null;
+        if (!switchTrackerRef.current!.commitBootstrap(req, resolved)) return;
 
         applyBootstrap(data);
         setAuthPhase('authenticated');
@@ -1638,14 +1672,11 @@ export function BridgeStoreProvider({ children }: { children: React.ReactNode })
               setPendingApprovalsTotal((prev) => Math.max(0, prev - 1));
             }
             const proj = activeProjectRef.current || undefined;
+            const releaseReq = switchTrackerRef.current!.beginScopedRequest(proj || null);
             void api
               .getReleases(proj)
               .then((res) => {
-                if (
-                  proj &&
-                  activeProjectRef.current &&
-                  activeProjectRef.current !== proj
-                ) {
+                if (!switchTrackerRef.current!.isScopedRequestCurrent(releaseReq)) {
                   return;
                 }
                 if (typeof res.pending_approvals_total === 'number') {
@@ -1850,12 +1881,17 @@ export function BridgeStoreProvider({ children }: { children: React.ReactNode })
       tickCount += 1;
       try {
         if (forceFull || tickCount % 12 === 0) {
-          const boot = await api.getBootstrap(activeProjectRef.current || undefined);
+          const targetProject = activeProjectRef.current || undefined;
+          const req = switchTrackerRef.current!.beginBootstrap(targetProject || null);
+          const boot = await api.getBootstrap(targetProject);
           if (cancelled) return;
+          const resolved = boot.active_project ?? boot.projects?.[0]?.slug ?? null;
+          if (!switchTrackerRef.current!.commitBootstrap(req, resolved)) return;
           applyBootstrap(boot, { preserveOlder: true });
           setConnectionState((prev) => (prev === 'live' ? prev : 'live'));
         } else {
           const proj = activeProjectRef.current || undefined;
+          const pollReq = switchTrackerRef.current!.beginScopedRequest(proj || null);
           const hasLiveRuns = activeRunsRef.current.some((r) => isRunActiveState(r.state));
           const hasActiveBuilds =
             (buildLeasesRef.current?.active.length ?? 0) > 0 ||
@@ -1901,7 +1937,7 @@ export function BridgeStoreProvider({ children }: { children: React.ReactNode })
               ? api.listSubagents({ project: proj, limit: 50 }).catch(() => null)
               : Promise.resolve(null),
           ]);
-          if (cancelled) return;
+          if (cancelled || !switchTrackerRef.current!.isScopedRequestCurrent(pollReq)) return;
           setConnectionState((prev) => (prev === 'live' ? prev : 'live'));
           if (leasesRes !== null) {
             setBuildLeases((prev) => reconcileByJson(prev, leasesRes));
@@ -2003,15 +2039,25 @@ export function BridgeStoreProvider({ children }: { children: React.ReactNode })
         throw new Error('Paste your Bridge bearer token (starts with brg_)');
       }
 
+      const attempt = ++authAttemptSeqRef.current;
       if (Platform.OS === 'web') {
         // Exchange bearer token for HttpOnly SameSite=Lax session cookie (zero localStorage!)
         await api.createSession(cleanToken, targetUrl);
+        if (attempt !== authAttemptSeqRef.current) return;
         const boot = await api.getBootstrap(undefined, {
           skipAuthCallback: true,
           serverUrlOverride: targetUrl,
         });
+        if (attempt !== authAttemptSeqRef.current) return;
         setServerUrl(targetUrl);
         serverUrlRef.current = targetUrl;
+        switchTrackerRef.current!.resetSession();
+        const req = switchTrackerRef.current!.beginBootstrap(null);
+        switchTrackerRef.current!.commitBootstrap(
+          req,
+          boot.active_project ?? boot.projects?.[0]?.slug ?? null,
+        );
+        setLoading(false);
         applyBootstrap(boot);
         setAuthPhase('authenticated');
         showToast('Signed in to Bridge', 'success');
@@ -2022,11 +2068,20 @@ export function BridgeStoreProvider({ children }: { children: React.ReactNode })
           serverUrlOverride: targetUrl,
           tokenOverride: cleanToken,
         });
+        if (attempt !== authAttemptSeqRef.current) return;
         await saveStoredCredentials({ serverUrl: targetUrl, token: cleanToken });
+        if (attempt !== authAttemptSeqRef.current) return;
         setServerUrl(targetUrl);
         serverUrlRef.current = targetUrl;
         setToken(cleanToken);
         tokenRef.current = cleanToken;
+        switchTrackerRef.current!.resetSession();
+        const req = switchTrackerRef.current!.beginBootstrap(null);
+        switchTrackerRef.current!.commitBootstrap(
+          req,
+          boot.active_project ?? boot.projects?.[0]?.slug ?? null,
+        );
+        setLoading(false);
         applyBootstrap(boot);
         setAuthPhase('authenticated');
         showToast('Connected to Bridge', 'success');
@@ -2036,6 +2091,15 @@ export function BridgeStoreProvider({ children }: { children: React.ReactNode })
   );
 
   const signOut = useCallback(async () => {
+    authAttemptSeqRef.current += 1;
+    switchTrackerRef.current!.resetSession();
+    if (summaryRefreshTimerRef.current) {
+      clearTimeout(summaryRefreshTimerRef.current);
+      summaryRefreshTimerRef.current = null;
+    }
+    setLoading(false);
+    setActiveProjectSlug('');
+    activeProjectRef.current = '';
     if (Platform.OS !== 'web' && currentPushTokenRef.current) {
       const tok = currentPushTokenRef.current;
       currentPushTokenRef.current = null;
@@ -2064,12 +2128,20 @@ export function BridgeStoreProvider({ children }: { children: React.ReactNode })
   }, [api, showToast]);
 
   const selectProject = useCallback(
-    async (slug: string) => {
+    async (rawSlug: string) => {
+      const slug = rawSlug.trim();
+      if (!slug) return;
+      const switchToken = switchTrackerRef.current!.beginProjectSwitch(slug);
+      if (summaryRefreshTimerRef.current) {
+        clearTimeout(summaryRefreshTimerRef.current);
+        summaryRefreshTimerRef.current = null;
+      }
       setLoading(true);
       setActiveProjectSlug(slug);
       activeProjectRef.current = slug;
       latestReadAtRef.current = '';
       pendingApprovalIdsRef.current = new Set();
+      setProjectMembers([]);
       setItems([]);
       setMilestones([]);
       setReviewsByItem({});
@@ -2082,10 +2154,19 @@ export function BridgeStoreProvider({ children }: { children: React.ReactNode })
       setPendingApprovalsTotal(0);
       setFollowedThreadIds([]);
       setCustomChannels([]);
+      if (
+        activeChannelRef.current !== 'general' &&
+        activeChannelRef.current !== 'reviews' &&
+        activeChannelRef.current !== 'merges'
+      ) {
+        setActiveChannelState('general');
+        activeChannelRef.current = 'general';
+      }
       setSessionRoutes([]);
       setActiveRuns([]);
       setSubagents([]);
       setAgentTelemetry([]);
+      setFlowRuns([]);
       setOpenedFileAttachment(null);
       setUnreadByChannel({});
       setHasMoreByChannel({});
@@ -2094,9 +2175,21 @@ export function BridgeStoreProvider({ children }: { children: React.ReactNode })
       setAutopilots([]);
       setLoadingOlderChannel(null);
       await writePref(PROJECT_PREF_KEY, slug);
-      await refreshAll(slug);
+      if (!switchTrackerRef.current!.isSwitchCurrent(switchToken)) {
+        return;
+      }
+      try {
+        await refreshAll(slug);
+      } catch (err) {
+        if (switchTrackerRef.current!.isSwitchCurrent(switchToken)) {
+          showToast(
+            err instanceof Error ? err.message : `Failed to switch to ${slug}`,
+            'danger',
+          );
+        }
+      }
     },
-    [refreshAll],
+    [refreshAll, showToast],
   );
 
   const hasMoreMessages = useCallback(
@@ -2135,6 +2228,7 @@ export function BridgeStoreProvider({ children }: { children: React.ReactNode })
 
       loadingOlderRef.current.add(key);
       setLoadingOlderChannel(key);
+      const req = switchTrackerRef.current!.beginScopedRequest(slug);
       try {
         const older = await api.listMessages({
           project: slug,
@@ -2142,6 +2236,9 @@ export function BridgeStoreProvider({ children }: { children: React.ReactNode })
           before_seq: oldestSeq,
           limit: OLDER_MESSAGES_PAGE_SIZE,
         });
+        if (!switchTrackerRef.current!.isScopedRequestCurrent(req)) {
+          return 0;
+        }
         if (older.length > 0) {
           setMessages((prev) => mergeMessages(prev, older));
         }
@@ -2170,6 +2267,7 @@ export function BridgeStoreProvider({ children }: { children: React.ReactNode })
       );
       if (alreadyLoaded) return true;
 
+      const req = switchTrackerRef.current!.beginScopedRequest(slug);
       try {
         const [atAndBefore, after] = await Promise.all([
           api.listMessages({
@@ -2187,6 +2285,9 @@ export function BridgeStoreProvider({ children }: { children: React.ReactNode })
             })
             .catch(() => [] as Message[]),
         ]);
+        if (!switchTrackerRef.current!.isScopedRequestCurrent(req)) {
+          return false;
+        }
         const combined = [...atAndBefore, ...after];
         if (combined.length > 0) {
           setMessages((prev) => mergeMessages(prev, combined));
@@ -2831,13 +2932,14 @@ export function BridgeStoreProvider({ children }: { children: React.ReactNode })
       const key = `${slug}:${cleanChannel}`;
       if (inflightApprovalChannelsRef.current.has(key)) return [];
       inflightApprovalChannelsRef.current.add(key);
+      const req = switchTrackerRef.current!.beginScopedRequest(slug);
       try {
         const fetched = await api.listApprovals({
           project: slug,
           channel: cleanChannel,
           limit: 200,
         });
-        if (fetched.length > 0) {
+        if (fetched.length > 0 && switchTrackerRef.current!.isScopedRequestCurrent(req)) {
           setApprovals((prev) => {
             let next = prev;
             for (const apr of fetched) {
@@ -2865,10 +2967,16 @@ export function BridgeStoreProvider({ children }: { children: React.ReactNode })
       if (blockedUntil !== undefined && Date.now() < blockedUntil) {
         return null;
       }
+      const req = switchTrackerRef.current!.beginScopedRequest(activeProjectRef.current || null);
       try {
         const fetched = await api.getApproval(id.trim());
         failedApprovalIdsRef.current.delete(normalized);
-        setApprovals((prev) => upsertByKey(prev, fetched, (a) => a.id));
+        if (
+          switchTrackerRef.current!.isScopedRequestCurrent(req) &&
+          (!activeProjectRef.current || fetched.project_slug === activeProjectRef.current)
+        ) {
+          setApprovals((prev) => upsertByKey(prev, fetched, (a) => a.id));
+        }
         return fetched;
       } catch (err) {
         // Permanently memoize 404/403 for this session, while transiently backing off network/5xx blips.
@@ -2912,9 +3020,15 @@ export function BridgeStoreProvider({ children }: { children: React.ReactNode })
         return res.approval;
       } catch (err) {
         // Reconcile immediately if the card was already decided/expired elsewhere.
+        const targetProject = activeProjectRef.current || undefined;
+        const req = switchTrackerRef.current!.beginBootstrap(targetProject || null);
         void api
-          .getBootstrap(activeProjectRef.current || undefined)
-          .then((boot) => applyBootstrap(boot, { preserveOlder: true }))
+          .getBootstrap(targetProject)
+          .then((boot) => {
+            const resolved = boot.active_project ?? boot.projects?.[0]?.slug ?? null;
+            if (!switchTrackerRef.current!.commitBootstrap(req, resolved)) return;
+            applyBootstrap(boot, { preserveOlder: true });
+          })
           .catch(() => {});
         throw err;
       }
@@ -2933,9 +3047,15 @@ export function BridgeStoreProvider({ children }: { children: React.ReactNode })
         showToast('Approval request cancelled', 'info');
         return updated;
       } catch (err) {
+        const targetProject = activeProjectRef.current || undefined;
+        const req = switchTrackerRef.current!.beginBootstrap(targetProject || null);
         void api
-          .getBootstrap(activeProjectRef.current || undefined)
-          .then((boot) => applyBootstrap(boot, { preserveOlder: true }))
+          .getBootstrap(targetProject)
+          .then((boot) => {
+            const resolved = boot.active_project ?? boot.projects?.[0]?.slug ?? null;
+            if (!switchTrackerRef.current!.commitBootstrap(req, resolved)) return;
+            applyBootstrap(boot, { preserveOlder: true });
+          })
           .catch(() => {});
         throw err;
       }
@@ -3016,8 +3136,12 @@ export function BridgeStoreProvider({ children }: { children: React.ReactNode })
       active?: boolean;
       limit?: number;
     }) => {
+      const req = switchTrackerRef.current!.beginScopedRequest(params?.project ?? null);
       const res = await api.listRuns(params);
       const runs = res.runs ?? [];
+      if (!switchTrackerRef.current!.isScopedRequestCurrent(req)) {
+        return runs;
+      }
       const isUnscopedActiveQuery =
         Boolean(params?.active) && !params?.scope_key && !params?.agent_id && !params?.state;
       const isUnscopedAllQuery =
@@ -3126,6 +3250,7 @@ export function BridgeStoreProvider({ children }: { children: React.ReactNode })
     }): Promise<VerificationRun[]> => {
       const slug = (params?.project_slug ?? activeProjectRef.current)?.trim();
       if (!slug) return [];
+      const req = switchTrackerRef.current!.beginScopedRequest(slug);
       try {
         const fetched = await api.listVerifications({
           project_slug: slug,
@@ -3133,7 +3258,7 @@ export function BridgeStoreProvider({ children }: { children: React.ReactNode })
           suite: params?.suite,
           limit: params?.limit ?? 100,
         });
-        if (fetched.length > 0) {
+        if (fetched.length > 0 && switchTrackerRef.current!.isScopedRequestCurrent(req)) {
           setVerifications((prev) => mergeVerifications(prev, fetched));
         }
         return fetched;
@@ -3185,9 +3310,12 @@ export function BridgeStoreProvider({ children }: { children: React.ReactNode })
     async (projectOverride?: string): Promise<AutopilotRule[]> => {
       const slug = (projectOverride ?? activeProjectRef.current)?.trim();
       if (!slug) return [];
+      const req = switchTrackerRef.current!.beginScopedRequest(slug);
       try {
         const fetched = await api.listAutopilots(slug);
-        setAutopilots((prev) => reconcileByJson(prev, fetched));
+        if (switchTrackerRef.current!.isScopedRequestCurrent(req)) {
+          setAutopilots((prev) => reconcileByJson(prev, fetched));
+        }
         return fetched;
       } catch {
         // Older hub without /api/autopilots falls back cleanly.
@@ -3446,6 +3574,7 @@ export function BridgeStoreProvider({ children }: { children: React.ReactNode })
       const localSeen = await readPref(releasePrefKey(actorId));
       try {
         const scopedProject = activeProjectRef.current || undefined;
+        const releaseReq = switchTrackerRef.current!.beginScopedRequest(scopedProject || null);
         const res = await api.getReleases(scopedProject);
         if (!active) return;
         const incomingReleases = res.releases?.length ? res.releases : BUNDLED_RELEASES;
@@ -3458,7 +3587,7 @@ export function BridgeStoreProvider({ children }: { children: React.ReactNode })
         }
         if (
           typeof res.pending_approvals_total === 'number' &&
-          (!scopedProject || activeProjectRef.current === scopedProject)
+          switchTrackerRef.current!.isScopedRequestCurrent(releaseReq)
         ) {
           setPendingApprovalsTotal(res.pending_approvals_total);
         }
@@ -3575,9 +3704,13 @@ export function BridgeStoreProvider({ children }: { children: React.ReactNode })
   );
 
   const refreshAgentTelemetry = useCallback(async () => {
+    const targetProject = activeProjectRef.current || undefined;
+    const req = switchTrackerRef.current!.beginScopedRequest(targetProject || null);
     try {
-      const res = await api.getAgentTelemetry(activeProjectRef.current || undefined);
-      setAgentTelemetry((prev) => reconcileByJson(prev, res.agents ?? []));
+      const res = await api.getAgentTelemetry(targetProject);
+      if (switchTrackerRef.current!.isScopedRequestCurrent(req)) {
+        setAgentTelemetry((prev) => reconcileByJson(prev, res.agents ?? []));
+      }
     } catch {
       // Non-fatal; next bootstrap or poll will reconcile.
     }
@@ -3620,6 +3753,7 @@ export function BridgeStoreProvider({ children }: { children: React.ReactNode })
     }): Promise<SubagentTask[]> => {
       const startedProject = activeProjectRef.current;
       const targetProject = (params?.project ?? startedProject) || undefined;
+      const req = switchTrackerRef.current!.beginScopedRequest(targetProject || null);
       try {
         const res = await api.listSubagents({
           project: targetProject,
@@ -3627,12 +3761,7 @@ export function BridgeStoreProvider({ children }: { children: React.ReactNode })
           limit: params?.limit ?? 50,
         });
         const fetched = res.subagents ?? [];
-        if (
-          activeProjectRef.current &&
-          (targetProject
-            ? activeProjectRef.current !== targetProject
-            : startedProject !== activeProjectRef.current)
-        ) {
+        if (!switchTrackerRef.current!.isScopedRequestCurrent(req)) {
           return fetched;
         }
         if (params?.active_only) {

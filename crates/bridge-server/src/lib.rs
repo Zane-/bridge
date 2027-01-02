@@ -21,6 +21,7 @@ mod default_branch_ci;
 pub mod error;
 pub mod flows;
 pub mod goal_checkins;
+pub mod goal_meetings;
 pub mod health_watchdog;
 pub mod hooks;
 pub mod http;

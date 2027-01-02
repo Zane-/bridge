@@ -2704,10 +2704,24 @@ mod allowlist_tests {
         assert!(DEFAULT_CLAUDE_READ_REVIEW_TOOLS.contains(&"mcp__bridge__bridge_item_get"));
         assert!(DEFAULT_CLAUDE_READ_REVIEW_TOOLS.contains(&"mcp__bridge__bridge_goal_list"));
         assert!(DEFAULT_CLAUDE_READ_REVIEW_TOOLS.contains(&"mcp__bridge__bridge_goal_get"));
+        assert!(
+            DEFAULT_CLAUDE_READ_REVIEW_TOOLS.contains(&"mcp__bridge__bridge_goal_experiment_list")
+        );
         assert!(!DEFAULT_CLAUDE_READ_REVIEW_TOOLS.contains(&"mcp__bridge__bridge_goal_upsert"));
         assert!(!DEFAULT_CLAUDE_READ_REVIEW_TOOLS.contains(&"mcp__bridge__bridge_goal_link"));
         assert!(
             !DEFAULT_CLAUDE_READ_REVIEW_TOOLS.contains(&"mcp__bridge__bridge_goal_evidence_record")
+        );
+        assert!(
+            !DEFAULT_CLAUDE_READ_REVIEW_TOOLS
+                .contains(&"mcp__bridge__bridge_goal_experiment_upsert")
+        );
+        assert!(
+            !DEFAULT_CLAUDE_READ_REVIEW_TOOLS.contains(&"mcp__bridge__bridge_goal_step_submit")
+        );
+        assert!(
+            !DEFAULT_CLAUDE_READ_REVIEW_TOOLS
+                .contains(&"mcp__bridge__bridge_goal_meeting_finalize")
         );
         assert!(DEFAULT_CLAUDE_READ_REVIEW_TOOLS.contains(&"Bash(git worktree list:*)"));
         assert!(DEFAULT_CLAUDE_WORKTREE_EDIT_TOOLS.contains(&"mcp__bridge__bridge_goal_list"));
@@ -2718,9 +2732,164 @@ mod allowlist_tests {
             DEFAULT_CLAUDE_WORKTREE_EDIT_TOOLS
                 .contains(&"mcp__bridge__bridge_goal_evidence_record")
         );
+        assert!(
+            DEFAULT_CLAUDE_WORKTREE_EDIT_TOOLS
+                .contains(&"mcp__bridge__bridge_goal_experiment_list")
+        );
+        assert!(
+            DEFAULT_CLAUDE_WORKTREE_EDIT_TOOLS
+                .contains(&"mcp__bridge__bridge_goal_experiment_upsert")
+        );
+        assert!(
+            DEFAULT_CLAUDE_WORKTREE_EDIT_TOOLS.contains(&"mcp__bridge__bridge_goal_step_submit")
+        );
+        assert!(
+            DEFAULT_CLAUDE_WORKTREE_EDIT_TOOLS
+                .contains(&"mcp__bridge__bridge_goal_meeting_finalize")
+        );
         assert!(DEFAULT_CLAUDE_WORKTREE_EDIT_TOOLS.contains(&"Bash(git worktree list:*)"));
         assert!(DEFAULT_CLAUDE_WORKTREE_EDIT_TOOLS.contains(&"Bash(git merge:*)"));
         assert!(DEFAULT_CLAUDE_WORKTREE_EDIT_TOOLS.contains(&"Bash(git grep:*)"));
+    }
+
+    #[test]
+    fn goal_mcp_tool_allowlists_separate_read_from_write_across_all_lists() {
+        use crate::config::{
+            CLAUDE_WORKTREE_EDIT_CORE_TOOLS, PERMITTED_READ_REVIEW_TOOLS,
+            PERMITTED_WORKTREE_EDIT_TOOLS,
+        };
+
+        const READ_GOAL_TOOLS: &[&str] = &[
+            "mcp__bridge__bridge_goal_list",
+            "mcp__bridge__bridge_goal_get",
+            "mcp__bridge__bridge_goal_experiment_list",
+        ];
+        const WRITE_GOAL_TOOLS: &[&str] = &[
+            "mcp__bridge__bridge_goal_upsert",
+            "mcp__bridge__bridge_goal_link",
+            "mcp__bridge__bridge_goal_evidence_record",
+            "mcp__bridge__bridge_goal_experiment_upsert",
+            "mcp__bridge__bridge_goal_step_submit",
+            "mcp__bridge__bridge_goal_meeting_finalize",
+        ];
+
+        for tool in READ_GOAL_TOOLS {
+            assert!(
+                DEFAULT_CLAUDE_READ_REVIEW_TOOLS.contains(tool),
+                "missing {tool} in DEFAULT_CLAUDE_READ_REVIEW_TOOLS"
+            );
+            assert!(
+                PERMITTED_READ_REVIEW_TOOLS.contains(tool),
+                "missing {tool} in PERMITTED_READ_REVIEW_TOOLS"
+            );
+            assert!(
+                CLAUDE_WORKTREE_EDIT_CORE_TOOLS.contains(tool),
+                "missing {tool} in CLAUDE_WORKTREE_EDIT_CORE_TOOLS"
+            );
+            assert!(
+                DEFAULT_CLAUDE_WORKTREE_EDIT_TOOLS.contains(tool),
+                "missing {tool} in DEFAULT_CLAUDE_WORKTREE_EDIT_TOOLS"
+            );
+            assert!(
+                PERMITTED_WORKTREE_EDIT_TOOLS.contains(tool),
+                "missing {tool} in PERMITTED_WORKTREE_EDIT_TOOLS"
+            );
+        }
+
+        for tool in WRITE_GOAL_TOOLS {
+            assert!(
+                !DEFAULT_CLAUDE_READ_REVIEW_TOOLS.contains(tool),
+                "{tool} must NEVER appear in DEFAULT_CLAUDE_READ_REVIEW_TOOLS"
+            );
+            assert!(
+                !PERMITTED_READ_REVIEW_TOOLS.contains(tool),
+                "{tool} must NEVER appear in PERMITTED_READ_REVIEW_TOOLS"
+            );
+            assert!(
+                CLAUDE_WORKTREE_EDIT_CORE_TOOLS.contains(tool),
+                "missing {tool} in CLAUDE_WORKTREE_EDIT_CORE_TOOLS"
+            );
+            assert!(
+                DEFAULT_CLAUDE_WORKTREE_EDIT_TOOLS.contains(tool),
+                "missing {tool} in DEFAULT_CLAUDE_WORKTREE_EDIT_TOOLS"
+            );
+            assert!(
+                PERMITTED_WORKTREE_EDIT_TOOLS.contains(tool),
+                "missing {tool} in PERMITTED_WORKTREE_EDIT_TOOLS"
+            );
+        }
+    }
+
+    #[test]
+    fn goal_mcp_tool_config_validation_and_downgrade_enforce_profile_separation() {
+        use bridge_core::PermissionProfile;
+
+        use crate::config::DispatchConfig;
+
+        for tool in [
+            "mcp__bridge__bridge_goal_experiment_upsert",
+            "mcp__bridge__bridge_goal_step_submit",
+            "mcp__bridge__bridge_goal_meeting_finalize",
+        ] {
+            let bad_ro = format!(
+                "enabled = true\n[[agents]]\nagent_id = \"worker-ro\"\nruntime = \"claude\"\n\
+                 permission_profile = \"read_review_reply\"\nallowed_tools = [\"Read\", \"{tool}\"]\n"
+            );
+            assert!(
+                DispatchConfig::from_toml_str(&bad_ro).is_err(),
+                "read_review_reply config must reject {tool}"
+            );
+        }
+
+        let ok_ro = r#"
+enabled = true
+[[agents]]
+agent_id = "worker-ro"
+runtime = "claude"
+permission_profile = "read_review_reply"
+allowed_tools = ["Read", "mcp__bridge__bridge_goal_experiment_list"]
+"#;
+        assert!(DispatchConfig::from_toml_str(ok_ro).is_ok());
+
+        let default_edit = r#"
+enabled = true
+[[agents]]
+agent_id = "worker-edit"
+runtime = "claude"
+permission_profile = "worktree_edit"
+"#;
+        let parsed = DispatchConfig::from_toml_str(default_edit).expect("valid worktree_edit cfg");
+        let agent = &parsed.agents[0];
+        let edit_tools =
+            agent.effective_allowed_tools_for_project(PermissionProfile::WorktreeEdit, &[], &[]);
+        let downgraded_tools =
+            agent.effective_allowed_tools_for_project(PermissionProfile::ReadReviewReply, &[], &[]);
+        for tool in [
+            "mcp__bridge__bridge_goal_experiment_list",
+            "mcp__bridge__bridge_goal_experiment_upsert",
+            "mcp__bridge__bridge_goal_step_submit",
+            "mcp__bridge__bridge_goal_meeting_finalize",
+        ] {
+            assert!(
+                edit_tools.iter().any(|t| t == tool),
+                "missing {tool} in worktree_edit project tools"
+            );
+        }
+        assert!(
+            downgraded_tools
+                .iter()
+                .any(|t| t == "mcp__bridge__bridge_goal_experiment_list")
+        );
+        for tool in [
+            "mcp__bridge__bridge_goal_experiment_upsert",
+            "mcp__bridge__bridge_goal_step_submit",
+            "mcp__bridge__bridge_goal_meeting_finalize",
+        ] {
+            assert!(
+                !downgraded_tools.iter().any(|t| t == tool),
+                "downgraded read_review_reply tools must exclude {tool}"
+            );
+        }
     }
 
     #[test]

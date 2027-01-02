@@ -6,11 +6,13 @@ pub use bridge_core::extract_pr_numbers;
 use bridge_core::{
     AUTOPILOT_HEALTH_EXTERNAL_REF_PREFIX, AUTOPILOT_WORK_EXTERNAL_REF_PREFIX, ActiveWaiter,
     AgentRole, GOAL_MEETING_COMMIT_EXTERNAL_REF_PREFIX, GOAL_MEETING_DISCUSS_EXTERNAL_REF_PREFIX,
-    GOAL_PLAN_EXTERNAL_REF_PREFIX, GOAL_STEP_FEEDBACK_EXTERNAL_REF_PREFIX, Message, MessageSource,
-    ModelSelection, ORCH_STEER_EXTERNAL_REF_PREFIX, PermissionProfile, ProjectDispatchSettings,
-    SENDTO_EXTERNAL_REF_PREFIX, SUBAGENT_CHANNEL_PREFIX, SUBAGENT_READ_EXTERNAL_REF_PREFIX,
-    SUBAGENT_WORK_EXTERNAL_REF_PREFIX, SYSTEM_AUTHOR_ID, SessionRoute, SkillMode, ThreadWakeMode,
-    TurnPhase, WAKEUP_EXTERNAL_REF_PREFIX, WORK_QUEUE_EXTERNAL_REF_PREFIX, is_expired,
+    GOAL_PLAN_EXTERNAL_REF_PREFIX, GOAL_STEP_CHECK_EXTERNAL_REF_PREFIX,
+    GOAL_STEP_FEEDBACK_EXTERNAL_REF_PREFIX, GOAL_UNBLOCK_HUDDLE_EXTERNAL_REF_PREFIX, Message,
+    MessageSource, ModelSelection, ORCH_STEER_EXTERNAL_REF_PREFIX, PermissionProfile,
+    ProjectDispatchSettings, SENDTO_EXTERNAL_REF_PREFIX, SUBAGENT_CHANNEL_PREFIX,
+    SUBAGENT_READ_EXTERNAL_REF_PREFIX, SUBAGENT_WORK_EXTERNAL_REF_PREFIX, SYSTEM_AUTHOR_ID,
+    SessionRoute, SkillMode, ThreadWakeMode, TurnPhase, WAKEUP_EXTERNAL_REF_PREFIX,
+    WORK_QUEUE_EXTERNAL_REF_PREFIX, is_expired,
 };
 use jiff::Timestamp;
 
@@ -165,8 +167,8 @@ fn body_looks_like_plan_request(body: &str) -> bool {
 /// Priority order:
 /// 1. Explicit composer directive (`[mode: plan]`, `[mode: build]`, `[mode: discuss]`).
 /// 2. Subagent scopes (`subagent:<id>`): `WorktreeEdit` -> `Implement`, `ReadReviewReply` -> `Review`.
-/// 3. Hub-generated goal wakeups (`goal-plan:` / `goal-meeting-discuss:` -> `Plan`;
-///    `goal-meeting-commit:` / `goal-step-feedback:` -> `Implement`).
+/// 3. Hub-generated goal wakeups (`goal-plan:` / `goal-meeting-discuss:` / `goal-unblock:` ->
+///    `Plan`; `goal-meeting-commit:` / `goal-step-feedback:` / `goal-step-check:` -> `Implement`).
 /// 4. Hub-generated work wakeups in `worktree_edit` (except `:vpass:`) -> `Implement`.
 /// 5. Review scope/channel (`#reviews`, `pr:*`) or explicit review/re-review request phrase.
 /// 6. Lead triage or explicit planning thread/request (`rfcs` / `architecture` when read-only).
@@ -401,8 +403,9 @@ pub const fn resolve_turn_permission_profile(
 ///   CI `checks_failed` (`:cfail:`), `checks_passed` (`:cpass:`), and `:ready-merge:` wakeups,
 ///   blocker-unblocked and conflict `wakeup:` notifications, `work-queue:` handouts,
 ///   `subagent-work:` kickoffs, and goal execution wakeups `goal-plan:`, `goal-meeting-commit:`,
-///   and `goal-step-feedback:`) escalate to [`PermissionProfile::WorktreeEdit`] when the agent,
-///   driver, and project (`allow_agent_worktree_edit = true`) all opt in.
+///   `goal-step-feedback:`, `goal-step-check:`, and `goal-unblock:`) escalate to
+///   [`PermissionProfile::WorktreeEdit`] when the agent, driver, and project
+///   (`allow_agent_worktree_edit = true`) all opt in.
 /// - Read-only review wakeups (`autopilot:` / `PrHeadUpdated`), read-only subagent kickoffs
 ///   (`subagent-read:`), scheduled health checks (`autopilot-health:`), goal check-ins
 ///   (`goal-checkin:`), goal meeting discussion turns (`goal-meeting-discuss:`), GitHub-synced
@@ -487,6 +490,8 @@ pub fn is_bridge_system_orch_steer(msg: &Message) -> bool {
 /// - `goal-plan:...` (hub-posted autonomous goal planning wakeups)
 /// - `goal-meeting-commit:...` (Scribe Commit turn executing an agreed goal meeting plan)
 /// - `goal-step-feedback:...` (human iteration feedback on a qualitative checklist step)
+/// - `goal-step-check:...` (hub-posted qualitative checklist step verification wakeups on PR merge)
+/// - `goal-unblock:...` (hub-posted goal unblock huddle wakeups)
 #[must_use]
 pub fn is_bridge_system_work_wakeup(msg: &Message) -> bool {
     is_bridge_system_message(msg)
@@ -500,6 +505,8 @@ pub fn is_bridge_system_work_wakeup(msg: &Message) -> bool {
                 || trimmed.starts_with(GOAL_PLAN_EXTERNAL_REF_PREFIX)
                 || trimmed.starts_with(GOAL_MEETING_COMMIT_EXTERNAL_REF_PREFIX)
                 || trimmed.starts_with(GOAL_STEP_FEEDBACK_EXTERNAL_REF_PREFIX)
+                || trimmed.starts_with(GOAL_STEP_CHECK_EXTERNAL_REF_PREFIX)
+                || trimmed.starts_with(GOAL_UNBLOCK_HUDDLE_EXTERNAL_REF_PREFIX)
         })
 }
 
@@ -511,11 +518,13 @@ fn goal_system_turn_phase(msg: &Message) -> Option<TurnPhase> {
     let trimmed = msg.external_ref.as_deref()?.trim_start();
     if trimmed.starts_with(GOAL_PLAN_EXTERNAL_REF_PREFIX)
         || trimmed.starts_with(GOAL_MEETING_DISCUSS_EXTERNAL_REF_PREFIX)
+        || trimmed.starts_with(GOAL_UNBLOCK_HUDDLE_EXTERNAL_REF_PREFIX)
     {
         return Some(TurnPhase::Plan);
     }
     if trimmed.starts_with(GOAL_MEETING_COMMIT_EXTERNAL_REF_PREFIX)
         || trimmed.starts_with(GOAL_STEP_FEEDBACK_EXTERNAL_REF_PREFIX)
+        || trimmed.starts_with(GOAL_STEP_CHECK_EXTERNAL_REF_PREFIX)
     {
         return Some(TurnPhase::Implement);
     }

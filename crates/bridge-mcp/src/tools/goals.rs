@@ -8,11 +8,12 @@ use bridge_core::{
     GoalChecklistItem, GoalDirection, GoalEvidenceSource, GoalExperiment, GoalExperimentStatus,
     GoalFilter, GoalKind, GoalLinkKind, GoalMeetingRecap, GoalMeetingStatus, GoalStatus,
     MAX_GOAL_ATTACHMENT_IDS, MAX_GOAL_EXPERIMENT_HYPOTHESIS_CHARS, MAX_GOAL_EXPERIMENT_NOTES_CHARS,
-    MAX_GOAL_EXPERIMENT_TITLE_CHARS, MAX_GOAL_EXPERIMENTS_LIMIT, MAX_GOAL_STEP_ITEM_IDS,
-    MAX_GOAL_STEP_PROOF_CHARS, MAX_GOAL_STEP_SUMMARY_CHARS, MAX_MEMORY_BODY_CHARS,
-    MAX_MEMORY_SLUG_CHARS, MAX_MEMORY_TITLE_CHARS, MemberRole, MemoryConfidence, MemoryLink,
-    MemoryLinkRel, MemoryRecallMode, MemoryScope, MemorySource, ProjectMemory, RecordGoalEvidence,
-    SubmitGoalStep, UpdateGoal, UpsertGoalExperiment, slugify_memory_title,
+    MAX_GOAL_EXPERIMENT_TITLE_CHARS, MAX_GOAL_EXPERIMENTS_LIMIT, MAX_GOAL_STEERING_FOCUS_CHARS,
+    MAX_GOAL_STEP_ITEM_IDS, MAX_GOAL_STEP_PROOF_CHARS, MAX_GOAL_STEP_SUMMARY_CHARS,
+    MAX_MEMORY_BODY_CHARS, MAX_MEMORY_SLUG_CHARS, MAX_MEMORY_TITLE_CHARS, MemberRole,
+    MemoryConfidence, MemoryLink, MemoryLinkRel, MemoryRecallMode, MemoryScope, MemorySource,
+    ProjectMemory, RecordGoalEvidence, SubmitGoalStep, UpdateGoal, UpsertGoalExperiment,
+    slugify_memory_title,
 };
 pub use bridge_core::{authorize_goal_create, authorize_goal_evidence, authorize_goal_update};
 use serde::Deserialize;
@@ -184,7 +185,7 @@ fn goal_checklist_item_schema() -> Value {
 fn goal_upsert_tool_definition() -> ToolDefinition {
     ToolDefinition {
         name: "bridge_goal_upsert".to_string(),
-        description: "Create a new goal (omit goal_id) or update an existing goal (provide goal_id). Creating a goal without an explicit thread_id — or passing an ephemeral 'goal-draft' crafting session thread_id — automatically creates and binds a dedicated visible forum thread in category 'goals' (returned as thread_id) and archives the draft session; use that tracking thread for goal planning, progress rollups, and coordination instead of #general. Never accepts current_value — only hub-measured evidence backed by a passing verification run advances progress. Non-admins create draft goals, cannot activate/met/archive goals, cannot lock-change metrics after draft, and cannot tick qualitative checklist items.".to_string(),
+        description: "Create a new goal (omit goal_id) or update an existing goal (provide goal_id). Creating a goal without an explicit thread_id — or passing an ephemeral 'goal-draft' crafting session thread_id — automatically creates and binds a dedicated visible forum thread in category 'goals' (returned as thread_id) and archives the draft session; use that tracking thread for goal planning, progress rollups, and coordination instead of #general. Never accepts current_value — only hub-measured evidence backed by a passing verification run advances progress. Non-admins create draft goals, cannot activate/met/archive goals, cannot lock-change metrics after draft, cannot tick qualitative checklist items, and cannot set or clear steering_focus.".to_string(),
         input_schema: json!({
             "type": "object",
             "properties": {
@@ -210,7 +211,16 @@ fn goal_upsert_tool_definition() -> ToolDefinition {
                 "checkin_cadence": goal_cadence_schema(),
                 "stop_after_flat_checkins": { "type": "integer", "minimum": 1, "maximum": 50 },
                 "thread_id": { "type": "string" },
-                "clear_thread_id": { "type": "boolean" }
+                "clear_thread_id": { "type": "boolean" },
+                "steering_focus": {
+                    "type": "string",
+                    "maxLength": MAX_GOAL_STEERING_FOCUS_CHARS,
+                    "description": "Optional live operator priority directive guiding agents and meetings on this goal (admin-only)."
+                },
+                "clear_steering_focus": {
+                    "type": "boolean",
+                    "description": "Clear the operator steering_focus directive on an existing goal (admin-only)."
+                }
             },
             "required": [],
             "additionalProperties": false
@@ -240,7 +250,7 @@ pub(crate) fn goal_tool_definitions() -> Vec<ToolDefinition> {
         ),
         mk(
             "bridge_goal_get",
-            "Fetch a single goal with its links, server-computed progress, evidence timeline, meeting configs, active/recent meetings, checklist step submissions, and recent experiments.",
+            "Fetch a single goal with its links, server-computed progress, live UTC-day turn spend (goal.turns_used_today and per-agent goal.turns_by_agent), the operator's live priority directive (goal.steering_focus — always honor it first!), evidence timeline, meeting configs, active/recent meetings, checklist step submissions, and recent experiments.",
             json!({
                 "type": "object",
                 "properties": {
@@ -255,7 +265,7 @@ pub(crate) fn goal_tool_definitions() -> Vec<ToolDefinition> {
         goal_upsert_tool_definition(),
         mk(
             "bridge_goal_link",
-            "Add or remove a same-project many-to-many link between a goal and a milestone, work item, or forum thread (optionally targeting a specific checklist_item_id). Linking a work item or milestone makes PRs for linked items and their subtasks need an approval card to merge unless auto-merge is enabled on the goal; removing the link does not lift that.",
+            "Add or remove a same-project many-to-many link between a goal and a milestone, work item, or forum thread. For qualitative checklist goals, pass checklist_item_id on bridge_goal_link to associate the task or milestone with its checklist step, and call bridge_goal_step_submit with proof/attachments when the step is ready for human sign-off. Linking a work item or milestone makes PRs for linked items and their subtasks need an approval card to merge unless auto-merge is enabled on the goal; removing the link does not lift that.",
             json!({
                 "type": "object",
                 "properties": {
@@ -420,6 +430,74 @@ struct GoalUpsertArgs {
     thread_id: Option<String>,
     #[serde(default)]
     clear_thread_id: bool,
+    #[serde(default)]
+    steering_focus: Option<String>,
+    #[serde(default)]
+    clear_steering_focus: bool,
+}
+
+async fn create_goal_from_upsert_args(
+    state: &McpState,
+    caller: &McpCaller,
+    args: GoalUpsertArgs,
+) -> BridgeResult<Value> {
+    if args.steering_focus.is_some() || args.clear_steering_focus {
+        if !caller.role.is_admin() {
+            return Err(BridgeError::Forbidden);
+        }
+        if let Some(ref focus) = args.steering_focus
+            && focus.trim().chars().count() > MAX_GOAL_STEERING_FOCUS_CHARS
+        {
+            return Err(BridgeError::InvalidInput(format!(
+                "steering_focus exceeds {MAX_GOAL_STEERING_FOCUS_CHARS} characters"
+            )));
+        }
+    }
+    let project_slug =
+        require_non_empty("project_slug", args.project_slug.as_deref().unwrap_or(""))?;
+    let title = require_non_empty("title", args.title.as_deref().unwrap_or(""))?;
+    let kind = args.kind.unwrap_or_default();
+    let checklist = args.checklist.unwrap_or_default();
+    let status = authorize_goal_create(caller.role.is_admin(), args.status, kind, &checklist)?;
+    let goal = state
+        .store
+        .create_goal(CreateGoal {
+            project_slug,
+            title,
+            statement: args.statement.unwrap_or_default(),
+            kind,
+            status: Some(status),
+            metric_name: args.metric_name,
+            metric_unit: args.metric_unit,
+            direction: args.direction,
+            verify_suite: args.verify_suite,
+            baseline_value: args.baseline_value,
+            target_value: args.target_value,
+            checklist,
+            daily_turn_budget: args.daily_turn_budget,
+            checkin_cadence: args.checkin_cadence,
+            stop_after_flat_checkins: args.stop_after_flat_checkins,
+            thread_id: args.thread_id,
+            created_by: caller.agent_id.clone(),
+        })
+        .await?;
+    let goal = if args.steering_focus.is_some() && !args.clear_steering_focus {
+        state
+            .store
+            .update_goal(
+                &goal.id,
+                UpdateGoal {
+                    steering_focus: args.steering_focus,
+                    ..Default::default()
+                },
+                &caller.agent_id,
+                caller.role.is_admin(),
+            )
+            .await?
+    } else {
+        goal
+    };
+    serde_json::to_value(goal).map_err(|err| BridgeError::Storage(err.to_string()))
 }
 
 pub(crate) async fn handle_goal_upsert(
@@ -455,8 +533,8 @@ pub(crate) async fn handle_goal_upsert(
             stop_after_flat_checkins: args.stop_after_flat_checkins,
             thread_id: args.thread_id,
             clear_thread_id: args.clear_thread_id,
-            steering_focus: None,
-            clear_steering_focus: false,
+            steering_focus: args.steering_focus,
+            clear_steering_focus: args.clear_steering_focus,
         };
         let goal = state
             .store
@@ -465,35 +543,7 @@ pub(crate) async fn handle_goal_upsert(
         return serde_json::to_value(goal).map_err(|err| BridgeError::Storage(err.to_string()));
     }
 
-    let project_slug =
-        require_non_empty("project_slug", args.project_slug.as_deref().unwrap_or(""))?;
-    let title = require_non_empty("title", args.title.as_deref().unwrap_or(""))?;
-    let kind = args.kind.unwrap_or_default();
-    let checklist = args.checklist.unwrap_or_default();
-    let status = authorize_goal_create(caller.role.is_admin(), args.status, kind, &checklist)?;
-    let goal = state
-        .store
-        .create_goal(CreateGoal {
-            project_slug,
-            title,
-            statement: args.statement.unwrap_or_default(),
-            kind,
-            status: Some(status),
-            metric_name: args.metric_name,
-            metric_unit: args.metric_unit,
-            direction: args.direction,
-            verify_suite: args.verify_suite,
-            baseline_value: args.baseline_value,
-            target_value: args.target_value,
-            checklist,
-            daily_turn_budget: args.daily_turn_budget,
-            checkin_cadence: args.checkin_cadence,
-            stop_after_flat_checkins: args.stop_after_flat_checkins,
-            thread_id: args.thread_id,
-            created_by: caller.agent_id.clone(),
-        })
-        .await?;
-    serde_json::to_value(goal).map_err(|err| BridgeError::Storage(err.to_string()))
+    create_goal_from_upsert_args(state, caller, args).await
 }
 
 #[derive(Debug, Deserialize)]

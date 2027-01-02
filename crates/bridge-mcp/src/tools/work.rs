@@ -519,6 +519,8 @@ struct ItemCreateArgs {
     #[serde(default)]
     external_readonly: bool,
     #[serde(default)]
+    needs_human: bool,
+    #[serde(default)]
     milestone_id: Option<String>,
 }
 
@@ -556,7 +558,7 @@ pub(crate) async fn handle_item_create(
             blocked_by: args.blocked_by,
             acceptance_criteria: args.acceptance_criteria,
             external_readonly: args.external_readonly,
-            needs_human: false,
+            needs_human: args.needs_human,
             milestone_id: args.milestone_id,
             from_github_sync: false,
             allow_checks_event: false,
@@ -595,6 +597,8 @@ struct ItemUpdateArgs {
     blocked_by: Option<Vec<String>>,
     #[serde(default)]
     acceptance_criteria: Option<Vec<AcceptanceCriterion>>,
+    #[serde(default)]
+    needs_human: Option<bool>,
     #[serde(default)]
     milestone_id: Option<String>,
     #[serde(default)]
@@ -636,7 +640,7 @@ pub(crate) async fn handle_item_update(
                 milestone_id: args.milestone_id,
                 clear_milestone: args.clear_milestone,
                 archived: None,
-                needs_human: None,
+                needs_human: args.needs_human,
                 author_id: None,
                 author_model: bridge_core::AuthorModelPatch::Unchanged,
                 from_github_sync: false,

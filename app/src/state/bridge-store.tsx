@@ -169,6 +169,8 @@ interface BridgeStoreValue {
   subagents: SubagentTask[];
   memoryRevision: number;
   bumpMemoryRevision: () => void;
+  goalsRevision: number;
+  bumpGoalsRevision: () => void;
   latestSeq: number;
   bridges: BridgesStatusResponse;
   connectionState: ConnectionState;
@@ -207,11 +209,13 @@ interface BridgeStoreValue {
   }) => Promise<AttachmentMeta>;
   updateMyProfile: (payload: UpdateMyProfileInput) => Promise<UserProfile>;
   createThread: (payload: {
+    projectSlug?: string;
     title: string;
     body: string;
     category: string;
     tags: string[];
     pinned?: boolean;
+    silentToast?: boolean;
   }) => Promise<ForumThread>;
   createChannel: (name: string) => Promise<ProjectChannel>;
   refreshNotificationSettings: () => Promise<void>;
@@ -931,6 +935,10 @@ export function BridgeStoreProvider({ children }: { children: React.ReactNode })
   const [memoryRevision, setMemoryRevision] = useState<number>(0);
   const bumpMemoryRevision = useCallback(() => {
     setMemoryRevision((prev) => prev + 1);
+  }, []);
+  const [goalsRevision, setGoalsRevision] = useState<number>(0);
+  const bumpGoalsRevision = useCallback(() => {
+    setGoalsRevision((prev) => prev + 1);
   }, []);
   const [latestSeq, setLatestSeq] = useState<number>(0);
   const [bridges, setBridges] = useState<BridgesStatusResponse>(EMPTY_BRIDGES);
@@ -1696,6 +1704,12 @@ export function BridgeStoreProvider({ children }: { children: React.ReactNode })
           setMemoryRevision((prev) => prev + 1);
           break;
         }
+        case 'goal_updated':
+        case 'goal_deleted':
+        case 'goal_evidence_recorded': {
+          setGoalsRevision((prev) => prev + 1);
+          break;
+        }
         case 'user_profile_updated': {
           const profile = event.data;
           if (!profile?.handle) return;
@@ -2320,20 +2334,25 @@ export function BridgeStoreProvider({ children }: { children: React.ReactNode })
 
   const createThread = useCallback(
     async (payload: {
+      projectSlug?: string;
       title: string;
       body: string;
       category: string;
       tags: string[];
       pinned?: boolean;
+      silentToast?: boolean;
     }) => {
-      const slug = activeProjectRef.current || projects[0]?.slug;
+      const { projectSlug, silentToast, ...rest } = payload;
+      const slug = projectSlug?.trim() || activeProjectRef.current || projects[0]?.slug;
       if (!slug) throw new Error('No active project selected');
       const created = await api.createThread({
         project_slug: slug,
-        ...payload,
+        ...rest,
       });
       applyHubEvent({ type: 'thread_updated', data: created });
-      showToast('Thread created', 'success');
+      if (!silentToast) {
+        showToast('Thread created', 'success');
+      }
       return created;
     },
     [api, applyHubEvent, projects, showToast],
@@ -3644,6 +3663,8 @@ export function BridgeStoreProvider({ children }: { children: React.ReactNode })
       subagents,
       memoryRevision,
       bumpMemoryRevision,
+      goalsRevision,
+      bumpGoalsRevision,
       latestSeq,
       bridges,
       connectionState,
@@ -3795,6 +3816,8 @@ export function BridgeStoreProvider({ children }: { children: React.ReactNode })
       subagents,
       memoryRevision,
       bumpMemoryRevision,
+      goalsRevision,
+      bumpGoalsRevision,
       latestSeq,
       bridges,
       connectionState,

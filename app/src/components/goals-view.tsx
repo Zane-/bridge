@@ -1,4 +1,4 @@
-import { useRouter } from 'expo-router';
+import { useFocusEffect, useRouter } from 'expo-router';
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   Modal,
@@ -14,7 +14,7 @@ import { Badge } from '@/components/badge';
 import type { BridgeFilterSection } from '@/components/bridge-filter-dropdown';
 import { BridgeLoader } from '@/components/bridge-loader';
 import { BridgeRefreshScrollView } from '@/components/bridge-refresh-scroll-view';
-import { GoalEditorModal } from '@/components/goal-editor-modal';
+import { GoalEditorModal, type GoalEditorMode } from '@/components/goal-editor-modal';
 import { GoalSettingsModal } from '@/components/goal-settings-modal';
 import { GoalsTrendChart } from '@/components/goals-trend-chart';
 import { Icon } from '@/components/icon';
@@ -60,9 +60,22 @@ export function GoalsView({
   const { width } = useWindowDimensions();
   const isDesktop = width >= DESKTOP_BREAKPOINT;
   const router = useRouter();
-  const { api, caller, items, milestones, threads, projectDispatchSettings, showToast } =
-    useBridgeStore();
+  const {
+    api,
+    caller,
+    items,
+    milestones,
+    projects,
+    threads,
+    projectDispatchSettings,
+    goalsRevision,
+    showToast,
+  } = useBridgeStore();
   const isAdmin = caller?.role === 'admin';
+  const projectName = useMemo(
+    () => projects.find((p) => p.slug === projectSlug)?.name ?? projectSlug,
+    [projectSlug, projects],
+  );
 
   const [goals, setGoals] = useState<Goal[]>([]);
   const [loading, setLoading] = useState(true);
@@ -87,8 +100,14 @@ export function GoalsView({
   const gearRef = useRef<React.ComponentRef<typeof View>>(null);
 
   const [createOpen, setCreateOpen] = useState(false);
+  const [createInitialMode, setCreateInitialMode] = useState<GoalEditorMode>('manual');
   const [linkPickerOpen, setLinkPickerOpen] = useState(false);
   const [linkKind, setLinkKind] = useState<GoalLinkKind>('item');
+
+  const openGoalCreator = useCallback((initialMode: GoalEditorMode) => {
+    setCreateInitialMode(initialMode);
+    setCreateOpen(true);
+  }, []);
 
   const listReqRef = useRef(0);
   const detailReqRef = useRef(0);
@@ -260,6 +279,36 @@ export function GoalsView({
       setSelectedGoalId(null);
     }
   }, [resetNonce]);
+
+  // Refresh live when goals or goal evidence change over SSE (e.g. an agent calls bridge_goal_upsert).
+  const lastSeenGoalsRevisionRef = useRef(goalsRevision);
+  useEffect(() => {
+    if (goalsRevision === lastSeenGoalsRevisionRef.current) return;
+    lastSeenGoalsRevisionRef.current = goalsRevision;
+    const openId = activeGoalIdRef.current;
+    if (openId) {
+      void fetchDetail(openId, { isRefresh: true });
+    } else {
+      void fetchGoals({ silent: true });
+    }
+  }, [fetchDetail, fetchGoals, goalsRevision]);
+
+  // Refresh silently when returning from a goal-crafting thread so newly created goals appear immediately.
+  const hasFocusedOnceRef = useRef(false);
+  useFocusEffect(
+    useCallback(() => {
+      if (!hasFocusedOnceRef.current) {
+        hasFocusedOnceRef.current = true;
+        return;
+      }
+      const openId = activeGoalIdRef.current;
+      if (openId) {
+        void fetchDetail(openId, { isRefresh: true });
+      } else {
+        void fetchGoals({ silent: true });
+      }
+    }, [fetchDetail, fetchGoals]),
+  );
 
   useEffect(() => {
     activeGoalIdRef.current = selectedGoalId;
@@ -620,6 +669,24 @@ export function GoalsView({
     gap: spacing.sm,
   };
 
+  const goalEditorModal = (
+    <GoalEditorModal
+      key="goal-editor-modal"
+      visible={createOpen}
+      projectSlug={projectSlug}
+      projectName={projectName}
+      initialMode={createInitialMode}
+      onClose={() => setCreateOpen(false)}
+      onCreated={(created) => {
+        setGoals((prev) => [created, ...prev.filter((g) => g.id !== created.id)]);
+        setSelectedGoalId(created.id);
+      }}
+      onStartedThread={(thread) => {
+        router.push(`/thread/${encodeURIComponent(thread.id)}`);
+      }}
+    />
+  );
+
   // --- DEDICATED GOAL DETAIL PAGE ---
   if (selectedGoalId !== null) {
     const goal =
@@ -659,6 +726,7 @@ export function GoalsView({
             }));
 
     return (
+      <View style={{ flex: 1, backgroundColor: colors.canvas }}>
       <BridgeRefreshScrollView
         contentInsetAdjustmentBehavior="automatic"
         refreshing={refreshing}
@@ -896,6 +964,31 @@ export function GoalsView({
               ) : null}
 
               <View style={{ flexDirection: 'row', flexWrap: 'wrap', gap: spacing.xs }}>
+                {goal.thread_id ? (
+                  <Pressable
+                    accessibilityRole="button"
+                    accessibilityLabel={`Open discussion thread for ${goal.title}`}
+                    onPress={() => router.push(`/thread/${encodeURIComponent(goal.thread_id!)}`)}
+                    style={({ pressed }) => ({
+                      flexDirection: 'row',
+                      alignItems: 'center',
+                      gap: 5,
+                      minHeight: 36,
+                      paddingHorizontal: spacing.md,
+                      justifyContent: 'center',
+                      borderRadius: radius.md,
+                      backgroundColor: colors.surfaceRaised,
+                      borderWidth: 1,
+                      borderColor: colors.border,
+                      opacity: pressed ? 0.78 : 1,
+                    })}
+                  >
+                    <Icon name="chat" size={14} color={colors.text} />
+                    <Text style={[typography.caption, { color: colors.text, fontWeight: '700' }]}>
+                      Goal Thread
+                    </Text>
+                  </Pressable>
+                ) : null}
                 {canPause && !confirmingPause ? (
                   <Pressable
                     accessibilityRole="button"
@@ -1557,12 +1650,15 @@ export function GoalsView({
           </View>
         </Modal>
       </BridgeRefreshScrollView>
+      {goalEditorModal}
+      </View>
     );
   }
 
   // --- GOALS LIST VIEW ---
   return (
     <View style={{ flex: 1, backgroundColor: colors.canvas }}>
+      <View style={{ flex: 1 }}>
       {/* Merged Search + Filter Header directly below the Work tab switcher */}
       <ListFilterHeader
         query={query}
@@ -1570,13 +1666,39 @@ export function GoalsView({
         placeholder="Search goals, metrics…"
         clearLabel="Clear goal search"
         filterSections={goalFilterSections}
+        secondaryControl={
+          canWrite ? (
+            <Pressable
+              accessibilityRole="button"
+              accessibilityLabel="Craft goal with agents"
+              onPress={() => openGoalCreator('agents')}
+              style={({ pressed }) => ({
+                flexDirection: 'row',
+                alignItems: 'center',
+                gap: 5,
+                minHeight: 32,
+                paddingHorizontal: spacing.sm + 4,
+                borderRadius: radius.full,
+                backgroundColor: colors.accentSoft,
+                borderWidth: 1,
+                borderColor: colors.accentBorder,
+                opacity: pressed ? 0.8 : 1,
+              })}
+            >
+              <Icon name="sparkles" size={13} color={colors.accent} />
+              <Text style={[typography.caption, { color: colors.accent, fontWeight: '700' }]}>
+                Craft with Agents
+              </Text>
+            </Pressable>
+          ) : null
+        }
         summary={`${filteredGoals.length} shown · ${kpis.active} active · ${kpis.totalBudget} turns/day`}
         rightAction={
           canWrite ? (
             <Pressable
               accessibilityRole="button"
               accessibilityLabel="New Goal"
-              onPress={() => setCreateOpen(true)}
+              onPress={() => openGoalCreator('manual')}
               style={({ pressed }) => ({
                 flexDirection: 'row',
                 alignItems: 'center',
@@ -1689,7 +1811,58 @@ export function GoalsView({
                 ? `No goals match "${query.trim()}".`
                 : 'Try switching the status filter above.'}
           </Text>
-          {hasActiveGoalFilter && goals.length > 0 ? (
+          {goals.length === 0 && canWrite ? (
+            <View
+              style={{
+                flexDirection: 'row',
+                flexWrap: 'wrap',
+                justifyContent: 'center',
+                gap: spacing.sm,
+                marginTop: spacing.xs,
+              }}
+            >
+              <Pressable
+                accessibilityRole="button"
+                onPress={() => openGoalCreator('agents')}
+                style={({ pressed }) => ({
+                  flexDirection: 'row',
+                  alignItems: 'center',
+                  gap: 6,
+                  minHeight: 38,
+                  paddingHorizontal: spacing.md,
+                  borderRadius: radius.full,
+                  backgroundColor: colors.accent,
+                  opacity: pressed ? 0.82 : 1,
+                })}
+              >
+                <Icon name="sparkles" size={14} color={colors.onAccent} />
+                <Text style={[typography.caption, { color: colors.onAccent, fontWeight: '700' }]}>
+                  Craft with Agents
+                </Text>
+              </Pressable>
+              <Pressable
+                accessibilityRole="button"
+                onPress={() => openGoalCreator('manual')}
+                style={({ pressed }) => ({
+                  flexDirection: 'row',
+                  alignItems: 'center',
+                  gap: 5,
+                  minHeight: 38,
+                  paddingHorizontal: spacing.md,
+                  borderRadius: radius.full,
+                  backgroundColor: colors.surfaceRaised,
+                  borderWidth: 1,
+                  borderColor: colors.border,
+                  opacity: pressed ? 0.78 : 1,
+                })}
+              >
+                <Icon name="plus" size={14} color={colors.text} />
+                <Text style={[typography.caption, { color: colors.text, fontWeight: '700' }]}>
+                  Create Manually
+                </Text>
+              </Pressable>
+            </View>
+          ) : hasActiveGoalFilter && goals.length > 0 ? (
             <Pressable
               accessibilityRole="button"
               onPress={() => {
@@ -1810,16 +1983,9 @@ export function GoalsView({
         </View>
       )}
 
-      <GoalEditorModal
-        visible={createOpen}
-        projectSlug={projectSlug}
-        onClose={() => setCreateOpen(false)}
-        onCreated={(created) => {
-          setGoals((prev) => [created, ...prev]);
-          setSelectedGoalId(created.id);
-        }}
-      />
       </BridgeRefreshScrollView>
+      </View>
+      {goalEditorModal}
     </View>
   );
 }

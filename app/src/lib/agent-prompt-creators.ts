@@ -7,8 +7,17 @@
  */
 import type { AgentPresence } from '@/types/bridge';
 
-/** Channel every "With Agent" request is posted to. */
+/** Channel every one-shot "With Agent" request (Skills / Autopilots) is posted to. */
 export const AGENT_PROMPT_CHANNEL = 'general';
+
+/** Forum category used for collaborative "With Agents" goal-crafting threads. */
+export const GOAL_THREAD_CATEGORY = 'goals';
+
+/** Default tags applied to goal-crafting forum threads. */
+export const GOAL_THREAD_TAGS = ['goal'] as const;
+
+/** Maximum length for derived goal-crafting thread titles. */
+export const MAX_GOAL_THREAD_TITLE_CHARS = 120;
 
 /** Minimum trimmed length of the plain-English request. */
 export const AGENT_PROMPT_MIN_CHARS = 4;
@@ -24,6 +33,13 @@ export const AUTOPILOT_MCP_TOOLS = {
   list: 'bridge_autopilot_list',
   create: 'bridge_autopilot_create',
   update: 'bridge_autopilot_update',
+} as const;
+
+export const GOAL_MCP_TOOLS = {
+  list: 'bridge_goal_list',
+  get: 'bridge_goal_get',
+  upsert: 'bridge_goal_upsert',
+  link: 'bridge_goal_link',
 } as const;
 
 export interface AgentPromptPreset {
@@ -72,6 +88,29 @@ export const AUTOPILOT_PROMPT_PRESETS: readonly AgentPromptPreset[] = [
   {
     label: 'Daily stale PR audit',
     prompt: 'Run a daily health audit that flags stale PRs and idle work, posting a summary in #general.',
+  },
+];
+
+export const GOAL_PROMPT_PRESETS: readonly AgentPromptPreset[] = [
+  {
+    label: 'Performance benchmark',
+    prompt:
+      'Speed up a core flow with a measurable latency or throughput target verified by a benchmark suite.',
+  },
+  {
+    label: 'Quality & feel upgrade',
+    prompt:
+      'Make a core user experience feel noticeably smoother, more realistic, and higher craft, tracked with concrete qualitative criteria.',
+  },
+  {
+    label: 'Reliability & zero-bug bar',
+    prompt:
+      'Eliminate crashes, regressions, and edge-case bugs in a critical subsystem with clear pass/fail criteria.',
+  },
+  {
+    label: 'Test & CI coverage',
+    prompt:
+      'Raise automated unit and end-to-end test coverage on critical workflows so regressions are caught before merge.',
   },
 ];
 
@@ -246,4 +285,155 @@ export function validateAgentPromptSubmission({
     return `Add a bit more detail (at least ${AGENT_PROMPT_MIN_CHARS} characters).`;
   }
   return null;
+}
+
+export type GoalCraftPreference = 'auto' | 'numeric' | 'checklist';
+
+/** Cleans, strips leading `@`, and deduplicates selected agent handles (preserving order). */
+export function normalizeAgentHandles(agentIds: readonly string[]): string[] {
+  const seen = new Set<string>();
+  const out: string[] = [];
+  for (const raw of agentIds) {
+    const handle = cleanHandle(raw);
+    const key = handle.toLowerCase();
+    if (!handle || seen.has(key)) continue;
+    seen.add(key);
+    out.push(handle);
+  }
+  return out;
+}
+
+function truncateChars(raw: string, maxChars: number): string {
+  const chars = Array.from(raw);
+  if (chars.length <= maxChars) return raw;
+  return `${chars.slice(0, Math.max(1, maxChars - 1)).join('').trimEnd()}…`;
+}
+
+/**
+ * Derives a concise forum thread title for a collaborative goal-crafting thread from an optional
+ * working title or the first meaningful line of the user's plain-English brief.
+ */
+export function deriveGoalThreadTitle(
+  explicitTitle: string | null | undefined,
+  userPrompt: string,
+): string {
+  const cleanExplicit = (explicitTitle ?? '').replace(/\s+/g, ' ').trim();
+  if (cleanExplicit) {
+    const prefixed = /^goal\s*:/i.test(cleanExplicit) ? cleanExplicit : `Goal: ${cleanExplicit}`;
+    return truncateChars(prefixed, MAX_GOAL_THREAD_TITLE_CHARS);
+  }
+
+  const firstLine =
+    userPrompt
+      .split(/\r?\n/)
+      .map((line) => line.replace(/^[\s>#*\-•]+/, '').replace(/\s+/g, ' ').trim())
+      .find(Boolean) ?? '';
+  if (!firstLine) return 'Goal: New project goal';
+
+  const sentenceMatch = firstLine.match(/^(.{12,84}?)[.!?](?:\s|$)/);
+  const snippet = sentenceMatch ? sentenceMatch[1].trim() : truncateChars(firstLine, 76);
+  const prefixed = /^goal\s*:/i.test(snippet) ? snippet : `Goal: ${snippet}`;
+  return truncateChars(prefixed, MAX_GOAL_THREAD_TITLE_CHARS);
+}
+
+export interface GoalCraftPromptParams {
+  agentIds: readonly string[];
+  projectSlug: string;
+  projectName: string;
+  title?: string | null;
+  userPrompt: string;
+  preferredKind?: GoalCraftPreference;
+}
+
+/**
+ * Builds the opening post for a dedicated `goals` forum thread where the user and one or more
+ * explicitly `@mentioned` agents craft and agree on a goal before calling `bridge_goal_upsert`.
+ *
+ * Every selected agent is mentioned explicitly by `@handle` (never `@all`) so each chosen agent
+ * wakes directly even when the project has a triage `lead_agent`.
+ */
+export function buildGoalCraftPrompt({
+  agentIds,
+  projectSlug,
+  projectName,
+  title,
+  userPrompt,
+  preferredKind = 'auto',
+}: GoalCraftPromptParams): string {
+  const handles = normalizeAgentHandles(agentIds);
+  const mentionsLine = handles.map((h) => `@${h}`).join(' ');
+  const multi = handles.length > 1;
+  const slug = projectSlug.trim();
+  const name = projectName.trim() || slug;
+  const cleanTitle = (title ?? '').replace(/\s+/g, ' ').trim();
+
+  const intro = multi
+    ? `${mentionsLine} Let's collaborate to craft and agree on a new goal for **${name}** (\`${slug}\`) in this thread.`
+    : `${mentionsLine} Let's craft and agree on a new goal for **${name}** (\`${slug}\`) in this thread.`;
+
+  const metaLines: string[] = [];
+  if (cleanTitle) {
+    metaLines.push(`Working title: **${cleanTitle}**`);
+  }
+  if (preferredKind === 'numeric') {
+    metaLines.push('Preferred progress mode: **Numeric benchmark** (hub-measured metric).');
+  } else if (preferredKind === 'checklist') {
+    metaLines.push('Preferred progress mode: **Qualitative checklist** (human-verified criteria).');
+  }
+
+  const shapeStep = multi
+    ? '2. Share your perspectives, build on each other\u2019s ideas, and propose one concrete goal spec together — covering `title`, `statement` & constraints, `kind` (`numeric` with metric/unit/direction/verify_suite/baseline/target, or `checklist` with concrete verifiable steps), `checkin_cadence` (`manual`, `every_6h`, `daily`, or `on_merge`), `daily_turn_budget`, and `stop_after_flat_checkins`. Ask concise clarifying questions where helpful.'
+    : '2. Propose a sharp, concrete goal spec — covering `title`, `statement` & constraints, `kind` (`numeric` with metric/unit/direction/verify_suite/baseline/target, or `checklist` with concrete verifiable steps), `checkin_cadence` (`manual`, `every_6h`, `daily`, or `on_merge`), `daily_turn_budget`, and `stop_after_flat_checkins`. Ask concise clarifying questions where helpful.';
+
+  const lines: string[] = [intro];
+  if (metaLines.length > 0) {
+    lines.push('', ...metaLines);
+  }
+  lines.push(
+    '',
+    'What I want to achieve:',
+    quoteRequest(userPrompt),
+    '',
+    'How we\u2019ll craft this:',
+    `1. Inspect existing goals with \`${GOAL_MCP_TOOLS.list}\` (\`project_slug: "${slug}"\`) so we don\u2019t duplicate or conflict with an active objective.`,
+    shapeStep,
+    `3. **Wait until we agree before creating the goal** (unless I ask you to create it right away). Once I confirm, call \`${GOAL_MCP_TOOLS.upsert}\` with \`project_slug: "${slug}"\`, \`status: "draft"\`, and \`thread_id\` set to this thread\u2019s ID (from the \`thread:<id>\` channel) so the goal binds directly to this conversation without creating a second thread.`,
+    '4. Reply with a short summary of the created draft goal so I can review and activate it from the Goals tab.',
+  );
+
+  return lines.join('\n');
+}
+
+export interface GoalCraftSubmission {
+  agentIds: readonly string[];
+  projectSlug: string | null | undefined;
+  userPrompt: string | null | undefined;
+}
+
+/** Returns a user-facing validation error, or `null` when the goal-crafting thread can be started. */
+export function validateGoalCraftSubmission({
+  agentIds,
+  projectSlug,
+  userPrompt,
+}: GoalCraftSubmission): string | null {
+  if (!projectSlug?.trim()) return 'Select a project first.';
+  if (normalizeAgentHandles(agentIds).length === 0) {
+    return 'Select at least one agent to collaborate with.';
+  }
+  const prompt = userPrompt?.trim() ?? '';
+  if (!prompt) return 'Describe what you want this goal to achieve.';
+  if (Array.from(prompt).length < AGENT_PROMPT_MIN_CHARS) {
+    return `Add a bit more detail (at least ${AGENT_PROMPT_MIN_CHARS} characters).`;
+  }
+  return null;
+}
+
+/** Short human-readable summary of the selected collaborating agents for buttons and toasts. */
+export function formatSelectedAgentsSummary(agents: readonly AgentPresence[]): string {
+  if (agents.length === 0) return '';
+  if (agents.length === 1) return `@${cleanHandle(agents[0].agent_id)}`;
+  if (agents.length === 2) {
+    return `@${cleanHandle(agents[0].agent_id)} & @${cleanHandle(agents[1].agent_id)}`;
+  }
+  return `${agents.length} agents`;
 }

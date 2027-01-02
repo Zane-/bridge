@@ -41,15 +41,18 @@ export function goalStatusTone(status: GoalStatus): BadgeTone {
 }
 
 export function goalCadenceLabel(cadence: GoalCheckinCadence): string {
-  switch (cadence) {
+  switch (cadence as string) {
     case 'manual':
       return 'Manual check-ins';
     case 'every_6h':
+    case 'every6h':
       return 'Every 6h';
     case 'daily':
       return 'Daily';
     case 'on_merge':
       return 'On merge';
+    default:
+      return cadence;
   }
 }
 

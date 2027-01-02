@@ -8,12 +8,21 @@ import {
   AUTOPILOT_PROMPT_PRESETS,
   applyPromptPreset,
   buildAutopilotAgentPrompt,
+  buildGoalCraftPrompt,
   buildSkillAgentPrompt,
+  deriveGoalThreadTitle,
+  formatSelectedAgentsSummary,
+  GOAL_MCP_TOOLS,
+  GOAL_PROMPT_PRESETS,
+  GOAL_THREAD_CATEGORY,
+  GOAL_THREAD_TAGS,
   isHumanPresence,
+  normalizeAgentHandles,
   SKILL_MCP_TOOLS,
   SKILL_PROMPT_PRESETS,
   sortSelectableAgents,
   validateAgentPromptSubmission,
+  validateGoalCraftSubmission,
 } from '../src/lib/agent-prompt-creators.ts';
 
 function agent(agent_id, display_name, online, extra = {}) {
@@ -259,4 +268,108 @@ test('validateAgentPromptSubmission requires a project, an agent, and a 4+ char 
 test('validateAgentPromptSubmission checks the project before the agent and the prompt', () => {
   assert.match(validateAgentPromptSubmission({ agentId: '', projectSlug: '', userPrompt: '' }), /project/i);
   assert.match(validateAgentPromptSubmission({ agentId: '', projectSlug: 'p', userPrompt: '' }), /agent/i);
+});
+
+// ---------- Collaborative Goal Crafting (multi-agent) ----------
+
+test('GOAL_PROMPT_PRESETS are 3-4 unique non-empty chips and GOAL_MCP_TOOLS are locked', () => {
+  assert.ok(GOAL_PROMPT_PRESETS.length >= 3 && GOAL_PROMPT_PRESETS.length <= 4);
+  const labels = new Set(GOAL_PROMPT_PRESETS.map((p) => p.label));
+  assert.equal(labels.size, GOAL_PROMPT_PRESETS.length);
+  for (const p of GOAL_PROMPT_PRESETS) {
+    assert.ok(p.label.trim().length > 0);
+    assert.ok(p.prompt.trim().length >= 4);
+  }
+  assert.equal(GOAL_THREAD_CATEGORY, 'goals');
+  assert.deepEqual([...GOAL_THREAD_TAGS], ['goal']);
+  assert.deepEqual(GOAL_MCP_TOOLS, {
+    list: 'bridge_goal_list',
+    get: 'bridge_goal_get',
+    upsert: 'bridge_goal_upsert',
+    link: 'bridge_goal_link',
+  });
+});
+
+test('normalizeAgentHandles strips @, trims, and deduplicates case-insensitively', () => {
+  assert.deepEqual(
+    normalizeAgentHandles([' @claude-dev ', 'gemini-dev', 'CLAUDE-DEV', '', '  ', '@@codex']),
+    ['claude-dev', 'gemini-dev', 'codex'],
+  );
+});
+
+test('deriveGoalThreadTitle uses explicit title or extracts first line of prompt with Goal: prefix', () => {
+  assert.equal(
+    deriveGoalThreadTitle('Cut checkout latency 10x', 'ignored prompt'),
+    'Goal: Cut checkout latency 10x',
+  );
+  assert.equal(
+    deriveGoalThreadTitle('Goal: Already prefixed', 'ignored'),
+    'Goal: Already prefixed',
+  );
+  assert.equal(
+    deriveGoalThreadTitle('', 'Make editor rendering feel ultra responsive. Support desktop and mobile.'),
+    'Goal: Make editor rendering feel ultra responsive',
+  );
+  assert.equal(deriveGoalThreadTitle('', '   '), 'Goal: New project goal');
+});
+
+test('buildGoalCraftPrompt mentions every selected agent explicitly (never @all) and requires agreement before upsert', () => {
+  const multi = buildGoalCraftPrompt({
+    agentIds: ['dev-a', '@dev-b', 'DEV-A'],
+    projectSlug: 'acme-app',
+    projectName: 'Acme App',
+    title: 'Polish editor responsiveness',
+    userPrompt: 'Smooth frame pacing, crisp interactions, zero dropped input.',
+    preferredKind: 'checklist',
+  });
+  assert.ok(multi.startsWith('@dev-a @dev-b '));
+  assert.ok(!multi.includes('@all'));
+  assert.match(multi, /collaborate to craft and agree on a new goal for \*\*Acme App\*\* \(`acme-app`\)/);
+  assert.ok(multi.includes('Working title: **Polish editor responsiveness**'));
+  assert.ok(multi.includes('Qualitative checklist'));
+  assert.ok(multi.includes('> Smooth frame pacing, crisp interactions, zero dropped input.'));
+  assert.ok(multi.includes('`bridge_goal_list` (`project_slug: "acme-app"`)'));
+  assert.ok(multi.includes('`bridge_goal_upsert`'));
+  assert.ok(multi.includes('`thread_id`'));
+  assert.ok(multi.includes('`every_6h`'));
+  assert.match(multi, /Wait until we agree before creating the goal/);
+
+  const single = buildGoalCraftPrompt({
+    agentIds: ['dev-a'],
+    projectSlug: 'acme-app',
+    projectName: '',
+    userPrompt: 'Cut request latency below 4ms',
+    preferredKind: 'numeric',
+  });
+  assert.ok(single.startsWith('@dev-a Let\'s craft and agree'));
+  assert.match(single, /\*\*acme-app\*\* \(`acme-app`\)/);
+  assert.ok(single.includes('Numeric benchmark'));
+  assert.ok(!single.includes('Working title:'));
+});
+
+test('validateGoalCraftSubmission validates project, at least one agent, and 4+ char brief', () => {
+  const ok = { agentIds: ['dev-a', 'dev-b'], projectSlug: 'acme-app', userPrompt: 'Faster builds' };
+  assert.equal(validateGoalCraftSubmission(ok), null);
+  assert.match(validateGoalCraftSubmission({ ...ok, projectSlug: '' }), /project/i);
+  assert.match(validateGoalCraftSubmission({ ...ok, agentIds: [] }), /at least one agent/i);
+  assert.match(validateGoalCraftSubmission({ ...ok, agentIds: ['  ', '@'] }), /at least one agent/i);
+  assert.match(validateGoalCraftSubmission({ ...ok, userPrompt: '' }), /describe/i);
+  assert.match(validateGoalCraftSubmission({ ...ok, userPrompt: 'abc' }), /at least 4/);
+});
+
+test('formatSelectedAgentsSummary formats 0, 1, 2, and 3+ agents cleanly', () => {
+  assert.equal(formatSelectedAgentsSummary([]), '');
+  assert.equal(formatSelectedAgentsSummary([agent('dev-a', 'Dev A', true)]), '@dev-a');
+  assert.equal(
+    formatSelectedAgentsSummary([agent('dev-a', 'Dev A', true), agent('dev-b', 'Dev B', true)]),
+    '@dev-a & @dev-b',
+  );
+  assert.equal(
+    formatSelectedAgentsSummary([
+      agent('dev-a', 'Dev A', true),
+      agent('dev-b', 'Dev B', true),
+      agent('dev-c', 'Dev C', false),
+    ]),
+    '3 agents',
+  );
 });

@@ -11,6 +11,11 @@ mod call_actions;
 mod call_wrapup;
 mod calls;
 mod context;
+mod dictation;
+mod dictation_context;
+mod dictation_homophones;
+mod dictation_llm;
+mod dictation_local;
 mod dispatch;
 pub(crate) mod dispatch_config;
 pub(crate) mod events;
@@ -98,6 +103,7 @@ pub fn api_router() -> Router<AppState> {
         .merge(skills::routes())
         .merge(memories::routes())
         .merge(context::routes())
+        .merge(dictation::routes())
         .merge(files::routes())
         .merge(reports::routes())
         .merge(goals::routes())

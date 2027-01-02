@@ -578,6 +578,7 @@ export function GoalMeetingEditorModal({
                           accessibilityRole="checkbox"
                           accessibilityLabel={`Include ${agent.display_name || agent.agent_id} in meeting`}
                           accessibilityState={{ checked: active, disabled: saving }}
+                          aria-checked={active}
                           disabled={saving}
                           onPress={() => toggleParticipant(agent.agent_id)}
                           style={{

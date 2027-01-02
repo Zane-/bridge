@@ -668,6 +668,7 @@ export function GoalSettingsModal({
                             accessibilityRole="checkbox"
                             accessibilityLabel={`Assign ${agent.display_name || agent.agent_id} to goal crew`}
                             accessibilityState={{ checked: active, disabled: saving }}
+                            aria-checked={active}
                             disabled={saving}
                             onPress={() => handleToggleCrewMember(agent.agent_id)}
                             style={{

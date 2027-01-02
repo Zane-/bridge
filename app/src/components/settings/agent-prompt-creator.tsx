@@ -61,6 +61,7 @@ export function CreatorTabSwitcher<K extends string>({
             key={tab.key}
             accessibilityRole="tab"
             accessibilityState={{ selected: active, disabled }}
+            aria-selected={active}
             disabled={disabled}
             onPress={() => {
               if (active) return;

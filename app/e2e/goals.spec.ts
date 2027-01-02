@@ -3,7 +3,10 @@ import { expect, type Page } from '@playwright/test';
 import { signIn, test } from './fixtures';
 
 const tab = (page: Page, name: string) =>
-  page.getByRole('tab', { name: new RegExp(`^${name}\\b`) }).first();
+  page.getByRole('tab', { name: new RegExp(`^${name}\\b`) }).filter({ visible: true }).first();
+
+const visibleText = (page: Page, text: string | RegExp) =>
+  page.getByText(text).filter({ visible: true }).first();
 
 test('creates a qualitative checklist goal on fullscreen /goal/:id with tabs, settings, work, meetings, and Goal Thread', async ({
   page,
@@ -45,9 +48,9 @@ test('creates a qualitative checklist goal on fullscreen /goal/:id with tabs, se
   // Submit the draft goal and wait for navigation to the fullscreen /goal/:id route.
   await page.getByRole('button', { name: 'Create goal' }).click();
   await expect(page).toHaveURL(/\/goal\/[^/?#]+$/);
-  await expect(page.getByText('Polish editor responsiveness').first()).toBeVisible();
-  await expect(page.getByText('Every 6h').first()).toBeVisible();
-  await expect(page.getByText('Zero dropped input frames').first()).toBeVisible();
+  await expect(visibleText(page, 'Polish editor responsiveness')).toBeVisible();
+  await expect(visibleText(page, 'Every 6h')).toBeVisible();
+  await expect(visibleText(page, 'Zero dropped input frames')).toBeVisible();
   await expect(tab(page, 'Overview')).toBeVisible();
   await expect(tab(page, 'Work')).toBeVisible();
   await expect(tab(page, 'Meetings')).toBeVisible();
@@ -171,9 +174,9 @@ test('creates a qualitative checklist goal on fullscreen /goal/:id with tabs, se
 
   // Return to Goals list and verify the card shows updated budget and active work.
   await page.getByRole('button', { name: 'All Goals' }).click();
-  await expect(page.getByText('45 turns/day').first()).toBeVisible();
-  await expect(page.getByText('1 in progress').first()).toBeVisible();
-  await expect(page.getByText('Optimize brush frame pacing').first()).toBeVisible();
+  await expect(visibleText(page, '45 turns/day')).toBeVisible();
+  await expect(visibleText(page, '1 in progress')).toBeVisible();
+  await expect(visibleText(page, 'Optimize brush frame pacing')).toBeVisible();
 
   // Re-open the fullscreen goal detail page and jump to its dedicated conversation thread.
   await page.getByRole('button', { name: 'Open goal Polish editor responsiveness' }).click();

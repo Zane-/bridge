@@ -1807,6 +1807,7 @@ export function GoalDetailScreen({
                       accessibilityRole="tab"
                       accessibilityLabel={tab.label}
                       accessibilityState={{ selected: active }}
+                      aria-selected={active}
                       onPress={() => {
                         if (active) return;
                         selectionHaptic();
@@ -2023,6 +2024,7 @@ export function GoalDetailScreen({
                                 <Pressable
                                   accessibilityRole="checkbox"
                                   accessibilityState={{ checked: step.done, disabled: !isAdmin || mutating }}
+                                  aria-checked={step.done}
                                   disabled={!isAdmin || mutating}
                                   onPress={() => void handleToggleChecklist(step.id)}
                                   style={({ pressed }) => ({

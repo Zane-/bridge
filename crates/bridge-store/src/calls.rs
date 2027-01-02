@@ -13,7 +13,15 @@ use crate::call_wrapup;
 use crate::floor;
 use crate::helpers::{map_sqlite_err, require_non_empty};
 
-const CALL_COLUMNS: &str = "id, project_slug, title, started_by, started_at, ended_at, ended_by";
+/// The eighth column is what the owner chose, in Settings or else in this call, undone by a member
+/// having been in the call. The last says whether Settings chose it.
+const CALL_COLUMNS: &str = "id, project_slug, title, started_by, started_at, ended_at, ended_by, \
+    CASE (SELECT agent_actions FROM voice_settings WHERE id = 1) \
+        WHEN 'always' THEN 1 WHEN 'never' THEN 0 ELSE agents_can_act != 0 END \
+    AND NOT EXISTS (SELECT 1 FROM call_participants p \
+        JOIN api_tokens t ON LOWER(t.agent_id) = LOWER(p.agent_id) \
+        WHERE p.call_id = calls.id AND p.kind = 'human' AND t.member_id IS NOT NULL), \
+    COALESCE((SELECT agent_actions FROM voice_settings WHERE id = 1), 'per_call') != 'per_call'";
 
 fn row_to_call(row: &Row<'_>) -> rusqlite::Result<Call> {
     Ok(Call {
@@ -25,6 +33,8 @@ fn row_to_call(row: &Row<'_>) -> rusqlite::Result<Call> {
         ended_at: row.get(5)?,
         ended_by: row.get(6)?,
         participants: Vec::new(),
+        agents_can_act: row.get(7)?,
+        actions_fixed: row.get(8)?,
         health: None,
         usage: None,
         hands: Vec::new(),
@@ -194,6 +204,37 @@ pub(crate) fn start_call(
     tx.commit()
         .map_err(|err| map_sqlite_err("commit call start", &err))?;
     Ok((call, true))
+}
+
+/// Lets a running call's agents change the hub, or stops them.
+pub(crate) fn set_agents_can_act(
+    conn: &mut Connection,
+    id: &str,
+    enabled: bool,
+) -> BridgeResult<Call> {
+    let tx = conn
+        .transaction_with_behavior(TransactionBehavior::Immediate)
+        .map_err(|err| map_sqlite_err("begin call actions", &err))?;
+    if require_active_call(&tx, id)?.actions_fixed {
+        return Err(BridgeError::Conflict(
+            "Settings decides this for every call: change it in Settings, Voice Calls".to_string(),
+        ));
+    }
+    tx.execute(
+        "UPDATE calls SET agents_can_act = ?2 WHERE id = ?1",
+        params![id, enabled],
+    )
+    .map_err(|err| map_sqlite_err("set call actions", &err))?;
+    let call = require_call(&tx, id)?;
+    // Returning here drops the transaction, which undoes the change.
+    if enabled && !call.agents_can_act {
+        return Err(BridgeError::Conflict(
+            "agents only read in a call a member has been in".to_string(),
+        ));
+    }
+    tx.commit()
+        .map_err(|err| map_sqlite_err("commit call actions", &err))?;
+    Ok(call)
 }
 
 /// Puts someone in a running call, again if they had left. Re-inviting an agent who is already

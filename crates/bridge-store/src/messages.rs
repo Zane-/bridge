@@ -7,12 +7,15 @@ use bridge_core::{
     AUTOPILOT_EXTERNAL_REF_PREFIX, AUTOPILOT_HEALTH_EXTERNAL_REF_PREFIX,
     AUTOPILOT_WORK_EXTERNAL_REF_PREFIX, AgentRole, BridgeError, BridgeResult,
     DAILY_REPORT_EXTERNAL_REF_PREFIX, DEFAULT_MESSAGE_LIMIT, ForumThread,
-    GOAL_CHECKIN_EXTERNAL_REF_PREFIX, HEALTH_ALERT_EXTERNAL_REF_PREFIX, MAX_MESSAGE_LIMIT, Message,
-    MessageRead, MessageReadEvent, MessageSource, ORCH_STEER_EXTERNAL_REF_PREFIX, Origin,
-    PostMessage, RESTART_DROP_EXTERNAL_REF_PREFIX, ReadMessagesFilter,
-    SUBAGENT_READ_EXTERNAL_REF_PREFIX, SUBAGENT_WORK_EXTERNAL_REF_PREFIX, SYSTEM_AUTHOR_ID,
-    WAKEUP_EXTERNAL_REF_PREFIX, WORK_QUEUE_EXTERNAL_REF_PREFIX, extract_mentions, now_rfc3339,
-    resolve_mentions_against_agents,
+    GOAL_AUTO_RESUME_EXTERNAL_REF_PREFIX, GOAL_CHECKIN_EXTERNAL_REF_PREFIX,
+    GOAL_MEETING_COMMIT_EXTERNAL_REF_PREFIX, GOAL_MEETING_DISCUSS_EXTERNAL_REF_PREFIX,
+    GOAL_MEETING_NOTE_EXTERNAL_REF_PREFIX, GOAL_MEETING_RECAP_EXTERNAL_REF_PREFIX,
+    GOAL_PLAN_EXTERNAL_REF_PREFIX, GOAL_STEP_FEEDBACK_EXTERNAL_REF_PREFIX,
+    HEALTH_ALERT_EXTERNAL_REF_PREFIX, MAX_MESSAGE_LIMIT, Message, MessageRead, MessageReadEvent,
+    MessageSource, ORCH_STEER_EXTERNAL_REF_PREFIX, Origin, PostMessage,
+    RESTART_DROP_EXTERNAL_REF_PREFIX, ReadMessagesFilter, SUBAGENT_READ_EXTERNAL_REF_PREFIX,
+    SUBAGENT_WORK_EXTERNAL_REF_PREFIX, SYSTEM_AUTHOR_ID, WAKEUP_EXTERNAL_REF_PREFIX,
+    WORK_QUEUE_EXTERNAL_REF_PREFIX, extract_mentions, now_rfc3339, resolve_mentions_against_agents,
 };
 use rusqlite::types::Value;
 use rusqlite::{Connection, OptionalExtension, Row, TransactionBehavior, params, params_from_iter};
@@ -429,11 +432,20 @@ fn insert_in_tx(
     })
 }
 
+/// What a posting session is serving, which decides whom its message comes from.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum Serving {
+    /// A dispatched run, when the session names one.
+    Run(Option<String>),
+    /// A voice call whose actions are on.
+    Call,
+}
+
 /// Appends a message, deduplicating by `external_ref` and updating `forum_threads` for `thread:<id>`.
 pub(crate) fn post_message(
     conn: &mut Connection,
     input: PostMessage,
-    session_run_id: Option<&str>,
+    serving: &Serving,
     mentions: Mentions,
 ) -> BridgeResult<PostedMessageOutcome> {
     // `wakeup:`, `autoclose:`, `goal-checkin:` and `work-queue:` refs are reserved for
@@ -481,6 +493,13 @@ pub(crate) fn post_message(
                 ORCH_STEER_EXTERNAL_REF_PREFIX,
                 AC_OPEN_ON_MERGE_EXTERNAL_REF_PREFIX,
                 RESTART_DROP_EXTERNAL_REF_PREFIX,
+                GOAL_PLAN_EXTERNAL_REF_PREFIX,
+                GOAL_MEETING_DISCUSS_EXTERNAL_REF_PREFIX,
+                GOAL_MEETING_COMMIT_EXTERNAL_REF_PREFIX,
+                GOAL_MEETING_RECAP_EXTERNAL_REF_PREFIX,
+                GOAL_MEETING_NOTE_EXTERNAL_REF_PREFIX,
+                GOAL_AUTO_RESUME_EXTERNAL_REF_PREFIX,
+                GOAL_STEP_FEEDBACK_EXTERNAL_REF_PREFIX,
             ] {
                 if trimmed.starts_with(prefix) {
                     return Err(BridgeError::InvalidInput(format!(
@@ -493,10 +512,24 @@ pub(crate) fn post_message(
     let tx = conn
         .transaction_with_behavior(TransactionBehavior::Immediate)
         .map_err(|err| map_sqlite_err("begin post_message tx", &err))?;
+    let session_run_id = match serving {
+        Serving::Run(run_id) => run_id.as_deref(),
+        Serving::Call => None,
+    };
+    let author_id = input.author_id.clone();
     let outcome = match mentions {
         Mentions::Named => insert_session_message_in_tx(&tx, input, session_run_id)?,
         Mentions::Nobody => insert_in_tx(&tx, input, &[], session_run_id, None, true)?,
     };
+    // With no run to name, the insert took the origin of whatever runs the agent is on.
+    if *serving == Serving::Call && outcome.is_new {
+        let origin = crate::origin::of_call(&tx, author_id.trim())?;
+        tx.execute(
+            "UPDATE messages SET origin_json = ?1 WHERE seq = ?2",
+            params![crate::origin::encode(origin.as_ref())?, outcome.message.seq],
+        )
+        .map_err(|err| map_sqlite_err("record call message origin", &err))?;
+    }
     tx.commit()
         .map_err(|err| map_sqlite_err("commit post_message tx", &err))?;
     Ok(outcome)

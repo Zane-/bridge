@@ -10,6 +10,8 @@ const FALLBACK_GLYPH: Record<IconName, string> = {
   chat: '●',
   reviews: '✓',
   board: '▤',
+  flows: '⎇',
+  play: '▶',
   hub: '◉',
   check: '✓',
   'check-circle': '✓',
@@ -70,6 +72,7 @@ const FALLBACK_GLYPH: Record<IconName, string> = {
   'stop-square': '■',
   info: 'ⓘ',
   expand: '⤢',
+  'arrow-up': '↑',
 };
 
 export function Icon({ name, size = 18, color }: IconProps) {

@@ -22,14 +22,14 @@ use bridge_core::resolve_goal_decision_transition;
 use bridge_core::{
     AgentDispatchSettings, AgentPresence, AgentRole, ApprovalKind, ApprovalOptionInput,
     ApprovalOptionSpec, ApprovalRequest, ApprovalState, BridgeError, BridgeResult, CreateApproval,
-    CreateGoalCheckin, CreateThread, FinalizeGoalCheckin, GOAL_CHECKIN_DAILY_SECS,
-    GOAL_CHECKIN_EVERY6H_SECS, GOAL_CHECKIN_EXTERNAL_REF_PREFIX, Goal, GoalCheckin,
-    GoalCheckinCadence, GoalCheckinStatus, GoalCheckinTrigger, GoalEvidence, GoalEvidenceSource,
-    GoalKind, GoalLinkKind, GoalStatus, GoalStopReason, HubEvent, ItemFilter, ItemKind, ItemStatus,
-    MessageSource, Milestone, PostMessage, ProjectDispatchSettings, SYSTEM_AUTHOR_ID,
-    VerificationFilter, VerificationRun, VerificationState, VerifySuite, WorkItem, is_expired,
-    model_family, now_utc, parse_metric_from_log, parse_timestamp, start_of_utc_day,
-    thread_channel, utc_date_key,
+    CreateGoalCheckin, CreateThread, FinalizeGoalCheckin, ForumThread, GOAL_CHECKIN_DAILY_SECS,
+    GOAL_CHECKIN_EVERY6H_SECS, GOAL_CHECKIN_EXTERNAL_REF_PREFIX, Goal, GoalAutonomyLevel,
+    GoalCheckin, GoalCheckinCadence, GoalCheckinStatus, GoalCheckinTrigger, GoalEvidence,
+    GoalEvidenceSource, GoalKind, GoalLinkKind, GoalStatus, GoalStopReason, HubEvent, ItemFilter,
+    ItemKind, ItemStatus, MessageSource, Milestone, MilestoneStatus, PostMessage,
+    ProjectDispatchSettings, SYSTEM_AUTHOR_ID, VerificationFilter, VerificationRun,
+    VerificationState, VerifySuite, WorkItem, is_expired, model_family, now_utc,
+    parse_metric_from_log, parse_timestamp, start_of_utc_day, thread_channel, utc_date_key,
 };
 use bridge_mcp::{VerifyRequest, start_verifications};
 use tokio::sync::{broadcast, watch};
@@ -159,6 +159,74 @@ pub(crate) async fn trigger_goal_checkin_now(
     ))
 }
 
+/// Kicks off an immediate Round 1 check-in when an admin activates a `draft` goal for the first
+/// time, and launches a write-enabled kickoff planning wave when the goal has agent edits enabled
+/// and zero open linked tasks or milestones.
+pub(crate) async fn trigger_goal_checkin_on_activate(state: &AppState, goal: &Goal) {
+    if goal.status != GoalStatus::Active || is_dispatch_paused(state).await {
+        return;
+    }
+    let has_any_checkin = state
+        .store
+        .list_goal_checkins(&goal.id, 1)
+        .await
+        .map_or(true, |rows| !rows.is_empty());
+    if !has_any_checkin {
+        let trigger_ref = format!("activate:{}", goal.id);
+        if let Err(err) =
+            start_goal_checkin(state, goal, GoalCheckinTrigger::Manual, &trigger_ref, false).await
+        {
+            warn!(goal = %goal.id, error = %err, "activation goal check-in failed");
+        }
+    }
+
+    let latest = state
+        .store
+        .get_goal(&goal.id)
+        .await
+        .ok()
+        .flatten()
+        .unwrap_or_else(|| goal.clone());
+    if latest.status != GoalStatus::Active
+        || !latest.autonomy.agent_edits
+        || latest.autonomy.autonomy_level == GoalAutonomyLevel::Advise
+    {
+        return;
+    }
+    let (linked_items, linked_milestones) = load_linked_entities(state, &latest).await;
+    let has_open_items = linked_items.iter().any(|item| {
+        item.archived_at.is_none()
+            && !matches!(item.status, ItemStatus::Merged | ItemStatus::Closed)
+    });
+    let has_open_milestones = linked_milestones
+        .iter()
+        .any(|ms| ms.status != MilestoneStatus::Completed);
+    if !has_open_items
+        && !has_open_milestones
+        && let Err(err) = crate::goal_meetings::trigger_goal_plan_on_activate(state, &latest).await
+    {
+        warn!(goal = %latest.id, error = %err, "activation kickoff goal planning failed");
+    }
+}
+
+/// Triggers an immediate check-in after an approved checklist step sign-off completes every
+/// checklist item, so the hub pauses the goal and opens the `goal_met_signoff` Decision card.
+pub(crate) async fn trigger_goal_checkin_for_step_met(
+    state: &AppState,
+    goal: &Goal,
+    submission_id: &str,
+) {
+    if goal.status != GoalStatus::Active {
+        return;
+    }
+    let trigger_ref = format!("step-met:{}", submission_id.trim());
+    if let Err(err) =
+        start_goal_checkin(state, goal, GoalCheckinTrigger::Manual, &trigger_ref, false).await
+    {
+        warn!(goal = %goal.id, submission = %submission_id, error = %err, "step-met goal check-in failed");
+    }
+}
+
 async fn run_due_goal_checkins(state: &AppState) {
     if is_dispatch_paused(state).await {
         return;
@@ -182,18 +250,17 @@ async fn run_due_goal_checkins(state: &AppState) {
             ),
             GoalCheckinCadence::Manual | GoalCheckinCadence::OnMerge => continue,
         };
-        let last_ref = state
-            .store
-            .list_goal_checkins(&goal.id, 1)
-            .await
-            .ok()
-            .and_then(|rows| rows.into_iter().next())
-            .map_or_else(|| goal.created_at.clone(), |c| c.created_at);
-        let Ok(last_ts) = parse_timestamp(&last_ref) else {
-            continue;
+        let last_checkin = match state.store.list_goal_checkins(&goal.id, 1).await {
+            Ok(rows) => rows.into_iter().next(),
+            Err(_) => continue,
         };
-        if (now - last_ts).as_secs() < interval_secs {
-            continue;
+        if let Some(last) = last_checkin {
+            let Ok(last_ts) = parse_timestamp(&last.created_at) else {
+                continue;
+            };
+            if (now - last_ts).as_secs() < interval_secs {
+                continue;
+            }
         }
         if let Err(err) = start_goal_checkin(
             state,
@@ -219,12 +286,22 @@ fn merge_trigger_ref(item: &WorkItem) -> String {
     format!("merge:{}:{sha_suffix}", item.id)
 }
 
-fn item_matches_goal(goal: &Goal, item: &WorkItem) -> bool {
-    goal.links.iter().any(|link| {
-        link.target_kind == GoalLinkKind::Item
-            && (link.target_id == item.id
-                || item.parent_id.as_deref() == Some(link.target_id.as_str()))
+pub(crate) fn item_matches_goal(goal: &Goal, item: &WorkItem) -> bool {
+    goal.links.iter().any(|link| match link.target_kind {
+        GoalLinkKind::Item => {
+            link.target_id == item.id || item.parent_id.as_deref() == Some(link.target_id.as_str())
+        }
+        GoalLinkKind::Milestone => item.milestone_id.as_deref() == Some(link.target_id.as_str()),
+        GoalLinkKind::Thread => false,
     })
+}
+
+pub(crate) fn item_matches_goal_with_parent(
+    goal: &Goal,
+    item: &WorkItem,
+    parent: Option<&WorkItem>,
+) -> bool {
+    item_matches_goal(goal, item) || parent.is_some_and(|p| item_matches_goal(goal, p))
 }
 
 async fn on_pr_merged(state: &AppState, item: &WorkItem) {
@@ -234,6 +311,11 @@ async fn on_pr_merged(state: &AppState, item: &WorkItem) {
     let Ok(goals) = state.store.list_active_goals_for_checkin().await else {
         return;
     };
+    let parent_item = if let Some(ref pid) = item.parent_id {
+        state.store.get_item(pid).await.ok().flatten()
+    } else {
+        None
+    };
     let trigger_ref = merge_trigger_ref(item);
     for goal in goals {
         if goal.checkin_cadence != GoalCheckinCadence::OnMerge
@@ -241,7 +323,7 @@ async fn on_pr_merged(state: &AppState, item: &WorkItem) {
         {
             continue;
         }
-        if !item_matches_goal(&goal, item) {
+        if !item_matches_goal_with_parent(&goal, item, parent_item.as_ref()) {
             continue;
         }
         if let Err(err) = start_goal_checkin(
@@ -946,12 +1028,17 @@ async fn maybe_followup_on_merge(state: &AppState, goal: &Goal, finalized: &Goal
     else {
         return;
     };
+    let items_by_id: BTreeMap<&str, &WorkItem> = items.iter().map(|i| (i.id.as_str(), i)).collect();
     let mut merged: Vec<&WorkItem> = items
         .iter()
         .filter(|item| {
+            let parent = item
+                .parent_id
+                .as_deref()
+                .and_then(|pid| items_by_id.get(pid).copied());
             item.status == ItemStatus::Merged
                 && (item.kind == ItemKind::Pr || item.pr_number.is_some())
-                && item_matches_goal(goal, item)
+                && item_matches_goal_with_parent(goal, item, parent)
                 && item.updated_at >= goal.created_at
         })
         .collect();
@@ -1145,12 +1232,10 @@ async fn post_checkin_round_message(
     }
 }
 
-async fn post_checkin_round_and_decisions(
+pub(crate) async fn ensure_goal_tracking_thread(
     state: &AppState,
-    checkin: &GoalCheckin,
     goal: &Goal,
-    fresh_evidence: Option<&GoalEvidence>,
-) -> GoalCheckin {
+) -> BridgeResult<ForumThread> {
     let thread_req = CreateThread {
         project_slug: goal.project_slug.clone(),
         title: format!("Goal check-ins: {}", sanitize_title_plain(&goal.title, 120)),
@@ -1161,16 +1246,23 @@ async fn post_checkin_round_and_decisions(
         tags: vec!["goal".to_string(), "check-in".to_string()],
         pinned: false,
     };
-    let (attached_thread_id, primary_channel) = match state
-        .store
-        .ensure_goal_thread(&goal.id, thread_req)
-        .await
+    let (thread, _) = state.store.ensure_goal_thread(&goal.id, thread_req).await?;
+    Ok(thread)
+}
+
+async fn post_checkin_round_and_decisions(
+    state: &AppState,
+    checkin: &GoalCheckin,
+    goal: &Goal,
+    fresh_evidence: Option<&GoalEvidence>,
+) -> GoalCheckin {
+    let (attached_thread_id, primary_channel) = match ensure_goal_tracking_thread(state, goal).await
     {
-        Ok((t, _)) if !t.locked => {
+        Ok(t) if !t.locked => {
             let ch = thread_channel(&t.id);
             (Some(t.id), ch)
         }
-        Ok((t, _)) => {
+        Ok(t) => {
             warn!(goal = %goal.id, thread = %t.id, "goal check-in thread is locked; falling back to #general");
             (Some(t.id), FALLBACK_CHANNEL.to_string())
         }
@@ -1225,6 +1317,37 @@ struct DecisionSpec {
     options: Vec<ApprovalOptionInput>,
 }
 
+fn build_budget_exhausted_spec(safe_title: &str, checkin: &GoalCheckin) -> DecisionSpec {
+    DecisionSpec {
+        action_kind: "goal_budget_exhausted",
+        title: format!("Goal daily turn budget spent: {safe_title}"),
+        details: format!(
+            "Round {} stopped because {} / {} turns were used today (UTC). Goal is paused so no further turns are spent.\n\n{}",
+            checkin.round_number,
+            checkin.turns_used_today,
+            checkin.daily_turn_budget,
+            checkin.summary
+        ),
+        options: vec![
+            opt(
+                "Keep paused",
+                "Leave paused until you resume or raise the daily turn budget in Goals.",
+                true,
+            ),
+            opt(
+                "Resume tomorrow",
+                "No automatic change — reminder to resume manually after UTC midnight.",
+                false,
+            ),
+            opt(
+                "Raise budget",
+                "No automatic change — update daily_turn_budget and resume in Goals.",
+                false,
+            ),
+        ],
+    }
+}
+
 fn build_decision_spec(goal: &Goal, checkin: &GoalCheckin) -> Option<DecisionSpec> {
     let safe_title = sanitize_title_plain(&goal.title, 80);
     if let Some(reason) = checkin.stop_reason {
@@ -1244,34 +1367,10 @@ fn build_decision_spec(goal: &Goal, checkin: &GoalCheckin) -> Option<DecisionSpe
                     opt("Resume goal", "Set goal back to active.", false),
                 ],
             ),
-            GoalStopReason::BudgetExhausted => (
-                "goal_budget_exhausted",
-                format!("Goal daily turn budget spent: {safe_title}"),
-                format!(
-                    "Round {} stopped because {} / {} turns were used today (UTC). Goal is paused so no further turns are spent.\n\n{}",
-                    checkin.round_number,
-                    checkin.turns_used_today,
-                    checkin.daily_turn_budget,
-                    checkin.summary
-                ),
-                vec![
-                    opt(
-                        "Keep paused",
-                        "Leave paused until you resume or raise the daily turn budget in Goals.",
-                        true,
-                    ),
-                    opt(
-                        "Resume tomorrow",
-                        "No automatic change — reminder to resume manually after UTC midnight.",
-                        false,
-                    ),
-                    opt(
-                        "Raise budget",
-                        "No automatic change — update daily_turn_budget and resume in Goals.",
-                        false,
-                    ),
-                ],
-            ),
+            GoalStopReason::BudgetExhausted => {
+                return (!goal.autonomy.auto_resume_daily)
+                    .then(|| build_budget_exhausted_spec(&safe_title, checkin));
+            }
             GoalStopReason::FlatStreak => (
                 "goal_stalled",
                 format!("Goal stalled: {safe_title}"),
@@ -1398,7 +1497,7 @@ fn opt(label: &str, description: &str, recommended: bool) -> ApprovalOptionInput
     })
 }
 
-async fn compute_turns_used_today(state: &AppState, goal: &Goal) -> u32 {
+pub(crate) async fn compute_turns_used_today(state: &AppState, goal: &Goal) -> u32 {
     let scopes = state
         .store
         .goal_scope_keys(&goal.id)
@@ -1479,15 +1578,16 @@ async fn load_recent_hypotheses(
         .collect()
 }
 
-async fn load_linked_entities(state: &AppState, goal: &Goal) -> (Vec<WorkItem>, Vec<Milestone>) {
-    let mut items = Vec::new();
+pub(crate) async fn load_linked_entities(
+    state: &AppState,
+    goal: &Goal,
+) -> (Vec<WorkItem>, Vec<Milestone>) {
+    let mut direct_item_ids = BTreeSet::new();
     let mut milestone_ids = BTreeSet::new();
     for link in &goal.links {
         match link.target_kind {
             GoalLinkKind::Item => {
-                if let Ok(Some(item)) = state.store.get_item(&link.target_id).await {
-                    items.push(item);
-                }
+                direct_item_ids.insert(link.target_id.clone());
             }
             GoalLinkKind::Milestone => {
                 milestone_ids.insert(link.target_id.clone());
@@ -1495,6 +1595,49 @@ async fn load_linked_entities(state: &AppState, goal: &Goal) -> (Vec<WorkItem>, 
             GoalLinkKind::Thread => {}
         }
     }
+
+    let mut items = Vec::new();
+    let mut seen_item_ids = BTreeSet::new();
+    if !direct_item_ids.is_empty() || !milestone_ids.is_empty() {
+        let project_items = state
+            .store
+            .list_items(ItemFilter {
+                project_slug: Some(goal.project_slug.clone()),
+                ..Default::default()
+            })
+            .await
+            .unwrap_or_default();
+        let root_ids: BTreeSet<String> = project_items
+            .iter()
+            .filter(|item| {
+                direct_item_ids.contains(&item.id)
+                    || item
+                        .milestone_id
+                        .as_deref()
+                        .is_some_and(|mid| milestone_ids.contains(mid))
+            })
+            .map(|item| item.id.clone())
+            .collect();
+        for item in project_items {
+            let matches = root_ids.contains(&item.id)
+                || item
+                    .parent_id
+                    .as_deref()
+                    .is_some_and(|pid| root_ids.contains(pid) || direct_item_ids.contains(pid));
+            if matches && seen_item_ids.insert(item.id.clone()) {
+                items.push(item);
+            }
+        }
+        for id in &direct_item_ids {
+            if !seen_item_ids.contains(id)
+                && let Ok(Some(item)) = state.store.get_item(id).await
+                && seen_item_ids.insert(item.id.clone())
+            {
+                items.push(item);
+            }
+        }
+    }
+
     let milestones = if milestone_ids.is_empty() {
         Vec::new()
     } else {
@@ -1805,17 +1948,23 @@ pub(crate) fn render_checkin_message(
     append_links_and_hypotheses(&mut body, goal, hypotheses, linked_items, linked_milestones);
 
     if let Some(reason) = checkin.stop_reason {
-        let _ = write!(
-            body,
-            "\n\n**Round closed:** Goal stopped (`{reason}`). No agents woken; review the decision card below."
-        );
+        if reason == GoalStopReason::BudgetExhausted && goal.autonomy.auto_resume_daily {
+            body.push_str(
+                "\n\n**Round closed:** Goal paused for today (`budget_exhausted`). Auto-resume daily is enabled — will automatically resume at UTC 00:00.",
+            );
+        } else {
+            let _ = write!(
+                body,
+                "\n\n**Round closed:** Goal stopped (`{reason}`). No agents woken; review the decision card below."
+            );
+        }
     } else if global_paused {
         body.push_str("\n\n**Round note:** Global dispatch is paused; no agents woken.");
     } else if !mentions.is_empty() {
         let pings: Vec<String> = mentions.iter().map(|m| format!("@{m}")).collect();
         let _ = write!(
             body,
-            "\n\n**Structured check-in (read-only wakeup):** {} — file one concise report covering (1) evidence delta, (2) blockers, (3) ideas/hypotheses, and (4) next tasks to propose. No free-form back-and-forth.",
+            "\n\n**Structured check-in (read-only wakeup):** {} — file one concise report covering (1) evidence delta, (2) blockers, (3) ideas/hypotheses, and (4) concrete next tasks (create `ready` work items with `bridge_item_create` and link them with `bridge_goal_link` if actionable work is missing). No free-form back-and-forth.",
             pings.join(", ")
         );
     }
@@ -1842,7 +1991,7 @@ fn build_goal_thread_body(goal: &Goal) -> String {
     out
 }
 
-fn sanitize_title_plain(raw: &str, max_chars: usize) -> String {
+pub(crate) fn sanitize_title_plain(raw: &str, max_chars: usize) -> String {
     let single = raw.split_whitespace().collect::<Vec<_>>().join(" ");
     let defanged = single.replace('@', "@\u{200B}").replace('`', "'");
     if defanged.chars().count() > max_chars {
@@ -1883,7 +2032,7 @@ fn short_id(id: &str) -> &str {
     &id[..8.min(id.len())]
 }
 
-async fn is_dispatch_paused(state: &AppState) -> bool {
+pub(crate) async fn is_dispatch_paused(state: &AppState) -> bool {
     state
         .store
         .get_dispatch_control()
@@ -2079,6 +2228,8 @@ mod tests {
             stop_after_flat_checkins: 3,
             thread_id: Some("t-1".to_string()),
             autonomy: bridge_core::GoalAutonomy::default(),
+            paused_reason: None,
+            paused_at: None,
             created_by: "zane".to_string(),
             created_at: String::new(),
             updated_at: String::new(),
@@ -2926,5 +3077,50 @@ mod tests {
                 .status,
             GoalStatus::Met
         );
+    }
+
+    #[tokio::test]
+    async fn scheduled_daily_goal_with_zero_checkins_runs_immediately_then_waits_cadence() {
+        let repo = make_temp_repo("daily-kickoff", "BRIDGE_METRIC: 100 ms\n");
+        let (state, _tx, _worker) = spawn_in_process_state(&repo.0, false).await;
+        let goal = state
+            .store
+            .create_goal(bridge_core::CreateGoal {
+                project_slug: "bridge".into(),
+                title: "Daily kickoff check".into(),
+                statement: "Verify daily goals run Round 1 without waiting 24h.".into(),
+                kind: GoalKind::Checklist,
+                status: Some(GoalStatus::Active),
+                metric_name: None,
+                metric_unit: None,
+                direction: None,
+                verify_suite: None,
+                baseline_value: None,
+                target_value: None,
+                checklist: vec![bridge_core::GoalChecklistItem {
+                    id: String::new(),
+                    text: "Ship initial milestone".into(),
+                    done: false,
+                    proof: None,
+                }],
+                daily_turn_budget: Some(20),
+                checkin_cadence: Some(GoalCheckinCadence::Daily),
+                stop_after_flat_checkins: Some(3),
+                thread_id: None,
+                created_by: "operator".into(),
+            })
+            .await
+            .unwrap();
+
+        // First tick runs Round 1 immediately instead of sleeping 24h from `created_at`.
+        run_due_goal_checkins(&state).await;
+        let after_first = state.store.list_goal_checkins(&goal.id, 10).await.unwrap();
+        assert_eq!(after_first.len(), 1);
+        assert_eq!(after_first[0].round_number, 1);
+
+        // Immediate second tick respects the 24h daily interval and does not open Round 2.
+        run_due_goal_checkins(&state).await;
+        let after_second = state.store.list_goal_checkins(&goal.id, 10).await.unwrap();
+        assert_eq!(after_second.len(), 1);
     }
 }

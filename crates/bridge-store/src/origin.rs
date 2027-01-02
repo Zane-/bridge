@@ -6,8 +6,10 @@
 use bridge_core::{
     AUTOCLOSE_EXTERNAL_REF_PREFIX, AUTOPILOT_EXTERNAL_REF_PREFIX,
     AUTOPILOT_HEALTH_EXTERNAL_REF_PREFIX, AUTOPILOT_WORK_EXTERNAL_REF_PREFIX, ActingSession,
-    BridgeResult, GOAL_CHECKIN_EXTERNAL_REF_PREFIX, MessageSource, ORCH_STEER_EXTERNAL_REF_PREFIX,
-    Origin, SUBAGENT_READ_EXTERNAL_REF_PREFIX, SUBAGENT_WORK_EXTERNAL_REF_PREFIX, SYSTEM_AUTHOR_ID,
+    BridgeResult, GOAL_CHECKIN_EXTERNAL_REF_PREFIX, GOAL_MEETING_COMMIT_EXTERNAL_REF_PREFIX,
+    GOAL_MEETING_DISCUSS_EXTERNAL_REF_PREFIX, GOAL_PLAN_EXTERNAL_REF_PREFIX,
+    GOAL_STEP_FEEDBACK_EXTERNAL_REF_PREFIX, MessageSource, ORCH_STEER_EXTERNAL_REF_PREFIX, Origin,
+    SUBAGENT_READ_EXTERNAL_REF_PREFIX, SUBAGENT_WORK_EXTERNAL_REF_PREFIX, SYSTEM_AUTHOR_ID,
     WAKEUP_EXTERNAL_REF_PREFIX, WORK_QUEUE_EXTERNAL_REF_PREFIX,
 };
 use rusqlite::{Connection, OptionalExtension, params};
@@ -122,7 +124,7 @@ const ORCHESTRATOR_OWNER_REFS: [&str; 3] = [
 
 /// Hub messages about one project's own work. Health alerts and daily reports aren't listed,
 /// because they can quote other projects.
-const OWN_WORK_REFS: [&str; 7] = [
+const OWN_WORK_REFS: [&str; 11] = [
     WAKEUP_EXTERNAL_REF_PREFIX,
     WORK_QUEUE_EXTERNAL_REF_PREFIX,
     AUTOCLOSE_EXTERNAL_REF_PREFIX,
@@ -130,6 +132,10 @@ const OWN_WORK_REFS: [&str; 7] = [
     AUTOPILOT_WORK_EXTERNAL_REF_PREFIX,
     AUTOPILOT_HEALTH_EXTERNAL_REF_PREFIX,
     GOAL_CHECKIN_EXTERNAL_REF_PREFIX,
+    GOAL_PLAN_EXTERNAL_REF_PREFIX,
+    GOAL_MEETING_DISCUSS_EXTERNAL_REF_PREFIX,
+    GOAL_MEETING_COMMIT_EXTERNAL_REF_PREFIX,
+    GOAL_STEP_FEEDBACK_EXTERNAL_REF_PREFIX,
 ];
 
 /// The member whose review a changes-requested wakeup answers, from the reference autopilot gave
@@ -160,12 +166,21 @@ pub(crate) fn of_session(
     conn: &Connection,
     session: &ActingSession,
 ) -> BridgeResult<Option<Origin>> {
+    if session.in_call {
+        return of_call(conn, &session.agent_id);
+    }
     let source = if session.dispatched {
         MessageSource::Dispatched
     } else {
         MessageSource::Mcp
     };
     for_new_message(conn, &session.agent_id, source, session.run_id.as_deref())
+}
+
+/// Whom `agent_id` acts for in a voice call. Only the hub owner turns actions on, and a call a
+/// member has been in never has them, so it is the owner.
+pub(crate) fn of_call(conn: &Connection, agent_id: &str) -> BridgeResult<Option<Origin>> {
+    carried_by(conn, agent_id, Some(Origin::owner()))
 }
 
 /// The origin of a hub message that `actor`'s own action caused. It keeps the access of `base`

@@ -9,6 +9,7 @@ export { ProfileEditorModal } from './profile-editor-modal';
 export { ProjectMemoryView } from './project-memory-view';
 export { ProjectSettingsSection } from './project-settings-section';
 export { SessionSettingsSection } from './session-settings-section';
+export { UpdateSettingsSection } from './update-settings-section';
 export { VoiceSettingsSection } from './voice-settings-section';
 export {
   SETTINGS_CATEGORIES,

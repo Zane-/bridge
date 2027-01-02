@@ -676,6 +676,7 @@ mod tests {
             CallScope {
                 call_id: "call-1".to_string(),
                 project_slug: "bridge".to_string(),
+                may_act: true,
             },
         );
         assert!(matches!(

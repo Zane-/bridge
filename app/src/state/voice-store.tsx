@@ -8,15 +8,18 @@ import React, {
   useState,
 } from 'react';
 
-import { Platform } from 'react-native';
+import { AppState, Platform } from 'react-native';
 
 import { ApiError } from '@/lib/api';
 import {
   CAPTION_STALE_MS,
   DEFAULT_AUDIO_CAPTURE_OPTIONS,
+  NATIVE_VOICE_ACTIVE_POLL_MS,
+  NATIVE_VOICE_IDLE_POLL_MS,
   TRANSCRIPT_PAGE_LIMIT,
   beginAudioAttempt,
   cancelAudioAttempt,
+  collectNativePollCallIds,
   dropNonFinalCaptions,
   fetchTranscriptPages,
   getActiveCallForProject,
@@ -38,6 +41,7 @@ import {
   type VoiceIdentity,
   type CallImage,
 } from '@/lib/voice';
+import { shouldApplyCallSnapshot } from '@/lib/voice-hands';
 import {
   voiceMediaAdapter,
   type VoiceMediaSessionState,
@@ -119,6 +123,8 @@ export interface VoiceStoreValue {
   joinCall: (callId: string) => Promise<Call>;
   leaveCall: (callId: string) => Promise<Call>;
   endCall: (callId: string) => Promise<Call>;
+  /** Lets a call's agents post and file tasks, or returns them to reading. Hub owner only. */
+  setCallActions: (callId: string, enabled: boolean) => Promise<Call>;
   inviteAgent: (callId: string, agentId: string) => Promise<Call>;
   removeAgent: (callId: string, agentId: string) => Promise<Call>;
   /** Gives an agent the floor, or asks it for an answer. */
@@ -237,8 +243,14 @@ export function VoiceStoreProvider({ children }: { children: React.ReactNode }) 
 
   // Track highest contiguous seq fetched over REST separately from live SSE caption seqs.
   const fetchedSeqByCallIdRef = useRef<Record<string, number>>({});
+  // Per-call monotonic count of SSE `call_updated` events; guards against stale HTTP responses.
+  const callSseEpochRef = useRef<Map<string, number>>(new Map());
   // Track open CallScreen IDs (even from other projects or already ended) for reconnect refresh.
   const openCallIdsRef = useRef<Set<string>>(new Set());
+  const [openCallVersion, setOpenCallVersion] = useState(0);
+  const callsByIdRef = useRef(callsById);
+  callsByIdRef.current = callsById;
+  const activeCallIdRef = useRef<string | null>(null);
 
   const setPttHeldDirect = useCallback((held: boolean) => {
     pttHeldRef.current = held;
@@ -389,7 +401,7 @@ export function VoiceStoreProvider({ children }: { children: React.ReactNode }) 
     [runWithMicStarting, setMicMutedDirect, setPttHeldDirect, showToast],
   );
 
-  // Subscribe to the LiveKit media adapter once (web only; no-op on native stub).
+  // Subscribe to the LiveKit media adapter once (no-op when this build has no audio).
   useEffect(() => {
     if (!voiceMediaAdapter.available) return undefined;
     let prevConnected = voiceMediaAdapter.getState().connected;
@@ -492,33 +504,89 @@ export function VoiceStoreProvider({ children }: { children: React.ReactNode }) 
 
   const storeCall = useCallback(
     (call: Call) => {
-      setCallsById((prev) => ({ ...prev, [call.id]: call }));
+      setCallsById((prev) => {
+        const existing = prev[call.id];
+        if (existing && JSON.stringify(existing) === JSON.stringify(call)) {
+          return prev;
+        }
+        return { ...prev, [call.id]: call };
+      });
       reconcileCaptionsForCall(call);
     },
     [reconcileCaptionsForCall],
   );
 
+  const reconcileAudioWithCall = useCallback(
+    (call: Call) => {
+      const matchesActiveAudio = audioCallIdRef.current === call.id;
+      const matchesPendingAttempt = audioAttemptRef.current.callId === call.id;
+      if (call.ended_at !== null) {
+        if (matchesActiveAudio) {
+          setPttHeldDirect(false);
+          void disconnectAudio();
+        } else if (matchesPendingAttempt) {
+          audioAttemptRef.current = cancelAudioAttempt(audioAttemptRef.current, call.id).state;
+        }
+      } else if (
+        matchesActiveAudio &&
+        (mediaConnectedRef.current || mediaConnectingRef.current) &&
+        callerHandleRef.current &&
+        !isCallParticipantPresent(call, callerHandleRef.current, 'human')
+      ) {
+        void disconnectAudio();
+      }
+    },
+    [disconnectAudio, setPttHeldDirect],
+  );
+
+  const storeCallIfFresh = useCallback(
+    (call: Call, sseEpochBefore: number, opts?: { bumpEpoch?: boolean }): boolean => {
+      const currentEpoch = callSseEpochRef.current.get(call.id) ?? 0;
+      if (!shouldApplyCallSnapshot(sseEpochBefore, currentEpoch)) return false;
+      if (opts?.bumpEpoch) {
+        callSseEpochRef.current.set(call.id, currentEpoch + 1);
+      }
+      storeCall(call);
+      return true;
+    },
+    [storeCall],
+  );
+
   const registerOpenCall = useCallback((callId: string) => {
     if (!callId) return () => {};
     openCallIdsRef.current.add(callId);
+    setOpenCallVersion((v) => v + 1);
     return () => {
       openCallIdsRef.current.delete(callId);
+      setOpenCallVersion((v) => v + 1);
     };
   }, []);
 
   const refreshCalls = useCallback(
-    async (projectOverride?: string): Promise<Call[]> => {
+    async (projectOverride?: string, opts?: { silent?: boolean }): Promise<Call[]> => {
       const slug = (projectOverride ?? activeProjectRef.current).trim();
       if (!slug || !voiceEnabledRef.current) return [];
-      setLoadingCalls(true);
+      const silent = Boolean(opts?.silent);
+      if (!silent) setLoadingCalls(true);
       try {
+        const sseEpochsBefore = new Map(callSseEpochRef.current);
         const list = await api.listCalls(slug, 20);
+        if (authPhaseRef.current !== 'authenticated') return [];
         setCallsById((prev) => {
+          let changed = false;
           const next = { ...prev };
           for (const call of list) {
-            next[call.id] = call;
+            const before = sseEpochsBefore.get(call.id) ?? 0;
+            const current = callSseEpochRef.current.get(call.id) ?? 0;
+            if (shouldApplyCallSnapshot(before, current)) {
+              const existing = prev[call.id];
+              if (!existing || JSON.stringify(existing) !== JSON.stringify(call)) {
+                next[call.id] = call;
+                changed = true;
+              }
+            }
           }
-          return next;
+          return changed ? next : prev;
         });
         return list;
       } catch (err) {
@@ -529,7 +597,7 @@ export function VoiceStoreProvider({ children }: { children: React.ReactNode }) 
         }
         throw err;
       } finally {
-        setLoadingCalls(false);
+        if (!silent) setLoadingCalls(false);
       }
     },
     [api],
@@ -564,6 +632,7 @@ export function VoiceStoreProvider({ children }: { children: React.ReactNode }) 
     ): Promise<Call | null> => {
       if (!callId) return null;
       try {
+        const sseEpochBefore = callSseEpochRef.current.get(callId) ?? 0;
         const afterSeq = fetchedSeqByCallIdRef.current[callId] ?? 0;
         const [call, transcriptResult, proposals] = await Promise.all([
           api.getCall(callId),
@@ -574,8 +643,11 @@ export function VoiceStoreProvider({ children }: { children: React.ReactNode }) 
           ),
           api.listCallProposals(callId),
         ]);
+        if (authPhaseRef.current !== 'authenticated') return null;
 
-        storeCall(call);
+        if (storeCallIfFresh(call, sseEpochBefore)) {
+          reconcileAudioWithCall(call);
+        }
 
         const prevFetched = fetchedSeqByCallIdRef.current[callId] ?? 0;
         if (transcriptResult.fetchedSeq > prevFetched) {
@@ -588,6 +660,9 @@ export function VoiceStoreProvider({ children }: { children: React.ReactNode }) 
           const base = shouldDropLive
             ? dropNonFinalCaptions(raw)
             : reconcileLiveCaptionsWithCall(raw, call);
+          if (transcriptResult.lines.length === 0 && base.length === raw.length && callId in prev) {
+            return prev;
+          }
           return {
             ...prev,
             [callId]: mergeSavedTranscript(base, transcriptResult.lines),
@@ -603,9 +678,16 @@ export function VoiceStoreProvider({ children }: { children: React.ReactNode }) 
         }
 
         setProposalsByCallId((prev) => {
-          let next = prev[callId] ?? [];
+          const current = prev[callId] ?? [];
+          if (proposals.length === 0 && current.length === 0 && callId in prev) {
+            return prev;
+          }
+          let next = current;
           for (const p of proposals) {
             next = upsertCallProposal(next, p);
+          }
+          if (JSON.stringify(next) === JSON.stringify(current) && callId in prev) {
+            return prev;
           }
           return { ...prev, [callId]: next };
         });
@@ -618,7 +700,7 @@ export function VoiceStoreProvider({ children }: { children: React.ReactNode }) 
         throw err;
       }
     },
-    [api, storeCall],
+    [api, reconcileAudioWithCall, storeCallIfFresh],
   );
 
   const refreshVoice = useCallback(async (): Promise<Call | null> => {
@@ -644,11 +726,16 @@ export function VoiceStoreProvider({ children }: { children: React.ReactNode }) 
     }
 
     try {
+      const sseEpochsBefore = new Map(callSseEpochRef.current);
       const list = await api.listCalls(activeProjectRef.current, 20);
       setCallsById((prev) => {
         const next = { ...prev };
         for (const call of list) {
-          next[call.id] = call;
+          const before = sseEpochsBefore.get(call.id) ?? 0;
+          const current = callSseEpochRef.current.get(call.id) ?? 0;
+          if (shouldApplyCallSnapshot(before, current)) {
+            next[call.id] = call;
+          }
         }
         return next;
       });
@@ -667,6 +754,7 @@ export function VoiceStoreProvider({ children }: { children: React.ReactNode }) 
     if (authPhase !== 'authenticated') {
       void disconnectAudio();
       fetchedSeqByCallIdRef.current = {};
+      callSseEpochRef.current.clear();
       openCallIdsRef.current.clear();
       voiceEnabledRef.current = false;
       setVoiceChecked(false);
@@ -692,24 +780,9 @@ export function VoiceStoreProvider({ children }: { children: React.ReactNode }) 
       if (event.type === 'call_updated') {
         const call = event.data;
         if (!call?.id) return;
+        callSseEpochRef.current.set(call.id, (callSseEpochRef.current.get(call.id) ?? 0) + 1);
         storeCall(call);
-        const matchesActiveAudio = audioCallIdRef.current === call.id;
-        const matchesPendingAttempt = audioAttemptRef.current.callId === call.id;
-        if (call.ended_at !== null) {
-          if (matchesActiveAudio) {
-            setPttHeldDirect(false);
-            void disconnectAudio();
-          } else if (matchesPendingAttempt) {
-            audioAttemptRef.current = cancelAudioAttempt(audioAttemptRef.current, call.id).state;
-          }
-        } else if (
-          matchesActiveAudio &&
-          (mediaConnectedRef.current || mediaConnectingRef.current) &&
-          callerHandleRef.current &&
-          !isCallParticipantPresent(call, callerHandleRef.current, 'human')
-        ) {
-          void disconnectAudio();
-        }
+        reconcileAudioWithCall(call);
         return;
       }
       if (event.type === 'proposal_updated') {
@@ -759,7 +832,7 @@ export function VoiceStoreProvider({ children }: { children: React.ReactNode }) 
       }
     };
     return subscribeHubEvents(onHubEvent);
-  }, [authPhase, disconnectAudio, setPttHeldDirect, storeCall, subscribeHubEvents]);
+  }, [authPhase, reconcileAudioWithCall, storeCall, subscribeHubEvents]);
 
   // Re-check voice and catch up active + open calls (including other projects or ended calls) on reconnect.
   useEffect(() => {
@@ -980,10 +1053,16 @@ export function VoiceStoreProvider({ children }: { children: React.ReactNode }) 
 
   // Safety release so a lost pointerup, tab blur, or backgrounding never leaves PTT stuck hot.
   useEffect(() => {
-    if (Platform.OS !== 'web' || !pttHeld || typeof window === 'undefined') {
-      return undefined;
-    }
+    if (!pttHeld) return undefined;
     const release = () => setPttHeld(false);
+    if (Platform.OS !== 'web') {
+      // Locking the screen or an incoming phone call can swallow the button release.
+      const subscription = AppState.addEventListener('change', (next) => {
+        if (next !== 'active') release();
+      });
+      return () => subscription.remove();
+    }
+    if (typeof window === 'undefined') return undefined;
     const onVisibilityChange = () => {
       if (typeof document !== 'undefined' && document.hidden) {
         release();
@@ -1052,9 +1131,10 @@ export function VoiceStoreProvider({ children }: { children: React.ReactNode }) 
       const { attempt } = started;
       setBusyCallId(callId);
       try {
+        const sseEpochBefore = callSseEpochRef.current.get(callId) ?? 0;
         const res = await api.joinCall(callId);
         if (authPhaseRef.current !== 'authenticated') return;
-        storeCall(res.call);
+        storeCallIfFresh(res.call, sseEpochBefore, { bumpEpoch: true });
         if (
           res.call.ended_at !== null ||
           !isAudioAttemptCurrent(audioAttemptRef.current, attempt, callId)
@@ -1080,7 +1160,7 @@ export function VoiceStoreProvider({ children }: { children: React.ReactNode }) 
         setBusyCallId(null);
       }
     },
-    [api, connectWithTicket, showToast, storeCall],
+    [api, connectWithTicket, showToast, storeCallIfFresh],
   );
 
   const startCall = useCallback(
@@ -1090,13 +1170,13 @@ export function VoiceStoreProvider({ children }: { children: React.ReactNode }) 
       setBusyCallId('__starting__');
       try {
         const call = await api.startCall(slug, title.trim());
-        storeCall(call);
+        storeCallIfFresh(call, 0, { bumpEpoch: true });
         return call;
       } finally {
         setBusyCallId(null);
       }
     },
-    [api, storeCall],
+    [api, storeCallIfFresh],
   );
 
   const joinCall = useCallback(
@@ -1109,9 +1189,10 @@ export function VoiceStoreProvider({ children }: { children: React.ReactNode }) 
       }
       setBusyCallId(callId);
       try {
+        const sseEpochBefore = callSseEpochRef.current.get(callId) ?? 0;
         const res = await api.joinCall(callId);
         if (authPhaseRef.current !== 'authenticated') return res.call;
-        storeCall(res.call);
+        storeCallIfFresh(res.call, sseEpochBefore, { bumpEpoch: true });
         if (!voiceMediaAdapter.available || !started) {
           showToast("Joined call. Audio isn't available in this version yet.", 'info');
           return res.call;
@@ -1143,7 +1224,7 @@ export function VoiceStoreProvider({ children }: { children: React.ReactNode }) 
         setBusyCallId(null);
       }
     },
-    [api, connectWithTicket, showToast, storeCall],
+    [api, connectWithTicket, showToast, storeCallIfFresh],
   );
 
   const leaveCall = useCallback(
@@ -1155,8 +1236,9 @@ export function VoiceStoreProvider({ children }: { children: React.ReactNode }) 
         audioAttemptRef.current = cancelAudioAttempt(audioAttemptRef.current, callId).state;
       }
       try {
+        const sseEpochBefore = callSseEpochRef.current.get(callId) ?? 0;
         const call = await api.leaveCall(callId);
-        storeCall(call);
+        storeCallIfFresh(call, sseEpochBefore, { bumpEpoch: true });
         if (audioCallIdRef.current === null || audioCallIdRef.current === callId) {
           setPttHeldDirect(false);
         }
@@ -1165,7 +1247,7 @@ export function VoiceStoreProvider({ children }: { children: React.ReactNode }) 
         setBusyCallId(null);
       }
     },
-    [api, disconnectAudio, setPttHeldDirect, storeCall],
+    [api, disconnectAudio, setPttHeldDirect, storeCallIfFresh],
   );
 
   const endCall = useCallback(
@@ -1177,8 +1259,9 @@ export function VoiceStoreProvider({ children }: { children: React.ReactNode }) 
         audioAttemptRef.current = cancelAudioAttempt(audioAttemptRef.current, callId).state;
       }
       try {
+        const sseEpochBefore = callSseEpochRef.current.get(callId) ?? 0;
         const call = await api.endCall(callId);
-        storeCall(call);
+        storeCallIfFresh(call, sseEpochBefore, { bumpEpoch: true });
         if (audioCallIdRef.current === null || audioCallIdRef.current === callId) {
           setPttHeldDirect(false);
         }
@@ -1187,52 +1270,67 @@ export function VoiceStoreProvider({ children }: { children: React.ReactNode }) 
         setBusyCallId(null);
       }
     },
-    [api, disconnectAudio, setPttHeldDirect, storeCall],
+    [api, disconnectAudio, setPttHeldDirect, storeCallIfFresh],
+  );
+
+  const setCallActions = useCallback(
+    async (callId: string, enabled: boolean): Promise<Call> => {
+      const sseEpochBefore = callSseEpochRef.current.get(callId) ?? 0;
+      const call = await api.setCallActions(callId, enabled);
+      storeCallIfFresh(call, sseEpochBefore, { bumpEpoch: true });
+      return call;
+    },
+    [api, storeCallIfFresh],
   );
 
   const inviteAgent = useCallback(
     async (callId: string, agentId: string): Promise<Call> => {
+      const sseEpochBefore = callSseEpochRef.current.get(callId) ?? 0;
       const call = await api.inviteCallAgent(callId, agentId);
-      storeCall(call);
+      storeCallIfFresh(call, sseEpochBefore, { bumpEpoch: true });
       return call;
     },
-    [api, storeCall],
+    [api, storeCallIfFresh],
   );
 
   const removeAgent = useCallback(
     async (callId: string, agentId: string): Promise<Call> => {
+      const sseEpochBefore = callSseEpochRef.current.get(callId) ?? 0;
       const call = await api.removeCallAgent(callId, agentId);
-      storeCall(call);
+      storeCallIfFresh(call, sseEpochBefore, { bumpEpoch: true });
       return call;
     },
-    [api, storeCall],
+    [api, storeCallIfFresh],
   );
 
   const callOnAgent = useCallback(
     async (callId: string, agentId: string): Promise<Call> => {
+      const sseEpochBefore = callSseEpochRef.current.get(callId) ?? 0;
       const call = await api.callOnAgent(callId, agentId);
-      storeCall(call);
+      storeCallIfFresh(call, sseEpochBefore, { bumpEpoch: true });
       return call;
     },
-    [api, storeCall],
+    [api, storeCallIfFresh],
   );
 
   const dismissHand = useCallback(
     async (callId: string, agentId: string): Promise<Call> => {
+      const sseEpochBefore = callSseEpochRef.current.get(callId) ?? 0;
       const call = await api.dismissHand(callId, agentId);
-      storeCall(call);
+      storeCallIfFresh(call, sseEpochBefore, { bumpEpoch: true });
       return call;
     },
-    [api, storeCall],
+    [api, storeCallIfFresh],
   );
 
   const interruptCall = useCallback(
     async (callId: string): Promise<Call> => {
+      const sseEpochBefore = callSseEpochRef.current.get(callId) ?? 0;
       const call = await api.interruptCall(callId);
-      storeCall(call);
+      storeCallIfFresh(call, sseEpochBefore, { bumpEpoch: true });
       return call;
     },
-    [api, storeCall],
+    [api, storeCallIfFresh],
   );
 
   const applyProposalResult = useCallback((callId: string, proposal: CallProposal) => {
@@ -1358,6 +1456,117 @@ export function VoiceStoreProvider({ children }: { children: React.ReactNode }) 
     () => getActiveCallForProject(calls, activeProjectSlug),
     [activeProjectSlug, calls],
   );
+  activeCallIdRef.current = activeCall?.id ?? null;
+
+  // Native iOS / Android do not use Web SSE; poll open/active calls incrementally over REST
+  // so transcripts, participants, raised hands, proposals, and call state stay live.
+  const hasNativeLiveTargets = useMemo(
+    () =>
+      Platform.OS !== 'web' &&
+      collectNativePollCallIds({
+        openCallIds: openCallIdsRef.current,
+        audioCallId,
+        activeCallId: activeCall?.id ?? null,
+        callsById,
+      }).length > 0,
+    [activeCall?.id, audioCallId, callsById, openCallVersion],
+  );
+
+  useEffect(() => {
+    if (Platform.OS === 'web' || authPhase !== 'authenticated' || !voiceEnabled) {
+      return undefined;
+    }
+
+    let cancelled = false;
+    let inFlight = false;
+    let timer: ReturnType<typeof setTimeout> | null = null;
+    let lastAppState: string = AppState.currentState ?? 'active';
+
+    const scheduleNext = (delayMs: number) => {
+      if (cancelled) return;
+      if (timer) clearTimeout(timer);
+      timer = setTimeout(() => {
+        timer = null;
+        void runNativeVoiceSync();
+      }, delayMs);
+    };
+
+    const runNativeVoiceSync = async () => {
+      if (cancelled || inFlight) return;
+      if (AppState.currentState === 'background') {
+        return;
+      }
+      inFlight = true;
+      let nextDelay = NATIVE_VOICE_IDLE_POLL_MS;
+      try {
+        const targetIds = collectNativePollCallIds({
+          openCallIds: openCallIdsRef.current,
+          audioCallId: audioCallIdRef.current,
+          activeCallId: activeCallIdRef.current,
+          callsById: callsByIdRef.current,
+        });
+        if (targetIds.length > 0) {
+          await Promise.all(
+            targetIds.map((id) => loadCallBundle(id).catch(() => null)),
+          );
+          const remainingTargets = collectNativePollCallIds({
+            openCallIds: openCallIdsRef.current,
+            audioCallId: audioCallIdRef.current,
+            activeCallId: activeCallIdRef.current,
+            callsById: callsByIdRef.current,
+          });
+          nextDelay =
+            remainingTargets.length > 0
+              ? NATIVE_VOICE_ACTIVE_POLL_MS
+              : NATIVE_VOICE_IDLE_POLL_MS;
+        } else {
+          await refreshCalls(undefined, { silent: true }).catch(() => null);
+          const postIdleTargets = collectNativePollCallIds({
+            openCallIds: openCallIdsRef.current,
+            audioCallId: audioCallIdRef.current,
+            activeCallId: activeCallIdRef.current,
+            callsById: callsByIdRef.current,
+          });
+          nextDelay =
+            postIdleTargets.length > 0
+              ? NATIVE_VOICE_ACTIVE_POLL_MS
+              : NATIVE_VOICE_IDLE_POLL_MS;
+        }
+      } finally {
+        inFlight = false;
+        if (!cancelled && AppState.currentState !== 'background') {
+          scheduleNext(nextDelay);
+        }
+      }
+    };
+
+    scheduleNext(
+      hasNativeLiveTargets ? NATIVE_VOICE_ACTIVE_POLL_MS : NATIVE_VOICE_IDLE_POLL_MS,
+    );
+
+    const sub = AppState.addEventListener('change', (nextState) => {
+      const wasBackground = lastAppState !== 'active';
+      lastAppState = nextState;
+      if (nextState === 'background') {
+        if (timer) {
+          clearTimeout(timer);
+          timer = null;
+        }
+      } else if (nextState === 'active' && wasBackground) {
+        if (timer) {
+          clearTimeout(timer);
+          timer = null;
+        }
+        void runNativeVoiceSync();
+      }
+    });
+
+    return () => {
+      cancelled = true;
+      if (timer) clearTimeout(timer);
+      sub.remove();
+    };
+  }, [authPhase, hasNativeLiveTargets, loadCallBundle, refreshCalls, voiceEnabled]);
 
   const barCall = useMemo(
     () =>
@@ -1434,6 +1643,7 @@ export function VoiceStoreProvider({ children }: { children: React.ReactNode }) 
       joinCall,
       leaveCall,
       endCall,
+      setCallActions,
       inviteAgent,
       removeAgent,
       callOnAgent,
@@ -1480,6 +1690,7 @@ export function VoiceStoreProvider({ children }: { children: React.ReactNode }) 
       joinCall,
       leaveCall,
       endCall,
+      setCallActions,
       inviteAgent,
       removeAgent,
       callOnAgent,

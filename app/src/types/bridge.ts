@@ -2,6 +2,8 @@ export type AgentRole = 'admin' | 'agent' | 'read_only';
 
 export type ItemKind = 'task' | 'pr' | 'bug' | 'design' | 'discussion';
 
+export type PrState = 'open' | 'merged' | 'closed';
+
 export type ItemStatus =
   | 'backlog'
   | 'ready'
@@ -214,6 +216,8 @@ export interface WorkItem {
   lease_note?: string | null;
   pr_number?: number | null;
   pr_url?: string | null;
+  /** Server-derived GitHub lifecycle state of the linked PR (`open`, `merged`, `closed`). */
+  pr_state?: PrState | null;
   branch?: string | null;
   head_sha?: string | null;
   checks_status?: string | null;
@@ -526,6 +530,48 @@ export interface CallerInfo {
   approves_in?: string[];
 }
 
+/** A device paired with the hub's Mac. */
+export interface UpdateDevice {
+  udid: string;
+  name: string;
+  model: string;
+  os_version: string;
+  reachable: boolean;
+}
+
+export interface UpdateStep {
+  name: string;
+  state: 'running' | 'done' | 'failed';
+  detail: string | null;
+}
+
+export interface UpdateJob {
+  state: 'running' | 'restarting' | 'succeeded' | 'failed' | 'interrupted';
+  steps: UpdateStep[];
+  started_at: string;
+  finished_at: string | null;
+  target_sha: string | null;
+  message: string | null;
+  log_tail: string[];
+}
+
+/** Whether the hub is behind, and what an update would touch. */
+export interface UpdateStatus {
+  supported: boolean;
+  unsupported_reason: string | null;
+  source_dir: string | null;
+  running_sha: string | null;
+  branch: string | null;
+  incoming: { sha: string; subject: string }[];
+  check_error: string | null;
+  blocker: string | null;
+  restart: 'launchd' | 'systemd' | 'manual';
+  devices: UpdateDevice[];
+  devices_error: string | null;
+  active_runs: number;
+  job: UpdateJob | null;
+}
+
 /** How the hub is set up for voice calls. Holds no secret. */
 export interface VoiceSetupStatus {
   enabled: boolean;
@@ -560,6 +606,24 @@ export interface AgentVoices {
   worker_connected: boolean;
   voices: string[];
   agents: AgentVoiceRow[];
+}
+
+/** Whether agents may act in calls: switched in each call, or decided here for all of them. */
+export type CallActions = 'per_call' | 'always' | 'never';
+
+export interface VoiceSettings {
+  agent_actions: CallActions;
+  /** The owner's own words, told to every agent as it joins a call. */
+  instructions: string;
+  /** The model an agent takes calls on, by lowercase handle. */
+  models: Record<string, ModelSelection>;
+}
+
+export interface VoiceSettingsPatch {
+  agent_actions?: CallActions;
+  instructions?: string;
+  /** `null` goes back to the agent's usual model. */
+  models?: Record<string, ModelSelection | null>;
 }
 
 export interface VoiceCheck {
@@ -2334,6 +2398,63 @@ export type HubEvent =
         project_slug: string;
         memory_id: string;
       };
+    }
+  | {
+      type: 'flow_updated';
+      data: {
+        project_slug?: string;
+        flow_id?: string;
+        id?: string;
+      };
+    }
+  | {
+      type: 'flow_deleted';
+      data: {
+        project_slug?: string;
+        flow_id?: string;
+        id?: string;
+      };
+    }
+  | {
+      type: 'flow_block_updated';
+      data: {
+        project_slug?: string;
+        block_id?: string;
+      };
+    }
+  | {
+      type: 'flow_draft_updated';
+      data: {
+        project_slug?: string;
+        draft_id?: string;
+        revision?: number;
+      };
+    }
+  | {
+      type: 'flow_run_updated';
+      data: Record<string, unknown>;
+    }
+  | {
+      type: 'flow_step_event';
+      data: Record<string, unknown>;
+    }
+  | {
+      type: 'flow_step_event_recorded';
+      data: Record<string, unknown>;
+    }
+  | {
+      type: 'flow_step_trace_appended';
+      data: {
+        project_slug?: string;
+        flow_id?: string;
+        run_id?: string;
+        step_id?: string;
+        entry?: unknown;
+      };
+    }
+  | {
+      type: 'flow_step_updated';
+      data: Record<string, unknown>;
     };
 
 export type DiffSource = 'local_git' | 'github';
@@ -2476,6 +2597,14 @@ export type GoalStatus = 'draft' | 'active' | 'met' | 'stalled' | 'paused' | 'ar
 export type GoalLinkKind = 'milestone' | 'item' | 'thread';
 export type GoalEvidenceSource = 'hub_measured' | 'hypothesis' | 'checklist';
 export type GoalCheckinCadence = 'manual' | 'every_6h' | 'daily' | 'on_merge';
+export type GoalStopReason = 'target_met' | 'budget_exhausted' | 'flat_streak';
+export type GoalAutonomyLevel = 'advise' | 'plan_and_build' | 'full_auto';
+export type GoalCrewRole = 'lead' | 'builder' | 'critic' | 'researcher' | 'general';
+
+export interface GoalCrewMember {
+  agent_id: string;
+  role: GoalCrewRole;
+}
 
 export interface GoalChecklistItem {
   id: string;
@@ -2488,13 +2617,19 @@ export interface GoalLink {
   goal_id: string;
   target_kind: GoalLinkKind;
   target_id: string;
+  checklist_item_id?: string | null;
   created_by: string;
   created_at: string;
 }
 
 export interface GoalAutonomy {
+  autonomy_level: GoalAutonomyLevel;
   agent_edits: boolean;
+  auto_drive: boolean;
   auto_merge: boolean;
+  auto_resume_daily: boolean;
+  max_concurrent_tasks: number;
+  crew: GoalCrewMember[];
 }
 
 export type UpdateGoalAutonomyInput = Partial<GoalAutonomy>;
@@ -2517,6 +2652,8 @@ export interface Goal {
   daily_turn_budget: number;
   checkin_cadence: GoalCheckinCadence;
   stop_after_flat_checkins: number;
+  paused_reason?: GoalStopReason | null;
+  paused_at?: string | null;
   thread_id?: string | null;
   /** Absent on hubs older than per-goal autonomy. */
   autonomy?: GoalAutonomy;
@@ -2592,6 +2729,216 @@ export interface RecordGoalEvidenceInput {
   summary?: string;
 }
 
+export type GoalCheckinStatus =
+  | 'awaiting_measurement'
+  | 'completed'
+  | 'stopped'
+  | 'cancelled';
+
+export interface GoalCheckin {
+  id: string;
+  goal_id: string;
+  project_slug: string;
+  round_number: number;
+  trigger_kind: 'schedule' | 'on_merge' | 'manual';
+  trigger_ref: string;
+  thread_id?: string | null;
+  message_seq?: number | null;
+  status: GoalCheckinStatus;
+  target_sha?: string | null;
+  verification_run_id?: string | null;
+  evidence_id?: string | null;
+  baseline_value?: number | null;
+  previous_value?: number | null;
+  measured_value?: number | null;
+  delta?: number | null;
+  flat_streak: number;
+  turns_used_today: number;
+  daily_turn_budget: number;
+  regressed: boolean;
+  stop_reason?: GoalStopReason | null;
+  decision_id?: string | null;
+  summary: string;
+  created_at: string;
+  completed_at?: string | null;
+}
+
+export interface RunGoalCheckinResponse {
+  checkin: GoalCheckin;
+  goal: Goal;
+}
+
+export type GoalMeetingScheduleKind = 'interval' | 'on_queue_empty' | 'on_merge' | 'manual';
+export type GoalMeetingPostMode = 'linked_thread_with_recap' | 'goal_thread_inline';
+export type GoalMeetingStatus =
+  | 'discussing'
+  | 'committing'
+  | 'completed'
+  | 'cancelled'
+  | 'failed';
+
+export interface GoalMeetingConfig {
+  id: string;
+  goal_id: string;
+  title: string;
+  enabled: boolean;
+  schedule_kind: GoalMeetingScheduleKind;
+  interval_mins?: number | null;
+  participants: GoalCrewMember[];
+  scribe_agent_id?: string | null;
+  agenda_prompt: string;
+  discussion_rounds: number;
+  max_turns: number;
+  allow_actions: boolean;
+  post_mode: GoalMeetingPostMode;
+  last_run_at?: string | null;
+  created_at: string;
+  updated_at: string;
+}
+
+export interface UpsertGoalMeetingConfigInput {
+  title?: string;
+  enabled?: boolean;
+  schedule_kind?: GoalMeetingScheduleKind;
+  interval_mins?: number | null;
+  participants?: GoalCrewMember[];
+  scribe_agent_id?: string | null;
+  agenda_prompt?: string;
+  discussion_rounds?: number;
+  max_turns?: number;
+  allow_actions?: boolean;
+  post_mode?: GoalMeetingPostMode;
+}
+
+export interface GoalMeetingRecap {
+  summary: string;
+  decisions: string[];
+  tasks_created: string[];
+  blockers: string[];
+  experiments_proposed: string[];
+  needs_human: string[];
+}
+
+export interface GoalMeeting {
+  id: string;
+  goal_id: string;
+  config_id?: string | null;
+  project_slug: string;
+  title: string;
+  trigger_kind: string;
+  trigger_ref: string;
+  status: GoalMeetingStatus;
+  post_mode?: GoalMeetingPostMode;
+  transcript_thread_id?: string | null;
+  recap_message_seq?: number | null;
+  participants: GoalCrewMember[];
+  scribe_agent_id?: string | null;
+  agenda_prompt?: string;
+  discussion_rounds: number;
+  max_turns: number;
+  allow_actions?: boolean;
+  current_round: number;
+  speaker_index: number;
+  turns_taken: number;
+  active_run_id?: string | null;
+  recap?: GoalMeetingRecap | null;
+  started_at: string;
+  completed_at?: string | null;
+  error?: string | null;
+}
+
+export interface StartGoalMeetingInput {
+  config_id?: string;
+  title?: string;
+  agenda_prompt?: string;
+  participants?: GoalCrewMember[];
+  scribe_agent_id?: string;
+  discussion_rounds?: number;
+  max_turns?: number;
+  allow_actions?: boolean;
+  post_mode?: GoalMeetingPostMode;
+}
+
+export interface TriggerGoalPlanResponse {
+  triggered: boolean;
+  message_seq?: number | null;
+  meeting_id?: string | null;
+}
+
+export type GoalStepSubmissionStatus =
+  | 'pending_review'
+  | 'approved'
+  | 'changes_requested'
+  | 'deferred';
+
+export interface GoalStepSubmission {
+  id: string;
+  goal_id: string;
+  checklist_item_id: string;
+  project_slug: string;
+  submitted_by: string;
+  summary: string;
+  proof?: string | null;
+  attachment_ids: string[];
+  item_ids: string[];
+  approval_id?: string | null;
+  status: GoalStepSubmissionStatus;
+  reviewer_notes?: string | null;
+  created_at: string;
+  decided_at?: string | null;
+}
+
+export interface SubmitGoalStepInput {
+  checklist_item_id: string;
+  summary: string;
+  proof?: string;
+  attachment_ids?: string[];
+  item_ids?: string[];
+}
+
+export type GoalExperimentStatus =
+  | 'proposed'
+  | 'running'
+  | 'kept'
+  | 'discarded'
+  | 'inconclusive';
+
+export interface GoalExperiment {
+  id: string;
+  goal_id: string;
+  project_slug: string;
+  title: string;
+  hypothesis: string;
+  status: GoalExperimentStatus;
+  branch?: string | null;
+  item_id?: string | null;
+  pr_number?: number | null;
+  baseline_value?: number | null;
+  result_value?: number | null;
+  delta?: number | null;
+  attachment_ids: string[];
+  outcome_notes?: string | null;
+  memory_id?: string | null;
+  proposed_by: string;
+  created_at: string;
+  updated_at: string;
+}
+
+export interface UpsertGoalExperimentInput {
+  id?: string;
+  title: string;
+  hypothesis?: string;
+  status?: GoalExperimentStatus;
+  branch?: string | null;
+  item_id?: string | null;
+  pr_number?: number | null;
+  baseline_value?: number | null;
+  result_value?: number | null;
+  delta?: number | null;
+  attachment_ids?: string[];
+  outcome_notes?: string | null;
+}
+
 export type ParticipantKind = 'human' | 'agent';
 
 export type ServiceHealth = 'ok' | 'down';
@@ -2642,6 +2989,10 @@ export interface Call {
   ended_at: string | null;
   ended_by: string | null;
   participants: CallParticipant[];
+  /** Whether the hub owner has let this call's agents post and file tasks, not only read. */
+  agents_can_act?: boolean;
+  /** Settings decides `agents_can_act` for every call, so the call has no switch of its own. */
+  actions_fixed?: boolean;
   health?: CallHealth | null;
   usage?: CallUsage | null;
   /** Where the worker's router sends the transcript; absent without a router. */

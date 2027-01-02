@@ -13,6 +13,13 @@ from collections.abc import Callable
 from dataclasses import replace
 from typing import Any
 
+from .echo import (
+    DEFAULT_BARGE_IN_MIN_FINAL_TOKENS,
+    DEFAULT_BARGE_IN_MIN_PARTIAL_TOKENS,
+    DEFAULT_ECHO_CUTOFF_CUSHION_WORDS,
+    DEFAULT_ECHO_ONSET_TAIL_WINDOW_MS,
+    DEFAULT_ECHO_TAIL_WINDOW_MS,
+)
 from .hub_client import HubClient
 from .local_vendors import (
     DEFAULT_LOCAL_VOICE_MAP,
@@ -208,6 +215,49 @@ def _model_load_errors() -> tuple[type[Exception], ...]:
     return (OSError, httpx.HTTPError)
 
 
+def _env_float(env_name: str, default: float) -> float:
+    raw = os.environ.get(env_name, "").strip()
+    if not raw:
+        return default
+    return float(raw)
+
+
+def _env_int(env_name: str, default: int) -> int:
+    raw = os.environ.get(env_name, "").strip()
+    if not raw:
+        return default
+    return int(raw)
+
+
+def _load_echo_barge_in_config() -> dict[str, Any]:
+    settings = {
+        "echo_tail_window_ms": _env_float("BRIDGE_ECHO_TAIL_WINDOW_MS", DEFAULT_ECHO_TAIL_WINDOW_MS),
+        "echo_onset_tail_window_ms": _env_float(
+            "BRIDGE_ECHO_ONSET_TAIL_WINDOW_MS", DEFAULT_ECHO_ONSET_TAIL_WINDOW_MS
+        ),
+        "echo_cutoff_cushion_words": _env_int(
+            "BRIDGE_ECHO_CUTOFF_CUSHION_WORDS", DEFAULT_ECHO_CUTOFF_CUSHION_WORDS
+        ),
+        "barge_in_min_partial_tokens": _env_int(
+            "BRIDGE_BARGE_IN_MIN_PARTIAL_TOKENS", DEFAULT_BARGE_IN_MIN_PARTIAL_TOKENS
+        ),
+        "barge_in_min_final_tokens": _env_int(
+            "BRIDGE_BARGE_IN_MIN_FINAL_TOKENS", DEFAULT_BARGE_IN_MIN_FINAL_TOKENS
+        ),
+    }
+    if settings["echo_tail_window_ms"] < 0.0:
+        raise ValueError("BRIDGE_ECHO_TAIL_WINDOW_MS must be non-negative")
+    if settings["echo_onset_tail_window_ms"] < 0.0:
+        raise ValueError("BRIDGE_ECHO_ONSET_TAIL_WINDOW_MS must be non-negative")
+    if settings["echo_cutoff_cushion_words"] < 0:
+        raise ValueError("BRIDGE_ECHO_CUTOFF_CUSHION_WORDS must be non-negative")
+    if settings["barge_in_min_partial_tokens"] < 1:
+        raise ValueError("BRIDGE_BARGE_IN_MIN_PARTIAL_TOKENS must be >= 1")
+    if settings["barge_in_min_final_tokens"] < 1:
+        raise ValueError("BRIDGE_BARGE_IN_MIN_FINAL_TOKENS must be >= 1")
+    return settings
+
+
 def _load_voice_map(env_name: str) -> dict[str, str]:
     raw = os.environ.get(env_name, "").strip()
     if not raw:
@@ -241,6 +291,11 @@ async def _run_hub_worker(
     router: RouterProvider | None
 
     if fake_vendors:
+        try:
+            echo_barge_in = _load_echo_barge_in_config()
+        except ValueError as exc:
+            print(str(exc), file=sys.stderr)
+            return 2
         stt = FakeSttProvider()
         tts = FakeTtsProvider()
         router = FakeRouterProvider()
@@ -254,6 +309,7 @@ async def _run_hub_worker(
         # Before the models load, so that a mistake here fails at once.
         try:
             router_config = RouterConfig.from_env()
+            echo_barge_in = _load_echo_barge_in_config()
         except ValueError as exc:
             print(str(exc), file=sys.stderr)
             return 2
@@ -293,6 +349,7 @@ async def _run_hub_worker(
         worker_token=worker_token,
         voice_map=effective_voice_map,
         default_voice_id=effective_default_voice,
+        **echo_barge_in,
     )
     hub = HubClient(
         config.hub_url,

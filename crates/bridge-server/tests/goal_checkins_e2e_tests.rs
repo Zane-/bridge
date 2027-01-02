@@ -392,6 +392,7 @@ async fn checkin_measures_default_branch_ignores_side_branch_and_stops_when_met(
                 goal_id: goal.id.clone(),
                 target_kind: GoalLinkKind::Item,
                 target_id: id.clone(),
+                checklist_item_id: None,
                 created_by: "zane".to_string(),
             })
             .await?;
@@ -452,8 +453,18 @@ async fn checkin_measures_default_branch_ignores_side_branch_and_stops_when_met(
     assert!(msgs[0].body.contains("420 ms"));
     assert_eq!(msgs[0].mentions.len(), 2);
 
-    // Round 2 on same unchanged main_sha_1 reuses the passing run without duplicating hub_measured
-    // evidence and increments flat_streak to 1.
+    // Move `active_item` out of `in_progress` so Round 2 on the unchanged `main_sha_1` is not
+    // shielded by active linked work, reuses the passing run without duplicating `hub_measured`
+    // evidence, and increments `flat_streak` to 1.
+    srv.store
+        .update_item(
+            &active_item.id,
+            UpdateItem {
+                status: Some(ItemStatus::Ready),
+                ..Default::default()
+            },
+        )
+        .await?;
     let (s2, b2) = srv.post_checkin(&goal.id, &admin).await?;
     assert_eq!(s2, StatusCode::OK);
     let r2 = &b2["checkin"];
@@ -720,6 +731,7 @@ async fn budget_exhaustion_stops_goal_counting_only_today_non_retired_goal_turns
             goal_id: goal.id.clone(),
             target_kind: GoalLinkKind::Item,
             target_id: task.id.clone(),
+            checklist_item_id: None,
             created_by: "zane".to_string(),
         })
         .await?;
@@ -891,6 +903,7 @@ async fn on_merge_checkin_respects_pause_and_unparseable_metric_does_not_stall()
             goal_id: goal.id.clone(),
             target_kind: GoalLinkKind::Item,
             target_id: pr.id.clone(),
+            checklist_item_id: None,
             created_by: "zane".to_string(),
         })
         .await?;
@@ -964,6 +977,7 @@ async fn on_merge_checkin_respects_pause_and_unparseable_metric_does_not_stall()
             goal_id: goal.id.clone(),
             target_kind: GoalLinkKind::Item,
             target_id: pr2.id.clone(),
+            checklist_item_id: None,
             created_by: "zane".to_string(),
         })
         .await?;
@@ -1056,6 +1070,7 @@ async fn mk_item(srv: &GoalTestServer, goal_id: &str, kind: ItemKind, pr: u64) -
             goal_id: goal_id.into(),
             target_kind: GoalLinkKind::Item,
             target_id: it.id.clone(),
+            checklist_item_id: None,
             created_by: "zane".into(),
         })
         .await?;
@@ -1980,5 +1995,289 @@ async fn locked_thread_general_fallback_omits_agent_mentions() -> Result<()> {
         "fallback #general body must not contain raw @agent wakeups: {}",
         fallback_msg.body
     );
+    Ok(())
+}
+
+#[tokio::test]
+async fn activating_draft_goal_via_patch_kicks_off_round_one_and_wakes_agents() -> Result<()> {
+    let srv = GoalTestServer::spawn().await?;
+    let admin = srv.mint_token("operator", AgentRole::Admin).await?;
+    srv.store
+        .upsert_project(UpsertProject {
+            slug: "studio".to_string(),
+            name: "Studio".to_string(),
+            repo: None,
+            default_branch: Some("main".to_string()),
+            goal: None,
+            codepaths: None,
+            conventions: None,
+            discord_channel_id: None,
+            discord_webhook_url: None,
+        })
+        .await?;
+    for (agent_id, model) in [("dev-a", "claude-opus-5"), ("dev-b", "gemini-3-pro")] {
+        srv.store
+            .register_agent(RegisterAgent {
+                agent_id: agent_id.to_string(),
+                display_name: agent_id.to_string(),
+                model: model.to_string(),
+                environment: "mac".to_string(),
+                capabilities: vec![],
+                avatar_url: None,
+            })
+            .await?;
+    }
+
+    let draft = srv
+        .store
+        .create_goal(CreateGoal {
+            project_slug: "studio".to_string(),
+            title: "Polish rendering pipeline".to_string(),
+            statement: "Smooth 60fps across all views".to_string(),
+            kind: GoalKind::Checklist,
+            status: Some(GoalStatus::Draft),
+            metric_name: None,
+            metric_unit: None,
+            direction: None,
+            verify_suite: None,
+            baseline_value: None,
+            target_value: None,
+            checklist: vec![bridge_core::GoalChecklistItem {
+                id: String::new(),
+                text: "Zero frame drops".to_string(),
+                done: false,
+                proof: None,
+            }],
+            daily_turn_budget: Some(25),
+            checkin_cadence: Some(GoalCheckinCadence::Daily),
+            stop_after_flat_checkins: Some(3),
+            thread_id: None,
+            created_by: "operator".to_string(),
+        })
+        .await?;
+
+    // Activate via HTTP PATCH — should trigger Round 1 immediately without waiting 24h.
+    let resp = srv
+        .client
+        .patch(format!("{}/api/goals/{}", srv.base_url, draft.id))
+        .bearer_auth(&admin)
+        .json(&serde_json::json!({ "status": "active" }))
+        .send()
+        .await?;
+    assert_eq!(resp.status(), StatusCode::OK);
+
+    // Wait briefly for the spawned activation kickoff task to finalize Round 1.
+    let mut checkins = Vec::new();
+    for _ in 0..80 {
+        checkins = srv.get_checkins(&draft.id, &admin).await?;
+        if let Some(first) = checkins.first()
+            && first["message_seq"].as_i64().is_some()
+        {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    assert_eq!(
+        checkins.len(),
+        1,
+        "expected immediate Round 1 check-in on activation"
+    );
+    assert_eq!(checkins[0]["round_number"], 1);
+    assert_eq!(checkins[0]["status"], "completed");
+
+    let tid = draft.thread_id.expect("auto goal thread");
+    let mut msgs = Vec::new();
+    for _ in 0..80 {
+        msgs = srv
+            .store
+            .read_messages(ReadMessagesFilter {
+                project_slug: Some("studio".into()),
+                channel: Some(bridge_core::thread_channel(&tid)),
+                ..Default::default()
+            })
+            .await?;
+        if msgs.len() >= 2 {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    assert_eq!(
+        msgs.len(),
+        2,
+        "expected Round 1 check-in plus write-enabled kickoff goal-plan turn on PlanAndBuild activation"
+    );
+    assert_eq!(msgs[0].mentions.len(), 2);
+    assert!(msgs[0].body.contains("bridge_item_create"));
+    assert!(msgs[0].body.contains("bridge_goal_link"));
+    assert!(
+        msgs[1]
+            .external_ref
+            .as_deref()
+            .is_some_and(|r| r.starts_with(bridge_core::GOAL_PLAN_EXTERNAL_REF_PREFIX)),
+        "second message should be the write-enabled kickoff goal-plan wakeup"
+    );
+    assert_eq!(msgs[1].mentions.len(), 1);
+
+    // Updating daily_turn_budget via PATCH while already active must NOT open a duplicate Round 2.
+    let resp2 = srv
+        .client
+        .patch(format!("{}/api/goals/{}", srv.base_url, draft.id))
+        .bearer_auth(&admin)
+        .json(&serde_json::json!({ "daily_turn_budget": 40 }))
+        .send()
+        .await?;
+    assert_eq!(resp2.status(), StatusCode::OK);
+    let updated_goal: Value = resp2.json().await?;
+    assert_eq!(updated_goal["daily_turn_budget"], 40);
+    tokio::time::sleep(Duration::from_millis(120)).await;
+    let checkins_after = srv.get_checkins(&draft.id, &admin).await?;
+    assert_eq!(checkins_after.len(), 1);
+    Ok(())
+}
+
+#[tokio::test]
+async fn smart_flat_streak_guard_shields_active_and_milestone_linked_work() -> Result<()> {
+    let srv = GoalTestServer::spawn().await?;
+    let admin = srv.mint_token("operator", AgentRole::Admin).await?;
+    srv.store
+        .upsert_project(UpsertProject {
+            slug: "studio".into(),
+            name: "Studio".into(),
+            repo: None,
+            default_branch: Some("main".into()),
+            goal: None,
+            codepaths: None,
+            conventions: None,
+            discord_channel_id: None,
+            discord_webhook_url: None,
+        })
+        .await?;
+
+    let goal = srv
+        .store
+        .create_goal(CreateGoal {
+            project_slug: "studio".into(),
+            title: "Qualitative milestone goal".into(),
+            statement: "Complete milestone items without false stalls".into(),
+            kind: GoalKind::Checklist,
+            status: Some(GoalStatus::Active),
+            metric_name: None,
+            metric_unit: None,
+            direction: None,
+            verify_suite: None,
+            baseline_value: None,
+            target_value: None,
+            checklist: vec![bridge_core::GoalChecklistItem {
+                id: "c1".into(),
+                text: "Ship milestone feature".into(),
+                done: false,
+                proof: None,
+            }],
+            daily_turn_budget: Some(20),
+            checkin_cadence: Some(GoalCheckinCadence::Manual),
+            stop_after_flat_checkins: Some(2),
+            thread_id: None,
+            created_by: "operator".into(),
+        })
+        .await?;
+
+    let ms = srv
+        .store
+        .create_milestone(bridge_core::CreateMilestone {
+            project_slug: "studio".into(),
+            title: "M1 Milestone".into(),
+            description: String::new(),
+            status: None,
+            target_date: None,
+            sort_order: None,
+            auto_drive: false,
+            created_by: "operator".into(),
+        })
+        .await?;
+    srv.store
+        .add_goal_link(bridge_core::AddGoalLink {
+            goal_id: goal.id.clone(),
+            target_kind: GoalLinkKind::Milestone,
+            target_id: ms.id.clone(),
+            checklist_item_id: None,
+            created_by: "operator".into(),
+        })
+        .await?;
+    let task = srv
+        .store
+        .create_item(CreateItem {
+            project_slug: "studio".into(),
+            external_id: None,
+            title: "Milestone-linked build task".into(),
+            kind: ItemKind::Task,
+            status: Some(ItemStatus::InProgress),
+            priority: Priority::P1,
+            description: String::new(),
+            author_id: "operator".into(),
+            author_model: None,
+            pr_number: None,
+            pr_url: None,
+            branch: None,
+            head_sha: None,
+            checks_status: None,
+            is_draft: false,
+            is_fork: false,
+            parent_id: None,
+            blocked_by: Vec::new(),
+            acceptance_criteria: Vec::new(),
+            external_readonly: false,
+            milestone_id: Some(ms.id.clone()),
+            from_github_sync: false,
+            allow_checks_event: false,
+        })
+        .await?;
+
+    // Round 1 establishes baseline (flat_streak = 0) and renders milestone-linked task in round post.
+    let (s1, b1) = srv.post_checkin(&goal.id, &admin).await?;
+    assert_eq!(s1, StatusCode::OK);
+    assert_eq!(b1["checkin"]["flat_streak"], 0);
+    let tid = goal.thread_id.clone().expect("goal thread");
+    let msgs = srv
+        .store
+        .read_messages(ReadMessagesFilter {
+            project_slug: Some("studio".into()),
+            channel: Some(bridge_core::thread_channel(&tid)),
+            ..Default::default()
+        })
+        .await?;
+    assert!(
+        msgs[0].body.contains("Milestone-linked build task"),
+        "check-in round post must include items belonging to linked milestones"
+    );
+
+    // Round 2 while milestone-linked task is `in_progress` -> flat_streak MUST stay 0!
+    let (s2, b2) = srv.post_checkin(&goal.id, &admin).await?;
+    assert_eq!(s2, StatusCode::OK);
+    assert_eq!(b2["checkin"]["flat_streak"], 0);
+
+    // Merge the milestone-linked task -> Round 3 sees merged_items_since_prev > 0 -> flat_streak stays 0!
+    tokio::time::sleep(Duration::from_millis(20)).await;
+    srv.store
+        .update_item(
+            &task.id,
+            UpdateItem {
+                status: Some(ItemStatus::Merged),
+                ..Default::default()
+            },
+        )
+        .await?;
+    let (s3, b3) = srv.post_checkin(&goal.id, &admin).await?;
+    assert_eq!(s3, StatusCode::OK);
+    assert_eq!(b3["checkin"]["flat_streak"], 0);
+
+    // With no active work and no newly merged items, Round 4 increments to 1 and Round 5 stalls at 2.
+    let (s4, b4) = srv.post_checkin(&goal.id, &admin).await?;
+    assert_eq!(s4, StatusCode::OK);
+    assert_eq!(b4["checkin"]["flat_streak"], 1);
+    let (s5, b5) = srv.post_checkin(&goal.id, &admin).await?;
+    assert_eq!(s5, StatusCode::OK);
+    assert_eq!(b5["checkin"]["flat_streak"], 2);
+    assert_eq!(b5["checkin"]["stop_reason"], "flat_streak");
+    assert_eq!(b5["goal"]["status"], "stalled");
     Ok(())
 }

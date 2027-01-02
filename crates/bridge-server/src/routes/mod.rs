@@ -7,6 +7,7 @@ mod attachments;
 mod autopilots;
 mod board;
 mod cache;
+mod call_actions;
 mod call_wrapup;
 mod calls;
 mod context;
@@ -16,6 +17,7 @@ pub(crate) mod events;
 mod files;
 mod findings;
 mod floor;
+mod flows;
 mod goals;
 mod handoff;
 mod item_diff;
@@ -38,7 +40,9 @@ mod stalled;
 mod subagents;
 mod task_sync;
 mod telemetry;
+mod update;
 mod verifications;
+mod voice_settings;
 mod work_queue;
 mod workspace;
 
@@ -80,6 +84,8 @@ pub fn api_router() -> Router<AppState> {
         .merge(stalled::routes())
         .merge(agent_voices::routes())
         .merge(calls::routes())
+        .merge(call_actions::routes())
+        .merge(voice_settings::routes())
         .merge(floor::routes())
         .merge(proposals::routes())
         .merge(call_wrapup::routes())
@@ -88,6 +94,7 @@ pub fn api_router() -> Router<AppState> {
         .merge(verifications::routes())
         .merge(leases::routes())
         .merge(autopilots::routes())
+        .merge(flows::routes())
         .merge(skills::routes())
         .merge(memories::routes())
         .merge(context::routes())
@@ -95,6 +102,7 @@ pub fn api_router() -> Router<AppState> {
         .merge(reports::routes())
         .merge(goals::routes())
         .merge(pr_actions::routes())
+        .merge(update::routes())
         .route("/api/projects/{slug}", get(workspace::get_project))
         .route(
             "/api/projects/{slug}/icon",

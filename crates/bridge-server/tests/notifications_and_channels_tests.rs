@@ -162,6 +162,7 @@ fn push_classification_respects_all_preferences_and_deduplicates() {
         claim_scope: None,
         pr_number: Some(3),
         pr_url: None,
+        pr_state: Some(bridge_core::PrState::Merged),
         is_draft: false,
         is_fork: false,
         has_conflicts: None,

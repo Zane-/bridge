@@ -11,7 +11,7 @@ function formatBadge(count: number): string {
 
 export default function NativeTabLayout() {
   const { colors } = useAppTheme();
-  const { totalUnread } = useBridgeStore();
+  const { totalUnread, flowsNeedsYouCount } = useBridgeStore();
   const needsYou = useNeedsYouCounts();
 
   return (
@@ -62,6 +62,17 @@ export default function NativeTabLayout() {
           md="assignment"
         />
         <NativeTabs.Trigger.Label>Work</NativeTabs.Trigger.Label>
+      </NativeTabs.Trigger>
+
+      <NativeTabs.Trigger name="flows">
+        <NativeTabs.Trigger.Icon
+          sf={{ default: 'arrow.triangle.branch', selected: 'arrow.triangle.branch' }}
+          md="account_tree"
+        />
+        <NativeTabs.Trigger.Label>Flows</NativeTabs.Trigger.Label>
+        {flowsNeedsYouCount > 0 ? (
+          <NativeTabs.Trigger.Badge>{formatBadge(flowsNeedsYouCount)}</NativeTabs.Trigger.Badge>
+        ) : null}
       </NativeTabs.Trigger>
     </NativeTabs>
   );

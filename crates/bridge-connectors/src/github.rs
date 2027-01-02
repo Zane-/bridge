@@ -11,7 +11,7 @@ use std::time::Duration;
 use bridge_core::{
     AgentRole, BridgeError, BridgeResult, BridgeStore, CreateGitHubRepo, CreateItem,
     DefaultBranchChecks, FailedCheck, GitHubRepoInfo, ItemFilter, ItemKind, ItemStatus,
-    MessageSource, PostMessage, PrMergeMethod, Priority, PullRequestChecks, ReviewRecord,
+    MessageSource, PostMessage, PrMergeMethod, PrState, Priority, PullRequestChecks, ReviewRecord,
     ReviewVerdict, SYSTEM_AUTHOR_ID, SubmitReview, UpdateItem, WorkItem,
     ac_open_on_merge_children_external_ref, ac_open_on_merge_pr_external_ref,
     checks::MAX_CHECK_LOGS, failure_log_tail, has_unchecked_acceptance_criteria, now_rfc3339,
@@ -1990,23 +1990,26 @@ impl GitHubBridge {
             if matches!(item.status, ItemStatus::Merged | ItemStatus::Closed) {
                 continue;
             }
-            // A mirrored task stays open after its PR, so once it has left review there is
-            // nothing more to look up.
-            if item.external_readonly && !is_reviewing(item.status) {
-                continue;
-            }
             let Some(pr_num) = item.pr_number else {
                 continue;
             };
             if open_pr_numbers.contains(&pr_num) {
                 continue;
             }
+            let pr_already_terminal = item.pr_state.is_some_and(PrState::is_terminal);
+            // A mirrored task stays open after its PR, so once its PR is recorded terminal and
+            // it has left review there is nothing more to look up.
+            if item.external_readonly && !is_reviewing(item.status) && pr_already_terminal {
+                continue;
+            }
             // A native task kept open on merge because of unchecked ACs has already been
-            // reconciled once it has left review and its `[Open ACs Remaining]` note was posted.
+            // reconciled once its PR is recorded merged, it has left review, and its
+            // `[Open ACs Remaining]` note was posted.
             if item.kind != ItemKind::Pr
                 && !item.external_readonly
                 && has_unchecked_acceptance_criteria(item)
                 && !is_reviewing(item.status)
+                && item.pr_state == Some(PrState::Merged)
                 && self
                     .store
                     .message_exists_by_external_ref(
@@ -2101,8 +2104,14 @@ impl GitHubBridge {
             let has_open_blockers =
                 kept_open_for_acs && item_has_open_blockers(&item, &existing_items);
 
+            let next_pr_state = if status == ItemStatus::Merged {
+                PrState::Merged
+            } else {
+                PrState::Closed
+            };
             let mut patch = UpdateItem {
                 status: status_after_pr(&item, status, has_open_blockers),
+                pr_state: (item.pr_state != Some(next_pr_state)).then_some(next_pr_state),
                 from_github_sync: true,
                 ..Default::default()
             };
@@ -2110,6 +2119,9 @@ impl GitHubBridge {
                 && item.head_sha.as_deref() != Some(sha.as_str())
             {
                 patch.head_sha = Some(sha);
+            }
+            if item.is_draft {
+                patch.is_draft = Some(false);
             }
             if item.has_conflicts == Some(true) {
                 patch.has_conflicts = Some(false);
@@ -2707,8 +2719,23 @@ fn build_pr_update_patch(
     if checks_status.is_some() && (sha_changed || existing.checks_status != checks_status) {
         patch.checks_status = checks_status;
     }
-    if existing.is_draft != pr.is_draft {
-        patch.is_draft = Some(pr.is_draft);
+    let next_pr_state = if pr.is_merged() {
+        PrState::Merged
+    } else if pr.is_closed_unmerged() {
+        PrState::Closed
+    } else {
+        PrState::Open
+    };
+    if existing.pr_state != Some(next_pr_state) {
+        patch.pr_state = Some(next_pr_state);
+    }
+    let next_is_draft = if next_pr_state.is_terminal() {
+        false
+    } else {
+        pr.is_draft
+    };
+    if existing.is_draft != next_is_draft {
+        patch.is_draft = Some(next_is_draft);
     }
     let is_fork = pr.is_cross_repository != Some(false);
     if existing.is_fork != is_fork {
@@ -2803,6 +2830,7 @@ fn has_update(patch: &UpdateItem) -> bool {
         || patch.external_id.is_some()
         || patch.pr_number.is_some()
         || patch.pr_url.is_some()
+        || patch.pr_state.is_some()
         || patch.branch.is_some()
         || patch.head_sha.is_some()
         || patch.checks_status.is_some()

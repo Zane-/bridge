@@ -21,7 +21,7 @@ use std::time::{Duration, Instant};
 use anyhow::Result;
 use bridge_core::{
     Call, CallAgentState, CallHand, CallParticipant, CallProposal, DispatchControl, HandReason,
-    HandState, MAX_CALL_AGENT_REPLIES, ParticipantKind, ProposalState, now_utc,
+    HandState, MAX_CALL_AGENT_REPLIES, ModelSelection, ParticipantKind, ProposalState, now_utc,
 };
 use tokio::sync::watch;
 use tokio::task::JoinHandle;
@@ -250,26 +250,52 @@ impl CallHost {
         Ok(Some(seats))
     }
 
+    /// The conversation's process, started again if a turn ended it.
+    async fn live_session(
+        &self,
+        seat: &Seat,
+        conversation: &mut Conversation,
+    ) -> Result<CallSession> {
+        if let Some(live) = conversation.session.take() {
+            return Ok(live);
+        }
+        let resume = conversation.has_history && seat.runtime == DriverRuntime::Claude;
+        let (live, briefing) = self.start_session(seat, &conversation.id, resume).await?;
+        conversation.briefing = briefing;
+        Ok(live)
+    }
+
+    /// Starts the agent's session, returning with it what the hub says the agent should know.
     async fn start_session(
         &self,
         seat: &Seat,
         session_id: &str,
         resume: bool,
-    ) -> Result<CallSession> {
-        let call_token = seat
+    ) -> Result<(CallSession, String)> {
+        let credential = seat
             .agent
             .client
             .call_credential(&seat.place.call_id, &seat.names)
             .await?;
-        self.open_session(seat, call_token, session_id, resume)
-            .await
+        let session = self
+            .open_session(
+                seat,
+                credential.token,
+                credential.model.as_ref(),
+                session_id,
+                resume,
+            )
+            .await?;
+        Ok((session, credential.briefing))
     }
 
-    /// Starts the CLI session with a credential already taken.
+    /// Starts the CLI session with a credential already taken. `chosen` is the model picked for the
+    /// agent's calls, in place of its usual one.
     async fn open_session(
         &self,
         seat: &Seat,
         call_token: String,
+        chosen: Option<&ModelSelection>,
         session_id: &str,
         resume: bool,
     ) -> Result<CallSession> {
@@ -290,7 +316,8 @@ impl CallHost {
             call_token,
             session_id: session_id.to_string(),
             resume,
-            model: seat.model.clone(),
+            model: chosen.map_or_else(|| seat.model.clone(), |c| Some(c.model.clone())),
+            effort: chosen.and_then(|c| c.effort.clone()),
         };
         Ok(match seat.runtime {
             DriverRuntime::Agy => CallSession::Agy(AgyCallSession::start(&cfg).await?),
@@ -423,7 +450,7 @@ impl CallHost {
             return;
         }
         // Started now, so that the first answer does not wait for it.
-        match self.start_session(seat, &conversation.id, false).await {
+        match self.live_session(seat, &mut conversation).await {
             Ok(session) => conversation.session = Some(session),
             Err(err) if is_refusal(&err) => {
                 warn!(agent = %agent_id, call = %call_id, error = %err, "the hub refused a call session");
@@ -447,7 +474,8 @@ impl CallHost {
             }
             // The hand is read first: the line that raised it and the feedback behind it are then
             // in what is read after it.
-            let hand = self.hand(seat).await;
+            let (hand, actions_on) = self.hand(seat).await;
+            heard.actions_on = actions_on;
             match self.hub.call_transcript(call_id, heard.after).await {
                 // The transcript comes in pages. Nothing is answered before the last of them, so
                 // that the answer has heard all of it.
@@ -516,16 +544,19 @@ impl CallHost {
         }
     }
 
-    /// The agent's hand in the call, as the hub has it now.
-    async fn hand(&self, seat: &Seat) -> Option<CallHand> {
+    /// The agent's hand in the call and whether the call has actions on, as the hub has them now.
+    async fn hand(&self, seat: &Seat) -> (Option<CallHand>, bool) {
         match self.hub.get_call(&seat.place.call_id).await {
-            Ok(call) => call
-                .hands
-                .into_iter()
-                .find(|h| h.agent_id.eq_ignore_ascii_case(&seat.place.agent_id)),
+            Ok(call) => {
+                let hand = call
+                    .hands
+                    .into_iter()
+                    .find(|h| h.agent_id.eq_ignore_ascii_case(&seat.place.agent_id));
+                (hand, call.agents_can_act)
+            }
             Err(err) => {
                 debug!(call = %seat.place.call_id, error = %err, "could not read the call's floor");
-                None
+                (None, false)
             }
         }
     }
@@ -577,24 +608,14 @@ impl CallHost {
                 return TurnOutcome::Held;
             }
         }
-        let resume = conversation.has_history && seat.runtime == DriverRuntime::Claude;
-        let mut live = match conversation.session.take() {
-            Some(live) => live,
-            None => match self.start_session(seat, &conversation.id, resume).await {
-                Ok(live) => live,
-                Err(err) => {
-                    warn!(agent = %agent_id, call = %call_id, error = %err, "could not start a call session");
-                    return TurnOutcome::Failed;
-                }
-            },
+        let mut live = match self.live_session(seat, conversation).await {
+            Ok(live) => live,
+            Err(err) => {
+                warn!(agent = %agent_id, call = %call_id, error = %err, "could not start a call session");
+                return TurnOutcome::Failed;
+            }
         };
-        let ask = Ask::of(hand);
-        let mut prompt = if conversation.has_history {
-            String::new()
-        } else {
-            call_system_prompt(&seat.place.agent_id, &seat.project_slug, seat.runtime)
-        };
-        prompt.push_str(&heard.prompt(agent_id, conversation.has_history, open_proposals, ask));
+        let prompt = turn_prompt(seat, conversation, heard, open_proposals, Ask::of(hand));
         let (stop, stopped) = watch::channel(false);
         let answered = tokio::select! {
             answered = live.ask(&prompt, TURN_TIMEOUT, Some(stopped)) => answered,
@@ -664,6 +685,30 @@ impl CallHost {
             }
         }
     }
+}
+
+/// What a turn is put to the session as. The first one of a conversation says who the agent is and
+/// what is going on in the project.
+fn turn_prompt(
+    seat: &Seat,
+    conversation: &Conversation,
+    heard: &Heard,
+    open_proposals: &[&CallProposal],
+    ask: Ask,
+) -> String {
+    let mut prompt = if conversation.has_history {
+        String::new()
+    } else {
+        call_system_prompt(
+            &seat.place.agent_id,
+            &seat.project_slug,
+            seat.runtime,
+            &conversation.briefing,
+        )
+    };
+    let agent_id = &seat.place.agent_id;
+    prompt.push_str(&heard.prompt(agent_id, conversation.has_history, open_proposals, ask));
+    prompt
 }
 
 /// The seat of an invited agent this dispatcher runs, if it may take part in `call`'s project.
@@ -772,6 +817,8 @@ struct Conversation {
     session: Option<CallSession>,
     /// Whether the live conversation already holds prior turns.
     has_history: bool,
+    /// What the hub said of the project when the session was last started.
+    briefing: String,
     replies: u32,
     /// The last request a turn wrote a reply for.
     answered_request: Option<String>,
@@ -787,6 +834,7 @@ impl Conversation {
             id: Uuid::new_v4().to_string(),
             session: None,
             has_history: false,
+            briefing: String::new(),
             replies,
             answered_request: None,
             failures: 0,

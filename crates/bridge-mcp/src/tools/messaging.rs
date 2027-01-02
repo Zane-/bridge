@@ -76,7 +76,8 @@ pub(crate) async fn handle_post(
     let args: PostArgs = parse_args(raw)?;
     let project_slug = require_non_empty("project_slug", &args.project_slug)?;
     let channel = require_non_empty("channel", &args.channel)?;
-    if caller.member.is_some() && channel.starts_with(SUBAGENT_CHANNEL_PREFIX) {
+    let outside = caller.member.is_some() || caller.call.is_some();
+    if outside && channel.starts_with(SUBAGENT_CHANNEL_PREFIX) {
         return Err(BridgeError::Forbidden);
     }
     let body = require_non_empty("body", &args.body)?;
@@ -638,7 +639,14 @@ impl WaitMatcher {
             | HubEvent::SubagentUpdated(_)
             | HubEvent::PrChecksChanged { .. }
             | HubEvent::MemoryUpdated { .. }
-            | HubEvent::MemoryDeleted { .. } => Ok(false),
+            | HubEvent::MemoryDeleted { .. }
+            | HubEvent::FlowUpdated(_)
+            | HubEvent::FlowDeleted { .. }
+            | HubEvent::FlowDraftUpdated(_)
+            | HubEvent::FlowRunUpdated(_)
+            | HubEvent::FlowStepEventRecorded { .. }
+            | HubEvent::FlowStepTraceAppended { .. }
+            | HubEvent::FlowBlockUpdated { .. } => Ok(false),
         }
     }
 

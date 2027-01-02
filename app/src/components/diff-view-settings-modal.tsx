@@ -1,6 +1,6 @@
 import * as Haptics from 'expo-haptics';
 import React from 'react';
-import { Modal, Platform, Pressable, Text, View } from 'react-native';
+import { Modal, Platform, Pressable, StyleSheet, Text, View } from 'react-native';
 
 import { Icon } from '@/components/icon';
 import {
@@ -12,6 +12,8 @@ import { radius, spacing, typography, useAppTheme } from '@/theme';
 
 export interface DiffViewSettingsModalProps {
   visible: boolean;
+  /** Render inside the parent container instead of a full-screen Modal (keeps iOS sheet coordinates aligned). */
+  inline?: boolean;
   topOffset: number;
   prefs: DiffViewPrefs;
   defaults: DiffViewPrefs;
@@ -111,6 +113,7 @@ const FONT_SIZE_OPTIONS: { value: DiffFontSize; label: string }[] = [
 
 export function DiffViewSettingsModal({
   visible,
+  inline = false,
   topOffset,
   prefs,
   defaults,
@@ -127,32 +130,31 @@ export function DiffViewSettingsModal({
 
   if (!visible) return null;
 
-  return (
-    <Modal visible transparent animationType="fade" onRequestClose={onClose}>
+  const overlay = (
+    <Pressable
+      style={{
+        flex: 1,
+        backgroundColor: 'rgba(6, 10, 18, 0.35)',
+      }}
+      onPress={onClose}
+    >
       <Pressable
+        onPress={(e) => e.stopPropagation()}
         style={{
-          flex: 1,
-          backgroundColor: 'rgba(6, 10, 18, 0.35)',
+          position: 'absolute',
+          top: topOffset,
+          right: spacing.md,
+          width: 292,
+          maxWidth: '92%',
+          backgroundColor: colors.surface,
+          borderRadius: radius.md,
+          borderCurve: 'continuous',
+          borderWidth: 1,
+          borderColor: colors.border,
+          boxShadow: colors.shadowCard,
+          overflow: 'hidden',
         }}
-        onPress={onClose}
       >
-        <Pressable
-          onPress={(e) => e.stopPropagation()}
-          style={{
-            position: 'absolute',
-            top: topOffset,
-            right: spacing.md,
-            width: 292,
-            maxWidth: '92%',
-            backgroundColor: colors.surface,
-            borderRadius: radius.md,
-            borderCurve: 'continuous',
-            borderWidth: 1,
-            borderColor: colors.border,
-            boxShadow: colors.shadowCard,
-            overflow: 'hidden',
-          }}
-        >
           {/* Header */}
           <View
             style={{
@@ -342,6 +344,27 @@ export function DiffViewSettingsModal({
           ) : null}
         </Pressable>
       </Pressable>
+  );
+
+  if (inline) {
+    return (
+      <View
+        style={[
+          StyleSheet.absoluteFill,
+          {
+            zIndex: 1000,
+            elevation: 1000,
+          },
+        ]}
+      >
+        {overlay}
+      </View>
+    );
+  }
+
+  return (
+    <Modal visible transparent animationType="fade" onRequestClose={onClose}>
+      {overlay}
     </Modal>
   );
 }

@@ -1,0 +1,45 @@
+schema: bridge-flow/v1
+id: wake-author-changes
+version: "1.0.0"
+name: Wake Author on Changes Requested
+description: Notify the PR author in the item thread whenever a reviewer submits changes_requested.
+enabled: true
+source: builtin
+builtin_id: wake-author-changes
+category: github
+tags:
+  - autopilot
+  - workflow
+  - review
+  - wakeup
+concurrency:
+  key: "wake-changes:{{trigger.pr.number}}:{{trigger.pr.head_sha}}"
+  policy: skip_if_running
+  max_active: 2
+limits:
+  max_steps_executed: 10
+  max_duration_secs: 120
+  max_subflow_depth: 3
+  cooldown_secs: 180
+  max_runs_per_day: 30
+  on_budget_exceeded: skip
+trigger:
+  use: github.pr_event
+  with:
+    events:
+      - changes_requested
+    ignore_drafts: false
+    ignore_forks: false
+    cooldown_secs: 180
+steps:
+  - id: wake_author
+    name: Wake Author to Address Review Findings
+    use: bridge.thread_post
+    with:
+      project_slug: "{{flow.project_slug}}"
+      channel: "item:{{trigger.pr.item_id}}"
+      mentions:
+        - author
+      body: "Changes were requested on PR #{{trigger.pr.number}} @ {{trigger.pr.head_sha}} by {{trigger.actor_id}}. Review the findings and push an updated head."
+      wake: true
+      external_ref: "autopilot-work:wake-author-changes:{{trigger.pr.item_id}}:{{trigger.pr.head_sha}}"

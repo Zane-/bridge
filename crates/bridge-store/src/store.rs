@@ -30,8 +30,9 @@ use bridge_core::{
     ThreadFollow, TokenRecord, TypingIndicator, UpdateDispatchRunWorkspace, UpdateFinding,
     UpdateItem, UpdateMilestone, UpdateNotificationPreferences, UpdateReportSettings,
     UpdateSubagentTask, UpdateThread, UpsertProject, UpsertUserProfile, UserProfile, VendorStatus,
-    VoiceCatalog, WorkItem, WorkQueueAgentOptIn, WorkQueueHandout, WorkQueueShift, is_expired,
-    is_typed_by_person, mask_agent_text, masked, now_rfc3339, now_utc, rfc3339_after_secs_from,
+    VoiceCatalog, VoiceSettings, VoiceSettingsPatch, WorkItem, WorkQueueAgentOptIn,
+    WorkQueueHandout, WorkQueueShift, is_expired, is_typed_by_person, mask_agent_text, masked,
+    now_rfc3339, now_utc, rfc3339_after_secs_from,
 };
 use rusqlite::Connection;
 use tokio::sync::broadcast;
@@ -39,14 +40,15 @@ use tracing::{debug, warn};
 use uuid::Uuid;
 
 use crate::helpers::{map_sqlite_err, storage_err};
-use crate::messages::Mentions;
+use crate::messages::{Mentions, Serving};
 use crate::voice_health::VoiceHealth;
 use crate::{
     agent_voices, approvals, attachments, autopilots, call_wrapup, calls, claim_guards,
-    context_hooks, delegation, dispatch, files, findings, floor, goal_checkins, goals, invites,
-    items, locks, members, memories, messages, milestones, not_started, notifications, origin,
-    profiles, projects, proposals, releases, reports, reviews, routing, runs, schema, search,
-    skills, subagents, task_sync, threads, tokens, transcript, verifications, work_queue,
+    context_hooks, delegation, dispatch, files, findings, floor, flows, goal_checkins,
+    goal_meetings, goals, invites, items, locks, members, memories, messages, milestones,
+    not_started, notifications, origin, profiles, projects, proposals, releases, reports, reviews,
+    routing, runs, schema, search, skills, subagents, task_sync, threads, tokens, transcript,
+    verifications, voice_settings, work_queue,
 };
 
 /// Broadcast channel capacity for live [`HubEvent`] notifications.
@@ -188,7 +190,7 @@ impl SqliteStore {
     async fn post_and_emit(
         &self,
         input: PostMessage,
-        session_run_id: Option<String>,
+        serving: Serving,
         mentions: Mentions,
     ) -> BridgeResult<Message> {
         // People post from the app. The dispatcher uses the same route and says so in `source`.
@@ -197,10 +199,9 @@ impl SqliteStore {
         } else {
             masked(input)
         };
+        let in_call = serving == Serving::Call;
         let outcome = self
-            .with_conn(move |conn| {
-                messages::post_message(conn, input, session_run_id.as_deref(), mentions)
-            })
+            .with_conn(move |conn| messages::post_message(conn, input, &serving, mentions))
             .await?;
         if outcome.is_new {
             if let Some(tid) = outcome.message.channel.strip_prefix("thread:") {
@@ -221,7 +222,8 @@ impl SqliteStore {
             if let Some(updated_thread) = outcome.updated_thread {
                 self.emit(HubEvent::ThreadUpdated(updated_thread));
             }
-            if outcome.message.source != MessageSource::System {
+            // What an agent posts from a call is not the reply of a run it is on.
+            if outcome.message.source != MessageSource::System && !in_call {
                 match self.link_run_reply(&outcome.message).await {
                     Ok(Some(run)) => self.emit(HubEvent::RunUpdated(run)),
                     Ok(None) => {}
@@ -379,6 +381,47 @@ impl SqliteStore {
             self.emit(HubEvent::MessagePosted(outcome.message));
         }
     }
+
+    /// Resolves a Flow trigger or action block across layers
+    /// (`builtin < __hub__ < project_db < draft`).
+    ///
+    /// # Errors
+    /// Returns [`BridgeError::InvalidInput`] or [`BridgeError::Storage`] on validation or `SQLite`
+    /// failure.
+    pub async fn resolve_flow_block(
+        &self,
+        project_slug: &str,
+        block_id: &str,
+        draft_id: Option<&str>,
+    ) -> BridgeResult<Option<bridge_core::FlowBlockDefinition>> {
+        let slug = project_slug.to_string();
+        let id = block_id.to_string();
+        let draft = draft_id.map(ToString::to_string);
+        self.with_conn(move |conn| {
+            flows::resolve_flow_block_layered(conn, &slug, &id, draft.as_deref())
+        })
+        .await
+    }
+
+    /// Lists all Flow trigger and/or action blocks visible to `(project_slug, draft_id)` across
+    /// all layers (`builtin < __hub__ < project_db < draft`).
+    ///
+    /// # Errors
+    /// Returns [`BridgeError::InvalidInput`] or [`BridgeError::Storage`] on validation or `SQLite`
+    /// failure.
+    pub async fn list_layered_flow_blocks(
+        &self,
+        project_slug: &str,
+        draft_id: Option<&str>,
+        kind: Option<bridge_core::BlockKind>,
+    ) -> BridgeResult<Vec<bridge_core::FlowBlockDefinition>> {
+        let slug = project_slug.to_string();
+        let draft = draft_id.map(ToString::to_string);
+        self.with_conn(move |conn| {
+            flows::list_layered_flow_blocks(conn, &slug, draft.as_deref(), kind)
+        })
+        .await
+    }
 }
 
 #[async_trait]
@@ -431,6 +474,16 @@ impl BridgeStore for SqliteStore {
         let this = self.clone();
         self.with_conn(move |conn| {
             let call = calls::join_call(conn, &id, &handle, kind)?;
+            Ok(this.show_call(call, true))
+        })
+        .await
+    }
+
+    async fn set_call_agents_can_act(&self, id: &str, enabled: bool) -> BridgeResult<Call> {
+        let id = id.to_string();
+        let this = self.clone();
+        self.with_conn(move |conn| {
+            let call = calls::set_agents_can_act(conn, &id, enabled)?;
             Ok(this.show_call(call, true))
         })
         .await
@@ -663,6 +716,28 @@ impl BridgeStore for SqliteStore {
             self.publish_call_health();
         }
         Box::new(WorkerStream(self.clone(), engine))
+    }
+
+    async fn voice_settings(&self) -> BridgeResult<VoiceSettings> {
+        self.with_conn(|conn| voice_settings::get(conn)).await
+    }
+
+    async fn update_voice_settings(
+        &self,
+        patch: VoiceSettingsPatch,
+    ) -> BridgeResult<VoiceSettings> {
+        let this = self.clone();
+        self.with_conn(move |conn| {
+            let settings = voice_settings::update(conn, &patch)?;
+            // Running calls read the new setting at once, so their screens are told.
+            if patch.agent_actions.is_some() {
+                for call in calls::list_calls(conn, None, true, u32::MAX)? {
+                    this.show_call(call, true);
+                }
+            }
+            Ok(settings)
+        })
+        .await
     }
 
     fn voice_speech_status(&self) -> Option<SpeechStatus> {
@@ -979,6 +1054,9 @@ impl BridgeStore for SqliteStore {
             .await?;
         let mut milestones_to_emit = vec![outcome.item.milestone_id.clone(), previous_milestone];
         self.emit(HubEvent::ItemUpdated(outcome.item.clone()));
+        for approval in outcome.cancelled_approvals {
+            self.emit(HubEvent::ApprovalUpdated(approval));
+        }
         if let Some(transition) = outcome.checks_changed {
             self.emit(HubEvent::PrChecksChanged {
                 project_slug: transition.project_slug,
@@ -1311,6 +1389,9 @@ impl BridgeStore for SqliteStore {
             .await?;
         let mut milestones_to_emit = vec![outcome.item.milestone_id.clone()];
         self.emit(HubEvent::ItemUpdated(outcome.item.clone()));
+        for approval in outcome.cancelled_approvals {
+            self.emit(HubEvent::ApprovalUpdated(approval));
+        }
         for parent in outcome.auto_completed {
             milestones_to_emit.push(parent.milestone_id.clone());
             self.emit(HubEvent::ItemUpdated(parent));
@@ -1393,7 +1474,8 @@ impl BridgeStore for SqliteStore {
     }
 
     async fn post_message(&self, input: PostMessage) -> BridgeResult<Message> {
-        self.post_and_emit(input, None, Mentions::Named).await
+        self.post_and_emit(input, Serving::Run(None), Mentions::Named)
+            .await
     }
 
     async fn post_session_message(
@@ -1401,8 +1483,12 @@ impl BridgeStore for SqliteStore {
         input: PostMessage,
         run_id: &str,
     ) -> BridgeResult<Message> {
-        self.post_and_emit(input, Some(run_id.to_string()), Mentions::Named)
-            .await
+        self.post_and_emit(
+            input,
+            Serving::Run(Some(run_id.to_string())),
+            Mentions::Named,
+        )
+        .await
     }
 
     async fn post_quiet_message(
@@ -1410,8 +1496,17 @@ impl BridgeStore for SqliteStore {
         input: PostMessage,
         run_id: Option<&str>,
     ) -> BridgeResult<Message> {
-        self.post_and_emit(input, run_id.map(ToString::to_string), Mentions::Nobody)
-            .await
+        let serving = Serving::Run(run_id.map(ToString::to_string));
+        self.post_and_emit(input, serving, Mentions::Nobody).await
+    }
+
+    async fn post_call_message(&self, input: PostMessage, wake: bool) -> BridgeResult<Message> {
+        let mentions = if wake {
+            Mentions::Named
+        } else {
+            Mentions::Nobody
+        };
+        self.post_and_emit(input, Serving::Call, mentions).await
     }
 
     async fn message_origin(&self, seq: i64) -> BridgeResult<Option<Origin>> {
@@ -1947,7 +2042,9 @@ impl BridgeStore for SqliteStore {
         } = claim;
         // The refusal stands whether or not the note can be posted, as in a locked thread.
         if let Some(notice) = notice
-            && let Err(err) = self.post_and_emit(notice, None, Mentions::Named).await
+            && let Err(err) = self
+                .post_and_emit(notice, Serving::Run(None), Mentions::Named)
+                .await
         {
             warn!(error = %err, "failed to say that a cut-off turn will not run again");
         }
@@ -3027,10 +3124,10 @@ impl BridgeStore for SqliteStore {
 
     async fn create_goal(&self, input: bridge_core::CreateGoal) -> BridgeResult<bridge_core::Goal> {
         let input = mask_agent_text(input);
-        let (goal, created_thread) = self
+        let (goal, touched_threads) = self
             .with_conn(move |conn| goals::create_goal(conn, &input))
             .await?;
-        if let Some(thread) = created_thread {
+        for thread in touched_threads {
             self.emit(HubEvent::ThreadUpdated(thread));
         }
         self.emit(HubEvent::GoalUpdated {
@@ -3070,7 +3167,7 @@ impl BridgeStore for SqliteStore {
     ) -> BridgeResult<bridge_core::Goal> {
         let id = goal_id.to_string();
         let goal = self
-            .with_conn(move |conn| goals::set_goal_autonomy(conn, &id, patch))
+            .with_conn(move |conn| goals::set_goal_autonomy(conn, &id, &patch))
             .await?;
         self.emit(HubEvent::GoalUpdated {
             project_slug: goal.project_slug.clone(),
@@ -3093,13 +3190,16 @@ impl BridgeStore for SqliteStore {
 
     async fn delete_goal(&self, goal_id: &str) -> BridgeResult<String> {
         let id = goal_id.to_string();
-        let project_slug = self
+        let (project_slug, archived_thread) = self
             .with_conn(move |conn| goals::delete_goal(conn, &id))
             .await?;
         self.emit(HubEvent::GoalDeleted {
             project_slug: project_slug.clone(),
             goal_id: goal_id.trim().to_string(),
         });
+        if let Some(thread) = archived_thread {
+            self.emit(HubEvent::ThreadUpdated(thread));
+        }
         Ok(project_slug)
     }
 
@@ -3671,6 +3771,300 @@ impl BridgeStore for SqliteStore {
         .await
     }
 
+    async fn list_goal_meeting_configs(
+        &self,
+        goal_id: &str,
+    ) -> BridgeResult<Vec<bridge_core::GoalMeetingConfig>> {
+        let gid = goal_id.to_string();
+        self.with_conn(move |conn| goal_meetings::list_goal_meeting_configs(conn, &gid))
+            .await
+    }
+
+    async fn get_goal_meeting_config(
+        &self,
+        config_id: &str,
+    ) -> BridgeResult<Option<bridge_core::GoalMeetingConfig>> {
+        let cid = config_id.to_string();
+        self.with_conn(move |conn| goal_meetings::get_goal_meeting_config(conn, &cid))
+            .await
+    }
+
+    async fn upsert_goal_meeting_config(
+        &self,
+        input: bridge_core::UpsertGoalMeetingConfig,
+    ) -> BridgeResult<bridge_core::GoalMeetingConfig> {
+        let input = mask_agent_text(input);
+        let (project_slug, config) = self
+            .with_conn(move |conn| goal_meetings::upsert_goal_meeting_config(conn, &input))
+            .await?;
+        self.emit(HubEvent::GoalUpdated {
+            project_slug,
+            goal_id: config.goal_id.clone(),
+        });
+        Ok(config)
+    }
+
+    async fn delete_goal_meeting_config(
+        &self,
+        goal_id: &str,
+        config_id: &str,
+    ) -> BridgeResult<bool> {
+        let gid = goal_id.to_string();
+        let cid = config_id.to_string();
+        let (project_slug, removed) = self
+            .with_conn(move |conn| goal_meetings::delete_goal_meeting_config(conn, &gid, &cid))
+            .await?;
+        if removed {
+            self.emit(HubEvent::GoalUpdated {
+                project_slug,
+                goal_id: goal_id.trim().to_string(),
+            });
+        }
+        Ok(removed)
+    }
+
+    async fn list_enabled_goal_meeting_configs(
+        &self,
+    ) -> BridgeResult<Vec<(bridge_core::Goal, bridge_core::GoalMeetingConfig)>> {
+        self.with_conn(|conn| goal_meetings::list_enabled_goal_meeting_configs(conn))
+            .await
+    }
+
+    async fn create_goal_meeting(
+        &self,
+        input: bridge_core::CreateGoalMeeting,
+    ) -> BridgeResult<Option<bridge_core::GoalMeeting>> {
+        let input = mask_agent_text(input);
+        let created = self
+            .with_conn(move |conn| goal_meetings::create_goal_meeting(conn, &input))
+            .await?;
+        if let Some(ref meeting) = created {
+            self.emit(HubEvent::GoalUpdated {
+                project_slug: meeting.project_slug.clone(),
+                goal_id: meeting.goal_id.clone(),
+            });
+        }
+        Ok(created)
+    }
+
+    async fn get_goal_meeting(
+        &self,
+        meeting_id: &str,
+    ) -> BridgeResult<Option<bridge_core::GoalMeeting>> {
+        let mid = meeting_id.to_string();
+        self.with_conn(move |conn| goal_meetings::get_goal_meeting(conn, &mid))
+            .await
+    }
+
+    async fn list_goal_meetings(
+        &self,
+        goal_id: &str,
+        limit: usize,
+    ) -> BridgeResult<Vec<bridge_core::GoalMeeting>> {
+        let gid = goal_id.to_string();
+        self.with_conn(move |conn| goal_meetings::list_goal_meetings(conn, &gid, limit))
+            .await
+    }
+
+    async fn list_active_goal_meetings(&self) -> BridgeResult<Vec<bridge_core::GoalMeeting>> {
+        self.with_conn(|conn| goal_meetings::list_active_goal_meetings(conn))
+            .await
+    }
+
+    async fn advance_goal_meeting(
+        &self,
+        meeting_id: &str,
+        patch: bridge_core::AdvanceGoalMeeting,
+    ) -> BridgeResult<bridge_core::GoalMeeting> {
+        let patch = mask_agent_text(patch);
+        let mid = meeting_id.to_string();
+        let meeting = self
+            .with_conn(move |conn| goal_meetings::advance_goal_meeting(conn, &mid, &patch))
+            .await?;
+        self.emit(HubEvent::GoalUpdated {
+            project_slug: meeting.project_slug.clone(),
+            goal_id: meeting.goal_id.clone(),
+        });
+        Ok(meeting)
+    }
+
+    async fn finalize_goal_meeting(
+        &self,
+        meeting_id: &str,
+        recap: bridge_core::GoalMeetingRecap,
+        recap_message_seq: Option<i64>,
+    ) -> BridgeResult<bridge_core::GoalMeeting> {
+        let recap = mask_agent_text(recap);
+        let mid = meeting_id.to_string();
+        let meeting = self
+            .with_conn(move |conn| {
+                goal_meetings::finalize_goal_meeting(conn, &mid, &recap, recap_message_seq)
+            })
+            .await?;
+        self.emit(HubEvent::GoalUpdated {
+            project_slug: meeting.project_slug.clone(),
+            goal_id: meeting.goal_id.clone(),
+        });
+        Ok(meeting)
+    }
+
+    async fn cancel_goal_meeting(
+        &self,
+        meeting_id: &str,
+        error: Option<&str>,
+    ) -> BridgeResult<bridge_core::GoalMeeting> {
+        let mid = meeting_id.to_string();
+        let err_owned = error.map(|s| mask_agent_text(s.to_string()));
+        let meeting = self
+            .with_conn(move |conn| {
+                goal_meetings::cancel_goal_meeting(conn, &mid, err_owned.as_deref())
+            })
+            .await?;
+        self.emit(HubEvent::GoalUpdated {
+            project_slug: meeting.project_slug.clone(),
+            goal_id: meeting.goal_id.clone(),
+        });
+        Ok(meeting)
+    }
+
+    async fn create_goal_step_submission(
+        &self,
+        input: bridge_core::SubmitGoalStep,
+    ) -> BridgeResult<bridge_core::GoalStepSubmission> {
+        let input = mask_agent_text(input);
+        let outcome = self
+            .with_conn(move |conn| goal_meetings::create_goal_step_submission(conn, &input))
+            .await?;
+        if let Some(posted) = outcome.posted_message
+            && posted.is_new
+        {
+            self.emit(HubEvent::MessagePosted(posted.message));
+            if let Some(updated_thread) = posted.updated_thread {
+                self.emit(HubEvent::ThreadUpdated(updated_thread));
+            }
+        }
+        if let Some(card) = outcome.created_approval {
+            self.emit(HubEvent::ApprovalUpdated(card));
+            self.emit(HubEvent::GoalUpdated {
+                project_slug: outcome.submission.project_slug.clone(),
+                goal_id: outcome.submission.goal_id.clone(),
+            });
+        }
+        Ok(outcome.submission)
+    }
+
+    async fn list_goal_step_submissions(
+        &self,
+        goal_id: &str,
+        status: Option<bridge_core::GoalStepSubmissionStatus>,
+    ) -> BridgeResult<Vec<bridge_core::GoalStepSubmission>> {
+        let gid = goal_id.to_string();
+        self.with_conn(move |conn| goal_meetings::list_goal_step_submissions(conn, &gid, status))
+            .await
+    }
+
+    async fn list_unapplied_goal_step_signoff_decisions(&self) -> BridgeResult<Vec<String>> {
+        self.with_conn(|conn| goal_meetings::list_unapplied_goal_step_signoff_decisions(conn))
+            .await
+    }
+
+    async fn apply_goal_step_signoff_decision(
+        &self,
+        approval_id: &str,
+    ) -> BridgeResult<Option<bridge_core::GoalStepDecisionOutcome>> {
+        let aid = approval_id.to_string();
+        let Some((outcome, evidence)) = self
+            .with_conn(move |conn| goal_meetings::apply_goal_step_signoff_decision(conn, &aid))
+            .await?
+        else {
+            return Ok(None);
+        };
+        if let Some(ev) = evidence {
+            self.emit(HubEvent::GoalEvidenceRecorded {
+                project_slug: ev.project_slug,
+                goal_id: ev.goal_id,
+                evidence_id: ev.id,
+                source: ev.source,
+            });
+        }
+        self.emit(HubEvent::GoalUpdated {
+            project_slug: outcome.goal.project_slug.clone(),
+            goal_id: outcome.goal.id.clone(),
+        });
+        Ok(Some(outcome))
+    }
+
+    async fn upsert_goal_experiment(
+        &self,
+        input: bridge_core::UpsertGoalExperiment,
+    ) -> BridgeResult<bridge_core::GoalExperiment> {
+        let input = mask_agent_text(input);
+        let experiment = self
+            .with_conn(move |conn| goal_meetings::upsert_goal_experiment(conn, &input))
+            .await?;
+        self.emit(HubEvent::GoalUpdated {
+            project_slug: experiment.project_slug.clone(),
+            goal_id: experiment.goal_id.clone(),
+        });
+        Ok(experiment)
+    }
+
+    async fn list_goal_experiments(
+        &self,
+        goal_id: &str,
+        status: Option<bridge_core::GoalExperimentStatus>,
+        limit: usize,
+    ) -> BridgeResult<Vec<bridge_core::GoalExperiment>> {
+        let gid = goal_id.to_string();
+        self.with_conn(move |conn| goal_meetings::list_goal_experiments(conn, &gid, status, limit))
+            .await
+    }
+
+    async fn get_goal_experiment(
+        &self,
+        experiment_id: &str,
+    ) -> BridgeResult<Option<bridge_core::GoalExperiment>> {
+        let eid = experiment_id.to_string();
+        self.with_conn(move |conn| goal_meetings::get_goal_experiment(conn, &eid))
+            .await
+    }
+
+    async fn list_budget_paused_goals_due_for_daily_resume(
+        &self,
+        today_utc_date: &str,
+    ) -> BridgeResult<Vec<bridge_core::Goal>> {
+        let today = today_utc_date.to_string();
+        self.with_conn(move |conn| {
+            goal_meetings::list_budget_paused_goals_due_for_daily_resume(conn, &today)
+        })
+        .await
+    }
+
+    async fn auto_resume_budget_paused_goal(
+        &self,
+        goal_id: &str,
+        today_utc_date: &str,
+    ) -> BridgeResult<Option<bridge_core::Goal>> {
+        let gid = goal_id.to_string();
+        let today = today_utc_date.to_string();
+        let Some((goal, cancelled_cards)) = self
+            .with_conn(move |conn| {
+                goal_meetings::auto_resume_budget_paused_goal(conn, &gid, &today)
+            })
+            .await?
+        else {
+            return Ok(None);
+        };
+        for card in cancelled_cards {
+            self.emit(HubEvent::ApprovalUpdated(card));
+        }
+        self.emit(HubEvent::GoalUpdated {
+            project_slug: goal.project_slug.clone(),
+            goal_id: goal.id.clone(),
+        });
+        Ok(Some(goal))
+    }
+
     async fn get_user_profile(&self, handle: &str) -> BridgeResult<Option<UserProfile>> {
         let handle = handle.to_string();
         self.with_conn(move |conn| profiles::get_user_profile(conn, &handle))
@@ -4089,6 +4483,412 @@ impl BridgeStore for SqliteStore {
             context_hooks::delete_project_hook_setting(conn, &project_slug, &hook_id)
         })
         .await
+    }
+
+    // --- Bridge Flows ---
+
+    async fn list_flows(
+        &self,
+        project_slug: &str,
+        filter: bridge_core::FlowListFilter,
+    ) -> BridgeResult<Vec<bridge_core::FlowRecord>> {
+        let project_slug = project_slug.to_string();
+        self.with_conn(move |conn| flows::list_flows(conn, &project_slug, filter))
+            .await
+    }
+
+    async fn get_flow(
+        &self,
+        project_slug: &str,
+        flow_id: &str,
+    ) -> BridgeResult<Option<bridge_core::FlowRecord>> {
+        let project_slug = project_slug.to_string();
+        let flow_id = flow_id.to_string();
+        self.with_conn(move |conn| flows::get_flow(conn, &project_slug, &flow_id))
+            .await
+    }
+
+    async fn upsert_flow(
+        &self,
+        input: bridge_core::UpsertFlowInput,
+    ) -> BridgeResult<bridge_core::FlowRecord> {
+        let saved = self
+            .with_conn(move |conn| flows::upsert_flow(conn, &input))
+            .await?;
+        self.emit(HubEvent::FlowUpdated(saved.clone()));
+        Ok(saved)
+    }
+
+    async fn set_flow_enabled(
+        &self,
+        project_slug: &str,
+        flow_id: &str,
+        enabled: bool,
+    ) -> BridgeResult<bridge_core::FlowRecord> {
+        let project_slug = project_slug.to_string();
+        let flow_id = flow_id.to_string();
+        let updated = self
+            .with_conn(move |conn| flows::set_flow_enabled(conn, &project_slug, &flow_id, enabled))
+            .await?;
+        self.emit(HubEvent::FlowUpdated(updated.clone()));
+        Ok(updated)
+    }
+
+    async fn delete_flow(&self, project_slug: &str, flow_id: &str) -> BridgeResult<bool> {
+        let slug_norm = project_slug.trim().to_ascii_lowercase();
+        let id_norm = flow_id.trim().to_string();
+        let slug_for_conn = slug_norm.clone();
+        let id_for_conn = id_norm.clone();
+        let deleted = self
+            .with_conn(move |conn| flows::delete_flow(conn, &slug_for_conn, &id_for_conn))
+            .await?;
+        if deleted {
+            self.emit(HubEvent::FlowDeleted {
+                project_slug: slug_norm,
+                flow_id: id_norm,
+            });
+        }
+        Ok(deleted)
+    }
+
+    async fn clone_builtin_flow(
+        &self,
+        project_slug: &str,
+        builtin_id: &str,
+        new_name: Option<&str>,
+        new_id: Option<&str>,
+        created_by: &str,
+    ) -> BridgeResult<bridge_core::FlowRecord> {
+        let project_slug = project_slug.to_string();
+        let builtin_id = builtin_id.to_string();
+        let new_name = new_name.map(ToString::to_string);
+        let new_id = new_id.map(ToString::to_string);
+        let created_by = created_by.to_string();
+        let cloned = self
+            .with_conn(move |conn| {
+                flows::clone_builtin_flow(
+                    conn,
+                    &project_slug,
+                    &builtin_id,
+                    new_name.as_deref(),
+                    new_id.as_deref(),
+                    &created_by,
+                )
+            })
+            .await?;
+        self.emit(HubEvent::FlowUpdated(cloned.clone()));
+        Ok(cloned)
+    }
+
+    async fn list_flow_blocks(
+        &self,
+        project_slug: &str,
+        kind: Option<bridge_core::BlockKind>,
+    ) -> BridgeResult<Vec<bridge_core::StoredFlowBlock>> {
+        let project_slug = project_slug.to_string();
+        self.with_conn(move |conn| flows::list_flow_blocks(conn, &project_slug, kind))
+            .await
+    }
+
+    async fn get_flow_block(
+        &self,
+        project_slug: &str,
+        block_id: &str,
+    ) -> BridgeResult<Option<bridge_core::StoredFlowBlock>> {
+        let project_slug = project_slug.to_string();
+        let block_id = block_id.to_string();
+        self.with_conn(move |conn| flows::get_flow_block(conn, &project_slug, &block_id))
+            .await
+    }
+
+    async fn upsert_flow_block(
+        &self,
+        input: bridge_core::UpsertFlowBlockInput,
+    ) -> BridgeResult<bridge_core::StoredFlowBlock> {
+        let saved = self
+            .with_conn(move |conn| flows::upsert_flow_block(conn, &input))
+            .await?;
+        self.emit(HubEvent::FlowBlockUpdated {
+            project_slug: saved.project_slug.clone(),
+            block_id: saved.id.clone(),
+            kind: saved.kind,
+        });
+        Ok(saved)
+    }
+
+    async fn delete_flow_block(&self, project_slug: &str, block_id: &str) -> BridgeResult<bool> {
+        let slug_norm = project_slug.trim().to_ascii_lowercase();
+        let id_norm = block_id.trim().to_string();
+        let slug_for_conn = slug_norm.clone();
+        let id_for_conn = id_norm.clone();
+        let deleted_kind = self
+            .with_conn(move |conn| flows::delete_flow_block(conn, &slug_for_conn, &id_for_conn))
+            .await?;
+        if let Some(kind) = deleted_kind {
+            self.emit(HubEvent::FlowBlockUpdated {
+                project_slug: slug_norm,
+                block_id: id_norm,
+                kind,
+            });
+            Ok(true)
+        } else {
+            Ok(false)
+        }
+    }
+
+    async fn create_flow_draft(
+        &self,
+        input: bridge_core::CreateFlowDraftInput,
+    ) -> BridgeResult<bridge_core::FlowDraft> {
+        let created = self
+            .with_conn(move |conn| flows::create_flow_draft(conn, &input))
+            .await?;
+        self.emit(HubEvent::FlowDraftUpdated(created.clone()));
+        Ok(created)
+    }
+
+    async fn get_flow_draft(&self, draft_id: &str) -> BridgeResult<Option<bridge_core::FlowDraft>> {
+        let draft_id = draft_id.to_string();
+        self.with_conn(move |conn| flows::get_flow_draft(conn, &draft_id))
+            .await
+    }
+
+    async fn list_active_flow_drafts(
+        &self,
+        project_slug: &str,
+    ) -> BridgeResult<Vec<bridge_core::FlowDraft>> {
+        let project_slug = project_slug.to_string();
+        self.with_conn(move |conn| flows::list_active_flow_drafts(conn, &project_slug))
+            .await
+    }
+
+    async fn apply_flow_draft_patch(
+        &self,
+        draft_id: &str,
+        base_revision: u64,
+        ops: &[bridge_core::FlowPatchOp],
+        actor_kind: bridge_core::DraftActorKind,
+        actor_id: &str,
+    ) -> BridgeResult<(bridge_core::FlowDraft, bridge_core::FlowDraftPatchSummary)> {
+        let draft_id = draft_id.to_string();
+        let ops = ops.to_vec();
+        let actor_id = actor_id.to_string();
+        let (draft, summary) = self
+            .with_conn(move |conn| {
+                flows::apply_flow_draft_patch(
+                    conn,
+                    &draft_id,
+                    base_revision,
+                    &ops,
+                    actor_kind,
+                    &actor_id,
+                )
+            })
+            .await?;
+        self.emit(HubEvent::FlowDraftUpdated(draft.clone()));
+        Ok((draft, summary))
+    }
+
+    async fn update_flow_draft_status(
+        &self,
+        draft_id: &str,
+        status: bridge_core::FlowDraftStatus,
+        flow_id: Option<&str>,
+    ) -> BridgeResult<bridge_core::FlowDraft> {
+        let draft_id = draft_id.to_string();
+        let flow_id = flow_id.map(ToString::to_string);
+        let updated = self
+            .with_conn(move |conn| {
+                flows::update_flow_draft_status(conn, &draft_id, status, flow_id.as_deref())
+            })
+            .await?;
+        self.emit(HubEvent::FlowDraftUpdated(updated.clone()));
+        Ok(updated)
+    }
+
+    async fn set_flow_draft_thread_id(
+        &self,
+        draft_id: &str,
+        thread_id: &str,
+    ) -> BridgeResult<bridge_core::FlowDraft> {
+        let draft_id = draft_id.to_string();
+        let thread_id = thread_id.to_string();
+        let updated = self
+            .with_conn(move |conn| flows::set_flow_draft_thread_id(conn, &draft_id, &thread_id))
+            .await?;
+        self.emit(HubEvent::FlowDraftUpdated(updated.clone()));
+        Ok(updated)
+    }
+
+    async fn create_flow_run(
+        &self,
+        input: bridge_core::CreateFlowRunInput,
+    ) -> BridgeResult<bridge_core::FlowRun> {
+        let created = self
+            .with_conn(move |conn| flows::create_flow_run(conn, &input))
+            .await?;
+        self.emit(HubEvent::FlowRunUpdated(created.clone()));
+        Ok(created)
+    }
+
+    async fn update_flow_run(
+        &self,
+        run_id: &str,
+        patch: bridge_core::UpdateFlowRunInput,
+    ) -> BridgeResult<bridge_core::FlowRun> {
+        let run_id = run_id.to_string();
+        let updated = self
+            .with_conn(move |conn| flows::update_flow_run(conn, &run_id, &patch))
+            .await?;
+        self.emit(HubEvent::FlowRunUpdated(updated.clone()));
+        Ok(updated)
+    }
+
+    async fn list_flow_runs(
+        &self,
+        filter: bridge_core::FlowRunFilter,
+    ) -> BridgeResult<Vec<bridge_core::FlowRun>> {
+        self.with_conn(move |conn| flows::list_flow_runs(conn, &filter))
+            .await
+    }
+
+    async fn get_flow_run_with_events(
+        &self,
+        run_id: &str,
+    ) -> BridgeResult<Option<bridge_core::FlowRunWithEvents>> {
+        let run_id = run_id.to_string();
+        self.with_conn(move |conn| flows::get_flow_run_with_events(conn, &run_id))
+            .await
+    }
+
+    async fn append_flow_step_event(
+        &self,
+        input: bridge_core::AppendFlowStepEventInput,
+    ) -> BridgeResult<bridge_core::FlowStepEvent> {
+        let (event, project_slug, flow_id) = self
+            .with_conn(move |conn| flows::append_flow_step_event(conn, &input))
+            .await?;
+        self.emit(HubEvent::FlowStepEventRecorded {
+            project_slug,
+            flow_id,
+            event: event.clone(),
+        });
+        Ok(event)
+    }
+
+    async fn set_flow_run_debug_thread(
+        &self,
+        run_id: &str,
+        thread_id: &str,
+    ) -> BridgeResult<bridge_core::FlowRun> {
+        let run_id = run_id.to_string();
+        let thread_id = thread_id.to_string();
+        let updated = self
+            .with_conn(move |conn| flows::set_flow_run_debug_thread(conn, &run_id, &thread_id))
+            .await?;
+        self.emit(HubEvent::FlowRunUpdated(updated.clone()));
+        Ok(updated)
+    }
+
+    async fn build_flow_run_debug_context(
+        &self,
+        run_id: &str,
+        step_id: Option<&str>,
+    ) -> BridgeResult<bridge_core::FlowDebugContext> {
+        let run_id = run_id.to_string();
+        let step_id = step_id.map(ToString::to_string);
+        self.with_conn(move |conn| {
+            flows::build_flow_run_debug_context(conn, &run_id, step_id.as_deref())
+        })
+        .await
+    }
+
+    async fn get_flow_trigger_state(
+        &self,
+        flow_id: &str,
+        trigger_key: &str,
+    ) -> BridgeResult<Option<bridge_core::FlowTriggerState>> {
+        let flow_id = flow_id.to_string();
+        let trigger_key = trigger_key.to_string();
+        self.with_conn(move |conn| flows::get_flow_trigger_state(conn, &flow_id, &trigger_key))
+            .await
+    }
+
+    async fn upsert_flow_trigger_state(
+        &self,
+        state: bridge_core::FlowTriggerState,
+    ) -> BridgeResult<bridge_core::FlowTriggerState> {
+        self.with_conn(move |conn| flows::upsert_flow_trigger_state(conn, &state))
+            .await
+    }
+
+    async fn has_fired_flow_dedupe_key(
+        &self,
+        flow_id: &str,
+        dedupe_key: &str,
+    ) -> BridgeResult<bool> {
+        let flow_id = flow_id.to_string();
+        let dedupe_key = dedupe_key.to_string();
+        self.with_conn(move |conn| flows::has_fired_flow_dedupe_key(conn, &flow_id, &dedupe_key))
+            .await
+    }
+
+    async fn count_needs_you_flows(
+        &self,
+        project_slug: Option<&str>,
+    ) -> BridgeResult<bridge_core::FlowNeedsYouCounts> {
+        let project_slug = project_slug.map(ToString::to_string);
+        self.with_conn(move |conn| flows::count_needs_you_flows(conn, project_slug.as_deref()))
+            .await
+    }
+
+    async fn get_flow_daily_usage(
+        &self,
+        project_slug: &str,
+        flow_id: &str,
+    ) -> BridgeResult<bridge_core::FlowUsageSummary> {
+        let project_slug = project_slug.to_string();
+        let flow_id = flow_id.to_string();
+        self.with_conn(move |conn| flows::get_flow_daily_usage(conn, &project_slug, &flow_id))
+            .await
+    }
+
+    async fn get_last_real_trigger_event(
+        &self,
+        project_slug: &str,
+        flow_id: &str,
+        trigger_id: &str,
+    ) -> BridgeResult<Option<bridge_core::FlowLastTriggerEvent>> {
+        let project_slug = project_slug.to_string();
+        let flow_id = flow_id.to_string();
+        let trigger_id = trigger_id.to_string();
+        self.with_conn(move |conn| {
+            flows::get_last_real_trigger_event(conn, &project_slug, &flow_id, &trigger_id)
+        })
+        .await
+    }
+
+    async fn append_flow_step_trace(
+        &self,
+        run_id: &str,
+        step_id: &str,
+        entry: serde_json::Value,
+    ) -> BridgeResult<()> {
+        let run_id_owned = run_id.to_string();
+        let step_id_owned = step_id.to_string();
+        let (project_slug, flow_id, redacted_entry) = self
+            .with_conn(move |conn| {
+                flows::append_flow_step_trace(conn, &run_id_owned, &step_id_owned, &entry)
+            })
+            .await?;
+        self.emit(HubEvent::FlowStepTraceAppended {
+            project_slug,
+            flow_id,
+            run_id: run_id.trim().to_string(),
+            step_id: step_id.trim().to_string(),
+            entry: redacted_entry,
+        });
+        Ok(())
     }
 
     fn subscribe(&self) -> broadcast::Receiver<HubEvent> {

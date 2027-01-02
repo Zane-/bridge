@@ -53,6 +53,7 @@ import { SelectTextIconButton } from '@/components/select-text-modal';
 import { MemoryEditorModal } from '@/components/settings/memory-editor-modal';
 import { ThreadHeaderBar } from '@/components/thread-header-bar';
 import { TypingIndicatorBar } from '@/components/typing-indicator-bar';
+import { GOAL_DRAFT_THREAD_TAG, isGoalDraftSessionThread } from '@/lib/agent-prompt-creators';
 import { formatThreadDeepLink } from '@/lib/bridge-links';
 import {
   formatMentionHint,
@@ -1382,10 +1383,26 @@ export function ThreadDetailScreen({
             {thread.wake_mode === 'all_messages' ? (
               <Badge label="All messages" tone="accent" icon="broadcast" />
             ) : null}
-            <Badge label={thread.category} tone="neutral" />
-            {thread.tags.map((tag) => (
-              <Badge key={tag} label={`#${tag}`} tone="muted" />
-            ))}
+            {isGoalDraftSessionThread(thread) ? (
+              <>
+                <Badge label="Goal Draft" tone="accent" icon="sparkles" />
+                {thread.tags
+                  .filter((tag) => {
+                    const lower = tag.trim().toLowerCase();
+                    return lower !== 'goal' && lower !== GOAL_DRAFT_THREAD_TAG;
+                  })
+                  .map((tag) => (
+                    <Badge key={tag} label={`#${tag}`} tone="muted" />
+                  ))}
+              </>
+            ) : (
+              <>
+                <Badge label={thread.category} tone="neutral" />
+                {thread.tags.map((tag) => (
+                  <Badge key={tag} label={`#${tag}`} tone="muted" />
+                ))}
+              </>
+            )}
           </View>
           {thread.archived_at ? (
             <View

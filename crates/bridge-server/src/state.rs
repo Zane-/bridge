@@ -2,7 +2,8 @@
 
 use std::collections::BTreeMap;
 use std::path::PathBuf;
-use std::sync::{Arc, RwLock};
+use std::sync::{Arc, Mutex, RwLock};
+use std::time::{Duration, Instant};
 
 use bridge_core::{
     BridgeStore, BuildPriority, DEFAULT_FALLBACK_TOOLCHAINS, DispatchModelCatalogResponse,
@@ -20,10 +21,12 @@ use crate::context::{
     AutoCaptureHook, CheckpointHook, ContextHookRegistry, MemoryRecallHook,
     register_builtin_context_hooks,
 };
+use crate::flows::{FlowEngine, ServerFlowRuntimeHooks};
 use crate::hooks::BridgeRuntimeStatus;
 use crate::item_diff::GithubDiffCache;
 use crate::memory::{EmbeddingConfig, MemoryEngine};
 use crate::push::PushService;
+use crate::self_update::Updater;
 use crate::skill_engine::{PinnedGitSkillRegistryLoader, SkillEngine, SkillTriggerHook};
 use crate::task_sync::TaskSyncRunner;
 use crate::voice::VoiceRuntime;
@@ -75,6 +78,111 @@ pub struct AppState {
     /// Project-isolated skill trigger engine (dedicated skill vectors, query cache, and
     /// precision-first trigger matching), sharing the Hub's embedding registry.
     pub skill_engine: Arc<SkillEngine>,
+    /// Modular Bridge Flows execution, dry-run, approval-resume, and replay engine.
+    pub flow_engine: Arc<FlowEngine>,
+    /// Updates the hub and the iOS app from Settings; disabled unless `serve` attaches one.
+    pub updater: Arc<Updater>,
+    /// Debounced background single-PR GitHub reconciler invoked on `GET /api/items/{id}`.
+    pub pr_view_reconcile: Arc<PrViewReconciler>,
+}
+
+const PR_VIEW_RECONCILE_COOLDOWN: Duration = Duration::from_secs(15);
+const PR_VIEW_RECONCILE_MAX_ENTRIES: usize = 512;
+
+#[derive(Debug, Default)]
+struct PrViewReconcileEntry {
+    in_flight: bool,
+    last_started: Option<Instant>,
+}
+
+/// Debounces on-view background GitHub PR reconciliation triggered by `GET /api/items/{id}`.
+#[derive(Debug)]
+pub struct PrViewReconciler {
+    enabled: bool,
+    cooldown: Duration,
+    entries: Mutex<BTreeMap<(String, u64), PrViewReconcileEntry>>,
+}
+
+impl PrViewReconciler {
+    /// Returns a disabled reconciler (no background `gh` calls on item reads).
+    #[must_use]
+    pub const fn disabled() -> Self {
+        Self {
+            enabled: false,
+            cooldown: PR_VIEW_RECONCILE_COOLDOWN,
+            entries: Mutex::new(BTreeMap::new()),
+        }
+    }
+
+    /// Returns an enabled reconciler using the default 15-second per-PR cooldown.
+    #[must_use]
+    pub const fn enabled() -> Self {
+        Self {
+            enabled: true,
+            cooldown: PR_VIEW_RECONCILE_COOLDOWN,
+            entries: Mutex::new(BTreeMap::new()),
+        }
+    }
+
+    /// Returns an enabled reconciler with a custom cooldown (useful for tests).
+    #[must_use]
+    pub const fn with_cooldown(cooldown: Duration) -> Self {
+        Self {
+            enabled: true,
+            cooldown,
+            entries: Mutex::new(BTreeMap::new()),
+        }
+    }
+
+    fn try_begin(&self, project_slug: &str, pr_number: u64) -> Option<(String, u64)> {
+        if !self.enabled || pr_number == 0 {
+            return None;
+        }
+        let key = (project_slug.trim().to_ascii_lowercase(), pr_number);
+        if key.0.is_empty() {
+            return None;
+        }
+        let now = Instant::now();
+        let mut guard = self
+            .entries
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if guard.len() >= PR_VIEW_RECONCILE_MAX_ENTRIES {
+            let cooldown = self.cooldown;
+            guard.retain(|_, e| {
+                e.in_flight
+                    || e.last_started
+                        .is_some_and(|t| now.duration_since(t) < cooldown)
+            });
+            if guard.len() >= PR_VIEW_RECONCILE_MAX_ENTRIES && !guard.contains_key(&key) {
+                return None;
+            }
+        }
+        let entry = guard.entry(key.clone()).or_default();
+        if entry.in_flight {
+            return None;
+        }
+        if entry
+            .last_started
+            .is_some_and(|t| now.duration_since(t) < self.cooldown)
+        {
+            return None;
+        }
+        entry.in_flight = true;
+        entry.last_started = Some(now);
+        Some(key)
+    }
+
+    fn finish(&self, key: &(String, u64)) {
+        let mut guard = self
+            .entries
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(entry) = guard.get_mut(key) {
+            entry.in_flight = false;
+            entry.last_started = Some(Instant::now());
+        }
+    }
 }
 
 #[derive(Debug, Default)]
@@ -348,7 +456,74 @@ impl AppState {
             cache_registry,
             context_hooks,
             skill_engine,
+            flow_engine: Arc::new(FlowEngine::new()),
+            updater: Arc::new(Updater::disabled()),
+            pr_view_reconcile: Arc::new(PrViewReconciler::disabled()),
         }
+    }
+
+    /// Attaches a [`PrViewReconciler`] controlling background single-PR sync on item views.
+    #[must_use]
+    pub fn with_pr_view_reconciler(mut self, reconciler: Arc<PrViewReconciler>) -> Self {
+        self.pr_view_reconcile = reconciler;
+        self
+    }
+
+    /// Spawns a non-blocking, debounced single-PR GitHub sync when `item` still appears to have
+    /// an open PR, so PRs merged or closed outside Bridge converge immediately when viewed.
+    pub fn maybe_reconcile_pr_in_background(&self, item: &bridge_core::WorkItem) {
+        if *self.shutdown_rx.borrow() {
+            return;
+        }
+        let Some(pr_number) = item.pr_number.filter(|&n| n > 0) else {
+            return;
+        };
+        if matches!(
+            item.status,
+            bridge_core::ItemStatus::Merged | bridge_core::ItemStatus::Closed
+        ) || item.pr_state.is_some_and(bridge_core::PrState::is_terminal)
+        {
+            return;
+        }
+        let Some(key) = self
+            .pr_view_reconcile
+            .try_begin(&item.project_slug, pr_number)
+        else {
+            return;
+        };
+        let hooks = Arc::clone(&self.hooks);
+        let reconciler = Arc::clone(&self.pr_view_reconcile);
+        let project_slug = item.project_slug.clone();
+        tokio::spawn(async move {
+            struct FinishGuard {
+                reconciler: Arc<PrViewReconciler>,
+                key: (String, u64),
+            }
+            impl Drop for FinishGuard {
+                fn drop(&mut self) {
+                    self.reconciler.finish(&self.key);
+                }
+            }
+            let _guard = FinishGuard { reconciler, key };
+            if let Err(err) = hooks
+                .sync_github(&project_slug, Some(vec![pr_number]))
+                .await
+            {
+                tracing::debug!(
+                    project = %project_slug,
+                    pr_number,
+                    error = %err,
+                    "background on-view PR reconciliation skipped or failed"
+                );
+            }
+        });
+    }
+
+    /// Attaches the [`Updater`] behind `/api/update`.
+    #[must_use]
+    pub fn with_updater(mut self, updater: Arc<Updater>) -> Self {
+        self.updater = updater;
+        self
     }
 
     /// Sets the hub-wide default daily report hour (in hub local time) shown by report settings.
@@ -484,12 +659,14 @@ impl AppState {
         self
     }
 
-    /// Builds the [`McpState`] sharing this server's `store`, `hooks`, and `memory_throttler`.
+    /// Builds the [`McpState`] sharing this server's `store`, `hooks`, `memory_throttler`, and
+    /// `flow_engine` runtime hooks.
     #[must_use]
     pub fn mcp_state(&self) -> Arc<McpState> {
         Arc::new(
             McpState::with_hooks(Arc::clone(&self.store), Arc::clone(&self.hooks))
-                .with_throttler(Arc::clone(&self.memory_throttler)),
+                .with_throttler(Arc::clone(&self.memory_throttler))
+                .with_flow_hooks(Arc::new(ServerFlowRuntimeHooks::new(self.clone()))),
         )
     }
 }

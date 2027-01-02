@@ -7,6 +7,8 @@ mod checks;
 mod config_authority;
 mod dispatched_run;
 mod findings;
+mod flows;
+mod flows_schemas;
 mod forum;
 mod git_ops;
 mod goals;
@@ -38,11 +40,13 @@ use tracing::{debug, warn};
 use crate::access::tool_access;
 use crate::member::{
     ITEM_GITHUB_FIELDS, MILESTONE_ADMIN_FIELDS, MemberScope, authorize_held_turn, authorize_member,
+    check_values,
 };
 use crate::protocol::{ERR_INVALID_PARAMS, ToolCallResult};
 use crate::state::{McpCaller, McpState};
 
 pub use checks::read_item_checks;
+pub use flows::normalize_flow_patch_ops;
 pub use goals::{authorize_goal_create, authorize_goal_evidence, authorize_goal_update};
 pub use merge::execute_auto_merge_for_pr;
 pub use messaging::WAIT_PRESENCE_HEARTBEAT_INTERVAL;
@@ -53,8 +57,8 @@ pub use work::{
     authorize_project_codepaths, authorize_project_default_branch, authorize_project_repo,
 };
 
-/// All supported MCP tool names in deterministic order (79 tools).
-pub const TOOL_NAMES: [&str; 79] = [
+/// All supported MCP tool names in deterministic order (99 tools).
+pub const TOOL_NAMES: [&str; 99] = [
     "bridge_register",
     "bridge_agent_avatar_set",
     "bridge_who",
@@ -105,6 +109,10 @@ pub const TOOL_NAMES: [&str; 79] = [
     "bridge_goal_upsert",
     "bridge_goal_link",
     "bridge_goal_evidence_record",
+    "bridge_goal_step_submit",
+    "bridge_goal_experiment_upsert",
+    "bridge_goal_experiment_list",
+    "bridge_goal_meeting_finalize",
     "bridge_pr_checks",
     "bridge_runs_list",
     "bridge_run_inspect",
@@ -134,11 +142,27 @@ pub const TOOL_NAMES: [&str; 79] = [
     "bridge_autopilot_create",
     "bridge_autopilot_update",
     "bridge_autopilot_delete",
+    "bridge_flow_list",
+    "bridge_flow_get",
+    "bridge_flow_upsert",
+    "bridge_flow_run",
+    "bridge_flow_run_inspect",
+    "bridge_flow_run_replay",
+    "bridge_flow_run_debug",
+    "bridge_flow_block_list",
+    "bridge_flow_block_upsert",
+    "bridge_flow_block_test",
+    "bridge_flow_draft_create",
+    "bridge_flow_draft_get",
+    "bridge_flow_draft_patch",
+    "bridge_flow_draft_dry_run",
+    "bridge_flow_draft_publish",
+    "bridge_flow_draft_discard",
 ];
 
-pub use bridge_core::CALL_SESSION_TOOLS;
+pub use bridge_core::{CALL_ACTION_TOOLS, CALL_SESSION_TOOLS};
 
-/// Returns `true` if a voice call session may call `tool_name`.
+/// Returns `true` if a voice call session may always call `tool_name`, which only reads.
 #[must_use]
 pub fn is_call_session_tool(tool_name: &str) -> bool {
     CALL_SESSION_TOOLS.contains(&tool_name)
@@ -181,6 +205,9 @@ pub fn is_mutating_tool(tool_name: &str) -> bool {
             | "bridge_goal_upsert"
             | "bridge_goal_link"
             | "bridge_goal_evidence_record"
+            | "bridge_goal_step_submit"
+            | "bridge_goal_experiment_upsert"
+            | "bridge_goal_meeting_finalize"
             | "bridge_run_cancel"
             | "bridge_run_steer"
             | "bridge_lease_cancel"
@@ -198,6 +225,16 @@ pub fn is_mutating_tool(tool_name: &str) -> bool {
             | "bridge_autopilot_create"
             | "bridge_autopilot_update"
             | "bridge_autopilot_delete"
+            | "bridge_flow_upsert"
+            | "bridge_flow_run"
+            | "bridge_flow_run_replay"
+            | "bridge_flow_run_debug"
+            | "bridge_flow_block_upsert"
+            | "bridge_flow_draft_create"
+            | "bridge_flow_draft_patch"
+            | "bridge_flow_draft_dry_run"
+            | "bridge_flow_draft_publish"
+            | "bridge_flow_draft_discard"
     )
 }
 
@@ -251,6 +288,9 @@ pub fn is_dispatched_session_tool_for_profile(tool_name: &str, profile: Permissi
                 | "bridge_goal_upsert"
                 | "bridge_goal_link"
                 | "bridge_goal_evidence_record"
+                | "bridge_goal_step_submit"
+                | "bridge_goal_experiment_upsert"
+                | "bridge_goal_meeting_finalize"
                 | "bridge_run_cancel"
                 | "bridge_run_steer"
                 | "bridge_lease_cancel"
@@ -268,6 +308,16 @@ pub fn is_dispatched_session_tool_for_profile(tool_name: &str, profile: Permissi
                 | "bridge_autopilot_create"
                 | "bridge_autopilot_update"
                 | "bridge_autopilot_delete"
+                | "bridge_flow_upsert"
+                | "bridge_flow_run"
+                | "bridge_flow_run_replay"
+                | "bridge_flow_run_debug"
+                | "bridge_flow_block_upsert"
+                | "bridge_flow_draft_create"
+                | "bridge_flow_draft_patch"
+                | "bridge_flow_draft_dry_run"
+                | "bridge_flow_draft_publish"
+                | "bridge_flow_draft_discard"
         ),
     }
 }
@@ -285,15 +335,24 @@ pub fn is_known_tool(tool_name: &str) -> bool {
 }
 
 fn enforce_tool_access(caller: &McpCaller, name: &str) -> Option<ToolCallResult> {
-    if caller.call.is_some() && !is_call_session_tool(name) {
-        return Some(ToolCallResult::error_json(
-            "forbidden",
+    if let Some(call) = &caller.call
+        && !is_call_session_tool(name)
+    {
+        let reason = if !CALL_ACTION_TOOLS.contains(&name) {
             format!(
-                "'{name}' is closed to a call session: it only reads the call's project, and \
-                 what it says goes back as the text of its reply"
-            ),
-            None,
-        ));
+                "'{name}' is closed to a call session. What it says goes back as the text of its \
+                 reply"
+            )
+        } else if call.may_act {
+            // `CALL_ACTION_TOOLS` is all that acting opens, so no profile check follows.
+            return None;
+        } else {
+            format!(
+                "'{name}' is closed right now: a call session changes nothing unless the hub \
+                 owner has turned actions on for this call and a person is waiting for this answer"
+            )
+        };
+        return Some(ToolCallResult::error_json("forbidden", reason, None));
     }
 
     if is_mutating_tool(name) && !caller.role.can_write() {
@@ -328,6 +387,32 @@ fn enforce_tool_access(caller: &McpCaller, name: &str) -> Option<ToolCallResult>
     None
 }
 
+/// A call session that is acting writes no field a member couldn't. Above all not what GitHub
+/// reports about a task, which starts verify commands and auto-merge.
+fn enforce_call_values(
+    caller: &McpCaller,
+    name: &str,
+    arguments: Option<&Value>,
+) -> Option<ToolCallResult> {
+    if caller.call.is_none() || !CALL_ACTION_TOOLS.contains(&name) {
+        return None;
+    }
+    let locked = match name {
+        "bridge_item_create" | "bridge_item_update" => ITEM_GITHUB_FIELDS,
+        _ => &[],
+    };
+    let checked = tool_fields(name, arguments)
+        .and_then(|fields| check_values(&caller.agent_id, &fields, locked, &[]));
+    checked.err().map(|_| {
+        ToolCallResult::error_json(
+            "forbidden",
+            "a call session can't set a task's branch, commit, checks or PR fields, mark it \
+             external, write under another name or set an external_ref",
+            None,
+        )
+    })
+}
+
 /// Dispatches an MCP `tools/call` invocation to its typed handler.
 ///
 /// Returns `Err((jsonrpc_code, message))` only for protocol-level errors (unknown tool name);
@@ -344,6 +429,9 @@ pub(crate) async fn dispatch_tool(
     }
 
     if let Some(denied) = enforce_tool_access(caller, name) {
+        return Ok(denied);
+    }
+    if let Some(denied) = enforce_call_values(caller, name, arguments.as_ref()) {
         return Ok(denied);
     }
 
@@ -377,7 +465,7 @@ pub(crate) async fn dispatch_tool(
         Err(err) => return Ok(held_refusal(caller, &err)),
     };
 
-    // A call session changes nothing on the hub, its own presence included.
+    // A call session is not the agent's own presence on the hub.
     if name != "bridge_register"
         && caller.call.is_none()
         && let Err(err) = state.store.touch_agent(&caller.agent_id).await
@@ -401,7 +489,10 @@ pub(crate) async fn dispatch_tool(
     }
     let outcome = match invoke_config_tool(state, caller, name, raw_args).await {
         Ok(outcome) => outcome,
-        Err(raw_args) => invoke_json_tool(state, caller, name, raw_args).await?,
+        Err(raw_args) => match invoke_goal_and_memory_tool(state, caller, name, raw_args).await {
+            Ok(outcome) => outcome,
+            Err(raw_args) => invoke_json_tool(state, caller, name, raw_args).await?,
+        },
     };
 
     Ok(match outcome {
@@ -410,7 +501,38 @@ pub(crate) async fn dispatch_tool(
     })
 }
 
-/// Runs the skill and autopilot tools, handing `raw_args` back for every other tool.
+/// Dispatches a Bridge MCP tool directly from the Hub Flow execution engine (`mcp://bridge/<tool>`).
+///
+/// # Errors
+/// Returns [`BridgeError`] when the tool name is unknown, forbidden, or fails execution.
+pub async fn dispatch_tool_for_flow(
+    state: &McpState,
+    caller: &McpCaller,
+    name: &str,
+    arguments: Value,
+) -> bridge_core::BridgeResult<Value> {
+    let result = dispatch_tool(state, caller, name, Some(arguments))
+        .await
+        .map_err(|(_, msg)| BridgeError::InvalidInput(msg))?;
+    let text = result
+        .content
+        .first()
+        .and_then(|c| c.text.as_deref())
+        .unwrap_or("{}");
+    let parsed: Value =
+        serde_json::from_str(text).unwrap_or_else(|_| Value::String(text.to_string()));
+    if result.is_error {
+        let msg = parsed
+            .get("message")
+            .or_else(|| parsed.get("error"))
+            .and_then(Value::as_str)
+            .unwrap_or(text);
+        return Err(BridgeError::InvalidInput(msg.to_string()));
+    }
+    Ok(parsed)
+}
+
+/// Runs the skill, autopilot, and flow tools, handing `raw_args` back for every other tool.
 async fn invoke_config_tool(
     state: &McpState,
     caller: &McpCaller,
@@ -431,6 +553,73 @@ async fn invoke_config_tool(
         }
         "bridge_autopilot_delete" => {
             autopilots::handle_autopilot_delete(state, caller, raw_args).await
+        }
+        "bridge_flow_list" => flows::handle_flow_list(state, caller, raw_args).await,
+        "bridge_flow_get" => flows::handle_flow_get(state, caller, raw_args).await,
+        "bridge_flow_upsert" => flows::handle_flow_upsert(state, caller, raw_args).await,
+        "bridge_flow_run" => flows::handle_flow_run(state, caller, raw_args).await,
+        "bridge_flow_run_inspect" => flows::handle_flow_run_inspect(state, caller, raw_args).await,
+        "bridge_flow_run_replay" => flows::handle_flow_run_replay(state, caller, raw_args).await,
+        "bridge_flow_run_debug" => flows::handle_flow_run_debug(state, caller, raw_args).await,
+        "bridge_flow_block_list" => flows::handle_flow_block_list(state, caller, raw_args).await,
+        "bridge_flow_block_upsert" => {
+            flows::handle_flow_block_upsert(state, caller, raw_args).await
+        }
+        "bridge_flow_block_test" => flows::handle_flow_block_test(state, caller, raw_args).await,
+        "bridge_flow_draft_create" => {
+            flows::handle_flow_draft_create(state, caller, raw_args).await
+        }
+        "bridge_flow_draft_get" => flows::handle_flow_draft_get(state, caller, raw_args).await,
+        "bridge_flow_draft_patch" => flows::handle_flow_draft_patch(state, caller, raw_args).await,
+        "bridge_flow_draft_dry_run" => {
+            flows::handle_flow_draft_dry_run(state, caller, raw_args).await
+        }
+        "bridge_flow_draft_publish" => {
+            flows::handle_flow_draft_publish(state, caller, raw_args).await
+        }
+        "bridge_flow_draft_discard" => {
+            flows::handle_flow_draft_discard(state, caller, raw_args).await
+        }
+        _ => return Err(raw_args),
+    })
+}
+
+/// Runs the goal and project-memory tools, handing `raw_args` back for every other tool.
+async fn invoke_goal_and_memory_tool(
+    state: &McpState,
+    caller: &McpCaller,
+    name: &str,
+    raw_args: Value,
+) -> Result<bridge_core::BridgeResult<Value>, Value> {
+    Ok(match name {
+        "bridge_goal_list" => goals::handle_goal_list(state, raw_args).await,
+        "bridge_goal_get" => goals::handle_goal_get(state, raw_args).await,
+        "bridge_goal_upsert" => goals::handle_goal_upsert(state, caller, raw_args).await,
+        "bridge_goal_link" => goals::handle_goal_link(state, caller, raw_args).await,
+        "bridge_goal_evidence_record" => {
+            goals::handle_goal_evidence_record(state, caller, raw_args).await
+        }
+        "bridge_goal_step_submit" => goals::handle_goal_step_submit(state, caller, raw_args).await,
+        "bridge_goal_experiment_upsert" => {
+            goals::handle_goal_experiment_upsert(state, caller, raw_args).await
+        }
+        "bridge_goal_experiment_list" => {
+            goals::handle_goal_experiment_list(state, caller, raw_args).await
+        }
+        "bridge_goal_meeting_finalize" => {
+            goals::handle_goal_meeting_finalize(state, caller, raw_args).await
+        }
+        "bridge_memory_remember" => memory::handle_memory_remember(state, caller, raw_args).await,
+        "bridge_memory_search" => memory::handle_memory_search(state, caller, raw_args).await,
+        "bridge_memory_get" => memory::handle_memory_get(state, caller, raw_args).await,
+        "bridge_memory_index" => memory::handle_memory_index(state, caller, raw_args).await,
+        "bridge_memory_update" => memory::handle_memory_update(state, caller, raw_args).await,
+        "bridge_memory_forget" => memory::handle_memory_forget(state, caller, raw_args).await,
+        "bridge_memory_checkpoint" => {
+            memory_checkpoint::handle_memory_checkpoint(state, caller, raw_args).await
+        }
+        "bridge_skill_promote_from_playbook" => {
+            memory_promote::handle_skill_promote_from_playbook(state, caller, raw_args).await
         }
         _ => return Err(raw_args),
     })
@@ -496,13 +685,6 @@ async fn invoke_json_tool(
         "bridge_verify" => verify::handle_verify(state, caller, raw_args).await,
         "bridge_verification_list" => verify::handle_verification_list(state, raw_args).await,
         "bridge_pr_checks" => checks::handle_pr_checks(state, raw_args).await,
-        "bridge_goal_list" => goals::handle_goal_list(state, raw_args).await,
-        "bridge_goal_get" => goals::handle_goal_get(state, raw_args).await,
-        "bridge_goal_upsert" => goals::handle_goal_upsert(state, caller, raw_args).await,
-        "bridge_goal_link" => goals::handle_goal_link(state, caller, raw_args).await,
-        "bridge_goal_evidence_record" => {
-            goals::handle_goal_evidence_record(state, caller, raw_args).await
-        }
         "bridge_runs_list" => orchestrator::handle_runs_list(state, caller, raw_args).await,
         "bridge_run_inspect" => orchestrator::handle_run_inspect(state, caller, raw_args).await,
         "bridge_sessions_list" => orchestrator::handle_sessions_list(state, caller, raw_args).await,
@@ -523,18 +705,6 @@ async fn invoke_json_tool(
         "bridge_subagent_cancel" => {
             orchestrator::handle_subagent_cancel(state, caller, raw_args).await
         }
-        "bridge_memory_remember" => memory::handle_memory_remember(state, caller, raw_args).await,
-        "bridge_memory_search" => memory::handle_memory_search(state, caller, raw_args).await,
-        "bridge_memory_get" => memory::handle_memory_get(state, caller, raw_args).await,
-        "bridge_memory_index" => memory::handle_memory_index(state, caller, raw_args).await,
-        "bridge_memory_update" => memory::handle_memory_update(state, caller, raw_args).await,
-        "bridge_memory_forget" => memory::handle_memory_forget(state, caller, raw_args).await,
-        "bridge_memory_checkpoint" => {
-            memory_checkpoint::handle_memory_checkpoint(state, caller, raw_args).await
-        }
-        "bridge_skill_promote_from_playbook" => {
-            memory_promote::handle_skill_promote_from_playbook(state, caller, raw_args).await
-        }
         _ => return Err((ERR_INVALID_PARAMS, format!("unknown tool: '{name}'"))),
     })
 }
@@ -545,7 +715,7 @@ fn held_refusal(caller: &McpCaller, err: &BridgeError) -> ToolCallResult {
         BridgeError::Forbidden => ToolCallResult::error_json(
             "forbidden",
             if caller.call.is_some() {
-                "a call session reads only its call's project"
+                "a call session reaches only its call's project"
             } else {
                 "the hub owner did not start this turn, so it reaches only its own project, or \
                  none when the hub can't tell which run it is"

@@ -13,7 +13,8 @@ pub mod tools;
 
 pub use hooks::{
     BranchCreateResult, BranchPushResult, BridgeHooks, CreatePullRequestSpec, CreatedPullRequest,
-    NoopBridgeHooks, PullRequestDiff, PullRequestState,
+    FlowDraftDryRunHookOptions, FlowRunHookOptions, FlowRuntimeHooks, NoopBridgeHooks,
+    NoopFlowRuntimeHooks, PullRequestDiff, PullRequestState,
 };
 pub use member::{
     ITEM_GITHUB_FIELDS, MILESTONE_ADMIN_FIELDS, MemberScope, authorize_held_turn, authorize_member,
@@ -34,7 +35,7 @@ pub use throttle::{
 pub use tools::{
     VerifyRequest, WAIT_PRESENCE_HEARTBEAT_INTERVAL, authorize_goal_create,
     authorize_goal_evidence, authorize_goal_update, authorize_project_codepaths,
-    authorize_project_default_branch, authorize_project_repo, execute_auto_merge_for_pr,
-    execute_person_merge, execute_pr_state_change, is_mutating_tool, read_item_checks,
-    start_verifications, tool_definitions,
+    authorize_project_default_branch, authorize_project_repo, dispatch_tool_for_flow,
+    execute_auto_merge_for_pr, execute_person_merge, execute_pr_state_change, is_mutating_tool,
+    normalize_flow_patch_ops, read_item_checks, start_verifications, tool_definitions,
 };

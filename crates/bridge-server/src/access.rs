@@ -23,6 +23,10 @@ pub const ROUTE_ACCESS: &[(Method, &str, MemberAccess)] = &[
     (Method::POST, "/api/releases/{version}/seen", OwnData),
     (Method::GET, "/api/telemetry/agents", MemberProjects(Viewer)),
     (Method::GET, "/api/cache/stats", OwnerOnly),
+    // Updating runs the repository's code on the hub machine and restarts the hub. Starting one
+    // also takes the owner's own sign-in.
+    (Method::GET, "/api/update", OwnerOnly),
+    (Method::POST, "/api/update", OwnerOnly),
     (Method::POST, "/api/github/sync", OwnerOnly),
     (Method::GET, "/api/search", MemberProjects(Viewer)),
     (Method::GET, "/api/events", MemberProjects(Viewer)),
@@ -209,6 +213,9 @@ pub const ROUTE_ACCESS: &[(Method, &str, MemberAccess)] = &[
     (Method::GET, "/api/voice/setup", OwnerOnly),
     (Method::POST, "/api/voice/setup/check", OwnerOnly),
     // Lists the owner's agents, and a sample makes the worker's machine do speech work.
+    // Decides what the owner's agents may do and run on in every call.
+    (Method::GET, "/api/voice/settings", OwnerOnly),
+    (Method::PUT, "/api/voice/settings", OwnerOnly),
     (Method::GET, "/api/voice/agents", OwnerOnly),
     (Method::PUT, "/api/voice/agents/{agent_id}", OwnerOnly),
     (Method::POST, "/api/voice/agents/{agent_id}/preview", OwnerOnly),
@@ -236,6 +243,7 @@ pub const ROUTE_ACCESS: &[(Method, &str, MemberAccess)] = &[
     (Method::POST, "/api/calls/{id}/proposals/{proposal_id}/deny", Project(Call, Contributor)),
     // The agents are the owner's, and remote members' runners cannot join calls yet.
     (Method::POST, "/api/calls/{id}/proposals/{proposal_id}/revise", OwnerOnly),
+    (Method::POST, "/api/calls/{id}/actions", OwnerOnly),
     (Method::POST, "/api/calls/{id}/agents", OwnerOnly),
     (Method::DELETE, "/api/calls/{id}/agents/{agent_id}", OwnerOnly),
     (Method::POST, "/api/calls/{id}/session", OwnerOnly),
@@ -277,6 +285,18 @@ pub const ROUTE_ACCESS: &[(Method, &str, MemberAccess)] = &[
     (Method::POST, "/api/goals/{id}/evidence", Project(Goal, Contributor)),
     (Method::GET, "/api/goals/{id}/checkins", Project(Goal, Viewer)),
     (Method::POST, "/api/goals/{id}/checkin", OwnerOnly),
+    (Method::GET, "/api/goals/{id}/meeting-configs", Project(Goal, Viewer)),
+    (Method::POST, "/api/goals/{id}/meeting-configs", OwnerOnly),
+    (Method::PATCH, "/api/goals/{id}/meeting-configs/{config_id}", OwnerOnly),
+    (Method::DELETE, "/api/goals/{id}/meeting-configs/{config_id}", OwnerOnly),
+    (Method::GET, "/api/goals/{id}/meetings", Project(Goal, Viewer)),
+    (Method::POST, "/api/goals/{id}/meetings/start", OwnerOnly),
+    (Method::POST, "/api/goals/{id}/meetings/{meeting_id}/cancel", OwnerOnly),
+    (Method::POST, "/api/goals/{id}/plan", OwnerOnly),
+    (Method::GET, "/api/goals/{id}/step-submissions", Project(Goal, Viewer)),
+    (Method::POST, "/api/goals/{id}/step-submissions", Project(Goal, Contributor)),
+    (Method::GET, "/api/goals/{id}/experiments", Project(Goal, Viewer)),
+    (Method::POST, "/api/goals/{id}/experiments", Project(Goal, Contributor)),
 
     // Task file sync. It runs a command on the hub machine, and its errors quote the output.
     (Method::GET, "/api/projects/{slug}/task-sync", OwnerOnly),
@@ -305,6 +325,40 @@ pub const ROUTE_ACCESS: &[(Method, &str, MemberAccess)] = &[
     (Method::DELETE, "/api/autopilots/{id}", OwnerOnly),
     (Method::POST, "/api/autopilots/{id}/run", OwnerOnly),
     (Method::GET, "/api/autopilots/{id}/runs", Project(Autopilot, Viewer)),
+
+    // Bridge Flows. Listing flows, blocks, drafts, and runs and reading a project-scoped flow are
+    // open to project viewers (handlers filter to the caller's visible projects); single-draft and
+    // single-run inspection (which can carry full hub execution transcripts or agent drafting
+    // state), creating, editing, running, replaying, approving, debugging, and webhooks stay
+    // owner-only.
+    (Method::GET, "/api/flows", MemberProjects(Viewer)),
+    (Method::POST, "/api/flows", OwnerOnly),
+    (Method::GET, "/api/flows/blocks", MemberProjects(Viewer)),
+    (Method::POST, "/api/flows/blocks", OwnerOnly),
+    (Method::POST, "/api/flows/blocks/test", OwnerOnly),
+    (Method::DELETE, "/api/flows/blocks/{id}", OwnerOnly),
+    (Method::GET, "/api/flows/drafts", MemberProjects(Viewer)),
+    (Method::POST, "/api/flows/drafts", OwnerOnly),
+    (Method::GET, "/api/flows/drafts/{draft_id}", OwnerOnly),
+    (Method::POST, "/api/flows/drafts/{draft_id}/patch", OwnerOnly),
+    (Method::POST, "/api/flows/drafts/{draft_id}/dry-run", OwnerOnly),
+    (Method::GET, "/api/flows/drafts/{draft_id}/last-event", OwnerOnly),
+    (Method::POST, "/api/flows/drafts/{draft_id}/publish", OwnerOnly),
+    (Method::POST, "/api/flows/drafts/{draft_id}/discard", OwnerOnly),
+    (Method::GET, "/api/flows/runs", MemberProjects(Viewer)),
+    (Method::GET, "/api/flows/runs/{run_id}", OwnerOnly),
+    (Method::POST, "/api/flows/runs/{run_id}/replay", OwnerOnly),
+    (Method::POST, "/api/flows/runs/{run_id}/approve", OwnerOnly),
+    (Method::POST, "/api/flows/runs/{run_id}/cancel", OwnerOnly),
+    (Method::POST, "/api/flows/runs/{run_id}/debug", OwnerOnly),
+    (Method::POST, "/api/flows/webhooks/{project}/{hook_id}", OwnerOnly),
+    (Method::GET, "/api/flows/{id}", Project(Named, Viewer)),
+    (Method::PUT, "/api/flows/{id}", OwnerOnly),
+    (Method::DELETE, "/api/flows/{id}", OwnerOnly),
+    (Method::POST, "/api/flows/{id}/toggle", OwnerOnly),
+    (Method::POST, "/api/flows/{id}/clone", OwnerOnly),
+    (Method::POST, "/api/flows/{id}/run", OwnerOnly),
+    (Method::GET, "/api/flows/{id}/last-event", Project(Named, Viewer)),
 
     // Agent runs. Transcripts can quote files from the owner's machine; steering is delegation.
     // Run memory recall traces for non-subagent runs are readable by project viewers (subagent

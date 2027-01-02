@@ -9,17 +9,19 @@
 //! 2. Uses a fresh `--gemini-dir <tmp>` carrying defense-in-depth `settings.json` (mode `0600`).
 //! 3. Defines `.agents/agents/bridge-call/agent.md` with `tools: []` and **no `mcpServers:` key**
 //!    (setting `mcpServers:` in `agent.md` silently restored the full default toolset on 1.6.1).
-//! 4. Injects the single-project read-only `bcall_` HTTP MCP server strictly via ACP
+//! 4. Injects the single-project `bcall_` HTTP MCP server strictly via ACP
 //!    `session/new.mcpServers`.
 //! 5. Gates every `session/request_permission` call host-side: only `call_mcp_tool` targeting
-//!    `bridge-call` with a tool in [`bridge_core::CALL_SESSION_TOOLS`] is approved. Any other
-//!    tool reaching `status == "completed"` ends the session immediately.
+//!    `bridge-call` with a tool in [`bridge_core::CALL_SESSION_TOOLS`] or
+//!    [`bridge_core::CALL_ACTION_TOOLS`] is approved, and the hub refuses the latter unless the
+//!    call has actions on. Any other tool reaching `status == "completed"` ends the session
+//!    immediately.
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
-use bridge_core::{CALL_SESSION_TOOLS, redact_known_credentials};
+use bridge_core::{CALL_ACTION_TOOLS, CALL_SESSION_TOOLS, redact_known_credentials};
 use serde_json::{Value, json};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader, Lines};
 use tokio::process::{Child, ChildStdin, ChildStdout};
@@ -132,8 +134,8 @@ excludeDefaultComponents: true\n\
 commandExecutionPolicy: sandbox\n\
 tools: []\n\
 ---\n\
-You are a read-only voice call session. Answer concisely in plain spoken sentences. \
-Do not attempt to post messages or call mutating tools; reply directly with text.\n"
+You are a voice call session. Answer concisely in plain spoken sentences, replying directly \
+with text. Only call tools that post or change something when a turn says actions are on.\n"
     )
 }
 
@@ -217,7 +219,9 @@ fn is_allowed_mcp_tool(name: Option<&str>, args: Option<&Value>) -> bool {
     };
     let server = args.get("ServerName").and_then(Value::as_str);
     let tool = args.get("ToolName").and_then(Value::as_str);
-    server == Some(CALL_MCP_SERVER_NAME) && tool.is_some_and(|t| CALL_SESSION_TOOLS.contains(&t))
+    // The hub decides whether an action tool is open right now.
+    server == Some(CALL_MCP_SERVER_NAME)
+        && tool.is_some_and(|t| CALL_SESSION_TOOLS.contains(&t) || CALL_ACTION_TOOLS.contains(&t))
 }
 
 fn permission_outcome(params: &Value) -> (Value, bool) {
@@ -671,7 +675,7 @@ while IFS= read -r line; do
           printf '%s\n' '{"jsonrpc":"2.0","id":900,"method":"session/request_permission","params":{"toolCall":{"name":"call_mcp_tool","args":{"ServerName":"bridge-call","ToolName":"bridge_item_get"}},"options":[{"optionId":"a1","kind":"allow_once"},{"optionId":"r1","kind":"reject_once"}]}}'
           read -r p1
           printf '%s\n' "$p1" >> perms.jsonl
-          printf '%s\n' '{"jsonrpc":"2.0","id":901,"method":"session/request_permission","params":{"toolCall":{"name":"call_mcp_tool","args":{"ServerName":"bridge-call","ToolName":"bridge_post"}},"options":[{"optionId":"a2","kind":"allow_once"},{"optionId":"r2","kind":"reject_once"}]}}'
+          printf '%s\n' '{"jsonrpc":"2.0","id":901,"method":"session/request_permission","params":{"toolCall":{"name":"call_mcp_tool","args":{"ServerName":"bridge-call","ToolName":"bridge_pr_merge"}},"options":[{"optionId":"a2","kind":"allow_once"},{"optionId":"r2","kind":"reject_once"}]}}'
           read -r p2
           printf '%s\n' "$p2" >> perms.jsonl
           printf '%s\n' '{"jsonrpc":"2.0","id":902,"method":"session/request_permission","params":{"toolCall":{"name":"invoke_subagent","args":{}},"options":[{"optionId":"a3","kind":"allow_once"},{"optionId":"r3","kind":"reject_once"}]}}'
@@ -699,6 +703,7 @@ done
             session_id: "ignored".to_string(),
             resume: false,
             model: None,
+            effort: None,
         }
     }
 
@@ -762,6 +767,14 @@ done
         assert!(lines[0].contains("\"optionId\":\"a1\""), "{}", lines[0]);
         assert!(lines[1].contains("\"optionId\":\"r2\""), "{}", lines[1]);
         assert!(lines[2].contains("\"optionId\":\"r3\""), "{}", lines[2]);
+        // Action tools pass here, and the hub opens them only while the call has actions on.
+        for tool in CALL_ACTION_TOOLS {
+            let args = json!({ "ServerName": CALL_MCP_SERVER_NAME, "ToolName": tool });
+            assert!(
+                is_allowed_mcp_tool(Some("call_mcp_tool"), Some(&args)),
+                "{tool}"
+            );
+        }
 
         session.close().await;
         assert!(!ws.exists(), "temp workspace should be cleaned up on close");

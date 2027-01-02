@@ -56,3 +56,14 @@ export function describeHand(hand: CallHand): {
       : hand.preview?.trim() || 'Has something to add';
   return { state, note, canCallOn: hand.state !== 'called' };
 }
+
+/**
+ * Returns false when an SSE `call_updated` arrived for the same call while an HTTP
+ * request was in flight, preventing a stale HTTP response from clobbering newer state.
+ */
+export function shouldApplyCallSnapshot(
+  sseEpochBefore: number,
+  currentSseEpoch: number,
+): boolean {
+  return currentSseEpoch <= sseEpochBefore;
+}

@@ -134,7 +134,7 @@ mask_fields! {
     }
     UpdateItem {
         mask: [title, description, acceptance_criteria],
-        keep: [kind, status, priority, external_id, pr_number, pr_url, branch, head_sha,
+        keep: [kind, status, priority, external_id, pr_number, pr_url, pr_state, branch, head_sha,
                checks_status, is_draft, is_fork, has_conflicts, wake_author_on_conflicts,
                parent_id, clear_parent, blocked_by, milestone_id, clear_milestone, archived,
                author_id, author_model, from_github_sync, allow_checks_event, actor]

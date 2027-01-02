@@ -47,8 +47,9 @@ use crate::memory::{
     run_memory_embedder,
 };
 use crate::push::{PushService, run_push_worker};
+use crate::self_update::{SystemRunner, UpdateConfig, Updater};
 use crate::skill_engine::{PinnedGitSkillRegistryLoader, SkillEngine};
-use crate::state::{AppState, DispatchBaseline};
+use crate::state::{AppState, DispatchBaseline, PrViewReconciler};
 
 /// Resolves effective [`BridgeConfig`] by loading `--config` (if given), merging CLI overrides,
 /// and enforcing fail-closed startup security invariants.
@@ -368,9 +369,20 @@ pub(super) async fn run_serve(args: ServeArgs) -> Result<()> {
     .with_memory_engine(Arc::clone(&memory_engine))
     .with_skill_engine(Arc::clone(&skill_engine))
     .with_cache_registry(Arc::clone(&cache_registry))
-    .with_context_hooks(Arc::clone(&context_hooks));
+    .with_context_hooks(Arc::clone(&context_hooks))
+    .with_updater(Arc::new(
+        Updater::new(UpdateConfig::detect(&data_dir), Arc::new(SystemRunner))
+            .with_shutdown(shutdown_rx.clone()),
+    ))
+    .with_pr_view_reconciler(Arc::new(if gh_available && args.github_sync_secs > 0 {
+        PrViewReconciler::enabled()
+    } else {
+        PrViewReconciler::disabled()
+    }));
     let state_for_autopilots = state.clone();
+    let state_for_flows = state.clone();
     let state_for_goal_checkins = state.clone();
+    let state_for_goal_meetings = state.clone();
     let state_for_work_queue = state.clone();
     let state_for_task_sync = state.clone();
     let voice_on = state.voice.is_some();
@@ -449,6 +461,13 @@ pub(super) async fn run_serve(args: ServeArgs) -> Result<()> {
         }));
     }
 
+    {
+        let flows_rx = shutdown_rx.clone();
+        bridge_handles.push(tokio::spawn(async move {
+            crate::flows::run_flow_trigger_worker(state_for_flows, flows_rx).await;
+        }));
+    }
+
     if !args.no_daily_report {
         let report_store = Arc::clone(&store_dyn);
         let report_rx = shutdown_rx.clone();
@@ -499,6 +518,13 @@ pub(super) async fn run_serve(args: ServeArgs) -> Result<()> {
         let gc_rx = shutdown_rx.clone();
         bridge_handles.push(tokio::spawn(async move {
             crate::goal_checkins::run_goal_checkin_worker(state_for_goal_checkins, gc_rx).await;
+        }));
+    }
+
+    {
+        let gm_rx = shutdown_rx.clone();
+        bridge_handles.push(tokio::spawn(async move {
+            crate::goal_meetings::run_goal_meetings_worker(state_for_goal_meetings, gm_rx).await;
         }));
     }
 

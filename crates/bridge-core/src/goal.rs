@@ -40,6 +40,16 @@ pub const MAX_GOAL_DAILY_TURN_BUDGET: u32 = 500;
 pub const DEFAULT_STOP_AFTER_FLAT_CHECKINS: u32 = 3;
 /// Maximum flat check-ins setting.
 pub const MAX_STOP_AFTER_FLAT_CHECKINS: u32 = 50;
+/// Default max concurrent tasks dispatched by goal auto-drive.
+pub const DEFAULT_GOAL_MAX_CONCURRENT_TASKS: u32 = 2;
+/// Minimum allowed value for [`GoalAutonomy::max_concurrent_tasks`].
+pub const MIN_GOAL_MAX_CONCURRENT_TASKS: u32 = 1;
+/// Maximum allowed value for [`GoalAutonomy::max_concurrent_tasks`].
+pub const MAX_GOAL_MAX_CONCURRENT_TASKS: u32 = 8;
+/// Maximum number of crew members explicitly assigned to a single goal.
+pub const MAX_GOAL_CREW_MEMBERS: usize = 16;
+/// Maximum character length of a crew member `agent_id`.
+pub const MAX_GOAL_CREW_AGENT_ID_CHARS: usize = 128;
 /// Default evidence rows returned when listing a goal's timeline.
 pub const DEFAULT_GOAL_EVIDENCE_LIMIT: usize = 100;
 /// Maximum evidence rows returned per query.
@@ -183,6 +193,7 @@ pub enum GoalCheckinCadence {
     #[default]
     Manual,
     /// Scheduled every 6 hours.
+    #[serde(rename = "every_6h", alias = "every6h")]
     Every6h,
     /// Scheduled daily.
     Daily,
@@ -222,45 +233,279 @@ pub struct GoalLink {
     pub target_kind: GoalLinkKind,
     /// Linked entity ID in the same project.
     pub target_id: String,
+    /// Optional qualitative checklist item ID within the goal targeted by this link.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub checklist_item_id: Option<String>,
     /// Handle that added the link.
     pub created_by: String,
     /// RFC 3339 UTC timestamp.
     pub created_at: String,
 }
 
+/// Autonomy preset governing how far agents may act on a goal without a human.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum GoalAutonomyLevel {
+    /// Read-only advice and check-ins; no agent-triggered edits or auto-drive.
+    Advise,
+    /// Agents may plan, create tasks/milestones, edit in worktrees, and open PRs for approval.
+    #[default]
+    PlanAndBuild,
+    /// Full autonomous execution including auto-drive, auto-merge (within project limits), and
+    /// daily budget auto-resume.
+    FullAuto,
+}
+
+impl_str_enum!(GoalAutonomyLevel, "goal autonomy level", [
+    Advise => "advise",
+    PlanAndBuild => "plan_and_build",
+    FullAuto => "full_auto",
+]);
+
+/// Role assigned to an agent inside a goal's crew or meeting participant list.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum GoalCrewRole {
+    /// Coordinates planning, breaks down milestones, and acts as default meeting Scribe.
+    Lead,
+    /// Implements queued work items and submits PRs.
+    Builder,
+    /// Challenges assumptions, spots edge cases, and reviews changes.
+    Critic,
+    /// Investigates unknowns, benchmarks, and experiments.
+    Researcher,
+    /// General-purpose contributor.
+    #[default]
+    General,
+}
+
+impl_str_enum!(GoalCrewRole, "goal crew role", [
+    Lead => "lead",
+    Builder => "builder",
+    Critic => "critic",
+    Researcher => "researcher",
+    General => "general",
+]);
+
+/// One agent assigned to a goal's crew with a role.
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub struct GoalCrewMember {
+    /// Agent handle.
+    pub agent_id: String,
+    /// Role played on this goal.
+    #[serde(default)]
+    pub role: GoalCrewRole,
+}
+
+const fn default_true() -> bool {
+    true
+}
+
+const fn default_max_concurrent_tasks() -> u32 {
+    DEFAULT_GOAL_MAX_CONCURRENT_TASKS
+}
+
 /// How much agents may do on one goal's work without a human. Only the hub owner may change it.
 ///
-/// A goal never has more autonomy than its project: both switches work within the project's
-/// own autonomous-mode and auto-merge settings.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+/// A goal never has more autonomy than its project: all switches work within the project's
+/// own autonomous-mode, allowlist, and auto-merge settings.
+#[allow(clippy::struct_excessive_bools)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct GoalAutonomy {
+    /// High-level autonomy preset synced with `agent_edits` and default execution flags.
+    #[serde(default)]
+    pub autonomy_level: GoalAutonomyLevel,
     /// Another agent's message may start an editing turn on this goal's work, when the project's
     /// autonomous mode also allows it.
+    #[serde(default = "default_true")]
     pub agent_edits: bool,
+    /// Automatically hand out ready linked work items via the work queue and watchdog.
+    #[serde(default)]
+    pub auto_drive: bool,
     /// The goal's PRs may auto-merge, when the project's auto-merge also allows it. Otherwise
     /// each one needs an approval card (`apr-30da9e53`).
+    #[serde(default)]
     pub auto_merge: bool,
+    /// Automatically resume `BudgetExhausted` pauses on UTC day rollover.
+    #[serde(default)]
+    pub auto_resume_daily: bool,
+    /// Maximum concurrent tasks goal auto-drive may keep active at once (`1..=8`).
+    #[serde(default = "default_max_concurrent_tasks")]
+    pub max_concurrent_tasks: u32,
+    /// Optional explicit crew of agents and roles (empty lets the hub pick project agents).
+    #[serde(default)]
+    pub crew: Vec<GoalCrewMember>,
 }
 
 impl Default for GoalAutonomy {
     fn default() -> Self {
         Self {
+            autonomy_level: GoalAutonomyLevel::PlanAndBuild,
             agent_edits: true,
+            auto_drive: false,
             auto_merge: false,
+            auto_resume_daily: false,
+            max_concurrent_tasks: DEFAULT_GOAL_MAX_CONCURRENT_TASKS,
+            crew: Vec::new(),
         }
     }
 }
 
 /// Partial update of a goal's [`GoalAutonomy`].
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct UpdateGoalAutonomy {
+    /// New value for [`GoalAutonomy::autonomy_level`].
+    #[serde(default)]
+    pub autonomy_level: Option<GoalAutonomyLevel>,
     /// New value for [`GoalAutonomy::agent_edits`].
     #[serde(default)]
     pub agent_edits: Option<bool>,
+    /// New value for [`GoalAutonomy::auto_drive`].
+    #[serde(default)]
+    pub auto_drive: Option<bool>,
     /// New value for [`GoalAutonomy::auto_merge`].
     #[serde(default)]
     pub auto_merge: Option<bool>,
+    /// New value for [`GoalAutonomy::auto_resume_daily`].
+    #[serde(default)]
+    pub auto_resume_daily: Option<bool>,
+    /// New value for [`GoalAutonomy::max_concurrent_tasks`] (`1..=8`).
+    #[serde(default)]
+    pub max_concurrent_tasks: Option<u32>,
+    /// Replacement list for [`GoalAutonomy::crew`] (case-insensitively deduplicated, max 16).
+    #[serde(default)]
+    pub crew: Option<Vec<GoalCrewMember>>,
+}
+
+/// Validates [`GoalAutonomy::max_concurrent_tasks`] is within `1..=8`.
+///
+/// # Errors
+/// Returns [`BridgeError::InvalidInput`] if out of bounds.
+pub fn validate_max_concurrent_tasks(value: u32) -> BridgeResult<u32> {
+    if !(MIN_GOAL_MAX_CONCURRENT_TASKS..=MAX_GOAL_MAX_CONCURRENT_TASKS).contains(&value) {
+        return Err(BridgeError::InvalidInput(format!(
+            "max_concurrent_tasks must be between {MIN_GOAL_MAX_CONCURRENT_TASKS} and {MAX_GOAL_MAX_CONCURRENT_TASKS}"
+        )));
+    }
+    Ok(value)
+}
+
+/// Trims, validates, and case-insensitively deduplicates a list of [`GoalCrewMember`] entries.
+///
+/// # Errors
+/// Returns [`BridgeError::InvalidInput`] if any `agent_id` is empty/too long or more than
+/// [`MAX_GOAL_CREW_MEMBERS`] distinct agents are specified.
+pub fn normalize_goal_crew(raw: Vec<GoalCrewMember>) -> BridgeResult<Vec<GoalCrewMember>> {
+    let mut seen = std::collections::BTreeSet::new();
+    let mut out = Vec::with_capacity(raw.len().min(MAX_GOAL_CREW_MEMBERS));
+    for member in raw {
+        let trimmed = member.agent_id.trim();
+        if trimmed.is_empty() {
+            return Err(BridgeError::InvalidInput(
+                "crew member agent_id must not be empty".to_string(),
+            ));
+        }
+        if trimmed.chars().count() > MAX_GOAL_CREW_AGENT_ID_CHARS {
+            return Err(BridgeError::InvalidInput(format!(
+                "crew member agent_id exceeds {MAX_GOAL_CREW_AGENT_ID_CHARS} characters"
+            )));
+        }
+        if seen.insert(trimmed.to_ascii_lowercase()) {
+            if out.len() >= MAX_GOAL_CREW_MEMBERS {
+                return Err(BridgeError::InvalidInput(format!(
+                    "crew cannot exceed {MAX_GOAL_CREW_MEMBERS} members"
+                )));
+            }
+            out.push(GoalCrewMember {
+                agent_id: trimmed.to_string(),
+                role: member.role,
+            });
+        }
+    }
+    Ok(out)
+}
+
+/// Applies a partial [`UpdateGoalAutonomy`] patch to `current`, validating bounds and keeping
+/// `autonomy_level`, `agent_edits`, and execution flags consistent.
+///
+/// # Errors
+/// Returns [`BridgeError::InvalidInput`] on contradictory `autonomy_level`/`agent_edits` pairs or
+/// invalid `max_concurrent_tasks`/`crew` inputs.
+pub fn apply_goal_autonomy_patch(
+    current: &GoalAutonomy,
+    patch: &UpdateGoalAutonomy,
+) -> BridgeResult<GoalAutonomy> {
+    if patch.autonomy_level == Some(GoalAutonomyLevel::Advise) && patch.agent_edits == Some(true) {
+        return Err(BridgeError::InvalidInput(
+            "autonomy_level 'advise' cannot be combined with agent_edits = true".to_string(),
+        ));
+    }
+    if matches!(
+        patch.autonomy_level,
+        Some(GoalAutonomyLevel::PlanAndBuild | GoalAutonomyLevel::FullAuto)
+    ) && patch.agent_edits == Some(false)
+    {
+        return Err(BridgeError::InvalidInput(
+            "autonomy_level 'plan_and_build'/'full_auto' cannot be combined with agent_edits = false"
+                .to_string(),
+        ));
+    }
+
+    let mut next = current.clone();
+    if let Some(level) = patch.autonomy_level {
+        next.autonomy_level = level;
+        match level {
+            GoalAutonomyLevel::Advise => {
+                next.agent_edits = false;
+                next.auto_drive = false;
+            }
+            GoalAutonomyLevel::PlanAndBuild => {
+                next.agent_edits = true;
+            }
+            GoalAutonomyLevel::FullAuto => {
+                next.agent_edits = true;
+                next.auto_drive = true;
+                next.auto_merge = true;
+                next.auto_resume_daily = true;
+            }
+        }
+    }
+
+    if let Some(auto_merge) = patch.auto_merge {
+        next.auto_merge = auto_merge;
+    }
+    if let Some(auto_drive) = patch.auto_drive {
+        next.auto_drive = auto_drive;
+    }
+    if let Some(auto_resume_daily) = patch.auto_resume_daily {
+        next.auto_resume_daily = auto_resume_daily;
+    }
+    if let Some(agent_edits) = patch.agent_edits {
+        if agent_edits {
+            next.agent_edits = true;
+            if next.autonomy_level == GoalAutonomyLevel::Advise {
+                next.autonomy_level = GoalAutonomyLevel::PlanAndBuild;
+            }
+        } else {
+            next.agent_edits = false;
+            next.autonomy_level = GoalAutonomyLevel::Advise;
+            next.auto_drive = false;
+        }
+    }
+
+    if next.autonomy_level == GoalAutonomyLevel::Advise {
+        next.agent_edits = false;
+        next.auto_drive = false;
+    }
+
+    if let Some(max_tasks) = patch.max_concurrent_tasks {
+        next.max_concurrent_tasks = validate_max_concurrent_tasks(max_tasks)?;
+    }
+    if let Some(ref crew) = patch.crew {
+        next.crew = normalize_goal_crew(crew.clone())?;
+    }
+    Ok(next)
 }
 
 /// First-class long-running project goal.
@@ -318,6 +563,12 @@ pub struct Goal {
     /// What agents may do on this goal without a human.
     #[serde(default)]
     pub autonomy: GoalAutonomy,
+    /// Stop reason recorded when a check-in paused this goal (cleared on resume).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub paused_reason: Option<crate::goal_checkin::GoalStopReason>,
+    /// RFC 3339 UTC timestamp when a check-in paused this goal (cleared on resume).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub paused_at: Option<String>,
     /// Handle that proposed/created the goal.
     pub created_by: String,
     /// RFC 3339 UTC creation timestamp.
@@ -509,6 +760,9 @@ pub struct AddGoalLink {
     pub target_kind: GoalLinkKind,
     /// Target entity ID in the same project.
     pub target_id: String,
+    /// Optional qualitative checklist item ID within the goal targeted by this link.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub checklist_item_id: Option<String>,
     /// Actor adding the link.
     pub created_by: String,
 }
@@ -991,6 +1245,8 @@ mod tests {
             stop_after_flat_checkins: DEFAULT_STOP_AFTER_FLAT_CHECKINS,
             thread_id: None,
             autonomy: GoalAutonomy::default(),
+            paused_reason: None,
+            paused_at: None,
             created_by: "agent".into(),
             created_at: String::new(),
             updated_at: String::new(),
@@ -1169,5 +1425,214 @@ mod tests {
         ));
         // Admins may still untick or remove ticked items on drafts.
         assert!(authorize_goal_update(true, &goal, &patch_with(vec![todo_b])).is_ok());
+    }
+
+    #[test]
+    fn goal_enums_serde_matches_as_str_and_accepts_every6h_alias() {
+        fn assert_roundtrip<T>(variants: &[T], as_str: fn(T) -> &'static str)
+        where
+            T: Copy
+                + std::fmt::Debug
+                + PartialEq
+                + serde::Serialize
+                + for<'de> serde::Deserialize<'de>,
+        {
+            for &variant in variants {
+                let expected = serde_json::Value::String(as_str(variant).to_string());
+                let serialized = serde_json::to_value(variant).expect("serialize variant");
+                assert_eq!(serialized, expected, "serde mismatch for {variant:?}");
+                let decoded: T =
+                    serde_json::from_value(expected).expect("deserialize variant from as_str");
+                assert_eq!(decoded, variant);
+            }
+        }
+
+        assert_roundtrip(&[GoalKind::Numeric, GoalKind::Checklist], GoalKind::as_str);
+        assert_roundtrip(
+            &[GoalDirection::Lower, GoalDirection::Higher],
+            GoalDirection::as_str,
+        );
+        assert_roundtrip(
+            &[
+                GoalStatus::Draft,
+                GoalStatus::Active,
+                GoalStatus::Met,
+                GoalStatus::Stalled,
+                GoalStatus::Paused,
+                GoalStatus::Archived,
+            ],
+            GoalStatus::as_str,
+        );
+        assert_roundtrip(
+            &[
+                GoalLinkKind::Milestone,
+                GoalLinkKind::Item,
+                GoalLinkKind::Thread,
+            ],
+            GoalLinkKind::as_str,
+        );
+        assert_roundtrip(
+            &[
+                GoalEvidenceSource::HubMeasured,
+                GoalEvidenceSource::Hypothesis,
+                GoalEvidenceSource::Checklist,
+            ],
+            GoalEvidenceSource::as_str,
+        );
+        assert_roundtrip(
+            &[
+                GoalCheckinCadence::Manual,
+                GoalCheckinCadence::Every6h,
+                GoalCheckinCadence::Daily,
+                GoalCheckinCadence::OnMerge,
+            ],
+            GoalCheckinCadence::as_str,
+        );
+
+        // Legacy serde wire spelling still deserializes cleanly.
+        let legacy: GoalCheckinCadence =
+            serde_json::from_str("\"every6h\"").expect("every6h alias");
+        assert_eq!(legacy, GoalCheckinCadence::Every6h);
+
+        assert_roundtrip(
+            &[
+                GoalAutonomyLevel::Advise,
+                GoalAutonomyLevel::PlanAndBuild,
+                GoalAutonomyLevel::FullAuto,
+            ],
+            GoalAutonomyLevel::as_str,
+        );
+        assert_roundtrip(
+            &[
+                GoalCrewRole::Lead,
+                GoalCrewRole::Builder,
+                GoalCrewRole::Critic,
+                GoalCrewRole::Researcher,
+                GoalCrewRole::General,
+            ],
+            GoalCrewRole::as_str,
+        );
+    }
+
+    #[test]
+    fn goal_autonomy_patch_syncs_levels_and_legacy_agent_edits() {
+        let base = GoalAutonomy::default();
+        assert_eq!(base.autonomy_level, GoalAutonomyLevel::PlanAndBuild);
+        assert!(base.agent_edits);
+        assert!(!base.auto_drive && !base.auto_merge && !base.auto_resume_daily);
+        assert_eq!(base.max_concurrent_tasks, 2);
+
+        let full = apply_goal_autonomy_patch(
+            &base,
+            &UpdateGoalAutonomy {
+                autonomy_level: Some(GoalAutonomyLevel::FullAuto),
+                max_concurrent_tasks: Some(4),
+                ..Default::default()
+            },
+        )
+        .expect("full auto");
+        assert_eq!(full.autonomy_level, GoalAutonomyLevel::FullAuto);
+        assert!(full.agent_edits && full.auto_drive && full.auto_merge && full.auto_resume_daily);
+        assert_eq!(full.max_concurrent_tasks, 4);
+
+        // Advise disables agent_edits and auto_drive.
+        let advised = apply_goal_autonomy_patch(
+            &full,
+            &UpdateGoalAutonomy {
+                autonomy_level: Some(GoalAutonomyLevel::Advise),
+                ..Default::default()
+            },
+        )
+        .expect("advise");
+        assert_eq!(advised.autonomy_level, GoalAutonomyLevel::Advise);
+        assert!(!advised.agent_edits && !advised.auto_drive);
+
+        // Legacy agent_edits = true promotes Advise -> PlanAndBuild.
+        let promoted = apply_goal_autonomy_patch(
+            &advised,
+            &UpdateGoalAutonomy {
+                agent_edits: Some(true),
+                ..Default::default()
+            },
+        )
+        .expect("promote");
+        assert_eq!(promoted.autonomy_level, GoalAutonomyLevel::PlanAndBuild);
+        assert!(promoted.agent_edits);
+
+        // Legacy agent_edits = false demotes back to Advise and clears auto_drive.
+        let active_drive = GoalAutonomy {
+            auto_drive: true,
+            ..promoted
+        };
+        let demoted = apply_goal_autonomy_patch(
+            &active_drive,
+            &UpdateGoalAutonomy {
+                agent_edits: Some(false),
+                ..Default::default()
+            },
+        )
+        .expect("demote");
+        assert_eq!(demoted.autonomy_level, GoalAutonomyLevel::Advise);
+        assert!(!demoted.agent_edits && !demoted.auto_drive);
+    }
+
+    #[test]
+    fn goal_autonomy_patch_validates_bounds_and_deduplicates_crew() {
+        let base = GoalAutonomy::default();
+        let patched = apply_goal_autonomy_patch(
+            &base,
+            &UpdateGoalAutonomy {
+                crew: Some(vec![
+                    GoalCrewMember {
+                        agent_id: " Agent-A ".into(),
+                        role: GoalCrewRole::Lead,
+                    },
+                    GoalCrewMember {
+                        agent_id: "agent-a".into(),
+                        role: GoalCrewRole::Critic,
+                    },
+                    GoalCrewMember {
+                        agent_id: "agent-b".into(),
+                        role: GoalCrewRole::Builder,
+                    },
+                ]),
+                ..Default::default()
+            },
+        )
+        .expect("crew dedup");
+        assert_eq!(patched.crew.len(), 2);
+        assert_eq!(patched.crew[0].agent_id, "Agent-A");
+        assert_eq!(patched.crew[0].role, GoalCrewRole::Lead);
+
+        for bad_tasks in [0, 9] {
+            assert!(
+                apply_goal_autonomy_patch(
+                    &base,
+                    &UpdateGoalAutonomy {
+                        max_concurrent_tasks: Some(bad_tasks),
+                        ..Default::default()
+                    },
+                )
+                .is_err()
+            );
+        }
+        assert!(
+            apply_goal_autonomy_patch(
+                &base,
+                &UpdateGoalAutonomy {
+                    autonomy_level: Some(GoalAutonomyLevel::Advise),
+                    agent_edits: Some(true),
+                    ..Default::default()
+                },
+            )
+            .is_err()
+        );
+        let too_many = (0..=MAX_GOAL_CREW_MEMBERS)
+            .map(|i| GoalCrewMember {
+                agent_id: format!("agent-{i}"),
+                role: GoalCrewRole::General,
+            })
+            .collect();
+        assert!(normalize_goal_crew(too_many).is_err());
     }
 }

@@ -24,7 +24,6 @@ export function CallsLobbyScreen() {
     activeCall,
     loadingCalls,
     busyCallId,
-    mediaAvailable,
     startCall,
     refreshCalls,
   } = useVoiceStore();
@@ -172,27 +171,6 @@ export function CallsLobbyScreen() {
           </View>
         ) : (
           <>
-            <View
-              style={{
-                padding: spacing.md,
-                borderRadius: radius.md,
-                backgroundColor: colors.surfaceMuted,
-                borderWidth: 1,
-                borderColor: colors.warningBorder,
-                gap: 4,
-              }}
-            >
-              <Text style={[typography.caption, { color: colors.textSecondary, lineHeight: 18 }]}>
-                <Text style={{ color: colors.text, fontWeight: '700' }}>
-                  Bridge does not store audio.{' '}
-                </Text>
-                When connected, unmasked microphone audio goes to the configured LiveKit server and
-                speech-to-text service; only masked text goes to the transcript, call router, and
-                text-to-speech service.
-                {!mediaAvailable ? " Audio isn't available in this version yet." : ''}
-              </Text>
-            </View>
-
             {isContributor ? (
               <View
                 style={{

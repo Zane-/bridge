@@ -10,9 +10,11 @@ use std::time::Duration;
 
 use bridge_core::{
     BridgeResult, BridgeStore, CloseHandout, DispatchControl, DispatchRun, DispatchRunFilter,
-    DispatchRunState, HandOutTask, HandoutState, ItemFilter, ItemKind, ItemStatus, MemberRole,
-    Milestone, MilestoneStatus, PermissionProfile, ReadMessagesFilter, SYSTEM_AUTHOR_ID,
-    UsageLimit, WorkItem, WorkQueueAgentOptIn, WorkQueueHandout, WorkQueueShift, format_timestamp,
+    DispatchRunState, Goal, GoalLinkKind, GoalStatus, HandOutTask, HandoutState, ItemFilter,
+    ItemKind, ItemStatus, MemberRole, MessageSource, Milestone, MilestoneStatus, PermissionProfile,
+    Priority, ReadMessagesFilter, SYSTEM_AUTHOR_ID, UpdateItem, UsageLimit, WorkItem,
+    WorkQueueAgentOptIn, WorkQueueHandout, WorkQueueShift, ac_open_on_merge_children_external_ref,
+    format_timestamp, goal_auto_drive_shift_id, has_unchecked_acceptance_criteria,
     is_work_queue_item_blocked, milestone_auto_drive_shift_id, parse_timestamp, start_of_utc_day,
 };
 use bridge_dispatch::{DispatchConfig, EffectiveProjectPolicy, effective_agent_config};
@@ -87,9 +89,31 @@ pub(crate) async fn blocked_reason(
     Ok(None)
 }
 
-/// Settles finished handouts, then hands out what it can across active project shifts and
-/// active `auto_drive` milestones (on projects without a full-project human shift). Returns how
-/// many tasks were handed out.
+async fn collect_auto_drive_goals_by_project(
+    store: &dyn BridgeStore,
+    active_shift_projects: &BTreeSet<String>,
+) -> BridgeResult<BTreeMap<String, (String, Vec<Goal>)>> {
+    let mut by_project: BTreeMap<String, (String, Vec<Goal>)> = BTreeMap::new();
+    for goal in store.list_active_goals_for_checkin().await? {
+        if goal.status == GoalStatus::Active
+            && goal.autonomy.auto_drive
+            && goal.autonomy.agent_edits
+        {
+            let key = goal.project_slug.to_ascii_lowercase();
+            if !active_shift_projects.contains(&key) {
+                let entry = by_project
+                    .entry(key)
+                    .or_insert_with(|| (goal.project_slug.clone(), Vec::new()));
+                entry.1.push(goal);
+            }
+        }
+    }
+    Ok(by_project)
+}
+
+/// Settles finished handouts, then hands out what it can across active project shifts, active
+/// `auto_drive` milestones, and active `auto_drive` goals (on projects without a full-project
+/// human shift). Returns how many tasks were handed out.
 ///
 /// # Errors
 /// Returns an error when the store cannot be read or written.
@@ -128,8 +152,13 @@ pub async fn run_queue_pass(
             all_entry.1.push(milestone);
         }
     }
+    let auto_drive_goals_by_project =
+        collect_auto_drive_goals_by_project(store, &active_shift_projects).await?;
 
-    if active_shifts.is_empty() && auto_drive_by_project.is_empty() {
+    if active_shifts.is_empty()
+        && auto_drive_by_project.is_empty()
+        && auto_drive_goals_by_project.is_empty()
+    {
         return Ok(0);
     }
     if blocked_reason(store, config, None).await?.is_some()
@@ -147,6 +176,9 @@ pub async fn run_queue_pass(
     for (project_slug, milestones) in auto_drive_by_project.into_values() {
         handed +=
             hand_out_auto_drive_milestones(store, config, &project_slug, &milestones, now).await?;
+    }
+    for (project_slug, goals) in auto_drive_goals_by_project.into_values() {
+        handed += hand_out_auto_drive_goals(store, config, &project_slug, &goals, now).await?;
     }
     if !all_auto_drive_milestones.is_empty() {
         let project_settings = store.list_project_dispatch_settings().await?;
@@ -722,8 +754,12 @@ async fn hand_out(
             &mut workers,
             &mut waiting,
             &item,
-            &shift.id,
-            false,
+            HandoutTarget {
+                shift_id: &shift.id,
+                allow_milestone_auto_drive: false,
+                allow_goal_auto_drive: false,
+                crew_allowlist: None,
+            },
         )
         .await?
         {
@@ -766,17 +802,29 @@ async fn active_project_scopes(
         .collect())
 }
 
+struct HandoutTarget<'a> {
+    shift_id: &'a str,
+    allow_milestone_auto_drive: bool,
+    allow_goal_auto_drive: bool,
+    crew_allowlist: Option<&'a BTreeSet<String>>,
+}
+
 /// Spreads work across eligible workers: fewest tasks handed so far first, breaking ties by handle.
 fn candidate_worker_indices(
     workers: &[Worker],
     project_slug: &str,
     policy: &EffectiveProjectPolicy,
+    crew_allowlist: Option<&BTreeSet<String>>,
 ) -> Vec<usize> {
     let mut indices: Vec<usize> = workers
         .iter()
         .enumerate()
         .filter(|(_, w)| {
-            w.free > 0 && w.allows_project(project_slug) && policy.allows_agent(&w.agent_id)
+            w.free > 0
+                && w.allows_project(project_slug)
+                && policy.allows_agent(&w.agent_id)
+                && crew_allowlist
+                    .is_none_or(|crew| crew.contains(&w.agent_id.trim().to_ascii_lowercase()))
         })
         .map(|(idx, _)| idx)
         .collect();
@@ -793,10 +841,10 @@ async fn try_hand_out_item(
     workers: &mut [Worker],
     waiting: &mut Vec<String>,
     item: &WorkItem,
-    shift_id: &str,
-    allow_milestone_auto_drive: bool,
+    target: HandoutTarget<'_>,
 ) -> BridgeResult<bool> {
-    let candidates = candidate_worker_indices(workers, &item.project_slug, policy);
+    let candidates =
+        candidate_worker_indices(workers, &item.project_slug, policy, target.crew_allowlist);
     if candidates.is_empty() {
         return Ok(false);
     }
@@ -812,17 +860,18 @@ async fn try_hand_out_item(
     }
     for idx in candidates {
         let task = HandOutTask {
-            shift_id: shift_id.to_string(),
+            shift_id: target.shift_id.to_string(),
             item_id: item.id.clone(),
             agent_id: workers[idx].agent_id.clone(),
             lease_secs: LEASE_SECS,
-            allow_milestone_auto_drive,
+            allow_milestone_auto_drive: target.allow_milestone_auto_drive,
+            allow_goal_auto_drive: target.allow_goal_auto_drive,
         };
         if store.hand_out_task(task).await?.is_some() {
             info!(
                 agent = %workers[idx].agent_id,
                 item = %item.id,
-                shift = shift_id,
+                shift = target.shift_id,
                 "work queue handed out a task"
             );
             workers[idx].free -= 1;
@@ -953,13 +1002,466 @@ async fn hand_out_auto_drive_milestones(
             &mut workers,
             &mut waiting,
             &item,
-            &shift_id,
-            true,
+            HandoutTarget {
+                shift_id: &shift_id,
+                allow_milestone_auto_drive: true,
+                allow_goal_auto_drive: false,
+                crew_allowlist: None,
+            },
         )
         .await?
         {
             handed += 1;
         }
+    }
+    Ok(handed)
+}
+
+const fn priority_rank(priority: Priority) -> u8 {
+    match priority {
+        Priority::P0 => 0,
+        Priority::P1 => 1,
+        Priority::P2 => 2,
+        Priority::P3 => 3,
+    }
+}
+
+/// Resolves all item IDs belonging to `goal` in `project_items`: directly linked items, items
+/// belonging to linked milestones, and child items (`parent_id`) of either set.
+fn resolve_goal_item_ids(goal: &Goal, project_items: &[WorkItem]) -> BTreeSet<String> {
+    let direct_ids: BTreeSet<&str> = goal
+        .links
+        .iter()
+        .filter(|l| l.target_kind == GoalLinkKind::Item)
+        .map(|l| l.target_id.trim())
+        .filter(|s| !s.is_empty())
+        .collect();
+    let milestone_ids: BTreeSet<&str> = goal
+        .links
+        .iter()
+        .filter(|l| l.target_kind == GoalLinkKind::Milestone)
+        .map(|l| l.target_id.trim())
+        .filter(|s| !s.is_empty())
+        .collect();
+
+    let mut roots: BTreeSet<String> = direct_ids.iter().map(|s| (*s).to_string()).collect();
+    for item in project_items {
+        if !item.project_slug.eq_ignore_ascii_case(&goal.project_slug) {
+            continue;
+        }
+        if direct_ids.contains(item.id.as_str())
+            || item
+                .milestone_id
+                .as_deref()
+                .map(str::trim)
+                .is_some_and(|mid| milestone_ids.contains(mid))
+        {
+            roots.insert(item.id.clone());
+        }
+    }
+
+    let mut all = roots.clone();
+    for item in project_items {
+        if !item.project_slug.eq_ignore_ascii_case(&goal.project_slug) {
+            continue;
+        }
+        if item
+            .parent_id
+            .as_deref()
+            .map(str::trim)
+            .is_some_and(|pid| roots.contains(pid))
+        {
+            all.insert(item.id.clone());
+        }
+    }
+    all
+}
+
+async fn load_goal_handouts(
+    store: &dyn BridgeStore,
+    project_slug: &str,
+    goals: &[Goal],
+) -> BridgeResult<(BTreeSet<String>, Vec<WorkQueueHandout>)> {
+    let mut shift_ids = BTreeSet::new();
+    let mut handouts = Vec::new();
+    let mut seen_ids = BTreeSet::new();
+    for goal in goals {
+        let shift_id = goal_auto_drive_shift_id(&goal.id);
+        for handout in store
+            .list_work_queue_handouts(Some(project_slug), Some(&shift_id))
+            .await?
+        {
+            if seen_ids.insert(handout.id.clone()) {
+                handouts.push(handout);
+            }
+        }
+        shift_ids.insert(shift_id);
+    }
+    Ok((shift_ids, handouts))
+}
+
+async fn item_has_unresolved_blockers(
+    store: &dyn BridgeStore,
+    item: &WorkItem,
+    items_by_id: &BTreeMap<&str, &WorkItem>,
+) -> BridgeResult<bool> {
+    for raw_id in &item.blocked_by {
+        let bid = raw_id.trim();
+        if bid.is_empty() {
+            continue;
+        }
+        let status = if let Some(blocker) = items_by_id.get(bid) {
+            Some(blocker.status)
+        } else {
+            store.get_item(bid).await?.map(|b| b.status)
+        };
+        if status.is_some_and(|st| !matches!(st, ItemStatus::Merged | ItemStatus::Closed)) {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+async fn reclaim_unassigned_direct_goal_items(
+    store: &dyn BridgeStore,
+    project_slug: &str,
+    goal_item_ids: &BTreeSet<String>,
+    project_items: &mut [WorkItem],
+    open_handout_item_ids: &BTreeSet<String>,
+    busy: &BTreeSet<String>,
+) -> BridgeResult<usize> {
+    let parents_with_open_subtasks: BTreeSet<String> = project_items
+        .iter()
+        .filter(|sub| !matches!(sub.status, ItemStatus::Merged | ItemStatus::Closed))
+        .filter_map(|sub| sub.parent_id.as_deref().map(str::trim))
+        .filter(|pid| !pid.is_empty())
+        .map(ToString::to_string)
+        .collect();
+
+    let candidate_indices: Vec<usize> = project_items
+        .iter()
+        .enumerate()
+        .filter(|(_, item)| {
+            goal_item_ids.contains(&item.id)
+                && item.status == ItemStatus::InProgress
+                && item
+                    .assignee_id
+                    .as_deref()
+                    .is_none_or(|a| a.trim().is_empty())
+                && item.archived_at.is_none()
+                && !item.external_readonly
+                && item.pr_number.is_none()
+                && matches!(item.kind, ItemKind::Task | ItemKind::Bug)
+                && !open_handout_item_ids.contains(&item.id)
+                && !parents_with_open_subtasks.contains(&item.id)
+                && !busy.contains(&item_scope(&item.id))
+        })
+        .map(|(idx, _)| idx)
+        .collect();
+    if candidate_indices.is_empty() {
+        return Ok(0);
+    }
+
+    let open_pr_ref_items = store.list_items_with_open_pr_refs(project_slug).await?;
+    let ac_open_pr_refs = store
+        .list_items_with_ac_open_on_merge_pr_ref(project_slug)
+        .await?;
+
+    let mut reclaimed = 0usize;
+    for idx in candidate_indices {
+        let item = &project_items[idx];
+        if open_pr_ref_items.contains(&item.id) {
+            continue;
+        }
+        if has_unchecked_acceptance_criteria(item)
+            && (ac_open_pr_refs.contains(&item.id)
+                || store
+                    .message_exists_by_external_ref(
+                        MessageSource::System,
+                        &ac_open_on_merge_children_external_ref(&item.id),
+                    )
+                    .await?)
+        {
+            continue;
+        }
+        let Some(fresh) = store.get_item(&item.id).await? else {
+            continue;
+        };
+        if fresh.status != ItemStatus::InProgress
+            || fresh
+                .assignee_id
+                .as_deref()
+                .is_some_and(|a| !a.trim().is_empty())
+        {
+            continue;
+        }
+        let updated = store
+            .update_item(
+                &fresh.id,
+                UpdateItem {
+                    status: Some(ItemStatus::Ready),
+                    ..UpdateItem::default()
+                },
+            )
+            .await?;
+        project_items[idx] = updated;
+        reclaimed += 1;
+    }
+    Ok(reclaimed)
+}
+
+async fn reclaim_unassigned_goal_items(
+    store: &dyn BridgeStore,
+    project_slug: &str,
+    goals: &[Goal],
+    open_handout_item_ids: &BTreeSet<String>,
+    busy: &BTreeSet<String>,
+) -> BridgeResult<Vec<WorkItem>> {
+    let linked_milestone_ids: BTreeSet<String> = goals
+        .iter()
+        .flat_map(|g| g.links.iter())
+        .filter(|l| l.target_kind == GoalLinkKind::Milestone)
+        .map(|l| l.target_id.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .collect();
+    let mut reclaimed_count = 0usize;
+    if !linked_milestone_ids.is_empty() {
+        reclaimed_count += store
+            .reclaim_unassigned_in_progress_tasks(
+                project_slug,
+                Some(linked_milestone_ids),
+                busy.clone(),
+            )
+            .await?
+            .len();
+    }
+
+    let mut project_items = store
+        .list_items(ItemFilter {
+            project_slug: Some(project_slug.to_string()),
+            ..ItemFilter::default()
+        })
+        .await?;
+    let mut all_goal_item_ids = BTreeSet::new();
+    for goal in goals {
+        all_goal_item_ids.extend(resolve_goal_item_ids(goal, &project_items));
+    }
+    reclaimed_count += reclaim_unassigned_direct_goal_items(
+        store,
+        project_slug,
+        &all_goal_item_ids,
+        &mut project_items,
+        open_handout_item_ids,
+        busy,
+    )
+    .await?;
+
+    if reclaimed_count > 0 {
+        info!(
+            project = project_slug,
+            count = reclaimed_count,
+            "reclaimed unassigned in_progress goal auto-drive tasks back to ready"
+        );
+    }
+    Ok(project_items)
+}
+
+struct GoalHandoutPassState<'a> {
+    policy: &'a EffectiveProjectPolicy,
+    workers: &'a mut [Worker],
+    waiting: &'a mut Vec<String>,
+    open_handout_item_ids: &'a mut BTreeSet<String>,
+    busy: &'a BTreeSet<String>,
+    project_handouts: &'a [WorkQueueHandout],
+    project_items: &'a [WorkItem],
+    items_by_id: &'a BTreeMap<&'a str, &'a WorkItem>,
+}
+
+async fn hand_out_single_auto_drive_goal(
+    store: &dyn BridgeStore,
+    goal: &Goal,
+    state: &mut GoalHandoutPassState<'_>,
+) -> BridgeResult<usize> {
+    let goal_item_ids = resolve_goal_item_ids(goal, state.project_items);
+    if goal_item_ids.is_empty() {
+        return Ok(0);
+    }
+
+    let max_concurrent = goal.autonomy.max_concurrent_tasks as usize;
+    let mut in_flight_items: BTreeSet<String> = BTreeSet::new();
+    for item in state.project_items {
+        if !goal_item_ids.contains(&item.id) {
+            continue;
+        }
+        let pr_busy = item
+            .pr_number
+            .is_some_and(|n| state.busy.contains(&format!("pr:{n}")));
+        if state.busy.contains(&item_scope(&item.id))
+            || pr_busy
+            || state.open_handout_item_ids.contains(&item.id)
+        {
+            in_flight_items.insert(item.id.clone());
+        }
+    }
+    if in_flight_items.len() >= max_concurrent {
+        return Ok(0);
+    }
+
+    let crew_allowlist: Option<BTreeSet<String>> = if goal.autonomy.crew.is_empty() {
+        None
+    } else {
+        Some(
+            goal.autonomy
+                .crew
+                .iter()
+                .map(|m| m.agent_id.trim().to_ascii_lowercase())
+                .filter(|s| !s.is_empty())
+                .collect(),
+        )
+    };
+    let shift_id = goal_auto_drive_shift_id(&goal.id);
+
+    let mut candidates: Vec<&WorkItem> = state
+        .project_items
+        .iter()
+        .filter(|item| {
+            goal_item_ids.contains(&item.id)
+                && item.project_slug.eq_ignore_ascii_case(&goal.project_slug)
+                && item.status == ItemStatus::Ready
+                && item.archived_at.is_none()
+                && item.pr_number.is_none()
+                && matches!(item.kind, ItemKind::Task | ItemKind::Bug)
+                && !state.busy.contains(&item_scope(&item.id))
+                && !state.open_handout_item_ids.contains(&item.id)
+                && !is_work_queue_item_blocked(
+                    &shift_id,
+                    &item.id,
+                    &item.updated_at,
+                    state.project_handouts,
+                )
+        })
+        .collect();
+    candidates.sort_by(|a, b| {
+        (
+            priority_rank(a.priority),
+            a.created_at.as_str(),
+            a.id.as_str(),
+        )
+            .cmp(&(
+                priority_rank(b.priority),
+                b.created_at.as_str(),
+                b.id.as_str(),
+            ))
+    });
+
+    let mut handed = 0usize;
+    for item in candidates {
+        if in_flight_items.len() >= max_concurrent {
+            break;
+        }
+        if item_has_unresolved_blockers(store, item, state.items_by_id).await? {
+            continue;
+        }
+        if try_hand_out_item(
+            store,
+            state.policy,
+            state.workers,
+            state.waiting,
+            item,
+            HandoutTarget {
+                shift_id: &shift_id,
+                allow_milestone_auto_drive: false,
+                allow_goal_auto_drive: true,
+                crew_allowlist: crew_allowlist.as_ref(),
+            },
+        )
+        .await?
+        {
+            in_flight_items.insert(item.id.clone());
+            state.open_handout_item_ids.insert(item.id.clone());
+            handed += 1;
+        }
+    }
+    Ok(handed)
+}
+
+/// Hands out ready tasks belonging to active `auto_drive` goals (direct links, their children, and
+/// items inside linked milestones) on `project_slug` when no human `WorkQueueShift` covers the
+/// project. Respects per-goal `max_concurrent_tasks`, `crew` filtering, `daily_turn_budget`, and
+/// avoids double-handing out items already claimed by `auto_drive` milestones.
+async fn hand_out_auto_drive_goals(
+    store: &dyn BridgeStore,
+    config: &DispatchConfig,
+    project_slug: &str,
+    goals: &[Goal],
+    now: Timestamp,
+) -> BridgeResult<usize> {
+    let Some(project) = lookup_project_config(config, project_slug) else {
+        return Ok(0);
+    };
+    let project_settings = store.list_project_dispatch_settings().await?;
+    let policy = EffectiveProjectPolicy::resolve(project, project_slug, &project_settings);
+    if !policy.enabled || !policy.allow_agent_worktree_edit || policy.caps_to_read_only() {
+        return Ok(0);
+    }
+
+    let busy = active_project_scopes(store, project_slug).await?;
+    let all_open_handouts = store.list_work_queue_handouts(None, None).await?;
+    let mut open_handout_item_ids: BTreeSet<String> = all_open_handouts
+        .iter()
+        .filter(|h| {
+            h.state == HandoutState::Open && h.project_slug.eq_ignore_ascii_case(project_slug)
+        })
+        .map(|h| h.item_id.clone())
+        .collect();
+
+    let project_items =
+        reclaim_unassigned_goal_items(store, project_slug, goals, &open_handout_item_ids, &busy)
+            .await?;
+
+    let (goal_shift_ids, project_handouts) = load_goal_handouts(store, project_slug, goals).await?;
+    let shift = synthetic_auto_drive_shift(project_slug, now);
+    let mut workers = available_workers(
+        store,
+        config,
+        &shift,
+        &goal_shift_ids,
+        &project_handouts,
+        &all_open_handouts,
+        now,
+    )
+    .await?;
+    if workers.is_empty() {
+        return Ok(0);
+    }
+
+    let mut waiting: Vec<String> = all_open_handouts
+        .iter()
+        .filter(|h| {
+            h.state == HandoutState::Open && h.project_slug.eq_ignore_ascii_case(project_slug)
+        })
+        .map(|h| item_scope(&h.item_id))
+        .filter(|scope| !busy.contains(scope))
+        .collect();
+    let items_by_id: BTreeMap<&str, &WorkItem> = project_items
+        .iter()
+        .map(|item| (item.id.as_str(), item))
+        .collect();
+
+    let mut pass_state = GoalHandoutPassState {
+        policy: &policy,
+        workers: &mut workers,
+        waiting: &mut waiting,
+        open_handout_item_ids: &mut open_handout_item_ids,
+        busy: &busy,
+        project_handouts: &project_handouts,
+        project_items: &project_items,
+        items_by_id: &items_by_id,
+    };
+
+    let mut handed = 0usize;
+    for goal in goals {
+        handed += hand_out_single_auto_drive_goal(store, goal, &mut pass_state).await?;
     }
     Ok(handed)
 }

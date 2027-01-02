@@ -15,6 +15,7 @@ export type SettingsModuleId =
   | 'mcp'
   | 'dispatch-config'
   | 'voice'
+  | 'update'
   | 'session'
   | 'changelog';
 
@@ -103,8 +104,16 @@ export const SETTINGS_MODULES: SettingsModuleMeta[] = [
     id: 'voice',
     category: 'developer',
     title: 'Voice Calls',
-    subtitle: 'LiveKit and voice worker setup, with a check that each works',
+    subtitle: 'Call models, agent actions, voices and setup',
     icon: 'broadcast',
+    iconTone: 'accent',
+  },
+  {
+    id: 'update',
+    category: 'developer',
+    title: 'Update Bridge',
+    subtitle: 'Update the hub and install the app on your devices',
+    icon: 'refresh',
     iconTone: 'accent',
   },
   {
@@ -205,6 +214,7 @@ export function SettingsRow({
   iconTone = 'accent',
   title,
   subtitle,
+  subtitleNumberOfLines = 2,
   value,
   badge,
   right,
@@ -218,6 +228,8 @@ export function SettingsRow({
   iconTone?: 'accent' | 'success' | 'warning' | 'danger' | 'neutral';
   title: string;
   subtitle?: string;
+  /** Pass `null` to allow unlimited wrapping for longer policy/description rows. */
+  subtitleNumberOfLines?: number | null;
   value?: string;
   badge?: { label: string; tone?: BadgeTone };
   right?: React.ReactNode;
@@ -287,7 +299,10 @@ export function SettingsRow({
             {badge ? <Badge label={badge.label} tone={badge.tone ?? 'accent'} /> : null}
           </View>
           {subtitle ? (
-            <Text numberOfLines={2} style={[typography.caption, { color: colors.textMuted }]}>
+            <Text
+              numberOfLines={subtitleNumberOfLines ?? undefined}
+              style={[typography.caption, { color: colors.textMuted }]}
+            >
               {subtitle}
             </Text>
           ) : null}

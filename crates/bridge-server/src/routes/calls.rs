@@ -9,16 +9,18 @@ use axum::http::{HeaderMap, StatusCode};
 use axum::routing::{delete, get, post};
 use bridge_core::{
     AgentCallUsage, BridgeError, Call, CallAgentState, CallLine, DISPATCHED_SESSION_HEADER,
-    ParticipantKind, Speech, UsdCost, request_by_person,
+    ModelSelection, ParticipantKind, Speech, UsdCost, request_by_person,
 };
 use bridge_mcp::McpCaller;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
+use tracing::warn;
 
 use crate::auth::{require_admin, require_write};
 use crate::error::{ApiError, ApiResult};
 use crate::routes::extract_caller;
 use crate::state::AppState;
+use crate::voice::briefing;
 use crate::voice::sessions::CallGrant;
 use crate::voice::setup::{self, CheckReport, SetupStatus};
 use crate::voice::token::VideoGrant;
@@ -343,6 +345,11 @@ struct SessionCredential {
     call_id: String,
     project_slug: String,
     token: String,
+    /// What the agent is told about the project as it joins.
+    briefing: String,
+    /// The model the owner picked for this agent's calls.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    model: Option<ModelSelection>,
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -385,6 +392,19 @@ async fn start_session(
             .set_call_agent_names(&call.id, &caller.agent_id, names)
             .await?;
     }
+    let settings = state.store.voice_settings().await?;
+    let model = settings
+        .models
+        .iter()
+        .find(|(agent, _)| agent.eq_ignore_ascii_case(&caller.agent_id))
+        .map(|(_, selection)| selection.clone());
+    // An agent with no briefing is still worth having in the call.
+    let briefing = briefing::briefing(&*state.store, &call.project_slug, &settings.instructions)
+        .await
+        .unwrap_or_else(|err| {
+            warn!(call = %call.id, error = %err, "could not write a call briefing");
+            String::new()
+        });
     let token = voice.sessions.mint(CallGrant {
         call_id: call.id.clone(),
         project_slug: call.project_slug.clone(),
@@ -395,6 +415,8 @@ async fn start_session(
         call_id: call.id,
         project_slug: call.project_slug,
         token,
+        briefing,
+        model,
     }))
 }
 

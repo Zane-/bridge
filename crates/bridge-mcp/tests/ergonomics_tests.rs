@@ -194,6 +194,7 @@ async fn item_list_compact_mode_returns_exact_concise_fields_and_preserves_defau
         "title",
         "assignee_id",
         "pr_number",
+        "pr_state",
         "checks_status",
         "has_conflicts",
         "milestone_id",
@@ -224,6 +225,7 @@ async fn item_list_compact_mode_returns_exact_concise_fields_and_preserves_defau
     assert_eq!(compact_child["priority"], "P0");
     assert_eq!(compact_child["title"], "Implement PR");
     assert_eq!(compact_child["pr_number"], 42);
+    assert_eq!(compact_child["pr_state"], "open");
     assert_eq!(compact_child["checks_status"], "passing");
     assert_eq!(compact_child["has_conflicts"], true);
     assert_eq!(compact_child["milestone_id"], "ms-1");

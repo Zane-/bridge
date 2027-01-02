@@ -1,0 +1,142 @@
+schema: bridge-flow/v1
+id: nightly-release-digest
+version: "1.0.0"
+name: Nightly Release & Triage Digest
+description: Synthesizes weekday merged PRs and open blockers into a concise changelog, tracking item, and project checkpoint.
+enabled: true
+source: builtin
+builtin_id: nightly-release-digest
+category: core
+tags:
+  - workflow
+  - flagship
+  - release
+  - digest
+  - changelog
+  - schedule
+concurrency:
+  key: "digest:{{flow.project_slug}}"
+  policy: skip_if_running
+  max_active: 1
+limits:
+  max_steps_executed: 50
+  max_duration_secs: 600
+  max_subflow_depth: 3
+  cooldown_secs: 300
+  max_runs_per_day: 3
+  max_daily_cost_usd: 1.0
+  on_budget_exceeded: skip
+trigger:
+  use: schedule.cron
+  with:
+    cron: "0 22 * * 1-5"
+    timezone: "America/Los_Angeles"
+    skip_if_running: true
+    respect_dispatch_pause: true
+steps:
+  - id: gather
+    name: Query Merged PRs & Open Blockers
+    use: logic.parallel
+    with:
+      join: all
+    branches:
+      merged_prs:
+        - id: list_merged
+          name: List Merged PRs
+          use: bridge.item_list
+          with:
+            kind: pr
+            status: merged
+            limit: 50
+      open_blockers:
+        - id: list_blocked
+          name: List Blocked Items
+          use: bridge.item_list
+          with:
+            status: blocked
+            limit: 50
+      in_review:
+        - id: list_reviews
+          name: List Open PRs In Review
+          use: bridge.item_list
+          with:
+            kind: pr
+            status: in_review
+            limit: 50
+  - id: metrics
+    name: Compute Daily Rollup Metrics
+    use: logic.transform
+    with:
+      input:
+        merged: "{{steps.list_merged.output.items}}"
+        blocked: "{{steps.list_blocked.output.items}}"
+        in_review: "{{steps.list_reviews.output.items}}"
+      expression: |
+        {
+          merged_count: (.merged | length),
+          blocked_count: (.blocked | length),
+          in_review_count: (.in_review | length),
+          p0_p1_blockers: [.blocked[] | select(.priority == "P0" or .priority == "P1")],
+          merged_titles: [.merged[] | { pr: .pr_number, title: .title, author: .author_id }]
+        }
+  - id: guard_empty
+    name: Stay Quiet When Nothing Shipped or Blocked
+    use: logic.if_else
+    with:
+      condition: "{{steps.metrics.output.result.merged_count == 0 && steps.metrics.output.result.blocked_count == 0}}"
+    branches:
+      then:
+        - id: quiet_exit
+          name: Quiet No-Op Exit
+          use: logic.stop
+          with:
+            outcome: succeeded
+            reason: "No merged PRs and zero blocked items on {{trigger.date}} — staying quiet."
+  - id: digest
+    name: Synthesize Changelog & Release Risks
+    use: agent.summarize
+    with:
+      items: "{{steps.metrics.output.result}}"
+      audience: release_notes
+      focus_instructions: |
+        Group merged PRs into Features, Fixes, and Internal/Infra. Highlight any P0/P1 blockers
+        or PRs awaiting cross-model review as concrete release risks.
+      max_words: 320
+  - id: release_item
+    name: Create Release Digest Work Item
+    use: bridge.item_upsert
+    with:
+      kind: task
+      title: "Release & Triage Digest — {{trigger.date}}"
+      status: ready
+      priority: P2
+      description: "{{steps.digest.output.markdown_body}}"
+  - id: post_digest
+    name: Post Quiet Digest to General
+    use: bridge.thread_post
+    with:
+      channel: general
+      body: |
+        ## {{steps.digest.output.headline}} ({{trigger.date}})
+
+        {{steps.digest.output.markdown_body}}
+
+        _Tracked in item `{{steps.release_item.output.item.id}}`._
+      wake: false
+      external_ref: "flow:nightly-digest:{{flow.project_slug}}:{{trigger.date}}"
+  - id: save_checkpoint
+    name: Update Living Release Checkpoint Memory
+    use: bridge.memory_record
+    with:
+      workstream: "release-digest-{{flow.project_slug}}"
+      title: "Release & Triage Snapshot ({{trigger.date}})"
+      body: "{{steps.digest.output.markdown_body}}"
+      kind: checkpoint
+      recall_mode: ambient
+      concepts:
+        - release
+        - digest
+        - triage
+        - changelog
+      item_id: "{{steps.release_item.output.item.id}}"
+      merge: true

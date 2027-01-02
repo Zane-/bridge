@@ -1,7 +1,7 @@
 //! Code review persistence and cross-model review queue queries.
 
 use bridge_core::{
-    BridgeError, BridgeResult, ItemStatus, ReviewFinding, ReviewQueueFilter, ReviewRecord,
+    BridgeError, BridgeResult, ItemStatus, PrState, ReviewFinding, ReviewQueueFilter, ReviewRecord,
     ReviewVerdict, SubmitReview, WorkItem, known_model_family, now_rfc3339,
 };
 use rusqlite::types::Value;
@@ -106,8 +106,11 @@ pub(crate) fn submit_review(
     )
     .map_err(|err| map_sqlite_err("insert review", &err))?;
 
-    // A review that arrives late is still recorded, but must not reopen finished work.
-    if !matches!(item.status, ItemStatus::Merged | ItemStatus::Closed) {
+    // A review that arrives late is still recorded, but must not reopen finished work or an
+    // already-merged/closed PR kept open for remaining acceptance criteria.
+    if !matches!(item.status, ItemStatus::Merged | ItemStatus::Closed)
+        && !item.pr_state.is_some_and(PrState::is_terminal)
+    {
         match input.verdict {
             ReviewVerdict::Approved => item.status = ItemStatus::Approved,
             ReviewVerdict::ChangesRequested => item.status = ItemStatus::ChangesRequested,
@@ -215,7 +218,8 @@ pub(crate) fn review_queue(
     let mut sql = format!(
         "SELECT {ITEM_COLUMNS}
          FROM work_items w
-         WHERE (
+         WHERE COALESCE(w.pr_state, 'open') NOT IN ('merged', 'closed')
+           AND (
                w.status IN ('in_review', 'changes_requested')
                OR (w.kind = 'pr' AND w.status = 'in_progress')
                OR (

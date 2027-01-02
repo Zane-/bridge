@@ -16,7 +16,9 @@
         "aps-environment": "development"
       },
       "infoPlist": {
-        "UIBackgroundModes": ["remote-notification"]
+        "UIBackgroundModes": ["remote-notification", "audio"],
+        "NSMicrophoneUsageDescription": "Bridge uses your microphone for voice calls and live chat dictation.",
+        "NSSpeechRecognitionUsageDescription": "Bridge uses speech recognition to transcribe your live chat dictation into messages."
       }
     },
     "android": {
@@ -40,6 +42,14 @@
       "expo-router",
       "expo-secure-store",
       "expo-notifications",
+      "@livekit/react-native-expo-plugin",
+      [
+        "@config-plugins/react-native-webrtc",
+        {
+          "microphonePermission": "Bridge uses your microphone for voice calls and live chat dictation.",
+          "cameraPermission": "Bridge does not record video. The call library it uses requires this message."
+        }
+      ],
       [
         "expo-image-picker",
         {

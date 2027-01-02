@@ -10,10 +10,11 @@ import React, {
   useSyncExternalStore,
 } from 'react';
 import {
-  Modal,
+  BackHandler,
   Platform,
   Pressable,
   ScrollView,
+  StyleSheet,
   Text,
   useWindowDimensions,
   View,
@@ -85,6 +86,14 @@ import {
   collectMissingApprovalIds,
   resolveInlineApproval,
 } from '@/lib/inline-approvals';
+import {
+  canActOnPrItem,
+  isPrClosed,
+  isPrMerged,
+  isTerminalPr,
+  prHeaderBadgeSpec,
+  reconcileTerminalReviewSummary,
+} from '@/lib/pr-lifecycle';
 import {
   buildMemoryDraftFromMessage,
   canWriteMemories,
@@ -242,6 +251,7 @@ function ItemDetailContent({ itemId }: { itemId: string }) {
     sendMessageTo,
     copyText,
     showToast,
+    refreshAll,
   } = useBridgeStore();
 
   const [fetchedItem, setFetchedItem] = useState<WorkItem | null>(null);
@@ -252,11 +262,18 @@ function ItemDetailContent({ itemId }: { itemId: string }) {
   const [loadFailure, setLoadFailure] = useState<ItemLoadFailure | null>(null);
   const [threadLoadError, setThreadLoadError] = useState<string | null>(null);
   const loadSeqRef = useRef(0);
+  const activeProjectSlugRef = useRef(activeProjectSlug);
+  activeProjectSlugRef.current = activeProjectSlug;
+  const reconcileTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const mountedRef = useRef(true);
   useEffect(() => {
     mountedRef.current = true;
     return () => {
       mountedRef.current = false;
+      if (reconcileTimerRef.current) {
+        clearTimeout(reconcileTimerRef.current);
+        reconcileTimerRef.current = null;
+      }
     };
   }, []);
   const noteDraftKey = itemNoteDraftKey(caller?.agent_id, itemId);
@@ -272,7 +289,8 @@ function ItemDetailContent({ itemId }: { itemId: string }) {
   const [resettingRouteId, setResettingRouteId] = useState<string | null>(null);
   const [copyingHandoff, setCopyingHandoff] = useState(false);
   const [menuOpen, setMenuOpen] = useState(false);
-  const [menuTop, setMenuTop] = useState<number>(106);
+  const [menuTop, setMenuTop] = useState<number>(70);
+  const [containerHeight, setContainerHeight] = useState<number | null>(null);
   const [confirmDelete, setConfirmDelete] = useState(false);
   const [prConfirm, setPrConfirm] = useState<PrConfirmState>(null);
   const [prMergeMethod, setPrMergeMethod] = useState<PrMergeMethod>('merge');
@@ -280,6 +298,7 @@ function ItemDetailContent({ itemId }: { itemId: string }) {
   const [prActionError, setPrActionError] = useState<string | null>(null);
   const [togglingArchive, setTogglingArchive] = useState(false);
   const [deletingItem, setDeletingItem] = useState(false);
+  const screenRootRef = useRef<React.ComponentRef<typeof View>>(null);
   const moreButtonRef = useRef<React.ComponentRef<typeof View>>(null);
   const [activeTab, setActiveTab] = useState<ItemDetailTab>('overview');
   const [visitedFiles, setVisitedFiles] = useState(false);
@@ -339,37 +358,83 @@ function ItemDetailContent({ itemId }: { itemId: string }) {
     void writePref(DIFF_VIEW_PREFS_STORAGE_KEY, JSON.stringify(diffDefaults));
   }, [diffDefaults]);
 
+  useEffect(() => {
+    if (!menuOpen && !diffSettingsOpen) return undefined;
+    if (Platform.OS === 'web') {
+      const onKeyDown = (event: KeyboardEvent) => {
+        if (event.key !== 'Escape') return;
+        if (menuOpen && !prActionBusy) setMenuOpen(false);
+        if (diffSettingsOpen) setDiffSettingsOpen(false);
+      };
+      window.addEventListener('keydown', onKeyDown);
+      return () => window.removeEventListener('keydown', onKeyDown);
+    }
+    const sub = BackHandler.addEventListener('hardwareBackPress', () => {
+      if (menuOpen) {
+        if (!prActionBusy) setMenuOpen(false);
+        return true;
+      }
+      if (diffSettingsOpen) {
+        setDiffSettingsOpen(false);
+        return true;
+      }
+      return false;
+    });
+    return () => sub.remove();
+  }, [diffSettingsOpen, menuOpen, prActionBusy]);
+
+  const measurePopoverTop = useCallback(
+    (
+      buttonRef: React.RefObject<React.ComponentRef<typeof View> | null>,
+      onMeasured: (top: number) => void,
+    ) => {
+      const fallbackTop = Platform.OS === 'ios' ? spacing.sm + 8 + 54 : insets.top + 54;
+      const btn = buttonRef.current;
+      if (!btn || typeof btn.measureInWindow !== 'function') {
+        onMeasured(fallbackTop);
+        return;
+      }
+      btn.measureInWindow((_bx, by, _bw, bh) => {
+        if (!Number.isFinite(by) || bh <= 0) {
+          onMeasured(fallbackTop);
+          return;
+        }
+        const root = screenRootRef.current;
+        if (root && typeof root.measureInWindow === 'function') {
+          root.measureInWindow((_rx, ry, _rw, rh) => {
+            if (Number.isFinite(rh) && rh > 0) {
+              setContainerHeight(rh);
+            }
+            const relativeTop = Number.isFinite(ry) ? by - ry + bh + 6 : by + bh + 6;
+            onMeasured(Math.max(spacing.sm, relativeTop));
+          });
+        } else {
+          onMeasured(by + bh + 6);
+        }
+      });
+    },
+    [insets.top],
+  );
+
   const handleOpenDiffSettings = useCallback(() => {
     if (Platform.OS !== 'web') {
       void Haptics.selectionAsync().catch(() => {});
     }
-    const fallbackTop = (Platform.OS === 'ios' ? insets.top + 56 : insets.top + 52);
-    if (gearButtonRef.current && typeof gearButtonRef.current.measureInWindow === 'function') {
-      gearButtonRef.current.measureInWindow((_x, y, _w, h) => {
-        setDiffSettingsTop(Number.isFinite(y) && h > 0 ? y + h + 6 : fallbackTop);
-        setDiffSettingsOpen(true);
-      });
-    } else {
-      setDiffSettingsTop(fallbackTop);
+    measurePopoverTop(gearButtonRef, (top) => {
+      setDiffSettingsTop(top);
       setDiffSettingsOpen(true);
-    }
-  }, [insets.top]);
+    });
+  }, [measurePopoverTop]);
 
   const handleOpenMenu = useCallback(() => {
     if (Platform.OS !== 'web') {
       void Haptics.selectionAsync().catch(() => {});
     }
-    const fallbackTop = Platform.OS === 'ios' ? insets.top + 56 : insets.top + 52;
-    if (moreButtonRef.current && typeof moreButtonRef.current.measureInWindow === 'function') {
-      moreButtonRef.current.measureInWindow((_x, y, _w, h) => {
-        setMenuTop(Number.isFinite(y) && h > 0 ? y + h + 6 : fallbackTop);
-        setMenuOpen(true);
-      });
-    } else {
-      setMenuTop(fallbackTop);
+    measurePopoverTop(moreButtonRef, (top) => {
+      setMenuTop(top);
       setMenuOpen(true);
-    }
-  }, [insets.top]);
+    });
+  }, [measurePopoverTop]);
 
   const diffViewOverrideCount = useMemo(
     () => countActiveDiffViewOverrides(diffViewPrefs, diffDefaults),
@@ -401,6 +466,10 @@ function ItemDetailContent({ itemId }: { itemId: string }) {
   draftCountRef.current = draftFindings.length;
 
   const loadItem = useCallback(async () => {
+    if (reconcileTimerRef.current) {
+      clearTimeout(reconcileTimerRef.current);
+      reconcileTimerRef.current = null;
+    }
     loadSeqRef.current += 1;
     const seq = loadSeqRef.current;
     setLoading(true);
@@ -416,8 +485,36 @@ function ItemDetailContent({ itemId }: { itemId: string }) {
     } else if (!itemRes.value) {
       setLoadFailure({ kind: 'error', message: INCOMPLETE_RESPONSE });
     } else {
-      setFetchedItem(itemRes.value);
+      const loaded = itemRes.value;
+      setFetchedItem(loaded);
       setLoadFailure(null);
+      // On native (no Web SSE), the hub's GET /api/items/{id} may kick off a non-blocking
+      // single-PR GitHub sync; re-read once shortly after so externally merged/closed PRs
+      // reconcile on-screen without waiting for the next poll cycle.
+      if (Platform.OS !== 'web' && loaded.pr_number != null && !isTerminalPr(loaded)) {
+        reconcileTimerRef.current = setTimeout(() => {
+          reconcileTimerRef.current = null;
+          void api
+            .getItem(itemId)
+            .then((fresh) => {
+              if (!mountedRef.current || seq !== loadSeqRef.current || !fresh) return;
+              if (
+                fresh.pr_state !== loaded.pr_state ||
+                fresh.status !== loaded.status ||
+                fresh.head_sha !== loaded.head_sha ||
+                fresh.is_draft !== loaded.is_draft ||
+                fresh.checks_status !== loaded.checks_status
+              ) {
+                setFetchedItem(fresh);
+                const currentProject = activeProjectSlugRef.current;
+                if (!currentProject || fresh.project_slug === currentProject) {
+                  void refreshAll();
+                }
+              }
+            })
+            .catch(() => {});
+        }, 2000);
+      }
     }
     let threadError: string | null = null;
     if (reviewsRes.status === 'rejected') threadError = describeLoadError(reviewsRes.reason);
@@ -428,7 +525,7 @@ function ItemDetailContent({ itemId }: { itemId: string }) {
     else threadError ??= INCOMPLETE_RESPONSE;
     setThreadLoadError(threadError);
     setLoading(false);
-  }, [api, itemId]);
+  }, [api, itemId, refreshAll]);
 
   useEffect(() => {
     setActiveTab('overview');
@@ -587,7 +684,15 @@ function ItemDetailContent({ itemId }: { itemId: string }) {
     }
   }, [itemApprovalIndex, itemMessages, loadApprovalById]);
 
-  const summary = item ? reviewSummaries[item.id] : undefined;
+  const prMerged = isPrMerged(item);
+  const prClosed = isPrClosed(item);
+  const prTerminal = isTerminalPr(item);
+  const prHeaderBadge = prHeaderBadgeSpec(item);
+  const rawSummary = item ? reviewSummaries[item.id] : undefined;
+  const summary = useMemo(
+    () => reconcileTerminalReviewSummary(item, rawSummary),
+    [item, rawSummary],
+  );
   // A hub from before findings were tracked leaves the count out and can't save a change.
   const tracksFindings = !summary || summary.open_findings !== undefined;
   const openFindings = useMemo(
@@ -615,12 +720,7 @@ function ItemDetailContent({ itemId }: { itemId: string }) {
 
   const isReadOnly = Boolean(item?.external_readonly) || caller?.role === 'read_only';
   // PR actions use the hub's GitHub login: the owner, or a member who is Admin on the project.
-  const canActOnPr = Boolean(
-    item?.pr_number &&
-      item.status !== 'merged' &&
-      item.status !== 'closed' &&
-      (caller?.role === 'admin' || caller?.approves_in?.includes(item.project_slug)),
-  );
+  const canActOnPr = canActOnPrItem(item, caller);
   // Reload either way: a refusal usually means GitHub moved on and the hub has just caught up.
   const handlePrAction = async (action: PrAction, mergeMethod?: PrMergeMethod, headSha?: string) => {
     if (!item) return;
@@ -1035,7 +1135,7 @@ function ItemDetailContent({ itemId }: { itemId: string }) {
   const checksDotColor = useMemo(() => {
     if (
       verificationSummary?.status === 'failed' ||
-      (isPrItem && (summary?.gate_blockers?.length ?? 0) > 0 && !summary?.merge_gate_passed) ||
+      (isPrItem && !prTerminal && (summary?.gate_blockers?.length ?? 0) > 0 && !summary?.merge_gate_passed) ||
       isManuallyBlocked
     ) {
       return colors.danger;
@@ -1047,7 +1147,7 @@ function ItemDetailContent({ itemId }: { itemId: string }) {
       return colors.warning;
     }
     if (
-      (isPrItem && summary?.merge_gate_passed) ||
+      (isPrItem && !prTerminal && summary?.merge_gate_passed) ||
       verificationSummary?.status === 'verified' ||
       (acList.length > 0 && acDoneCount === acList.length)
     ) {
@@ -1062,6 +1162,7 @@ function ItemDetailContent({ itemId }: { itemId: string }) {
     colors,
     isManuallyBlocked,
     isPrItem,
+    prTerminal,
     summary,
     verificationSummary,
   ]);
@@ -1327,7 +1428,11 @@ function ItemDetailContent({ itemId }: { itemId: string }) {
 
   return (
     <ComposerBubbleMenuProvider>
-      <View style={{ flex: 1, backgroundColor: colors.canvas }}>
+      <View
+        ref={screenRootRef}
+        collapsable={false}
+        style={{ flex: 1, backgroundColor: colors.canvas }}
+      >
         {/* Modal Header */}
       <View
         style={{
@@ -1552,8 +1657,13 @@ function ItemDetailContent({ itemId }: { itemId: string }) {
                 <Badge label={item.priority} tone={item.priority === 'P0' ? 'danger' : 'neutral'} mono />
                 <Badge label={formatStatusLabel(item.status)} tone="accent" />
                 {item.archived_at ? <Badge label="Archived" tone="warning" icon="archive" /> : null}
-                {item.pr_number ? (
-                  <Badge label={`#${item.pr_number}`} tone="accent" icon="code-branch" mono />
+                {prHeaderBadge ? (
+                  <Badge
+                    label={prHeaderBadge.label}
+                    tone={prHeaderBadge.tone}
+                    icon="code-branch"
+                    mono
+                  />
                 ) : null}
                 {hasOpenConflicts(item) ? <Badge label="Conflicts" tone="danger" icon="alert" /> : null}
                 {itemMilestone ? (
@@ -2083,12 +2193,13 @@ function ItemDetailContent({ itemId }: { itemId: string }) {
                       borderRadius: radius.md,
                       borderCurve: 'continuous',
                       borderWidth: 1,
-                      borderColor: summary.merge_gate_passed
-                        ? colors.successBorder
-                        : summary.review_bucket === 'needs_author' ||
-                            summary.review_bucket === 'needs_owner'
-                          ? colors.dangerBorder
-                          : colors.border,
+                      borderColor:
+                        summary.merge_gate_passed || prMerged
+                          ? colors.successBorder
+                          : summary.review_bucket === 'needs_author' ||
+                              summary.review_bucket === 'needs_owner'
+                            ? colors.dangerBorder
+                            : colors.border,
                       padding: spacing.md,
                       gap: spacing.sm,
                     }}
@@ -2106,7 +2217,12 @@ function ItemDetailContent({ itemId }: { itemId: string }) {
                         style={[
                           typography.headline,
                           {
-                            color: summary.merge_gate_passed ? colors.success : colors.accent,
+                            color:
+                              summary.merge_gate_passed || prMerged
+                                ? colors.success
+                                : prClosed
+                                  ? colors.textMuted
+                                  : colors.accent,
                           },
                         ]}
                       >
@@ -2114,7 +2230,11 @@ function ItemDetailContent({ itemId }: { itemId: string }) {
                       </Text>
                       <View style={{ flexDirection: 'row', alignItems: 'center', gap: 6, flexWrap: 'wrap' }}>
                         {summary.is_draft ? <Badge label="DRAFT" tone="muted" /> : null}
-                        {summary.next_actor ? (
+                        {prMerged ? (
+                          <Badge label="PR merged" tone="success" />
+                        ) : prClosed ? (
+                          <Badge label="PR closed" tone="muted" />
+                        ) : summary.next_actor ? (
                           <Badge
                             label={summary.merge_gate_passed ? 'Gate passed' : `Next: ${summary.next_actor}`}
                             tone={summary.merge_gate_passed ? 'success' : 'warning'}
@@ -2843,7 +2963,7 @@ function ItemDetailContent({ itemId }: { itemId: string }) {
             {/* ======================== CHECKS TAB ======================== */}
             {activeTab === 'checks' ? (
               <View style={{ gap: spacing.lg }}>
-                {item.pr_number != null && item.checks_status === 'failed' ? (
+                {item.pr_number != null && !prTerminal && item.checks_status === 'failed' ? (
                   <FailedChecksCard key={item.id} itemId={item.id} headSha={item.head_sha} />
                 ) : null}
 
@@ -2855,12 +2975,13 @@ function ItemDetailContent({ itemId }: { itemId: string }) {
                       borderRadius: radius.md,
                       borderCurve: 'continuous',
                       borderWidth: 1,
-                      borderColor: summary.merge_gate_passed
-                        ? colors.successBorder
-                        : summary.review_bucket === 'needs_author' ||
-                            summary.review_bucket === 'needs_owner'
-                          ? colors.dangerBorder
-                          : colors.border,
+                      borderColor:
+                        summary.merge_gate_passed || prMerged
+                          ? colors.successBorder
+                          : summary.review_bucket === 'needs_author' ||
+                              summary.review_bucket === 'needs_owner'
+                            ? colors.dangerBorder
+                            : colors.border,
                       padding: spacing.md,
                       gap: spacing.sm,
                     }}
@@ -2878,7 +2999,12 @@ function ItemDetailContent({ itemId }: { itemId: string }) {
                         style={[
                           typography.headline,
                           {
-                            color: summary.merge_gate_passed ? colors.success : colors.accent,
+                            color:
+                              summary.merge_gate_passed || prMerged
+                                ? colors.success
+                                : prClosed
+                                  ? colors.textMuted
+                                  : colors.accent,
                           },
                         ]}
                       >
@@ -2889,7 +3015,11 @@ function ItemDetailContent({ itemId }: { itemId: string }) {
                         {openFindings > 0 ? (
                           <Badge label={openFindingsLabel(openFindings)} tone="warning" />
                         ) : null}
-                        {summary.next_actor ? (
+                        {prMerged ? (
+                          <Badge label="PR merged" tone="success" />
+                        ) : prClosed ? (
+                          <Badge label="PR closed" tone="muted" />
+                        ) : summary.next_actor ? (
                           <Badge
                             label={summary.merge_gate_passed ? 'Gate passed' : `Next: ${summary.next_actor}`}
                             tone={summary.merge_gate_passed ? 'success' : 'warning'}
@@ -3407,6 +3537,7 @@ function ItemDetailContent({ itemId }: { itemId: string }) {
           />
           <DiffViewSettingsModal
             visible={diffSettingsOpen}
+            inline
             topOffset={diffSettingsTop}
             prefs={diffViewPrefs}
             defaults={diffDefaults}
@@ -3423,15 +3554,16 @@ function ItemDetailContent({ itemId }: { itemId: string }) {
             onClose={() => setDiffSettingsOpen(false)}
           />
 
-          {/* 3-Dot Overflow Actions Popover Menu */}
+          {/* 3-Dot Overflow Actions Popover Menu (rendered inside screenRootRef so iOS modal sheets share the same coordinate space) */}
           {menuOpen ? (
-            <Modal
-              visible
-              transparent
-              animationType="fade"
-              onRequestClose={() => {
-                if (!prActionBusy) setMenuOpen(false);
-              }}
+            <View
+              style={[
+                StyleSheet.absoluteFill,
+                {
+                  zIndex: 1000,
+                  elevation: 1000,
+                },
+              ]}
             >
               <Pressable
                 style={{
@@ -3449,7 +3581,10 @@ function ItemDetailContent({ itemId }: { itemId: string }) {
                     top: menuTop,
                     right: spacing.lg,
                     width: Math.min(288, Math.max(240, windowWidth - spacing.lg * 2)),
-                    maxHeight: Math.max(240, windowHeight - menuTop - insets.bottom - spacing.lg),
+                    maxHeight: Math.max(
+                      240,
+                      (containerHeight ?? windowHeight) - menuTop - insets.bottom - spacing.lg,
+                    ),
                     backgroundColor: colors.surface,
                     borderRadius: radius.md,
                     borderCurve: 'continuous',
@@ -3867,7 +4002,7 @@ function ItemDetailContent({ itemId }: { itemId: string }) {
                   </ScrollView>
                 </Pressable>
               </Pressable>
-            </Modal>
+            </View>
           ) : null}
         </>
       )}

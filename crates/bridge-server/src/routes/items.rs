@@ -163,6 +163,7 @@ pub async fn get_item(
         .get_item(id.trim())
         .await?
         .ok_or_else(|| ApiError::not_found(format!("work item '{id}'")))?;
+    state.maybe_reconcile_pr_in_background(&item);
     Ok(Json(item))
 }
 

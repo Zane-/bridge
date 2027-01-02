@@ -1,0 +1,45 @@
+schema: bridge-flow/v1
+id: wake-author-verify-fail
+version: "1.0.0"
+name: Wake Author on Verification Failure
+description: Post a system wakeup mentioning the PR author whenever a hub verification suite fails or times out.
+enabled: true
+source: builtin
+builtin_id: wake-author-verify-fail
+category: bridge
+tags:
+  - autopilot
+  - workflow
+  - verification
+  - wakeup
+concurrency:
+  key: "wake-verify-fail:{{trigger.head_sha}}"
+  policy: skip_if_running
+  max_active: 2
+limits:
+  max_steps_executed: 10
+  max_duration_secs: 120
+  max_subflow_depth: 3
+  cooldown_secs: 180
+  max_runs_per_day: 30
+  on_budget_exceeded: skip
+trigger:
+  use: bridge.run_finished
+  with:
+    run_kind: verification
+    outcomes:
+      - failed
+      - timed_out
+    cooldown_secs: 180
+steps:
+  - id: post_wakeup
+    name: Wake PR Author in Item Thread
+    use: bridge.thread_post
+    with:
+      project_slug: "{{flow.project_slug}}"
+      channel: "item:{{trigger.item_id}}"
+      mentions:
+        - author
+      body: "Hub suite {{trigger.verification_run.suite}} failed on PR #{{trigger.pr_number}} @ {{trigger.head_sha}}. Check the sanitized log tail and address the failure."
+      wake: true
+      external_ref: "autopilot-work:wake-author-verify-fail:{{trigger.item_id}}:{{trigger.head_sha}}"

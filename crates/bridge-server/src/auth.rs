@@ -361,6 +361,11 @@ async fn run_call_session(state: &AppState, token: &str, mut req: Request, next:
         Ok(call) => call,
         Err(err) => return ApiError(err).into_response(),
     };
+    // Read on every request, so turning actions off takes effect at once.
+    let may_act = grant.wrap_up_until.is_none()
+        && call
+            .as_ref()
+            .is_some_and(|call| call.agent_may_act(&grant.agent_id));
     let works = match grant.wrap_up_until {
         Some(until) => std::time::Instant::now() < until,
         None => call.is_some_and(|call| {
@@ -380,6 +385,7 @@ async fn run_call_session(state: &AppState, token: &str, mut req: Request, next:
         CallScope {
             call_id: grant.call_id,
             project_slug: grant.project_slug,
+            may_act,
         },
     ));
     next.run(req).await

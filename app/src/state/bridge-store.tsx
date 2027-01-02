@@ -16,6 +16,9 @@ import {
   BUNDLED_RELEASES,
 } from '@/data/releases';
 import { ApiError, type BridgeApiClient, createBridgeApi } from '@/lib/api';
+import { createFlowsApi, type FlowsApiClient } from '@/lib/flows-api';
+import { countNeedsYouFlows } from '@/lib/flows-helpers';
+import type { FlowRunSummary } from '@/types/flows';
 import type { BridgeLinkTarget } from '@/lib/bridge-links';
 import { isHiddenSendToMessage } from '@/lib/format';
 import {
@@ -129,6 +132,7 @@ export interface ToastItem {
 
 interface BridgeStoreValue {
   api: BridgeApiClient;
+  flowsApi: FlowsApiClient;
   authPhase: AuthPhase;
   authError: string | null;
   serverUrl: string;
@@ -169,6 +173,13 @@ interface BridgeStoreValue {
   subagents: SubagentTask[];
   memoryRevision: number;
   bumpMemoryRevision: () => void;
+  goalsRevision: number;
+  bumpGoalsRevision: () => void;
+  flowsRevision: number;
+  bumpFlowsRevision: () => void;
+  flowRuns: FlowRunSummary[];
+  flowsNeedsYouCount: number;
+  refreshFlowRuns: (projectOverride?: string) => Promise<void>;
   latestSeq: number;
   bridges: BridgesStatusResponse;
   connectionState: ConnectionState;
@@ -207,11 +218,13 @@ interface BridgeStoreValue {
   }) => Promise<AttachmentMeta>;
   updateMyProfile: (payload: UpdateMyProfileInput) => Promise<UserProfile>;
   createThread: (payload: {
+    projectSlug?: string;
     title: string;
     body: string;
     category: string;
     tags: string[];
     pinned?: boolean;
+    silentToast?: boolean;
   }) => Promise<ForumThread>;
   createChannel: (name: string) => Promise<ProjectChannel>;
   refreshNotificationSettings: () => Promise<void>;
@@ -932,6 +945,15 @@ export function BridgeStoreProvider({ children }: { children: React.ReactNode })
   const bumpMemoryRevision = useCallback(() => {
     setMemoryRevision((prev) => prev + 1);
   }, []);
+  const [goalsRevision, setGoalsRevision] = useState<number>(0);
+  const bumpGoalsRevision = useCallback(() => {
+    setGoalsRevision((prev) => prev + 1);
+  }, []);
+  const [flowsRevision, setFlowsRevision] = useState<number>(0);
+  const bumpFlowsRevision = useCallback(() => {
+    setFlowsRevision((prev) => prev + 1);
+  }, []);
+  const [flowRuns, setFlowRuns] = useState<FlowRunSummary[]>([]);
   const [latestSeq, setLatestSeq] = useState<number>(0);
   const [bridges, setBridges] = useState<BridgesStatusResponse>(EMPTY_BRIDGES);
 
@@ -1031,6 +1053,40 @@ export function BridgeStoreProvider({ children }: { children: React.ReactNode })
         onUnauthorized: handleUnauthorized,
       }),
     [handleUnauthorized],
+  );
+
+  const flowsApi = useMemo(
+    () =>
+      createFlowsApi({
+        getServerUrl: () => serverUrlRef.current,
+        getToken: () => tokenRef.current,
+        onUnauthorized: handleUnauthorized,
+      }),
+    [handleUnauthorized],
+  );
+
+  const refreshFlowRuns = useCallback(
+    async (projectOverride?: string): Promise<void> => {
+      const slug = (projectOverride ?? activeProjectRef.current)?.trim();
+      if (!slug) return;
+      try {
+        const fetched = await flowsApi.listFlowRuns({ project: slug, limit: 30 });
+        setFlowRuns((prev) => reconcileByJson(prev, fetched));
+      } catch {
+        // Older hub without /api/flows degrades cleanly.
+      }
+    },
+    [flowsApi],
+  );
+
+  useEffect(() => {
+    if (authPhase !== 'authenticated' || !activeProjectSlug) return;
+    void refreshFlowRuns(activeProjectSlug);
+  }, [authPhase, activeProjectSlug, flowsRevision, refreshFlowRuns]);
+
+  const flowsNeedsYouCount = useMemo(
+    () => countNeedsYouFlows(flowRuns, activeProjectSlug || null),
+    [flowRuns, activeProjectSlug],
   );
 
   const applyBootstrap = useCallback(
@@ -1696,6 +1752,24 @@ export function BridgeStoreProvider({ children }: { children: React.ReactNode })
           setMemoryRevision((prev) => prev + 1);
           break;
         }
+        case 'goal_updated':
+        case 'goal_deleted':
+        case 'goal_evidence_recorded': {
+          setGoalsRevision((prev) => prev + 1);
+          break;
+        }
+        case 'flow_updated':
+        case 'flow_deleted':
+        case 'flow_block_updated':
+        case 'flow_draft_updated':
+        case 'flow_run_updated':
+        case 'flow_step_event':
+        case 'flow_step_event_recorded':
+        case 'flow_step_trace_appended':
+        case 'flow_step_updated': {
+          setFlowsRevision((prev) => prev + 1);
+          break;
+        }
         case 'user_profile_updated': {
           const profile = event.data;
           if (!profile?.handle) return;
@@ -2320,20 +2394,25 @@ export function BridgeStoreProvider({ children }: { children: React.ReactNode })
 
   const createThread = useCallback(
     async (payload: {
+      projectSlug?: string;
       title: string;
       body: string;
       category: string;
       tags: string[];
       pinned?: boolean;
+      silentToast?: boolean;
     }) => {
-      const slug = activeProjectRef.current || projects[0]?.slug;
+      const { projectSlug, silentToast, ...rest } = payload;
+      const slug = projectSlug?.trim() || activeProjectRef.current || projects[0]?.slug;
       if (!slug) throw new Error('No active project selected');
       const created = await api.createThread({
         project_slug: slug,
-        ...payload,
+        ...rest,
       });
       applyHubEvent({ type: 'thread_updated', data: created });
-      showToast('Thread created', 'success');
+      if (!silentToast) {
+        showToast('Thread created', 'success');
+      }
       return created;
     },
     [api, applyHubEvent, projects, showToast],
@@ -3604,6 +3683,7 @@ export function BridgeStoreProvider({ children }: { children: React.ReactNode })
   const value = useMemo<BridgeStoreValue>(
     () => ({
       api,
+      flowsApi,
       authPhase,
       authError,
       serverUrl,
@@ -3644,6 +3724,13 @@ export function BridgeStoreProvider({ children }: { children: React.ReactNode })
       subagents,
       memoryRevision,
       bumpMemoryRevision,
+      goalsRevision,
+      bumpGoalsRevision,
+      flowsRevision,
+      bumpFlowsRevision,
+      flowRuns,
+      flowsNeedsYouCount,
+      refreshFlowRuns,
       latestSeq,
       bridges,
       connectionState,
@@ -3755,6 +3842,7 @@ export function BridgeStoreProvider({ children }: { children: React.ReactNode })
     }),
     [
       api,
+      flowsApi,
       authPhase,
       authError,
       serverUrl,
@@ -3795,6 +3883,13 @@ export function BridgeStoreProvider({ children }: { children: React.ReactNode })
       subagents,
       memoryRevision,
       bumpMemoryRevision,
+      goalsRevision,
+      bumpGoalsRevision,
+      flowsRevision,
+      bumpFlowsRevision,
+      flowRuns,
+      flowsNeedsYouCount,
+      refreshFlowRuns,
       latestSeq,
       bridges,
       connectionState,

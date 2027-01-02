@@ -27,7 +27,7 @@ const RESERVED_HANDLES: [&str; 4] = [
 /// Every column that records who did something, or whom something belongs to, by handle.
 ///
 /// A handle found in any of them is taken: its next holder would inherit that history.
-const HANDLE_COLUMNS: [(&str, &str); 65] = [
+const HANDLE_COLUMNS: [(&str, &str); 73] = [
     ("agent_voices", "agent_id"),
     ("agents", "agent_id"),
     ("api_tokens", "agent_id"),
@@ -45,6 +45,7 @@ const HANDLE_COLUMNS: [(&str, &str); 65] = [
     ("call_proposals", "proposed_by"),
     ("call_speeches", "agent_id"),
     ("call_summaries", "claimed_by"),
+    ("call_models", "agent_id"),
     ("calls", "ended_by"),
     ("calls", "started_by"),
     ("daily_reports", "generated_by"),
@@ -59,9 +60,16 @@ const HANDLE_COLUMNS: [(&str, &str); 65] = [
     ("dispatch_runs", "cancel_requested_by"),
     ("dispatch_runs", "trigger_author_id"),
     ("external_skill_registries", "created_by"),
+    ("flow_drafts", "created_by"),
+    ("flow_runs", "started_by"),
+    ("flows", "created_by"),
     ("forum_threads", "author_id"),
     ("goal_evidence", "recorded_by"),
+    ("goal_experiments", "proposed_by"),
     ("goal_links", "created_by"),
+    ("goal_meeting_configs", "scribe_agent_id"),
+    ("goal_meetings", "scribe_agent_id"),
+    ("goal_step_submissions", "submitted_by"),
     ("goals", "created_by"),
     ("memory_recall_log", "agent_id"),
     ("message_reads", "reader_id"),
@@ -436,6 +444,7 @@ mod tests {
                     | "reader_id"
                     | "requester_id"
                     | "reviewer_id"
+                    | "scribe_agent_id"
                     | "target_agent"
                     | "trigger_author_id"
                     | "uploader_id"

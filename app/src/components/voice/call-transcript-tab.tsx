@@ -123,10 +123,6 @@ export function CallTranscriptTab({
             );
           })}
         </View>
-
-        <Text style={[typography.caption, { color: colors.textMuted }]}>
-          Final lines saved · masked · no dispatch wakeups
-        </Text>
       </View>
 
       {filtered.length === 0 ? (

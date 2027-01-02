@@ -143,6 +143,7 @@ fn sample_item() -> WorkItem {
         claim_scope: None,
         pr_number: Some(42),
         pr_url: Some("https://github.com/org/bridge/pull/42".to_string()),
+        pr_state: Some(bridge_core::PrState::Open),
         branch: Some("feat/scaffold".to_string()),
         head_sha: Some("deadbeef".to_string()),
         checks_status: Some("passing".to_string()),

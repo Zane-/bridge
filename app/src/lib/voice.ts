@@ -527,7 +527,12 @@ function errorNameAndMessage(err: unknown): { name: string; message: string } {
 export function normalizeMicrophoneError(err: unknown): string {
   const { name, message } = errorNameAndMessage(err);
   const safeMsg = sanitizeVoiceErrorText(message);
-  if (name === 'NotAllowedError' || name === 'PermissionDeniedError') {
+  // React Native WebRTC reports a refused permission as SecurityError.
+  if (
+    name === 'NotAllowedError' ||
+    name === 'PermissionDeniedError' ||
+    (name === 'SecurityError' && /permission denied/i.test(message))
+  ) {
     return 'Microphone permission was denied. You can still listen to the call.';
   }
   if (name === 'NotFoundError' || name === 'DevicesNotFoundError') {
@@ -724,10 +729,10 @@ export function getDisclosureSummary(
     `Unmasked microphone audio goes to the configured LiveKit server and speech-to-text service for transcription. ` +
     `Only masked text goes to the transcript, ${routerLabel}, and text-to-speech service ` +
     `(worker: ${workerStatus}; ${speechStatus}). ` +
-    `Echo cancellation and noise suppression default on when browser audio is available.`;
+    `Echo cancellation and noise suppression default on when call audio is available.`;
 
   const safetyNote =
-    `Agents use single-project read-only bcall_ credentials. Speaking never approves tasks, merges, or deploys.` +
+    `Agents use single-project bcall_ credentials and only read unless the hub owner turns on actions for a call. Speaking never approves tasks, merges, or deploys.` +
     (mediaAvailable ? '' : " Audio isn't available in this version yet.");
 
   return { headline, servicesDetail, safetyNote };
@@ -920,4 +925,47 @@ export function getCallUsageSummary(usage: CallUsage | null | undefined): CallUs
       },
     ],
   };
+}
+
+export const NATIVE_VOICE_ACTIVE_POLL_MS = 1_500;
+export const NATIVE_VOICE_IDLE_POLL_MS = 10_000;
+
+/**
+ * Determine which call IDs should be actively polled on native platforms (where Bridge uses
+ * incremental REST polling instead of browser SSE).
+ *
+ * Includes:
+ * - Any open call screen whose call is not yet known to have ended, or is still awaiting its
+ *   after-call summary within the pending window.
+ * - The call currently connected to LiveKit audio (`audioCallId`), if any.
+ * - The project's active running call (`activeCallId`), if any.
+ */
+export function collectNativePollCallIds(opts: {
+  openCallIds: Iterable<string>;
+  audioCallId: string | null;
+  activeCallId: string | null;
+  callsById: Record<string, Call>;
+  nowMs?: number;
+}): string[] {
+  const ids = new Set<string>();
+  const now = opts.nowMs ?? Date.now();
+
+  if (opts.audioCallId) {
+    ids.add(opts.audioCallId);
+  }
+  if (opts.activeCallId) {
+    ids.add(opts.activeCallId);
+  }
+  for (const id of opts.openCallIds) {
+    if (!id) continue;
+    const call = opts.callsById[id];
+    if (!call || call.ended_at === null) {
+      ids.add(id);
+      continue;
+    }
+    if (getCallSummaryState(call, now) === 'pending') {
+      ids.add(id);
+    }
+  }
+  return Array.from(ids);
 }

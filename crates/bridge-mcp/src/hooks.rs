@@ -7,8 +7,9 @@ use std::path::{Path, PathBuf};
 use async_trait::async_trait;
 use bridge_core::{
     BridgeError, BridgeResult, BuildLeaseSnapshot, CreateGitHubRepo, DefaultBranchChecks,
-    GitHubRepoInfo, MemoryFilter, MemoryRecallHit, MemoryRecallMode, PrMergeMethod, ProjectMemory,
-    PullRequestChecks, ReviewRecord, SkillMode, VerificationRun, VerifySuite, WorkItem,
+    FlowRegistry, FlowRunWithEvents, GitHubRepoInfo, MemoryFilter, MemoryRecallHit,
+    MemoryRecallMode, PrMergeMethod, ProjectMemory, PullRequestChecks, ReviewRecord, SkillMode,
+    VerificationRun, VerifySuite, WorkItem, parse_block_markdown, resolve_template_string,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -421,5 +422,195 @@ impl BridgeHooks for NoopBridgeHooks {
         _review: &ReviewRecord,
     ) -> BridgeResult<Option<String>> {
         Ok(None)
+    }
+}
+
+/// Options passed to [`FlowRuntimeHooks::run_flow`].
+#[derive(Debug, Clone, Default)]
+pub struct FlowRunHookOptions {
+    /// When `true`, intercepts all writes via the Dry-Run interceptor and records a Mutation Plan.
+    pub dry_run: bool,
+    /// Explicit trigger/launch inputs exposed as `{{trigger.*}}`.
+    pub inputs: Value,
+    /// When `true`, replays the latest real historical trigger event payload for this Flow/trigger.
+    pub use_last_real_event: bool,
+    /// Optional explicit historical run ID whose trigger payload should be replayed.
+    pub replay_trigger_from_run_id: Option<String>,
+    /// When `true` on a manual live run, bypasses daily run/cost budget limits.
+    pub override_budget: bool,
+}
+
+/// Options passed to [`FlowRuntimeHooks::dry_run_draft`].
+#[derive(Debug, Clone, Default)]
+pub struct FlowDraftDryRunHookOptions {
+    /// Explicit trigger/launch inputs exposed as `{{trigger.*}}`.
+    pub inputs: Value,
+    /// When `true`, replays the latest real historical trigger event payload matching the draft.
+    pub use_last_real_event: bool,
+    /// Optional explicit historical run ID whose trigger payload should be replayed.
+    pub replay_trigger_from_run_id: Option<String>,
+}
+
+/// Optional runtime hooks injected into [`crate::McpState`] by `bridge-server` so MCP Flow tools
+/// (`bridge_flow_run`, `bridge_flow_draft_dry_run`, `bridge_flow_run_replay`, `bridge_flow_run_debug`,
+/// `bridge_flow_block_test`) execute directly through the Hub's modular `FlowEngine`.
+#[async_trait]
+pub trait FlowRuntimeHooks: Send + Sync {
+    /// Executes a published or built-in Flow in live or Dry Run mode.
+    async fn run_flow(
+        &self,
+        project_slug: &str,
+        flow_id: &str,
+        actor_id: &str,
+        opts: FlowRunHookOptions,
+    ) -> BridgeResult<FlowRunWithEvents>;
+
+    /// Executes a `FlowDraft` (including its `draft://` custom blocks) in Dry Run mode.
+    async fn dry_run_draft(
+        &self,
+        draft_id: &str,
+        actor_id: &str,
+        opts: FlowDraftDryRunHookOptions,
+    ) -> BridgeResult<FlowRunWithEvents>;
+
+    /// Replays or forks a historical run starting from `from_step_id`.
+    async fn replay_flow_run(
+        &self,
+        run_id: &str,
+        from_step_id: &str,
+        input_overrides: Option<Value>,
+        dry_run: bool,
+        actor_id: &str,
+    ) -> BridgeResult<FlowRunWithEvents>;
+
+    /// First-class "Debug with Agent": creates or reuses a Bridge debug thread preloaded with
+    /// secret-redacted failed-run context and wakes an agent.
+    async fn debug_flow_run(
+        &self,
+        run_id: &str,
+        step_id: Option<&str>,
+        agent_id: Option<&str>,
+        force_new: bool,
+        note: Option<&str>,
+        actor_id: &str,
+    ) -> BridgeResult<Value>;
+
+    /// Validates and tests a single Trigger or Action YAML+Markdown block in isolation.
+    async fn test_flow_block(
+        &self,
+        project_slug: &str,
+        block_id: Option<&str>,
+        markdown: Option<&str>,
+        inputs: Value,
+        dry_run: bool,
+        actor_id: &str,
+    ) -> BridgeResult<Value>;
+}
+
+/// Fallback [`FlowRuntimeHooks`] used when no full `FlowEngine` is attached (e.g. standalone
+/// `bridge-mcp` unit tests). Validates and dry-runs blocks directly using `bridge-core`.
+#[derive(Debug, Default, Clone, Copy)]
+pub struct NoopFlowRuntimeHooks;
+
+#[async_trait]
+impl FlowRuntimeHooks for NoopFlowRuntimeHooks {
+    async fn run_flow(
+        &self,
+        _project_slug: &str,
+        _flow_id: &str,
+        _actor_id: &str,
+        _opts: FlowRunHookOptions,
+    ) -> BridgeResult<FlowRunWithEvents> {
+        Err(BridgeError::Connector(
+            "flow execution engine is not attached to this MCP host".to_string(),
+        ))
+    }
+
+    async fn dry_run_draft(
+        &self,
+        _draft_id: &str,
+        _actor_id: &str,
+        _opts: FlowDraftDryRunHookOptions,
+    ) -> BridgeResult<FlowRunWithEvents> {
+        Err(BridgeError::Connector(
+            "flow execution engine is not attached to this MCP host".to_string(),
+        ))
+    }
+
+    async fn replay_flow_run(
+        &self,
+        _run_id: &str,
+        _from_step_id: &str,
+        _input_overrides: Option<Value>,
+        _dry_run: bool,
+        _actor_id: &str,
+    ) -> BridgeResult<FlowRunWithEvents> {
+        Err(BridgeError::Connector(
+            "flow execution engine is not attached to this MCP host".to_string(),
+        ))
+    }
+
+    async fn debug_flow_run(
+        &self,
+        _run_id: &str,
+        _step_id: Option<&str>,
+        _agent_id: Option<&str>,
+        _force_new: bool,
+        _note: Option<&str>,
+        _actor_id: &str,
+    ) -> BridgeResult<Value> {
+        Err(BridgeError::Connector(
+            "flow debug engine is not attached to this MCP host".to_string(),
+        ))
+    }
+
+    async fn test_flow_block(
+        &self,
+        _project_slug: &str,
+        block_id: Option<&str>,
+        markdown: Option<&str>,
+        inputs: Value,
+        _dry_run: bool,
+        _actor_id: &str,
+    ) -> BridgeResult<Value> {
+        let block = if let Some(md) = markdown.map(str::trim).filter(|s| !s.is_empty()) {
+            parse_block_markdown(md)?
+        } else if let Some(bid) = block_id.map(str::trim).filter(|s| !s.is_empty()) {
+            let reg = FlowRegistry::load_embedded()?;
+            reg.get_block(bid)
+                .cloned()
+                .ok_or_else(|| BridgeError::NotFound(format!("flow block '{bid}'")))?
+        } else {
+            return Err(BridgeError::InvalidInput(
+                "either 'block_id' or 'markdown' is required".to_string(),
+            ));
+        };
+
+        let mut env = bridge_core::FlowEvalEnv::default();
+        if let Some(map) = inputs.as_object() {
+            for (k, v) in map {
+                env.inputs.insert(k.clone(), v.clone());
+            }
+        }
+        let summary = resolve_template_string(&block.dry_run.summary_template, &env)
+            .ok()
+            .and_then(|v| v.as_str().map(ToString::to_string))
+            .unwrap_or_else(|| block.dry_run.summary_template.clone());
+        let output = block
+            .dry_run
+            .mock_output
+            .clone()
+            .unwrap_or_else(|| json!({ "simulated": true, "summary": summary }));
+        Ok(json!({
+            "valid": true,
+            "block": block,
+            "diagnostics": [],
+            "errors": [],
+            "warnings": [],
+            "output": output,
+            "dry_run_preview": summary,
+            "mutation_plan": [],
+            "trace": [{ "kind": "dry_run", "title": "Validated & simulated block", "detail": summary }],
+        }))
     }
 }

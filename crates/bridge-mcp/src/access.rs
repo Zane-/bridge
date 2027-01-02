@@ -72,6 +72,10 @@ pub const TOOL_ACCESS: [(&str, MemberAccess); TOOL_NAMES.len()] = [
     ("bridge_goal_upsert", Project(Goal, Contributor)),
     ("bridge_goal_link", Project(Goal, Contributor)),
     ("bridge_goal_evidence_record", Project(Goal, Contributor)),
+    ("bridge_goal_step_submit", Project(Goal, Contributor)),
+    ("bridge_goal_experiment_upsert", Project(Goal, Contributor)),
+    ("bridge_goal_experiment_list", Project(Goal, Viewer)),
+    ("bridge_goal_meeting_finalize", Project(Goal, Contributor)),
     // CI logs can say more than the diff does, so viewers don't get them.
     ("bridge_pr_checks", Project(Item, Contributor)),
     // Hub-wide run/session/lease observability, dispatch control, and subagent orchestration.
@@ -110,6 +114,25 @@ pub const TOOL_ACCESS: [(&str, MemberAccess); TOOL_NAMES.len()] = [
     ("bridge_autopilot_create", OwnerOnly),
     ("bridge_autopilot_update", OwnerOnly),
     ("bridge_autopilot_delete", OwnerOnly),
+    // Flows: project viewers can list/read flows and blocks; inspecting individual runs/drafts
+    // (which carry full execution traces or owner drafting state), creating, editing, running,
+    // replaying, debugging, and publishing stay with the hub owner.
+    ("bridge_flow_list", Project(Named, Viewer)),
+    ("bridge_flow_get", Project(Named, Viewer)),
+    ("bridge_flow_upsert", OwnerOnly),
+    ("bridge_flow_run", OwnerOnly),
+    ("bridge_flow_run_inspect", OwnerOnly),
+    ("bridge_flow_run_replay", OwnerOnly),
+    ("bridge_flow_run_debug", OwnerOnly),
+    ("bridge_flow_block_list", Project(Named, Viewer)),
+    ("bridge_flow_block_upsert", OwnerOnly),
+    ("bridge_flow_block_test", OwnerOnly),
+    ("bridge_flow_draft_create", OwnerOnly),
+    ("bridge_flow_draft_get", OwnerOnly),
+    ("bridge_flow_draft_patch", OwnerOnly),
+    ("bridge_flow_draft_dry_run", OwnerOnly),
+    ("bridge_flow_draft_publish", OwnerOnly),
+    ("bridge_flow_draft_discard", OwnerOnly),
 ];
 
 /// The rule for `tool`. A tool without one is closed to members.

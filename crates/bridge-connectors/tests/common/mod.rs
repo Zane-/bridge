@@ -195,6 +195,13 @@ impl BridgeStore for InMemoryStore {
             claim_scope: None,
             pr_number: input.pr_number,
             pr_url: input.pr_url,
+            pr_state: input
+                .pr_number
+                .map(|_| match input.status.unwrap_or(ItemStatus::Ready) {
+                    ItemStatus::Merged => bridge_core::PrState::Merged,
+                    ItemStatus::Closed => bridge_core::PrState::Closed,
+                    _ => bridge_core::PrState::Open,
+                }),
             branch: input.branch,
             head_sha: input.head_sha,
             checks_status: input.checks_status,
@@ -248,10 +255,22 @@ impl BridgeStore for InMemoryStore {
             item.external_id = Some(v);
         }
         if let Some(v) = patch.pr_number {
+            if item.pr_number != Some(v) {
+                item.pr_state = Some(bridge_core::PrState::Open);
+            }
             item.pr_number = Some(v);
         }
         if let Some(v) = patch.pr_url {
             item.pr_url = Some(v);
+        }
+        if let Some(v) = patch.pr_state {
+            item.pr_state = Some(v);
+            if v.is_terminal() {
+                item.is_draft = false;
+                if item.has_conflicts == Some(true) {
+                    item.has_conflicts = Some(false);
+                }
+            }
         }
         if let Some(v) = patch.branch {
             item.branch = Some(v);

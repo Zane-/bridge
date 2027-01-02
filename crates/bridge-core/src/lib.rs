@@ -16,9 +16,11 @@ pub mod diff;
 pub mod error;
 pub mod files;
 pub mod floor;
+pub mod flow;
 pub mod github_repo;
 pub mod goal;
 pub mod goal_checkin;
+pub mod goal_meetings;
 pub mod handoff;
 pub mod harnesses;
 pub mod masking;
@@ -41,6 +43,7 @@ pub mod types;
 pub mod usage_limit;
 pub mod verify;
 pub mod voice;
+pub mod voice_settings;
 pub mod work_queue;
 
 pub use address::{Address, address, spoken_names};
@@ -124,29 +127,83 @@ pub use floor::{
     ROUTE_MIN_WORDS, ROUTE_PAUSE_MS, RouteAgent, RouteAsk, RouteDecision, RouteLine,
     SPEECH_STUCK_SECS, STALE_AFTER_LINES, STALE_AFTER_SECS,
 };
+pub use flow::{
+    AppendFlowStepEventInput, BlockCategory, BlockKind, BlockLayer, BlockMarkdownSections,
+    BlockRuntime, BudgetExceededAction, ConcurrencyPolicy, CreateFlowDraftInput,
+    CreateFlowRunInput, CrystallizedProvenance, DEFAULT_FLOW_COOLDOWN_SECS,
+    DEFAULT_FLOW_MAX_ACTIVE, DEFAULT_MAX_DURATION_SECS, DEFAULT_MAX_STEPS_EXECUTED,
+    DEFAULT_MAX_SUBFLOW_DEPTH, DiagnosticSeverity, DraftActorKind, DraftBlockEntry,
+    DraftBlockPromoteTarget, DryRunConfig, DryRunMode, FLOW_ACTION_SCHEMA_V1,
+    FLOW_DEBUG_EXTERNAL_REF_PREFIX, FLOW_DRAFT_EDIT_EXTERNAL_REF_PREFIX, FLOW_EXTERNAL_REF_PREFIX,
+    FLOW_SCHEMA_V1, FLOW_TRIGGER_SCHEMA_V1, FlowBlockDefinition, FlowBudgetPolicy,
+    FlowBudgetStatus, FlowConcurrencyConfig, FlowDebugContext, FlowDraft, FlowDraftPatchSummary,
+    FlowDraftStatus, FlowErrorInfo, FlowEvalEnv, FlowLastTriggerEvent, FlowLimits,
+    FlowLimitsConfig, FlowListFilter, FlowModelPolicy, FlowNeedsYouCounts, FlowPatchOp,
+    FlowPortSpec, FlowRecord, FlowRegistry, FlowRetryPolicy, FlowRun, FlowRunFilter, FlowRunState,
+    FlowRunWithEvents, FlowSource, FlowSpec, FlowStepEvent, FlowStepNode, FlowStepTraceEntry,
+    FlowTriggerSpec, FlowTriggerState, FlowUsageSummary, FlowValidationDiagnostic,
+    FlowValidationReport, MAX_STEPS_EXECUTED_LIMIT, MutationPlanItem, PortUiMeta, SideEffects,
+    StepState, StoredFlowBlock, TemplateStepRef, UpdateFlowRunInput, UpsertFlowBlockInput,
+    UpsertFlowInput, all_legacy_autopilot_builtin_flows, apply_flow_patch,
+    autopilot_recipe_to_flow_spec, autopilot_rule_to_flow_spec, convert_legacy_placeholders,
+    eval_condition, eval_expression, extract_secret_refs_from_value, extract_step_refs,
+    extract_template_expressions, find_step, format_canvas_edit_note, format_schema_repair_prompt,
+    interval_mins_to_cron, is_truthy, parse_block_markdown, parse_flow_yaml,
+    parse_markdown_sections, parse_yaml_to_json, redact_json_value, render_block_markdown,
+    render_flow_yaml, resolve_template_string, resolve_template_value, simple_glob_match,
+    split_frontmatter, validate_block_id, validate_block_output, validate_flow_spec,
+};
 pub use github_repo::{
     CreateGitHubRepo, GITIGNORE_TEMPLATES, GitHubRepoInfo, LICENSES, RepoVisibility,
     is_valid_project_slug, slug_from_repo_name,
 };
 pub use goal::{
     AddGoalLink, CreateGoal, DEFAULT_GOAL_DAILY_TURN_BUDGET, DEFAULT_GOAL_EVIDENCE_LIMIT,
-    DEFAULT_STOP_AFTER_FLAT_CHECKINS, Goal, GoalAutonomy, GoalCheckinCadence, GoalChecklistItem,
+    DEFAULT_GOAL_MAX_CONCURRENT_TASKS, DEFAULT_STOP_AFTER_FLAT_CHECKINS, Goal, GoalAutonomy,
+    GoalAutonomyLevel, GoalCheckinCadence, GoalChecklistItem, GoalCrewMember, GoalCrewRole,
     GoalDirection, GoalEvidence, GoalEvidenceSource, GoalFilter, GoalKind, GoalLink, GoalLinkKind,
     GoalStatus, LOG_SCALE_RATIO_THRESHOLD, MAX_GOAL_CHECKLIST_ITEMS,
-    MAX_GOAL_CHECKLIST_PROOF_CHARS, MAX_GOAL_CHECKLIST_TEXT_CHARS, MAX_GOAL_DAILY_TURN_BUDGET,
-    MAX_GOAL_EVIDENCE_LIMIT, MAX_GOAL_EVIDENCE_SUMMARY_CHARS, MAX_GOAL_METRIC_NAME_CHARS,
+    MAX_GOAL_CHECKLIST_PROOF_CHARS, MAX_GOAL_CHECKLIST_TEXT_CHARS, MAX_GOAL_CREW_AGENT_ID_CHARS,
+    MAX_GOAL_CREW_MEMBERS, MAX_GOAL_DAILY_TURN_BUDGET, MAX_GOAL_EVIDENCE_LIMIT,
+    MAX_GOAL_EVIDENCE_SUMMARY_CHARS, MAX_GOAL_MAX_CONCURRENT_TASKS, MAX_GOAL_METRIC_NAME_CHARS,
     MAX_GOAL_METRIC_UNIT_CHARS, MAX_GOAL_STATEMENT_CHARS, MAX_GOAL_SUITE_NAME_CHARS,
-    MAX_GOAL_TITLE_CHARS, MAX_GOALS_PER_PROJECT, MAX_STOP_AFTER_FLAT_CHECKINS, RecordGoalEvidence,
-    UpdateGoal, UpdateGoalAutonomy, authorize_goal_create, authorize_goal_evidence,
-    authorize_goal_update, compute_goal_progress, validate_finite_number, validate_numeric_bounds,
+    MAX_GOAL_TITLE_CHARS, MAX_GOALS_PER_PROJECT, MAX_STOP_AFTER_FLAT_CHECKINS,
+    MIN_GOAL_MAX_CONCURRENT_TASKS, RecordGoalEvidence, UpdateGoal, UpdateGoalAutonomy,
+    apply_goal_autonomy_patch, authorize_goal_create, authorize_goal_evidence,
+    authorize_goal_update, compute_goal_progress, normalize_goal_crew, validate_finite_number,
+    validate_max_concurrent_tasks, validate_numeric_bounds,
 };
 pub use goal_checkin::{
     CheckinEvaluation, CreateGoalCheckin, DEFAULT_GOAL_CHECKINS_LIMIT, FinalizeGoalCheckin,
     GOAL_CHECKIN_DAILY_SECS, GOAL_CHECKIN_EVERY6H_SECS, GOAL_CHECKIN_EXTERNAL_REF_PREFIX,
-    GoalCheckin, GoalCheckinHistory, GoalCheckinStatus, GoalCheckinTrigger, GoalStopReason,
-    MAX_GOAL_CHECKIN_SUMMARY_CHARS, MAX_GOAL_CHECKINS_LIMIT, evaluate_goal_checkin,
-    goal_observed_value, goal_target_met, is_metric_improvement, is_metric_regression,
-    parse_metric_from_log, resolve_goal_decision_transition, validate_checkin_summary,
+    GoalCheckin, GoalCheckinActivityContext, GoalCheckinHistory, GoalCheckinStatus,
+    GoalCheckinTrigger, GoalStopReason, MAX_GOAL_CHECKIN_SUMMARY_CHARS, MAX_GOAL_CHECKINS_LIMIT,
+    evaluate_goal_checkin, evaluate_goal_checkin_with_activity, goal_observed_value,
+    goal_target_met, is_metric_improvement, is_metric_regression, parse_metric_from_log,
+    resolve_goal_decision_transition, validate_checkin_summary,
+};
+pub use goal_meetings::{
+    AdvanceGoalMeeting, CreateGoalMeeting, DEFAULT_GOAL_EXPERIMENTS_LIMIT,
+    DEFAULT_GOAL_MEETING_DISCUSSION_ROUNDS, DEFAULT_GOAL_MEETING_MAX_TURNS,
+    DEFAULT_GOAL_MEETINGS_LIMIT, GOAL_AUTO_RESUME_EXTERNAL_REF_PREFIX,
+    GOAL_MEETING_COMMIT_EXTERNAL_REF_PREFIX, GOAL_MEETING_DISCUSS_EXTERNAL_REF_PREFIX,
+    GOAL_MEETING_NOTE_EXTERNAL_REF_PREFIX, GOAL_MEETING_RECAP_EXTERNAL_REF_PREFIX,
+    GOAL_PLAN_EXTERNAL_REF_PREFIX, GOAL_STEP_FEEDBACK_EXTERNAL_REF_PREFIX,
+    GOAL_STEP_SIGNOFF_ACTION_KIND, GOAL_STEP_SIGNOFF_APPROVE_OPTION,
+    GOAL_STEP_SIGNOFF_DEFER_OPTION, GOAL_STEP_SIGNOFF_ITERATE_OPTION,
+    GOAL_STEP_SIGNOFF_TARGET_PREFIX, GoalExperiment, GoalExperimentStatus, GoalMeeting,
+    GoalMeetingConfig, GoalMeetingPostMode, GoalMeetingRecap, GoalMeetingScheduleKind,
+    GoalMeetingStatus, GoalMeetingTriggerKind, GoalStepDecisionOutcome, GoalStepSubmission,
+    GoalStepSubmissionStatus, MAX_GOAL_ATTACHMENT_IDS, MAX_GOAL_EXPERIMENT_HYPOTHESIS_CHARS,
+    MAX_GOAL_EXPERIMENT_NOTES_CHARS, MAX_GOAL_EXPERIMENT_TITLE_CHARS, MAX_GOAL_EXPERIMENTS_LIMIT,
+    MAX_GOAL_MEETING_AGENDA_CHARS, MAX_GOAL_MEETING_CONFIGS_PER_GOAL,
+    MAX_GOAL_MEETING_DISCUSSION_ROUNDS, MAX_GOAL_MEETING_INTERVAL_MINS, MAX_GOAL_MEETING_MAX_TURNS,
+    MAX_GOAL_MEETING_TITLE_CHARS, MAX_GOAL_MEETINGS_LIMIT, MAX_GOAL_STEP_ITEM_IDS,
+    MAX_GOAL_STEP_PROOF_CHARS, MAX_GOAL_STEP_SUMMARY_CHARS, MIN_GOAL_MEETING_DISCUSSION_ROUNDS,
+    MIN_GOAL_MEETING_INTERVAL_MINS, MIN_GOAL_MEETING_MAX_TURNS, SubmitGoalStep,
+    THREAD_TAG_GOAL_MEETING, UpsertGoalExperiment, UpsertGoalMeetingConfig,
+    ValidatedGoalMeetingConfig, goal_step_signoff_target, validate_goal_meeting_config,
+    validate_meeting_agenda, validate_meeting_bounds, validate_meeting_title,
 };
 pub use handoff::{
     DEFAULT_HANDOFF_MAX_CHARS, HandoffScope, MAX_HANDOFF_MAX_CHARS, MIN_HANDOFF_MAX_CHARS,
@@ -302,14 +359,16 @@ pub use types::{
     MAX_PROJECT_ICON_BYTES, MERGE_APPROVAL_ACTION_KINDS, MIN_INVITE_TTL_SECS, Member, MemberRole,
     MemberWorkGrant, Message, MessageRead, MessageReadEvent, MessageSource, Milestone,
     MilestoneCounts, MilestoneStatus, NotificationPreferences, PermissionProfile, PrMergeMethod,
-    PrStateAction, Priority, Project, ProjectChannel, ProjectDispatchSettings, ProjectInvite,
-    ProjectMembership, PushDevice, RedeemInvite, ReleaseSeen, ResourceLock, ReviewFinding,
-    ReviewRecord, ReviewVerdict, SearchHitKind, SearchScope, SessionRoute, SessionState, StallKind,
-    StalledItem, StoredAgentAvatar, StoredAttachment, StoredProjectIcon, StoredUserAvatar,
-    THREAD_CATEGORY_GOALS, THREAD_CATEGORY_MILESTONES, ThreadFollow, ThreadWakeMode, TokenRecord,
-    TypingIndicator, UserProfile, WorkItem, extract_merge_approval_pr_number,
-    extract_pr_number_from_target, has_unchecked_acceptance_criteria,
-    is_merge_approval_action_kind, is_pr_close_or_merge_decision, reconcilable_pr_number,
+    PrState, PrStateAction, Priority, Project, ProjectChannel, ProjectDispatchSettings,
+    ProjectInvite, ProjectMembership, PushDevice, RedeemInvite, ReleaseSeen, ResourceLock,
+    ReviewFinding, ReviewRecord, ReviewVerdict, SearchHitKind, SearchScope, SessionRoute,
+    SessionState, StallKind, StalledItem, StoredAgentAvatar, StoredAttachment, StoredProjectIcon,
+    StoredUserAvatar, THREAD_CATEGORY_FLOWS, THREAD_CATEGORY_GOALS, THREAD_CATEGORY_MILESTONES,
+    THREAD_TAG_FLOW_DEBUG, THREAD_TAG_FLOW_DRAFT, THREAD_TAG_GOAL_DRAFT, ThreadFollow,
+    ThreadWakeMode, TokenRecord, TypingIndicator, UserProfile, WorkItem,
+    extract_merge_approval_pr_number, extract_pr_number_from_target,
+    has_unchecked_acceptance_criteria, is_merge_approval_action_kind,
+    is_pr_close_or_merge_decision, reconcilable_pr_number,
 };
 pub use usage_limit::UsageLimit;
 pub use verify::{
@@ -318,19 +377,23 @@ pub use verify::{
     VerificationState, VerifySuite, is_full_commit_sha, normalize_verify_suites, tail_utf8,
 };
 pub use voice::{
-    AgentCallUsage, CALL_SESSION_TOOLS, Call, CallAgentState, CallHealth, CallLine,
-    CallParticipant, CallProposal, CallUsage, HeardLine, LATE_LINE_SECS, MAX_CALL_AGENT_REPLIES,
-    MAX_CALL_LINE_CHARS, MAX_CALL_STATE_DETAIL_CHARS, MAX_CALL_TITLE_CHARS, MAX_OPEN_PROPOSALS,
-    MAX_PROPOSAL_DESCRIPTION_CHARS, MAX_PROPOSAL_FEEDBACK_CHARS, MAX_PROPOSAL_TITLE_CHARS,
-    MAX_UTTERANCE_ID_CHARS, MAX_WORKER_USAGE_AUDIO_MS, NewProposal, ParticipantKind,
-    ProposalChange, ProposalKind, ProposalState, ServiceHealth, Speech, SpeechCommand,
-    SpeechEngine, SpeechReport, SpeechState, SpeechStatus, VendorStatus, WorkerCallUsage,
-    WorkerUsageKind,
+    AgentCallUsage, CALL_ACTION_TOOLS, CALL_SESSION_TOOLS, Call, CallAgentState, CallHealth,
+    CallLine, CallParticipant, CallProposal, CallUsage, HeardLine, LATE_LINE_SECS,
+    MAX_CALL_AGENT_REPLIES, MAX_CALL_LINE_CHARS, MAX_CALL_STATE_DETAIL_CHARS, MAX_CALL_TITLE_CHARS,
+    MAX_OPEN_PROPOSALS, MAX_PROPOSAL_DESCRIPTION_CHARS, MAX_PROPOSAL_FEEDBACK_CHARS,
+    MAX_PROPOSAL_TITLE_CHARS, MAX_UTTERANCE_ID_CHARS, MAX_WORKER_USAGE_AUDIO_MS, NewProposal,
+    ParticipantKind, ProposalChange, ProposalKind, ProposalState, ServiceHealth, Speech,
+    SpeechCommand, SpeechEngine, SpeechReport, SpeechState, SpeechStatus, VendorStatus,
+    WorkerCallUsage, WorkerUsageKind,
+};
+pub use voice_settings::{
+    CallActions, MAX_CALL_INSTRUCTIONS_CHARS, VoiceSettings, VoiceSettingsPatch,
 };
 pub use work_queue::{
-    CloseHandout, HandOutTask, HandoutState, MAX_AUTO_DRIVE_FINISHED_ATTEMPTS,
-    MAX_WORK_QUEUE_RETURNS, MILESTONE_AUTO_DRIVE_SHIFT_PREFIX, MILESTONE_HUMAN_CHECK_ACTION_KIND,
-    MILESTONE_HUMAN_CHECK_PAUSE_OPTION, MILESTONE_HUMAN_CHECK_RESUME_OPTION,
-    WORK_QUEUE_EXTERNAL_REF_PREFIX, WorkQueueAgentOptIn, WorkQueueHandout, WorkQueueShift,
-    is_work_queue_item_blocked, milestone_auto_drive_shift_id,
+    CloseHandout, GOAL_AUTO_DRIVE_SHIFT_PREFIX, HandOutTask, HandoutState,
+    MAX_AUTO_DRIVE_FINISHED_ATTEMPTS, MAX_WORK_QUEUE_RETURNS, MILESTONE_AUTO_DRIVE_SHIFT_PREFIX,
+    MILESTONE_HUMAN_CHECK_ACTION_KIND, MILESTONE_HUMAN_CHECK_PAUSE_OPTION,
+    MILESTONE_HUMAN_CHECK_RESUME_OPTION, WORK_QUEUE_EXTERNAL_REF_PREFIX, WorkQueueAgentOptIn,
+    WorkQueueHandout, WorkQueueShift, goal_auto_drive_shift_id, is_work_queue_item_blocked,
+    milestone_auto_drive_shift_id,
 };

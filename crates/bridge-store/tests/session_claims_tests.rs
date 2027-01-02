@@ -167,6 +167,7 @@ fn dispatched_run(agent_id: &str, run_id: &str) -> ActingSession {
         agent_id: agent_id.into(),
         dispatched: true,
         run_id: Some(run_id.into()),
+        in_call: false,
     }
 }
 
@@ -175,6 +176,7 @@ fn dispatched_no_run(agent_id: &str) -> ActingSession {
         agent_id: agent_id.into(),
         dispatched: true,
         run_id: None,
+        in_call: false,
     }
 }
 
@@ -183,6 +185,7 @@ fn interactive(agent_id: &str) -> ActingSession {
         agent_id: agent_id.into(),
         dispatched: false,
         run_id: None,
+        in_call: false,
     }
 }
 
@@ -968,6 +971,7 @@ async fn work_queue_handout_binds_item_scope_and_clears_on_close() {
             agent_id: "opus-mac".into(),
             lease_secs: 3600,
             allow_milestone_auto_drive: false,
+            allow_goal_auto_drive: false,
         })
         .await
         .unwrap()
@@ -1407,6 +1411,7 @@ async fn release_without_actor_succeeds_on_scoped_work_queue_handout() {
             agent_id: "opus-mac".into(),
             lease_secs: 3600,
             allow_milestone_auto_drive: false,
+            allow_goal_auto_drive: false,
         })
         .await
         .unwrap()

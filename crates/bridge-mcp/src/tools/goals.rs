@@ -1,9 +1,18 @@
 //! MCP tool definitions, handlers, and shared RBAC authorization helpers for Goals.
 
+use std::collections::BTreeMap;
+
 use bridge_core::{
-    AddGoalLink, BridgeError, BridgeResult, CreateGoal, DEFAULT_GOAL_EVIDENCE_LIMIT,
-    GoalChecklistItem, GoalDirection, GoalEvidenceSource, GoalFilter, GoalKind, GoalLinkKind,
-    GoalStatus, RecordGoalEvidence, UpdateGoal,
+    AddGoalLink, AgentRole, BridgeError, BridgeResult, CreateGoal, CreateProjectMemory,
+    DEFAULT_GOAL_EVIDENCE_LIMIT, DEFAULT_GOAL_EXPERIMENTS_LIMIT, DEFAULT_MEMORY_PRIORITY,
+    GoalChecklistItem, GoalDirection, GoalEvidenceSource, GoalExperiment, GoalExperimentStatus,
+    GoalFilter, GoalKind, GoalLinkKind, GoalMeetingRecap, GoalMeetingStatus, GoalStatus,
+    MAX_GOAL_ATTACHMENT_IDS, MAX_GOAL_EXPERIMENT_HYPOTHESIS_CHARS, MAX_GOAL_EXPERIMENT_NOTES_CHARS,
+    MAX_GOAL_EXPERIMENT_TITLE_CHARS, MAX_GOAL_EXPERIMENTS_LIMIT, MAX_GOAL_STEP_ITEM_IDS,
+    MAX_GOAL_STEP_PROOF_CHARS, MAX_GOAL_STEP_SUMMARY_CHARS, MAX_MEMORY_BODY_CHARS,
+    MAX_MEMORY_SLUG_CHARS, MAX_MEMORY_TITLE_CHARS, MemberRole, MemoryConfidence, MemoryLink,
+    MemoryLinkRel, MemoryRecallMode, MemoryScope, MemorySource, ProjectMemory, RecordGoalEvidence,
+    SubmitGoalStep, UpdateGoal, UpsertGoalExperiment, slugify_memory_title,
 };
 pub use bridge_core::{authorize_goal_create, authorize_goal_evidence, authorize_goal_update};
 use serde::Deserialize;
@@ -12,6 +21,12 @@ use serde_json::{Value, json};
 use crate::protocol::ToolDefinition;
 use crate::state::{McpCaller, McpState};
 use crate::tools::{parse_args, require_non_empty};
+
+const GOAL_GET_MEETINGS_LIMIT: usize = 5;
+const GOAL_GET_EXPERIMENTS_LIMIT: usize = 20;
+const MAX_MEETING_RECAP_SUMMARY_CHARS: usize = 4_000;
+const MAX_MEETING_RECAP_ITEM_CHARS: usize = 500;
+const MAX_MEETING_RECAP_LIST_ITEMS: usize = 50;
 
 fn goal_kind_schema() -> Value {
     json!({ "type": "string", "enum": ["numeric", "checklist"] })
@@ -33,6 +48,125 @@ fn goal_cadence_schema() -> Value {
     json!({ "type": "string", "enum": ["manual", "every_6h", "daily", "on_merge"] })
 }
 
+fn goal_experiment_status_schema() -> Value {
+    json!({
+        "type": "string",
+        "enum": ["proposed", "running", "kept", "discarded", "inconclusive"]
+    })
+}
+
+fn goal_step_submit_tool_definition() -> ToolDefinition {
+    ToolDefinition {
+        name: "bridge_goal_step_submit".to_string(),
+        description: "Submit a qualitative checklist step on a goal for one-tap human sign-off. Creates (or reuses) a deduplicated 'goal_step_signoff' Decision card so the human can verify & check off the step or request iteration.".to_string(),
+        input_schema: json!({
+            "type": "object",
+            "properties": {
+                "goal_id": { "type": "string", "description": "Target checklist goal ID." },
+                "checklist_item_id": { "type": "string", "description": "Checklist item ID on the goal to submit for human verification." },
+                "summary": { "type": "string", "maxLength": MAX_GOAL_STEP_SUMMARY_CHARS, "description": "Concise summary of what was accomplished and verified." },
+                "proof": { "type": "string", "maxLength": MAX_GOAL_STEP_PROOF_CHARS, "description": "Optional commit SHA, test output, or proof link." },
+                "attachment_ids": {
+                    "type": "array",
+                    "items": { "type": "string" },
+                    "maxItems": MAX_GOAL_ATTACHMENT_IDS,
+                    "description": "Optional same-project attachment IDs (screenshots, recordings, logs)."
+                },
+                "item_ids": {
+                    "type": "array",
+                    "items": { "type": "string" },
+                    "maxItems": MAX_GOAL_STEP_ITEM_IDS,
+                    "description": "Optional same-project work item IDs backing this checklist step."
+                }
+            },
+            "required": ["goal_id", "checklist_item_id", "summary"],
+            "additionalProperties": false
+        }),
+    }
+}
+
+fn goal_experiment_upsert_tool_definition() -> ToolDefinition {
+    ToolDefinition {
+        name: "bridge_goal_experiment_upsert".to_string(),
+        description: "Create a new structured experiment on a goal (omit experiment_id) or update an existing experiment (provide experiment_id). When an experiment reaches status 'kept' or 'discarded' with non-empty outcome_notes and has no linked memory yet, the hub automatically captures an Ambient ProjectMemory ('decision' for kept, 'gotcha' for discarded) linked to the goal and stores its memory_id idempotently.".to_string(),
+        input_schema: json!({
+            "type": "object",
+            "properties": {
+                "experiment_id": { "type": "string", "description": "Existing experiment ID to update; omit to create." },
+                "goal_id": { "type": "string", "description": "Owning goal ID." },
+                "title": { "type": "string", "maxLength": MAX_GOAL_EXPERIMENT_TITLE_CHARS, "description": "Concise experiment title (required when creating)." },
+                "hypothesis": { "type": "string", "maxLength": MAX_GOAL_EXPERIMENT_HYPOTHESIS_CHARS, "description": "Expected impact or hypothesis being tested." },
+                "status": goal_experiment_status_schema(),
+                "branch": { "type": "string", "maxLength": 256, "description": "Optional git branch where the experiment ran." },
+                "item_id": { "type": "string", "description": "Optional same-project work item ID." },
+                "pr_number": { "type": "integer", "minimum": 1, "description": "Optional GitHub PR number." },
+                "baseline_value": { "type": "number", "description": "Optional baseline metric value." },
+                "result_value": { "type": "number", "description": "Optional observed result metric value." },
+                "attachment_ids": {
+                    "type": "array",
+                    "items": { "type": "string" },
+                    "maxItems": MAX_GOAL_ATTACHMENT_IDS,
+                    "description": "Optional same-project attachment IDs (charts, profiles, logs)."
+                },
+                "outcome_notes": { "type": "string", "maxLength": MAX_GOAL_EXPERIMENT_NOTES_CHARS, "description": "Observed outcome and lessons learned; triggers automatic ProjectMemory capture on 'kept'/'discarded'." }
+            },
+            "required": ["goal_id"],
+            "additionalProperties": false
+        }),
+    }
+}
+
+fn goal_experiment_list_tool_definition() -> ToolDefinition {
+    ToolDefinition {
+        name: "bridge_goal_experiment_list".to_string(),
+        description: "List structured experiments tracked under a goal (read-only; available in discussion rounds), optionally filtered by status.".to_string(),
+        input_schema: json!({
+            "type": "object",
+            "properties": {
+                "goal_id": { "type": "string", "description": "Target goal ID." },
+                "status": goal_experiment_status_schema(),
+                "limit": {
+                    "type": "integer",
+                    "minimum": 1,
+                    "maximum": MAX_GOAL_EXPERIMENTS_LIMIT,
+                    "description": "Maximum experiments to return (default 100)."
+                }
+            },
+            "required": ["goal_id"],
+            "additionalProperties": false
+        }),
+    }
+}
+
+fn goal_meeting_finalize_tool_definition() -> ToolDefinition {
+    let string_list = |description: &str, max_items: usize| {
+        json!({
+            "type": "array",
+            "items": { "type": "string", "maxLength": MAX_MEETING_RECAP_ITEM_CHARS },
+            "maxItems": max_items,
+            "description": description
+        })
+    };
+    ToolDefinition {
+        name: "bridge_goal_meeting_finalize".to_string(),
+        description: "Record the structured GoalMeetingRecap for an active Goal Meeting (in 'committing' or 'discussing' state) and mark the meeting completed.".to_string(),
+        input_schema: json!({
+            "type": "object",
+            "properties": {
+                "meeting_id": { "type": "string", "description": "Active Goal Meeting ID to finalize." },
+                "summary": { "type": "string", "maxLength": MAX_MEETING_RECAP_SUMMARY_CHARS, "description": "Concise synthesis of the meeting outcome." },
+                "decisions": string_list("Concrete decisions agreed upon.", MAX_MEETING_RECAP_LIST_ITEMS),
+                "tasks_created": string_list("Tasks or milestones created/updated by the Scribe.", MAX_MEETING_RECAP_LIST_ITEMS),
+                "blockers": string_list("Active blockers surfaced during discussion.", MAX_MEETING_RECAP_LIST_ITEMS),
+                "experiments_proposed": string_list("Experiments proposed or queued.", MAX_MEETING_RECAP_LIST_ITEMS),
+                "needs_human": string_list("Items requiring human operator input or approval.", MAX_MEETING_RECAP_LIST_ITEMS)
+            },
+            "required": ["meeting_id", "summary"],
+            "additionalProperties": false
+        }),
+    }
+}
+
 fn goal_checklist_item_schema() -> Value {
     json!({
         "type": "object",
@@ -50,7 +184,7 @@ fn goal_checklist_item_schema() -> Value {
 fn goal_upsert_tool_definition() -> ToolDefinition {
     ToolDefinition {
         name: "bridge_goal_upsert".to_string(),
-        description: "Create a new goal (omit goal_id) or update an existing goal (provide goal_id). Creating a goal without an explicit thread_id automatically creates and binds a dedicated forum thread in category 'goals' (returned as thread_id) — use that thread for goal planning, progress rollups, and coordination instead of #general. Never accepts current_value — only hub-measured evidence backed by a passing verification run advances progress. Non-admins create draft goals, cannot activate/met/archive goals, cannot lock-change metrics after draft, and cannot tick qualitative checklist items.".to_string(),
+        description: "Create a new goal (omit goal_id) or update an existing goal (provide goal_id). Creating a goal without an explicit thread_id — or passing an ephemeral 'goal-draft' crafting session thread_id — automatically creates and binds a dedicated visible forum thread in category 'goals' (returned as thread_id) and archives the draft session; use that tracking thread for goal planning, progress rollups, and coordination instead of #general. Never accepts current_value — only hub-measured evidence backed by a passing verification run advances progress. Non-admins create draft goals, cannot activate/met/archive goals, cannot lock-change metrics after draft, and cannot tick qualitative checklist items.".to_string(),
         input_schema: json!({
             "type": "object",
             "properties": {
@@ -106,7 +240,7 @@ pub(crate) fn goal_tool_definitions() -> Vec<ToolDefinition> {
         ),
         mk(
             "bridge_goal_get",
-            "Fetch a single goal with its links, server-computed progress, and optionally its append-only evidence timeline.",
+            "Fetch a single goal with its links, server-computed progress, evidence timeline, meeting configs, active/recent meetings, checklist step submissions, and recent experiments.",
             json!({
                 "type": "object",
                 "properties": {
@@ -121,14 +255,15 @@ pub(crate) fn goal_tool_definitions() -> Vec<ToolDefinition> {
         goal_upsert_tool_definition(),
         mk(
             "bridge_goal_link",
-            "Add or remove a same-project many-to-many link between a goal and a milestone, work item, or forum thread. Linking a work item makes PRs for it and its subtasks need an approval card to merge; removing the link does not lift that.",
+            "Add or remove a same-project many-to-many link between a goal and a milestone, work item, or forum thread (optionally targeting a specific checklist_item_id). Linking a work item or milestone makes PRs for linked items and their subtasks need an approval card to merge unless auto-merge is enabled on the goal; removing the link does not lift that.",
             json!({
                 "type": "object",
                 "properties": {
                     "action": { "type": "string", "enum": ["add", "remove"] },
                     "goal_id": { "type": "string" },
                     "target_kind": goal_link_kind_schema(),
-                    "target_id": { "type": "string" }
+                    "target_id": { "type": "string" },
+                    "checklist_item_id": { "type": "string", "description": "Optional checklist item ID on a checklist goal that this linked task or milestone targets." }
                 },
                 "required": ["action", "goal_id", "target_kind", "target_id"],
                 "additionalProperties": false
@@ -152,6 +287,10 @@ pub(crate) fn goal_tool_definitions() -> Vec<ToolDefinition> {
                 "additionalProperties": false
             }),
         ),
+        goal_step_submit_tool_definition(),
+        goal_experiment_upsert_tool_definition(),
+        goal_experiment_list_tool_definition(),
+        goal_meeting_finalize_tool_definition(),
     ]
 }
 
@@ -207,7 +346,29 @@ pub(crate) async fn handle_goal_get(state: &McpState, raw: Value) -> BridgeResul
     } else {
         Vec::new()
     };
-    Ok(json!({ "goal": goal, "evidence": evidence }))
+    let meeting_configs = state.store.list_goal_meeting_configs(&goal.id).await?;
+    let meetings = state
+        .store
+        .list_goal_meetings(&goal.id, GOAL_GET_MEETINGS_LIMIT)
+        .await?;
+    let active_meeting = meetings.iter().find(|m| m.status.is_active()).cloned();
+    let step_submissions = state
+        .store
+        .list_goal_step_submissions(&goal.id, None)
+        .await?;
+    let experiments = state
+        .store
+        .list_goal_experiments(&goal.id, None, GOAL_GET_EXPERIMENTS_LIMIT)
+        .await?;
+    Ok(json!({
+        "goal": goal,
+        "evidence": evidence,
+        "meeting_configs": meeting_configs,
+        "active_meeting": active_meeting,
+        "meetings": meetings,
+        "step_submissions": step_submissions,
+        "experiments": experiments,
+    }))
 }
 
 #[derive(Debug, Deserialize)]
@@ -346,6 +507,8 @@ struct GoalLinkArgs {
     goal_id: String,
     target_kind: GoalLinkKind,
     target_id: String,
+    #[serde(default)]
+    checklist_item_id: Option<String>,
 }
 
 pub(crate) async fn handle_goal_link(
@@ -356,6 +519,7 @@ pub(crate) async fn handle_goal_link(
     let args: GoalLinkArgs = parse_args(raw)?;
     let goal_id = require_non_empty("goal_id", &args.goal_id)?;
     let target_id = require_non_empty("target_id", &args.target_id)?;
+    let checklist_item_id = clean_opt(args.checklist_item_id.as_deref());
     match args.action {
         LinkAction::Add => {
             let link = state
@@ -364,6 +528,7 @@ pub(crate) async fn handle_goal_link(
                     goal_id,
                     target_kind: args.target_kind,
                     target_id,
+                    checklist_item_id,
                     created_by: caller.agent_id.clone(),
                 })
                 .await?;
@@ -424,6 +589,540 @@ pub(crate) async fn handle_goal_evidence_record(
     Ok(json!({ "evidence": evidence, "goal": goal }))
 }
 
+fn clean_opt(raw: Option<&str>) -> Option<String> {
+    raw.map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToString::to_string)
+}
+
+fn truncate_chars(text: &str, max_chars: usize) -> String {
+    if text.chars().count() <= max_chars {
+        return text.to_string();
+    }
+    text.chars()
+        .take(max_chars)
+        .collect::<String>()
+        .trim_end()
+        .to_string()
+}
+
+fn format_metric_value(value: f64) -> String {
+    if value.fract() == 0.0 && value.abs() < 1e15 {
+        format!("{value:.0}")
+    } else {
+        format!("{value:.4}")
+            .trim_end_matches('0')
+            .trim_end_matches('.')
+            .to_string()
+    }
+}
+
+fn format_experiment_memory_title(experiment: &GoalExperiment) -> String {
+    let clean_title: String = experiment
+        .title
+        .trim()
+        .chars()
+        .map(|c| if c.is_control() { ' ' } else { c })
+        .collect();
+    let raw = format!(
+        "Experiment ({}): {}",
+        experiment.status.as_str(),
+        clean_title
+    );
+    truncate_chars(&raw, MAX_MEMORY_TITLE_CHARS)
+}
+
+fn format_experiment_memory_body(experiment: &GoalExperiment) -> String {
+    let mut sections = Vec::new();
+    let hypothesis = experiment.hypothesis.trim();
+    if !hypothesis.is_empty() {
+        sections.push(format!("**Hypothesis:** {hypothesis}"));
+    }
+    let mut metrics = Vec::new();
+    if let Some(baseline) = experiment.baseline_value {
+        metrics.push(format!("baseline={}", format_metric_value(baseline)));
+    }
+    if let Some(result) = experiment.result_value {
+        metrics.push(format!("result={}", format_metric_value(result)));
+    }
+    if let Some(delta) = experiment.delta {
+        let sign = if delta > 0.0 { "+" } else { "" };
+        metrics.push(format!("delta={sign}{}", format_metric_value(delta)));
+    }
+    if !metrics.is_empty() {
+        sections.push(format!("**Metrics:** {}", metrics.join(", ")));
+    }
+    if let Some(branch) = clean_opt(experiment.branch.as_deref()) {
+        sections.push(format!("**Branch:** `{branch}`"));
+    }
+    if let Some(pr) = experiment.pr_number {
+        sections.push(format!("**PR:** #{pr}"));
+    }
+    if let Some(notes) = clean_opt(experiment.outcome_notes.as_deref()) {
+        sections.push(format!("**Outcome:** {notes}"));
+    }
+    truncate_chars(&sections.join("\n\n"), MAX_MEMORY_BODY_CHARS)
+}
+
+async fn resolve_unique_experiment_memory_slug(
+    state: &McpState,
+    project_slug: &str,
+    base_slug: &str,
+) -> BridgeResult<String> {
+    if state
+        .store
+        .get_memory_by_slug(project_slug, base_slug)
+        .await?
+        .is_none()
+    {
+        return Ok(base_slug.to_string());
+    }
+    for n in 2..=1000u32 {
+        let suffix = format!("-{n}");
+        let max_prefix = MAX_MEMORY_SLUG_CHARS.saturating_sub(suffix.len());
+        let prefix = base_slug
+            .get(..base_slug.len().min(max_prefix))
+            .unwrap_or(base_slug)
+            .trim_end_matches('-');
+        let candidate = if prefix.is_empty() {
+            format!("memory{suffix}")
+        } else {
+            format!("{prefix}{suffix}")
+        };
+        if state
+            .store
+            .get_memory_by_slug(project_slug, &candidate)
+            .await?
+            .is_none()
+        {
+            return Ok(candidate);
+        }
+    }
+    Ok(base_slug.to_string())
+}
+
+async fn maybe_capture_experiment_memory(
+    state: &McpState,
+    caller: &McpCaller,
+    experiment: GoalExperiment,
+) -> BridgeResult<(GoalExperiment, Option<ProjectMemory>)> {
+    let kind = match experiment.status {
+        GoalExperimentStatus::Kept => "decision",
+        GoalExperimentStatus::Discarded => "gotcha",
+        _ => return Ok((experiment, None)),
+    };
+    if experiment.memory_id.is_some() || clean_opt(experiment.outcome_notes.as_deref()).is_none() {
+        return Ok((experiment, None));
+    }
+
+    let status_str = experiment.status.as_str();
+    let title = format_experiment_memory_title(&experiment);
+    let body = format_experiment_memory_body(&experiment);
+    let base_slug = slugify_memory_title(&title);
+    let slug =
+        resolve_unique_experiment_memory_slug(state, &experiment.project_slug, &base_slug).await?;
+    let is_direct_admin = caller.role == AgentRole::Admin
+        && !caller.dispatched
+        && caller.member.is_none()
+        && caller.call.is_none()
+        && caller.held_to.is_none();
+    let mut meta = BTreeMap::new();
+    meta.insert(
+        "goal_id".to_string(),
+        Value::String(experiment.goal_id.clone()),
+    );
+    meta.insert(
+        "experiment_id".to_string(),
+        Value::String(experiment.id.clone()),
+    );
+    meta.insert(
+        "experiment_status".to_string(),
+        Value::String(status_str.to_string()),
+    );
+
+    let memory = state
+        .store
+        .create_memory(CreateProjectMemory {
+            project_slug: experiment.project_slug.clone(),
+            slug: Some(slug),
+            title,
+            body,
+            recall: MemoryRecallMode::Ambient,
+            kind: kind.to_string(),
+            concepts: vec![
+                "goal".to_string(),
+                "experiment".to_string(),
+                status_str.to_string(),
+            ],
+            triggers: Vec::new(),
+            scope: MemoryScope::default(),
+            priority: DEFAULT_MEMORY_PRIORITY,
+            source: if is_direct_admin {
+                MemorySource::Human
+            } else {
+                MemorySource::Agent
+            },
+            repo_path: None,
+            author_id: caller.agent_id.clone(),
+            confidence: if is_direct_admin {
+                MemoryConfidence::Confirmed
+            } else {
+                MemoryConfidence::Inferred
+            },
+            links: vec![MemoryLink {
+                rel: MemoryLinkRel::Evidence,
+                target: format!("goal:{}", experiment.goal_id),
+            }],
+            meta,
+        })
+        .await?;
+
+    state
+        .hooks
+        .on_memory_mutated(&experiment.project_slug, &memory.id, false)
+        .await;
+
+    let linked = state
+        .store
+        .upsert_goal_experiment(UpsertGoalExperiment {
+            id: Some(experiment.id),
+            goal_id: experiment.goal_id,
+            title: experiment.title,
+            hypothesis: experiment.hypothesis,
+            status: experiment.status,
+            branch: experiment.branch,
+            item_id: experiment.item_id,
+            pr_number: experiment.pr_number,
+            baseline_value: experiment.baseline_value,
+            result_value: experiment.result_value,
+            attachment_ids: experiment.attachment_ids,
+            outcome_notes: experiment.outcome_notes,
+            memory_id: Some(memory.id.clone()),
+            proposed_by: experiment.proposed_by,
+        })
+        .await?;
+    Ok((linked, Some(memory)))
+}
+
+#[derive(Debug, Deserialize)]
+struct GoalStepSubmitArgs {
+    goal_id: String,
+    checklist_item_id: String,
+    summary: String,
+    #[serde(default)]
+    proof: Option<String>,
+    #[serde(default)]
+    attachment_ids: Vec<String>,
+    #[serde(default)]
+    item_ids: Vec<String>,
+}
+
+pub(crate) async fn handle_goal_step_submit(
+    state: &McpState,
+    caller: &McpCaller,
+    raw: Value,
+) -> BridgeResult<Value> {
+    let args: GoalStepSubmitArgs = parse_args(raw)?;
+    let goal_id = require_non_empty("goal_id", &args.goal_id)?;
+    let checklist_item_id = require_non_empty("checklist_item_id", &args.checklist_item_id)?;
+    let summary = require_non_empty("summary", &args.summary)?;
+    let goal = state
+        .store
+        .get_goal(&goal_id)
+        .await?
+        .ok_or_else(|| BridgeError::NotFound(format!("goal '{goal_id}'")))?;
+    if !caller
+        .reach(MemberRole::Contributor)
+        .includes(&goal.project_slug)
+    {
+        return Err(BridgeError::Forbidden);
+    }
+
+    let submission = state
+        .store
+        .create_goal_step_submission(SubmitGoalStep {
+            goal_id: goal.id,
+            checklist_item_id,
+            submitted_by: caller.agent_id.clone(),
+            summary,
+            proof: clean_opt(args.proof.as_deref()),
+            attachment_ids: args.attachment_ids,
+            item_ids: args.item_ids,
+        })
+        .await?;
+    let approval_id = submission.approval_id.clone();
+    Ok(json!({
+        "submission": submission,
+        "approval_id": approval_id,
+    }))
+}
+
+#[derive(Debug, Deserialize)]
+struct GoalExperimentUpsertArgs {
+    #[serde(default)]
+    experiment_id: Option<String>,
+    goal_id: String,
+    #[serde(default)]
+    title: Option<String>,
+    #[serde(default)]
+    hypothesis: Option<String>,
+    #[serde(default)]
+    status: Option<GoalExperimentStatus>,
+    #[serde(default)]
+    branch: Option<String>,
+    #[serde(default)]
+    item_id: Option<String>,
+    #[serde(default)]
+    pr_number: Option<u64>,
+    #[serde(default)]
+    baseline_value: Option<f64>,
+    #[serde(default)]
+    result_value: Option<f64>,
+    #[serde(default)]
+    attachment_ids: Option<Vec<String>>,
+    #[serde(default)]
+    outcome_notes: Option<String>,
+}
+
+fn build_experiment_upsert_input(
+    args: GoalExperimentUpsertArgs,
+    experiment_id: Option<String>,
+    goal_id: String,
+    existing: Option<&GoalExperiment>,
+    caller_agent_id: &str,
+) -> BridgeResult<UpsertGoalExperiment> {
+    let title = match args.title {
+        Some(t) => require_non_empty("title", &t)?,
+        None => existing
+            .map(|e| e.title.clone())
+            .ok_or_else(|| BridgeError::InvalidInput("'title' must not be empty".to_string()))?,
+    };
+    Ok(UpsertGoalExperiment {
+        id: experiment_id,
+        goal_id,
+        title,
+        hypothesis: args
+            .hypothesis
+            .or_else(|| existing.map(|e| e.hypothesis.clone()))
+            .unwrap_or_default(),
+        status: args
+            .status
+            .or_else(|| existing.map(|e| e.status))
+            .unwrap_or_default(),
+        branch: args
+            .branch
+            .or_else(|| existing.and_then(|e| e.branch.clone())),
+        item_id: args
+            .item_id
+            .or_else(|| existing.and_then(|e| e.item_id.clone())),
+        pr_number: args
+            .pr_number
+            .or_else(|| existing.and_then(|e| e.pr_number)),
+        baseline_value: args
+            .baseline_value
+            .or_else(|| existing.and_then(|e| e.baseline_value)),
+        result_value: args
+            .result_value
+            .or_else(|| existing.and_then(|e| e.result_value)),
+        attachment_ids: args
+            .attachment_ids
+            .or_else(|| existing.map(|e| e.attachment_ids.clone()))
+            .unwrap_or_default(),
+        outcome_notes: args
+            .outcome_notes
+            .or_else(|| existing.and_then(|e| e.outcome_notes.clone())),
+        memory_id: existing.and_then(|e| e.memory_id.clone()),
+        proposed_by: existing
+            .map_or_else(|| caller_agent_id.to_string(), |e| e.proposed_by.clone()),
+    })
+}
+
+pub(crate) async fn handle_goal_experiment_upsert(
+    state: &McpState,
+    caller: &McpCaller,
+    raw: Value,
+) -> BridgeResult<Value> {
+    let args: GoalExperimentUpsertArgs = parse_args(raw)?;
+    let goal_id = require_non_empty("goal_id", &args.goal_id)?;
+    let goal = state
+        .store
+        .get_goal(&goal_id)
+        .await?
+        .ok_or_else(|| BridgeError::NotFound(format!("goal '{goal_id}'")))?;
+    if !caller
+        .reach(MemberRole::Contributor)
+        .includes(&goal.project_slug)
+    {
+        return Err(BridgeError::Forbidden);
+    }
+
+    let experiment_id = clean_opt(args.experiment_id.as_deref());
+    let existing = match experiment_id.as_deref() {
+        Some(eid) => {
+            let found = state
+                .store
+                .get_goal_experiment(eid)
+                .await?
+                .ok_or_else(|| BridgeError::NotFound(format!("goal experiment '{eid}'")))?;
+            if found.goal_id != goal.id {
+                return Err(BridgeError::NotFound(format!("goal experiment '{eid}'")));
+            }
+            Some(found)
+        }
+        None => None,
+    };
+
+    let input = build_experiment_upsert_input(
+        args,
+        experiment_id,
+        goal.id,
+        existing.as_ref(),
+        &caller.agent_id,
+    )?;
+    let saved = state.store.upsert_goal_experiment(input).await?;
+    let (experiment, memory) = maybe_capture_experiment_memory(state, caller, saved).await?;
+    let memory_id = experiment.memory_id.clone();
+    Ok(json!({
+        "experiment": experiment,
+        "memory_id": memory_id,
+        "memory": memory,
+    }))
+}
+
+#[derive(Debug, Deserialize)]
+struct GoalExperimentListArgs {
+    goal_id: String,
+    #[serde(default)]
+    status: Option<GoalExperimentStatus>,
+    #[serde(default)]
+    limit: Option<usize>,
+}
+
+pub(crate) async fn handle_goal_experiment_list(
+    state: &McpState,
+    caller: &McpCaller,
+    raw: Value,
+) -> BridgeResult<Value> {
+    let args: GoalExperimentListArgs = parse_args(raw)?;
+    let goal_id = require_non_empty("goal_id", &args.goal_id)?;
+    let goal = state
+        .store
+        .get_goal(&goal_id)
+        .await?
+        .ok_or_else(|| BridgeError::NotFound(format!("goal '{goal_id}'")))?;
+    if !caller
+        .reach(MemberRole::Viewer)
+        .includes(&goal.project_slug)
+    {
+        return Err(BridgeError::Forbidden);
+    }
+    let experiments = state
+        .store
+        .list_goal_experiments(
+            &goal.id,
+            args.status,
+            args.limit.unwrap_or(DEFAULT_GOAL_EXPERIMENTS_LIMIT),
+        )
+        .await?;
+    Ok(json!({
+        "goal_id": goal.id,
+        "count": experiments.len(),
+        "experiments": experiments,
+    }))
+}
+
+#[derive(Debug, Deserialize)]
+struct GoalMeetingFinalizeArgs {
+    meeting_id: String,
+    summary: String,
+    #[serde(default)]
+    decisions: Vec<String>,
+    #[serde(default)]
+    tasks_created: Vec<String>,
+    #[serde(default)]
+    blockers: Vec<String>,
+    #[serde(default)]
+    experiments_proposed: Vec<String>,
+    #[serde(default)]
+    needs_human: Vec<String>,
+}
+
+fn clean_recap_list(field: &str, items: Vec<String>) -> BridgeResult<Vec<String>> {
+    let mut cleaned = Vec::new();
+    for raw in items {
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        if trimmed.chars().count() > MAX_MEETING_RECAP_ITEM_CHARS {
+            return Err(BridgeError::InvalidInput(format!(
+                "'{field}' entry exceeds {MAX_MEETING_RECAP_ITEM_CHARS} characters"
+            )));
+        }
+        cleaned.push(trimmed.to_string());
+    }
+    if cleaned.len() > MAX_MEETING_RECAP_LIST_ITEMS {
+        return Err(BridgeError::InvalidInput(format!(
+            "'{field}' exceeds {MAX_MEETING_RECAP_LIST_ITEMS} items"
+        )));
+    }
+    Ok(cleaned)
+}
+
+pub(crate) async fn handle_goal_meeting_finalize(
+    state: &McpState,
+    caller: &McpCaller,
+    raw: Value,
+) -> BridgeResult<Value> {
+    let args: GoalMeetingFinalizeArgs = parse_args(raw)?;
+    let meeting_id = require_non_empty("meeting_id", &args.meeting_id)?;
+    let summary = require_non_empty("summary", &args.summary)?;
+    if summary.chars().count() > MAX_MEETING_RECAP_SUMMARY_CHARS {
+        return Err(BridgeError::InvalidInput(format!(
+            "'summary' exceeds {MAX_MEETING_RECAP_SUMMARY_CHARS} characters"
+        )));
+    }
+
+    let meeting = state
+        .store
+        .get_goal_meeting(&meeting_id)
+        .await?
+        .ok_or_else(|| BridgeError::NotFound(format!("goal meeting '{meeting_id}'")))?;
+    if !caller
+        .reach(MemberRole::Contributor)
+        .includes(&meeting.project_slug)
+    {
+        return Err(BridgeError::Forbidden);
+    }
+    if !matches!(
+        meeting.status,
+        GoalMeetingStatus::Committing | GoalMeetingStatus::Discussing
+    ) {
+        return Err(BridgeError::Conflict(format!(
+            "cannot finalize goal meeting '{}' in status '{}' (expected 'committing' or 'discussing')",
+            meeting.id, meeting.status
+        )));
+    }
+
+    let recap = GoalMeetingRecap {
+        summary,
+        decisions: clean_recap_list("decisions", args.decisions)?,
+        tasks_created: clean_recap_list("tasks_created", args.tasks_created)?,
+        blockers: clean_recap_list("blockers", args.blockers)?,
+        experiments_proposed: clean_recap_list("experiments_proposed", args.experiments_proposed)?,
+        needs_human: clean_recap_list("needs_human", args.needs_human)?,
+    };
+    let finalized = state
+        .store
+        .finalize_goal_meeting(&meeting.id, recap, None)
+        .await?;
+    let recap_out = finalized.recap.clone();
+    Ok(json!({
+        "meeting": finalized,
+        "recap": recap_out,
+    }))
+}
+
 #[cfg(test)]
 mod tests {
     use bridge_core::{Goal, GoalCheckinCadence};
@@ -451,6 +1150,8 @@ mod tests {
             stop_after_flat_checkins: 3,
             thread_id: None,
             autonomy: bridge_core::GoalAutonomy::default(),
+            paused_reason: None,
+            paused_at: None,
             created_by: "neon-mac".to_string(),
             created_at: String::new(),
             updated_at: String::new(),

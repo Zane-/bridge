@@ -77,8 +77,23 @@ test('creates a qualitative checklist goal on fullscreen /goal/:id with tabs, se
   expect(created?.thread_id).toBeTruthy();
   await expect(page).toHaveURL(new RegExp(`/goal/${created!.id}$`));
 
+  // Header actions stay tucked inside the top-right 3-dot menu directly left of Settings.
+  const actionsBtn = page.getByRole('button', { name: 'Goal actions' });
+  const settingsBtn = page.getByRole('button', { name: 'Goal settings' });
+  await expect(actionsBtn).toBeVisible();
+  await expect(settingsBtn).toBeVisible();
+  const [actionsBox, settingsBox] = await Promise.all([
+    actionsBtn.boundingBox(),
+    settingsBtn.boundingBox(),
+  ]);
+  expect(actionsBox && settingsBox && actionsBox.x < settingsBox.x).toBe(true);
+  await expect(page.getByRole('button', { name: 'Activate Goal' })).toHaveCount(0);
+  await expect(
+    page.getByRole('button', { name: 'Open discussion thread for Polish editor responsiveness' }),
+  ).toHaveCount(0);
+
   // Open Goal Settings to inspect Autonomy Level, Goal Crew, and edit daily turn budget.
-  await page.getByRole('button', { name: 'Goal settings' }).click();
+  await settingsBtn.click();
   await expect(page.getByText('Goal Settings').first()).toBeVisible();
   await expect(page.getByText('Goal Autonomy')).toHaveCount(0);
   await expect(page.getByText('AUTONOMY LEVEL').first()).toBeVisible();
@@ -95,9 +110,36 @@ test('creates a qualitative checklist goal on fullscreen /goal/:id with tabs, se
   await page.getByRole('button', { name: 'Save goal settings' }).click();
   await expect(page.getByText('45 turns / day (UTC) · daily turn budget').first()).toBeVisible();
 
-  // Activate the goal and confirm Round 1 check-in kicks off automatically.
+  // Open the Goal actions dropdown menu to activate the goal, then confirm Round 1 check-in kicks off.
+  await actionsBtn.click();
+  await expect(
+    page.getByRole('button', { name: 'Open discussion thread for Polish editor responsiveness' }),
+  ).toBeVisible();
   await page.getByRole('button', { name: 'Activate Goal' }).click();
-  await expect(page.getByRole('button', { name: /Run check-in for Polish editor responsiveness/ })).toBeVisible();
+  await expect(page.getByRole('button', { name: 'Activate Goal' })).toHaveCount(0);
+  // Active-goal actions remain hidden until the three-dot menu is opened.
+  await expect(page.getByRole('button', { name: 'Start Meeting' })).toHaveCount(0);
+  await expect(page.getByRole('button', { name: 'Plan Next Wave' })).toHaveCount(0);
+  await expect(
+    page.getByRole('button', { name: /Run check-in for Polish editor responsiveness/ }),
+  ).toHaveCount(0);
+  await expect(page.getByRole('button', { name: 'Pause' })).toHaveCount(0);
+
+  // Re-open the Goal actions dropdown to verify active actions and inline Pause confirmation.
+  await actionsBtn.click();
+  await expect(page.getByRole('button', { name: 'Start Meeting' })).toBeVisible();
+  await expect(page.getByRole('button', { name: 'Plan Next Wave' })).toBeVisible();
+  await expect(
+    page.getByRole('button', { name: /Run check-in for Polish editor responsiveness/ }),
+  ).toBeVisible();
+  await page.getByRole('button', { name: 'Pause' }).click();
+  await expect(page.getByText('Pause this goal?')).toBeVisible();
+  await page.getByRole('button', { name: 'Keep active' }).click();
+  await expect(page.getByRole('button', { name: 'Pause' })).toBeVisible();
+  await page
+    .getByRole('button', { name: 'Dismiss goal actions menu' })
+    .click({ position: { x: 16, y: 16 } });
+  await expect(page.getByRole('button', { name: 'Start Meeting' })).toHaveCount(0);
   await expect
     .poll(async () => {
       const res = await page.request.get(`${hub.url}/api/goals/${created!.id}/checkins`);
@@ -178,9 +220,13 @@ test('creates a qualitative checklist goal on fullscreen /goal/:id with tabs, se
   await expect(visibleText(page, '1 in progress')).toBeVisible();
   await expect(visibleText(page, 'Optimize brush frame pacing')).toBeVisible();
 
-  // Re-open the fullscreen goal detail page and jump to its dedicated conversation thread.
+  // Re-open the fullscreen goal detail page and jump to its dedicated conversation thread via Goal actions.
   await page.getByRole('button', { name: 'Open goal Polish editor responsiveness' }).click();
   await expect(page).toHaveURL(new RegExp(`/goal/${created!.id}$`));
+  await expect(
+    page.getByRole('button', { name: 'Open discussion thread for Polish editor responsiveness' }),
+  ).toHaveCount(0);
+  await page.getByRole('button', { name: 'Goal actions' }).click();
   await page
     .getByRole('button', { name: 'Open discussion thread for Polish editor responsiveness' })
     .click();

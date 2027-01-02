@@ -6,6 +6,7 @@ import {
   Platform,
   Pressable,
   ScrollView,
+  StyleSheet,
   Text,
   useWindowDimensions,
   View,
@@ -174,6 +175,96 @@ function RecapListBlock({
   );
 }
 
+interface GoalActionMenuRowProps {
+  icon: IconName;
+  label: string;
+  subtitle?: string;
+  accessibilityLabel?: string;
+  tone?: 'default' | 'accent' | 'warning';
+  busy?: boolean;
+  disabled?: boolean;
+  onPress: () => void;
+}
+
+function GoalActionMenuRow({
+  icon,
+  label,
+  subtitle,
+  accessibilityLabel,
+  tone = 'default',
+  busy = false,
+  disabled = false,
+  onPress,
+}: GoalActionMenuRowProps) {
+  const { colors } = useAppTheme();
+  const iconColor =
+    tone === 'warning'
+      ? colors.warning
+      : tone === 'accent'
+        ? colors.accent
+        : colors.textSecondary;
+  const iconBg =
+    tone === 'warning'
+      ? colors.warningSoft
+      : tone === 'accent'
+        ? colors.accentSoft
+        : colors.surfaceMuted;
+  const labelColor =
+    tone === 'warning'
+      ? colors.warning
+      : tone === 'accent'
+        ? colors.accent
+        : colors.text;
+
+  return (
+    <Pressable
+      accessibilityRole="button"
+      accessibilityLabel={accessibilityLabel ?? label}
+      accessibilityState={{ disabled: disabled || busy, busy }}
+      disabled={disabled || busy}
+      onPress={onPress}
+      style={({ pressed }) => ({
+        flexDirection: 'row',
+        alignItems: 'center',
+        gap: spacing.sm,
+        paddingHorizontal: spacing.md,
+        paddingVertical: 10,
+        minHeight: MIN_TOUCH_TARGET,
+        backgroundColor: pressed ? colors.surfaceRaised : 'transparent',
+        opacity: disabled || busy ? 0.5 : 1,
+      })}
+    >
+      <View
+        style={{
+          width: 28,
+          height: 28,
+          borderRadius: radius.sm,
+          borderCurve: 'continuous',
+          backgroundColor: iconBg,
+          alignItems: 'center',
+          justifyContent: 'center',
+        }}
+      >
+        {busy ? (
+          <BridgeLoader size="xs" color={iconColor} accessibilityLabel={label} />
+        ) : (
+          <Icon name={icon} size={15} color={iconColor} />
+        )}
+      </View>
+      <View style={{ flex: 1, minWidth: 0 }}>
+        <Text numberOfLines={1} style={[typography.subhead, { color: labelColor, fontWeight: '600' }]}>
+          {label}
+        </Text>
+        {subtitle ? (
+          <Text numberOfLines={1} style={[typography.caption, { color: colors.textMuted }]}>
+            {subtitle}
+          </Text>
+        ) : null}
+      </View>
+    </Pressable>
+  );
+}
+
 export function GoalDetailScreen({
   goalId,
   initialTab = 'overview',
@@ -183,7 +274,7 @@ export function GoalDetailScreen({
 }) {
   const { colors } = useAppTheme();
   const insets = useSafeAreaInsets();
-  const { width } = useWindowDimensions();
+  const { width, height } = useWindowDimensions();
   const isDesktop = width >= DESKTOP_BREAKPOINT;
   const router = useRouter();
   const {
@@ -246,6 +337,8 @@ export function GoalDetailScreen({
 
   const [confirmPause, setConfirmPause] = useState(false);
   const [confirmDelete, setConfirmDelete] = useState(false);
+  const [actionsMenuOpen, setActionsMenuOpen] = useState(false);
+  const [actionsMenuTop, setActionsMenuTop] = useState<number | null>(null);
   const [settingsOpen, setSettingsOpen] = useState(false);
   const [meetingEditorOpen, setMeetingEditorOpen] = useState(false);
   const [editingMeetingConfig, setEditingMeetingConfig] = useState<GoalMeetingConfig | null>(null);
@@ -264,6 +357,7 @@ export function GoalDetailScreen({
   const evidenceReqRef = useRef(0);
   const activeGoalIdRef = useRef(goalId);
   const activeEvidenceFilterRef = useRef<EvidenceFilter>(evidenceFilter);
+  const actionsButtonRef = useRef<React.ComponentRef<typeof View>>(null);
 
   useEffect(() => {
     setActiveTab(initialTab);
@@ -386,6 +480,7 @@ export function GoalDetailScreen({
     setExperiments([]);
     setConfirmPause(false);
     setConfirmDelete(false);
+    setActionsMenuOpen(false);
     setSettingsOpen(false);
     setMeetingEditorOpen(false);
     setLinkPickerOpen(false);
@@ -469,6 +564,31 @@ export function GoalDetailScreen({
     setRefreshing(true);
     void fetchDetail({ isRefresh: true });
   }, [fetchDetail]);
+
+  const closeActionsMenu = useCallback(() => {
+    setActionsMenuOpen(false);
+    setConfirmPause(false);
+  }, []);
+
+  const handleOpenActionsMenu = useCallback(() => {
+    selectionHaptic();
+    setConfirmPause(false);
+    const fallbackTop = insets.top + spacing.sm + 36 + 8;
+    const trigger = actionsButtonRef.current;
+    if (trigger && typeof trigger.measureInWindow === 'function') {
+      trigger.measureInWindow((_x, y, _w, h) => {
+        if (Number.isFinite(y) && Number.isFinite(h) && h > 0) {
+          setActionsMenuTop(Math.max(spacing.sm, Math.round(y + h + 6)));
+        } else {
+          setActionsMenuTop(fallbackTop);
+        }
+        setActionsMenuOpen(true);
+      });
+    } else {
+      setActionsMenuTop(fallbackTop);
+      setActionsMenuOpen(true);
+    }
+  }, [insets.top]);
 
   const projectSlug = goal?.project_slug ?? '';
   const projectMilestones = useMemo(
@@ -929,11 +1049,19 @@ export function GoalDetailScreen({
   );
   const canEditAutonomy = Boolean(isAdmin && goal?.autonomy);
   const canOpenSettings = canEditBudgetAndCadence || canEditAutonomy;
+  const canRunActiveAdminActions = Boolean(isAdmin && goal?.status === 'active');
+  const canOpenThread = Boolean(goal?.thread_id);
   const canPause = Boolean(canWrite && goal?.status === 'active');
   const canActivate = Boolean(
     isAdmin &&
       goal &&
       (goal.status === 'draft' || goal.status === 'paused' || goal.status === 'stalled'),
+  );
+  const hasPrimaryActions = canRunActiveAdminActions || canOpenThread;
+  const hasLifecycleActions = canActivate || canPause;
+  const hasGoalActions = hasPrimaryActions || hasLifecycleActions;
+  const anyHeaderActionBusy = Boolean(
+    startingMeetingId || triggeringPlan || runningCheckin,
   );
   const canMarkMet = Boolean(
     isAdmin &&
@@ -941,6 +1069,17 @@ export function GoalDetailScreen({
       (goal.status === 'active' || goal.status === 'paused' || goal.status === 'stalled'),
   );
   const canArchive = Boolean(isAdmin && goal && goal.status !== 'archived');
+  const resolvedActionsMenuTop = actionsMenuTop ?? insets.top + spacing.sm + 36 + 8;
+  const popoverShadow =
+    Platform.OS === 'web'
+      ? { boxShadow: colors.shadowCard }
+      : {
+          shadowColor: '#000',
+          shadowOpacity: colors.mode === 'dark' ? 0.45 : 0.16,
+          shadowRadius: 16,
+          shadowOffset: { width: 0, height: 8 },
+          elevation: 12,
+        };
 
   const checklistStepTextById = useMemo(() => {
     const map = new Map<string, string>();
@@ -1449,30 +1588,90 @@ export function GoalDetailScreen({
               <View style={{ flex: 1 }} />
             )}
 
-            {goal && canOpenSettings ? (
-              <Pressable
-                accessibilityRole="button"
-                accessibilityLabel="Goal settings"
-                onPress={() => setSettingsOpen(true)}
-                style={({ pressed }) => ({
-                  width: MIN_TOUCH_TARGET,
-                  height: MIN_TOUCH_TARGET,
+            {goal && (hasGoalActions || canOpenSettings) ? (
+              <View
+                style={{
+                  flexDirection: 'row',
                   alignItems: 'center',
-                  justifyContent: 'center',
-                  borderRadius: radius.full,
-                  borderWidth: 1,
-                  borderColor: settingsOpen ? colors.accentBorder : colors.border,
-                  backgroundColor:
-                    settingsOpen || pressed ? colors.accentSoft : colors.surfaceRaised,
-                })}
+                  gap: spacing.sm,
+                  flexShrink: 0,
+                }}
               >
-                <Icon
-                  name="settings"
-                  size={18}
-                  filled={settingsOpen}
-                  color={settingsOpen ? colors.accent : colors.textSecondary}
-                />
-              </Pressable>
+                {hasGoalActions ? (
+                  <View ref={actionsButtonRef} collapsable={false}>
+                    <Pressable
+                      accessibilityRole="button"
+                      accessibilityLabel="Goal actions"
+                      accessibilityState={{ expanded: actionsMenuOpen }}
+                      hitSlop={4}
+                      onPress={handleOpenActionsMenu}
+                      style={({ pressed }) => ({
+                        width: 36,
+                        height: 36,
+                        alignItems: 'center',
+                        justifyContent: 'center',
+                        borderRadius: radius.full,
+                        borderWidth: 1,
+                        borderColor:
+                          actionsMenuOpen || pressed ? colors.accentBorder : colors.border,
+                        backgroundColor:
+                          actionsMenuOpen || pressed ? colors.accentSoft : colors.surfaceRaised,
+                      })}
+                    >
+                      <Icon
+                        name="more"
+                        size={17}
+                        color={actionsMenuOpen ? colors.accent : colors.textSecondary}
+                      />
+                      {anyHeaderActionBusy && !actionsMenuOpen ? (
+                        <View
+                          pointerEvents="none"
+                          style={{
+                            position: 'absolute',
+                            top: 5,
+                            right: 5,
+                            width: 6,
+                            height: 6,
+                            borderRadius: 3,
+                            backgroundColor: colors.accent,
+                          }}
+                        />
+                      ) : null}
+                    </Pressable>
+                  </View>
+                ) : null}
+
+                {canOpenSettings ? (
+                  <Pressable
+                    accessibilityRole="button"
+                    accessibilityLabel="Goal settings"
+                    hitSlop={4}
+                    onPress={() => {
+                      selectionHaptic();
+                      setSettingsOpen(true);
+                    }}
+                    style={({ pressed }) => ({
+                      width: 36,
+                      height: 36,
+                      alignItems: 'center',
+                      justifyContent: 'center',
+                      borderRadius: radius.full,
+                      borderWidth: 1,
+                      borderColor:
+                        settingsOpen || pressed ? colors.accentBorder : colors.border,
+                      backgroundColor:
+                        settingsOpen || pressed ? colors.accentSoft : colors.surfaceRaised,
+                    })}
+                  >
+                    <Icon
+                      name="settings"
+                      size={17}
+                      filled={settingsOpen}
+                      color={settingsOpen ? colors.accent : colors.textSecondary}
+                    />
+                  </Pressable>
+                ) : null}
+              </View>
             ) : null}
           </View>
 
@@ -1482,227 +1681,6 @@ export function GoalDetailScreen({
               <Text style={[typography.title, { color: colors.text }]} numberOfLines={2}>
                 {goal.title}
               </Text>
-
-              {/* Primary Mission Action Buttons */}
-              <View style={{ flexDirection: 'row', flexWrap: 'wrap', gap: spacing.xs }}>
-                {isAdmin && goal.status === 'active' ? (
-                  <Pressable
-                    accessibilityRole="button"
-                    accessibilityLabel={`Start meeting for ${goal.title}`}
-                    disabled={Boolean(startingMeetingId) || Boolean(activeMeeting) || mutating}
-                    onPress={() => void handleStartMeeting(firstEnabledConfig?.id)}
-                    style={({ pressed }) => ({
-                      flexDirection: 'row',
-                      alignItems: 'center',
-                      gap: 5,
-                      minHeight: 34,
-                      paddingHorizontal: spacing.md,
-                      borderRadius: radius.md,
-                      backgroundColor: colors.accent,
-                      opacity:
-                        Boolean(startingMeetingId) || Boolean(activeMeeting) || mutating
-                          ? 0.45
-                          : pressed
-                            ? 0.82
-                            : 1,
-                    })}
-                  >
-                    {startingMeetingId ? (
-                      <BridgeLoader size={12} color={colors.onAccent} />
-                    ) : (
-                      <Icon name="message" size={13} color={colors.onAccent} />
-                    )}
-                    <Text style={[typography.caption, { color: colors.onAccent, fontWeight: '700' }]}>
-                      {activeMeeting ? 'Meeting Active' : 'Start Meeting'}
-                    </Text>
-                  </Pressable>
-                ) : null}
-
-                {isAdmin && goal.status === 'active' ? (
-                  <Pressable
-                    accessibilityRole="button"
-                    accessibilityLabel={`Plan next wave for ${goal.title}`}
-                    disabled={triggeringPlan || mutating}
-                    onPress={() => void handleTriggerPlan()}
-                    style={({ pressed }) => ({
-                      flexDirection: 'row',
-                      alignItems: 'center',
-                      gap: 5,
-                      minHeight: 34,
-                      paddingHorizontal: spacing.md,
-                      borderRadius: radius.md,
-                      backgroundColor: colors.accentSoft,
-                      borderWidth: 1,
-                      borderColor: colors.accentBorder,
-                      opacity: triggeringPlan || mutating ? 0.5 : pressed ? 0.78 : 1,
-                    })}
-                  >
-                    {triggeringPlan ? (
-                      <BridgeLoader size={12} tone="accent" />
-                    ) : (
-                      <Icon name="sparkles" size={13} color={colors.accent} />
-                    )}
-                    <Text style={[typography.caption, { color: colors.accent, fontWeight: '700' }]}>
-                      {triggeringPlan ? 'Planning…' : 'Plan Next Wave'}
-                    </Text>
-                  </Pressable>
-                ) : null}
-
-                {isAdmin && goal.status === 'active' ? (
-                  <Pressable
-                    accessibilityRole="button"
-                    accessibilityLabel={`Run check-in for ${goal.title}`}
-                    disabled={runningCheckin || mutating}
-                    onPress={() => void handleRunCheckin()}
-                    style={({ pressed }) => ({
-                      flexDirection: 'row',
-                      alignItems: 'center',
-                      gap: 5,
-                      minHeight: 34,
-                      paddingHorizontal: spacing.md,
-                      borderRadius: radius.md,
-                      backgroundColor: colors.surfaceRaised,
-                      borderWidth: 1,
-                      borderColor: colors.border,
-                      opacity: runningCheckin || mutating ? 0.5 : pressed ? 0.78 : 1,
-                    })}
-                  >
-                    {runningCheckin ? (
-                      <BridgeLoader size={12} tone="accent" />
-                    ) : (
-                      <Icon name="refresh" size={13} color={colors.text} />
-                    )}
-                    <Text style={[typography.caption, { color: colors.text, fontWeight: '700' }]}>
-                      {runningCheckin ? 'Running…' : 'Run Check-in'}
-                    </Text>
-                  </Pressable>
-                ) : null}
-
-                {goal.thread_id ? (
-                  <Pressable
-                    accessibilityRole="button"
-                    accessibilityLabel={`Open discussion thread for ${goal.title}`}
-                    onPress={() => router.push(`/thread/${encodeURIComponent(goal.thread_id!)}`)}
-                    style={({ pressed }) => ({
-                      flexDirection: 'row',
-                      alignItems: 'center',
-                      gap: 5,
-                      minHeight: 34,
-                      paddingHorizontal: spacing.md,
-                      borderRadius: radius.md,
-                      backgroundColor: colors.surfaceRaised,
-                      borderWidth: 1,
-                      borderColor: colors.border,
-                      opacity: pressed ? 0.78 : 1,
-                    })}
-                  >
-                    <Icon name="chat" size={13} color={colors.text} />
-                    <Text style={[typography.caption, { color: colors.text, fontWeight: '700' }]}>
-                      Goal Thread
-                    </Text>
-                  </Pressable>
-                ) : null}
-
-                {canActivate ? (
-                  <Pressable
-                    accessibilityRole="button"
-                    disabled={mutating}
-                    onPress={() => void handleStatusChange('active')}
-                    style={({ pressed }) => ({
-                      minHeight: 34,
-                      paddingHorizontal: spacing.md,
-                      justifyContent: 'center',
-                      borderRadius: radius.md,
-                      backgroundColor: colors.accent,
-                      opacity: mutating ? 0.5 : pressed ? 0.78 : 1,
-                    })}
-                  >
-                    <Text style={[typography.caption, { color: colors.onAccent, fontWeight: '700' }]}>
-                      {goal.status === 'draft' ? 'Activate Goal' : 'Resume Goal'}
-                    </Text>
-                  </Pressable>
-                ) : null}
-
-                {canPause && !confirmPause ? (
-                  <Pressable
-                    accessibilityRole="button"
-                    disabled={mutating}
-                    onPress={() => setConfirmPause(true)}
-                    style={({ pressed }) => ({
-                      minHeight: 34,
-                      paddingHorizontal: spacing.md,
-                      justifyContent: 'center',
-                      borderRadius: radius.md,
-                      backgroundColor: colors.warningSoft,
-                      borderWidth: 1,
-                      borderColor: colors.warningBorder,
-                      opacity: mutating ? 0.5 : pressed ? 0.78 : 1,
-                    })}
-                  >
-                    <Text style={[typography.caption, { color: colors.warning, fontWeight: '700' }]}>
-                      Pause
-                    </Text>
-                  </Pressable>
-                ) : null}
-              </View>
-
-              {/* Inline Pause Confirmation */}
-              {confirmPause && canPause ? (
-                <View
-                  style={{
-                    padding: spacing.sm + 2,
-                    borderRadius: radius.md,
-                    backgroundColor: colors.warningSoft,
-                    borderWidth: 1,
-                    borderColor: colors.warningBorder,
-                    flexDirection: 'row',
-                    alignItems: 'center',
-                    justifyContent: 'space-between',
-                    flexWrap: 'wrap',
-                    gap: spacing.sm,
-                  }}
-                >
-                  <Text style={[typography.caption, { color: colors.text, fontWeight: '600', flex: 1, minWidth: 160 }]}>
-                    {`Pause this goal? Auto-drive, scheduled meetings, and check-ins stop until resumed.${isAdmin ? '' : ' Only an admin can resume it.'}`}
-                  </Text>
-                  <View style={{ flexDirection: 'row', gap: spacing.xs }}>
-                    <Pressable
-                      accessibilityRole="button"
-                      disabled={mutating}
-                      onPress={() => setConfirmPause(false)}
-                      style={{
-                        minHeight: 34,
-                        paddingHorizontal: spacing.md,
-                        borderRadius: radius.sm,
-                        borderWidth: 1,
-                        borderColor: colors.border,
-                        backgroundColor: colors.surface,
-                        justifyContent: 'center',
-                      }}
-                    >
-                      <Text style={[typography.caption, { color: colors.text, fontWeight: '600' }]}>
-                        Keep active
-                      </Text>
-                    </Pressable>
-                    <Pressable
-                      accessibilityRole="button"
-                      disabled={mutating}
-                      onPress={() => void handleStatusChange('paused')}
-                      style={{
-                        minHeight: 34,
-                        paddingHorizontal: spacing.md,
-                        borderRadius: radius.sm,
-                        backgroundColor: colors.accent,
-                        justifyContent: 'center',
-                      }}
-                    >
-                      <Text style={[typography.caption, { color: colors.onAccent, fontWeight: '700' }]}>
-                        Pause goal
-                      </Text>
-                    </Pressable>
-                  </View>
-                </View>
-              ) : null}
 
               {/* Live Mission Control Status Strip + Daily Turn Burn Mini-Bar */}
               {missionState ? (
@@ -3668,6 +3646,289 @@ export function GoalDetailScreen({
       </BridgeRefreshScrollView>
 
       {/* Modals */}
+      {goal && hasGoalActions && actionsMenuOpen ? (
+        <Modal
+          visible
+          transparent
+          animationType="fade"
+          onRequestClose={closeActionsMenu}
+        >
+          <View
+            style={{
+              flex: 1,
+              backgroundColor:
+                colors.mode === 'dark' ? 'rgba(2, 6, 23, 0.42)' : 'rgba(15, 23, 42, 0.22)',
+            }}
+          >
+            <Pressable
+              accessibilityRole="button"
+              accessibilityLabel="Dismiss goal actions menu"
+              onPress={closeActionsMenu}
+              style={StyleSheet.absoluteFill}
+            />
+            <View
+              style={[
+                {
+                  position: 'absolute',
+                  top: resolvedActionsMenuTop,
+                  right: isDesktop ? spacing.lg : spacing.md,
+                  width: Math.min(284, Math.max(248, width - spacing.lg * 2)),
+                  maxHeight: Math.max(
+                    220,
+                    height - resolvedActionsMenuTop - insets.bottom - spacing.md,
+                  ),
+                  backgroundColor: colors.surface,
+                  borderRadius: radius.md,
+                  borderCurve: 'continuous',
+                  borderWidth: 1,
+                  borderColor: colors.border,
+                },
+                popoverShadow,
+              ]}
+            >
+              <View
+                style={{
+                  borderRadius: radius.md - 1,
+                  borderCurve: 'continuous',
+                  overflow: 'hidden',
+                }}
+              >
+                <ScrollView
+                  bounces={false}
+                  showsVerticalScrollIndicator={false}
+                  contentContainerStyle={{ paddingVertical: 4 }}
+                >
+                  {canRunActiveAdminActions ? (
+                    <>
+                      <GoalActionMenuRow
+                        icon="message"
+                        label={startingMeetingId ? 'Starting Meeting…' : 'Start Meeting'}
+                        subtitle={
+                          activeMeeting
+                            ? 'Meeting in progress'
+                            : 'Kick off a crew strategy sync'
+                        }
+                        accessibilityLabel="Start Meeting"
+                        tone={activeMeeting ? 'default' : 'accent'}
+                        busy={Boolean(startingMeetingId)}
+                        disabled={Boolean(startingMeetingId) || Boolean(activeMeeting) || mutating}
+                        onPress={() => {
+                          selectionHaptic();
+                          void handleStartMeeting(firstEnabledConfig?.id).finally(() => {
+                            setActionsMenuOpen(false);
+                          });
+                        }}
+                      />
+                      <GoalActionMenuRow
+                        icon="sparkles"
+                        label={triggeringPlan ? 'Planning…' : 'Plan Next Wave'}
+                        subtitle="Queue the next wave of tasks"
+                        accessibilityLabel="Plan Next Wave"
+                        tone="accent"
+                        busy={triggeringPlan}
+                        disabled={triggeringPlan || mutating}
+                        onPress={() => {
+                          selectionHaptic();
+                          void handleTriggerPlan().finally(() => {
+                            setActionsMenuOpen(false);
+                          });
+                        }}
+                      />
+                      <GoalActionMenuRow
+                        icon="refresh"
+                        label={runningCheckin ? 'Running…' : 'Run Check-in'}
+                        subtitle="Measure progress & post update"
+                        accessibilityLabel={`Run check-in for ${goal.title}`}
+                        busy={runningCheckin}
+                        disabled={runningCheckin || mutating}
+                        onPress={() => {
+                          selectionHaptic();
+                          void handleRunCheckin().finally(() => {
+                            setActionsMenuOpen(false);
+                          });
+                        }}
+                      />
+                    </>
+                  ) : null}
+
+                  {goal.thread_id ? (
+                    <GoalActionMenuRow
+                      icon="chat"
+                      label="Goal Thread"
+                      subtitle="Open discussion & updates"
+                      accessibilityLabel={`Open discussion thread for ${goal.title}`}
+                      onPress={() => {
+                        selectionHaptic();
+                        closeActionsMenu();
+                        router.push(`/thread/${encodeURIComponent(goal.thread_id!)}`);
+                      }}
+                    />
+                  ) : null}
+
+                  {hasPrimaryActions && hasLifecycleActions ? (
+                    <View
+                      style={{
+                        height: 1,
+                        backgroundColor: colors.borderSubtle,
+                        marginVertical: 4,
+                      }}
+                    />
+                  ) : null}
+
+                  {canActivate ? (
+                    <GoalActionMenuRow
+                      icon="play"
+                      label={goal.status === 'draft' ? 'Activate Goal' : 'Resume Goal'}
+                      subtitle={
+                        goal.status === 'draft'
+                          ? 'Start autonomous loop & check-ins'
+                          : 'Resume auto-drive & scheduled meetings'
+                      }
+                      accessibilityLabel={
+                        goal.status === 'draft' ? 'Activate Goal' : 'Resume Goal'
+                      }
+                      tone="accent"
+                      busy={mutating}
+                      disabled={mutating}
+                      onPress={() => {
+                        selectionHaptic();
+                        void handleStatusChange('active').finally(() => {
+                          setActionsMenuOpen(false);
+                        });
+                      }}
+                    />
+                  ) : null}
+
+                  {canPause ? (
+                    confirmPause ? (
+                      <View
+                        style={{
+                          gap: spacing.xs + 2,
+                          paddingHorizontal: spacing.md,
+                          paddingVertical: spacing.sm + 2,
+                          backgroundColor: colors.warningSoft,
+                          marginHorizontal: 4,
+                          marginVertical: 2,
+                          borderRadius: radius.sm,
+                          borderCurve: 'continuous',
+                          borderWidth: 1,
+                          borderColor: colors.warningBorder,
+                        }}
+                      >
+                        <View style={{ gap: 2 }}>
+                          <Text
+                            style={[
+                              typography.subhead,
+                              { color: colors.text, fontWeight: '700', fontSize: 13 },
+                            ]}
+                          >
+                            Pause this goal?
+                          </Text>
+                          <Text
+                            style={[
+                              typography.caption,
+                              { color: colors.textSecondary, lineHeight: 16 },
+                            ]}
+                          >
+                            {`Auto-drive, scheduled meetings, and check-ins stop until resumed.${isAdmin ? '' : ' Only an admin can resume it.'}`}
+                          </Text>
+                        </View>
+                        <View style={{ flexDirection: 'row', gap: spacing.xs }}>
+                          <Pressable
+                            accessibilityRole="button"
+                            accessibilityLabel="Keep active"
+                            disabled={mutating}
+                            onPress={() => {
+                              selectionHaptic();
+                              setConfirmPause(false);
+                            }}
+                            style={({ pressed }) => ({
+                              flex: 1,
+                              minHeight: 36,
+                              paddingHorizontal: spacing.sm,
+                              borderRadius: radius.sm,
+                              borderCurve: 'continuous',
+                              borderWidth: 1,
+                              borderColor: colors.border,
+                              backgroundColor: colors.surface,
+                              alignItems: 'center',
+                              justifyContent: 'center',
+                              opacity: mutating ? 0.5 : pressed ? 0.78 : 1,
+                            })}
+                          >
+                            <Text
+                              style={[
+                                typography.caption,
+                                { color: colors.textSecondary, fontWeight: '700' },
+                              ]}
+                            >
+                              Keep active
+                            </Text>
+                          </Pressable>
+                          <Pressable
+                            accessibilityRole="button"
+                            accessibilityLabel="Pause goal"
+                            disabled={mutating}
+                            onPress={() => {
+                              if (Platform.OS !== 'web') {
+                                void Haptics.notificationAsync(
+                                  Haptics.NotificationFeedbackType.Warning,
+                                ).catch(() => {});
+                              }
+                              void handleStatusChange('paused').finally(() => {
+                                setActionsMenuOpen(false);
+                              });
+                            }}
+                            style={({ pressed }) => ({
+                              flex: 1,
+                              minHeight: 36,
+                              paddingHorizontal: spacing.sm,
+                              borderRadius: radius.sm,
+                              borderCurve: 'continuous',
+                              backgroundColor: colors.accent,
+                              flexDirection: 'row',
+                              alignItems: 'center',
+                              justifyContent: 'center',
+                              gap: 5,
+                              opacity: mutating ? 0.6 : pressed ? 0.82 : 1,
+                            })}
+                          >
+                            {mutating ? (
+                              <BridgeLoader size={12} color={colors.onAccent} />
+                            ) : null}
+                            <Text
+                              style={[
+                                typography.caption,
+                                { color: colors.onAccent, fontWeight: '700' },
+                              ]}
+                            >
+                              Pause goal
+                            </Text>
+                          </Pressable>
+                        </View>
+                      </View>
+                    ) : (
+                      <GoalActionMenuRow
+                        icon="pause"
+                        label="Pause Goal"
+                        subtitle="Stop auto-drive & scheduled check-ins"
+                        accessibilityLabel="Pause"
+                        tone="warning"
+                        disabled={mutating}
+                        onPress={() => {
+                          selectionHaptic();
+                          setConfirmPause(true);
+                        }}
+                      />
+                    )
+                  ) : null}
+                </ScrollView>
+              </View>
+            </View>
+          </View>
+        </Modal>
+      ) : null}
+
       {goal && canOpenSettings ? (
         <GoalSettingsModal
           visible={settingsOpen}

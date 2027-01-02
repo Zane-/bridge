@@ -1,0 +1,51 @@
+schema: bridge-flow/v1
+id: wake-author-ci-fail
+version: "1.0.0"
+name: Wake Author on GitHub CI Failure
+description: Notify the PR author in the item thread whenever GitHub CI checks transition to a failing state.
+enabled: true
+source: builtin
+builtin_id: wake-author-ci-fail
+category: github
+tags:
+  - autopilot
+  - workflow
+  - ci
+  - wakeup
+concurrency:
+  key: "wake-ci-fail:{{trigger.head_sha}}"
+  policy: skip_if_running
+  max_active: 2
+limits:
+  max_steps_executed: 15
+  max_duration_secs: 180
+  max_subflow_depth: 3
+  cooldown_secs: 120
+  max_runs_per_day: 30
+  on_budget_exceeded: skip
+trigger:
+  use: github.ci_status
+  with:
+    status: failed
+    target_scope: pull_requests
+    ignore_drafts: true
+    cooldown_secs: 120
+steps:
+  - id: fetch_checks
+    name: Fetch Failed CI Check Details
+    use: github.ci_checks
+    with:
+      item_id: "{{trigger.item_id}}"
+  - id: notify_author
+    name: Wake PR Author on CI Failure
+    use: bridge.thread_post
+    with:
+      project_slug: "{{flow.project_slug}}"
+      channel: "item:{{trigger.item_id}}"
+      mentions:
+        - author
+      body: |
+        GitHub CI checks failed on PR #{{trigger.pr_number}} @ {{trigger.head_sha}}.
+        Failing checks: {{trigger.failed_check_names}}
+      wake: true
+      external_ref: "autopilot:wake-author-ci-fail:{{trigger.item_id}}:{{trigger.head_sha}}"

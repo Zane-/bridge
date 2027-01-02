@@ -10,7 +10,7 @@ use bridge_core::{
 };
 use uuid::Uuid;
 
-use crate::hooks::{BridgeHooks, NoopBridgeHooks};
+use crate::hooks::{BridgeHooks, FlowRuntimeHooks, NoopBridgeHooks, NoopFlowRuntimeHooks};
 use crate::member::MemberScope;
 use crate::reach::ProjectReach;
 use crate::throttle::MemoryThrottler;
@@ -189,6 +189,7 @@ pub struct McpState {
     pub store: Arc<dyn BridgeStore>,
     /// Optional external bridge callbacks (GitHub sync and review posting).
     pub hooks: Arc<dyn BridgeHooks>,
+    flow_hooks: Arc<dyn FlowRuntimeHooks>,
     throttler: Arc<MemoryThrottler>,
     wait_presence_heartbeat_interval: Duration,
     sessions: RwLock<BTreeSet<String>>,
@@ -207,10 +208,24 @@ impl McpState {
         Self {
             store,
             hooks,
+            flow_hooks: Arc::new(NoopFlowRuntimeHooks),
             throttler: Arc::new(MemoryThrottler::disabled()),
             wait_presence_heartbeat_interval: WAIT_PRESENCE_HEARTBEAT_INTERVAL,
             sessions: RwLock::new(BTreeSet::new()),
         }
+    }
+
+    /// Attaches a [`FlowRuntimeHooks`] implementation backed by the Hub's Flow execution engine.
+    #[must_use]
+    pub fn with_flow_hooks(mut self, flow_hooks: Arc<dyn FlowRuntimeHooks>) -> Self {
+        self.flow_hooks = flow_hooks;
+        self
+    }
+
+    /// Returns the attached [`FlowRuntimeHooks`] implementation.
+    #[must_use]
+    pub fn flow_hooks(&self) -> &dyn FlowRuntimeHooks {
+        self.flow_hooks.as_ref()
     }
 
     /// Attaches a host memory-pressure [`MemoryThrottler`] for MCP `tools/call` admission control.

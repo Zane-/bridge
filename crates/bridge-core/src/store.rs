@@ -4325,6 +4325,299 @@ pub trait BridgeStore: Send + Sync {
         Ok(false)
     }
 
+    // --- Bridge Flows (workflows, blocks, drafts, runs, step events, trigger state) ---
+
+    /// Lists Flows for `project_slug` filtered by `all | user | builtin`, merging the embedded
+    /// built-in catalog, per-project enable/override rows, user flows, and legacy autopilots.
+    async fn list_flows(
+        &self,
+        project_slug: &str,
+        filter: crate::FlowListFilter,
+    ) -> BridgeResult<Vec<crate::FlowRecord>> {
+        let _ = (project_slug, filter);
+        Ok(Vec::new())
+    }
+
+    /// Fetches a single Flow by `(project_slug, flow_id)` (resolving user, built-in, or legacy rows).
+    async fn get_flow(
+        &self,
+        project_slug: &str,
+        flow_id: &str,
+    ) -> BridgeResult<Option<crate::FlowRecord>> {
+        let _ = (project_slug, flow_id);
+        Ok(None)
+    }
+
+    /// Creates or updates a Flow record and broadcasts [`HubEvent::FlowUpdated`].
+    async fn upsert_flow(&self, input: crate::UpsertFlowInput) -> BridgeResult<crate::FlowRecord> {
+        let _ = input;
+        Err(flows_unsupported())
+    }
+
+    /// Enables or disables a Flow (including per-project overrides for built-in Flows).
+    async fn set_flow_enabled(
+        &self,
+        project_slug: &str,
+        flow_id: &str,
+        enabled: bool,
+    ) -> BridgeResult<crate::FlowRecord> {
+        let _ = (project_slug, flow_id, enabled);
+        Err(flows_unsupported())
+    }
+
+    /// Deletes a user Flow (or resets a built-in override) and broadcasts [`HubEvent::FlowDeleted`].
+    async fn delete_flow(&self, project_slug: &str, flow_id: &str) -> BridgeResult<bool> {
+        let _ = (project_slug, flow_id);
+        Ok(false)
+    }
+
+    /// Clones a built-in Flow into an editable user Flow (`source = user`).
+    async fn clone_builtin_flow(
+        &self,
+        project_slug: &str,
+        builtin_id: &str,
+        new_name: Option<&str>,
+        new_id: Option<&str>,
+        created_by: &str,
+    ) -> BridgeResult<crate::FlowRecord> {
+        let _ = (project_slug, builtin_id, new_name, new_id, created_by);
+        Err(flows_unsupported())
+    }
+
+    /// Lists custom YAML+Markdown Flow blocks stored for `project_slug`.
+    async fn list_flow_blocks(
+        &self,
+        project_slug: &str,
+        kind: Option<crate::BlockKind>,
+    ) -> BridgeResult<Vec<crate::StoredFlowBlock>> {
+        let _ = (project_slug, kind);
+        Ok(Vec::new())
+    }
+
+    /// Fetches a single custom YAML+Markdown Flow block by `(project_slug, block_id)`.
+    async fn get_flow_block(
+        &self,
+        project_slug: &str,
+        block_id: &str,
+    ) -> BridgeResult<Option<crate::StoredFlowBlock>> {
+        let _ = (project_slug, block_id);
+        Ok(None)
+    }
+
+    /// Creates or updates a custom YAML+Markdown Flow block and broadcasts [`HubEvent::FlowBlockUpdated`].
+    async fn upsert_flow_block(
+        &self,
+        input: crate::UpsertFlowBlockInput,
+    ) -> BridgeResult<crate::StoredFlowBlock> {
+        let _ = input;
+        Err(flows_unsupported())
+    }
+
+    /// Deletes a custom YAML+Markdown Flow block, returning `true` if a row existed.
+    async fn delete_flow_block(&self, project_slug: &str, block_id: &str) -> BridgeResult<bool> {
+        let _ = (project_slug, block_id);
+        Ok(false)
+    }
+
+    /// Creates a new conversational [`crate::FlowDraft`] session (`revision = 1`).
+    async fn create_flow_draft(
+        &self,
+        input: crate::CreateFlowDraftInput,
+    ) -> BridgeResult<crate::FlowDraft> {
+        let _ = input;
+        Err(flows_unsupported())
+    }
+
+    /// Fetches a [`crate::FlowDraft`] by ID.
+    async fn get_flow_draft(&self, draft_id: &str) -> BridgeResult<Option<crate::FlowDraft>> {
+        let _ = draft_id;
+        Ok(None)
+    }
+
+    /// Lists active conversational [`crate::FlowDraft`] sessions for `project_slug`.
+    async fn list_active_flow_drafts(
+        &self,
+        project_slug: &str,
+    ) -> BridgeResult<Vec<crate::FlowDraft>> {
+        let _ = project_slug;
+        Ok(Vec::new())
+    }
+
+    /// Atomically applies [`crate::FlowPatchOp`]s against optimistic `base_revision`.
+    /// Returns [`crate::BridgeError::Conflict`] when `base_revision` is stale.
+    async fn apply_flow_draft_patch(
+        &self,
+        draft_id: &str,
+        base_revision: u64,
+        ops: &[crate::FlowPatchOp],
+        actor_kind: crate::DraftActorKind,
+        actor_id: &str,
+    ) -> BridgeResult<(crate::FlowDraft, crate::FlowDraftPatchSummary)> {
+        let _ = (draft_id, base_revision, ops, actor_kind, actor_id);
+        Err(flows_unsupported())
+    }
+
+    /// Updates a [`crate::FlowDraft`]'s lifecycle status (`active | publishing | published | discarded`).
+    async fn update_flow_draft_status(
+        &self,
+        draft_id: &str,
+        status: crate::FlowDraftStatus,
+        flow_id: Option<&str>,
+    ) -> BridgeResult<crate::FlowDraft> {
+        let _ = (draft_id, status, flow_id);
+        Err(flows_unsupported())
+    }
+
+    /// Attaches a linked Bridge `ForumThread` ID to a [`crate::FlowDraft`].
+    async fn set_flow_draft_thread_id(
+        &self,
+        draft_id: &str,
+        thread_id: &str,
+    ) -> BridgeResult<crate::FlowDraft> {
+        let _ = (draft_id, thread_id);
+        Err(flows_unsupported())
+    }
+
+    /// Records a new [`crate::FlowRun`] and broadcasts [`HubEvent::FlowRunUpdated`].
+    async fn create_flow_run(
+        &self,
+        input: crate::CreateFlowRunInput,
+    ) -> BridgeResult<crate::FlowRun> {
+        let _ = input;
+        Err(flows_unsupported())
+    }
+
+    /// Updates an existing [`crate::FlowRun`] and broadcasts [`HubEvent::FlowRunUpdated`].
+    async fn update_flow_run(
+        &self,
+        run_id: &str,
+        patch: crate::UpdateFlowRunInput,
+    ) -> BridgeResult<crate::FlowRun> {
+        let _ = (run_id, patch);
+        Err(flows_unsupported())
+    }
+
+    /// Lists Flow runs matching `filter`, ordered newest-first.
+    async fn list_flow_runs(
+        &self,
+        filter: crate::FlowRunFilter,
+    ) -> BridgeResult<Vec<crate::FlowRun>> {
+        let _ = filter;
+        Ok(Vec::new())
+    }
+
+    /// Fetches a [`crate::FlowRun`] along with its chronological append-only step event log.
+    async fn get_flow_run_with_events(
+        &self,
+        run_id: &str,
+    ) -> BridgeResult<Option<crate::FlowRunWithEvents>> {
+        let _ = run_id;
+        Ok(None)
+    }
+
+    /// Appends a secret-redacted [`crate::FlowStepEvent`] and broadcasts [`HubEvent::FlowStepEventRecorded`].
+    async fn append_flow_step_event(
+        &self,
+        input: crate::AppendFlowStepEventInput,
+    ) -> BridgeResult<crate::FlowStepEvent> {
+        let _ = input;
+        Err(flows_unsupported())
+    }
+
+    /// Attaches a linked "Debug with Agent" thread ID to a [`crate::FlowRun`].
+    async fn set_flow_run_debug_thread(
+        &self,
+        run_id: &str,
+        thread_id: &str,
+    ) -> BridgeResult<crate::FlowRun> {
+        let _ = (run_id, thread_id);
+        Err(flows_unsupported())
+    }
+
+    /// Assembles a complete, secret-redacted [`crate::FlowDebugContext`] for a failed/inspected run.
+    async fn build_flow_run_debug_context(
+        &self,
+        run_id: &str,
+        step_id: Option<&str>,
+    ) -> BridgeResult<crate::FlowDebugContext> {
+        let _ = (run_id, step_id);
+        Err(flows_unsupported())
+    }
+
+    /// Fetches durable trigger cursor / deduplication state for `(flow_id, trigger_key)`.
+    async fn get_flow_trigger_state(
+        &self,
+        flow_id: &str,
+        trigger_key: &str,
+    ) -> BridgeResult<Option<crate::FlowTriggerState>> {
+        let _ = (flow_id, trigger_key);
+        Ok(None)
+    }
+
+    /// Creates or updates durable trigger cursor / deduplication state.
+    async fn upsert_flow_trigger_state(
+        &self,
+        state: crate::FlowTriggerState,
+    ) -> BridgeResult<crate::FlowTriggerState> {
+        let _ = state;
+        Err(flows_unsupported())
+    }
+
+    /// Checks whether `dedupe_key` has already fired for `flow_id`.
+    async fn has_fired_flow_dedupe_key(
+        &self,
+        flow_id: &str,
+        dedupe_key: &str,
+    ) -> BridgeResult<bool> {
+        let _ = (flow_id, dedupe_key);
+        Ok(false)
+    }
+
+    /// Counts `waiting_approval` and recent `failed` runs for the **Flows** tab badge (`needsYou.flows`).
+    async fn count_needs_you_flows(
+        &self,
+        project_slug: Option<&str>,
+    ) -> BridgeResult<crate::FlowNeedsYouCounts> {
+        let _ = project_slug;
+        Ok(crate::FlowNeedsYouCounts::default())
+    }
+
+    /// Computes UTC-day non-dry-run execution count, USD spend, cooldown remaining, and budget
+    /// health (`ok | warning | exceeded`) for `(project_slug, flow_id)`.
+    async fn get_flow_daily_usage(
+        &self,
+        project_slug: &str,
+        flow_id: &str,
+    ) -> BridgeResult<crate::FlowUsageSummary> {
+        let _ = (project_slug, flow_id);
+        Ok(crate::FlowUsageSummary::default())
+    }
+
+    /// Fetches the most recent real (non-dry-run) trigger event for `flow_id`, falling back to
+    /// the latest real run in `project_slug` whose Flow uses `trigger_id` (powers "Dry Run with
+    /// Last Real Event").
+    async fn get_last_real_trigger_event(
+        &self,
+        project_slug: &str,
+        flow_id: &str,
+        trigger_id: &str,
+    ) -> BridgeResult<Option<crate::FlowLastTriggerEvent>> {
+        let _ = (project_slug, flow_id, trigger_id);
+        Ok(None)
+    }
+
+    /// Appends a secret-redacted streaming trace entry to the latest step event for
+    /// `(run_id, step_id)` and broadcasts [`HubEvent::FlowStepTraceAppended`].
+    async fn append_flow_step_trace(
+        &self,
+        run_id: &str,
+        step_id: &str,
+        entry: serde_json::Value,
+    ) -> BridgeResult<()> {
+        let _ = (run_id, step_id, entry);
+        Ok(())
+    }
+
     // --- Live event stream ---
 
     /// Subscribes to live [`HubEvent`] notifications for SSE streams and `bridge_wait`.
@@ -4343,4 +4636,8 @@ fn context_hooks_unsupported() -> crate::BridgeError {
     crate::BridgeError::Storage(
         "context hook settings are not implemented for this store".to_string(),
     )
+}
+
+fn flows_unsupported() -> crate::BridgeError {
+    crate::BridgeError::Storage("flows are not implemented for this store".to_string())
 }

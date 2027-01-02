@@ -17,6 +17,7 @@ pub(crate) mod events;
 mod files;
 mod findings;
 mod floor;
+mod flows;
 mod goals;
 mod handoff;
 mod item_diff;
@@ -93,6 +94,7 @@ pub fn api_router() -> Router<AppState> {
         .merge(verifications::routes())
         .merge(leases::routes())
         .merge(autopilots::routes())
+        .merge(flows::routes())
         .merge(skills::routes())
         .merge(memories::routes())
         .merge(context::routes())

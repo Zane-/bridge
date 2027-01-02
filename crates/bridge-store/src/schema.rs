@@ -1261,6 +1261,150 @@ CREATE INDEX IF NOT EXISTS idx_run_hook_traces_project_created
 
 CREATE UNIQUE INDEX IF NOT EXISTS idx_run_hook_traces_dedup
     ON run_hook_traces (project_slug, run_id, hook_id, phase);
+
+CREATE TABLE IF NOT EXISTS flows (
+    id TEXT NOT NULL,
+    project_slug TEXT NOT NULL,
+    name TEXT NOT NULL,
+    description TEXT NOT NULL DEFAULT '',
+    spec_yaml TEXT NOT NULL,
+    spec_json TEXT NOT NULL,
+    source TEXT NOT NULL DEFAULT 'user',
+    builtin_id TEXT,
+    enabled INTEGER NOT NULL DEFAULT 1,
+    trigger_kind TEXT NOT NULL,
+    created_by TEXT NOT NULL,
+    last_run_id TEXT,
+    last_run_state TEXT,
+    last_run_at TEXT,
+    run_count INTEGER NOT NULL DEFAULT 0,
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL,
+    PRIMARY KEY (project_slug, id)
+);
+
+CREATE INDEX IF NOT EXISTS idx_flows_project_source
+    ON flows (project_slug, source, updated_at DESC, id ASC);
+
+CREATE INDEX IF NOT EXISTS idx_flows_project_builtin
+    ON flows (project_slug, builtin_id)
+    WHERE builtin_id IS NOT NULL;
+
+CREATE TABLE IF NOT EXISTS flow_blocks (
+    id TEXT NOT NULL,
+    project_slug TEXT NOT NULL,
+    kind TEXT NOT NULL,
+    version TEXT NOT NULL,
+    markdown TEXT NOT NULL,
+    metadata_json TEXT NOT NULL,
+    source TEXT NOT NULL DEFAULT 'project_db',
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL,
+    PRIMARY KEY (project_slug, id)
+);
+
+CREATE INDEX IF NOT EXISTS idx_flow_blocks_project_kind
+    ON flow_blocks (project_slug, kind, id ASC);
+
+CREATE TABLE IF NOT EXISTS flow_drafts (
+    id TEXT PRIMARY KEY NOT NULL,
+    project_slug TEXT NOT NULL,
+    flow_id TEXT,
+    revision INTEGER NOT NULL DEFAULT 1,
+    status TEXT NOT NULL DEFAULT 'active',
+    thread_id TEXT,
+    assigned_agent_id TEXT,
+    spec_json TEXT NOT NULL,
+    draft_blocks_json TEXT NOT NULL DEFAULT '[]',
+    validation_json TEXT NOT NULL DEFAULT '{\"valid\":true,\"diagnostics\":[]}',
+    last_patch_json TEXT,
+    created_by TEXT NOT NULL DEFAULT '',
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_flow_drafts_project_status
+    ON flow_drafts (project_slug, status, updated_at DESC, id ASC);
+
+CREATE TABLE IF NOT EXISTS flow_runs (
+    id TEXT PRIMARY KEY NOT NULL,
+    flow_id TEXT NOT NULL,
+    project_slug TEXT NOT NULL,
+    status TEXT NOT NULL DEFAULT 'queued',
+    is_dry_run INTEGER NOT NULL DEFAULT 0,
+    trigger_event_id TEXT,
+    trigger_payload_json TEXT NOT NULL DEFAULT 'null',
+    mutation_plan_json TEXT NOT NULL DEFAULT '[]',
+    started_at TEXT NOT NULL,
+    finished_at TEXT,
+    duration_ms INTEGER,
+    total_tokens INTEGER NOT NULL DEFAULT 0,
+    cost_usd REAL NOT NULL DEFAULT 0.0,
+    failed_step_id TEXT,
+    error_json TEXT,
+    parent_run_id TEXT,
+    forked_from_step_id TEXT,
+    debug_thread_id TEXT,
+    approval_id TEXT,
+    started_by TEXT NOT NULL DEFAULT ''
+);
+
+CREATE INDEX IF NOT EXISTS idx_flow_runs_project_started
+    ON flow_runs (project_slug, started_at DESC, id DESC);
+
+CREATE INDEX IF NOT EXISTS idx_flow_runs_flow_started
+    ON flow_runs (project_slug, flow_id, started_at DESC, id DESC);
+
+CREATE INDEX IF NOT EXISTS idx_flow_runs_status
+    ON flow_runs (project_slug, status, is_dry_run, started_at DESC);
+
+CREATE INDEX IF NOT EXISTS idx_flow_runs_project_dry_started
+    ON flow_runs (project_slug, is_dry_run, flow_id, started_at DESC);
+
+CREATE TABLE IF NOT EXISTS flow_step_events (
+    id TEXT PRIMARY KEY NOT NULL,
+    run_id TEXT NOT NULL REFERENCES flow_runs(id) ON DELETE CASCADE,
+    seq INTEGER NOT NULL,
+    step_id TEXT NOT NULL,
+    block_id TEXT NOT NULL,
+    state TEXT NOT NULL,
+    attempt INTEGER NOT NULL DEFAULT 1,
+    raw_inputs_json TEXT,
+    resolved_inputs_json TEXT,
+    output_json TEXT,
+    trace_json TEXT,
+    error_json TEXT,
+    redacted_secrets_json TEXT NOT NULL DEFAULT '[]',
+    duration_ms INTEGER,
+    tokens_used INTEGER NOT NULL DEFAULT 0,
+    cost_usd REAL NOT NULL DEFAULT 0.0,
+    created_at TEXT NOT NULL,
+    UNIQUE (run_id, seq)
+);
+
+CREATE INDEX IF NOT EXISTS idx_flow_step_events_run_seq
+    ON flow_step_events (run_id, seq ASC);
+
+CREATE TABLE IF NOT EXISTS flow_trigger_state (
+    flow_id TEXT NOT NULL,
+    trigger_key TEXT NOT NULL,
+    cursor_json TEXT NOT NULL DEFAULT 'null',
+    last_fired_at TEXT,
+    next_fire_at TEXT,
+    dedupe_key TEXT,
+    PRIMARY KEY (flow_id, trigger_key)
+);
+
+CREATE INDEX IF NOT EXISTS idx_flow_trigger_state_dedupe
+    ON flow_trigger_state (flow_id, dedupe_key)
+    WHERE dedupe_key IS NOT NULL;
+
+CREATE TABLE IF NOT EXISTS flow_trigger_fired_dedupes (
+    flow_id TEXT NOT NULL,
+    dedupe_key TEXT NOT NULL,
+    fired_at TEXT NOT NULL,
+    PRIMARY KEY (flow_id, dedupe_key)
+);
 ";
 
 /// Configures `SQLite` pragmas and applies idempotent DDL + additive migrations.
@@ -1296,6 +1440,7 @@ pub(crate) fn init_schema(conn: &Connection) -> BridgeResult<()> {
     ensure_forum_threads_columns(conn)?;
     ensure_memory_settings_columns(conn)?;
     ensure_project_skill_columns(conn)?;
+    ensure_flow_columns(conn)?;
     ensure_search_fts(conn)?;
     ensure_memories_fts(conn)?;
     crate::milestones::backfill_milestone_threads(conn)?;
@@ -1326,6 +1471,51 @@ fn ensure_project_skill_columns(conn: &Connection) -> BridgeResult<()> {
              ON project_skills (is_global, project_slug, LOWER(name));",
     )
     .map_err(|err| map_sqlite_err("create project_skills global index", &err))?;
+    Ok(())
+}
+
+/// Ensures Flows tables gain additive columns idempotently across schema revisions.
+fn ensure_flow_columns(conn: &Connection) -> BridgeResult<()> {
+    let flow_cols = table_columns(conn, "flows")?;
+    for (col, ty) in [
+        ("last_run_id", "TEXT"),
+        ("last_run_state", "TEXT"),
+        ("last_run_at", "TEXT"),
+        ("run_count", "INTEGER NOT NULL DEFAULT 0"),
+    ] {
+        if !flow_cols.contains(col) {
+            conn.execute(&format!("ALTER TABLE flows ADD COLUMN {col} {ty}"), [])
+                .map_err(|err| map_sqlite_err(&format!("add flows.{col}"), &err))?;
+        }
+    }
+
+    let draft_cols = table_columns(conn, "flow_drafts")?;
+    for (col, ty) in [
+        (
+            "validation_json",
+            "TEXT NOT NULL DEFAULT '{\"valid\":true,\"diagnostics\":[]}'",
+        ),
+        ("created_by", "TEXT NOT NULL DEFAULT ''"),
+    ] {
+        if !draft_cols.contains(col) {
+            conn.execute(
+                &format!("ALTER TABLE flow_drafts ADD COLUMN {col} {ty}"),
+                [],
+            )
+            .map_err(|err| map_sqlite_err(&format!("add flow_drafts.{col}"), &err))?;
+        }
+    }
+
+    let run_cols = table_columns(conn, "flow_runs")?;
+    for (col, ty) in [
+        ("approval_id", "TEXT"),
+        ("started_by", "TEXT NOT NULL DEFAULT ''"),
+    ] {
+        if !run_cols.contains(col) {
+            conn.execute(&format!("ALTER TABLE flow_runs ADD COLUMN {col} {ty}"), [])
+                .map_err(|err| map_sqlite_err(&format!("add flow_runs.{col}"), &err))?;
+        }
+    }
     Ok(())
 }
 

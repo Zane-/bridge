@@ -1,3 +1,4 @@
+import { useRouter } from 'expo-router';
 import React, { useCallback, useEffect, useMemo, useState } from 'react';
 import {
   Pressable,
@@ -362,6 +363,7 @@ export interface AutopilotsViewProps {
 
 export function AutopilotsView({ projectSlug, embedded = false }: AutopilotsViewProps = {}) {
   const { colors } = useAppTheme();
+  const router = useRouter();
   const {
     api,
     activeProjectSlug,
@@ -705,6 +707,41 @@ export function AutopilotsView({ projectSlug, embedded = false }: AutopilotsView
 
   const body = (
     <>
+      {/* Migration Banner -> New Flows Tab */}
+      <Pressable
+        accessibilityRole="button"
+        onPress={() => router.replace('/flows' as never)}
+        style={({ pressed }) => ({
+          flexDirection: 'row',
+          alignItems: 'center',
+          justifyContent: 'space-between',
+          gap: spacing.sm,
+          padding: spacing.md,
+          borderRadius: radius.lg,
+          borderCurve: 'continuous',
+          backgroundColor: colors.accentSoft,
+          borderWidth: 1,
+          borderColor: colors.accentBorder,
+          opacity: pressed ? 0.8 : 1,
+        })}
+      >
+        <View style={{ flexDirection: 'row', alignItems: 'center', gap: spacing.sm, flex: 1, minWidth: 0 }}>
+          <Icon name="flows" size={18} color={colors.accent} />
+          <View style={{ flex: 1, minWidth: 0, gap: 2 }}>
+            <Text style={[typography.subhead, { color: colors.text, fontWeight: '700' }]}>
+              Autopilots are now Built-in Flows
+            </Text>
+            <Text style={[typography.caption, { color: colors.textSecondary }]}>
+              Open the Flows tab for visual workflows, Dry Run, Replay Stepper, and Built-ins.
+            </Text>
+          </View>
+        </View>
+        <View style={{ flexDirection: 'row', alignItems: 'center', gap: 4 }}>
+          <Text style={[typography.caption, { color: colors.accent, fontWeight: '700' }]}>Open Flows</Text>
+          <Icon name="chevron-right" size={14} color={colors.accent} />
+        </View>
+      </Pressable>
+
       {/* Header & Guardrail Summary */}
       <View
         style={{

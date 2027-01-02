@@ -30,15 +30,16 @@ import {
 
 const BRIDGE_EMBLEM = require('@/assets/images/bridge.png');
 
-type PrimaryHref = '/' | '/chat' | '/reviews' | '/board';
+type PrimaryHref = '/' | '/chat' | '/reviews' | '/board' | '/flows';
 
-type PrimaryTabKey = 'now' | 'chat' | 'reviews' | 'board';
+type PrimaryTabKey = 'now' | 'chat' | 'reviews' | 'board' | 'flows';
 
 const PRIMARY_TABS: { key: PrimaryTabKey; href: PrimaryHref; label: string; icon: IconName }[] = [
   { key: 'now', href: '/', label: 'Activity', icon: 'now' },
   { key: 'chat', href: '/chat', label: 'Chat', icon: 'chat' },
   { key: 'reviews', href: '/reviews', label: 'Reviews', icon: 'reviews' },
   { key: 'board', href: '/board', label: 'Work', icon: 'board' },
+  { key: 'flows', href: '/flows', label: 'Flows', icon: 'flows' },
 ];
 
 function isTabActive(pathname: string, href: PrimaryHref): boolean {
@@ -223,6 +224,7 @@ export default function WebTabLayout() {
     connectionState,
     lastSyncedAt,
     totalUnread,
+    flowsNeedsYouCount,
   } = useBridgeStore();
   const { voiceEnabled, activeCall } = useVoiceAvailability();
   const needsYou = useNeedsYouCounts();
@@ -231,6 +233,7 @@ export default function WebTabLayout() {
     chat: totalUnread,
     reviews: needsYou.reviews,
     board: 0,
+    flows: flowsNeedsYouCount,
   };
   const [pickerOpen, setPickerOpen] = useState(false);
   const [filesOpen, setFilesOpen] = useState(false);

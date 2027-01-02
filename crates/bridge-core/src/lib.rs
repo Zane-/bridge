@@ -16,6 +16,7 @@ pub mod diff;
 pub mod error;
 pub mod files;
 pub mod floor;
+pub mod flow;
 pub mod github_repo;
 pub mod goal;
 pub mod goal_checkin;
@@ -124,6 +125,32 @@ pub use floor::{
     MAX_UNPROMPTED_DRAFTS, ROUTE_ANSWER_SECS, ROUTE_MAX_LINES, ROUTE_MIN_INTERVAL_SECS,
     ROUTE_MIN_WORDS, ROUTE_PAUSE_MS, RouteAgent, RouteAsk, RouteDecision, RouteLine,
     SPEECH_STUCK_SECS, STALE_AFTER_LINES, STALE_AFTER_SECS,
+};
+pub use flow::{
+    AppendFlowStepEventInput, BlockCategory, BlockKind, BlockLayer, BlockMarkdownSections,
+    BlockRuntime, BudgetExceededAction, ConcurrencyPolicy, CreateFlowDraftInput,
+    CreateFlowRunInput, CrystallizedProvenance, DEFAULT_FLOW_COOLDOWN_SECS,
+    DEFAULT_FLOW_MAX_ACTIVE, DEFAULT_MAX_DURATION_SECS, DEFAULT_MAX_STEPS_EXECUTED,
+    DEFAULT_MAX_SUBFLOW_DEPTH, DiagnosticSeverity, DraftActorKind, DraftBlockEntry,
+    DraftBlockPromoteTarget, DryRunConfig, DryRunMode, FLOW_ACTION_SCHEMA_V1,
+    FLOW_DEBUG_EXTERNAL_REF_PREFIX, FLOW_DRAFT_EDIT_EXTERNAL_REF_PREFIX, FLOW_EXTERNAL_REF_PREFIX,
+    FLOW_SCHEMA_V1, FLOW_TRIGGER_SCHEMA_V1, FlowBlockDefinition, FlowBudgetPolicy,
+    FlowBudgetStatus, FlowConcurrencyConfig, FlowDebugContext, FlowDraft, FlowDraftPatchSummary,
+    FlowDraftStatus, FlowErrorInfo, FlowEvalEnv, FlowLastTriggerEvent, FlowLimits,
+    FlowLimitsConfig, FlowListFilter, FlowModelPolicy, FlowNeedsYouCounts, FlowPatchOp,
+    FlowPortSpec, FlowRecord, FlowRegistry, FlowRetryPolicy, FlowRun, FlowRunFilter, FlowRunState,
+    FlowRunWithEvents, FlowSource, FlowSpec, FlowStepEvent, FlowStepNode, FlowStepTraceEntry,
+    FlowTriggerSpec, FlowTriggerState, FlowUsageSummary, FlowValidationDiagnostic,
+    FlowValidationReport, MAX_STEPS_EXECUTED_LIMIT, MutationPlanItem, PortUiMeta, SideEffects,
+    StepState, StoredFlowBlock, TemplateStepRef, UpdateFlowRunInput, UpsertFlowBlockInput,
+    UpsertFlowInput, all_legacy_autopilot_builtin_flows, apply_flow_patch,
+    autopilot_recipe_to_flow_spec, autopilot_rule_to_flow_spec, convert_legacy_placeholders,
+    eval_condition, eval_expression, extract_secret_refs_from_value, extract_step_refs,
+    extract_template_expressions, find_step, format_canvas_edit_note, format_schema_repair_prompt,
+    interval_mins_to_cron, is_truthy, parse_block_markdown, parse_flow_yaml,
+    parse_markdown_sections, parse_yaml_to_json, redact_json_value, render_block_markdown,
+    render_flow_yaml, resolve_template_string, resolve_template_value, simple_glob_match,
+    split_frontmatter, validate_block_id, validate_block_output, validate_flow_spec,
 };
 pub use github_repo::{
     CreateGitHubRepo, GITIGNORE_TEMPLATES, GitHubRepoInfo, LICENSES, RepoVisibility,
@@ -306,7 +333,8 @@ pub use types::{
     ProjectMembership, PushDevice, RedeemInvite, ReleaseSeen, ResourceLock, ReviewFinding,
     ReviewRecord, ReviewVerdict, SearchHitKind, SearchScope, SessionRoute, SessionState, StallKind,
     StalledItem, StoredAgentAvatar, StoredAttachment, StoredProjectIcon, StoredUserAvatar,
-    THREAD_CATEGORY_GOALS, THREAD_CATEGORY_MILESTONES, THREAD_TAG_GOAL_DRAFT, ThreadFollow,
+    THREAD_CATEGORY_FLOWS, THREAD_CATEGORY_GOALS, THREAD_CATEGORY_MILESTONES,
+    THREAD_TAG_FLOW_DEBUG, THREAD_TAG_FLOW_DRAFT, THREAD_TAG_GOAL_DRAFT, ThreadFollow,
     ThreadWakeMode, TokenRecord, TypingIndicator, UserProfile, WorkItem,
     extract_merge_approval_pr_number, extract_pr_number_from_target,
     has_unchecked_acceptance_criteria, is_merge_approval_action_kind,

@@ -1,0 +1,41 @@
+schema: bridge-flow/v1
+id: auto-merge-ci-green
+version: "1.0.0"
+name: Auto-Merge When GitHub CI Passes
+description: Attempt hub-executed auto-merge when GitHub CI passes on an open PR — enforcing cross-model approval, live green CI, conflict-free, goal, delegation, and global pause gates.
+enabled: true
+source: builtin
+builtin_id: auto-merge-ci-green
+category: github
+tags:
+  - autopilot
+  - workflow
+  - ci
+  - merge
+concurrency:
+  key: "auto-merge:{{trigger.pr_number}}"
+  policy: skip_if_running
+  max_active: 1
+limits:
+  max_steps_executed: 10
+  max_duration_secs: 180
+  max_subflow_depth: 3
+  cooldown_secs: 60
+  max_runs_per_day: 40
+  on_budget_exceeded: skip
+trigger:
+  use: github.ci_status
+  with:
+    status: passed
+    target_scope: pull_requests
+    ignore_drafts: true
+    cooldown_secs: 60
+steps:
+  - id: gated_merge
+    name: Attempt Hub-Gated Auto-Merge
+    use: github.merge_pr
+    with:
+      project_slug: "{{flow.project_slug}}"
+      pr_number: "{{trigger.pr_number}}"
+      head_sha: "{{trigger.head_sha}}"
+      merge_method: squash

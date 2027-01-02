@@ -1,0 +1,167 @@
+schema: bridge-flow/v1
+id: ci-failure-self-healer
+version: "1.0.0"
+name: CI Failure Self-Healer
+description: Triages failed PR CI checks, retries flakes automatically, and opens verified draft fix PRs for regressions.
+enabled: true
+source: builtin
+builtin_id: ci-failure-self-healer
+category: agent
+tags:
+  - workflow
+  - flagship
+  - ci
+  - self-healing
+  - triage
+  - autofix
+concurrency:
+  key: "ci-heal:{{trigger.head_sha}}"
+  policy: skip_if_running
+  max_active: 2
+limits:
+  max_steps_executed: 80
+  max_duration_secs: 1800
+  max_subflow_depth: 3
+  cooldown_secs: 180
+  max_runs_per_day: 20
+  max_daily_cost_usd: 20.0
+  on_budget_exceeded: pause
+trigger:
+  use: github.ci_status
+  with:
+    status: failed
+    target_scope: pull_requests
+    ignore_drafts: true
+    cooldown_secs: 180
+steps:
+  - id: checks
+    name: Fetch Failed CI Check Logs
+    use: github.ci_checks
+    with:
+      item_id: "{{trigger.item_id}}"
+  - id: triage
+    name: Triage Failure Root Cause
+    use: agent.triage_failure
+    with:
+      failed_checks: "{{steps.checks.output.failed_checks}}"
+      head_sha: "{{trigger.head_sha}}"
+      search_playbooks: true
+  - id: route_cause
+    name: Route by Failure Classification
+    use: logic.switch
+    with:
+      expression: "{{steps.triage.output.classification}}"
+    cases:
+      flaky:
+        - id: rerun_verify
+          name: Re-Run Hub Verification Suite
+          use: tests.run_suite
+          with:
+            sha: "{{trigger.head_sha}}"
+            suites: []
+            force: true
+        - id: post_flaky_note
+          name: Record Flaky Retry Note
+          use: bridge.thread_post
+          with:
+            channel: "item:{{trigger.item_id}}"
+            body: |
+              CI failure on PR #{{trigger.pr_number}} triaged as **flaky** (confidence {{steps.triage.output.confidence}}):
+              > {{steps.triage.output.root_cause}}
+
+              Hub verification re-run finished (`all_passed={{steps.rerun_verify.output.all_passed}}`).
+            wake: false
+            external_ref: "flow:ci-healer:flaky:{{trigger.head_sha}}"
+      regression:
+        - id: safe_autofix
+          name: Attempt Isolated Auto-Fix
+          use: logic.try_catch
+          with:
+            catch_errors:
+              - "*"
+          try:
+            - id: create_branch
+              name: Create Isolated Fix Branch
+              use: git.branch_create
+              with:
+                branch: "bridge/claude-dev/ci-fix-pr-{{trigger.pr_number}}"
+                base: "{{trigger.branch}}"
+            - id: fix_agent
+              name: Implement & Verify Minimal Fix
+              use: agent.implement_fix
+              with:
+                branch: "{{steps.create_branch.output.branch}}"
+                problem_brief: |
+                  PR #{{trigger.pr_number}} failed CI checks: {{trigger.failed_check_names}}.
+                  Root cause hypothesis: {{steps.triage.output.root_cause}}
+
+                  {{steps.triage.output.fix_brief}}
+                suspected_files: "{{steps.triage.output.suspected_files}}"
+                verify_suites:
+                  - rust
+                  - clippy
+                max_files_touched: 6
+                max_cost_usd: 1.5
+            - id: check_fixed
+              name: Confirm Fix Passed Verification
+              use: logic.if_else
+              with:
+                condition: "{{steps.fix_agent.output.fixed}}"
+              branches:
+                then:
+                  - id: open_draft_pr
+                    name: Open Draft Fix Pull Request
+                    use: github.create_pr
+                    with:
+                      head: "{{steps.fix_agent.output.branch}}"
+                      base: "{{trigger.branch}}"
+                      title: "fix(ci): {{steps.fix_agent.output.commit_message}}"
+                      body: |
+                        Automated draft fix targeting CI failure on PR #{{trigger.pr_number}} @ `{{trigger.head_sha}}`.
+
+                        - **Root cause:** {{steps.triage.output.root_cause}}
+                        - **Verification:** {{steps.fix_agent.output.test_summary}}
+                        - **Files touched:** {{steps.fix_agent.output.files_changed}}
+                      draft: true
+                      parent_id: "{{trigger.item_id}}"
+                  - id: notify_author
+                    name: Post Draft Fix PR to Item Thread
+                    use: bridge.thread_post
+                    with:
+                      channel: "item:{{trigger.item_id}}"
+                      body: "Draft fix PR opened for CI failure on #{{trigger.pr_number}}: {{steps.open_draft_pr.output.url}} ({{steps.fix_agent.output.test_summary}})."
+                      wake: true
+                      external_ref: "flow:ci-healer:fix:{{trigger.head_sha}}"
+                else:
+                  - id: notify_unfixed
+                    name: Escalate Unverified Fix Attempt
+                    use: bridge.thread_post
+                    with:
+                      channel: "item:{{trigger.item_id}}"
+                      body: "Auto-fix attempted on `{{steps.fix_agent.output.branch}}` but verification did not pass: {{steps.fix_agent.output.test_summary}}"
+                      wake: true
+          catch:
+            - id: post_catch_alert
+              name: Report Auto-Fix Failure
+              use: bridge.notify
+              with:
+                recipients:
+                  - owner
+                title: "CI Self-Healer aborted on PR #{{trigger.pr_number}}"
+                body: "Step `{{error.step_id}}` failed with `{{error.code}}`: {{error.message}}"
+                urgency: normal
+                channel: "item:{{trigger.item_id}}"
+    default:
+      - id: escalate_infra
+        name: Escalate Infra/Env CI Outage
+        use: bridge.notify
+        with:
+          recipients:
+            - owner
+          title: "CI {{steps.triage.output.classification}} issue on PR #{{trigger.pr_number}}"
+          body: |
+            Root cause: {{steps.triage.output.root_cause}}
+            Failed checks: {{trigger.failed_check_names}}
+          urgency: high
+          channel: general
+          mirror_discord: true

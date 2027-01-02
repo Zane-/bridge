@@ -44,6 +44,22 @@ function renderPaths(name: IconName, filled: boolean): React.ReactNode {
           <rect x="16" y="4" width="4.5" height="14" rx="1.2" fill={filled ? 'currentColor' : 'none'} />
         </>
       );
+    case 'flows':
+      return (
+        <>
+          <circle cx="6.5" cy="6" r="2.4" fill={filled ? 'currentColor' : 'none'} />
+          <circle cx="17.5" cy="7.5" r="2.4" fill={filled ? 'currentColor' : 'none'} />
+          <circle cx="6.5" cy="18" r="2.4" fill={filled ? 'currentColor' : 'none'} />
+          <path d="M6.5 8.4v7.2M17.5 9.9c0 3.2-2.6 4.6-11 4.9" />
+        </>
+      );
+    case 'play':
+      return (
+        <path
+          d="M7.5 5.5l11 6.5-11 6.5V5.5Z"
+          fill={filled ? 'currentColor' : 'none'}
+        />
+      );
     case 'hub':
       return (
         <>
@@ -387,6 +403,72 @@ function renderPaths(name: IconName, filled: boolean): React.ReactNode {
       return <path d="M15 3h6v6M9 21H3v-6M21 3l-7 7M3 21l7-7" />;
     case 'arrow-up':
       return <path d="M12 18V6M6.5 11.5L12 6l5.5 5.5" strokeWidth={2.2} />;
+    case 'bug':
+      return (
+        <>
+          <rect x="8" y="8" width="8" height="10" rx="4" fill={filled ? 'currentColor' : 'none'} />
+          <path d="M9.5 8V6.5a2.5 2.5 0 0 1 5 0V8M4.5 10.5l3.5 1.5M19.5 10.5L16 12M4.5 15.5l3.5-1M19.5 15.5L16 14.5M5 6.5l3 2M19 6.5l-3 2" />
+        </>
+      );
+    case 'layers':
+      return (
+        <>
+          <path
+            d="M12 3.5L3.5 8 12 12.5 20.5 8 12 3.5Z"
+            fill={filled ? 'currentColor' : 'none'}
+          />
+          <path d="M3.5 12.5L12 17l8.5-4.5M3.5 16.5L12 21l8.5-4.5" />
+        </>
+      );
+    case 'trash':
+      return (
+        <>
+          <path d="M4.5 7h15M9.5 7V4.5h5V7" />
+          <path
+            d="M6.5 7l1 12.5a1.5 1.5 0 0 0 1.5 1.5h6a1.5 1.5 0 0 0 1.5-1.5L17.5 7"
+            fill={filled ? 'currentColor' : 'none'}
+          />
+          <path d="M10 11v6M14 11v6" stroke={filled ? '#0b0f19' : 'currentColor'} />
+        </>
+      );
+    case 'pause':
+      return (
+        <>
+          <circle cx="12" cy="12" r="9" fill={filled ? 'currentColor' : 'none'} />
+          <path
+            d="M9.75 8.75v6.5M14.25 8.75v6.5"
+            stroke={filled ? '#0b0f19' : 'currentColor'}
+            strokeWidth={2.1}
+          />
+        </>
+      );
+    case 'filter':
+      return <path d="M4 6.5h16M7 12h10M10 17.5h4" />;
+    case 'sort':
+      return (
+        <>
+          <path d="M8 5v14M4.5 8.5L8 5l3.5 3.5" />
+          <path d="M16 19V5M12.5 15.5L16 19l3.5-3.5" />
+        </>
+      );
+    case 'archive':
+      return (
+        <>
+          <rect x="3.5" y="4.5" width="17" height="4" rx="1" fill={filled ? 'currentColor' : 'none'} />
+          <path d="M5 8.5v9.5a2 2 0 0 0 2 2h10a2 2 0 0 0 2-2V8.5M10 13h4" />
+        </>
+      );
+    case 'theme-system':
+      return (
+        <>
+          <circle cx="12" cy="12" r="8.5" />
+          <path d="M12 3.5a8.5 8.5 0 0 0 0 17V3.5Z" fill="currentColor" stroke="none" />
+        </>
+      );
+    default: {
+      const _exhaustive: never = name;
+      return _exhaustive;
+    }
   }
 }
 

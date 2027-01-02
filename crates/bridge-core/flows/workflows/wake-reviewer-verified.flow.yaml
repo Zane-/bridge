@@ -1,0 +1,46 @@
+schema: bridge-flow/v1
+id: wake-reviewer-verified
+version: "1.0.0"
+name: Wake Opposite Reviewer When Verified
+description: Ping an opposite-model-family reviewer once all required hub verification suites pass at the exact PR head.
+enabled: true
+source: builtin
+builtin_id: wake-reviewer-verified
+category: bridge
+tags:
+  - autopilot
+  - workflow
+  - review
+  - cross-model
+  - wakeup
+concurrency:
+  key: "wake-reviewer:{{trigger.head_sha}}"
+  policy: skip_if_running
+  max_active: 2
+limits:
+  max_steps_executed: 10
+  max_duration_secs: 120
+  max_subflow_depth: 3
+  cooldown_secs: 180
+  max_runs_per_day: 30
+  on_budget_exceeded: skip
+trigger:
+  use: bridge.run_finished
+  with:
+    run_kind: verification
+    outcomes:
+      - succeeded
+    require_all_suites_passed: true
+    cooldown_secs: 180
+steps:
+  - id: ping_reviewer
+    name: Ping Opposite-Model Reviewer in Reviews
+    use: bridge.thread_post
+    with:
+      project_slug: "{{flow.project_slug}}"
+      channel: reviews
+      mentions:
+        - opposite_reviewer
+      body: "All required hub verification suites passed on PR #{{trigger.pr_number}} ({{trigger.pr_title}}) @ {{trigger.head_sha}}. Ready for cross-model review."
+      wake: true
+      external_ref: "autopilot:wake-reviewer-verified:{{trigger.item_id}}:{{trigger.head_sha}}"

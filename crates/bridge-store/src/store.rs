@@ -3956,6 +3956,17 @@ impl BridgeStore for SqliteStore {
                 project_slug: outcome.submission.project_slug.clone(),
                 goal_id: outcome.submission.goal_id.clone(),
             });
+            self.emit(HubEvent::GoalEvent {
+                project_slug: outcome.submission.project_slug.clone(),
+                goal_id: outcome.submission.goal_id.clone(),
+                event_kind: "step_submitted".to_string(),
+                payload: serde_json::json!({
+                    "submission_id": outcome.submission.id,
+                    "checklist_item_id": outcome.submission.checklist_item_id,
+                    "submitted_by": outcome.submission.submitted_by,
+                    "approval_id": outcome.submission.approval_id,
+                }),
+            });
         }
         Ok(outcome.submission)
     }
@@ -4900,5 +4911,9 @@ impl BridgeStore for SqliteStore {
 
     fn subscribe(&self) -> broadcast::Receiver<HubEvent> {
         self.events.subscribe()
+    }
+
+    fn emit_event(&self, event: HubEvent) {
+        self.emit(event);
     }
 }

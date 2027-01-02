@@ -28,6 +28,7 @@ import { Avatar } from '@/components/avatar';
 import { BridgeLoader } from '@/components/bridge-loader';
 import { Badge } from '@/components/badge';
 import { CopyIconButton } from '@/components/copy-button';
+import { FlowFixProposalCard } from '@/components/flows/flow-fix-proposal-card';
 import { Icon } from '@/components/icon';
 import { KeyboardSpacer } from '@/components/keyboard-spacer';
 import { isRunActive, LiveRunCard } from '@/components/live-run-card';
@@ -55,6 +56,7 @@ import { ThreadHeaderBar } from '@/components/thread-header-bar';
 import { TypingIndicatorBar } from '@/components/typing-indicator-bar';
 import { GOAL_DRAFT_THREAD_TAG, isGoalDraftSessionThread } from '@/lib/agent-prompt-creators';
 import { formatThreadDeepLink } from '@/lib/bridge-links';
+import { hasFlowFixProposalMarker, parseFlowFixProposals } from '@/lib/flow-proposals';
 import {
   formatMentionHint,
   getAfterTheFactMentions,
@@ -391,6 +393,8 @@ export function ThreadDetailScreen({
   }, [agentProfilesById, caller?.agent_id, humanMembersById]);
   const {
     api,
+    flowsApi,
+    bumpFlowsRevision,
     approvals,
     connectionState,
     refreshAll,
@@ -1232,6 +1236,39 @@ export function ThreadDetailScreen({
     [cancelJumpToBottom, flashHighlight, isNative, scrollToAllReplyIndex],
   );
 
+  const handleDryRunFlowProposal = useCallback(
+    async (proposalId: string) => {
+      const result = await flowsApi.dryRunFixProposal(proposalId);
+      bumpFlowsRevision();
+      const passed = result.proposal.status === 'dry_run_passed';
+      showToast(
+        passed ? 'Fix dry-run passed' : 'Fix dry-run finished with issues',
+        passed ? 'success' : 'warning',
+      );
+      return result;
+    },
+    [bumpFlowsRevision, flowsApi, showToast],
+  );
+
+  const handleApplyFlowProposal = useCallback(
+    async (proposalId: string) => {
+      const result = await flowsApi.applyFixProposal(proposalId);
+      bumpFlowsRevision();
+      showToast('Fix applied & flow replayed', 'success');
+      return result;
+    },
+    [bumpFlowsRevision, flowsApi, showToast],
+  );
+
+  const handleInspectFlowRun = useCallback(
+    (runId: string, flowId?: string) => {
+      const params = new URLSearchParams({ runId });
+      if (flowId) params.set('flowId', flowId);
+      router.push(`/(tabs)/flows?${params.toString()}` as never);
+    },
+    [router],
+  );
+
   const renderReply = useCallback(
     ({ item: reply }: { item: Message }) => {
       if (reply.seq === lastReplySeq) {
@@ -1263,6 +1300,9 @@ export function ThreadDetailScreen({
             inlineApproval={inlineApproval}
             inlineApprovalMode={inlineApprovalMode}
             onJumpToApprovalSeq={handleJumpToApprovalSeq}
+            onDryRunFlowProposal={handleDryRunFlowProposal}
+            onApplyFlowProposal={handleApplyFlowProposal}
+            onInspectFlowRun={handleInspectFlowRun}
             onQuote={handleQuoteReply}
             onReply={handleReplyToMessage}
             onTogglePin={handleTogglePinReply}
@@ -1278,6 +1318,9 @@ export function ThreadDetailScreen({
       agentProfilesById,
       canSaveMemory,
       findAgent,
+      handleApplyFlowProposal,
+      handleDryRunFlowProposal,
+      handleInspectFlowRun,
       handleJumpToApprovalSeq,
       handleQuoteReply,
       handleReplyToMessage,
@@ -1484,18 +1527,46 @@ export function ThreadDetailScreen({
             gap: spacing.sm,
           }}
         >
-          <View style={{ flexDirection: 'row', alignItems: 'flex-start', gap: spacing.sm }}>
-            <View style={{ flex: 1, minWidth: 0 }}>
-              <RichText content={thread.body || 'No description provided.'} />
-            </View>
-            <View style={{ flexDirection: 'row', alignItems: 'center', gap: 4 }}>
-              <SelectTextIconButton
-                text={thread.body || thread.title}
-                title="Select Opening Post"
-              />
-              <CopyIconButton text={thread.body || thread.title} label="Copy opening post" />
-            </View>
-          </View>
+          {(() => {
+            const rawOpBody = thread.body || '';
+            const opProposals = hasFlowFixProposalMarker(rawOpBody)
+              ? parseFlowFixProposals(rawOpBody)
+              : null;
+            const hasOpProposals = Boolean(opProposals && opProposals.proposals.length > 0);
+            const opDisplayBody = hasOpProposals ? opProposals!.cleanedBody : rawOpBody;
+            return (
+              <View style={{ gap: spacing.sm }}>
+                <View style={{ flexDirection: 'row', alignItems: 'flex-start', gap: spacing.sm }}>
+                  <View style={{ flex: 1, minWidth: 0 }}>
+                    {opDisplayBody.trim().length > 0 || !hasOpProposals ? (
+                      <RichText content={opDisplayBody || 'No description provided.'} />
+                    ) : null}
+                  </View>
+                  <View style={{ flexDirection: 'row', alignItems: 'center', gap: 4 }}>
+                    <SelectTextIconButton
+                      text={opDisplayBody || thread.title}
+                      title="Select Opening Post"
+                    />
+                    <CopyIconButton
+                      text={opDisplayBody || thread.title}
+                      label="Copy opening post"
+                    />
+                  </View>
+                </View>
+                {hasOpProposals
+                  ? opProposals!.proposals.map((proposal) => (
+                      <FlowFixProposalCard
+                        key={proposal.id}
+                        embedded={proposal}
+                        onDryRunProposal={handleDryRunFlowProposal}
+                        onApplyProposal={handleApplyFlowProposal}
+                        onInspectRun={handleInspectFlowRun}
+                      />
+                    ))
+                  : null}
+              </View>
+            );
+          })()}
           <NotStartedNotes entries={opMessage?.not_started} agentsById={agentProfilesById} />
           <View
             style={{
@@ -1728,6 +1799,9 @@ export function ThreadDetailScreen({
     colors.warningSoft,
     copyText,
     findAgent,
+    handleApplyFlowProposal,
+    handleDryRunFlowProposal,
+    handleInspectFlowRun,
     handleLoadAllReplies,
     handleLoadEarlierReplies,
     handleToggleArchivePress,

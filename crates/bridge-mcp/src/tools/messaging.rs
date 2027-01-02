@@ -646,6 +646,7 @@ impl WaitMatcher {
             | HubEvent::FlowRunUpdated(_)
             | HubEvent::FlowStepEventRecorded { .. }
             | HubEvent::FlowStepTraceAppended { .. }
+            | HubEvent::FlowFixProposalUpdated(_)
             | HubEvent::FlowBlockUpdated { .. } => Ok(false),
         }
     }

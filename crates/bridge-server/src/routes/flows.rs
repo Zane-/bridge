@@ -13,13 +13,17 @@ use axum::response::{IntoResponse, Response};
 use axum::routing::{delete, get, post};
 use bridge_core::{
     AgentRole, BlockCategory, BlockKind, BlockLayer, BridgeError, CreateFlowDraftInput,
-    CreateThread, DiagnosticSeverity, DraftActorKind, DraftBlockPromoteTarget,
+    CreateFlowFixProposalInput, CreateFlowFixtureInput, CreateThread, CrystallizeReadiness,
+    DEFAULT_CRYSTALLIZE_MIN_SAMPLES, DiagnosticSeverity, DraftActorKind, DraftBlockPromoteTarget,
     FLOW_DRAFT_EDIT_EXTERNAL_REF_PREFIX, FLOW_SCHEMA_V1, FlowConcurrencyConfig, FlowDraftStatus,
-    FlowLimitsConfig, FlowListFilter, FlowRegistry, FlowRunFilter, FlowRunState, FlowSource,
-    FlowSpec, FlowTriggerSpec, MemberRole, MessageSource, PostMessage, SYSTEM_AUTHOR_ID,
-    THREAD_CATEGORY_FLOWS, THREAD_TAG_FLOW_DRAFT, UpdateFlowRunInput, UpsertFlowBlockInput,
-    UpsertFlowInput, format_canvas_edit_note, now_rfc3339, parse_block_markdown, parse_flow_yaml,
-    render_flow_yaml, thread_channel, validate_flow_spec,
+    FlowFixProposalStatus, FlowLimitsConfig, FlowListFilter, FlowPack, FlowPackImportResult,
+    FlowRegistry, FlowRunFilter, FlowRunState, FlowSource, FlowSpec, FlowTriggerSpec, MemberRole,
+    MessageSource, PostMessage, SYSTEM_AUTHOR_ID, THREAD_CATEGORY_FLOWS, THREAD_TAG_FLOW_DRAFT,
+    UpdateFlowFixProposalInput, UpdateFlowRunInput, UpsertFlowBlockInput, UpsertFlowInput,
+    apply_flow_patch, diff_flow_runs, export_flow_pack, find_step, format_canvas_edit_note,
+    format_fix_proposal_marker, now_rfc3339, parse_block_markdown, parse_flow_yaml,
+    render_block_markdown, render_flow_yaml, thread_channel, validate_flow_pack,
+    validate_flow_spec,
 };
 use bridge_mcp::{McpCaller, normalize_flow_patch_ops};
 use serde::Deserialize;
@@ -29,7 +33,8 @@ use uuid::Uuid;
 use crate::auth::require_admin;
 use crate::error::{ApiError, ApiResult};
 use crate::flows::{
-    DebugRunRequest, DryRunDraftOptions, RunOptions, debug_failed_run, handle_webhook,
+    CrystallizeBlockOptions, DebugRunRequest, DryRunDraftOptions, RunOptions, debug_failed_run,
+    handle_webhook,
 };
 use crate::routes::{clean_opt, extract_caller};
 use crate::state::AppState;
@@ -39,10 +44,22 @@ pub fn routes() -> Router<AppState> {
     Router::new()
         // Flows CRUD, toggle, clone & execute
         .route("/api/flows", get(list_flows).post(upsert_flow))
-        // Blocks catalog & testing (static prefix before `{id}`)
+        // Blocks catalog, testing & crystallization (static prefix before `{id}`)
         .route("/api/flows/blocks", get(list_blocks).post(upsert_block))
         .route("/api/flows/blocks/test", post(test_block))
         .route("/api/flows/blocks/{id}", delete(delete_block))
+        .route(
+            "/api/flows/blocks/{id}/crystallize-info",
+            get(get_block_crystallize_info),
+        )
+        .route(
+            "/api/flows/blocks/{id}/crystallize",
+            post(crystallize_block),
+        )
+        .route(
+            "/api/flows/blocks/{id}/uncrystallize",
+            post(uncrystallize_block),
+        )
         // Conversational Drafts
         .route("/api/flows/drafts", get(list_drafts).post(create_draft))
         .route("/api/flows/drafts/{draft_id}", get(get_draft))
@@ -52,15 +69,31 @@ pub fn routes() -> Router<AppState> {
             "/api/flows/drafts/{draft_id}/last-event",
             get(get_draft_last_event),
         )
+        .route(
+            "/api/flows/drafts/{draft_id}/test-fixtures",
+            post(run_draft_fixtures),
+        )
         .route("/api/flows/drafts/{draft_id}/publish", post(publish_draft))
         .route("/api/flows/drafts/{draft_id}/discard", post(discard_draft))
-        // Execution history, Replay Stepper, Approval resume, Cancel & Debug with Agent
+        // Execution history, Run Diff, Replay Stepper, Approval resume, Cancel, Debug & Proposals
         .route("/api/flows/runs", get(list_runs))
+        .route("/api/flows/runs/diff", get(diff_runs))
         .route("/api/flows/runs/{run_id}", get(get_run))
         .route("/api/flows/runs/{run_id}/replay", post(replay_run))
         .route("/api/flows/runs/{run_id}/approve", post(approve_run))
         .route("/api/flows/runs/{run_id}/cancel", post(cancel_run))
         .route("/api/flows/runs/{run_id}/debug", post(debug_run))
+        .route("/api/flows/runs/{run_id}/proposals", post(create_proposal))
+        // Fix Proposals
+        .route("/api/flows/proposals/{id}", get(get_proposal))
+        .route("/api/flows/proposals/{id}/dry-run", post(dry_run_proposal))
+        .route("/api/flows/proposals/{id}/apply", post(apply_proposal))
+        // Pinned Fixtures & Shareable Flow Packs (static prefixes before `{id}`)
+        .route(
+            "/api/flows/fixtures/{fixture_id}",
+            delete(delete_flow_fixture),
+        )
+        .route("/api/flows/packs/import", post(import_flow_pack))
         // Webhooks
         .route(
             "/api/flows/webhooks/{project}/{hook_id}",
@@ -75,6 +108,12 @@ pub fn routes() -> Router<AppState> {
         .route("/api/flows/{id}/clone", post(clone_flow))
         .route("/api/flows/{id}/run", post(run_flow))
         .route("/api/flows/{id}/last-event", get(get_flow_last_event))
+        .route(
+            "/api/flows/{id}/fixtures",
+            get(list_flow_fixtures).post(create_flow_fixture),
+        )
+        .route("/api/flows/{id}/test-fixtures", post(run_flow_fixtures))
+        .route("/api/flows/{id}/pack", get(export_flow_pack_route))
 }
 
 fn require_hub_owner(caller: &McpCaller) -> ApiResult<()> {
@@ -1291,10 +1330,12 @@ async fn get_run(
         .store
         .get_flow(&detail.run.project_slug, &detail.run.flow_id)
         .await?;
+    let child_runs = state.store.list_child_flow_runs(&detail.run.id).await?;
     Ok(Json(json!({
         "run": detail.run,
         "events": detail.events,
         "flow": flow,
+        "child_runs": child_runs,
     })))
 }
 
@@ -1437,6 +1478,777 @@ async fn debug_run(
     };
     Ok((
         status,
+        Json(serde_json::to_value(result).unwrap_or_else(|_| json!({}))),
+    ))
+}
+
+// ---------------------------------------------------------------------------
+// Wave 1 Feature #2: Closed-Loop Agent Fix Proposals
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Deserialize)]
+struct CreateProposalBody {
+    title: String,
+    #[serde(default)]
+    diagnosis: String,
+    ops: Vec<Value>,
+    #[serde(default)]
+    failed_step_id: Option<String>,
+    #[serde(default)]
+    thread_id: Option<String>,
+    #[serde(default = "default_true")]
+    post_to_thread: bool,
+}
+
+async fn create_proposal(
+    State(state): State<AppState>,
+    caller_ext: Option<Extension<McpCaller>>,
+    AxumPath(run_id): AxumPath<String>,
+    Json(body): Json<CreateProposalBody>,
+) -> ApiResult<(StatusCode, Json<Value>)> {
+    let caller = extract_caller(caller_ext)?;
+    require_admin(&caller)?;
+    let title = body.title.trim().to_string();
+    if title.is_empty() {
+        return Err(ApiError::bad_request("title is required"));
+    }
+    let detail = state
+        .store
+        .get_flow_run_with_events(run_id.trim())
+        .await?
+        .ok_or_else(|| ApiError::not_found(format!("flow run '{}'", run_id.trim())))?;
+    let flow = state
+        .store
+        .get_flow(&detail.run.project_slug, &detail.run.flow_id)
+        .await?
+        .ok_or_else(|| ApiError::not_found(format!("flow '{}'", detail.run.flow_id)))?;
+    let ops = normalize_flow_patch_ops(&body.ops, &flow.spec)?;
+    if ops.is_empty() {
+        return Err(ApiError::bad_request(
+            "ops must contain at least one FlowPatchOp",
+        ));
+    }
+
+    let thread_id = clean_opt(body.thread_id).or_else(|| detail.run.debug_thread_id.clone());
+    let failed_step_id =
+        clean_opt(body.failed_step_id).or_else(|| detail.run.failed_step_id.clone());
+
+    let proposal = state
+        .store
+        .create_flow_fix_proposal(CreateFlowFixProposalInput {
+            id: None,
+            project_slug: detail.run.project_slug.clone(),
+            flow_id: detail.run.flow_id.clone(),
+            run_id: detail.run.id.clone(),
+            thread_id: thread_id.clone(),
+            failed_step_id,
+            title,
+            diagnosis: body.diagnosis.trim().to_string(),
+            ops,
+            created_by: caller.agent_id.clone(),
+        })
+        .await?;
+
+    let mut message_seq = None;
+    if body.post_to_thread
+        && let Some(ref tid) = thread_id
+    {
+        let marker = format_fix_proposal_marker(&proposal);
+        let msg_body = if proposal.diagnosis.is_empty() {
+            format!("Proposed Flow fix: **{}**\n\n{marker}", proposal.title)
+        } else {
+            format!(
+                "Proposed Flow fix: **{}**\n\n{}\n\n{marker}",
+                proposal.title, proposal.diagnosis
+            )
+        };
+        let msg = state
+            .store
+            .post_message(PostMessage {
+                project_slug: detail.run.project_slug.clone(),
+                channel: thread_channel(tid),
+                author_id: caller.agent_id.clone(),
+                author_display: None,
+                author_role: Some(caller.role),
+                body: msg_body,
+                mentions: Vec::new(),
+                source: MessageSource::Web,
+                external_ref: Some(format!("flow-proposal:{}", proposal.id)),
+            })
+            .await?;
+        message_seq = Some(msg.seq);
+    }
+
+    Ok((
+        StatusCode::CREATED,
+        Json(json!({
+            "proposal": proposal,
+            "message_seq": message_seq,
+        })),
+    ))
+}
+
+async fn get_proposal(
+    State(state): State<AppState>,
+    caller_ext: Option<Extension<McpCaller>>,
+    AxumPath(id): AxumPath<String>,
+) -> ApiResult<Json<Value>> {
+    let caller = extract_caller(caller_ext)?;
+    require_hub_owner(&caller)?;
+    let proposal = state
+        .store
+        .get_flow_fix_proposal(id.trim())
+        .await?
+        .ok_or_else(|| ApiError::not_found(format!("flow fix proposal '{}'", id.trim())))?;
+    Ok(Json(json!({ "proposal": proposal })))
+}
+
+async fn dry_run_proposal(
+    State(state): State<AppState>,
+    caller_ext: Option<Extension<McpCaller>>,
+    AxumPath(id): AxumPath<String>,
+) -> ApiResult<Json<Value>> {
+    let caller = extract_caller(caller_ext)?;
+    require_admin(&caller)?;
+    let proposal = state
+        .store
+        .get_flow_fix_proposal(id.trim())
+        .await?
+        .ok_or_else(|| ApiError::not_found(format!("flow fix proposal '{}'", id.trim())))?;
+    let flow = state
+        .store
+        .get_flow(&proposal.project_slug, &proposal.flow_id)
+        .await?
+        .ok_or_else(|| ApiError::not_found(format!("flow '{}'", proposal.flow_id)))?;
+
+    let (patched_spec, patched_blocks, patch_summary) = apply_flow_patch(
+        &flow.spec,
+        &[],
+        &proposal.ops,
+        1,
+        DraftActorKind::Agent,
+        &caller.agent_id,
+    )?;
+
+    let detail = state
+        .flow_engine
+        .run_spec(
+            &state,
+            &proposal.project_slug,
+            &patched_spec,
+            &patched_blocks,
+            RunOptions {
+                actor_id: caller.agent_id,
+                dry_run: true,
+                replay_trigger_from_run_id: Some(proposal.run_id.clone()),
+                trigger_event_id: Some(format!("proposal-dry-run:{}", proposal.id)),
+                ..RunOptions::default()
+            },
+        )
+        .await?;
+
+    let passed = matches!(
+        detail.run.status,
+        FlowRunState::Simulated | FlowRunState::Succeeded | FlowRunState::WaitingApproval
+    );
+    let status = if passed {
+        FlowFixProposalStatus::DryRunPassed
+    } else {
+        FlowFixProposalStatus::DryRunFailed
+    };
+    let summary = if passed {
+        format!(
+            "Dry Run passed ({} step event{}, status: {})",
+            detail.events.len(),
+            if detail.events.len() == 1 { "" } else { "s" },
+            detail.run.status
+        )
+    } else {
+        let err_msg = detail
+            .run
+            .error
+            .as_ref()
+            .map_or_else(|| "execution failed".to_string(), |e| e.message.clone());
+        format!("Dry Run failed: {err_msg}")
+    };
+
+    let updated = state
+        .store
+        .update_flow_fix_proposal(
+            &proposal.id,
+            UpdateFlowFixProposalInput {
+                status: Some(status),
+                dry_run_id: Some(Some(detail.run.id.clone())),
+                dry_run_summary: Some(Some(summary)),
+                applied_run_id: None,
+            },
+        )
+        .await?;
+
+    Ok(Json(json!({
+        "proposal": updated,
+        "run": detail.run,
+        "events": detail.events,
+        "patch_summary": patch_summary,
+    })))
+}
+
+#[allow(clippy::too_many_lines)]
+async fn apply_proposal(
+    State(state): State<AppState>,
+    caller_ext: Option<Extension<McpCaller>>,
+    AxumPath(id): AxumPath<String>,
+) -> ApiResult<Json<Value>> {
+    let caller = extract_caller(caller_ext)?;
+    require_admin(&caller)?;
+    let proposal = state
+        .store
+        .get_flow_fix_proposal(id.trim())
+        .await?
+        .ok_or_else(|| ApiError::not_found(format!("flow fix proposal '{}'", id.trim())))?;
+    let flow = state
+        .store
+        .get_flow(&proposal.project_slug, &proposal.flow_id)
+        .await?
+        .ok_or_else(|| ApiError::not_found(format!("flow '{}'", proposal.flow_id)))?;
+
+    let (mut patched_spec, patched_blocks, _summary) = apply_flow_patch(
+        &flow.spec,
+        &[],
+        &proposal.ops,
+        1,
+        DraftActorKind::Human,
+        &caller.agent_id,
+    )?;
+
+    for entry in &patched_blocks {
+        if entry.promote_target != DraftBlockPromoteTarget::KeepInline {
+            let mut def = entry.definition.clone();
+            def.source = BlockLayer::ProjectDb;
+            state
+                .store
+                .upsert_flow_block(UpsertFlowBlockInput {
+                    project_slug: proposal.project_slug.clone(),
+                    markdown: entry.markdown.clone(),
+                    definition: def,
+                    source: Some(BlockLayer::ProjectDb),
+                })
+                .await?;
+        }
+    }
+
+    patched_spec.id.clone_from(&flow.id);
+    patched_spec.project_slug = Some(proposal.project_slug.clone());
+    patched_spec.source = FlowSource::User;
+    let spec_yaml = render_flow_yaml(&patched_spec)?;
+    let saved_flow = state
+        .store
+        .upsert_flow(UpsertFlowInput {
+            id: Some(flow.id.clone()),
+            project_slug: proposal.project_slug.clone(),
+            name: Some(patched_spec.name.clone()),
+            description: Some(patched_spec.description.clone()),
+            spec_yaml: Some(spec_yaml),
+            spec: patched_spec.clone(),
+            source: FlowSource::User,
+            builtin_id: flow.builtin_id.clone(),
+            enabled: Some(flow.enabled),
+            created_by: caller.agent_id.clone(),
+        })
+        .await?;
+
+    let replay_detail = if let Some(ref step_id) = proposal.failed_step_id
+        && find_step(&patched_spec.steps, step_id).is_some()
+    {
+        state
+            .flow_engine
+            .replay_from_step(
+                &state,
+                &proposal.run_id,
+                step_id,
+                None,
+                false,
+                &caller.agent_id,
+            )
+            .await?
+    } else {
+        state
+            .flow_engine
+            .run_flow(
+                &state,
+                &proposal.project_slug,
+                &saved_flow.id,
+                RunOptions {
+                    actor_id: caller.agent_id,
+                    dry_run: false,
+                    replay_trigger_from_run_id: Some(proposal.run_id.clone()),
+                    override_budget: true,
+                    parent_run_id: Some(proposal.run_id.clone()),
+                    ..RunOptions::default()
+                },
+            )
+            .await?
+    };
+
+    let updated = state
+        .store
+        .update_flow_fix_proposal(
+            &proposal.id,
+            UpdateFlowFixProposalInput {
+                status: Some(FlowFixProposalStatus::Applied),
+                dry_run_id: None,
+                dry_run_summary: None,
+                applied_run_id: Some(Some(replay_detail.run.id.clone())),
+            },
+        )
+        .await?;
+
+    Ok(Json(json!({
+        "proposal": updated,
+        "flow": saved_flow,
+        "run": replay_detail.run,
+        "events": replay_detail.events,
+    })))
+}
+
+// ---------------------------------------------------------------------------
+// Wave 1 Feature #3: One-Tap Crystallize
+// ---------------------------------------------------------------------------
+
+async fn get_block_crystallize_info(
+    State(state): State<AppState>,
+    caller_ext: Option<Extension<McpCaller>>,
+    AxumPath(id): AxumPath<String>,
+    Query(query): Query<ProjectOnlyQuery>,
+) -> ApiResult<Json<Value>> {
+    let caller = extract_caller(caller_ext)?;
+    let slug = resolve_project_slug_for_caller(&state, &caller, MemberRole::Viewer, query.project)
+        .await?
+        .ok_or_else(|| ApiError::bad_request("project_slug is required"))?;
+    if !caller.reach(MemberRole::Viewer).includes(&slug) {
+        return Err(BridgeError::Forbidden.into());
+    }
+    let clean_id = id.trim();
+    let reg = state.flow_engine.load_registry(&state, &slug, &[]).await?;
+    let block = reg
+        .get_block(clean_id)
+        .cloned()
+        .ok_or_else(|| ApiError::not_found(format!("flow block '{clean_id}'")))?;
+    let samples = state
+        .store
+        .list_block_execution_samples(&slug, clean_id, 20)
+        .await?;
+    let readiness =
+        CrystallizeReadiness::compute(&block, &samples, DEFAULT_CRYSTALLIZE_MIN_SAMPLES);
+    Ok(Json(json!({
+        "block_id": block.id,
+        "readiness": readiness,
+        "samples": samples,
+        "block": block,
+    })))
+}
+
+#[derive(Debug, Default, Deserialize)]
+struct CrystallizeBlockBody {
+    #[serde(default, alias = "project")]
+    project_slug: Option<String>,
+    #[serde(default)]
+    handler: Option<String>,
+    #[serde(default)]
+    markdown: Option<String>,
+    #[serde(default)]
+    dry_run_only: bool,
+    #[serde(default)]
+    force: bool,
+}
+
+async fn crystallize_block(
+    State(state): State<AppState>,
+    caller_ext: Option<Extension<McpCaller>>,
+    AxumPath(id): AxumPath<String>,
+    body: Option<Json<CrystallizeBlockBody>>,
+) -> ApiResult<Json<Value>> {
+    let caller = extract_caller(caller_ext)?;
+    require_admin(&caller)?;
+    let body = body.map_or_default(|Json(b)| b);
+    let slug = resolve_project_slug(&state, body.project_slug).await?;
+    let result = state
+        .flow_engine
+        .crystallize_block(
+            &state,
+            &slug,
+            id.trim(),
+            &caller.agent_id,
+            CrystallizeBlockOptions {
+                handler: body.handler,
+                markdown: body.markdown,
+                dry_run_only: body.dry_run_only,
+                force: body.force,
+            },
+        )
+        .await?;
+    Ok(Json(
+        serde_json::to_value(result).unwrap_or_else(|_| json!({})),
+    ))
+}
+
+#[derive(Debug, Default, Deserialize)]
+struct UncrystallizeBlockBody {
+    #[serde(default, alias = "project")]
+    project_slug: Option<String>,
+}
+
+async fn uncrystallize_block(
+    State(state): State<AppState>,
+    caller_ext: Option<Extension<McpCaller>>,
+    AxumPath(id): AxumPath<String>,
+    body: Option<Json<UncrystallizeBlockBody>>,
+) -> ApiResult<Json<Value>> {
+    let caller = extract_caller(caller_ext)?;
+    require_admin(&caller)?;
+    let body = body.map_or_default(|Json(b)| b);
+    let slug = resolve_project_slug(&state, body.project_slug).await?;
+    let block = state
+        .flow_engine
+        .uncrystallize_block(&state, &slug, id.trim())
+        .await?;
+    Ok(Json(json!({
+        "restored": true,
+        "block": block,
+    })))
+}
+
+// ---------------------------------------------------------------------------
+// Wave 1 Feature #4: Run-to-Run Diff & Pinned Test Fixtures
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Deserialize)]
+struct DiffRunsQuery {
+    #[serde(alias = "base_run_id")]
+    base: String,
+    #[serde(alias = "target_run_id")]
+    target: String,
+}
+
+async fn diff_runs(
+    State(state): State<AppState>,
+    caller_ext: Option<Extension<McpCaller>>,
+    Query(query): Query<DiffRunsQuery>,
+) -> ApiResult<Json<Value>> {
+    let caller = extract_caller(caller_ext)?;
+    require_hub_owner(&caller)?;
+    let base_id = query.base.trim();
+    let target_id = query.target.trim();
+    if base_id.is_empty() || target_id.is_empty() {
+        return Err(ApiError::bad_request(
+            "both 'base' and 'target' run IDs are required",
+        ));
+    }
+    let base = state
+        .store
+        .get_flow_run_with_events(base_id)
+        .await?
+        .ok_or_else(|| ApiError::not_found(format!("flow run '{base_id}'")))?;
+    let target = state
+        .store
+        .get_flow_run_with_events(target_id)
+        .await?
+        .ok_or_else(|| ApiError::not_found(format!("flow run '{target_id}'")))?;
+    let diff = diff_flow_runs(&base, &target);
+    Ok(Json(json!({ "diff": diff })))
+}
+
+async fn list_flow_fixtures(
+    State(state): State<AppState>,
+    caller_ext: Option<Extension<McpCaller>>,
+    AxumPath(id): AxumPath<String>,
+    Query(query): Query<ProjectOnlyQuery>,
+) -> ApiResult<Json<Value>> {
+    let caller = extract_caller(caller_ext)?;
+    let slug = resolve_project_slug_for_caller(&state, &caller, MemberRole::Viewer, query.project)
+        .await?
+        .ok_or_else(|| ApiError::bad_request("project_slug is required"))?;
+    if !caller.reach(MemberRole::Viewer).includes(&slug) {
+        return Err(BridgeError::Forbidden.into());
+    }
+    let fixtures = state.store.list_flow_fixtures(&slug, id.trim()).await?;
+    Ok(Json(json!({
+        "count": fixtures.len(),
+        "fixtures": fixtures,
+    })))
+}
+
+#[derive(Debug, Deserialize)]
+struct CreateFixtureBody {
+    #[serde(default, alias = "project")]
+    project_slug: Option<String>,
+    name: String,
+    #[serde(default)]
+    description: String,
+    #[serde(default)]
+    source_run_id: Option<String>,
+    #[serde(default)]
+    trigger_payload: Option<Value>,
+    #[serde(default)]
+    expected_status: Option<String>,
+}
+
+async fn create_flow_fixture(
+    State(state): State<AppState>,
+    caller_ext: Option<Extension<McpCaller>>,
+    AxumPath(id): AxumPath<String>,
+    Json(body): Json<CreateFixtureBody>,
+) -> ApiResult<(StatusCode, Json<Value>)> {
+    let caller = extract_caller(caller_ext)?;
+    require_admin(&caller)?;
+    let name = body.name.trim().to_string();
+    if name.is_empty() {
+        return Err(ApiError::bad_request("name is required"));
+    }
+    let slug = resolve_project_slug(&state, body.project_slug).await?;
+    let flow = state
+        .store
+        .get_flow(&slug, id.trim())
+        .await?
+        .ok_or_else(|| ApiError::not_found(format!("flow '{}'", id.trim())))?;
+
+    let mut trigger_payload = body.trigger_payload.unwrap_or_else(|| json!({}));
+    let mut expected_status = clean_opt(body.expected_status.clone())
+        .map(|s| s.parse::<FlowRunState>())
+        .transpose()?
+        .unwrap_or(FlowRunState::Succeeded);
+    let source_run_id = clean_opt(body.source_run_id);
+
+    if let Some(ref rid) = source_run_id {
+        let run_detail = state
+            .store
+            .get_flow_run_with_events(rid)
+            .await?
+            .ok_or_else(|| ApiError::not_found(format!("flow run '{rid}'")))?;
+        if run_detail.run.project_slug != slug {
+            return Err(BridgeError::Forbidden.into());
+        }
+        let mut payload = run_detail.run.trigger_payload;
+        if let Value::Object(ref mut map) = payload {
+            map.remove("_meta");
+        }
+        trigger_payload = payload;
+        if body.expected_status.is_none() {
+            expected_status = if run_detail.run.status == FlowRunState::Simulated {
+                FlowRunState::Succeeded
+            } else {
+                run_detail.run.status
+            };
+        }
+    }
+
+    let fixture = state
+        .store
+        .create_flow_fixture(CreateFlowFixtureInput {
+            id: None,
+            project_slug: slug,
+            flow_id: flow.id,
+            name,
+            description: body.description.trim().to_string(),
+            source_run_id,
+            trigger_id: flow.spec.trigger.use_block,
+            trigger_payload,
+            expected_status,
+            created_by: caller.agent_id,
+        })
+        .await?;
+    Ok((StatusCode::CREATED, Json(json!({ "fixture": fixture }))))
+}
+
+async fn delete_flow_fixture(
+    State(state): State<AppState>,
+    caller_ext: Option<Extension<McpCaller>>,
+    AxumPath(fixture_id): AxumPath<String>,
+) -> ApiResult<Json<Value>> {
+    let caller = extract_caller(caller_ext)?;
+    require_admin(&caller)?;
+    let deleted = state.store.delete_flow_fixture(fixture_id.trim()).await?;
+    if !deleted {
+        return Err(ApiError::not_found(format!(
+            "flow fixture '{}'",
+            fixture_id.trim()
+        )));
+    }
+    Ok(Json(json!({
+        "deleted": true,
+        "id": fixture_id.trim(),
+    })))
+}
+
+#[derive(Debug, Default, Deserialize)]
+struct RunFixturesBody {
+    #[serde(default, alias = "project")]
+    project_slug: Option<String>,
+}
+
+async fn run_flow_fixtures(
+    State(state): State<AppState>,
+    caller_ext: Option<Extension<McpCaller>>,
+    AxumPath(id): AxumPath<String>,
+    body: Option<Json<RunFixturesBody>>,
+) -> ApiResult<Json<Value>> {
+    let caller = extract_caller(caller_ext)?;
+    require_admin(&caller)?;
+    let body = body.map_or_default(|Json(b)| b);
+    let slug = resolve_project_slug(&state, body.project_slug).await?;
+    let flow = state
+        .store
+        .get_flow(&slug, id.trim())
+        .await?
+        .ok_or_else(|| ApiError::not_found(format!("flow '{}'", id.trim())))?;
+    let result = state
+        .flow_engine
+        .run_fixtures_suite(&state, &slug, &flow.id, None, &caller.agent_id)
+        .await?;
+    Ok(Json(
+        serde_json::to_value(result).unwrap_or_else(|_| json!({})),
+    ))
+}
+
+async fn run_draft_fixtures(
+    State(state): State<AppState>,
+    caller_ext: Option<Extension<McpCaller>>,
+    AxumPath(draft_id): AxumPath<String>,
+) -> ApiResult<Json<Value>> {
+    let caller = extract_caller(caller_ext)?;
+    require_admin(&caller)?;
+    let draft = state
+        .store
+        .get_flow_draft(draft_id.trim())
+        .await?
+        .ok_or_else(|| ApiError::not_found(format!("flow draft '{}'", draft_id.trim())))?;
+    let flow_id = draft.flow_id.as_deref().unwrap_or(&draft.spec.id);
+    let result = state
+        .flow_engine
+        .run_fixtures_suite(
+            &state,
+            &draft.project_slug,
+            flow_id,
+            Some(&draft.id),
+            &caller.agent_id,
+        )
+        .await?;
+    Ok(Json(
+        serde_json::to_value(result).unwrap_or_else(|_| json!({})),
+    ))
+}
+
+// ---------------------------------------------------------------------------
+// Wave 1 Feature #8: Shareable Flow Packs
+// ---------------------------------------------------------------------------
+
+async fn export_flow_pack_route(
+    State(state): State<AppState>,
+    caller_ext: Option<Extension<McpCaller>>,
+    AxumPath(id): AxumPath<String>,
+    Query(query): Query<ProjectOnlyQuery>,
+) -> ApiResult<Json<Value>> {
+    let caller = extract_caller(caller_ext)?;
+    let slug = resolve_project_slug_for_caller(&state, &caller, MemberRole::Viewer, query.project)
+        .await?
+        .ok_or_else(|| ApiError::bad_request("project_slug is required"))?;
+    if !caller.reach(MemberRole::Viewer).includes(&slug) {
+        return Err(BridgeError::Forbidden.into());
+    }
+    let flow = state
+        .store
+        .get_flow(&slug, id.trim())
+        .await?
+        .ok_or_else(|| ApiError::not_found(format!("flow '{}'", id.trim())))?;
+    let reg = state.flow_engine.load_registry(&state, &slug, &[]).await?;
+    let pack = export_flow_pack(&flow.spec, Some(&flow.spec_yaml), &reg)?;
+    Ok(Json(json!({ "pack": pack })))
+}
+
+#[derive(Debug, Deserialize)]
+struct ImportFlowPackBody {
+    #[serde(default, alias = "project")]
+    project_slug: Option<String>,
+    pack: FlowPack,
+    #[serde(default, alias = "rename_id")]
+    new_flow_id: Option<String>,
+    #[serde(default, alias = "rename_name")]
+    new_flow_name: Option<String>,
+    #[serde(default)]
+    enable: Option<bool>,
+}
+
+async fn import_flow_pack(
+    State(state): State<AppState>,
+    caller_ext: Option<Extension<McpCaller>>,
+    Json(body): Json<ImportFlowPackBody>,
+) -> ApiResult<(StatusCode, Json<Value>)> {
+    let caller = extract_caller(caller_ext)?;
+    require_admin(&caller)?;
+    let slug = resolve_project_slug(&state, body.project_slug).await?;
+    if state.store.get_project(&slug).await?.is_none() {
+        return Err(BridgeError::NotFound(format!("project '{slug}'")).into());
+    }
+
+    let reg = state.flow_engine.load_registry(&state, &slug, &[]).await?;
+    let validated = validate_flow_pack(&body.pack, &reg)?;
+    let mut imported_blocks = Vec::with_capacity(validated.blocks.len());
+    for mut block in validated.blocks {
+        block.source = BlockLayer::ProjectDb;
+        let markdown = if block.markdown.trim().is_empty() {
+            render_block_markdown(&block)?
+        } else {
+            block.markdown.clone()
+        };
+        let saved = state
+            .store
+            .upsert_flow_block(UpsertFlowBlockInput {
+                project_slug: slug.clone(),
+                markdown,
+                definition: block,
+                source: Some(BlockLayer::ProjectDb),
+            })
+            .await?;
+        imported_blocks.push(saved.definition);
+    }
+
+    let mut spec = validated.spec;
+    if let Some(new_id) = clean_opt(body.new_flow_id) {
+        spec.id = new_id;
+    }
+    if let Some(new_name) = clean_opt(body.new_flow_name) {
+        spec.name = new_name;
+    }
+    if let Some(enabled) = body.enable {
+        spec.enabled = enabled;
+    }
+    spec.project_slug = Some(slug.clone());
+    spec.source = FlowSource::User;
+    let spec_yaml = render_flow_yaml(&spec)?;
+    let flow = state
+        .store
+        .upsert_flow(UpsertFlowInput {
+            id: Some(spec.id.clone()),
+            project_slug: slug,
+            name: Some(spec.name.clone()),
+            description: Some(spec.description.clone()),
+            spec_yaml: Some(spec_yaml),
+            spec,
+            source: FlowSource::User,
+            builtin_id: None,
+            enabled: body.enable,
+            created_by: caller.agent_id,
+        })
+        .await?;
+
+    let result = FlowPackImportResult {
+        flow,
+        imported_blocks,
+        skipped_blocks: Vec::new(),
+        warnings: validated.warnings,
+    };
+    Ok((
+        StatusCode::CREATED,
         Json(serde_json::to_value(result).unwrap_or_else(|_| json!({}))),
     ))
 }

@@ -5,6 +5,7 @@ import { ApprovalCard } from '@/components/approval-card';
 import { Avatar } from '@/components/avatar';
 import { Badge, type BadgeTone } from '@/components/badge';
 import { CopyIconButton } from '@/components/copy-button';
+import { FlowFixProposalCard } from '@/components/flows/flow-fix-proposal-card';
 import { Icon } from '@/components/icon';
 import { buildSendToCandidates, MessageActions } from '@/components/message-actions';
 import { NotStartedNotes } from '@/components/not-started-notes';
@@ -13,12 +14,14 @@ import { RelativeTime } from '@/components/relative-time';
 import { RichText } from '@/components/rich-text';
 import { SelectTextIconButton } from '@/components/select-text-modal';
 import { formatMessageDeepLink } from '@/lib/bridge-links';
+import { hasFlowFixProposalMarker, parseFlowFixProposals } from '@/lib/flow-proposals';
 import { formatSourceLabel, getAfterTheFactMentions } from '@/lib/format';
 import type { InlineApprovalMode } from '@/lib/inline-approvals';
 import { sameNotStarted } from '@/lib/not-started';
 import { useBridgeMedia } from '@/state/bridge-store';
 import { radius, spacing, typography, useAppTheme } from '@/theme';
 import type { AgentPresence, ApprovalRequest, Message } from '@/types/bridge';
+import type { FlowFixProposalActionResult } from '@/types/flows';
 
 export interface MessageRowProps {
   item: Message;
@@ -33,6 +36,9 @@ export interface MessageRowProps {
   inlineApproval?: ApprovalRequest | null;
   inlineApprovalMode?: InlineApprovalMode | null;
   onJumpToApprovalSeq?: (seq: number) => void;
+  onDryRunFlowProposal?: (proposalId: string) => Promise<FlowFixProposalActionResult>;
+  onApplyFlowProposal?: (proposalId: string) => Promise<FlowFixProposalActionResult>;
+  onInspectFlowRun?: (runId: string, flowId?: string) => void;
   onQuote: (msg: Message) => void;
   onReply?: (msg: Message) => void;
   onTogglePin: (msg: Message) => void;
@@ -281,6 +287,9 @@ function MessageRowInner({
   inlineApproval,
   inlineApprovalMode,
   onJumpToApprovalSeq,
+  onDryRunFlowProposal,
+  onApplyFlowProposal,
+  onInspectFlowRun,
   onQuote,
   onReply,
   onTogglePin,
@@ -317,6 +326,14 @@ function MessageRowInner({
     () => getAfterTheFactMentions(item.body, item.mentions, agentsById),
     [agentsById, item.body, item.mentions],
   );
+
+  const parsedFlowProposals = useMemo(() => {
+    if (!hasFlowFixProposalMarker(item.body)) return null;
+    const parsed = parseFlowFixProposals(item.body);
+    return parsed.proposals.length > 0 ? parsed : null;
+  }, [item.body]);
+
+  const copyableBody = parsedFlowProposals?.cleanedBody || item.body;
 
   const handleQuote = useCallback(() => onQuote(item), [onQuote, item]);
   const handleReply = useCallback(() => onReply?.(item), [onReply, item]);
@@ -388,6 +405,25 @@ function MessageRowInner({
           inlineApproval.channel === item.channel ? onJumpToApprovalSeq : undefined
         }
       />
+    ) : parsedFlowProposals ? (
+      <View style={{ gap: spacing.sm }}>
+        {parsedFlowProposals.cleanedBody.trim().length > 0 ? (
+          <RichText
+            content={parsedFlowProposals.cleanedBody}
+            foldLong={foldLong}
+            persistKey={`msg:${item.seq}`}
+          />
+        ) : null}
+        {parsedFlowProposals.proposals.map((proposal) => (
+          <FlowFixProposalCard
+            key={proposal.id}
+            embedded={proposal}
+            onDryRunProposal={onDryRunFlowProposal}
+            onApplyProposal={onApplyFlowProposal}
+            onInspectRun={onInspectFlowRun}
+          />
+        ))}
+      </View>
     ) : (
       <RichText content={item.body} foldLong={foldLong} persistKey={`msg:${item.seq}`} />
     );
@@ -435,8 +471,8 @@ function MessageRowInner({
             />
           </View>
           <View style={{ flexDirection: 'row', alignItems: 'center', gap: 4 }}>
-            <SelectTextIconButton text={item.body} title={`Select · ${resolvedDisplayName}`} />
-            <CopyIconButton text={item.body} label="Copy message" />
+            <SelectTextIconButton text={copyableBody} title={`Select · ${resolvedDisplayName}`} />
+            <CopyIconButton text={copyableBody} label="Copy message" />
           </View>
         </View>
         {bodyContent}
@@ -515,8 +551,8 @@ function MessageRowInner({
             />
           </View>
           <View style={{ flexDirection: 'row', alignItems: 'center', gap: 4 }}>
-            <SelectTextIconButton text={item.body} title={`Select · ${resolvedDisplayName}`} />
-            <CopyIconButton text={item.body} label="Copy message" />
+            <SelectTextIconButton text={copyableBody} title={`Select · ${resolvedDisplayName}`} />
+            <CopyIconButton text={copyableBody} label="Copy message" />
           </View>
         </View>
 
@@ -572,6 +608,9 @@ export const MessageRow = React.memo(MessageRowInner, (prev, next) => {
     prev.inlineApproval === next.inlineApproval &&
     prev.inlineApprovalMode === next.inlineApprovalMode &&
     prev.onJumpToApprovalSeq === next.onJumpToApprovalSeq &&
+    prev.onDryRunFlowProposal === next.onDryRunFlowProposal &&
+    prev.onApplyFlowProposal === next.onApplyFlowProposal &&
+    prev.onInspectFlowRun === next.onInspectFlowRun &&
     prev.onQuote === next.onQuote &&
     prev.onReply === next.onReply &&
     prev.onTogglePin === next.onTogglePin &&

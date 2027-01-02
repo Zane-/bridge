@@ -1,5 +1,5 @@
 import * as Haptics from 'expo-haptics';
-import React, { useMemo, useState } from 'react';
+import React, { useEffect, useMemo, useState } from 'react';
 import { Platform, Pressable, ScrollView, Text, View } from 'react-native';
 
 import { Badge } from '@/components/badge';
@@ -21,6 +21,7 @@ export interface FlowRunsViewProps {
   onSelectRun: (run: FlowRunSummary) => void;
   onApproveRun: (runId: string, approved: boolean) => Promise<void>;
   onDebugWithAgent: (run: FlowRunSummary, stepId?: string) => Promise<void>;
+  onCompareRuns?: (baseRunId: string, targetRunId: string) => void;
 }
 
 type RunFilterKey = 'all' | 'failed' | 'waiting_approval' | 'dry_run' | 'succeeded';
@@ -70,10 +71,52 @@ export function FlowRunsView({
   onSelectRun,
   onApproveRun,
   onDebugWithAgent,
+  onCompareRuns,
 }: FlowRunsViewProps) {
   const { colors } = useAppTheme();
   const [filter, setFilter] = useState<RunFilterKey>('all');
   const [approvingId, setApprovingId] = useState<string | null>(null);
+  const [compareMode, setCompareMode] = useState(false);
+  const [selectedCompareIds, setSelectedCompareIds] = useState<string[]>([]);
+
+  useEffect(() => {
+    setSelectedCompareIds((prev) => {
+      if (prev.length === 0) return prev;
+      const validIds = new Set(runs.map((r) => r.id));
+      const filtered = prev.filter((id) => validIds.has(id));
+      return filtered.length === prev.length ? prev : filtered;
+    });
+  }, [runs]);
+
+  const toggleCompareSelection = (runId: string) => {
+    selectionHaptic();
+    setSelectedCompareIds((prev) => {
+      if (prev.includes(runId)) {
+        return prev.filter((id) => id !== runId);
+      }
+      if (prev.length >= 2) {
+        return [prev[0]!, runId];
+      }
+      return [...prev, runId];
+    });
+  };
+
+  const exitCompareMode = () => {
+    selectionHaptic();
+    setCompareMode(false);
+    setSelectedCompareIds([]);
+  };
+
+  const handleLaunchCompare = () => {
+    if (!onCompareRuns || selectedCompareIds.length !== 2) return;
+    selectionHaptic();
+    const [baseId, targetId] = selectedCompareIds;
+    setCompareMode(false);
+    setSelectedCompareIds([]);
+    if (baseId && targetId) {
+      onCompareRuns(baseId, targetId);
+    }
+  };
 
   const counts = useMemo(() => {
     let failed = 0;
@@ -200,6 +243,124 @@ export function FlowRunsView({
         </View>
       ) : null}
 
+      {/* Compare Runs Action Bar */}
+      {onCompareRuns && (runs.length >= 2 || compareMode) ? (
+        <View
+          testID="runs-compare-bar"
+          style={{
+            flexDirection: 'row',
+            alignItems: 'center',
+            justifyContent: 'space-between',
+            flexWrap: 'wrap',
+            gap: spacing.xs + 2,
+            paddingHorizontal: spacing.lg,
+            paddingVertical: spacing.xs + 3,
+            borderBottomWidth: 1,
+            borderBottomColor: compareMode ? colors.accentBorder : colors.borderSubtle,
+            backgroundColor: compareMode ? colors.accentSoft : colors.surface,
+          }}
+        >
+          {compareMode ? (
+            <>
+              <View
+                style={{
+                  flexDirection: 'row',
+                  alignItems: 'center',
+                  flexWrap: 'wrap',
+                  gap: 6,
+                  flex: 1,
+                  minWidth: 0,
+                }}
+              >
+                <Icon name="diff" size={14} color={colors.accent} />
+                <Text style={[typography.caption, { color: colors.text, fontWeight: '700' }]}>
+                  Select 2 runs to compare ({selectedCompareIds.length}/2)
+                </Text>
+                {selectedCompareIds[0] ? (
+                  <Badge label={`Base: ${selectedCompareIds[0]}`} tone="accent" mono />
+                ) : null}
+                {selectedCompareIds[1] ? (
+                  <Badge label={`Target: ${selectedCompareIds[1]}`} tone="success" mono />
+                ) : null}
+              </View>
+              <View style={{ flexDirection: 'row', alignItems: 'center', gap: 6 }}>
+                <Pressable
+                  testID="runs-compare-submit-btn"
+                  accessibilityRole="button"
+                  disabled={selectedCompareIds.length !== 2}
+                  onPress={handleLaunchCompare}
+                  style={({ pressed }) => ({
+                    flexDirection: 'row',
+                    alignItems: 'center',
+                    gap: 5,
+                    minHeight: 32,
+                    paddingHorizontal: spacing.md,
+                    borderRadius: radius.sm,
+                    backgroundColor: colors.accent,
+                    opacity: selectedCompareIds.length !== 2 ? 0.45 : pressed ? 0.85 : 1,
+                  })}
+                >
+                  <Icon name="diff" size={12} color={colors.onAccent} />
+                  <Text style={[typography.caption, { color: colors.onAccent, fontWeight: '700' }]}>
+                    Compare ({selectedCompareIds.length}/2)
+                  </Text>
+                </Pressable>
+                <Pressable
+                  testID="runs-compare-cancel-btn"
+                  accessibilityRole="button"
+                  onPress={exitCompareMode}
+                  style={({ pressed }) => ({
+                    minHeight: 32,
+                    paddingHorizontal: spacing.sm + 4,
+                    borderRadius: radius.sm,
+                    borderWidth: 1,
+                    borderColor: colors.border,
+                    backgroundColor: pressed ? colors.surfaceRaised : colors.surface,
+                    justifyContent: 'center',
+                  })}
+                >
+                  <Text style={[typography.caption, { color: colors.textSecondary, fontWeight: '600' }]}>
+                    Cancel
+                  </Text>
+                </Pressable>
+              </View>
+            </>
+          ) : (
+            <>
+              <Text style={[typography.caption, { color: colors.textMuted }]}>
+                {filteredRuns.length} run{filteredRuns.length === 1 ? '' : 's'}
+              </Text>
+              <Pressable
+                testID="runs-compare-toggle-btn"
+                accessibilityRole="button"
+                accessibilityLabel="Compare two runs"
+                onPress={() => {
+                  selectionHaptic();
+                  setCompareMode(true);
+                  setSelectedCompareIds([]);
+                }}
+                style={({ pressed }) => ({
+                  flexDirection: 'row',
+                  alignItems: 'center',
+                  gap: 5,
+                  minHeight: 32,
+                  paddingHorizontal: spacing.sm + 4,
+                  borderRadius: radius.sm,
+                  borderWidth: 1,
+                  borderColor: colors.accentBorder,
+                  backgroundColor: pressed ? colors.surfaceRaised : colors.accentSoft,
+                })}
+              >
+                <Icon name="diff" size={13} color={colors.accent} />
+                <Text style={[typography.caption, { color: colors.accent, fontWeight: '700' }]}>
+                  Compare
+                </Text>
+              </Pressable>
+            </>
+          )}
+        </View>
+      ) : null}
+
       {/* Runs List */}
       <BridgeRefreshScrollView
         refreshing={refreshing}
@@ -248,23 +409,43 @@ export function FlowRunsView({
             const isWaitingApproval = run.status === 'waiting_approval';
             const isDebuggingThis = debuggingRunId === run.id;
             const isApprovingThis = approvingId === run.id;
+            const compareIndex = compareMode ? selectedCompareIds.indexOf(run.id) : -1;
+            const isSelectedForCompare = compareIndex >= 0;
 
             return (
               <Pressable
                 key={run.id}
-                accessibilityRole="button"
-                accessibilityLabel={`Inspect run ${run.flow_name || run.flow_id} (${stMeta.label})`}
-                onPress={() => onSelectRun(run)}
+                testID={`flow-run-card-${run.id}`}
+                accessibilityRole={compareMode ? 'checkbox' : 'button'}
+                accessibilityState={compareMode ? { checked: isSelectedForCompare } : undefined}
+                accessibilityLabel={
+                  compareMode
+                    ? `Select run ${run.flow_name || run.flow_id} (${run.id}) for comparison`
+                    : `Inspect run ${run.flow_name || run.flow_id} (${stMeta.label})`
+                }
+                onPress={() => {
+                  if (compareMode) {
+                    toggleCompareSelection(run.id);
+                  } else {
+                    onSelectRun(run);
+                  }
+                }}
                 style={({ pressed }) => ({
                   borderRadius: radius.md,
                   borderCurve: 'continuous',
-                  borderWidth: 1,
-                  borderColor: isFailed
-                    ? colors.dangerBorder
-                    : isWaitingApproval
-                      ? colors.warningBorder
-                      : colors.border,
-                  backgroundColor: pressed ? colors.surfaceRaised : colors.surface,
+                  borderWidth: isSelectedForCompare ? 1.5 : 1,
+                  borderColor: isSelectedForCompare
+                    ? colors.accent
+                    : isFailed
+                      ? colors.dangerBorder
+                      : isWaitingApproval
+                        ? colors.warningBorder
+                        : colors.border,
+                  backgroundColor: isSelectedForCompare
+                    ? colors.accentSoft
+                    : pressed
+                      ? colors.surfaceRaised
+                      : colors.surface,
                   padding: spacing.md + 2,
                   gap: spacing.sm + 2,
                 })}
@@ -279,21 +460,43 @@ export function FlowRunsView({
                     gap: spacing.xs + 2,
                   }}
                 >
-                  <View style={{ flex: 1, minWidth: 160, gap: 3 }}>
-                    <Text
-                      numberOfLines={1}
-                      style={[typography.headline, { color: colors.text }]}
-                    >
-                      {run.flow_name || run.flow_id}
-                    </Text>
-                    <View style={{ flexDirection: 'row', alignItems: 'center', gap: 6, flexWrap: 'wrap' }}>
-                      <Icon name="now" size={12} color={colors.accent} />
+                  <View style={{ flexDirection: 'row', alignItems: 'flex-start', gap: spacing.sm, flex: 1, minWidth: 160 }}>
+                    {compareMode ? (
+                      <View
+                        style={{
+                          width: 22,
+                          height: 22,
+                          marginTop: 2,
+                          borderRadius: 11,
+                          borderWidth: 1.5,
+                          borderColor: isSelectedForCompare ? colors.accent : colors.border,
+                          backgroundColor: isSelectedForCompare ? colors.accent : colors.canvas,
+                          alignItems: 'center',
+                          justifyContent: 'center',
+                          flexShrink: 0,
+                        }}
+                      >
+                        {isSelectedForCompare ? (
+                          <Icon name="check" size={12} color={colors.onAccent} />
+                        ) : null}
+                      </View>
+                    ) : null}
+                    <View style={{ flex: 1, minWidth: 0, gap: 3 }}>
                       <Text
                         numberOfLines={1}
-                        style={[typography.caption, { color: colors.textSecondary, flexShrink: 1 }]}
+                        style={[typography.headline, { color: colors.text }]}
                       >
-                        {run.trigger_summary || run.trigger_event_id || 'Manual trigger'}
+                        {run.flow_name || run.flow_id}
                       </Text>
+                      <View style={{ flexDirection: 'row', alignItems: 'center', gap: 6, flexWrap: 'wrap' }}>
+                        <Icon name="now" size={12} color={colors.accent} />
+                        <Text
+                          numberOfLines={1}
+                          style={[typography.caption, { color: colors.textSecondary, flexShrink: 1 }]}
+                        >
+                          {run.trigger_summary || run.trigger_event_id || 'Manual trigger'}
+                        </Text>
+                      </View>
                     </View>
                   </View>
 
@@ -305,6 +508,12 @@ export function FlowRunsView({
                       gap: 5,
                     }}
                   >
+                    {isSelectedForCompare ? (
+                      <Badge
+                        label={compareIndex === 0 ? 'Base' : 'Target'}
+                        tone={compareIndex === 0 ? 'accent' : 'success'}
+                      />
+                    ) : null}
                     <Badge
                       label={stMeta.label}
                       tone={stMeta.tone}

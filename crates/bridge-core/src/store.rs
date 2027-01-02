@@ -4821,6 +4821,101 @@ pub trait BridgeStore: Send + Sync {
         Ok(())
     }
 
+    /// Creates a closed-loop [`crate::FlowFixProposal`] for a failed Flow run and broadcasts
+    /// [`HubEvent::FlowFixProposalUpdated`].
+    async fn create_flow_fix_proposal(
+        &self,
+        input: crate::CreateFlowFixProposalInput,
+    ) -> BridgeResult<crate::FlowFixProposal> {
+        let _ = input;
+        Err(flows_unsupported())
+    }
+
+    /// Fetches a [`crate::FlowFixProposal`] by ID.
+    async fn get_flow_fix_proposal(
+        &self,
+        proposal_id: &str,
+    ) -> BridgeResult<Option<crate::FlowFixProposal>> {
+        let _ = proposal_id;
+        Ok(None)
+    }
+
+    /// Lists [`crate::FlowFixProposal`] rows for `project_slug`, optionally scoped by `flow_id`
+    /// and/or `run_id`, ordered newest-first.
+    async fn list_flow_fix_proposals(
+        &self,
+        project_slug: &str,
+        flow_id: Option<&str>,
+        run_id: Option<&str>,
+    ) -> BridgeResult<Vec<crate::FlowFixProposal>> {
+        let _ = (project_slug, flow_id, run_id);
+        Ok(Vec::new())
+    }
+
+    /// Updates status and verification/apply run links on an existing [`crate::FlowFixProposal`]
+    /// and broadcasts [`HubEvent::FlowFixProposalUpdated`].
+    async fn update_flow_fix_proposal(
+        &self,
+        proposal_id: &str,
+        patch: crate::UpdateFlowFixProposalInput,
+    ) -> BridgeResult<crate::FlowFixProposal> {
+        let _ = (proposal_id, patch);
+        Err(flows_unsupported())
+    }
+
+    /// Persists a pinned real-event [`crate::FlowTestFixture`] (secret-redacted).
+    async fn create_flow_fixture(
+        &self,
+        input: crate::CreateFlowFixtureInput,
+    ) -> BridgeResult<crate::FlowTestFixture> {
+        let _ = input;
+        Err(flows_unsupported())
+    }
+
+    /// Lists pinned [`crate::FlowTestFixture`] rows for `(project_slug, flow_id)`, newest-first.
+    async fn list_flow_fixtures(
+        &self,
+        project_slug: &str,
+        flow_id: &str,
+    ) -> BridgeResult<Vec<crate::FlowTestFixture>> {
+        let _ = (project_slug, flow_id);
+        Ok(Vec::new())
+    }
+
+    /// Fetches a single [`crate::FlowTestFixture`] by ID.
+    async fn get_flow_fixture(
+        &self,
+        fixture_id: &str,
+    ) -> BridgeResult<Option<crate::FlowTestFixture>> {
+        let _ = fixture_id;
+        Ok(None)
+    }
+
+    /// Deletes a [`crate::FlowTestFixture`] by ID, returning `true` if a row was removed.
+    async fn delete_flow_fixture(&self, fixture_id: &str) -> BridgeResult<bool> {
+        let _ = fixture_id;
+        Ok(false)
+    }
+
+    /// Lists recent succeeded historical execution samples for `(project_slug, block_id)` to
+    /// drive One-Tap Crystallization readiness and golden-sample verification.
+    async fn list_block_execution_samples(
+        &self,
+        project_slug: &str,
+        block_id: &str,
+        limit: usize,
+    ) -> BridgeResult<Vec<crate::BlockExecutionSample>> {
+        let _ = (project_slug, block_id, limit);
+        Ok(Vec::new())
+    }
+
+    /// Lists persisted nested child [`crate::FlowRun`] rows whose `parent_run_id == parent_run_id`,
+    /// ordered chronologically (`started_at ASC`).
+    async fn list_child_flow_runs(&self, parent_run_id: &str) -> BridgeResult<Vec<crate::FlowRun>> {
+        let _ = parent_run_id;
+        Ok(Vec::new())
+    }
+
     // --- Live event stream ---
 
     /// Subscribes to live [`HubEvent`] notifications for SSE streams and `bridge_wait`.

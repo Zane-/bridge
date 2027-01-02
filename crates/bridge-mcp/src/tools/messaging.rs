@@ -630,6 +630,7 @@ impl WaitMatcher {
             | HubEvent::GoalUpdated { .. }
             | HubEvent::GoalDeleted { .. }
             | HubEvent::GoalEvidenceRecorded { .. }
+            | HubEvent::GoalEvent { .. }
             | HubEvent::DispatchControlUpdated(_)
             | HubEvent::UserProfileUpdated(_)
             | HubEvent::ProjectUpdated(_)
@@ -646,6 +647,7 @@ impl WaitMatcher {
             | HubEvent::FlowRunUpdated(_)
             | HubEvent::FlowStepEventRecorded { .. }
             | HubEvent::FlowStepTraceAppended { .. }
+            | HubEvent::FlowFixProposalUpdated(_)
             | HubEvent::FlowBlockUpdated { .. } => Ok(false),
         }
     }

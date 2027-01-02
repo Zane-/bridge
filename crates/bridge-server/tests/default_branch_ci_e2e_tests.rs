@@ -311,6 +311,7 @@ async fn red_main_posts_one_deduped_sanitized_alert_and_respects_pause_and_recov
             blocked_by: Vec::new(),
             acceptance_criteria: Vec::new(),
             external_readonly: false,
+            needs_human: false,
             milestone_id: None,
             from_github_sync: true,
             allow_checks_event: false,

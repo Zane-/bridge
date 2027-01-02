@@ -218,6 +218,7 @@ impl MockStore {
             blocked_by: input.blocked_by,
             acceptance_criteria: input.acceptance_criteria,
             external_readonly: input.external_readonly,
+            needs_human: input.needs_human,
             milestone_id: input.milestone_id,
             archived_at: None,
             created_at: now.clone(),
@@ -288,6 +289,9 @@ impl MockStore {
         }
         if let Some(v) = patch.has_conflicts {
             item.has_conflicts = Some(v);
+        }
+        if let Some(v) = patch.needs_human {
+            item.needs_human = v;
         }
         item.updated_at = now_rfc3339();
         let cloned = item.clone();

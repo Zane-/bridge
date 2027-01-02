@@ -10,13 +10,14 @@ import {
   FLOW_SIDE_EFFECT_META,
 } from '@/lib/flows-helpers';
 import { MIN_TOUCH_TARGET, radius, spacing, typography, useAppTheme } from '@/theme';
-import type { FlowBlockDefinition, FlowBlockKind, FlowCategory } from '@/types/flows';
+import type { FlowBlockDefinition, FlowBlockKind, FlowCategory, FlowRecord } from '@/types/flows';
 
-export type FlowBlockFilterKey = 'all' | 'trigger' | FlowCategory;
+export type FlowBlockFilterKey = 'all' | 'trigger' | 'subflows' | FlowCategory;
 
 export const FLOW_BLOCK_FILTER_TABS: readonly { key: FlowBlockFilterKey; label: string }[] = [
   { key: 'all', label: 'All' },
   { key: 'trigger', label: 'Triggers' },
+  { key: 'subflows', label: 'Sub-Flows' },
   { key: 'logic', label: 'Logic' },
   { key: 'github', label: 'Git / GitHub' },
   { key: 'dev', label: 'Dev & Tests' },
@@ -46,6 +47,10 @@ function blockIcon(cat: FlowCategory): IconName {
 
 export interface FlowBlockLibraryProps {
   blocks: FlowBlockDefinition[];
+  /** Existing project Flows surfaced as callable Sub-Flows (`logic.call_flow`). */
+  subFlows?: FlowRecord[];
+  /** Active Flow ID excluded from callable Sub-Flows to prevent trivial self-recursion. */
+  excludeFlowId?: string | null;
   /** Restrict to only `'action'` or `'trigger'` when used as a picker. */
   kindFilter?: FlowBlockKind;
   /** Controlled search query when hosted under a pinned header bar. */
@@ -58,12 +63,16 @@ export interface FlowBlockLibraryProps {
   onRefresh?: () => void;
   onInspectBlock: (block: FlowBlockDefinition) => void;
   onSelectBlock?: (block: FlowBlockDefinition) => void;
+  onSelectSubFlow?: (flow: FlowRecord) => void;
+  onCrystallizeBlock?: (block: FlowBlockDefinition) => void;
   selectLabel?: string;
   onOpenCreateBlock: () => void;
 }
 
 export function FlowBlockLibrary({
   blocks,
+  subFlows = [],
+  excludeFlowId = null,
   kindFilter,
   search: controlledSearch,
   category: controlledCategory,
@@ -72,6 +81,8 @@ export function FlowBlockLibrary({
   onRefresh,
   onInspectBlock,
   onSelectBlock,
+  onSelectSubFlow,
+  onCrystallizeBlock,
   selectLabel = 'Add to Flow',
   onOpenCreateBlock,
 }: FlowBlockLibraryProps) {
@@ -83,13 +94,30 @@ export function FlowBlockLibrary({
 
   const tabs = useMemo(
     () =>
-      kindFilter === 'action'
-        ? FLOW_BLOCK_FILTER_TABS.filter((t) => t.key !== 'trigger')
-        : FLOW_BLOCK_FILTER_TABS,
-    [kindFilter],
+      FLOW_BLOCK_FILTER_TABS.filter((t) => {
+        if (kindFilter === 'action' && t.key === 'trigger') return false;
+        if (t.key === 'subflows' && subFlows.length === 0) return false;
+        return true;
+      }),
+    [kindFilter, subFlows.length],
   );
 
+  const filteredSubFlows = useMemo(() => {
+    if (category !== 'all' && category !== 'subflows') return [];
+    const q = search.trim().toLowerCase();
+    return subFlows.filter((f) => {
+      if (excludeFlowId && f.id === excludeFlowId) return false;
+      if (!q) return true;
+      return (
+        f.name.toLowerCase().includes(q) ||
+        f.id.toLowerCase().includes(q) ||
+        f.description.toLowerCase().includes(q)
+      );
+    });
+  }, [subFlows, excludeFlowId, category, search]);
+
   const filtered = useMemo(() => {
+    if (category === 'subflows') return [];
     const q = search.trim().toLowerCase();
     return blocks.filter((b) => {
       if (kindFilter && b.kind !== kindFilter) return false;
@@ -253,8 +281,106 @@ export function FlowBlockLibrary({
         </>
       ) : null}
 
+      {/* Callable Sub-Flows Section (inserts `logic.call_flow` with `flow_id` pre-wired) */}
+      {filteredSubFlows.length > 0 && onSelectSubFlow ? (
+        <View style={{ gap: spacing.xs + 2 }}>
+          <View style={{ flexDirection: 'row', alignItems: 'center', gap: 6 }}>
+            <Icon name="flows" size={13} color={colors.accent} />
+            <Text style={[typography.sectionTitle, { color: colors.textMuted }]}>
+              {`Sub-Flows (${filteredSubFlows.length})`}
+            </Text>
+          </View>
+          <View style={{ gap: spacing.xs + 2 }}>
+            {filteredSubFlows.map((sf) => (
+              <View
+                key={`subflow:${sf.id}`}
+                style={{
+                  backgroundColor: colors.surface,
+                  borderRadius: radius.md,
+                  borderCurve: 'continuous',
+                  borderWidth: 1,
+                  borderColor: colors.border,
+                  padding: spacing.md,
+                  gap: spacing.xs + 2,
+                }}
+              >
+                <View style={{ flexDirection: 'row', alignItems: 'flex-start', gap: spacing.sm }}>
+                  <View
+                    style={{
+                      width: 30,
+                      height: 30,
+                      borderRadius: 9,
+                      backgroundColor: colors.accentSoft,
+                      borderWidth: 1,
+                      borderColor: colors.accentBorder,
+                      alignItems: 'center',
+                      justifyContent: 'center',
+                      flexShrink: 0,
+                    }}
+                  >
+                    <Icon name="flows" size={15} color={colors.accent} />
+                  </View>
+                  <View style={{ flex: 1, minWidth: 0, gap: 2 }}>
+                    <View style={{ flexDirection: 'row', alignItems: 'center', flexWrap: 'wrap', gap: 5 }}>
+                      <Text style={[typography.subhead, { color: colors.text, fontWeight: '700' }]}>
+                        {sf.name}
+                      </Text>
+                      <Badge label="Sub-Flow" tone="accent" />
+                    </View>
+                    <Text style={[typography.mono, { color: colors.textMuted, fontSize: 11.5 }]}>
+                      {`logic.call_flow · ${sf.id}`}
+                    </Text>
+                  </View>
+                </View>
+                {sf.description ? (
+                  <Text
+                    numberOfLines={2}
+                    style={[typography.caption, { color: colors.textSecondary, lineHeight: 17 }]}
+                  >
+                    {sf.description}
+                  </Text>
+                ) : null}
+                <View
+                  style={{
+                    flexDirection: 'row',
+                    alignItems: 'center',
+                    gap: spacing.xs,
+                    paddingTop: spacing.xs,
+                    borderTopWidth: 1,
+                    borderTopColor: colors.borderSubtle,
+                  }}
+                >
+                  <Pressable
+                    accessibilityRole="button"
+                    testID={`insert-subflow-${sf.id}`}
+                    onPress={() => onSelectSubFlow(sf)}
+                    style={({ pressed }) => ({
+                      flexDirection: 'row',
+                      alignItems: 'center',
+                      gap: 5,
+                      minHeight: 28,
+                      paddingHorizontal: spacing.sm + 2,
+                      borderRadius: radius.sm,
+                      backgroundColor: colors.accentSoft,
+                      borderWidth: 1,
+                      borderColor: colors.accentBorder,
+                      opacity: pressed ? 0.8 : 1,
+                    })}
+                  >
+                    <Icon name="plus" size={12} color={colors.accent} />
+                    <Text style={[typography.caption, { color: colors.accent, fontWeight: '700' }]}>
+                      Call Sub-Flow
+                    </Text>
+                  </Pressable>
+                </View>
+              </View>
+            ))}
+          </View>
+        </View>
+      ) : null}
+
       {/* Block Cards */}
-      {filtered.length === 0 ? (
+      {filtered.length === 0 && filteredSubFlows.length === 0 ? (
         <View
           style={{
             padding: spacing.xl,
@@ -317,6 +443,9 @@ export function FlowBlockLibrary({
                         label={block.kind}
                         tone={block.kind === 'trigger' ? 'accent' : 'muted'}
                       />
+                      {block.crystallized_from ? (
+                        <Badge label="Crystallized" tone="success" icon="sparkles" />
+                      ) : null}
                     </View>
                     <Text style={[typography.mono, { color: colors.textMuted, fontSize: 11.5 }]}>
                       {`${block.id} · v${block.version || '1.0.0'}`}
@@ -364,6 +493,53 @@ export function FlowBlockLibrary({
                       YAML+MD
                     </Text>
                   </Pressable>
+
+                  {onCrystallizeBlock &&
+                  block.kind === 'action' &&
+                  !block.sealed &&
+                  (block.runtime !== 'deterministic' ||
+                    Boolean(block.crystallized_from) ||
+                    block.category === 'custom' ||
+                    block.category === 'agent') ? (
+                    <Pressable
+                      accessibilityRole="button"
+                      testID={`crystallize-block-${block.id}`}
+                      onPress={() => onCrystallizeBlock(block)}
+                      style={({ pressed }) => ({
+                        flexDirection: 'row',
+                        alignItems: 'center',
+                        gap: 5,
+                        minHeight: 28,
+                        paddingHorizontal: spacing.sm + 2,
+                        borderRadius: radius.sm,
+                        backgroundColor: block.crystallized_from
+                          ? colors.successSoft
+                          : colors.surfaceRaised,
+                        borderWidth: 1,
+                        borderColor: block.crystallized_from
+                          ? colors.successBorder
+                          : colors.border,
+                        opacity: pressed ? 0.8 : 1,
+                      })}
+                    >
+                      <Icon
+                        name="sparkles"
+                        size={12}
+                        color={block.crystallized_from ? colors.success : colors.accent}
+                      />
+                      <Text
+                        style={[
+                          typography.caption,
+                          {
+                            color: block.crystallized_from ? colors.success : colors.text,
+                            fontWeight: '600',
+                          },
+                        ]}
+                      >
+                        {block.crystallized_from ? 'Crystallized' : 'Crystallize'}
+                      </Text>
+                    </Pressable>
+                  ) : null}
 
                   {onSelectBlock && block.kind === 'action' ? (
                     <Pressable
@@ -420,15 +596,21 @@ export function FlowBlockLibrary({
 export function FlowAddBlockModal({
   visible,
   blocks,
+  subFlows = [],
+  excludeFlowId = null,
   onClose,
   onSelectBlock,
+  onSelectSubFlow,
   onInspectBlock,
   onOpenCreateBlock,
 }: {
   visible: boolean;
   blocks: FlowBlockDefinition[];
+  subFlows?: FlowRecord[];
+  excludeFlowId?: string | null;
   onClose: () => void;
   onSelectBlock: (block: FlowBlockDefinition) => void;
+  onSelectSubFlow?: (flow: FlowRecord) => void;
   onInspectBlock: (block: FlowBlockDefinition) => void;
   onOpenCreateBlock: () => void;
 }) {
@@ -493,9 +675,12 @@ export function FlowAddBlockModal({
 
           <FlowBlockLibrary
             blocks={blocks}
+            subFlows={subFlows}
+            excludeFlowId={excludeFlowId}
             kindFilter="action"
             selectLabel="Insert Block"
             onSelectBlock={onSelectBlock}
+            onSelectSubFlow={onSelectSubFlow}
             onInspectBlock={onInspectBlock}
             onOpenCreateBlock={onOpenCreateBlock}
           />

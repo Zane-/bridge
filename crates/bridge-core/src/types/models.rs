@@ -693,6 +693,7 @@ pub struct HandoffPacket {
 }
 
 /// Tracked work item (task, PR, bug, design, or discussion).
+#[allow(clippy::struct_excessive_bools)]
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct WorkItem {
     /// Unique identifier.
@@ -775,6 +776,10 @@ pub struct WorkItem {
     /// and rejects edits through Bridge REST/MCP endpoints.
     #[serde(default)]
     pub external_readonly: bool,
+    /// When `true`, this item requires human operator attention and must not be auto-promoted or
+    /// auto-claimed without operator intervention.
+    #[serde(default)]
+    pub needs_human: bool,
     /// Optional roadmap milestone (same project) this item is scheduled under.
     #[serde(default)]
     pub milestone_id: Option<String>,
@@ -1271,6 +1276,20 @@ pub enum HubEvent {
         /// Trust classification (`hub_measured`, `hypothesis`, or `checklist`).
         source: crate::goal::GoalEvidenceSource,
     },
+    /// A goal lifecycle event fired (for Flows `bridge.goal_event` triggers and subscribers).
+    ///
+    /// Supported `event_kind` values: `"pr_merged"`, `"meeting_completed"`, `"step_submitted"`,
+    /// `"regressed"`, `"budget_exhausted"`.
+    GoalEvent {
+        /// Owning project slug.
+        project_slug: String,
+        /// Target goal ID.
+        goal_id: String,
+        /// Machine-readable goal event kind.
+        event_kind: String,
+        /// Structured JSON payload describing the event.
+        payload: serde_json::Value,
+    },
     /// Global dispatcher pause/resume control changed.
     DispatchControlUpdated(DispatchControl),
     /// A human user updated their display name or avatar.
@@ -1360,6 +1379,8 @@ pub enum HubEvent {
         /// Secret-redacted trace entry payload (`FlowStepTraceEntry` JSON).
         entry: serde_json::Value,
     },
+    /// A closed-loop agent Fix Proposal for a failed Flow run was created, dry-run, or applied.
+    FlowFixProposalUpdated(crate::flow::FlowFixProposal),
 }
 
 impl HubEvent {
@@ -1389,6 +1410,7 @@ impl HubEvent {
             Self::GoalUpdated { .. } => "goal_updated",
             Self::GoalDeleted { .. } => "goal_deleted",
             Self::GoalEvidenceRecorded { .. } => "goal_evidence_recorded",
+            Self::GoalEvent { .. } => "goal_event",
             Self::DispatchControlUpdated(_) => "dispatch_control_updated",
             Self::UserProfileUpdated(_) => "user_profile_updated",
             Self::ProjectUpdated(_) => "project_updated",
@@ -1406,6 +1428,7 @@ impl HubEvent {
             Self::FlowStepEventRecorded { .. } => "flow_step_event",
             Self::FlowBlockUpdated { .. } => "flow_block_updated",
             Self::FlowStepTraceAppended { .. } => "flow_step_trace_appended",
+            Self::FlowFixProposalUpdated(_) => "flow_proposal_updated",
         }
     }
 
@@ -1426,6 +1449,7 @@ impl HubEvent {
             | Self::GoalUpdated { project_slug, .. }
             | Self::GoalDeleted { project_slug, .. }
             | Self::GoalEvidenceRecorded { project_slug, .. }
+            | Self::GoalEvent { project_slug, .. }
             | Self::PrChecksChanged { project_slug, .. }
             | Self::MemoryUpdated { project_slug, .. }
             | Self::MemoryDeleted { project_slug, .. }
@@ -1436,6 +1460,7 @@ impl HubEvent {
             Self::FlowUpdated(flow) => Some(flow.project_slug.as_str()),
             Self::FlowDraftUpdated(draft) => Some(draft.project_slug.as_str()),
             Self::FlowRunUpdated(run) => Some(run.project_slug.as_str()),
+            Self::FlowFixProposalUpdated(proposal) => Some(proposal.project_slug.as_str()),
             Self::SessionUpdated(route) => Some(route.project_slug.as_str()),
             Self::ApprovalUpdated(approval) => Some(approval.project_slug.as_str()),
             Self::RunUpdated(run) => Some(run.project_slug.as_str()),

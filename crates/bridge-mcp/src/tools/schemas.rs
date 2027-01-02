@@ -1,4 +1,4 @@
-//! Strict JSON Schema definitions for all 99 Bridge MCP tools.
+//! Strict JSON Schema definitions for all 106 Bridge MCP tools.
 
 use bridge_core::{
     DEFAULT_SUBAGENT_WAIT_TIMEOUT_SECS, MAX_FINDING_NOTE_CHARS, MAX_MODEL_ID_CHARS,
@@ -227,7 +227,7 @@ fn acceptance_criterion_schema() -> Value {
 fn item_update_tool_definition() -> ToolDefinition {
     tool(
         "bridge_item_update",
-        "Edit a native Bridge SQLite work item (title, description, status, priority, parent_id, blocked_by, proof-linked acceptance_criteria). Rejects edits on external_readonly mirrored tasks and never allows manually marking a PR item as merged.",
+        "Edit a native Bridge SQLite work item (title, description, status, priority, parent_id, blocked_by, proof-linked acceptance_criteria, needs_human). Rejects edits on external_readonly mirrored tasks and never allows manually marking a PR item as merged.",
         json!({
             "type": "object",
             "properties": {
@@ -253,6 +253,7 @@ fn item_update_tool_definition() -> ToolDefinition {
                     "items": acceptance_criterion_schema(),
                     "maxItems": 30
                 },
+                "needs_human": { "type": "boolean", "description": "Mark true for physical-device or human-only manual checks so autonomous Goal Auto-Drive skips the item and surfaces it in the operator's Your Turn lane." },
                 "milestone_id": { "type": "string", "description": "Schedule the item under this roadmap milestone (same project)." },
                 "clear_milestone": { "type": "boolean", "description": "When true, unschedules the item (removes milestone_id)." }
             },
@@ -265,7 +266,7 @@ fn item_update_tool_definition() -> ToolDefinition {
 fn item_create_tool_definition() -> ToolDefinition {
     tool(
         "bridge_item_create",
-        "Create a new first-class SQLite work item (task, PR, bug, design, or discussion) in a project, with optional 1-level parent_id, blocked_by, and proof-linked acceptance_criteria.",
+        "Create a new first-class SQLite work item (task, PR, bug, design, or discussion) in a project, with optional 1-level parent_id, blocked_by, proof-linked acceptance_criteria, and needs_human flag.",
         json!({
             "type": "object",
             "properties": {
@@ -297,6 +298,7 @@ fn item_create_tool_definition() -> ToolDefinition {
                     "description": "Optional proof-linked acceptance criteria checklist."
                 },
                 "external_readonly": { "type": "boolean", "description": "When true, marks the item as a read-only external mirror (e.g. synced git task file)." },
+                "needs_human": { "type": "boolean", "description": "Mark true for physical-device or human-only manual checks so autonomous Goal Auto-Drive skips the item and surfaces it in the operator's Your Turn lane." },
                 "milestone_id": { "type": "string", "description": "Optional roadmap milestone ID in the same project." }
             },
             "required": ["project_slug", "title", "kind"],
@@ -1156,10 +1158,10 @@ fn orchestrator_subagent_tool_definitions() -> Vec<ToolDefinition> {
     ]
 }
 
-/// Returns the complete deterministic list of all 99 Bridge MCP tool definitions.
+/// Returns the complete deterministic list of all 106 Bridge MCP tool definitions.
 #[must_use]
 pub fn tool_definitions() -> Vec<ToolDefinition> {
-    let mut defs = Vec::with_capacity(99);
+    let mut defs = Vec::with_capacity(106);
     defs.extend(agent_and_project_tool_definitions());
     defs.extend(item_tool_definitions());
     let mut review_locks = review_and_lock_tool_definitions();

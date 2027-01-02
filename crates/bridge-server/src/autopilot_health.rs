@@ -507,6 +507,7 @@ mod tests {
             blocked_by: Vec::new(),
             acceptance_criteria: Vec::new(),
             external_readonly: false,
+            needs_human: false,
             milestone_id: None,
             archived_at: None,
             created_at: "2026-12-30T00:00:00Z".to_string(),

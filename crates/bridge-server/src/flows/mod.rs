@@ -7,12 +7,16 @@ pub mod executor;
 pub mod triggers;
 
 use async_trait::async_trait;
-use bridge_core::{BridgeResult, FlowRunWithEvents};
-use bridge_mcp::{FlowDraftDryRunHookOptions, FlowRunHookOptions, FlowRuntimeHooks};
+use bridge_core::{BridgeResult, CrystallizeResult, FlowFixtureSuiteResult, FlowRunWithEvents};
+use bridge_mcp::{
+    CrystallizeBlockHookOptions, FlowDraftDryRunHookOptions, FlowRunHookOptions, FlowRuntimeHooks,
+};
 use serde_json::Value;
 
 pub use debug::{DebugRunRequest, DebugRunResult, debug_failed_run};
-pub use engine::{AutomatedRunOutcome, DryRunDraftOptions, FlowEngine, RunOptions};
+pub use engine::{
+    AutomatedRunOutcome, CrystallizeBlockOptions, DryRunDraftOptions, FlowEngine, RunOptions,
+};
 pub use executor::{
     ActionContext, ActionExecutor, ActionExecutorRegistry, ActionOutcome, StepTraceEntry,
 };
@@ -151,6 +155,43 @@ impl FlowRuntimeHooks for ServerFlowRuntimeHooks {
                 dry_run,
                 actor_id,
             )
+            .await
+    }
+
+    async fn crystallize_block(
+        &self,
+        project_slug: &str,
+        block_id: &str,
+        actor_id: &str,
+        opts: CrystallizeBlockHookOptions,
+    ) -> BridgeResult<CrystallizeResult> {
+        self.state
+            .flow_engine
+            .crystallize_block(
+                &self.state,
+                project_slug,
+                block_id,
+                actor_id,
+                CrystallizeBlockOptions {
+                    handler: opts.handler,
+                    markdown: opts.markdown,
+                    dry_run_only: opts.dry_run_only,
+                    force: opts.force,
+                },
+            )
+            .await
+    }
+
+    async fn run_flow_fixtures(
+        &self,
+        project_slug: &str,
+        flow_id: &str,
+        draft_id: Option<&str>,
+        actor_id: &str,
+    ) -> BridgeResult<FlowFixtureSuiteResult> {
+        self.state
+            .flow_engine
+            .run_fixtures_suite(&self.state, project_slug, flow_id, draft_id, actor_id)
             .await
     }
 }

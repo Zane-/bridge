@@ -505,7 +505,12 @@ async fn update_dispatch_run_workspace_syncs_rotation_and_setup_fallback_before_
 #[tokio::test]
 async fn a_turn_cut_off_by_a_restart_can_be_claimed_once_more() {
     let store = SqliteStore::open_in_memory().expect("open store");
-    let claim = |worker: &str| sample_claim("opus-mac", "pr:7", 10, worker);
+    let claim = |worker: &str| {
+        let mut claim = sample_claim("opus-mac", "pr:7", 10, worker);
+        // The note needs a channel that exists, and `thread:abc` has no thread behind it.
+        claim.reply_channel = "reviews".to_string();
+        claim
+    };
     let first = store.claim_dispatch(claim("w1")).await.expect("claim");
     let first = first.run.expect("run");
     let refused = store.claim_dispatch(claim("w2")).await.expect("claim");
@@ -528,9 +533,94 @@ async fn a_turn_cut_off_by_a_restart_can_be_claimed_once_more() {
         .retire_stale_dispatch_runs(None, None)
         .await
         .expect("retire");
+    assert!(
+        cut_off_notes(&store).await.is_empty(),
+        "nothing was dropped"
+    );
     let third = store.claim_dispatch(claim("w3")).await.expect("claim");
     assert!(!third.claimed);
     assert_eq!(third.reason.as_deref(), Some("already_claimed"));
+    // Redelivering the message again says nothing new.
+    store.claim_dispatch(claim("w4")).await.expect("claim");
+
+    let notes = cut_off_notes(&store).await;
+    assert_eq!(notes.len(), 1, "{notes:?}");
+    let note = &notes[0];
+    assert_eq!(note.channel, claim("w1").reply_channel);
+    assert_eq!(
+        note.external_ref,
+        Some(format!("restart-drop:{}", first.id))
+    );
+    assert_eq!(note.source, MessageSource::System);
+    assert!(note.mentions.is_empty(), "it must start nobody");
+    assert!(note.body.contains("opus-mac"), "{}", note.body);
+    assert!(note.body.contains("a second time"), "{}", note.body);
+}
+
+#[tokio::test]
+async fn a_turn_held_by_a_usage_limit_is_not_reported_as_cut_off_by_a_restart() {
+    let store = SqliteStore::open_in_memory().expect("open store");
+    let mut claim = sample_claim("opus-mac", "pr:7", 10, "w1");
+    claim.reply_channel = "reviews".to_string();
+    let first = store.claim_dispatch(claim.clone()).await.expect("claim");
+    let run = first.run.expect("run");
+    let (held, _) = store
+        .complete_dispatch_run(CompleteDispatchRun {
+            run_id: run.id.clone(),
+            run_state: DispatchRunState::Retired,
+            session_state: SessionState::Idle,
+            session_id: None,
+            clear_session_id: false,
+            last_dispatched_seq: None,
+            human_triggered: true,
+            summary: None,
+            error: Some("usage limit reached (five_hour), resets at 2027-01-01T00:00:00Z".into()),
+            expected_agent_id: None,
+            expected_worker_id: None,
+            worktree_branch: None,
+            usage: None,
+        })
+        .await
+        .expect("hold");
+    assert_eq!(held.state, DispatchRunState::Retired);
+
+    // A post still in flight when the limit ended the turn keeps it from running again. It takes
+    // eleven to get a sequence number above the trigger's.
+    for _ in 0..11 {
+        store
+            .post_session_message(
+                PostMessage {
+                    project_slug: "bridge".to_string(),
+                    channel: "reviews".to_string(),
+                    author_id: "opus-mac".to_string(),
+                    author_display: None,
+                    author_role: Some(AgentRole::Agent),
+                    body: "Still looking.".to_string(),
+                    mentions: vec![],
+                    source: MessageSource::Mcp,
+                    external_ref: None,
+                },
+                &run.id,
+            )
+            .await
+            .expect("late post");
+    }
+    let again = store.claim_dispatch(claim).await.expect("claim");
+    assert_eq!(again.reason.as_deref(), Some("already_claimed"));
+    let notes = cut_off_notes(&store).await;
+    assert!(notes.is_empty(), "{notes:?}");
+}
+
+async fn cut_off_notes(store: &SqliteStore) -> Vec<bridge_core::Message> {
+    let mut messages = store
+        .read_messages(bridge_core::ReadMessagesFilter {
+            project_slug: Some("bridge".to_string()),
+            ..bridge_core::ReadMessagesFilter::default()
+        })
+        .await
+        .expect("read messages");
+    messages.retain(|m| m.body.starts_with("[Turn cut off]"));
+    messages
 }
 
 #[tokio::test]
@@ -576,6 +666,9 @@ async fn a_cut_off_turn_that_failed_was_cancelled_or_was_overtaken_is_not_claime
             .expect("claim");
         assert_eq!(again.reason.as_deref(), Some("already_claimed"), "{seq}");
     }
+    // Cancelled, failed by itself, or since picked up: nobody has to step in.
+    let notes = cut_off_notes(&store).await;
+    assert!(notes.is_empty(), "{notes:?}");
 }
 
 #[tokio::test]
@@ -621,6 +714,14 @@ async fn a_cut_off_turn_that_posted_is_not_claimed_again() {
 
     let posted = store.claim_dispatch(elsewhere).await.expect("claim");
     assert_eq!(posted.reason.as_deref(), Some("already_claimed"));
+    let notes = cut_off_notes(&store).await;
+    assert_eq!(notes.len(), 1, "{notes:?}");
+    assert_eq!(notes[0].channel, "reviews");
+    assert!(
+        notes[0].body.contains("already posted"),
+        "{}",
+        notes[0].body
+    );
     let quiet = store
         .claim_dispatch(sample_claim("opus-mac", "pr:1", 1, "w2"))
         .await
@@ -923,6 +1024,7 @@ async fn claimed_in_progress_worktree_task_requeues_once_after_interim_post_unle
         blocked_by: vec![],
         acceptance_criteria: vec![],
         external_readonly: false,
+        needs_human: false,
         milestone_id: None,
         from_github_sync: false,
         allow_checks_event: false,

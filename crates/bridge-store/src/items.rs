@@ -54,7 +54,7 @@ pub(crate) const ITEM_COLUMNS: &str = "
     pr_number, pr_url, branch, head_sha, checks_status,
     parent_id, blocked_by_json, acceptance_criteria_json, external_readonly,
     created_at, updated_at, claimed_at, is_draft, milestone_id, archived_at,
-    has_conflicts, is_fork, claim_scope, pr_state
+    has_conflicts, is_fork, claim_scope, pr_state, needs_human
 ";
 
 fn item_col<T: rusqlite::types::FromSql>(row: &Row<'_>, idx: usize, name: &str) -> BridgeResult<T> {
@@ -76,6 +76,7 @@ pub(crate) fn row_to_item(row: &Row<'_>) -> BridgeResult<WorkItem> {
     let is_draft_raw: i64 = item_col(row, 25, "is_draft")?;
     let is_fork_raw: i64 = item_col(row, 29, "is_fork")?;
     let pr_state_raw: Option<String> = item_col(row, 31, "pr_state")?;
+    let needs_human_raw: i64 = item_col(row, 32, "needs_human")?;
     let pr_state = pr_state_raw
         .as_deref()
         .map(str::trim)
@@ -112,6 +113,7 @@ pub(crate) fn row_to_item(row: &Row<'_>) -> BridgeResult<WorkItem> {
         blocked_by: decode_json("work_items.blocked_by_json", &blocked_by_raw)?,
         acceptance_criteria: decode_json("work_items.acceptance_criteria_json", &ac_raw)?,
         external_readonly: external_readonly_raw != 0,
+        needs_human: needs_human_raw != 0,
         milestone_id: item_col(row, 26, "milestone_id")?,
         archived_at: item_col(row, 27, "archived_at")?,
         created_at: item_col(row, 22, "created_at")?,
@@ -408,13 +410,13 @@ fn persist_new_item(tx: &Connection, item: &WorkItem) -> BridgeResult<()> {
             author_id, author_model, assignee_id, lease_expires_at, lease_note,
             pr_number, pr_url, pr_state, branch, head_sha, checks_status, is_draft, is_fork,
             parent_id, blocked_by_json, acceptance_criteria_json, external_readonly,
-            created_at, updated_at, milestone_id
+            created_at, updated_at, milestone_id, needs_human
         ) VALUES (
             ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8,
             ?9, ?10, NULL, NULL, NULL,
             ?11, ?12, ?25, ?13, ?14, ?15, ?16, ?24,
             ?17, ?18, ?19, ?20,
-            ?21, ?22, ?23
+            ?21, ?22, ?23, ?26
         )",
         params![
             item.id,
@@ -442,6 +444,7 @@ fn persist_new_item(tx: &Connection, item: &WorkItem) -> BridgeResult<()> {
             item.milestone_id,
             i64::from(item.is_fork),
             item.pr_state.map(PrState::as_str),
+            i64::from(item.needs_human),
         ],
     );
     if let Err(err) = insert_result {
@@ -508,6 +511,7 @@ pub(crate) fn insert_item(tx: &Connection, input: CreateItem) -> BridgeResult<Wo
         blocked_by,
         acceptance_criteria,
         external_readonly: input.external_readonly,
+        needs_human: input.needs_human,
         milestone_id,
         archived_at: None,
         created_at: now.clone(),
@@ -637,6 +641,9 @@ fn apply_update_fields(
             None
         };
     }
+    if let Some(needs_human) = patch.needs_human {
+        item.needs_human = needs_human;
+    }
     Ok(())
 }
 
@@ -663,6 +670,7 @@ const fn is_archive_only_patch(patch: &UpdateItem) -> bool {
         && patch.acceptance_criteria.is_none()
         && patch.milestone_id.is_none()
         && !patch.clear_milestone
+        && patch.needs_human.is_none()
         && patch.author_id.is_none()
         && matches!(patch.author_model, bridge_core::AuthorModelPatch::Unchanged)
 }
@@ -890,7 +898,7 @@ fn persist_updated_item(tx: &Connection, item: &WorkItem) -> BridgeResult<()> {
              head_sha = ?10, checks_status = ?11, is_draft = ?12, parent_id = ?13,
              blocked_by_json = ?14, acceptance_criteria_json = ?15, updated_at = ?16,
              milestone_id = ?18, author_model = ?19, author_id = ?20, archived_at = ?21,
-             has_conflicts = ?22, is_fork = ?23, pr_state = ?24
+             has_conflicts = ?22, is_fork = ?23, pr_state = ?24, needs_human = ?25
          WHERE id = ?17",
         params![
             item.title,
@@ -917,6 +925,7 @@ fn persist_updated_item(tx: &Connection, item: &WorkItem) -> BridgeResult<()> {
             item.has_conflicts,
             i64::from(item.is_fork),
             item.pr_state.map(PrState::as_str),
+            i64::from(item.needs_human),
         ],
     );
 
@@ -1113,6 +1122,48 @@ pub(crate) fn update_item(
 /// Fetches a work item by ID.
 pub(crate) fn get_item(conn: &Connection, item_id: &str) -> BridgeResult<Option<WorkItem>> {
     fetch_item_by_id(conn, item_id.trim())
+}
+
+/// Atomically transitions a backlog item to `ready` when `needs_human = 0`, `archived_at IS NULL`,
+/// `pr_number IS NULL`, and `external_readonly = 0`. Returns `Ok(Some(item))` when promoted, or
+/// `Ok(None)` when missing or ineligible.
+pub(crate) fn promote_backlog_item_to_ready(
+    conn: &mut Connection,
+    item_id: &str,
+) -> BridgeResult<Option<WorkItem>> {
+    let id = require_non_empty("item_id", item_id)?;
+    let tx = conn
+        .transaction_with_behavior(TransactionBehavior::Immediate)
+        .map_err(|err| map_sqlite_err("begin promote_backlog_item_to_ready tx", &err))?;
+    let updated_at = crate::work_queue::bump_past_closed_handouts(&tx, id, now_rfc3339())?;
+    let changed = tx
+        .execute(
+            "UPDATE work_items
+             SET status = ?1, updated_at = ?2
+             WHERE id = ?3
+               AND status = ?4
+               AND needs_human = 0
+               AND archived_at IS NULL
+               AND pr_number IS NULL
+               AND external_readonly = 0",
+            params![
+                ItemStatus::Ready.as_str(),
+                updated_at,
+                id,
+                ItemStatus::Backlog.as_str(),
+            ],
+        )
+        .map_err(|err| map_sqlite_err("promote backlog item to ready", &err))?;
+    if changed == 0 {
+        tx.commit()
+            .map_err(|err| map_sqlite_err("commit promote_backlog_item_to_ready noop tx", &err))?;
+        return Ok(None);
+    }
+    let promoted = fetch_item_by_id(&tx, id)?
+        .ok_or_else(|| BridgeError::Storage("work item vanished after promotion".to_string()))?;
+    tx.commit()
+        .map_err(|err| map_sqlite_err("commit promote_backlog_item_to_ready tx", &err))?;
+    Ok(Some(promoted))
 }
 
 /// Permanently deletes a work item, unlinks its subtasks/goal links, and removes its discussion

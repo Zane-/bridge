@@ -1076,6 +1076,21 @@ impl BridgeStore for SqliteStore {
         Ok(outcome.item)
     }
 
+    async fn promote_backlog_item_to_ready(&self, item_id: &str) -> BridgeResult<Option<WorkItem>> {
+        let item_id = item_id.to_string();
+        let promoted = self
+            .with_conn(move |conn| items::promote_backlog_item_to_ready(conn, &item_id))
+            .await?;
+        if let Some(ref item) = promoted {
+            self.emit(HubEvent::ItemUpdated(item.clone()));
+            if item.milestone_id.is_some() {
+                self.emit_milestone_rollups([item.milestone_id.clone()])
+                    .await;
+            }
+        }
+        Ok(promoted)
+    }
+
     async fn delete_item(&self, item_id: &str) -> BridgeResult<()> {
         let item_id = item_id.to_string();
         let deleted = self
@@ -2017,9 +2032,10 @@ impl BridgeStore for SqliteStore {
     }
 
     async fn claim_dispatch(&self, input: ClaimDispatch) -> BridgeResult<ClaimDispatchOutcome> {
-        let (outcome, synced_subagent, cleared) = self
+        let (claim, cleared) = self
             .with_conn(move |conn| {
-                let (outcome, synced_subagent) = dispatch::claim_dispatch(conn, &input)?;
+                let claim = dispatch::claim_dispatch(conn, &input)?;
+                let outcome = &claim.outcome;
                 let has_run =
                     outcome.claimed || outcome.reason.as_deref() == Some("already_claimed");
                 let cleared = if has_run {
@@ -2031,9 +2047,22 @@ impl BridgeStore for SqliteStore {
                 } else {
                     Vec::new()
                 };
-                Ok((outcome, synced_subagent, cleared))
+                Ok((claim, cleared))
             })
             .await?;
+        let dispatch::ClaimResult {
+            outcome,
+            synced_subagent,
+            notice,
+        } = claim;
+        // The refusal stands whether or not the note can be posted, as in a locked thread.
+        if let Some(notice) = notice
+            && let Err(err) = self
+                .post_and_emit(notice, Serving::Run(None), Mentions::Named)
+                .await
+        {
+            warn!(error = %err, "failed to say that a cut-off turn will not run again");
+        }
         for msg in cleared {
             self.emit(HubEvent::MessageUpdated(msg));
         }
@@ -3857,6 +3886,12 @@ impl BridgeStore for SqliteStore {
             .await
     }
 
+    async fn last_goal_meeting_completed_at(&self, goal_id: &str) -> BridgeResult<Option<String>> {
+        let gid = goal_id.to_string();
+        self.with_conn(move |conn| goal_meetings::last_goal_meeting_completed_at(conn, &gid))
+            .await
+    }
+
     async fn advance_goal_meeting(
         &self,
         meeting_id: &str,
@@ -3882,7 +3917,7 @@ impl BridgeStore for SqliteStore {
     ) -> BridgeResult<bridge_core::GoalMeeting> {
         let recap = mask_agent_text(recap);
         let mid = meeting_id.to_string();
-        let meeting = self
+        let (meeting, transitioned_from_active) = self
             .with_conn(move |conn| {
                 goal_meetings::finalize_goal_meeting(conn, &mid, &recap, recap_message_seq)
             })
@@ -3891,6 +3926,28 @@ impl BridgeStore for SqliteStore {
             project_slug: meeting.project_slug.clone(),
             goal_id: meeting.goal_id.clone(),
         });
+        if transitioned_from_active {
+            let recap_ref = meeting.recap.as_ref();
+            self.emit(HubEvent::GoalEvent {
+                project_slug: meeting.project_slug.clone(),
+                goal_id: meeting.goal_id.clone(),
+                event_kind: "meeting_completed".to_string(),
+                payload: serde_json::json!({
+                    "meeting_id": meeting.id,
+                    "title": meeting.title,
+                    "config_id": meeting.config_id,
+                    "trigger_kind": meeting.trigger_kind,
+                    "turns_taken": meeting.turns_taken,
+                    "recap_message_seq": meeting.recap_message_seq,
+                    "transcript_thread_id": meeting.transcript_thread_id,
+                    "summary": recap_ref.map_or("", |r| r.summary.as_str()),
+                    "decisions_count": recap_ref.map_or(0, |r| r.decisions.len()),
+                    "tasks_created_count": recap_ref.map_or(0, |r| r.tasks_created.len()),
+                    "blockers_count": recap_ref.map_or(0, |r| r.blockers.len()),
+                    "needs_human_count": recap_ref.map_or(0, |r| r.needs_human.len()),
+                }),
+            });
+        }
         Ok(meeting)
     }
 
@@ -3934,6 +3991,17 @@ impl BridgeStore for SqliteStore {
             self.emit(HubEvent::GoalUpdated {
                 project_slug: outcome.submission.project_slug.clone(),
                 goal_id: outcome.submission.goal_id.clone(),
+            });
+            self.emit(HubEvent::GoalEvent {
+                project_slug: outcome.submission.project_slug.clone(),
+                goal_id: outcome.submission.goal_id.clone(),
+                event_kind: "step_submitted".to_string(),
+                payload: serde_json::json!({
+                    "submission_id": outcome.submission.id,
+                    "checklist_item_id": outcome.submission.checklist_item_id,
+                    "submitted_by": outcome.submission.submitted_by,
+                    "approval_id": outcome.submission.approval_id,
+                }),
             });
         }
         Ok(outcome.submission)
@@ -4877,7 +4945,121 @@ impl BridgeStore for SqliteStore {
         Ok(())
     }
 
+    async fn create_flow_fix_proposal(
+        &self,
+        input: bridge_core::CreateFlowFixProposalInput,
+    ) -> BridgeResult<bridge_core::FlowFixProposal> {
+        let created = self
+            .with_conn(move |conn| flows::create_flow_fix_proposal(conn, &input))
+            .await?;
+        self.emit(HubEvent::FlowFixProposalUpdated(created.clone()));
+        Ok(created)
+    }
+
+    async fn get_flow_fix_proposal(
+        &self,
+        proposal_id: &str,
+    ) -> BridgeResult<Option<bridge_core::FlowFixProposal>> {
+        let proposal_id = proposal_id.to_string();
+        self.with_conn(move |conn| flows::get_flow_fix_proposal(conn, &proposal_id))
+            .await
+    }
+
+    async fn list_flow_fix_proposals(
+        &self,
+        project_slug: &str,
+        flow_id: Option<&str>,
+        run_id: Option<&str>,
+    ) -> BridgeResult<Vec<bridge_core::FlowFixProposal>> {
+        let project_slug = project_slug.to_string();
+        let flow_id = flow_id.map(ToString::to_string);
+        let run_id = run_id.map(ToString::to_string);
+        self.with_conn(move |conn| {
+            flows::list_flow_fix_proposals(
+                conn,
+                &project_slug,
+                flow_id.as_deref(),
+                run_id.as_deref(),
+            )
+        })
+        .await
+    }
+
+    async fn update_flow_fix_proposal(
+        &self,
+        proposal_id: &str,
+        patch: bridge_core::UpdateFlowFixProposalInput,
+    ) -> BridgeResult<bridge_core::FlowFixProposal> {
+        let proposal_id = proposal_id.to_string();
+        let updated = self
+            .with_conn(move |conn| flows::update_flow_fix_proposal(conn, &proposal_id, &patch))
+            .await?;
+        self.emit(HubEvent::FlowFixProposalUpdated(updated.clone()));
+        Ok(updated)
+    }
+
+    async fn create_flow_fixture(
+        &self,
+        input: bridge_core::CreateFlowFixtureInput,
+    ) -> BridgeResult<bridge_core::FlowTestFixture> {
+        self.with_conn(move |conn| flows::create_flow_fixture(conn, &input))
+            .await
+    }
+
+    async fn list_flow_fixtures(
+        &self,
+        project_slug: &str,
+        flow_id: &str,
+    ) -> BridgeResult<Vec<bridge_core::FlowTestFixture>> {
+        let project_slug = project_slug.to_string();
+        let flow_id = flow_id.to_string();
+        self.with_conn(move |conn| flows::list_flow_fixtures(conn, &project_slug, &flow_id))
+            .await
+    }
+
+    async fn get_flow_fixture(
+        &self,
+        fixture_id: &str,
+    ) -> BridgeResult<Option<bridge_core::FlowTestFixture>> {
+        let fixture_id = fixture_id.to_string();
+        self.with_conn(move |conn| flows::get_flow_fixture(conn, &fixture_id))
+            .await
+    }
+
+    async fn delete_flow_fixture(&self, fixture_id: &str) -> BridgeResult<bool> {
+        let fixture_id = fixture_id.to_string();
+        self.with_conn(move |conn| flows::delete_flow_fixture(conn, &fixture_id))
+            .await
+    }
+
+    async fn list_block_execution_samples(
+        &self,
+        project_slug: &str,
+        block_id: &str,
+        limit: usize,
+    ) -> BridgeResult<Vec<bridge_core::BlockExecutionSample>> {
+        let project_slug = project_slug.to_string();
+        let block_id = block_id.to_string();
+        self.with_conn(move |conn| {
+            flows::list_block_execution_samples(conn, &project_slug, &block_id, limit)
+        })
+        .await
+    }
+
+    async fn list_child_flow_runs(
+        &self,
+        parent_run_id: &str,
+    ) -> BridgeResult<Vec<bridge_core::FlowRun>> {
+        let parent_run_id = parent_run_id.to_string();
+        self.with_conn(move |conn| flows::list_child_flow_runs(conn, &parent_run_id))
+            .await
+    }
+
     fn subscribe(&self) -> broadcast::Receiver<HubEvent> {
         self.events.subscribe()
+    }
+
+    fn emit_event(&self, event: HubEvent) {
+        self.emit(event);
     }
 }

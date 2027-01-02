@@ -68,7 +68,11 @@ export type IconName =
   | 'stop-square'
   | 'info'
   | 'expand'
-  | 'arrow-up';
+  | 'arrow-up'
+  | 'share'
+  | 'download'
+  | 'upload'
+  | 'diff';
 
 export interface IconProps {
   name: IconName;
@@ -145,6 +149,10 @@ const SF_MAP: Record<IconName, { default: SFSymbol; filled?: SFSymbol }> = {
   info: { default: 'info.circle', filled: 'info.circle.fill' },
   expand: { default: 'arrow.up.left.and.arrow.down.right' },
   'arrow-up': { default: 'arrow.up' },
+  share: { default: 'square.and.arrow.up' },
+  download: { default: 'arrow.down.circle', filled: 'arrow.down.circle.fill' },
+  upload: { default: 'arrow.up.circle', filled: 'arrow.up.circle.fill' },
+  diff: { default: 'arrow.left.arrow.right' },
 };
 
 export function Icon({ name, size = 18, color, filled = false }: IconProps) {

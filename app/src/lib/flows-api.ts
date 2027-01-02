@@ -2,25 +2,38 @@ import { Platform } from 'react-native';
 
 import { ApiError, type ApiClientConfig } from '@/lib/api';
 import type {
+  BlockExecutionSample,
+  CrystallizeReadiness,
+  CrystallizeResult,
   DebugFlowRunResponse,
   FlowBlockDefinition,
   FlowBudgetStatus,
   FlowDraft,
   FlowDraftPatchRecord,
+  FlowFixProposal,
+  FlowFixProposalActionResult,
+  FlowFixtureCaseResult,
+  FlowFixtureSuiteResult,
   FlowLastEventResponse,
   FlowLastTriggerEvent,
   FlowListFilter,
+  FlowPack,
+  FlowPackImportResult,
   FlowPatchOp,
   FlowRecord,
   FlowRunDetail,
+  FlowRunDiff,
   FlowRunState,
   FlowRunSummary,
   FlowSpec,
+  FlowStepDiff,
   FlowStepDiffKind,
   FlowStepEvent,
   FlowStepTraceEntry,
+  FlowTestFixture,
   FlowUsageSummary,
   MutationPlanItem,
+  StepDiffStatus,
   TestFlowBlockResponse,
 } from '@/types/flows';
 
@@ -234,6 +247,7 @@ function normalizeStepEvent(raw: unknown): FlowStepEvent {
     duration_ms: typeof rec.duration_ms === 'number' ? rec.duration_ms : 0,
     tokens_used: typeof rec.tokens_used === 'number' ? rec.tokens_used : 0,
     cost_usd: typeof rec.cost_usd === 'number' ? rec.cost_usd : 0,
+    child_run_id: typeof rec.child_run_id === 'string' && rec.child_run_id ? rec.child_run_id : null,
   };
 }
 
@@ -413,17 +427,160 @@ function normalizeRunDetail(raw: unknown): FlowRunDetail {
       ? rec.step_events
       : [];
   const events = rawEvents.map(normalizeStepEvent);
+  const childRuns = Array.isArray(rec.child_runs)
+    ? rec.child_runs.map(normalizeRunSummary)
+    : undefined;
   if (isRecord(rec.run)) {
     return {
       run: normalizeRunSummary(rec.run),
       events,
       flow: isRecord(rec.flow) ? normalizeFlowRecord(rec.flow) : null,
+      ...(childRuns ? { child_runs: childRuns } : {}),
     };
   }
   return {
     run: normalizeRunSummary(rec),
     events,
     flow: null,
+    ...(childRuns ? { child_runs: childRuns } : {}),
+  };
+}
+
+function normalizeFixProposal(raw: unknown): FlowFixProposal {
+  const rec = isRecord(raw) ? raw : {};
+  return {
+    ...(rec as unknown as FlowFixProposal),
+    id: typeof rec.id === 'string' ? rec.id : '',
+    project_slug: typeof rec.project_slug === 'string' ? rec.project_slug : '',
+    flow_id: typeof rec.flow_id === 'string' ? rec.flow_id : '',
+    run_id: typeof rec.run_id === 'string' ? rec.run_id : '',
+    title: typeof rec.title === 'string' ? rec.title : 'Flow Fix Proposal',
+    diagnosis: typeof rec.diagnosis === 'string' ? rec.diagnosis : '',
+    ops: Array.isArray(rec.ops) ? (rec.ops as FlowPatchOp[]) : [],
+    status: (typeof rec.status === 'string'
+      ? rec.status
+      : 'proposed') as FlowFixProposal['status'],
+    created_at: typeof rec.created_at === 'string' ? rec.created_at : '',
+    updated_at: typeof rec.updated_at === 'string' ? rec.updated_at : '',
+  };
+}
+
+function normalizeFixture(raw: unknown): FlowTestFixture {
+  const rec = isRecord(raw) ? raw : {};
+  return {
+    ...(rec as unknown as FlowTestFixture),
+    id: typeof rec.id === 'string' ? rec.id : '',
+    project_slug: typeof rec.project_slug === 'string' ? rec.project_slug : '',
+    flow_id: typeof rec.flow_id === 'string' ? rec.flow_id : '',
+    name: typeof rec.name === 'string' ? rec.name : 'Pinned Fixture',
+    trigger_id: typeof rec.trigger_id === 'string' ? rec.trigger_id : '',
+    trigger_payload: isRecord(rec.trigger_payload) ? rec.trigger_payload : {},
+    created_at: typeof rec.created_at === 'string' ? rec.created_at : '',
+  };
+}
+
+function normalizeFixtureSuiteResult(raw: unknown): FlowFixtureSuiteResult {
+  const rec = isRecord(raw) ? raw : {};
+  const inner = isRecord(rec.result) ? rec.result : rec;
+  const cases: FlowFixtureCaseResult[] = Array.isArray(inner.cases)
+    ? inner.cases.map((c) => {
+        const cr = isRecord(c) ? c : {};
+        return {
+          fixture_id: typeof cr.fixture_id === 'string' ? cr.fixture_id : '',
+          fixture_name: typeof cr.fixture_name === 'string' ? cr.fixture_name : '',
+          run_id: typeof cr.run_id === 'string' ? cr.run_id : '',
+          passed: Boolean(cr.passed),
+          expected_status: (typeof cr.expected_status === 'string'
+            ? cr.expected_status
+            : null) as FlowRunState | null,
+          actual_status: (typeof cr.actual_status === 'string'
+            ? cr.actual_status
+            : 'simulated') as FlowRunState,
+          duration_ms: typeof cr.duration_ms === 'number' ? cr.duration_ms : 0,
+          failed_step_id: typeof cr.failed_step_id === 'string' ? cr.failed_step_id : null,
+          error_message: typeof cr.error_message === 'string' ? cr.error_message : null,
+        };
+      })
+    : [];
+  const total = typeof inner.total === 'number' ? inner.total : cases.length;
+  const passed =
+    typeof inner.passed === 'number' ? inner.passed : cases.filter((c) => c.passed).length;
+  const failed = typeof inner.failed === 'number' ? inner.failed : Math.max(0, total - passed);
+  return {
+    flow_id: typeof inner.flow_id === 'string' ? inner.flow_id : '',
+    draft_id: typeof inner.draft_id === 'string' ? inner.draft_id : null,
+    total,
+    passed,
+    failed,
+    all_passed:
+      typeof inner.all_passed === 'boolean' ? inner.all_passed : total > 0 && failed === 0,
+    cases,
+  };
+}
+
+function normalizeRunDiff(raw: unknown): FlowRunDiff {
+  const rec = isRecord(raw) ? raw : {};
+  const inner = isRecord(rec.diff) ? rec.diff : rec;
+  const steps: FlowStepDiff[] = Array.isArray(inner.steps)
+    ? inner.steps.map((s) => {
+        const sr = isRecord(s) ? s : {};
+        return {
+          ...(sr as unknown as FlowStepDiff),
+          step_id: typeof sr.step_id === 'string' ? sr.step_id : '',
+          block_id: typeof sr.block_id === 'string' ? sr.block_id : '',
+          status: (typeof sr.status === 'string' ? sr.status : 'unchanged') as StepDiffStatus,
+          changed_paths: Array.isArray(sr.changed_paths)
+            ? sr.changed_paths.map((p) => String(p))
+            : [],
+        };
+      })
+    : [];
+  return {
+    base_run: normalizeRunSummary(inner.base_run),
+    target_run: normalizeRunSummary(inner.target_run),
+    status_changed: Boolean(inner.status_changed),
+    duration_delta_ms:
+      typeof inner.duration_delta_ms === 'number' ? inner.duration_delta_ms : 0,
+    tokens_delta: typeof inner.tokens_delta === 'number' ? inner.tokens_delta : 0,
+    cost_delta_usd: typeof inner.cost_delta_usd === 'number' ? inner.cost_delta_usd : 0,
+    diverged_at_step_id:
+      typeof inner.diverged_at_step_id === 'string' ? inner.diverged_at_step_id : null,
+    steps,
+  };
+}
+
+function normalizeCrystallizeReadiness(raw: unknown): CrystallizeReadiness {
+  const rec = isRecord(raw) ? raw : {};
+  const r = isRecord(rec.readiness) ? rec.readiness : rec;
+  const rawSamples = Array.isArray(rec.samples)
+    ? rec.samples
+    : Array.isArray(r.samples)
+      ? r.samples
+      : [];
+  const samples: BlockExecutionSample[] = rawSamples.map((s) => {
+    const sr = isRecord(s) ? s : {};
+    return {
+      run_id: typeof sr.run_id === 'string' ? sr.run_id : '',
+      step_id: typeof sr.step_id === 'string' ? sr.step_id : '',
+      resolved_inputs: isRecord(sr.resolved_inputs) ? sr.resolved_inputs : {},
+      output: sr.output,
+      duration_ms: typeof sr.duration_ms === 'number' ? sr.duration_ms : 0,
+      tokens_used: typeof sr.tokens_used === 'number' ? sr.tokens_used : 0,
+      cost_usd: typeof sr.cost_usd === 'number' ? sr.cost_usd : 0,
+      created_at: typeof sr.created_at === 'string' ? sr.created_at : '',
+    };
+  });
+  return {
+    block_id: typeof r.block_id === 'string' ? r.block_id : undefined,
+    eligible: Boolean(r.eligible),
+    sample_count: typeof r.sample_count === 'number' ? r.sample_count : samples.length,
+    min_samples: typeof r.min_samples === 'number' ? r.min_samples : 3,
+    avg_duration_ms: typeof r.avg_duration_ms === 'number' ? r.avg_duration_ms : 0,
+    avg_cost_usd: typeof r.avg_cost_usd === 'number' ? r.avg_cost_usd : 0,
+    already_crystallized: Boolean(r.already_crystallized),
+    crystallized_from:
+      typeof r.crystallized_from === 'string' ? r.crystallized_from : null,
+    samples,
   };
 }
 
@@ -865,6 +1022,216 @@ export function createFlowsApi(config: ApiClientConfig) {
         payload ?? {},
         30_000,
       ),
+
+    // ===== Wave 1 Feature #2: Closed-Loop Agent Fix Proposals =====
+
+    createFixProposal: async (
+      runId: string,
+      payload: {
+        title: string;
+        diagnosis: string;
+        ops: FlowPatchOp[];
+        failed_step_id?: string;
+        thread_id?: string;
+      },
+    ): Promise<FlowFixProposal> => {
+      const raw = await request<unknown>(
+        'POST',
+        `/api/flows/runs/${encodeURIComponent(runId)}/proposals`,
+        payload,
+      );
+      return normalizeFixProposal(unwrapObject<unknown>(raw, 'proposal'));
+    },
+
+    getFixProposal: async (proposalId: string): Promise<FlowFixProposal> => {
+      const raw = await request<unknown>(
+        'GET',
+        `/api/flows/proposals/${encodeURIComponent(proposalId)}`,
+      );
+      return normalizeFixProposal(unwrapObject<unknown>(raw, 'proposal'));
+    },
+
+    dryRunFixProposal: async (proposalId: string): Promise<FlowFixProposalActionResult> => {
+      const raw = await request<unknown>(
+        'POST',
+        `/api/flows/proposals/${encodeURIComponent(proposalId)}/dry-run`,
+        {},
+        45_000,
+      );
+      const rec = isRecord(raw) ? raw : {};
+      return {
+        proposal: normalizeFixProposal(rec.proposal ?? rec),
+        run: isRecord(rec.run) ? normalizeRunDetail(rec) : null,
+        flow: isRecord(rec.flow) ? normalizeFlowRecord(rec.flow) : null,
+      };
+    },
+
+    applyFixProposal: async (proposalId: string): Promise<FlowFixProposalActionResult> => {
+      const raw = await request<unknown>(
+        'POST',
+        `/api/flows/proposals/${encodeURIComponent(proposalId)}/apply`,
+        {},
+        45_000,
+      );
+      const rec = isRecord(raw) ? raw : {};
+      return {
+        proposal: normalizeFixProposal(rec.proposal ?? rec),
+        run: isRecord(rec.run) ? normalizeRunDetail(rec) : null,
+        flow: isRecord(rec.flow) ? normalizeFlowRecord(rec.flow) : null,
+      };
+    },
+
+    // ===== Wave 1 Feature #3: One-Tap Crystallize =====
+
+    getBlockCrystallizeInfo: async (
+      blockId: string,
+      project: string,
+    ): Promise<CrystallizeReadiness> => {
+      const raw = await request<unknown>(
+        'GET',
+        `/api/flows/blocks/${encodeURIComponent(blockId)}/crystallize-info${buildQuery({ project })}`,
+      );
+      return normalizeCrystallizeReadiness(raw);
+    },
+
+    crystallizeBlock: async (
+      blockId: string,
+      payload: {
+        project_slug: string;
+        handler?: string;
+        markdown?: string;
+        dry_run_only?: boolean;
+        force?: boolean;
+      },
+    ): Promise<CrystallizeResult> => {
+      const raw = await request<unknown>(
+        'POST',
+        `/api/flows/blocks/${encodeURIComponent(blockId)}/crystallize`,
+        payload,
+        45_000,
+      );
+      const rec = isRecord(raw) ? raw : {};
+      const inner = isRecord(rec.result) ? rec.result : rec;
+      return {
+        block: normalizeBlock(inner.block ?? rec.block),
+        verified_cases: Array.isArray(inner.verified_cases)
+          ? (inner.verified_cases as CrystallizeResult['verified_cases'])
+          : [],
+        match_rate: typeof inner.match_rate === 'number' ? inner.match_rate : 0,
+        promoted: Boolean(inner.promoted),
+        previous_markdown:
+          typeof inner.previous_markdown === 'string' ? inner.previous_markdown : null,
+      };
+    },
+
+    uncrystallizeBlock: async (
+      blockId: string,
+      payload: { project_slug: string },
+    ): Promise<FlowBlockDefinition> => {
+      const raw = await request<unknown>(
+        'POST',
+        `/api/flows/blocks/${encodeURIComponent(blockId)}/uncrystallize`,
+        payload,
+      );
+      return normalizeBlock(unwrapObject<unknown>(raw, 'block'));
+    },
+
+    // ===== Wave 1 Feature #4: Run-to-Run Diff & Pinned Test Fixtures =====
+
+    diffFlowRuns: async (baseRunId: string, targetRunId: string): Promise<FlowRunDiff> => {
+      const raw = await request<unknown>(
+        'GET',
+        `/api/flows/runs/diff${buildQuery({ base: baseRunId, target: targetRunId })}`,
+      );
+      return normalizeRunDiff(raw);
+    },
+
+    listFlowFixtures: async (flowId: string, project: string): Promise<FlowTestFixture[]> => {
+      const raw = await request<unknown>(
+        'GET',
+        `/api/flows/${encodeURIComponent(flowId)}/fixtures${buildQuery({ project })}`,
+      );
+      return unwrapArray<unknown>(raw, 'fixtures', 'items').map(normalizeFixture);
+    },
+
+    createFlowFixture: async (
+      flowId: string,
+      payload: {
+        project_slug: string;
+        name: string;
+        description?: string;
+        source_run_id?: string;
+        trigger_payload?: Record<string, unknown>;
+        expected_status?: FlowRunState;
+      },
+    ): Promise<FlowTestFixture> => {
+      const raw = await request<unknown>(
+        'POST',
+        `/api/flows/${encodeURIComponent(flowId)}/fixtures`,
+        payload,
+      );
+      return normalizeFixture(unwrapObject<unknown>(raw, 'fixture'));
+    },
+
+    deleteFlowFixture: (fixtureId: string) =>
+      request<{ deleted?: boolean; id?: string }>(
+        'DELETE',
+        `/api/flows/fixtures/${encodeURIComponent(fixtureId)}`,
+      ),
+
+    runFlowFixtures: async (
+      flowId: string,
+      payload?: { project_slug?: string },
+    ): Promise<FlowFixtureSuiteResult> => {
+      const raw = await request<unknown>(
+        'POST',
+        `/api/flows/${encodeURIComponent(flowId)}/test-fixtures`,
+        payload ?? {},
+        60_000,
+      );
+      return normalizeFixtureSuiteResult(raw);
+    },
+
+    runDraftFixtures: async (draftId: string): Promise<FlowFixtureSuiteResult> => {
+      const raw = await request<unknown>(
+        'POST',
+        `/api/flows/drafts/${encodeURIComponent(draftId)}/test-fixtures`,
+        {},
+        60_000,
+      );
+      return normalizeFixtureSuiteResult(raw);
+    },
+
+    // ===== Wave 1 Feature #8: Shareable Flow Packs =====
+
+    exportFlowPack: async (flowId: string, project: string): Promise<FlowPack> => {
+      const raw = await request<unknown>(
+        'GET',
+        `/api/flows/${encodeURIComponent(flowId)}/pack${buildQuery({ project })}`,
+      );
+      return unwrapObject<FlowPack>(raw, 'pack');
+    },
+
+    importFlowPack: async (payload: {
+      project_slug: string;
+      pack: FlowPack;
+      new_flow_id?: string;
+      new_flow_name?: string;
+    }): Promise<FlowPackImportResult> => {
+      const raw = await request<unknown>('POST', '/api/flows/packs/import', payload, 30_000);
+      const rec = isRecord(raw) ? raw : {};
+      const inner = isRecord(rec.result) ? rec.result : rec;
+      return {
+        flow: normalizeFlowRecord(inner.flow),
+        imported_blocks: Array.isArray(inner.imported_blocks)
+          ? inner.imported_blocks.map(normalizeBlock)
+          : [],
+        skipped_blocks: Array.isArray(inner.skipped_blocks)
+          ? inner.skipped_blocks.map((s) => String(s))
+          : [],
+        warnings: Array.isArray(inner.warnings) ? inner.warnings.map((w) => String(w)) : [],
+      };
+    },
   };
 }
 

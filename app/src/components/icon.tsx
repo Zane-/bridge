@@ -73,6 +73,10 @@ const FALLBACK_GLYPH: Record<IconName, string> = {
   info: 'ⓘ',
   expand: '⤢',
   'arrow-up': '↑',
+  share: '⤴',
+  download: '↓',
+  upload: '↑',
+  diff: '⇄',
 };
 
 export function Icon({ name, size = 18, color }: IconProps) {

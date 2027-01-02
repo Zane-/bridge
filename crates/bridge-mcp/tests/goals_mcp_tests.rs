@@ -242,6 +242,7 @@ async fn seed_task_item(store: &SqliteStore, project_slug: &str, title: &str) ->
             blocked_by: Vec::new(),
             acceptance_criteria: Vec::new(),
             external_readonly: false,
+            needs_human: false,
             milestone_id: None,
             from_github_sync: false,
             allow_checks_event: false,

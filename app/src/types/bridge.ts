@@ -229,9 +229,41 @@ export interface WorkItem {
   acceptance_criteria?: AcceptanceCriterion[];
   external_readonly?: boolean;
   milestone_id?: string | null;
+  needs_human?: boolean;
   archived_at?: string | null;
   created_at: string;
   updated_at: string;
+}
+
+export interface CreateItemInput {
+  project_slug: string;
+  title: string;
+  kind: ItemKind;
+  priority?: Priority;
+  status?: ItemStatus;
+  description?: string;
+  parent_id?: string;
+  blocked_by?: string[];
+  acceptance_criteria?: { id?: string; text: string; done?: boolean; proof?: string }[];
+  milestone_id?: string;
+  needs_human?: boolean;
+}
+
+export interface UpdateItemInput {
+  title?: string;
+  kind?: ItemKind;
+  status?: ItemStatus;
+  priority?: Priority;
+  description?: string;
+  checks_status?: string;
+  parent_id?: string;
+  clear_parent?: boolean;
+  blocked_by?: string[];
+  acceptance_criteria?: AcceptanceCriterion[];
+  milestone_id?: string;
+  clear_milestone?: boolean;
+  archived?: boolean;
+  needs_human?: boolean;
 }
 
 /** An action on an item's pull request from the PR page. */
@@ -2455,6 +2487,14 @@ export type HubEvent =
   | {
       type: 'flow_step_updated';
       data: Record<string, unknown>;
+    }
+  | {
+      type: 'flow_proposal_updated';
+      data: Record<string, unknown>;
+    }
+  | {
+      type: 'flow_fixture_updated';
+      data: Record<string, unknown>;
     };
 
 export type DiffSource = 'local_git' | 'github';
@@ -2657,6 +2697,12 @@ export interface Goal {
   thread_id?: string | null;
   /** Absent on hubs older than per-goal autonomy. */
   autonomy?: GoalAutonomy;
+  /** Operator steering note injected into agent prompts when set. */
+  steering_focus?: string | null;
+  /** Live turns consumed today (UTC) across this goal's scopes. */
+  turns_used_today?: number;
+  /** Live per-agent turn counts today (UTC) across this goal's scopes. */
+  turns_by_agent?: Record<string, number>;
   created_by: string;
   created_at: string;
   updated_at: string;
@@ -2718,6 +2764,8 @@ export interface UpdateGoalInput {
   stop_after_flat_checkins?: number;
   thread_id?: string;
   clear_thread_id?: boolean;
+  steering_focus?: string | null;
+  clear_steering_focus?: boolean;
 }
 
 export interface RecordGoalEvidenceInput {

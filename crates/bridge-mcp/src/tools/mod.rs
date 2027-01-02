@@ -57,8 +57,8 @@ pub use work::{
     authorize_project_codepaths, authorize_project_default_branch, authorize_project_repo,
 };
 
-/// All supported MCP tool names in deterministic order (99 tools).
-pub const TOOL_NAMES: [&str; 99] = [
+/// All supported MCP tool names in deterministic order (106 tools).
+pub const TOOL_NAMES: [&str; 106] = [
     "bridge_register",
     "bridge_agent_avatar_set",
     "bridge_who",
@@ -158,6 +158,13 @@ pub const TOOL_NAMES: [&str; 99] = [
     "bridge_flow_draft_dry_run",
     "bridge_flow_draft_publish",
     "bridge_flow_draft_discard",
+    "bridge_flow_fix_propose",
+    "bridge_flow_block_crystallize",
+    "bridge_flow_fixture_pin",
+    "bridge_flow_fixtures_run",
+    "bridge_flow_run_diff",
+    "bridge_flow_pack_export",
+    "bridge_flow_pack_import",
 ];
 
 pub use bridge_core::{CALL_ACTION_TOOLS, CALL_SESSION_TOOLS};
@@ -235,6 +242,11 @@ pub fn is_mutating_tool(tool_name: &str) -> bool {
             | "bridge_flow_draft_dry_run"
             | "bridge_flow_draft_publish"
             | "bridge_flow_draft_discard"
+            | "bridge_flow_fix_propose"
+            | "bridge_flow_block_crystallize"
+            | "bridge_flow_fixture_pin"
+            | "bridge_flow_fixtures_run"
+            | "bridge_flow_pack_import"
     )
 }
 
@@ -318,6 +330,11 @@ pub fn is_dispatched_session_tool_for_profile(tool_name: &str, profile: Permissi
                 | "bridge_flow_draft_dry_run"
                 | "bridge_flow_draft_publish"
                 | "bridge_flow_draft_discard"
+                | "bridge_flow_fix_propose"
+                | "bridge_flow_block_crystallize"
+                | "bridge_flow_fixture_pin"
+                | "bridge_flow_fixtures_run"
+                | "bridge_flow_pack_import"
         ),
     }
 }
@@ -580,6 +597,17 @@ async fn invoke_config_tool(
         "bridge_flow_draft_discard" => {
             flows::handle_flow_draft_discard(state, caller, raw_args).await
         }
+        "bridge_flow_fix_propose" => flows::handle_flow_fix_propose(state, caller, raw_args).await,
+        "bridge_flow_block_crystallize" => {
+            flows::handle_flow_block_crystallize(state, caller, raw_args).await
+        }
+        "bridge_flow_fixture_pin" => flows::handle_flow_fixture_pin(state, caller, raw_args).await,
+        "bridge_flow_fixtures_run" => {
+            flows::handle_flow_fixtures_run(state, caller, raw_args).await
+        }
+        "bridge_flow_run_diff" => flows::handle_flow_run_diff(state, caller, raw_args).await,
+        "bridge_flow_pack_export" => flows::handle_flow_pack_export(state, caller, raw_args).await,
+        "bridge_flow_pack_import" => flows::handle_flow_pack_import(state, caller, raw_args).await,
         _ => return Err(raw_args),
     })
 }

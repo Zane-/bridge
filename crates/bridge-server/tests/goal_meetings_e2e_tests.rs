@@ -15,15 +15,16 @@ use bridge_core::{
     AddGoalLink, AgentRole, ApprovalFilter, ApprovalState, BridgeStore, ClaimDispatch,
     CompleteDispatchRun, CreateGoal, CreateItem, CreateMilestone, CreateToken, DispatchRunState,
     GOAL_MEETING_COMMIT_EXTERNAL_REF_PREFIX, GOAL_MEETING_DISCUSS_EXTERNAL_REF_PREFIX,
-    GOAL_PLAN_EXTERNAL_REF_PREFIX, GOAL_STEP_FEEDBACK_EXTERNAL_REF_PREFIX,
+    GOAL_MEETING_RECAP_EXTERNAL_REF_PREFIX, GOAL_PLAN_EXTERNAL_REF_PREFIX,
+    GOAL_STEP_CHECK_EXTERNAL_REF_PREFIX, GOAL_STEP_FEEDBACK_EXTERNAL_REF_PREFIX,
     GOAL_STEP_SIGNOFF_ACTION_KIND, GOAL_STEP_SIGNOFF_APPROVE_OPTION,
     GOAL_STEP_SIGNOFF_ITERATE_OPTION, GoalAutonomyLevel, GoalCheckinCadence, GoalChecklistItem,
     GoalCrewMember, GoalCrewRole, GoalEvidenceSource, GoalKind, GoalLinkKind, GoalMeetingPostMode,
     GoalMeetingRecap, GoalMeetingScheduleKind, GoalMeetingStatus, GoalStatus, GoalStopReason,
-    ItemKind, ItemStatus, MemberRole, MemoryFilter, MemoryRecallMode, MessageSource,
+    HubEvent, ItemKind, ItemStatus, MemberRole, MemoryFilter, MemoryRecallMode, MessageSource,
     PermissionProfile, PostMessage, Priority, ReadMessagesFilter, RegisterAgent, SessionState,
-    THREAD_TAG_GOAL_MEETING, UpdateGoal, UpdateGoalAutonomy, UpdateItem, UpsertGoalMeetingConfig,
-    UpsertProject, now_utc, thread_channel, utc_date_key,
+    THREAD_TAG_GOAL_MEETING, UpdateGoal, UpdateGoalAutonomy, UpdateItem, UpdateThread,
+    UpsertGoalMeetingConfig, UpsertProject, now_utc, thread_channel, utc_date_key,
 };
 use bridge_server::{
     AppState, AuthConfig, BridgeRuntimeStatus, DiscordBridgeStatus, GitHubBridgeHooks,
@@ -452,6 +453,7 @@ async fn meeting_config_crud_admin_auth_links_autonomy_wake_and_experiment_memor
             blocked_by: Vec::new(),
             acceptance_criteria: Vec::new(),
             external_readonly: false,
+            needs_human: false,
             milestone_id: None,
             from_github_sync: false,
             allow_checks_event: false,
@@ -1132,6 +1134,7 @@ async fn kickoff_planning_and_empty_queue_replanning_with_cooldown() -> Result<(
             blocked_by: Vec::new(),
             acceptance_criteria: Vec::new(),
             external_readonly: false,
+            needs_human: false,
             milestone_id: Some(ms.id.clone()),
             from_github_sync: false,
             allow_checks_event: false,
@@ -1669,6 +1672,7 @@ async fn on_merge_meeting_triggers_for_milestone_linked_item() -> Result<()> {
             blocked_by: Vec::new(),
             acceptance_criteria: Vec::new(),
             external_readonly: false,
+            needs_human: false,
             milestone_id: Some(ms.id.clone()),
             from_github_sync: false,
             allow_checks_event: false,
@@ -2016,5 +2020,1251 @@ async fn advise_goal_readonly_scribe_commit_does_not_finalize_prematurely_on_swe
         completed,
         "meeting must complete after Scribe read-only commit turn finishes"
     );
+    Ok(())
+}
+
+#[tokio::test]
+async fn cross_meeting_cooldown_blocks_back_to_back_interval_configs_while_allowing_manual_start()
+-> Result<()> {
+    let srv = MeetingsTestServer::spawn().await?;
+    srv.setup_project_and_agents("cooldown").await?;
+    let admin = srv.mint_token("operator", AgentRole::Admin).await?;
+
+    let goal = srv
+        .store
+        .create_goal(CreateGoal {
+            project_slug: "cooldown".into(),
+            title: "Avoid back-to-back sync storms".into(),
+            statement: "Ensure scheduled interval meetings respect cross-meeting cooldown".into(),
+            kind: GoalKind::Checklist,
+            status: Some(GoalStatus::Active),
+            metric_name: None,
+            metric_unit: None,
+            direction: None,
+            verify_suite: None,
+            baseline_value: None,
+            target_value: None,
+            checklist: vec![GoalChecklistItem {
+                id: "step-1".into(),
+                text: "Ship wave 1".into(),
+                done: false,
+                proof: None,
+            }],
+            daily_turn_budget: Some(30),
+            checkin_cadence: Some(GoalCheckinCadence::Manual),
+            stop_after_flat_checkins: Some(3),
+            thread_id: None,
+            created_by: "operator".into(),
+        })
+        .await?;
+
+    let cfg_empty = srv
+        .store
+        .upsert_goal_meeting_config(UpsertGoalMeetingConfig {
+            id: None,
+            goal_id: goal.id.clone(),
+            title: "Queue-Empty Planning Sync".into(),
+            enabled: true,
+            schedule_kind: GoalMeetingScheduleKind::OnQueueEmpty,
+            interval_mins: None,
+            participants: vec![
+                GoalCrewMember {
+                    agent_id: "lead-a".into(),
+                    role: GoalCrewRole::Lead,
+                },
+                GoalCrewMember {
+                    agent_id: "critic-b".into(),
+                    role: GoalCrewRole::Critic,
+                },
+            ],
+            scribe_agent_id: Some("lead-a".into()),
+            agenda_prompt: "Plan next queue wave.".into(),
+            discussion_rounds: 1,
+            max_turns: 4,
+            allow_actions: true,
+            post_mode: GoalMeetingPostMode::LinkedThreadWithRecap,
+        })
+        .await?;
+
+    let cfg_interval = srv
+        .store
+        .upsert_goal_meeting_config(UpsertGoalMeetingConfig {
+            id: None,
+            goal_id: goal.id.clone(),
+            title: "Crew Strategy Sync".into(),
+            enabled: true,
+            schedule_kind: GoalMeetingScheduleKind::Interval,
+            interval_mins: Some(60),
+            participants: vec![
+                GoalCrewMember {
+                    agent_id: "lead-a".into(),
+                    role: GoalCrewRole::Lead,
+                },
+                GoalCrewMember {
+                    agent_id: "critic-b".into(),
+                    role: GoalCrewRole::Critic,
+                },
+            ],
+            scribe_agent_id: Some("lead-a".into()),
+            agenda_prompt: "Review strategy.".into(),
+            discussion_rounds: 1,
+            max_turns: 4,
+            allow_actions: true,
+            post_mode: GoalMeetingPostMode::LinkedThreadWithRecap,
+        })
+        .await?;
+
+    // Run & immediately finalize Config 1 so `last_goal_meeting_completed_at` is now.
+    let start1 = srv
+        .client
+        .post(format!(
+            "{}/api/goals/{}/meetings/start",
+            srv.base_url, goal.id
+        ))
+        .bearer_auth(&admin)
+        .json(&json!({ "config_id": cfg_empty.id }))
+        .send()
+        .await?;
+    assert_eq!(start1.status(), StatusCode::CREATED);
+    let m1: Value = start1.json().await?;
+    let m1_id = m1["id"].as_str().expect("meeting 1 id").to_string();
+    srv.store
+        .finalize_goal_meeting(
+            &m1_id,
+            GoalMeetingRecap {
+                summary: "Planned wave 1.".into(),
+                ..Default::default()
+            },
+            None,
+        )
+        .await?;
+
+    assert!(
+        srv.store
+            .last_goal_meeting_completed_at(&goal.id)
+            .await?
+            .is_some()
+    );
+
+    // Periodic sweep must skip Config 2 (`Interval` 60m -> 30m cooldown) because Config 1 just completed.
+    run_meetings_sweep_once(&srv.state).await;
+    let meetings_after_sweep = srv.store.list_goal_meetings(&goal.id, 10).await?;
+    assert_eq!(
+        meetings_after_sweep.len(),
+        1,
+        "scheduled interval config must NOT fire back-to-back within cross-meeting cooldown"
+    );
+
+    // Operator manual start for Config 2 MUST still run immediately despite the cooldown.
+    let manual_start = srv
+        .client
+        .post(format!(
+            "{}/api/goals/{}/meetings/start",
+            srv.base_url, goal.id
+        ))
+        .bearer_auth(&admin)
+        .json(&json!({ "config_id": cfg_interval.id }))
+        .send()
+        .await?;
+    assert_eq!(manual_start.status(), StatusCode::CREATED);
+    let meetings_after_manual = srv.store.list_goal_meetings(&goal.id, 10).await?;
+    assert_eq!(meetings_after_manual.len(), 2);
+    Ok(())
+}
+
+#[tokio::test]
+async fn steering_focus_injected_into_meeting_discussion_scribe_and_plan_prompts_and_emits_meeting_completed()
+-> Result<()> {
+    let srv = MeetingsTestServer::spawn().await?;
+    srv.setup_project_and_agents("focus").await?;
+    let admin = srv.mint_token("operator", AgentRole::Admin).await?;
+
+    let goal = srv
+        .store
+        .create_goal(CreateGoal {
+            project_slug: "focus".into(),
+            title: "Optimize audio capture".into(),
+            statement: "Keep capture glitch-free under load".into(),
+            kind: GoalKind::Checklist,
+            status: Some(GoalStatus::Active),
+            metric_name: None,
+            metric_unit: None,
+            direction: None,
+            verify_suite: None,
+            baseline_value: None,
+            target_value: None,
+            checklist: vec![GoalChecklistItem {
+                id: "audio-step".into(),
+                text: "Verify audio glitch-free on hardware".into(),
+                done: false,
+                proof: None,
+            }],
+            daily_turn_budget: Some(30),
+            checkin_cadence: Some(GoalCheckinCadence::Manual),
+            stop_after_flat_checkins: Some(3),
+            thread_id: None,
+            created_by: "operator".into(),
+        })
+        .await?;
+
+    // Set steering_focus via PATCH /api/goals/{id} (including an @all token to verify defanging).
+    let patch_resp = srv
+        .client
+        .patch(format!("{}/api/goals/{}", srv.base_url, goal.id))
+        .bearer_auth(&admin)
+        .json(&json!({
+            "steering_focus": "Prioritize iOS ring-buffer underruns @all before UI polish"
+        }))
+        .send()
+        .await?;
+    assert_eq!(patch_resp.status(), StatusCode::OK);
+
+    // 1. Trigger a solo `goal-plan:` turn and verify steering_focus + needs_human/checklist_item_id guidance.
+    let plan_resp = srv
+        .client
+        .post(format!("{}/api/goals/{}/plan", srv.base_url, goal.id))
+        .bearer_auth(&admin)
+        .send()
+        .await?;
+    assert_eq!(plan_resp.status(), StatusCode::OK);
+    let plan_body: Value = plan_resp.json().await?;
+    assert_eq!(plan_body["triggered"], true);
+    let plan_seq = plan_body["message_seq"].as_i64().expect("plan message_seq");
+    let tracking_tid = goal.thread_id.clone().expect("tracking thread");
+    let tracking_msgs = srv
+        .store
+        .read_messages(ReadMessagesFilter {
+            project_slug: Some("focus".into()),
+            channel: Some(thread_channel(&tracking_tid)),
+            ..Default::default()
+        })
+        .await?;
+    let plan_msg = tracking_msgs
+        .iter()
+        .find(|m| m.seq == plan_seq)
+        .expect("plan message");
+    assert!(
+        plan_msg
+            .body
+            .contains("**Current Goal Focus (operator directive):**")
+    );
+    assert!(
+        plan_msg
+            .body
+            .contains("Prioritize iOS ring-buffer underruns")
+    );
+    assert!(
+        !plan_msg.body.contains("@all"),
+        "steering_focus must defang @mentions"
+    );
+    assert!(plan_msg.body.contains("needs_human: true"));
+    assert!(plan_msg.body.contains("checklist_item_id"));
+
+    // 2. Start a 2-round meeting and verify steering_focus appears in Round 1, Round 2, and Scribe Commit,
+    //    and finalizing emits `HubEvent::GoalEvent { event_kind: "meeting_completed" }`.
+    let mut events_rx = srv.store.subscribe();
+    let start_resp = srv
+        .client
+        .post(format!(
+            "{}/api/goals/{}/meetings/start",
+            srv.base_url, goal.id
+        ))
+        .bearer_auth(&admin)
+        .json(&json!({
+            "title": "Audio Strategy Sync",
+            "participants": [
+                { "agent_id": "lead-a", "role": "lead" },
+                { "agent_id": "critic-b", "role": "critic" }
+            ],
+            "scribe_agent_id": "lead-a",
+            "discussion_rounds": 2,
+            "max_turns": 6,
+            "allow_actions": true
+        }))
+        .send()
+        .await?;
+    assert_eq!(start_resp.status(), StatusCode::CREATED);
+    let mtg: Value = start_resp.json().await?;
+    let mtg_id = mtg["id"].as_str().expect("mtg id").to_string();
+    let transcript_tid = mtg["transcript_thread_id"]
+        .as_str()
+        .expect("transcript_thread_id")
+        .to_string();
+
+    let r1s0 = srv
+        .wait_for_external_ref(&format!(
+            "{GOAL_MEETING_DISCUSS_EXTERNAL_REF_PREFIX}{mtg_id}:r1:s0"
+        ))
+        .await?;
+    assert!(
+        r1s0.body
+            .contains("**Current Goal Focus (operator directive):**")
+    );
+    assert!(r1s0.body.contains("Prioritize iOS ring-buffer underruns"));
+    assert!(!r1s0.body.contains("@all"));
+    srv.simulate_agent_turn(
+        "focus",
+        &transcript_tid,
+        "lead-a",
+        r1s0.seq,
+        "Fix ring buffer.",
+    )
+    .await?;
+
+    let r1s1 = srv
+        .wait_for_external_ref(&format!(
+            "{GOAL_MEETING_DISCUSS_EXTERNAL_REF_PREFIX}{mtg_id}:r1:s1"
+        ))
+        .await?;
+    assert!(
+        r1s1.body
+            .contains("**Current Goal Focus (operator directive):**")
+    );
+    assert!(r1s1.body.contains("Prioritize iOS ring-buffer underruns"));
+    srv.simulate_agent_turn(
+        "focus",
+        &transcript_tid,
+        "critic-b",
+        r1s1.seq,
+        "Add underrun test.",
+    )
+    .await?;
+
+    let r2s0 = srv
+        .wait_for_external_ref(&format!(
+            "{GOAL_MEETING_DISCUSS_EXTERNAL_REF_PREFIX}{mtg_id}:r2:s0"
+        ))
+        .await?;
+    assert!(
+        r2s0.body
+            .contains("**Current Goal Focus (operator directive):**")
+    );
+    assert!(r2s0.body.contains("Prioritize iOS ring-buffer underruns"));
+    srv.simulate_agent_turn(
+        "focus",
+        &transcript_tid,
+        "lead-a",
+        r2s0.seq,
+        "Aligned [CONVERGED]",
+    )
+    .await?;
+
+    let r2s1 = srv
+        .wait_for_external_ref(&format!(
+            "{GOAL_MEETING_DISCUSS_EXTERNAL_REF_PREFIX}{mtg_id}:r2:s1"
+        ))
+        .await?;
+    assert!(
+        r2s1.body
+            .contains("**Current Goal Focus (operator directive):**")
+    );
+    srv.simulate_agent_turn(
+        "focus",
+        &transcript_tid,
+        "critic-b",
+        r2s1.seq,
+        "Agreed [CONVERGED]",
+    )
+    .await?;
+
+    let commit_prompt = srv
+        .wait_for_external_ref(&format!(
+            "{GOAL_MEETING_COMMIT_EXTERNAL_REF_PREFIX}{mtg_id}"
+        ))
+        .await?;
+    assert!(
+        commit_prompt
+            .body
+            .contains("**Current Goal Focus (operator directive):**")
+    );
+    assert!(
+        commit_prompt
+            .body
+            .contains("Prioritize iOS ring-buffer underruns")
+    );
+    assert!(commit_prompt.body.contains("needs_human: true"));
+    assert!(commit_prompt.body.contains("checklist_item_id"));
+
+    srv.simulate_agent_turn(
+        "focus",
+        &transcript_tid,
+        "lead-a",
+        commit_prompt.seq,
+        "Summary:\nCommitted ring-buffer tasks.",
+    )
+    .await?;
+
+    let mut saw_meeting_completed = false;
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+    while tokio::time::Instant::now() < deadline {
+        if let Ok(Ok(HubEvent::GoalEvent {
+            project_slug,
+            goal_id,
+            event_kind,
+            payload,
+        })) = tokio::time::timeout(Duration::from_millis(100), events_rx.recv()).await
+            && event_kind == "meeting_completed"
+            && goal_id == goal.id
+        {
+            assert_eq!(project_slug, "focus");
+            assert_eq!(payload["meeting_id"], mtg_id);
+            saw_meeting_completed = true;
+            break;
+        }
+    }
+    ensure!(
+        saw_meeting_completed,
+        "finalizing a goal meeting must emit HubEvent::GoalEvent(meeting_completed)"
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn pr_merge_on_checklist_goal_promotes_unblocked_backlog_and_posts_deduped_step_check_prompt()
+-> Result<()> {
+    let srv = MeetingsTestServer::spawn().await?;
+    srv.setup_project_and_agents("signoff-merge").await?;
+
+    let goal = srv
+        .store
+        .create_goal(CreateGoal {
+            project_slug: "signoff-merge".into(),
+            title: "Ship qualitative polish".into(),
+            statement: "Complete every qualitative check".into(),
+            kind: GoalKind::Checklist,
+            status: Some(GoalStatus::Active),
+            metric_name: None,
+            metric_unit: None,
+            direction: None,
+            verify_suite: None,
+            baseline_value: None,
+            target_value: None,
+            checklist: vec![
+                GoalChecklistItem {
+                    id: "step-open".into(),
+                    text: "Verify dark theme contrast".into(),
+                    done: false,
+                    proof: None,
+                },
+                GoalChecklistItem {
+                    id: "step-done".into(),
+                    text: "Bootstrap palette tokens".into(),
+                    done: true,
+                    proof: Some("already done".into()),
+                },
+            ],
+            daily_turn_budget: Some(25),
+            checkin_cadence: Some(GoalCheckinCadence::Manual),
+            stop_after_flat_checkins: Some(3),
+            thread_id: None,
+            created_by: "operator".into(),
+        })
+        .await?;
+
+    let parent_task = srv
+        .store
+        .create_item(CreateItem {
+            project_slug: "signoff-merge".into(),
+            external_id: None,
+            title: "Implement dark contrast tokens".into(),
+            kind: ItemKind::Task,
+            status: Some(ItemStatus::InProgress),
+            priority: Priority::P1,
+            description: String::new(),
+            author_id: "critic-b".into(),
+            author_model: None,
+            pr_number: None,
+            pr_url: None,
+            branch: None,
+            head_sha: None,
+            checks_status: None,
+            is_draft: false,
+            is_fork: false,
+            parent_id: None,
+            blocked_by: Vec::new(),
+            acceptance_criteria: Vec::new(),
+            external_readonly: false,
+            needs_human: false,
+            milestone_id: None,
+            from_github_sync: false,
+            allow_checks_event: false,
+        })
+        .await?;
+    srv.store
+        .add_goal_link(AddGoalLink {
+            goal_id: goal.id.clone(),
+            target_kind: GoalLinkKind::Item,
+            target_id: parent_task.id.clone(),
+            checklist_item_id: None,
+            created_by: "operator".into(),
+        })
+        .await?;
+
+    let other_open_blocker = srv
+        .store
+        .create_item(CreateItem {
+            project_slug: "signoff-merge".into(),
+            external_id: None,
+            title: "Unfinished sibling prerequisite".into(),
+            kind: ItemKind::Task,
+            status: Some(ItemStatus::InProgress),
+            priority: Priority::P2,
+            description: String::new(),
+            author_id: "lead-a".into(),
+            author_model: None,
+            pr_number: None,
+            pr_url: None,
+            branch: None,
+            head_sha: None,
+            checks_status: None,
+            is_draft: false,
+            is_fork: false,
+            parent_id: None,
+            blocked_by: Vec::new(),
+            acceptance_criteria: Vec::new(),
+            external_readonly: false,
+            needs_human: false,
+            milestone_id: None,
+            from_github_sync: false,
+            allow_checks_event: false,
+        })
+        .await?;
+
+    let make_backlog_dep = |title: &str, blocked_by: Vec<String>, needs_human: bool| CreateItem {
+        project_slug: "signoff-merge".into(),
+        external_id: None,
+        title: title.into(),
+        kind: ItemKind::Task,
+        status: Some(ItemStatus::Backlog),
+        priority: Priority::P1,
+        description: String::new(),
+        author_id: "lead-a".into(),
+        author_model: None,
+        pr_number: None,
+        pr_url: None,
+        branch: None,
+        head_sha: None,
+        checks_status: None,
+        is_draft: false,
+        is_fork: false,
+        parent_id: None,
+        blocked_by,
+        acceptance_criteria: Vec::new(),
+        external_readonly: false,
+        needs_human,
+        milestone_id: None,
+        from_github_sync: false,
+        allow_checks_event: false,
+    };
+
+    let dep_promotable = srv
+        .store
+        .create_item(make_backlog_dep(
+            "Follow-up contrast audit",
+            vec![parent_task.id.clone()],
+            false,
+        ))
+        .await?;
+    let dep_human = srv
+        .store
+        .create_item(make_backlog_dep(
+            "Physical OLED display check",
+            vec![parent_task.id.clone()],
+            true,
+        ))
+        .await?;
+    let dep_still_blocked = srv
+        .store
+        .create_item(make_backlog_dep(
+            "Needs both prereqs",
+            vec![parent_task.id.clone(), other_open_blocker.id.clone()],
+            false,
+        ))
+        .await?;
+    let dep_archived = srv
+        .store
+        .create_item(make_backlog_dep(
+            "Archived obsolete follow-up",
+            vec![parent_task.id.clone()],
+            false,
+        ))
+        .await?;
+    srv.store
+        .update_item(
+            &dep_archived.id,
+            UpdateItem {
+                archived: Some(true),
+                ..Default::default()
+            },
+        )
+        .await?;
+
+    let pr_item = srv
+        .store
+        .create_item(CreateItem {
+            project_slug: "signoff-merge".into(),
+            external_id: None,
+            title: "Apply AA+ dark contrast tokens".into(),
+            kind: ItemKind::Pr,
+            status: Some(ItemStatus::InReview),
+            priority: Priority::P1,
+            description: String::new(),
+            author_id: "critic-b".into(),
+            author_model: None,
+            pr_number: Some(77),
+            pr_url: None,
+            branch: Some("bridge/critic-b/contrast".into()),
+            head_sha: Some("2222222222222222222222222222222222222222".into()),
+            checks_status: None,
+            is_draft: false,
+            is_fork: false,
+            parent_id: Some(parent_task.id.clone()),
+            blocked_by: Vec::new(),
+            acceptance_criteria: Vec::new(),
+            external_readonly: false,
+            needs_human: false,
+            milestone_id: None,
+            from_github_sync: false,
+            allow_checks_event: false,
+        })
+        .await?;
+
+    let mut events_rx = srv.store.subscribe();
+
+    // Merge PR #77!
+    srv.store
+        .update_item(
+            &pr_item.id,
+            UpdateItem {
+                status: Some(ItemStatus::Merged),
+                from_github_sync: true,
+                ..Default::default()
+            },
+        )
+        .await?;
+
+    // 1. Verify `goal-step-check:` prompt lands in the goal's tracking thread mentioning `critic-b`.
+    let step_check_ref = format!(
+        "{GOAL_STEP_CHECK_EXTERNAL_REF_PREFIX}{}:{}",
+        goal.id, pr_item.id
+    );
+    let step_check_msg = srv.wait_for_external_ref(&step_check_ref).await?;
+    assert_eq!(step_check_msg.mentions, vec!["critic-b"]);
+    assert!(step_check_msg.body.contains("PR #77"));
+    assert!(step_check_msg.body.contains("step-open"));
+    assert!(step_check_msg.body.contains("Verify dark theme contrast"));
+    assert!(
+        !step_check_msg.body.contains("step-done"),
+        "already completed checklist steps should not be listed as remaining"
+    );
+    assert!(step_check_msg.body.contains("checklist_item_id"));
+    assert!(step_check_msg.body.contains("bridge_goal_step_submit"));
+
+    // 2. Verify unblocked eligible backlog dependent promoted to `ready`; human/blocked/archived stay `backlog`.
+    let mut promoted = false;
+    for _ in 0..80 {
+        if let Some(updated) = srv.store.get_item(&dep_promotable.id).await?
+            && updated.status == ItemStatus::Ready
+        {
+            promoted = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    ensure!(
+        promoted,
+        "unblocked backlog dependent must be promoted to ready on linked PR merge"
+    );
+    assert_eq!(
+        srv.store
+            .get_item(&dep_human.id)
+            .await?
+            .expect("dep_human")
+            .status,
+        ItemStatus::Backlog
+    );
+    assert_eq!(
+        srv.store
+            .get_item(&dep_still_blocked.id)
+            .await?
+            .expect("dep_still_blocked")
+            .status,
+        ItemStatus::Backlog
+    );
+    assert_eq!(
+        srv.store
+            .get_item(&dep_archived.id)
+            .await?
+            .expect("dep_archived")
+            .status,
+        ItemStatus::Backlog
+    );
+
+    // 3. Verify `HubEvent::GoalEvent(pr_merged)` was emitted EXACTLY ONCE (for `pr_item.id` only,
+    //    never duplicated when `parent_task` auto-completes to Merged).
+    let mut pr_merged_events: Vec<Value> = Vec::new();
+    let deadline = tokio::time::Instant::now() + Duration::from_millis(600);
+    while tokio::time::Instant::now() < deadline {
+        match tokio::time::timeout(Duration::from_millis(80), events_rx.recv()).await {
+            Ok(Ok(HubEvent::GoalEvent {
+                project_slug,
+                goal_id,
+                event_kind,
+                payload,
+            })) if event_kind == "pr_merged" && goal_id == goal.id => {
+                assert_eq!(project_slug, "signoff-merge");
+                pr_merged_events.push(payload);
+            }
+            Ok(Ok(_) | Err(_)) | Err(_) => {}
+        }
+    }
+    assert_eq!(
+        pr_merged_events.len(),
+        1,
+        "parent auto-completion must not emit a second pr_merged GoalEvent: {pr_merged_events:?}"
+    );
+    assert_eq!(pr_merged_events[0]["item_id"], pr_item.id);
+    assert_eq!(pr_merged_events[0]["pr_number"], 77);
+
+    // 4. Re-updating the already-merged PR must NOT post a duplicate `goal-step-check:` message,
+    //    and auto-completing `parent_task` must NOT post a second `goal-step-check:` for the parent.
+    srv.store
+        .update_item(
+            &pr_item.id,
+            UpdateItem {
+                description: Some("post-merge note".into()),
+                from_github_sync: true,
+                ..Default::default()
+            },
+        )
+        .await?;
+    tokio::time::sleep(Duration::from_millis(150)).await;
+    let tid = goal.thread_id.clone().expect("goal thread");
+    let msgs = srv
+        .store
+        .read_messages(ReadMessagesFilter {
+            project_slug: Some("signoff-merge".into()),
+            channel: Some(thread_channel(&tid)),
+            ..Default::default()
+        })
+        .await?;
+    let all_step_check_refs: Vec<&str> = msgs
+        .iter()
+        .filter_map(|m| m.external_ref.as_deref())
+        .filter(|r| r.starts_with(GOAL_STEP_CHECK_EXTERNAL_REF_PREFIX))
+        .collect();
+    assert_eq!(
+        all_step_check_refs,
+        vec![step_check_ref.as_str()],
+        "step-check prompt must be emitted once for the PR only (never duplicated for parent task)"
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn pr_merge_does_not_promote_backlog_dependent_until_parent_task_completes() -> Result<()> {
+    let srv = MeetingsTestServer::spawn().await?;
+    srv.setup_project_and_agents("multi-pr-parent").await?;
+
+    let goal = srv
+        .store
+        .create_goal(CreateGoal {
+            project_slug: "multi-pr-parent".into(),
+            title: "Ship two-part refactor".into(),
+            statement: "Complete both child PRs before starting follow-up wave".into(),
+            kind: GoalKind::Checklist,
+            status: Some(GoalStatus::Active),
+            metric_name: None,
+            metric_unit: None,
+            direction: None,
+            verify_suite: None,
+            baseline_value: None,
+            target_value: None,
+            checklist: vec![GoalChecklistItem {
+                id: "step-1".into(),
+                text: "Both PRs merged cleanly".into(),
+                done: false,
+                proof: None,
+            }],
+            daily_turn_budget: Some(25),
+            checkin_cadence: Some(GoalCheckinCadence::Manual),
+            stop_after_flat_checkins: Some(3),
+            thread_id: None,
+            created_by: "operator".into(),
+        })
+        .await?;
+
+    let parent_task = srv
+        .store
+        .create_item(CreateItem {
+            project_slug: "multi-pr-parent".into(),
+            external_id: None,
+            title: "Two-PR parent feature".into(),
+            kind: ItemKind::Task,
+            status: Some(ItemStatus::InProgress),
+            priority: Priority::P1,
+            description: String::new(),
+            author_id: "lead-a".into(),
+            author_model: None,
+            pr_number: None,
+            pr_url: None,
+            branch: None,
+            head_sha: None,
+            checks_status: None,
+            is_draft: false,
+            is_fork: false,
+            parent_id: None,
+            blocked_by: Vec::new(),
+            acceptance_criteria: Vec::new(),
+            external_readonly: false,
+            needs_human: false,
+            milestone_id: None,
+            from_github_sync: false,
+            allow_checks_event: false,
+        })
+        .await?;
+    srv.store
+        .add_goal_link(AddGoalLink {
+            goal_id: goal.id.clone(),
+            target_kind: GoalLinkKind::Item,
+            target_id: parent_task.id.clone(),
+            checklist_item_id: None,
+            created_by: "operator".into(),
+        })
+        .await?;
+
+    let make_child_pr = |title: &str, pr_num: u64, sha: &str| CreateItem {
+        project_slug: "multi-pr-parent".into(),
+        external_id: None,
+        title: title.into(),
+        kind: ItemKind::Pr,
+        status: Some(ItemStatus::InReview),
+        priority: Priority::P1,
+        description: String::new(),
+        author_id: "lead-a".into(),
+        author_model: None,
+        pr_number: Some(pr_num),
+        pr_url: None,
+        branch: Some(format!("bridge/lead-a/pr-{pr_num}")),
+        head_sha: Some(sha.into()),
+        checks_status: None,
+        is_draft: false,
+        is_fork: false,
+        parent_id: Some(parent_task.id.clone()),
+        blocked_by: Vec::new(),
+        acceptance_criteria: Vec::new(),
+        external_readonly: false,
+        needs_human: false,
+        milestone_id: None,
+        from_github_sync: false,
+        allow_checks_event: false,
+    };
+
+    let pr1 = srv
+        .store
+        .create_item(make_child_pr(
+            "Part 1 PR",
+            101,
+            "1111111111111111111111111111111111111111",
+        ))
+        .await?;
+    let pr2 = srv
+        .store
+        .create_item(make_child_pr(
+            "Part 2 PR",
+            102,
+            "2222222222222222222222222222222222222222",
+        ))
+        .await?;
+
+    let dependent = srv
+        .store
+        .create_item(CreateItem {
+            project_slug: "multi-pr-parent".into(),
+            external_id: None,
+            title: "Wave 2 dependent task".into(),
+            kind: ItemKind::Task,
+            status: Some(ItemStatus::Backlog),
+            priority: Priority::P1,
+            description: String::new(),
+            author_id: "lead-a".into(),
+            author_model: None,
+            pr_number: None,
+            pr_url: None,
+            branch: None,
+            head_sha: None,
+            checks_status: None,
+            is_draft: false,
+            is_fork: false,
+            parent_id: None,
+            blocked_by: vec![parent_task.id.clone()],
+            acceptance_criteria: Vec::new(),
+            external_readonly: false,
+            needs_human: false,
+            milestone_id: None,
+            from_github_sync: false,
+            allow_checks_event: false,
+        })
+        .await?;
+
+    // Merge PR #1 while PR #2 is still open -> parent stays InProgress, dependent MUST stay Backlog.
+    srv.store
+        .update_item(
+            &pr1.id,
+            UpdateItem {
+                status: Some(ItemStatus::Merged),
+                from_github_sync: true,
+                ..Default::default()
+            },
+        )
+        .await?;
+    tokio::time::sleep(Duration::from_millis(250)).await;
+
+    assert_eq!(
+        srv.store
+            .get_item(&parent_task.id)
+            .await?
+            .expect("parent_task")
+            .status,
+        ItemStatus::InProgress,
+        "parent with remaining open sibling PR must stay in_progress"
+    );
+    assert_eq!(
+        srv.store
+            .get_item(&dependent.id)
+            .await?
+            .expect("dependent")
+            .status,
+        ItemStatus::Backlog,
+        "backlog dependent must NOT promote while parent task is still open"
+    );
+
+    // Merge PR #2 -> parent auto-completes to Merged and dependent promotes to Ready.
+    srv.store
+        .update_item(
+            &pr2.id,
+            UpdateItem {
+                status: Some(ItemStatus::Merged),
+                from_github_sync: true,
+                ..Default::default()
+            },
+        )
+        .await?;
+
+    let mut promoted = false;
+    for _ in 0..80 {
+        if let Some(updated) = srv.store.get_item(&dependent.id).await?
+            && updated.status == ItemStatus::Ready
+        {
+            promoted = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    ensure!(
+        promoted,
+        "backlog dependent must promote to ready once final child PR completes parent task"
+    );
+    assert_eq!(
+        srv.store
+            .get_item(&parent_task.id)
+            .await?
+            .expect("parent_task")
+            .status,
+        ItemStatus::Merged
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn mcp_finalize_and_scribe_turn_emit_single_meeting_completed_including_locked_thread()
+-> Result<()> {
+    let srv = MeetingsTestServer::spawn().await?;
+    srv.setup_project_and_agents("mtg-once").await?;
+    let admin = srv.mint_token("operator", AgentRole::Admin).await?;
+
+    let goal = srv
+        .store
+        .create_goal(CreateGoal {
+            project_slug: "mtg-once".into(),
+            title: "Deterministic meeting completion events".into(),
+            statement: "Ensure meeting_completed emits exactly once in all finalize paths".into(),
+            kind: GoalKind::Checklist,
+            status: Some(GoalStatus::Active),
+            metric_name: None,
+            metric_unit: None,
+            direction: None,
+            verify_suite: None,
+            baseline_value: None,
+            target_value: None,
+            checklist: vec![GoalChecklistItem {
+                id: "step-1".into(),
+                text: "Verify single event".into(),
+                done: false,
+                proof: None,
+            }],
+            daily_turn_budget: Some(30),
+            checkin_cadence: Some(GoalCheckinCadence::Manual),
+            stop_after_flat_checkins: Some(3),
+            thread_id: None,
+            created_by: "operator".into(),
+        })
+        .await?;
+
+    // Part 1: Scribe calls MCP `finalize_goal_meeting` right before its turn completes.
+    let start_resp = srv
+        .client
+        .post(format!(
+            "{}/api/goals/{}/meetings/start",
+            srv.base_url, goal.id
+        ))
+        .bearer_auth(&admin)
+        .json(&json!({
+            "title": "Race Guard Sync",
+            "participants": [
+                { "agent_id": "lead-a", "role": "lead" },
+                { "agent_id": "critic-b", "role": "critic" }
+            ],
+            "scribe_agent_id": "lead-a",
+            "discussion_rounds": 1,
+            "max_turns": 4,
+            "allow_actions": true
+        }))
+        .send()
+        .await?;
+    assert_eq!(start_resp.status(), StatusCode::CREATED);
+    let mtg1: Value = start_resp.json().await?;
+    let mtg1_id = mtg1["id"].as_str().expect("mtg1 id").to_string();
+    let transcript1 = mtg1["transcript_thread_id"]
+        .as_str()
+        .expect("transcript1")
+        .to_string();
+
+    let r1s0 = srv
+        .wait_for_external_ref(&format!(
+            "{GOAL_MEETING_DISCUSS_EXTERNAL_REF_PREFIX}{mtg1_id}:r1:s0"
+        ))
+        .await?;
+    srv.simulate_agent_turn("mtg-once", &transcript1, "lead-a", r1s0.seq, "Plan A")
+        .await?;
+    let r1s1 = srv
+        .wait_for_external_ref(&format!(
+            "{GOAL_MEETING_DISCUSS_EXTERNAL_REF_PREFIX}{mtg1_id}:r1:s1"
+        ))
+        .await?;
+    srv.simulate_agent_turn("mtg-once", &transcript1, "critic-b", r1s1.seq, "Agreed")
+        .await?;
+    let commit_prompt = srv
+        .wait_for_external_ref(&format!(
+            "{GOAL_MEETING_COMMIT_EXTERNAL_REF_PREFIX}{mtg1_id}"
+        ))
+        .await?;
+
+    let mut events_rx = srv.store.subscribe();
+
+    // Scribe finalizes via MCP path (`recap_message_seq = None`) before turn ends.
+    srv.store
+        .finalize_goal_meeting(
+            &mtg1_id,
+            GoalMeetingRecap {
+                summary: "Committed via MCP tool.".into(),
+                decisions: vec!["Ship atomic event".into()],
+                ..Default::default()
+            },
+            None,
+        )
+        .await?;
+
+    // Wait for GoalUpdated handler to post the recap card.
+    let _recap_msg = srv
+        .wait_for_external_ref(&format!(
+            "{GOAL_MEETING_RECAP_EXTERNAL_REF_PREFIX}{mtg1_id}"
+        ))
+        .await?;
+
+    // Now the Scribe's dispatch turn finishes, invoking `finalize_after_scribe_turn`.
+    srv.simulate_agent_turn(
+        "mtg-once",
+        &transcript1,
+        "lead-a",
+        commit_prompt.seq,
+        "Finalized via MCP.",
+    )
+    .await?;
+    tokio::time::sleep(Duration::from_millis(250)).await;
+
+    let mut mtg1_completed_events = 0usize;
+    while let Ok(ev) = events_rx.try_recv() {
+        if let HubEvent::GoalEvent {
+            goal_id,
+            event_kind,
+            payload,
+            ..
+        } = ev
+            && goal_id == goal.id
+            && event_kind == "meeting_completed"
+            && payload["meeting_id"] == mtg1_id
+        {
+            mtg1_completed_events += 1;
+        }
+    }
+    assert_eq!(
+        mtg1_completed_events, 1,
+        "MCP finalize + scribe turn completion must emit meeting_completed exactly once"
+    );
+
+    // Part 2: Tracking thread is locked -> MCP finalize must STILL emit meeting_completed once.
+    let start_resp2 = srv
+        .client
+        .post(format!(
+            "{}/api/goals/{}/meetings/start",
+            srv.base_url, goal.id
+        ))
+        .bearer_auth(&admin)
+        .json(&json!({
+            "title": "Locked Thread Sync",
+            "participants": [
+                { "agent_id": "lead-a", "role": "lead" }
+            ],
+            "scribe_agent_id": "lead-a",
+            "discussion_rounds": 1,
+            "max_turns": 3,
+            "allow_actions": true
+        }))
+        .send()
+        .await?;
+    assert_eq!(start_resp2.status(), StatusCode::CREATED);
+    let mtg2: Value = start_resp2.json().await?;
+    let mtg2_id = mtg2["id"].as_str().expect("mtg2 id").to_string();
+
+    let tracking_tid = goal.thread_id.clone().expect("tracking thread id");
+    srv.store
+        .update_thread(
+            &tracking_tid,
+            UpdateThread {
+                locked: Some(true),
+                ..Default::default()
+            },
+        )
+        .await?;
+
+    let mut locked_events_rx = srv.store.subscribe();
+    srv.store
+        .finalize_goal_meeting(
+            &mtg2_id,
+            GoalMeetingRecap {
+                summary: "Finalized while tracking thread locked.".into(),
+                ..Default::default()
+            },
+            None,
+        )
+        .await?;
+    tokio::time::sleep(Duration::from_millis(250)).await;
+
+    let mut mtg2_completed_events = 0usize;
+    while let Ok(ev) = locked_events_rx.try_recv() {
+        if let HubEvent::GoalEvent {
+            goal_id,
+            event_kind,
+            payload,
+            ..
+        } = ev
+            && goal_id == goal.id
+            && event_kind == "meeting_completed"
+            && payload["meeting_id"] == mtg2_id
+        {
+            mtg2_completed_events += 1;
+        }
+    }
+    assert_eq!(
+        mtg2_completed_events, 1,
+        "MCP finalize must still emit meeting_completed once when tracking thread is locked"
+    );
+    assert!(
+        srv.store
+            .message_by_external_ref(&format!(
+                "{GOAL_MEETING_RECAP_EXTERNAL_REF_PREFIX}{mtg2_id}"
+            ))
+            .await?
+            .is_none(),
+        "locked tracking thread must not receive a recap card"
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn items_rest_api_persists_needs_human_on_create_and_patch() -> Result<()> {
+    let srv = MeetingsTestServer::spawn().await?;
+    srv.setup_project_and_agents("human-gate").await?;
+    let admin = srv.mint_token("operator", AgentRole::Admin).await?;
+
+    // 1. POST /api/items with needs_human: true persists true.
+    let create_human = srv
+        .client
+        .post(format!("{}/api/items", srv.base_url))
+        .bearer_auth(&admin)
+        .json(&json!({
+            "project_slug": "human-gate",
+            "title": "Verify Bluetooth audio on physical phone",
+            "kind": "task",
+            "status": "ready",
+            "needs_human": true
+        }))
+        .send()
+        .await?;
+    assert_eq!(create_human.status(), StatusCode::CREATED);
+    let created: Value = create_human.json().await?;
+    let item_id = created["id"].as_str().expect("item id").to_string();
+    assert_eq!(created["needs_human"], true);
+
+    // Confirm via GET /api/items/{id}.
+    let fetched: Value = srv
+        .client
+        .get(format!("{}/api/items/{item_id}", srv.base_url))
+        .bearer_auth(&admin)
+        .send()
+        .await?
+        .json()
+        .await?;
+    assert_eq!(fetched["needs_human"], true);
+
+    // 2. PATCH /api/items/{id} toggles needs_human to false, then back to true.
+    let clear_resp = srv
+        .client
+        .patch(format!("{}/api/items/{item_id}", srv.base_url))
+        .bearer_auth(&admin)
+        .json(&json!({ "needs_human": false }))
+        .send()
+        .await?;
+    assert_eq!(clear_resp.status(), StatusCode::OK);
+    let cleared: Value = clear_resp.json().await?;
+    assert_eq!(cleared["needs_human"], false);
+
+    let set_resp = srv
+        .client
+        .patch(format!("{}/api/items/{item_id}", srv.base_url))
+        .bearer_auth(&admin)
+        .json(&json!({ "needs_human": true }))
+        .send()
+        .await?;
+    assert_eq!(set_resp.status(), StatusCode::OK);
+    let re_set: Value = set_resp.json().await?;
+    assert_eq!(re_set["needs_human"], true);
+
+    // 3. Omitting needs_human on POST /api/items defaults to false.
+    let create_default = srv
+        .client
+        .post(format!("{}/api/items", srv.base_url))
+        .bearer_auth(&admin)
+        .json(&json!({
+            "project_slug": "human-gate",
+            "title": "Automated unit test task",
+            "kind": "task"
+        }))
+        .send()
+        .await?;
+    assert_eq!(create_default.status(), StatusCode::CREATED);
+    let default_item: Value = create_default.json().await?;
+    assert_eq!(default_item["needs_human"], false);
     Ok(())
 }

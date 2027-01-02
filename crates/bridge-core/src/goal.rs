@@ -5,6 +5,7 @@
 //! as `hypothesis` entries and never advance progress. Qualitative (`checklist`) goals advance
 //! only when an admin checks items off.
 
+use std::collections::BTreeMap;
 use std::fmt;
 use std::str::FromStr;
 
@@ -16,6 +17,8 @@ use crate::error::{BridgeError, BridgeResult};
 pub const MAX_GOAL_TITLE_CHARS: usize = 200;
 /// Maximum goal statement length (characters).
 pub const MAX_GOAL_STATEMENT_CHARS: usize = 4_000;
+/// Maximum operator steering focus length (characters).
+pub const MAX_GOAL_STEERING_FOCUS_CHARS: usize = 1_000;
 /// Maximum metric name length (characters).
 pub const MAX_GOAL_METRIC_NAME_CHARS: usize = 100;
 /// Maximum metric unit length (characters).
@@ -569,6 +572,15 @@ pub struct Goal {
     /// RFC 3339 UTC timestamp when a check-in paused this goal (cleared on resume).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub paused_at: Option<String>,
+    /// Optional operator steering focus note guiding agents and meetings on this goal.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub steering_focus: Option<String>,
+    /// Live count of non-retired dispatched turns against this goal's scopes today (UTC).
+    #[serde(default)]
+    pub turns_used_today: u32,
+    /// Live per-agent breakdown of today's non-retired dispatched turns against this goal.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub turns_by_agent: BTreeMap<String, u32>,
     /// Handle that proposed/created the goal.
     pub created_by: String,
     /// RFC 3339 UTC creation timestamp.
@@ -739,6 +751,12 @@ pub struct UpdateGoal {
     /// Clear dedicated check-in thread ID.
     #[serde(default)]
     pub clear_thread_id: bool,
+    /// Updated operator steering focus note (admin-only).
+    #[serde(default)]
+    pub steering_focus: Option<String>,
+    /// Clear operator steering focus note (admin-only).
+    #[serde(default)]
+    pub clear_steering_focus: bool,
 }
 
 /// Filter options for listing goals.
@@ -981,6 +999,8 @@ fn patch_touches_goal_fields(patch: &UpdateGoal) -> bool {
         || patch.stop_after_flat_checkins.is_some()
         || patch.thread_id.is_some()
         || patch.clear_thread_id
+        || patch.steering_focus.is_some()
+        || patch.clear_steering_focus
 }
 
 fn norm_opt_str(value: Option<&str>) -> Option<&str> {
@@ -1009,6 +1029,9 @@ pub fn authorize_goal_update(
 ) -> BridgeResult<()> {
     if is_admin {
         return Ok(());
+    }
+    if patch.steering_focus.is_some() || patch.clear_steering_focus {
+        return Err(BridgeError::Forbidden);
     }
     if existing.status == GoalStatus::Draft {
         if let Some(next_status) = patch.status
@@ -1247,6 +1270,9 @@ mod tests {
             autonomy: GoalAutonomy::default(),
             paused_reason: None,
             paused_at: None,
+            steering_focus: None,
+            turns_used_today: 0,
+            turns_by_agent: BTreeMap::new(),
             created_by: "agent".into(),
             created_at: String::new(),
             updated_at: String::new(),
@@ -1634,5 +1660,50 @@ mod tests {
             })
             .collect();
         assert!(normalize_goal_crew(too_many).is_err());
+    }
+
+    #[test]
+    fn authorize_goal_update_steering_focus_is_admin_only_in_all_statuses() {
+        for status in [
+            GoalStatus::Draft,
+            GoalStatus::Active,
+            GoalStatus::Paused,
+            GoalStatus::Stalled,
+        ] {
+            let mut goal = draft_checklist_goal(Vec::new());
+            goal.status = status;
+
+            let set_patch = UpdateGoal {
+                steering_focus: Some("Prioritize cache hit rate".into()),
+                ..Default::default()
+            };
+            let clear_patch = UpdateGoal {
+                clear_steering_focus: true,
+                ..Default::default()
+            };
+
+            assert!(
+                authorize_goal_update(true, &goal, &set_patch).is_ok(),
+                "admin should edit steering_focus in status {status}"
+            );
+            assert!(
+                authorize_goal_update(true, &goal, &clear_patch).is_ok(),
+                "admin should clear steering_focus in status {status}"
+            );
+            assert!(
+                matches!(
+                    authorize_goal_update(false, &goal, &set_patch),
+                    Err(BridgeError::Forbidden)
+                ),
+                "non-admin must not set steering_focus in status {status}"
+            );
+            assert!(
+                matches!(
+                    authorize_goal_update(false, &goal, &clear_patch),
+                    Err(BridgeError::Forbidden)
+                ),
+                "non-admin must not clear steering_focus in status {status}"
+            );
+        }
     }
 }

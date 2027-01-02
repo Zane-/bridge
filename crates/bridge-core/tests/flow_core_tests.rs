@@ -4,22 +4,30 @@
 use std::collections::BTreeMap;
 
 use bridge_core::{
-    AutopilotAction, AutopilotRule, AutopilotTrigger, BlockKind, BlockLayer, BudgetExceededAction,
+    AppendFlowStepEventInput, AutopilotAction, AutopilotRule, AutopilotTrigger,
+    BlockExecutionSample, BlockKind, BlockLayer, BlockRuntime, BudgetExceededAction,
+    CrystallizeReadiness, CrystallizeVerifyCase, DEFAULT_CRYSTALLIZE_MIN_SAMPLES,
     DiagnosticSeverity, DraftActorKind, DraftBlockPromoteTarget, DryRunMode, FLOW_ACTION_SCHEMA_V1,
-    FLOW_SCHEMA_V1, FLOW_TRIGGER_SCHEMA_V1, FlowBudgetStatus, FlowDebugContext, FlowErrorInfo,
-    FlowEvalEnv, FlowLastTriggerEvent, FlowLimitsConfig, FlowPatchOp, FlowRecord, FlowRegistry,
-    FlowRun, FlowRunState, FlowSource, FlowStepEvent, FlowStepNode, FlowStepTraceEntry,
-    FlowUsageSummary, HubEvent, SideEffects, StepState, ToolchainPreset,
-    all_legacy_autopilot_builtin_flows, apply_flow_patch, autopilot_rule_to_flow_spec,
-    eval_condition, eval_expression, extract_secret_refs_from_value, extract_step_refs,
-    format_canvas_edit_note, format_schema_repair_prompt, parse_block_markdown, parse_flow_yaml,
+    FLOW_PACK_SCHEMA_V1, FLOW_SCHEMA_V1, FLOW_TRIGGER_SCHEMA_V1, FlowBudgetStatus,
+    FlowDebugContext, FlowErrorInfo, FlowEvalEnv, FlowFixProposal, FlowFixProposalStatus,
+    FlowLastTriggerEvent, FlowLimitsConfig, FlowPack, FlowPackBlock, FlowPatchOp, FlowRecord,
+    FlowRegistry, FlowRun, FlowRunState, FlowRunWithEvents, FlowSource, FlowStepEvent,
+    FlowStepNode, FlowStepTraceEntry, FlowTestFixture, FlowUsageSummary, HubEvent, SideEffects,
+    StepDiffStatus, StepState, ToolchainPreset, all_legacy_autopilot_builtin_flows,
+    apply_flow_patch, autopilot_rule_to_flow_spec, collect_referenced_block_ids,
+    compare_sample_output, compute_crystallize_match_rate, diff_flow_runs, eval_condition,
+    eval_expression, export_flow_pack, extract_crystallized_previous_markdown,
+    extract_fix_proposal_markers, extract_secret_refs_from_value, extract_step_refs,
+    fixture_outcome_matches, format_canvas_edit_note, format_fix_proposal_marker,
+    format_schema_repair_prompt, parse_block_markdown, parse_flow_yaml,
     recommended_autopilot_recipes, redact_json_value, render_block_markdown, render_flow_yaml,
-    resolve_template_value, validate_block_output, validate_flow_spec,
+    resolve_template_value, synthesize_crystallized_block_markdown_with_runs,
+    validate_block_output, validate_flow_pack, validate_flow_spec,
 };
 use serde_json::{Value, json};
 
 #[test]
-fn embedded_catalog_loads_all_12_triggers_36_actions_and_16_builtin_workflows() {
+fn embedded_catalog_loads_all_13_triggers_36_actions_and_16_builtin_workflows() {
     let reg = FlowRegistry::load_embedded().expect("embedded flows catalog should load cleanly");
     assert!(
         reg.warnings().is_empty(),
@@ -33,8 +41,8 @@ fn embedded_catalog_loads_all_12_triggers_36_actions_and_16_builtin_workflows() 
 
     assert_eq!(
         triggers.len(),
-        12,
-        "expected 12 built-in triggers, got {}: {:?}",
+        13,
+        "expected 13 built-in triggers, got {}: {:?}",
         triggers.len(),
         triggers.iter().map(|t| t.id.as_str()).collect::<Vec<_>>()
     );
@@ -539,6 +547,7 @@ fn sealed_blocks_cannot_be_overridden_and_debug_context_redacts_secrets() {
             duration_ms: Some(4000),
             tokens_used: 1200,
             cost_usd: 0.02,
+            child_run_id: None,
             created_at: "2027-01-01T00:01:00Z".to_string(),
         }),
         upstream_outputs: BTreeMap::from([(
@@ -695,4 +704,603 @@ fn output_schema_validation_and_repair_prompt_enforce_block_contracts() {
     assert!(repair_prompt.contains("agent.review_diff"));
     assert!(repair_prompt.contains("reviewer_model"));
     assert!(!repair_prompt.contains("ghp_1234567890"));
+}
+
+#[test]
+fn fix_proposal_markers_redact_secrets_escape_html_comments_and_round_trip() {
+    let proposal = FlowFixProposal {
+        id: "fprop-101".to_string(),
+        project_slug: "bridge".to_string(),
+        flow_id: "ci-failure-self-healer".to_string(),
+        run_id: "frun-999".to_string(),
+        thread_id: Some("thr-debug-1".to_string()),
+        failed_step_id: Some("fix_agent".to_string()),
+        title: "Raise blast radius & guard -> lockfiles --> safe".to_string(),
+        diagnosis: "Token ghp_1234567890abcdefghij1234567890abcd leaked; raise max_files_touched from 6 --> 12."
+            .to_string(),
+        ops: vec![FlowPatchOp::UpdateStep {
+            step_id: "fix_agent".to_string(),
+            name: None,
+            inputs: Some(BTreeMap::from([("max_files_touched".to_string(), json!(12))])),
+            retry_policy: None,
+            dry_run_override: None,
+            when: None,
+        }],
+        status: FlowFixProposalStatus::Proposed,
+        dry_run_id: None,
+        dry_run_summary: None,
+        applied_run_id: None,
+        created_by: "claude-code".to_string(),
+        created_at: "2027-01-02T01:00:00Z".to_string(),
+        updated_at: "2027-01-02T01:00:00Z".to_string(),
+    };
+
+    let marker = format_fix_proposal_marker(&proposal);
+    assert!(marker.starts_with("<!-- bridge-flow-proposal:"));
+    assert!(marker.ends_with(" -->"));
+    // Embedded `-->` must be escaped so the comment never closes prematurely.
+    let inner = &marker["<!-- bridge-flow-proposal:".len()..marker.len() - " -->".len()];
+    assert!(!inner.contains("-->"));
+    // Secrets must never appear in the emitted marker.
+    assert!(!marker.contains("ghp_1234567890"));
+
+    let body = format!("Root cause found!\n\n{marker}\n\nTap Dry Run Fix below.");
+    let extracted = extract_fix_proposal_markers(&body);
+    assert_eq!(extracted.len(), 1);
+    assert_eq!(extracted[0].id, "fprop-101");
+    assert_eq!(extracted[0].status, FlowFixProposalStatus::Proposed);
+    assert_eq!(extracted[0].ops.len(), 1);
+    assert!(extracted[0].title.contains("-->"));
+
+    let hub_ev = HubEvent::FlowFixProposalUpdated(proposal);
+    assert_eq!(hub_ev.event_name(), "flow_proposal_updated");
+    assert_eq!(hub_ev.project_slug(), Some("bridge"));
+}
+
+#[test]
+#[allow(clippy::too_many_lines)]
+fn crystallize_readiness_output_comparison_and_lossless_rollback_work() {
+    let custom_agentic_md = r##"---
+schema: bridge-flow-action/v1
+id: custom.classify_changelog
+version: 1.0.0
+kind: action
+name: Classify Changelog
+description: Categorizes PR titles into changelog buckets.
+category: custom
+icon: tag
+color: "#38bdf8"
+runtime: agentic
+handler: null
+side_effects: read_only
+dry_run:
+  mode: execute_readonly
+  summary_template: "Classify {{inputs.title}}"
+inputs:
+  title:
+    type: string
+    required: true
+outputs:
+  bucket:
+    type: string
+  score:
+    type: number
+---
+
+## Purpose
+Classify pull request titles into release changelog buckets.
+
+## Execution Prompt
+Inspect {{inputs.title}} and return `{ "bucket": "feat" | "fix" | "chore", "score": 1 }`.
+"##;
+
+    let original = parse_block_markdown(custom_agentic_md).unwrap();
+    let samples = vec![
+        BlockExecutionSample {
+            run_id: "frun-1".to_string(),
+            step_id: "classify".to_string(),
+            resolved_inputs: json!({ "title": "feat: add flows" }),
+            output: json!({ "bucket": "feat", "score": 1 }),
+            duration_ms: Some(1200),
+            tokens_used: 450,
+            cost_usd: 0.009,
+            created_at: "2027-01-01T00:00:00Z".to_string(),
+        },
+        BlockExecutionSample {
+            run_id: "frun-2".to_string(),
+            step_id: "classify".to_string(),
+            resolved_inputs: json!({ "title": "fix: clippy" }),
+            output: json!({ "bucket": "fix", "score": 2 }),
+            duration_ms: Some(1500),
+            tokens_used: 500,
+            cost_usd: 0.012,
+            created_at: "2027-01-01T01:00:00Z".to_string(),
+        },
+        BlockExecutionSample {
+            run_id: "frun-3".to_string(),
+            step_id: "classify".to_string(),
+            resolved_inputs: json!({ "title": "chore: deps" }),
+            output: json!({ "bucket": "chore", "score": 3 }),
+            duration_ms: Some(900),
+            tokens_used: 380,
+            cost_usd: 0.009,
+            created_at: "2027-01-01T02:00:00Z".to_string(),
+        },
+    ];
+
+    let not_ready =
+        CrystallizeReadiness::compute(&original, &samples[..2], DEFAULT_CRYSTALLIZE_MIN_SAMPLES);
+    assert!(!not_ready.eligible);
+    assert_eq!(not_ready.sample_count, 2);
+
+    let ready = CrystallizeReadiness::compute(&original, &samples, DEFAULT_CRYSTALLIZE_MIN_SAMPLES);
+    assert!(ready.eligible);
+    assert!(!ready.already_crystallized);
+    assert_eq!(ready.avg_duration_ms, 1200);
+    assert!((ready.avg_cost_usd - 0.01).abs() < 1e-6);
+
+    // Output comparison: numeric equivalence (1 == 1.0) matches; mismatched field reports path.
+    assert_eq!(
+        compare_sample_output(
+            &json!({ "bucket": "feat", "score": 1 }),
+            &json!({ "bucket": "feat", "score": 1.0 })
+        ),
+        (true, None)
+    );
+    let (matched, diff) = compare_sample_output(
+        &json!({ "bucket": "feat", "score": 1 }),
+        &json!({ "bucket": "fix", "score": 1, "extra": true }),
+    );
+    assert!(!matched);
+    let diff_text = diff.unwrap();
+    assert!(diff_text.contains("$.bucket"));
+    assert!(diff_text.contains("$.extra"));
+
+    let cases = vec![
+        CrystallizeVerifyCase {
+            run_id: "frun-1".to_string(),
+            matched: true,
+            expected_output: json!({ "bucket": "feat" }),
+            actual_output: json!({ "bucket": "feat" }),
+            diff_summary: None,
+        },
+        CrystallizeVerifyCase {
+            run_id: "frun-2".to_string(),
+            matched: false,
+            expected_output: json!({ "bucket": "fix" }),
+            actual_output: json!({ "bucket": "chore" }),
+            diff_summary: Some("$.bucket mismatch".to_string()),
+        },
+    ];
+    assert!((compute_crystallize_match_rate(&cases) - 0.5).abs() < 1e-9);
+
+    let crystallized_md = synthesize_crystallized_block_markdown_with_runs(
+        &original,
+        "builtin://transform.changelog_bucket",
+        samples.len(),
+        &[
+            "frun-1".to_string(),
+            "frun-2".to_string(),
+            "frun-3".to_string(),
+        ],
+    )
+    .unwrap();
+    let promoted = parse_block_markdown(&crystallized_md).unwrap();
+    assert_eq!(promoted.runtime, BlockRuntime::Deterministic);
+    assert_eq!(
+        promoted.handler.as_deref(),
+        Some("builtin://transform.changelog_bucket")
+    );
+    assert_eq!(promoted.version, "1.1.0");
+    assert!(promoted.model_policy.is_none());
+    let prov = promoted.crystallized_from.as_ref().unwrap();
+    assert_eq!(prov.id, "custom.classify_changelog");
+    assert_eq!(prov.version, "1.0.0");
+    assert_eq!(prov.golden_run_ids.len(), 3);
+
+    // Lossless rollback restores exact original agentic block definition.
+    let restored_md = extract_crystallized_previous_markdown(&crystallized_md).unwrap();
+    let restored = parse_block_markdown(&restored_md).unwrap();
+    assert_eq!(restored.runtime, BlockRuntime::Agentic);
+    assert_eq!(restored.version, "1.0.0");
+    assert!(restored.crystallized_from.is_none());
+
+    // Sealed built-ins cannot be crystallized.
+    let reg = FlowRegistry::load_embedded().unwrap();
+    let gate = reg.get_block("logic.approval_gate").unwrap();
+    if gate.sealed {
+        assert!(
+            synthesize_crystallized_block_markdown_with_runs(gate, "builtin://noop", 3, &[])
+                .is_err()
+        );
+    }
+}
+
+#[test]
+#[allow(clippy::too_many_lines)]
+fn run_diff_engine_and_test_fixtures_detect_divergence_and_deltas() {
+    assert!(fixture_outcome_matches(
+        FlowRunState::Succeeded,
+        FlowRunState::Simulated,
+        true
+    ));
+    assert!(!fixture_outcome_matches(
+        FlowRunState::Succeeded,
+        FlowRunState::Simulated,
+        false
+    ));
+    assert!(!fixture_outcome_matches(
+        FlowRunState::Succeeded,
+        FlowRunState::Failed,
+        true
+    ));
+
+    let fixture = FlowTestFixture {
+        id: "ffix-1".to_string(),
+        project_slug: "bridge".to_string(),
+        flow_id: "pr-guardian".to_string(),
+        name: "PR #412".to_string(),
+        description: "Regression fixture".to_string(),
+        source_run_id: Some("frun-base".to_string()),
+        trigger_id: "github.pr_event".to_string(),
+        trigger_payload: json!({ "pr": { "number": 412 } }),
+        expected_status: FlowRunState::Succeeded,
+        created_by: "zane".to_string(),
+        created_at: "2027-01-02T00:00:00Z".to_string(),
+    };
+    let fixture_rt: FlowTestFixture =
+        serde_json::from_value(serde_json::to_value(&fixture).unwrap()).unwrap();
+    assert_eq!(fixture_rt, fixture);
+
+    let make_run = |id: &str, status: FlowRunState, dur: u64, tok: u64, cost: f64| FlowRun {
+        id: id.to_string(),
+        flow_id: "pr-guardian".to_string(),
+        project_slug: "bridge".to_string(),
+        status,
+        is_dry_run: false,
+        trigger_event_id: None,
+        trigger_payload: json!({}),
+        mutation_plan: Vec::new(),
+        started_at: "2027-01-02T00:00:00Z".to_string(),
+        finished_at: Some("2027-01-02T00:00:05Z".to_string()),
+        duration_ms: Some(dur),
+        total_tokens: tok,
+        cost_usd: cost,
+        failed_step_id: None,
+        error: None,
+        parent_run_id: None,
+        forked_from_step_id: None,
+        debug_thread_id: None,
+        approval_id: None,
+        started_by: "zane".to_string(),
+    };
+    let make_ev = |run_id: &str,
+                   seq: i64,
+                   step_id: &str,
+                   block_id: &str,
+                   state: StepState,
+                   dur: u64,
+                   output: Value,
+                   child: Option<&str>| FlowStepEvent {
+        id: format!("ev-{run_id}-{seq}"),
+        run_id: run_id.to_string(),
+        seq,
+        step_id: step_id.to_string(),
+        block_id: block_id.to_string(),
+        state,
+        attempt: 1,
+        raw_inputs: None,
+        resolved_inputs: None,
+        output: Some(output),
+        trace: None,
+        error: None,
+        redacted_secrets: Vec::new(),
+        duration_ms: Some(dur),
+        tokens_used: 100,
+        cost_usd: 0.01,
+        child_run_id: child.map(ToOwned::to_owned),
+        created_at: "2027-01-02T00:00:01Z".to_string(),
+    };
+
+    let base = FlowRunWithEvents {
+        run: make_run("frun-base", FlowRunState::Failed, 2000, 500, 0.05),
+        events: vec![
+            make_ev(
+                "frun-base",
+                1,
+                "fetch_pr",
+                "github.fetch_pr",
+                StepState::Succeeded,
+                300,
+                json!({ "number": 412 }),
+                None,
+            ),
+            make_ev(
+                "frun-base",
+                2,
+                "review",
+                "agent.review_diff",
+                StepState::Succeeded,
+                1200,
+                json!({ "verdict": "changes_requested", "risk_score": 80 }),
+                None,
+            ),
+            make_ev(
+                "frun-base",
+                3,
+                "gate_check",
+                "logic.if_else",
+                StepState::Succeeded,
+                10,
+                json!({ "branch": "then" }),
+                None,
+            ),
+            make_ev(
+                "frun-base",
+                4,
+                "old_only",
+                "bridge.notify",
+                StepState::Failed,
+                40,
+                json!({ "ok": false }),
+                None,
+            ),
+        ],
+    };
+
+    let target = FlowRunWithEvents {
+        run: make_run("frun-target", FlowRunState::Succeeded, 1600, 420, 0.03),
+        events: vec![
+            make_ev(
+                "frun-target",
+                1,
+                "fetch_pr",
+                "github.fetch_pr",
+                StepState::Succeeded,
+                280,
+                json!({ "number": 412 }),
+                None,
+            ),
+            make_ev(
+                "frun-target",
+                2,
+                "review",
+                "agent.review_diff",
+                StepState::Succeeded,
+                1000,
+                json!({ "verdict": "approve", "risk_score": 15 }),
+                None,
+            ),
+            make_ev(
+                "frun-target",
+                3,
+                "gate_check",
+                "logic.if_else",
+                StepState::Succeeded,
+                12,
+                json!({ "branch": "else" }),
+                None,
+            ),
+            make_ev(
+                "frun-target",
+                4,
+                "call_sub",
+                "logic.call_flow",
+                StepState::Succeeded,
+                250,
+                json!({ "status": "succeeded" }),
+                Some("frun-child-1"),
+            ),
+        ],
+    };
+
+    let diff = diff_flow_runs(&base, &target);
+    assert_eq!(diff.base_run_id, "frun-base");
+    assert_eq!(diff.target_run_id, "frun-target");
+    assert_eq!(diff.base_run.id, "frun-base");
+    assert_eq!(diff.target_run.id, "frun-target");
+    assert!(diff.status_changed);
+    assert_eq!(diff.duration_delta_ms, -400);
+    assert_eq!(diff.tokens_delta, -80);
+    assert!((diff.cost_delta_usd - (-0.02)).abs() < 1e-9);
+    assert_eq!(diff.diverged_at_step_id.as_deref(), Some("gate_check"));
+    assert_eq!(diff.unchanged_count, 1);
+    assert_eq!(diff.changed_count, 4);
+
+    let step_status = |id: &str| {
+        diff.steps
+            .iter()
+            .find(|s| s.step_id == id)
+            .map(|s| s.status)
+    };
+    assert_eq!(step_status("fetch_pr"), Some(StepDiffStatus::Unchanged));
+    assert_eq!(step_status("review"), Some(StepDiffStatus::OutputChanged));
+    assert_eq!(
+        step_status("gate_check"),
+        Some(StepDiffStatus::BranchDiverged)
+    );
+    assert_eq!(step_status("old_only"), Some(StepDiffStatus::Removed));
+    assert_eq!(step_status("call_sub"), Some(StepDiffStatus::Added));
+
+    let review_diff = diff.steps.iter().find(|s| s.step_id == "review").unwrap();
+    assert!(review_diff.changed_paths.contains(&"verdict".to_string()));
+    assert!(
+        review_diff
+            .changed_paths
+            .contains(&"risk_score".to_string())
+    );
+    assert!(review_diff.summary.is_some());
+    assert_eq!(
+        target.events[3].child_run_id.as_deref(),
+        Some("frun-child-1")
+    );
+    let append_input = AppendFlowStepEventInput {
+        run_id: "frun-target".to_string(),
+        step_id: "call_sub".to_string(),
+        block_id: "logic.call_flow".to_string(),
+        state: StepState::Succeeded,
+        child_run_id: Some("frun-child-1".to_string()),
+        ..AppendFlowStepEventInput::default()
+    };
+    assert_eq!(append_input.child_run_id.as_deref(), Some("frun-child-1"));
+}
+
+#[test]
+fn shareable_flow_pack_exports_custom_blocks_redacts_secrets_and_blocks_sealed_overrides() {
+    let mut reg = FlowRegistry::load_embedded().unwrap();
+    let custom_block_md = r##"---
+schema: bridge-flow-action/v1
+id: custom.release_note_lint
+version: 1.0.0
+kind: action
+name: Release Note Lint
+description: Checks release notes formatting.
+category: custom
+icon: check-circle
+color: "#38bdf8"
+runtime: deterministic
+handler: builtin://noop
+side_effects: read_only
+dry_run:
+  mode: execute_readonly
+  summary_template: "Lint release notes"
+inputs:
+  text:
+    type: string
+    required: true
+outputs:
+  valid:
+    type: boolean
+---
+
+## Purpose
+Ensure release notes follow Keep a Changelog conventions (never include ghp_1234567890abcdefghij1234567890abcd).
+"##;
+    let mut custom_def = parse_block_markdown(custom_block_md).unwrap();
+    custom_def.source = BlockLayer::ProjectDb;
+    reg.register_block(custom_def);
+
+    let flow_yaml = r#"
+schema: bridge-flow/v1
+id: release-lint-pack
+name: Release Lint Pack
+description: Runs custom lint inside a branch
+trigger:
+  use: manual.run
+steps:
+  - id: check_branch
+    name: Check Branch
+    use: logic.if_else
+    with:
+      condition: "true"
+    branches:
+      then:
+        - id: lint_notes
+          name: Lint Notes
+          use: custom.release_note_lint
+          with:
+            text: "v1.0.0 notes"
+"#;
+    let spec = parse_flow_yaml(flow_yaml).unwrap();
+    let referenced = collect_referenced_block_ids(&spec);
+    assert!(referenced.contains("manual.run"));
+    assert!(referenced.contains("logic.if_else"));
+    assert!(referenced.contains("custom.release_note_lint"));
+
+    let pack = export_flow_pack(&spec, None, &reg).unwrap();
+    assert_eq!(pack.schema, FLOW_PACK_SCHEMA_V1);
+    assert_eq!(pack.flow_id, "release-lint-pack");
+    // Only non-builtin custom blocks should be bundled.
+    assert_eq!(pack.custom_blocks.len(), 1);
+    assert_eq!(pack.custom_blocks[0].id, "custom.release_note_lint");
+    assert!(!pack.custom_blocks[0].markdown.contains("ghp_1234567890"));
+
+    // Validate against a clean base registry (without the custom block pre-installed).
+    let clean_reg = FlowRegistry::load_embedded().unwrap();
+    let validated = validate_flow_pack(&pack, &clean_reg).unwrap();
+    assert_eq!(validated.spec.id, "release-lint-pack");
+    assert_eq!(validated.blocks.len(), 1);
+    assert_eq!(validated.blocks[0].id, "custom.release_note_lint");
+
+    // Attempting to smuggle an override of a sealed built-in block must fail cleanly.
+    let gate = clean_reg.get_block("logic.approval_gate").unwrap();
+    if gate.sealed {
+        let mut spoofed_pack = pack.clone();
+        spoofed_pack.custom_blocks.push(FlowPackBlock {
+            id: "logic.approval_gate".to_string(),
+            kind: BlockKind::Action,
+            version: "9.9.9".to_string(),
+            markdown: gate.markdown.clone(),
+        });
+        let err = validate_flow_pack(&spoofed_pack, &clean_reg).unwrap_err();
+        assert!(err.to_string().contains("sealed"));
+    }
+
+    // Wrong schema is rejected.
+    let bad_schema = FlowPack {
+        schema: "bridge-flow-pack/v99".to_string(),
+        ..pack
+    };
+    assert!(validate_flow_pack(&bad_schema, &clean_reg).is_err());
+}
+
+#[test]
+fn bridge_goal_event_trigger_and_hub_event_contract() {
+    let reg = FlowRegistry::load_embedded().unwrap();
+    let trigger = reg
+        .get_block("bridge.goal_event")
+        .expect("bridge.goal_event trigger must be embedded");
+    assert_eq!(trigger.kind, BlockKind::Trigger);
+    assert!(trigger.sealed);
+    assert!(trigger.inputs.contains_key("event_kind"));
+    assert!(trigger.inputs.contains_key("goal_id"));
+    for port in ["project_slug", "goal_id", "event_kind", "payload"] {
+        assert!(
+            trigger.outputs.contains_key(port),
+            "bridge.goal_event missing output port '{port}'"
+        );
+    }
+
+    // Dry-run mock_output satisfies the block's own declared output schema.
+    let mock_out = trigger
+        .dry_run
+        .mock_output
+        .as_ref()
+        .expect("bridge.goal_event dry_run.mock_output");
+    assert_eq!(validate_block_output(trigger, mock_out), Ok(()));
+
+    // A flow using bridge.goal_event passes static validation with zero errors.
+    let yaml = r#"
+schema: bridge-flow/v1
+id: goal-meeting-digest
+name: Goal Meeting Digest
+trigger:
+  use: bridge.goal_event
+  with:
+    event_kind: meeting_completed
+steps:
+  - id: notify
+    name: Post update
+    use: bridge.thread_post
+    with:
+      channel: general
+      body: "Goal {{trigger.goal_id}} emitted {{trigger.event_kind}}"
+"#;
+    let spec = parse_flow_yaml(yaml).expect("parse bridge.goal_event flow");
+    let report = validate_flow_spec(&spec, reg.blocks_map());
+    assert!(
+        report.valid,
+        "bridge.goal_event flow failed validation: {:?}",
+        report.diagnostics
+    );
+
+    // HubEvent::GoalEvent exposes canonical event_name and project_slug.
+    let ev = HubEvent::GoalEvent {
+        project_slug: "project-alpha".to_string(),
+        goal_id: "goal-0001".to_string(),
+        event_kind: "pr_merged".to_string(),
+        payload: json!({ "pr_number": 42 }),
+    };
+    assert_eq!(ev.event_name(), "goal_event");
+    assert_eq!(ev.project_slug(), Some("project-alpha"));
 }

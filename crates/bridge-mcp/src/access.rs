@@ -133,6 +133,13 @@ pub const TOOL_ACCESS: [(&str, MemberAccess); TOOL_NAMES.len()] = [
     ("bridge_flow_draft_dry_run", OwnerOnly),
     ("bridge_flow_draft_publish", OwnerOnly),
     ("bridge_flow_draft_discard", OwnerOnly),
+    ("bridge_flow_fix_propose", OwnerOnly),
+    ("bridge_flow_block_crystallize", OwnerOnly),
+    ("bridge_flow_fixture_pin", OwnerOnly),
+    ("bridge_flow_fixtures_run", OwnerOnly),
+    ("bridge_flow_run_diff", OwnerOnly),
+    ("bridge_flow_pack_export", Project(Named, Viewer)),
+    ("bridge_flow_pack_import", OwnerOnly),
 ];
 
 /// The rule for `tool`. A tool without one is closed to members.

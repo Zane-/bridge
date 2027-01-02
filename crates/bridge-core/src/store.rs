@@ -72,6 +72,10 @@ pub const DAILY_REPORT_EXTERNAL_REF_PREFIX: &str = "daily-report:";
 /// post it, so nobody can take an episode's ref and silence that alert.
 pub const HEALTH_ALERT_EXTERNAL_REF_PREFIX: &str = "health-alert:";
 
+/// Prefix for the note that a restart cut off a turn which will not run again:
+/// `restart-drop:<run_id>`. Only the hub may post it, so it is said once and can't be faked.
+pub const RESTART_DROP_EXTERNAL_REF_PREFIX: &str = "restart-drop:";
+
 /// Returns the canonical `external_ref` for a forum thread's opening-post mention message.
 #[must_use]
 pub fn thread_op_external_ref(thread_id: &str) -> String {
@@ -278,6 +282,9 @@ pub struct CreateItem {
     /// When `true`, marks this item as a read-only mirror of an external tracker (e.g. git tasks).
     #[serde(default)]
     pub external_readonly: bool,
+    /// When `true`, marks this item as requiring human operator attention.
+    #[serde(default)]
+    pub needs_human: bool,
     /// Optional roadmap milestone ID (must belong to the same project).
     #[serde(default)]
     pub milestone_id: Option<String>,
@@ -382,6 +389,9 @@ pub struct UpdateItem {
     /// Soft-archive (`Some(true)`) or restore (`Some(false)`) the item.
     #[serde(default)]
     pub archived: Option<bool>,
+    /// Mark (`Some(true)`) or clear (`Some(false)`) the human-required flag.
+    #[serde(default)]
+    pub needs_human: Option<bool>,
     /// Server-side `author_id` reassignment when attaching a PR for the first time to a task/bug
     /// filed by someone else (e.g. human or another agent); never deserialized from external APIs.
     #[serde(skip)]
@@ -1408,6 +1418,16 @@ pub trait BridgeStore: Send + Sync {
 
     /// Applies partial updates to an existing work item and broadcasts [`HubEvent::ItemUpdated`].
     async fn update_item(&self, item_id: &str, patch: UpdateItem) -> BridgeResult<WorkItem>;
+
+    /// Atomically transitions a backlog work item to `ready` when `needs_human = false`,
+    /// `archived_at` is `None`, `pr_number` is `None`, and `external_readonly = false`,
+    /// returning `Ok(Some(item))` and broadcasting [`HubEvent::ItemUpdated`] when promoted.
+    async fn promote_backlog_item_to_ready(&self, item_id: &str) -> BridgeResult<Option<WorkItem>> {
+        let _ = item_id;
+        Err(crate::BridgeError::Storage(
+            "promote_backlog_item_to_ready is not implemented for this store".to_string(),
+        ))
+    }
 
     /// Permanently deletes a work item along with its discussion messages and broadcasts
     /// [`HubEvent::ItemDeleted`].
@@ -3671,6 +3691,15 @@ pub trait BridgeStore: Send + Sync {
         Ok(Vec::new())
     }
 
+    /// Returns the latest `completed_at` RFC 3339 UTC timestamp across all `completed` meetings
+    /// on `goal_id`, if any (used for cross-meeting cooldowns).
+    async fn last_goal_meeting_completed_at(&self, goal_id: &str) -> BridgeResult<Option<String>> {
+        let _ = goal_id;
+        Err(crate::BridgeError::Storage(
+            "last_goal_meeting_completed_at is not implemented for this store".to_string(),
+        ))
+    }
+
     /// Applies an incremental state-machine update to a [`crate::GoalMeeting`].
     async fn advance_goal_meeting(
         &self,
@@ -4817,10 +4846,108 @@ pub trait BridgeStore: Send + Sync {
         Ok(())
     }
 
+    /// Creates a closed-loop [`crate::FlowFixProposal`] for a failed Flow run and broadcasts
+    /// [`HubEvent::FlowFixProposalUpdated`].
+    async fn create_flow_fix_proposal(
+        &self,
+        input: crate::CreateFlowFixProposalInput,
+    ) -> BridgeResult<crate::FlowFixProposal> {
+        let _ = input;
+        Err(flows_unsupported())
+    }
+
+    /// Fetches a [`crate::FlowFixProposal`] by ID.
+    async fn get_flow_fix_proposal(
+        &self,
+        proposal_id: &str,
+    ) -> BridgeResult<Option<crate::FlowFixProposal>> {
+        let _ = proposal_id;
+        Ok(None)
+    }
+
+    /// Lists [`crate::FlowFixProposal`] rows for `project_slug`, optionally scoped by `flow_id`
+    /// and/or `run_id`, ordered newest-first.
+    async fn list_flow_fix_proposals(
+        &self,
+        project_slug: &str,
+        flow_id: Option<&str>,
+        run_id: Option<&str>,
+    ) -> BridgeResult<Vec<crate::FlowFixProposal>> {
+        let _ = (project_slug, flow_id, run_id);
+        Ok(Vec::new())
+    }
+
+    /// Updates status and verification/apply run links on an existing [`crate::FlowFixProposal`]
+    /// and broadcasts [`HubEvent::FlowFixProposalUpdated`].
+    async fn update_flow_fix_proposal(
+        &self,
+        proposal_id: &str,
+        patch: crate::UpdateFlowFixProposalInput,
+    ) -> BridgeResult<crate::FlowFixProposal> {
+        let _ = (proposal_id, patch);
+        Err(flows_unsupported())
+    }
+
+    /// Persists a pinned real-event [`crate::FlowTestFixture`] (secret-redacted).
+    async fn create_flow_fixture(
+        &self,
+        input: crate::CreateFlowFixtureInput,
+    ) -> BridgeResult<crate::FlowTestFixture> {
+        let _ = input;
+        Err(flows_unsupported())
+    }
+
+    /// Lists pinned [`crate::FlowTestFixture`] rows for `(project_slug, flow_id)`, newest-first.
+    async fn list_flow_fixtures(
+        &self,
+        project_slug: &str,
+        flow_id: &str,
+    ) -> BridgeResult<Vec<crate::FlowTestFixture>> {
+        let _ = (project_slug, flow_id);
+        Ok(Vec::new())
+    }
+
+    /// Fetches a single [`crate::FlowTestFixture`] by ID.
+    async fn get_flow_fixture(
+        &self,
+        fixture_id: &str,
+    ) -> BridgeResult<Option<crate::FlowTestFixture>> {
+        let _ = fixture_id;
+        Ok(None)
+    }
+
+    /// Deletes a [`crate::FlowTestFixture`] by ID, returning `true` if a row was removed.
+    async fn delete_flow_fixture(&self, fixture_id: &str) -> BridgeResult<bool> {
+        let _ = fixture_id;
+        Ok(false)
+    }
+
+    /// Lists recent succeeded historical execution samples for `(project_slug, block_id)` to
+    /// drive One-Tap Crystallization readiness and golden-sample verification.
+    async fn list_block_execution_samples(
+        &self,
+        project_slug: &str,
+        block_id: &str,
+        limit: usize,
+    ) -> BridgeResult<Vec<crate::BlockExecutionSample>> {
+        let _ = (project_slug, block_id, limit);
+        Ok(Vec::new())
+    }
+
+    /// Lists persisted nested child [`crate::FlowRun`] rows whose `parent_run_id == parent_run_id`,
+    /// ordered chronologically (`started_at ASC`).
+    async fn list_child_flow_runs(&self, parent_run_id: &str) -> BridgeResult<Vec<crate::FlowRun>> {
+        let _ = parent_run_id;
+        Ok(Vec::new())
+    }
+
     // --- Live event stream ---
 
     /// Subscribes to live [`HubEvent`] notifications for SSE streams and `bridge_wait`.
     fn subscribe(&self) -> broadcast::Receiver<HubEvent>;
+
+    /// Broadcasts a live [`HubEvent`] to subscribers without mutating storage.
+    fn emit_event(&self, _event: HubEvent) {}
 }
 
 fn calls_unsupported() -> crate::BridgeError {

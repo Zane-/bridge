@@ -7,20 +7,25 @@
     clippy::too_many_lines
 )]
 
+use std::collections::BTreeMap;
+
 use bridge_core::{
     AddGoalLink, AdvanceGoalMeeting, AgentRole, BridgeError, BridgeStore, ChatSearchQuery,
-    CreateAttachment, CreateGoal, CreateGoalCheckin, CreateGoalMeeting, CreateItem,
-    CreateMilestone, CreateThread, CreateVerificationRun, DecideApproval, FinalizeGoalCheckin,
-    ForumThread, GOAL_AUTO_RESUME_EXTERNAL_REF_PREFIX, GOAL_MEETING_COMMIT_EXTERNAL_REF_PREFIX,
+    ClaimDispatch, CompleteDispatchRun, CreateAttachment, CreateGoal, CreateGoalCheckin,
+    CreateGoalMeeting, CreateItem, CreateMilestone, CreateThread, CreateVerificationRun,
+    DecideApproval, DispatchRunState, FinalizeGoalCheckin, ForumThread,
+    GOAL_AUTO_RESUME_EXTERNAL_REF_PREFIX, GOAL_MEETING_COMMIT_EXTERNAL_REF_PREFIX,
     GOAL_MEETING_DISCUSS_EXTERNAL_REF_PREFIX, GOAL_MEETING_NOTE_EXTERNAL_REF_PREFIX,
     GOAL_MEETING_RECAP_EXTERNAL_REF_PREFIX, GOAL_PLAN_EXTERNAL_REF_PREFIX,
-    GOAL_STEP_FEEDBACK_EXTERNAL_REF_PREFIX, GOAL_STEP_SIGNOFF_APPROVE_OPTION,
-    GOAL_STEP_SIGNOFF_ITERATE_OPTION, GoalAutonomyLevel, GoalCheckinCadence, GoalCheckinTrigger,
-    GoalChecklistItem, GoalCrewMember, GoalCrewRole, GoalDirection, GoalEvidenceSource,
-    GoalExperimentStatus, GoalFilter, GoalKind, GoalLinkKind, GoalMeetingPostMode,
-    GoalMeetingRecap, GoalMeetingScheduleKind, GoalMeetingStatus, GoalMeetingTriggerKind,
-    GoalStatus, GoalStepSubmissionStatus, GoalStopReason, HubEvent, ItemKind, ItemStatus,
-    MessageSource, PostMessage, Priority, RecordGoalEvidence, SYSTEM_AUTHOR_ID, SearchScope,
+    GOAL_STEP_CHECK_EXTERNAL_REF_PREFIX, GOAL_STEP_FEEDBACK_EXTERNAL_REF_PREFIX,
+    GOAL_STEP_SIGNOFF_APPROVE_OPTION, GOAL_STEP_SIGNOFF_ITERATE_OPTION,
+    GOAL_UNBLOCK_HUDDLE_EXTERNAL_REF_PREFIX, GoalAutonomyLevel, GoalCheckinCadence,
+    GoalCheckinTrigger, GoalChecklistItem, GoalCrewMember, GoalCrewRole, GoalDirection,
+    GoalEvidenceSource, GoalExperimentStatus, GoalFilter, GoalKind, GoalLinkKind,
+    GoalMeetingPostMode, GoalMeetingRecap, GoalMeetingScheduleKind, GoalMeetingStatus,
+    GoalMeetingTriggerKind, GoalStatus, GoalStepSubmissionStatus, GoalStopReason, HubEvent,
+    ItemKind, ItemStatus, MAX_GOAL_STEERING_FOCUS_CHARS, MessageSource, PermissionProfile,
+    PostMessage, Priority, RecordGoalEvidence, SYSTEM_AUTHOR_ID, SearchScope, SessionState,
     SubmitGoalStep, THREAD_CATEGORY_GOALS, THREAD_TAG_GOAL_DRAFT, UpdateGoal, UpdateGoalAutonomy,
     UpdateItem, UpdateVerificationRun, UpsertGoalExperiment, UpsertGoalMeetingConfig,
     UpsertProject, VerificationState, thread_channel,
@@ -453,6 +458,7 @@ async fn goal_links_enforce_same_project_and_are_idempotent() {
             blocked_by: Vec::new(),
             acceptance_criteria: Vec::new(),
             external_readonly: false,
+            needs_human: false,
             milestone_id: None,
             from_github_sync: false,
             allow_checks_event: false,
@@ -494,6 +500,7 @@ async fn goal_links_enforce_same_project_and_are_idempotent() {
             blocked_by: Vec::new(),
             acceptance_criteria: Vec::new(),
             external_readonly: false,
+            needs_human: false,
             milestone_id: None,
             from_github_sync: false,
             allow_checks_event: false,
@@ -941,6 +948,7 @@ async fn goal_pr_hold_is_permanent_and_follows_tasks_and_prs() {
         blocked_by: Vec::new(),
         acceptance_criteria: Vec::new(),
         external_readonly: false,
+        needs_human: false,
         milestone_id: None,
         from_github_sync: false,
         allow_checks_event: false,
@@ -1050,6 +1058,7 @@ async fn goal_autonomy_applies_to_its_scopes_and_one_strict_goal_wins() {
         blocked_by: Vec::new(),
         acceptance_criteria: Vec::new(),
         external_readonly: false,
+        needs_human: false,
         milestone_id: None,
         from_github_sync: false,
         allow_checks_event: false,
@@ -1602,6 +1611,7 @@ async fn goal_autonomy_crew_and_checklist_link_tagging_persist_cleanly() {
             blocked_by: Vec::new(),
             acceptance_criteria: Vec::new(),
             external_readonly: false,
+            needs_human: false,
             milestone_id: None,
             from_github_sync: false,
             allow_checks_event: false,
@@ -2094,14 +2104,53 @@ async fn goal_step_submissions_deduplicate_and_reconcile_approve_and_iterate() {
 
     let mut saw_approval = false;
     let mut saw_goal = false;
+    let mut step_submitted_events = 0usize;
     while let Ok(evt) = rx.try_recv() {
         match evt {
             HubEvent::ApprovalUpdated(_) => saw_approval = true,
             HubEvent::GoalUpdated { goal_id, .. } if goal_id == goal.id => saw_goal = true,
+            HubEvent::GoalEvent {
+                project_slug,
+                goal_id,
+                event_kind,
+                payload,
+            } if project_slug == "bridge"
+                && goal_id == goal.id
+                && event_kind == "step_submitted" =>
+            {
+                assert!(payload["submission_id"].is_string());
+                assert!(payload["checklist_item_id"].is_string());
+                assert!(payload["submitted_by"].is_string());
+                assert!(payload["approval_id"].is_string());
+                step_submitted_events += 1;
+            }
             _ => {}
         }
     }
     assert!(saw_approval && saw_goal);
+    // Step-a initial + step-a resubmission after iterate + step-b (deduped retry must NOT emit!).
+    assert_eq!(step_submitted_events, 3);
+
+    // BridgeStore::emit_event broadcasts directly to live subscribers.
+    store.emit_event(HubEvent::GoalEvent {
+        project_slug: "bridge".to_string(),
+        goal_id: goal.id.clone(),
+        event_kind: "pr_merged".to_string(),
+        payload: serde_json::json!({ "pr_number": 99 }),
+    });
+    let emitted = rx.try_recv().expect("emit_event should deliver HubEvent");
+    assert!(matches!(
+        emitted,
+        HubEvent::GoalEvent {
+            ref project_slug,
+            ref goal_id,
+            ref event_kind,
+            ref payload,
+        } if project_slug == "bridge"
+            && goal_id == &goal.id
+            && event_kind == "pr_merged"
+            && payload["pr_number"] == 99
+    ));
 }
 
 #[tokio::test]
@@ -2243,6 +2292,7 @@ async fn goal_experiments_and_daily_budget_auto_resume_and_activity_flat_streak(
             blocked_by: Vec::new(),
             acceptance_criteria: Vec::new(),
             external_readonly: false,
+            needs_human: false,
             milestone_id: Some(ms.id.clone()),
             from_github_sync: false,
             allow_checks_event: false,
@@ -2405,6 +2455,8 @@ async fn non_hub_callers_cannot_spoof_reserved_goal_external_ref_prefixes() {
         GOAL_MEETING_NOTE_EXTERNAL_REF_PREFIX,
         GOAL_AUTO_RESUME_EXTERNAL_REF_PREFIX,
         GOAL_STEP_FEEDBACK_EXTERNAL_REF_PREFIX,
+        GOAL_STEP_CHECK_EXTERNAL_REF_PREFIX,
+        GOAL_UNBLOCK_HUDDLE_EXTERNAL_REF_PREFIX,
     ];
 
     for (idx, prefix) in reserved_prefixes.iter().enumerate() {
@@ -2453,4 +2505,665 @@ async fn non_hub_callers_cannot_spoof_reserved_goal_external_ref_prefixes() {
             .expect("hub system author may post reserved goal external_ref");
         assert_eq!(posted.external_ref.as_deref(), Some(ext_ref.as_str()));
     }
+}
+
+#[tokio::test]
+async fn goal_steering_focus_and_live_turn_usage_roundtrip() {
+    let store = setup_store().await;
+    let goal = store
+        .create_goal(CreateGoal {
+            project_slug: "bridge".to_string(),
+            title: "Speed up query planner".to_string(),
+            statement: "Reduce p95 latency.".to_string(),
+            kind: GoalKind::Numeric,
+            status: Some(GoalStatus::Draft),
+            metric_name: Some("p95".to_string()),
+            metric_unit: Some("ms".to_string()),
+            direction: Some(GoalDirection::Lower),
+            verify_suite: Some("bench".to_string()),
+            baseline_value: Some(120.0),
+            target_value: Some(30.0),
+            checklist: Vec::new(),
+            daily_turn_budget: Some(12),
+            checkin_cadence: Some(GoalCheckinCadence::Manual),
+            stop_after_flat_checkins: Some(3),
+            thread_id: None,
+            created_by: "operator".to_string(),
+        })
+        .await
+        .expect("create goal");
+    assert_eq!(goal.steering_focus, None);
+    assert_eq!(goal.turns_used_today, 0);
+    assert!(goal.turns_by_agent.is_empty());
+
+    // Non-admin cannot set or clear steering_focus even on Draft goals.
+    let err = store
+        .update_goal(
+            &goal.id,
+            UpdateGoal {
+                steering_focus: Some("agent spoof".to_string()),
+                ..Default::default()
+            },
+            "agent-a",
+            false,
+        )
+        .await
+        .expect_err("non-admin must be rejected");
+    assert!(matches!(err, BridgeError::Forbidden));
+
+    // Exceeding MAX_GOAL_STEERING_FOCUS_CHARS is rejected with InvalidInput.
+    let too_long = "x".repeat(MAX_GOAL_STEERING_FOCUS_CHARS + 1);
+    let err = store
+        .update_goal(
+            &goal.id,
+            UpdateGoal {
+                steering_focus: Some(too_long),
+                ..Default::default()
+            },
+            "operator",
+            true,
+        )
+        .await
+        .expect_err("oversized steering_focus must fail");
+    assert!(matches!(err, BridgeError::InvalidInput(_)));
+
+    // Admin can set steering_focus across statuses and clear it.
+    let with_focus = store
+        .update_goal(
+            &goal.id,
+            UpdateGoal {
+                status: Some(GoalStatus::Active),
+                steering_focus: Some("  Focus on index scans first  ".to_string()),
+                ..Default::default()
+            },
+            "operator",
+            true,
+        )
+        .await
+        .expect("admin sets steering_focus");
+    assert_eq!(
+        with_focus.steering_focus.as_deref(),
+        Some("Focus on index scans first")
+    );
+
+    // Link a work item and record live dispatch runs on both the goal's thread and linked item.
+    let linked_item = store
+        .create_item(CreateItem {
+            project_slug: "bridge".to_string(),
+            external_id: None,
+            title: "Optimize scan".to_string(),
+            kind: ItemKind::Task,
+            status: Some(ItemStatus::Ready),
+            priority: Priority::P1,
+            description: String::new(),
+            author_id: "operator".to_string(),
+            author_model: None,
+            pr_number: None,
+            pr_url: None,
+            branch: None,
+            head_sha: None,
+            checks_status: None,
+            is_draft: false,
+            is_fork: false,
+            parent_id: None,
+            blocked_by: Vec::new(),
+            acceptance_criteria: Vec::new(),
+            external_readonly: false,
+            needs_human: false,
+            milestone_id: None,
+            from_github_sync: false,
+            allow_checks_event: false,
+        })
+        .await
+        .expect("create linked item");
+    store
+        .add_goal_link(AddGoalLink {
+            goal_id: goal.id.clone(),
+            target_kind: GoalLinkKind::Item,
+            target_id: linked_item.id.clone(),
+            checklist_item_id: None,
+            created_by: "operator".to_string(),
+        })
+        .await
+        .expect("link item");
+
+    let thread_scope = thread_channel(with_focus.thread_id.as_deref().expect("goal thread"));
+    let item_scope = format!("item:{}", linked_item.id);
+    let mut seq = 100i64;
+    let mut record_run = |agent: &str, scope: &str, state: DispatchRunState| {
+        seq += 1;
+        let trigger_seq = seq;
+        let agent = agent.to_string();
+        let scope = scope.to_string();
+        let store = &store;
+        async move {
+            let claimed = store
+                .claim_dispatch(ClaimDispatch {
+                    agent_id: agent.clone(),
+                    project_slug: "bridge".to_string(),
+                    scope_key: scope.clone(),
+                    reply_channel: scope,
+                    runtime: "mock".to_string(),
+                    cwd: "/tmp".to_string(),
+                    worktree_branch: None,
+                    permission_profile: PermissionProfile::ReadReviewReply,
+                    preassigned_session_id: None,
+                    trigger_seq,
+                    trigger_source: MessageSource::Web,
+                    trigger_author_id: "operator".to_string(),
+                    trigger_author_role: Some(AgentRole::Admin),
+                    coalesced_seqs: Vec::new(),
+                    worker_id: "worker-1".to_string(),
+                    force_rotate: false,
+                    streams_events: false,
+                })
+                .await
+                .expect("claim dispatch");
+            assert!(claimed.claimed, "claim failed: {:?}", claimed.reason);
+            let run = claimed.run.expect("run");
+            store
+                .complete_dispatch_run(CompleteDispatchRun {
+                    run_id: run.id,
+                    run_state: state,
+                    session_state: SessionState::Idle,
+                    session_id: None,
+                    clear_session_id: false,
+                    last_dispatched_seq: Some(trigger_seq),
+                    human_triggered: true,
+                    summary: None,
+                    error: None,
+                    expected_agent_id: Some(agent),
+                    expected_worker_id: Some("worker-1".to_string()),
+                    worktree_branch: None,
+                    usage: None,
+                })
+                .await
+                .expect("complete run");
+        }
+    };
+
+    // 2 turns by agent-a on goal thread/item, 1 by agent-b on linked item, 1 retired (excluded),
+    // and 1 on an unrelated channel scope (excluded).
+    record_run("agent-a", &thread_scope, DispatchRunState::Succeeded).await;
+    record_run("agent-a", &item_scope, DispatchRunState::Failed).await;
+    record_run("agent-b", &item_scope, DispatchRunState::Succeeded).await;
+    record_run("agent-b", &thread_scope, DispatchRunState::Retired).await;
+    record_run("agent-c", "channel:general", DispatchRunState::Succeeded).await;
+
+    let expected_by_agent =
+        BTreeMap::from([("agent-a".to_string(), 2u32), ("agent-b".to_string(), 1u32)]);
+
+    let fetched = store
+        .get_goal(&goal.id)
+        .await
+        .expect("get_goal")
+        .expect("present");
+    assert_eq!(fetched.turns_used_today, 3);
+    assert_eq!(fetched.turns_by_agent, expected_by_agent);
+
+    let listed = store
+        .list_goals(GoalFilter {
+            project_slug: "bridge".to_string(),
+            status: None,
+        })
+        .await
+        .expect("list_goals");
+    assert_eq!(listed.len(), 1);
+    assert_eq!(listed[0].turns_used_today, 3);
+    assert_eq!(listed[0].turns_by_agent, expected_by_agent);
+
+    let autonomy_updated = store
+        .set_goal_autonomy(
+            &goal.id,
+            UpdateGoalAutonomy {
+                auto_drive: Some(true),
+                ..Default::default()
+            },
+        )
+        .await
+        .expect("set_goal_autonomy");
+    assert_eq!(autonomy_updated.turns_used_today, 3);
+    assert_eq!(autonomy_updated.turns_by_agent, expected_by_agent);
+
+    let cleared = store
+        .update_goal(
+            &goal.id,
+            UpdateGoal {
+                clear_steering_focus: true,
+                ..Default::default()
+            },
+            "operator",
+            true,
+        )
+        .await
+        .expect("clear steering_focus");
+    assert_eq!(cleared.steering_focus, None);
+    assert_eq!(cleared.turns_used_today, 3);
+    assert_eq!(cleared.turns_by_agent, expected_by_agent);
+}
+
+#[tokio::test]
+async fn work_item_needs_human_and_promote_backlog_item_to_ready() {
+    let store = setup_store().await;
+    let mut rx = store.subscribe();
+
+    let mk =
+        |title: &str, status: ItemStatus, needs_human: bool, pr_number: Option<u64>, ro: bool| {
+            CreateItem {
+                project_slug: "bridge".to_string(),
+                external_id: None,
+                title: title.to_string(),
+                kind: ItemKind::Task,
+                status: Some(status),
+                priority: Priority::P1,
+                description: String::new(),
+                author_id: "operator".to_string(),
+                author_model: None,
+                pr_number,
+                pr_url: None,
+                branch: None,
+                head_sha: None,
+                checks_status: None,
+                is_draft: false,
+                is_fork: false,
+                parent_id: None,
+                blocked_by: Vec::new(),
+                acceptance_criteria: Vec::new(),
+                external_readonly: ro,
+                needs_human,
+                milestone_id: None,
+                from_github_sync: false,
+                allow_checks_event: false,
+            }
+        };
+
+    // Eligible backlog item promotes atomically and emits HubEvent::ItemUpdated.
+    let eligible = store
+        .create_item(mk(
+            "Auto-promotable",
+            ItemStatus::Backlog,
+            false,
+            None,
+            false,
+        ))
+        .await
+        .expect("eligible item");
+    assert!(!eligible.needs_human);
+    while rx.try_recv().is_ok() {}
+
+    let promoted = store
+        .promote_backlog_item_to_ready(&eligible.id)
+        .await
+        .expect("promote eligible")
+        .expect("should promote");
+    assert_eq!(promoted.status, ItemStatus::Ready);
+    assert!(!promoted.needs_human);
+
+    let mut saw_updated = false;
+    while let Ok(ev) = rx.try_recv() {
+        if let HubEvent::ItemUpdated(item) = ev
+            && item.id == eligible.id
+            && item.status == ItemStatus::Ready
+        {
+            saw_updated = true;
+        }
+    }
+    assert!(saw_updated, "expected HubEvent::ItemUpdated on promotion");
+
+    // Second promote on already-ready item is a no-op returning None.
+    assert!(
+        store
+            .promote_backlog_item_to_ready(&eligible.id)
+            .await
+            .expect("second promote")
+            .is_none()
+    );
+
+    // needs_human = true blocks promotion until cleared via update_item.
+    let human_gated = store
+        .create_item(mk(
+            "Needs operator key",
+            ItemStatus::Backlog,
+            true,
+            None,
+            false,
+        ))
+        .await
+        .expect("human gated item");
+    assert!(human_gated.needs_human);
+    assert!(
+        store
+            .promote_backlog_item_to_ready(&human_gated.id)
+            .await
+            .expect("promote gated")
+            .is_none()
+    );
+    let cleared = store
+        .update_item(
+            &human_gated.id,
+            UpdateItem {
+                needs_human: Some(false),
+                ..Default::default()
+            },
+        )
+        .await
+        .expect("clear needs_human");
+    assert!(!cleared.needs_human);
+    let promoted_after_clear = store
+        .promote_backlog_item_to_ready(&human_gated.id)
+        .await
+        .expect("promote after clear")
+        .expect("now eligible");
+    assert_eq!(promoted_after_clear.status, ItemStatus::Ready);
+
+    // Archived, PR-backed, and external_readonly backlog items must not promote.
+    let archived = store
+        .create_item(mk(
+            "Archived backlog",
+            ItemStatus::Backlog,
+            false,
+            None,
+            false,
+        ))
+        .await
+        .expect("archived");
+    store
+        .update_item(
+            &archived.id,
+            UpdateItem {
+                archived: Some(true),
+                ..Default::default()
+            },
+        )
+        .await
+        .expect("archive item");
+    let pr_backed = store
+        .create_item(mk(
+            "PR backlog",
+            ItemStatus::Backlog,
+            false,
+            Some(77),
+            false,
+        ))
+        .await
+        .expect("pr backed");
+    let readonly = store
+        .create_item(mk(
+            "Readonly backlog",
+            ItemStatus::Backlog,
+            false,
+            None,
+            true,
+        ))
+        .await
+        .expect("readonly");
+
+    for blocked_id in [&archived.id, &pr_backed.id, &readonly.id] {
+        assert!(
+            store
+                .promote_backlog_item_to_ready(blocked_id)
+                .await
+                .expect("promote ineligible")
+                .is_none(),
+            "ineligible item {blocked_id} must not be promoted"
+        );
+    }
+}
+
+#[tokio::test]
+async fn last_goal_meeting_completed_at_tracks_max_across_completed_meetings() {
+    let store = setup_store().await;
+    let goal = store
+        .create_goal(CreateGoal {
+            project_slug: "bridge".to_string(),
+            title: "Meeting cooldown goal".to_string(),
+            statement: String::new(),
+            kind: GoalKind::Checklist,
+            status: Some(GoalStatus::Active),
+            metric_name: None,
+            metric_unit: None,
+            direction: None,
+            verify_suite: None,
+            baseline_value: None,
+            target_value: None,
+            checklist: vec![GoalChecklistItem {
+                id: "s1".to_string(),
+                text: "Ship wave".to_string(),
+                done: false,
+                proof: None,
+            }],
+            daily_turn_budget: Some(10),
+            checkin_cadence: Some(GoalCheckinCadence::Manual),
+            stop_after_flat_checkins: Some(3),
+            thread_id: None,
+            created_by: "operator".to_string(),
+        })
+        .await
+        .expect("create goal");
+
+    // No meetings yet -> None.
+    assert_eq!(
+        store
+            .last_goal_meeting_completed_at(&goal.id)
+            .await
+            .expect("empty"),
+        None
+    );
+
+    // Active and cancelled meetings do not count.
+    let m_cancelled = store
+        .create_goal_meeting(CreateGoalMeeting {
+            goal_id: goal.id.clone(),
+            config_id: None,
+            title: "Cancelled sync".to_string(),
+            trigger_kind: GoalMeetingTriggerKind::Manual,
+            trigger_ref: "manual:cancel".to_string(),
+            post_mode: GoalMeetingPostMode::GoalThreadInline,
+            transcript_thread_id: None,
+            participants: Vec::new(),
+            scribe_agent_id: None,
+            agenda_prompt: String::new(),
+            allow_actions: true,
+            discussion_rounds: 1,
+            max_turns: 4,
+            skip_if_active: false,
+        })
+        .await
+        .expect("create cancelled")
+        .expect("meeting");
+    assert_eq!(
+        store
+            .last_goal_meeting_completed_at(&goal.id)
+            .await
+            .expect("discussing"),
+        None
+    );
+    store
+        .cancel_goal_meeting(&m_cancelled.id, Some("aborted"))
+        .await
+        .expect("cancel");
+    assert_eq!(
+        store
+            .last_goal_meeting_completed_at(&goal.id)
+            .await
+            .expect("cancelled"),
+        None
+    );
+
+    // First completed meeting sets timestamp; second completed meeting advances MAX(completed_at).
+    let m1 = store
+        .create_goal_meeting(CreateGoalMeeting {
+            goal_id: goal.id.clone(),
+            config_id: None,
+            title: "Sync 1".to_string(),
+            trigger_kind: GoalMeetingTriggerKind::Manual,
+            trigger_ref: "manual:1".to_string(),
+            post_mode: GoalMeetingPostMode::GoalThreadInline,
+            transcript_thread_id: None,
+            participants: Vec::new(),
+            scribe_agent_id: None,
+            agenda_prompt: String::new(),
+            allow_actions: true,
+            discussion_rounds: 1,
+            max_turns: 4,
+            skip_if_active: false,
+        })
+        .await
+        .expect("create m1")
+        .expect("m1");
+    let fin1 = store
+        .finalize_goal_meeting(
+            &m1.id,
+            GoalMeetingRecap {
+                summary: "Wave 1 planned".to_string(),
+                ..Default::default()
+            },
+            None,
+        )
+        .await
+        .expect("finalize m1");
+    let ts1 = fin1.completed_at.clone().expect("m1 completed_at");
+    assert_eq!(
+        store
+            .last_goal_meeting_completed_at(&goal.id)
+            .await
+            .expect("after m1")
+            .as_deref(),
+        Some(ts1.as_str())
+    );
+
+    tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+    let m2 = store
+        .create_goal_meeting(CreateGoalMeeting {
+            goal_id: goal.id.clone(),
+            config_id: None,
+            title: "Sync 2".to_string(),
+            trigger_kind: GoalMeetingTriggerKind::OnMerge,
+            trigger_ref: "merge:2".to_string(),
+            post_mode: GoalMeetingPostMode::GoalThreadInline,
+            transcript_thread_id: None,
+            participants: Vec::new(),
+            scribe_agent_id: None,
+            agenda_prompt: String::new(),
+            allow_actions: true,
+            discussion_rounds: 1,
+            max_turns: 4,
+            skip_if_active: false,
+        })
+        .await
+        .expect("create m2")
+        .expect("m2");
+    let fin2 = store
+        .finalize_goal_meeting(
+            &m2.id,
+            GoalMeetingRecap {
+                summary: "Wave 2 planned".to_string(),
+                ..Default::default()
+            },
+            None,
+        )
+        .await
+        .expect("finalize m2");
+    let ts2 = fin2.completed_at.clone().expect("m2 completed_at");
+    assert!(ts2 >= ts1);
+    assert_eq!(
+        store
+            .last_goal_meeting_completed_at(&goal.id)
+            .await
+            .expect("after m2")
+            .as_deref(),
+        Some(ts2.as_str())
+    );
+}
+
+#[tokio::test]
+async fn finalize_goal_meeting_emits_meeting_completed_once_on_active_transition() {
+    let store = setup_store().await;
+
+    let goal = store
+        .create_goal(CreateGoal {
+            project_slug: "bridge".into(),
+            title: "Meeting completion event dedup".into(),
+            statement: "Emit meeting_completed strictly once".into(),
+            kind: GoalKind::Checklist,
+            status: Some(GoalStatus::Active),
+            metric_name: None,
+            metric_unit: None,
+            direction: None,
+            verify_suite: None,
+            baseline_value: None,
+            target_value: None,
+            checklist: vec![GoalChecklistItem {
+                id: "s1".into(),
+                text: "Ship".into(),
+                done: false,
+                proof: None,
+            }],
+            daily_turn_budget: Some(20),
+            checkin_cadence: Some(GoalCheckinCadence::Manual),
+            stop_after_flat_checkins: Some(3),
+            thread_id: None,
+            created_by: "operator".into(),
+        })
+        .await
+        .expect("create goal");
+
+    let meeting = store
+        .create_goal_meeting(CreateGoalMeeting {
+            goal_id: goal.id.clone(),
+            config_id: None,
+            title: "Sync".into(),
+            trigger_kind: GoalMeetingTriggerKind::Manual,
+            trigger_ref: "manual:event-dedup".into(),
+            post_mode: GoalMeetingPostMode::GoalThreadInline,
+            transcript_thread_id: None,
+            participants: Vec::new(),
+            scribe_agent_id: None,
+            agenda_prompt: String::new(),
+            allow_actions: true,
+            discussion_rounds: 1,
+            max_turns: 4,
+            skip_if_active: false,
+        })
+        .await
+        .expect("create meeting")
+        .expect("meeting");
+
+    let mut rx = store.subscribe();
+    let recap = GoalMeetingRecap {
+        summary: "Decided on implementation".into(),
+        decisions: vec!["Ship v2".into()],
+        ..Default::default()
+    };
+
+    // First finalize transitions active -> completed and emits exactly one meeting_completed event.
+    store
+        .finalize_goal_meeting(&meeting.id, recap.clone(), None)
+        .await
+        .expect("first finalize");
+    // Second idempotent finalize (e.g. recap_message_seq backfill) must NOT re-emit meeting_completed.
+    store
+        .finalize_goal_meeting(&meeting.id, recap, Some(99))
+        .await
+        .expect("second finalize");
+
+    let mut completed_events = Vec::new();
+    while let Ok(ev) = rx.try_recv() {
+        if let HubEvent::GoalEvent {
+            project_slug,
+            goal_id,
+            event_kind,
+            payload,
+        } = ev
+            && event_kind == "meeting_completed"
+        {
+            assert_eq!(project_slug, "bridge");
+            assert_eq!(goal_id, goal.id);
+            completed_events.push(payload);
+        }
+    }
+    assert_eq!(completed_events.len(), 1);
+    assert_eq!(completed_events[0]["meeting_id"], meeting.id);
+    assert_eq!(completed_events[0]["summary"], "Decided on implementation");
+    assert_eq!(completed_events[0]["decisions_count"], 1);
 }

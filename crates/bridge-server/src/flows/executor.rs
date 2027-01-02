@@ -303,6 +303,7 @@ impl ActionExecutorRegistry {
     pub fn with_builtins() -> Self {
         Self {
             executors: vec![
+                Arc::new(CrystallizedDeterministicExecutor),
                 Arc::new(BuiltinBridgeExecutor),
                 Arc::new(GitAndGithubExecutor),
                 Arc::new(DevSandboxExecutor),
@@ -546,6 +547,7 @@ async fn exec_bridge_item_upsert(ctx: &ActionContext<'_>) -> Result<ActionOutcom
             blocked_by: ctx.string_list_input("blocked_by"),
             acceptance_criteria: Vec::new(),
             external_readonly: false,
+            needs_human: false,
             milestone_id: ctx.str_input("milestone_id"),
         })
         .await
@@ -1887,6 +1889,67 @@ impl ActionExecutor for McpToolExecutor {
         Ok(ActionOutcome {
             output,
             trace,
+            tokens_used: 0,
+            cost_usd: 0.0,
+        })
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 4b. Crystallized Deterministic Block Executor (`builtin://flows/crystallized/*`)
+// ---------------------------------------------------------------------------
+
+struct CrystallizedDeterministicExecutor;
+
+#[async_trait]
+impl ActionExecutor for CrystallizedDeterministicExecutor {
+    fn handles(&self, block: &FlowBlockDefinition) -> bool {
+        block
+            .handler
+            .as_deref()
+            .is_some_and(|h| h.starts_with("builtin://flows/crystallized/"))
+    }
+
+    async fn execute(&self, ctx: &ActionContext<'_>) -> Result<ActionOutcome, FlowErrorInfo> {
+        let mut eval_env = ctx.env.clone();
+        eval_env.inputs.clone_from(ctx.resolved_inputs);
+        let handler = ctx
+            .block
+            .handler
+            .as_deref()
+            .unwrap_or("builtin://flows/crystallized/template");
+
+        let output = if let Some(ref template) = ctx.block.dry_run.mock_output {
+            resolve_template_value(template, &eval_env).unwrap_or_else(|_| template.clone())
+        } else {
+            synthesize_typed_output(ctx.block, &eval_env, "")
+        };
+
+        if let Err(violations) = validate_block_output(ctx.block, &output) {
+            return Err(FlowErrorInfo {
+                code: "schema_violation".to_string(),
+                message: format!(
+                    "crystallized block '{}' output violated declared schema: {}",
+                    ctx.block.id,
+                    violations.join("; ")
+                ),
+                step_id: Some(ctx.step_id.to_string()),
+                retryable: false,
+                details: Some(json!({ "violations": violations })),
+            });
+        }
+
+        let entry = ctx
+            .emit_live_trace(StepTraceEntry::info(
+                "exec",
+                format!("Executed crystallized deterministic handler `{handler}`"),
+                None,
+            ))
+            .await;
+
+        Ok(ActionOutcome {
+            output,
+            trace: vec![entry],
             tokens_used: 0,
             cost_usd: 0.0,
         })

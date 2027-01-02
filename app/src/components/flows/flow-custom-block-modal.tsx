@@ -8,6 +8,8 @@ import { Icon } from '@/components/icon';
 import { generateBlockYamlMarkdown } from '@/lib/flows-helpers';
 import { MIN_TOUCH_TARGET, radius, spacing, typography, useAppTheme } from '@/theme';
 import type {
+  CrystallizeReadiness,
+  CrystallizeResult,
   FlowBlockDefinition,
   FlowBlockKind,
   TestFlowBlockResponse,
@@ -803,6 +805,418 @@ export function FlowCustomBlockModal({
                 </Text>
               </Pressable>
             ) : null}
+          </View>
+        </Pressable>
+      </Pressable>
+    </Modal>
+  );
+}
+
+export interface FlowCrystallizeModalProps {
+  visible: boolean;
+  block: FlowBlockDefinition | null;
+  readiness: CrystallizeReadiness | null;
+  loading?: boolean;
+  onClose: () => void;
+  onVerify: (handler?: string) => Promise<CrystallizeResult>;
+  onPromote: (handler?: string) => Promise<CrystallizeResult>;
+  onRollback: () => Promise<FlowBlockDefinition>;
+}
+
+/**
+ * Interactive One-Tap Crystallize modal: inspects historical execution samples for a block,
+ * verifies a fast native handler against past runs, and lets the user promote or rollback in 1 tap.
+ */
+export function FlowCrystallizeModal({
+  visible,
+  block,
+  readiness,
+  loading = false,
+  onClose,
+  onVerify,
+  onPromote,
+  onRollback,
+}: FlowCrystallizeModalProps) {
+  const { colors } = useAppTheme();
+  const [handlerUri, setHandlerUri] = useState('');
+  const [busyMode, setBusyMode] = useState<'verify' | 'promote' | 'rollback' | null>(null);
+  const [result, setResult] = useState<CrystallizeResult | null>(null);
+  const [errorMsg, setErrorMsg] = useState<string | null>(null);
+
+  useEffect(() => {
+    if (!visible) return;
+    setHandlerUri(block?.handler || `builtin://flows/crystallized/${block?.id || 'block'}`);
+    setResult(null);
+    setErrorMsg(null);
+    setBusyMode(null);
+  }, [visible, block?.id, block?.handler]);
+
+  const handleAction = async (mode: 'verify' | 'promote' | 'rollback') => {
+    if (busyMode) return;
+    setBusyMode(mode);
+    setErrorMsg(null);
+    try {
+      const cleaned = handlerUri.trim() || undefined;
+      if (mode === 'verify') {
+        const res = await onVerify(cleaned);
+        setResult(res);
+      } else if (mode === 'promote') {
+        const res = await onPromote(cleaned);
+        setResult(res);
+      } else {
+        await onRollback();
+        setResult(null);
+      }
+    } catch (err) {
+      setErrorMsg(err instanceof Error ? err.message : 'Crystallize operation failed');
+    } finally {
+      setBusyMode(null);
+    }
+  };
+
+  const isCrystallized = Boolean(readiness?.already_crystallized || block?.crystallized_from);
+
+  return (
+    <Modal visible={visible} transparent animationType="fade" onRequestClose={onClose}>
+      <Pressable
+        onPress={onClose}
+        style={{
+          flex: 1,
+          backgroundColor: colors.overlay,
+          justifyContent: 'flex-end',
+          padding: spacing.md,
+        }}
+      >
+        <Pressable
+          onPress={(e) => e.stopPropagation()}
+          testID="flow-crystallize-modal"
+          style={{
+            backgroundColor: colors.surface,
+            borderRadius: radius.lg,
+            borderCurve: 'continuous',
+            borderWidth: 1,
+            borderColor: colors.border,
+            maxHeight: '88%',
+            width: '100%',
+            maxWidth: 640,
+            alignSelf: 'center',
+            overflow: 'hidden',
+          }}
+        >
+          {/* Header */}
+          <View
+            style={{
+              flexDirection: 'row',
+              alignItems: 'center',
+              justifyContent: 'space-between',
+              paddingHorizontal: spacing.lg,
+              paddingVertical: spacing.sm,
+              borderBottomWidth: 1,
+              borderBottomColor: colors.border,
+            }}
+          >
+            <View style={{ flexDirection: 'row', alignItems: 'center', gap: 8, flex: 1, minWidth: 0 }}>
+              <Icon name="sparkles" size={16} color={colors.accent} />
+              <Text
+                numberOfLines={1}
+                style={[typography.headline, { color: colors.text, flexShrink: 1 }]}
+              >
+                {block ? `Crystallize · ${block.name}` : 'Crystallize Block'}
+              </Text>
+            </View>
+            <Pressable
+              accessibilityRole="button"
+              accessibilityLabel="Close crystallize modal"
+              onPress={onClose}
+              style={{
+                width: MIN_TOUCH_TARGET,
+                height: MIN_TOUCH_TARGET,
+                alignItems: 'center',
+                justifyContent: 'center',
+              }}
+            >
+              <Icon name="close" size={18} color={colors.textSecondary} />
+            </Pressable>
+          </View>
+
+          <ScrollView contentContainerStyle={{ padding: spacing.lg, gap: spacing.md }}>
+            {loading ? (
+              <View style={{ paddingVertical: spacing.xl, alignItems: 'center', gap: spacing.sm }}>
+                <BridgeLoader size="md" color={colors.accent} accessibilityLabel="Checking sample readiness" />
+                <Text style={[typography.caption, { color: colors.textMuted }]}>
+                  Inspecting historical execution samples…
+                </Text>
+              </View>
+            ) : (
+              <>
+                {/* Readiness KPI Summary */}
+                <View
+                  style={{
+                    backgroundColor: colors.surfaceMuted,
+                    borderRadius: radius.md,
+                    borderWidth: 1,
+                    borderColor: isCrystallized ? colors.successBorder : colors.border,
+                    padding: spacing.md,
+                    gap: spacing.xs + 2,
+                  }}
+                >
+                  <View style={{ flexDirection: 'row', alignItems: 'center', flexWrap: 'wrap', gap: 6 }}>
+                    <Badge
+                      label={
+                        isCrystallized
+                          ? 'Crystallized'
+                          : readiness?.eligible
+                            ? 'Ready to Crystallize'
+                            : 'Collecting Samples'
+                      }
+                      tone={isCrystallized || readiness?.eligible ? 'success' : 'warning'}
+                    />
+                    <Badge
+                      label={`${readiness?.sample_count ?? 0}/${readiness?.min_samples ?? 3} samples`}
+                      tone="muted"
+                    />
+                    {readiness && readiness.avg_duration_ms > 0 ? (
+                      <Badge
+                        label={`Avg ${Math.round(readiness.avg_duration_ms)}ms · $${readiness.avg_cost_usd.toFixed(3)}/run`}
+                        tone="accent"
+                      />
+                    ) : null}
+                  </View>
+                  <Text style={[typography.caption, { color: colors.textSecondary, lineHeight: 17 }]}>
+                    {isCrystallized
+                      ? 'This block currently runs via a verified fast native handler. You can re-verify or roll back to the original YAML+MD prompt anytime.'
+                      : 'Lock this block into a fast, zero-token native handler verified against real historical inputs & outputs.'}
+                  </Text>
+                </View>
+
+                {/* Candidate Handler Binding */}
+                <View style={{ gap: 6 }}>
+                  <Text style={[typography.caption, { color: colors.textSecondary, fontWeight: '700' }]}>
+                    Fast Handler Binding
+                  </Text>
+                  <BridgeTextInput
+                    testID="crystallize-handler-input"
+                    value={handlerUri}
+                    onChangeText={setHandlerUri}
+                    placeholder="builtin://flows/crystallized/..."
+                    placeholderTextColor={colors.textMuted}
+                    autoCapitalize="none"
+                    autoCorrect={false}
+                    style={[
+                      typography.mono,
+                      {
+                        minHeight: 38,
+                        paddingHorizontal: spacing.sm + 2,
+                        borderRadius: radius.sm,
+                        borderWidth: 1,
+                        borderColor: colors.border,
+                        backgroundColor: colors.canvas,
+                        color: colors.text,
+                        fontSize: 12.5,
+                      },
+                    ]}
+                  />
+                </View>
+
+                {/* Verification Matrix */}
+                {result ? (
+                  <View
+                    style={{
+                      backgroundColor: result.match_rate >= 1 ? colors.successSoft : colors.warningSoft,
+                      borderRadius: radius.md,
+                      borderWidth: 1,
+                      borderColor: result.match_rate >= 1 ? colors.successBorder : colors.warningBorder,
+                      padding: spacing.md,
+                      gap: spacing.xs + 2,
+                    }}
+                  >
+                    <View style={{ flexDirection: 'row', alignItems: 'center', flexWrap: 'wrap', gap: 6 }}>
+                      <Icon
+                        name={result.match_rate >= 1 ? 'check-circle' : 'alert'}
+                        size={15}
+                        color={result.match_rate >= 1 ? colors.success : colors.warning}
+                      />
+                      <Text style={[typography.subhead, { color: colors.text, fontWeight: '700' }]}>
+                        {`Sample Verification: ${Math.round(result.match_rate * 100)}% match (${result.verified_cases.filter((c) => c.matched).length}/${result.verified_cases.length})`}
+                      </Text>
+                      {result.promoted ? <Badge label="Promoted" tone="success" /> : null}
+                    </View>
+                    {result.verified_cases.map((vc, idx) => (
+                      <View
+                        key={`${vc.run_id}_${idx}`}
+                        style={{
+                          flexDirection: 'row',
+                          alignItems: 'center',
+                          justifyContent: 'space-between',
+                          flexWrap: 'wrap',
+                          gap: 6,
+                          paddingTop: 4,
+                          borderTopWidth: idx > 0 ? 1 : 0,
+                          borderTopColor: colors.borderSubtle,
+                        }}
+                      >
+                        <View style={{ flexDirection: 'row', alignItems: 'center', gap: 6, flex: 1, minWidth: 140 }}>
+                          <Icon
+                            name={vc.matched ? 'check-circle' : 'x-circle'}
+                            size={13}
+                            color={vc.matched ? colors.success : colors.danger}
+                          />
+                          <Text style={[typography.mono, { fontSize: 11.5, color: colors.text }]}>
+                            {vc.run_id}
+                          </Text>
+                        </View>
+                        <Text
+                          numberOfLines={1}
+                          style={[typography.caption, { color: colors.textSecondary, flexShrink: 1 }]}
+                        >
+                          {vc.matched ? 'Output matched' : vc.diff_summary || 'Output differed'}
+                        </Text>
+                      </View>
+                    ))}
+                  </View>
+                ) : null}
+
+                {/* Recent Samples Preview */}
+                {readiness && readiness.samples.length > 0 ? (
+                  <View style={{ gap: 6 }}>
+                    <Text style={[typography.sectionTitle, { color: colors.textMuted }]}>
+                      {`Historical Samples (${readiness.samples.length})`}
+                    </Text>
+                    {readiness.samples.slice(0, 5).map((sample, idx) => (
+                      <View
+                        key={`${sample.run_id}_${sample.step_id}_${idx}`}
+                        style={{
+                          backgroundColor: colors.canvas,
+                          borderRadius: radius.sm,
+                          borderWidth: 1,
+                          borderColor: colors.border,
+                          padding: spacing.sm,
+                          gap: 4,
+                        }}
+                      >
+                        <View style={{ flexDirection: 'row', alignItems: 'center', justifyContent: 'space-between', flexWrap: 'wrap', gap: 4 }}>
+                          <Text style={[typography.mono, { fontSize: 11, color: colors.accent }]}>
+                            {`${sample.run_id} · ${sample.step_id}`}
+                          </Text>
+                          <Text style={[typography.caption, typography.tabular, { color: colors.textMuted }]}>
+                            {`${sample.duration_ms}ms · $${sample.cost_usd.toFixed(3)}`}
+                          </Text>
+                        </View>
+                        <Text
+                          numberOfLines={2}
+                          style={[typography.mono, { fontSize: 11, color: colors.textSecondary }]}
+                        >
+                          {`out: ${JSON.stringify(sample.output ?? {})}`}
+                        </Text>
+                      </View>
+                    ))}
+                  </View>
+                ) : null}
+
+                {errorMsg ? (
+                  <View
+                    style={{
+                      padding: spacing.sm,
+                      borderRadius: radius.sm,
+                      backgroundColor: colors.dangerSoft,
+                      borderWidth: 1,
+                      borderColor: colors.dangerBorder,
+                    }}
+                  >
+                    <Text style={[typography.caption, { color: colors.danger }]}>{errorMsg}</Text>
+                  </View>
+                ) : null}
+              </>
+            )}
+          </ScrollView>
+
+          {/* Footer */}
+          <View
+            style={{
+              flexDirection: 'row',
+              alignItems: 'center',
+              justifyContent: 'flex-end',
+              flexWrap: 'wrap',
+              gap: spacing.xs + 2,
+              paddingHorizontal: spacing.lg,
+              paddingVertical: spacing.sm + 2,
+              borderTopWidth: 1,
+              borderTopColor: colors.border,
+              backgroundColor: colors.surfaceMuted,
+            }}
+          >
+            {isCrystallized ? (
+              <Pressable
+                accessibilityRole="button"
+                testID="crystallize-rollback-btn"
+                disabled={busyMode !== null}
+                onPress={() => void handleAction('rollback')}
+                style={({ pressed }) => ({
+                  flexDirection: 'row',
+                  alignItems: 'center',
+                  gap: 5,
+                  minHeight: 36,
+                  paddingHorizontal: spacing.md,
+                  borderRadius: radius.sm,
+                  borderWidth: 1,
+                  borderColor: colors.dangerBorder,
+                  backgroundColor: colors.dangerSoft,
+                  marginRight: 'auto',
+                  opacity: busyMode !== null ? 0.5 : pressed ? 0.8 : 1,
+                })}
+              >
+                <Icon name="refresh" size={13} color={colors.danger} />
+                <Text style={[typography.caption, { color: colors.danger, fontWeight: '700' }]}>
+                  {busyMode === 'rollback' ? 'Rolling back…' : 'Rollback'}
+                </Text>
+              </Pressable>
+            ) : null}
+
+            <Pressable
+              accessibilityRole="button"
+              testID="crystallize-verify-btn"
+              disabled={busyMode !== null || loading}
+              onPress={() => void handleAction('verify')}
+              style={({ pressed }) => ({
+                flexDirection: 'row',
+                alignItems: 'center',
+                gap: 5,
+                minHeight: 36,
+                paddingHorizontal: spacing.md,
+                borderRadius: radius.sm,
+                borderWidth: 1,
+                borderColor: colors.accentBorder,
+                backgroundColor: colors.accentSoft,
+                opacity: busyMode !== null || loading ? 0.5 : pressed ? 0.8 : 1,
+              })}
+            >
+              <Icon name="shield" size={13} color={colors.accent} />
+              <Text style={[typography.caption, { color: colors.accent, fontWeight: '700' }]}>
+                {busyMode === 'verify' ? 'Verifying…' : 'Verify Samples'}
+              </Text>
+            </Pressable>
+
+            <Pressable
+              accessibilityRole="button"
+              testID="crystallize-promote-btn"
+              disabled={busyMode !== null || loading}
+              onPress={() => void handleAction('promote')}
+              style={({ pressed }) => ({
+                flexDirection: 'row',
+                alignItems: 'center',
+                gap: 5,
+                minHeight: 36,
+                paddingHorizontal: spacing.md,
+                borderRadius: radius.sm,
+                backgroundColor: colors.accent,
+                opacity: busyMode !== null || loading ? 0.5 : pressed ? 0.82 : 1,
+              })}
+            >
+              <Icon name="check-circle" size={13} color={colors.onAccent} />
+              <Text style={[typography.caption, { color: colors.onAccent, fontWeight: '700' }]}>
+                {busyMode === 'promote' ? 'Promoting…' : 'Promote Handler'}
+              </Text>
+            </Pressable>
           </View>
         </Pressable>
       </Pressable>

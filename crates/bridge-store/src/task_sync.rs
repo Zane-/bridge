@@ -451,6 +451,7 @@ impl Sync<'_> {
                 blocked_by: Vec::new(),
                 acceptance_criteria: Vec::new(),
                 external_readonly: true,
+                needs_human: false,
                 milestone_id,
                 from_github_sync: false,
                 allow_checks_event: false,

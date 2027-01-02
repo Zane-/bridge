@@ -26,6 +26,7 @@ import type {
   CreateExternalSkillRegistryInput,
   CreateGithubRepoProjectInput,
   CreateGithubRepoProjectResponse,
+  CreateItemInput,
   CreateMilestoneInput,
   CreateProjectMemoryInput,
   CreateProjectSkillInput,
@@ -160,6 +161,7 @@ import type {
   TriggerVerificationsResponse,
   TypingIndicator,
   UpdateAutopilotRuleInput,
+  UpdateItemInput,
   UpdateMilestoneInput,
   UpdateMyProfileInput,
   UpsertProjectInput,
@@ -497,6 +499,11 @@ export function createBridgeApi(config: ApiClientConfig) {
     }) =>
       request<{ typing: boolean; indicator: TypingIndicator | null }>('POST', '/api/typing', payload),
 
+    attachmentUrl: (id: string) => {
+      const base = config.getServerUrl().trim().replace(/\/+$/, '');
+      return `${base}/api/attachments/${encodeURIComponent(id)}`;
+    },
+
     uploadAttachment: (payload: {
       project_slug?: string;
       filename: string;
@@ -623,18 +630,7 @@ export function createBridgeApi(config: ApiClientConfig) {
     cancelApproval: (id: string) =>
       request<ApprovalRequest>('POST', `/api/approvals/${encodeURIComponent(id)}/cancel`, {}),
 
-    createItem: (payload: {
-      project_slug: string;
-      title: string;
-      kind: ItemKind;
-      priority?: Priority;
-      status?: ItemStatus;
-      description?: string;
-      parent_id?: string;
-      blocked_by?: string[];
-      acceptance_criteria?: { id?: string; text: string; done?: boolean; proof?: string }[];
-      milestone_id?: string;
-    }) => request<WorkItem>('POST', '/api/items', payload),
+    createItem: (payload: CreateItemInput) => request<WorkItem>('POST', '/api/items', payload),
 
     getItem: (id: string) =>
       request<WorkItem>('GET', `/api/items/${encodeURIComponent(id)}`),
@@ -651,24 +647,8 @@ export function createBridgeApi(config: ApiClientConfig) {
     ) =>
       request<{ changed: boolean }>('POST', `/api/items/${encodeURIComponent(id)}/pr-actions`, body),
 
-    updateItem: (
-      id: string,
-      patch: {
-        title?: string;
-        kind?: ItemKind;
-        status?: ItemStatus;
-        priority?: Priority;
-        description?: string;
-        checks_status?: string;
-        parent_id?: string;
-        clear_parent?: boolean;
-        blocked_by?: string[];
-        acceptance_criteria?: AcceptanceCriterion[];
-        milestone_id?: string;
-        clear_milestone?: boolean;
-        archived?: boolean;
-      },
-    ) => request<WorkItem>('PATCH', `/api/items/${encodeURIComponent(id)}`, patch),
+    updateItem: (id: string, patch: UpdateItemInput) =>
+      request<WorkItem>('PATCH', `/api/items/${encodeURIComponent(id)}`, patch),
 
     deleteItem: (id: string) =>
       request<void>('DELETE', `/api/items/${encodeURIComponent(id)}`),

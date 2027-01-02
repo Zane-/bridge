@@ -24,6 +24,10 @@ pub const GOAL_MEETING_NOTE_EXTERNAL_REF_PREFIX: &str = "goal-meeting-note:";
 pub const GOAL_AUTO_RESUME_EXTERNAL_REF_PREFIX: &str = "goal-auto-resume:";
 /// Reserved `external_ref` prefix for human iteration feedback on a checklist step submission.
 pub const GOAL_STEP_FEEDBACK_EXTERNAL_REF_PREFIX: &str = "goal-step-feedback:";
+/// Reserved `external_ref` prefix for hub-posted qualitative step verification check wakeups.
+pub const GOAL_STEP_CHECK_EXTERNAL_REF_PREFIX: &str = "goal-step-check:";
+/// Reserved `external_ref` prefix for hub-posted goal unblock huddle wakeups.
+pub const GOAL_UNBLOCK_HUDDLE_EXTERNAL_REF_PREFIX: &str = "goal-unblock:";
 /// Forum thread tag marking dedicated multi-agent Goal Meeting transcript threads.
 pub const THREAD_TAG_GOAL_MEETING: &str = "goal-meeting";
 /// `ApprovalRequest.action_kind` for human sign-off Decision cards on qualitative checklist steps.

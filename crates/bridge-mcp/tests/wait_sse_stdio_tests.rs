@@ -165,6 +165,7 @@ async fn bridge_wait_wakes_on_review_item_and_thread_events() {
             blocked_by: Vec::new(),
             acceptance_criteria: Vec::new(),
             external_readonly: false,
+            needs_human: false,
             milestone_id: None,
             from_github_sync: false,
             allow_checks_event: false,

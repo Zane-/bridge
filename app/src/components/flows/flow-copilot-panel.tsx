@@ -20,6 +20,7 @@ import Animated, {
   useReducedMotion,
   useSharedValue,
   withSpring,
+  withTiming,
 } from 'react-native-reanimated';
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
 import { scheduleOnRN } from 'react-native-worklets';
@@ -28,10 +29,16 @@ import { Avatar } from '@/components/avatar';
 import { Badge } from '@/components/badge';
 import { BridgeLoader } from '@/components/bridge-loader';
 import { BridgeTextInput, type BridgeTextInputRef } from '@/components/bridge-text-input';
+import { DictationCapsuleControl } from '@/components/dictation-waveform';
 import { Icon } from '@/components/icon';
 import { KeyboardSpacer } from '@/components/keyboard-spacer';
 import { RelativeTime } from '@/components/relative-time';
 import { sortSelectableAgents } from '@/lib/agent-prompt-creators';
+import {
+  type DictationStatus,
+  formatDictationError,
+  mergeDictationTranscript,
+} from '@/lib/dictation';
 import {
   type CopilotDrawerBounds,
   type FlowCopilotDrawerDetent,
@@ -40,6 +47,12 @@ import {
   computeCopilotTabBarClearance,
   resolveCopilotDrawerSnap,
 } from '@/lib/flows-helpers';
+import {
+  type DictationSession,
+  isDictationSupported,
+  startLiveDictation,
+} from '@/lib/speech-dictation';
+import { voiceMediaAdapter } from '@/lib/voice-media';
 import { useBridgeStore } from '@/state/bridge-store';
 import { MIN_TOUCH_TARGET, radius, spacing, typography, useAppTheme } from '@/theme';
 import type { AgentPresence, Message } from '@/types/bridge';
@@ -217,9 +230,36 @@ export function FlowCopilotPanel({
   const inputRef = useRef<BridgeTextInputRef | null>(null);
 
   const [promptInput, setPromptInput] = useState('');
+  const promptInputRef = useRef(promptInput);
+  promptInputRef.current = promptInput;
   const [selectedAgentId, setSelectedAgentId] = useState<string>('');
   const [submitting, setSubmitting] = useState(false);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
+
+  // Voice-to-Flow live dictation state (Bridge Right Capsule with 120fps RMS waveform)
+  const [dictationStatus, setDictationStatus] = useState<DictationStatus>('idle');
+  const dictationStatusRef = useRef<DictationStatus>('idle');
+  dictationStatusRef.current = dictationStatus;
+  const dictationSessionRef = useRef<DictationSession | null>(null);
+  const dictationBaseTextRef = useRef<string>('');
+  const dictationLevel = useSharedValue(0);
+
+  const abortActiveDictation = useCallback(() => {
+    const session = dictationSessionRef.current;
+    dictationSessionRef.current = null;
+    if (session) {
+      session.cancel();
+    }
+    dictationStatusRef.current = 'idle';
+    setDictationStatus('idle');
+    dictationLevel.set(0);
+  }, [dictationLevel]);
+
+  useEffect(() => {
+    return () => {
+      abortActiveDictation();
+    };
+  }, [abortActiveDictation]);
 
   // Mobile persistent resizable drawer geometry & state
   const estimatedContainerHeight = Math.max(
@@ -711,7 +751,10 @@ export function FlowCopilotPanel({
 
   const handleSubmit = useCallback(
     async (explicitPrompt?: string) => {
-      const text = (explicitPrompt ?? promptInput).trim();
+      if (dictationStatusRef.current !== 'idle') {
+        abortActiveDictation();
+      }
+      const text = (explicitPrompt ?? promptInputRef.current).trim();
       if (!text || submitting || busy) return;
       setSubmitting(true);
       setErrorMsg(null);
@@ -732,8 +775,132 @@ export function FlowCopilotPanel({
         setSubmitting(false);
       }
     },
-    [activeAgent?.agent_id, activeFlow?.id, busy, draft, onSendRefinement, onStartDraft, promptInput, submitting],
+    [abortActiveDictation, activeAgent?.agent_id, activeFlow?.id, busy, draft, onSendRefinement, onStartDraft, submitting],
   );
+
+  // Stop live dictation cleanly if the drawer collapses or draft context changes.
+  useEffect(() => {
+    if (!inline && detent === 'collapsed' && dictationStatusRef.current !== 'idle') {
+      abortActiveDictation();
+    }
+  }, [abortActiveDictation, detent, inline]);
+
+  useEffect(() => {
+    if (dictationStatusRef.current !== 'idle') {
+      abortActiveDictation();
+    }
+  }, [abortActiveDictation, draft?.id]);
+
+  const handlePromptTextChange = useCallback(
+    (txt: string) => {
+      if (dictationStatusRef.current !== 'idle') {
+        // Preserve manual typing/paste edits cleanly instead of letting dictation overwrite them.
+        abortActiveDictation();
+      }
+      setPromptInput(txt);
+      if (errorMsg) setErrorMsg(null);
+    },
+    [abortActiveDictation, errorMsg],
+  );
+
+  const handleCancelDictation = useCallback(() => {
+    if (Platform.OS === 'ios') {
+      void Haptics.impactAsync(Haptics.ImpactFeedbackStyle.Light).catch(() => {});
+    }
+    const baseText = dictationBaseTextRef.current;
+    abortActiveDictation();
+    setPromptInput(baseText);
+    if (typeof requestAnimationFrame === 'function') {
+      requestAnimationFrame(() => inputRef.current?.focus());
+    }
+  }, [abortActiveDictation]);
+
+  const handleToggleDictation = useCallback(() => {
+    if (dictationStatusRef.current === 'finalizing') {
+      return;
+    }
+    if (dictationStatusRef.current !== 'idle') {
+      if (Platform.OS === 'ios') {
+        void Haptics.impactAsync(Haptics.ImpactFeedbackStyle.Light).catch(() => {});
+      }
+      const session = dictationSessionRef.current;
+      if (session) {
+        dictationStatusRef.current = 'finalizing';
+        setDictationStatus('finalizing');
+        dictationLevel.set(withTiming(0.14, { duration: 120 }));
+        session.stop();
+      } else {
+        abortActiveDictation();
+      }
+      return;
+    }
+
+    if (!isDictationSupported()) {
+      setErrorMsg(formatDictationError('unsupported'));
+      return;
+    }
+
+    const audioState = voiceMediaAdapter.getState();
+    if (audioState.connected || audioState.connecting) {
+      setErrorMsg('Leave the active voice call before using dictation.');
+      return;
+    }
+
+    setErrorMsg(null);
+    if (Platform.OS === 'ios') {
+      void Haptics.impactAsync(Haptics.ImpactFeedbackStyle.Medium).catch(() => {});
+    }
+
+    dictationBaseTextRef.current = promptInputRef.current;
+    dictationStatusRef.current = 'connecting';
+    setDictationStatus('connecting');
+    dictationLevel.set(withTiming(0.24, { duration: 160 }));
+
+    let endedSynchronously = false;
+    const session = startLiveDictation({
+      onListening: () => {
+        dictationStatusRef.current = 'listening';
+        setDictationStatus('listening');
+      },
+      onTranscript: (finalized, interim) => {
+        const merged = mergeDictationTranscript(
+          dictationBaseTextRef.current,
+          finalized,
+          interim,
+        );
+        setPromptInput(merged.displayText);
+      },
+      onLevel: (lvl) => {
+        const clamped = Math.max(0.14, Math.min(1, lvl));
+        dictationLevel.set(withTiming(clamped, { duration: 85 }));
+      },
+      onEnd: (finalized) => {
+        endedSynchronously = true;
+        dictationSessionRef.current = null;
+        dictationStatusRef.current = 'idle';
+        setDictationStatus('idle');
+        dictationLevel.set(withTiming(0, { duration: 140 }));
+        if (finalized.trim()) {
+          const merged = mergeDictationTranscript(dictationBaseTextRef.current, finalized, '');
+          setPromptInput(merged.committedText);
+        }
+        if (typeof requestAnimationFrame === 'function') {
+          requestAnimationFrame(() => inputRef.current?.focus());
+        }
+      },
+      onError: (_code, message) => {
+        endedSynchronously = true;
+        dictationSessionRef.current = null;
+        dictationStatusRef.current = 'idle';
+        setDictationStatus('idle');
+        dictationLevel.set(withTiming(0, { duration: 140 }));
+        setErrorMsg(message);
+      },
+    });
+    if (!endedSynchronously) {
+      dictationSessionRef.current = session;
+    }
+  }, [abortActiveDictation, dictationLevel]);
 
   const handleStartRefineCurrent = useCallback(async () => {
     if (!activeFlow || submitting || busy) return;
@@ -912,11 +1079,16 @@ export function FlowCopilotPanel({
               <BridgeTextInput
                 ref={inputRef}
                 value={promptInput}
-                onChangeText={(txt) => {
-                  setPromptInput(txt);
-                  if (errorMsg) setErrorMsg(null);
-                }}
-                placeholder="e.g. When a PR opens, run tests, review the diff with an opposite model, and request approval on high findings…"
+                onChangeText={handlePromptTextChange}
+                placeholder={
+                  dictationStatus === 'connecting'
+                    ? 'Connecting microphone…'
+                    : dictationStatus === 'listening'
+                      ? 'Listening — speak your workflow…'
+                      : dictationStatus === 'finalizing'
+                        ? 'Finishing dictation…'
+                        : 'e.g. When a PR opens, run tests, review the diff with an opposite model, and request approval on high findings…'
+                }
                 placeholderTextColor={colors.textMuted}
                 multiline
                 numberOfLines={4}
@@ -929,45 +1101,71 @@ export function FlowCopilotPanel({
                     paddingVertical: spacing.sm,
                     borderRadius: radius.md,
                     borderWidth: 1,
-                    borderColor: colors.border,
+                    borderColor: dictationStatus !== 'idle' ? colors.accentBorder : colors.border,
                     backgroundColor: colors.canvas,
                     color: colors.text,
                     textAlignVertical: 'top',
                   },
                 ]}
               />
+              {dictationStatus !== 'idle' ? (
+                <View style={{ flexDirection: 'row', alignItems: 'center', gap: 5 }}>
+                  <Icon name="mic" size={12} color={colors.accent} />
+                  <Text style={[typography.caption, { color: colors.accent, fontWeight: '600' }]}>
+                    {dictationStatus === 'connecting'
+                      ? 'Connecting microphone…'
+                      : dictationStatus === 'finalizing'
+                        ? 'Finishing voice transcription…'
+                        : 'Listening — speak your Flow description, then tap Stop'}
+                  </Text>
+                </View>
+              ) : null}
               {errorMsg ? (
                 <Text style={[typography.caption, { color: colors.danger }]}>{errorMsg}</Text>
               ) : null}
-              <Pressable
-                accessibilityRole="button"
-                accessibilityLabel="Draft Flow with Agent"
-                disabled={isBusy || !promptInput.trim()}
-                onPress={() => void handleSubmit()}
-                style={({ pressed }) => ({
-                  flexDirection: 'row',
-                  alignItems: 'center',
-                  justifyContent: 'center',
-                  gap: 6,
-                  minHeight: MIN_TOUCH_TARGET - 4,
-                  borderRadius: radius.sm,
-                  backgroundColor: colors.accent,
-                  opacity: isBusy || !promptInput.trim() ? 0.5 : pressed ? 0.84 : 1,
-                })}
-              >
-                {isBusy ? (
-                  <BridgeLoader size="xs" color={colors.onAccent} />
-                ) : (
-                  <Icon name="sparkles" size={14} color={colors.onAccent} />
-                )}
-                <Text style={[typography.caption, { color: colors.onAccent, fontWeight: '700' }]}>
-                  {isBusy
-                    ? 'Drafting Flow…'
-                    : activeAgent
-                      ? `Draft with ${activeAgent.display_name || `@${activeAgent.agent_id}`}`
-                      : 'Draft Flow with Agent'}
-                </Text>
-              </Pressable>
+              <View style={{ flexDirection: 'row', alignItems: 'center', gap: spacing.xs + 2 }}>
+                <Pressable
+                  accessibilityRole="button"
+                  accessibilityLabel="Draft Flow with Agent"
+                  disabled={isBusy || !promptInput.trim()}
+                  onPress={() => void handleSubmit()}
+                  style={({ pressed }) => ({
+                    flex: 1,
+                    flexDirection: 'row',
+                    alignItems: 'center',
+                    justifyContent: 'center',
+                    gap: 6,
+                    minHeight: MIN_TOUCH_TARGET - 4,
+                    paddingHorizontal: spacing.md,
+                    borderRadius: radius.sm,
+                    backgroundColor: colors.accent,
+                    opacity: isBusy || !promptInput.trim() ? 0.5 : pressed ? 0.84 : 1,
+                  })}
+                >
+                  {isBusy ? (
+                    <BridgeLoader size="xs" color={colors.onAccent} />
+                  ) : (
+                    <Icon name="sparkles" size={14} color={colors.onAccent} />
+                  )}
+                  <Text
+                    numberOfLines={1}
+                    style={[typography.caption, { color: colors.onAccent, fontWeight: '700' }]}
+                  >
+                    {isBusy
+                      ? 'Drafting Flow…'
+                      : activeAgent
+                        ? `Draft with ${activeAgent.display_name || `@${activeAgent.agent_id}`}`
+                        : 'Draft Flow with Agent'}
+                  </Text>
+                </Pressable>
+                <DictationCapsuleControl
+                  status={dictationStatus}
+                  level={dictationLevel}
+                  disabled={isBusy}
+                  onToggle={handleToggleDictation}
+                  onCancel={handleCancelDictation}
+                />
+              </View>
             </View>
           </ScrollView>
           {!inline && detent !== 'collapsed' ? (
@@ -1283,6 +1481,18 @@ export function FlowCopilotPanel({
             gap: spacing.xs + 2,
           }}
         >
+          {dictationStatus !== 'idle' ? (
+            <View style={{ flexDirection: 'row', alignItems: 'center', gap: 5 }}>
+              <Icon name="mic" size={11} color={colors.accent} />
+              <Text style={[typography.caption, { color: colors.accent, fontSize: 11, fontWeight: '600' }]}>
+                {dictationStatus === 'connecting'
+                  ? 'Connecting microphone…'
+                  : dictationStatus === 'finalizing'
+                    ? 'Finishing voice transcription…'
+                    : 'Listening — speak your refinement…'}
+              </Text>
+            </View>
+          ) : null}
           {errorMsg ? (
             <Text style={[typography.caption, { color: colors.danger, fontSize: 11.5 }]}>
               {errorMsg}
@@ -1293,14 +1503,19 @@ export function FlowCopilotPanel({
             <BridgeTextInput
               ref={inputRef}
               value={promptInput}
-              onChangeText={(txt) => {
-                setPromptInput(txt);
-                if (errorMsg) setErrorMsg(null);
-              }}
+              onChangeText={handlePromptTextChange}
               onSubmitEditing={() => void handleSubmit()}
               returnKeyType="send"
               editable={!isBusy}
-              placeholder="Refine this draft (e.g. add approval gate)…"
+              placeholder={
+                dictationStatus === 'connecting'
+                  ? 'Connecting microphone…'
+                  : dictationStatus === 'listening'
+                    ? 'Listening — speak your refinement…'
+                    : dictationStatus === 'finalizing'
+                      ? 'Finishing dictation…'
+                      : 'Refine this draft (e.g. add approval gate)…'
+              }
               placeholderTextColor={colors.textMuted}
               style={{
                 flex: 1,
@@ -1309,11 +1524,18 @@ export function FlowCopilotPanel({
                 paddingVertical: spacing.xs + 2,
                 borderRadius: radius.sm,
                 borderWidth: 1,
-                borderColor: colors.border,
+                borderColor: dictationStatus !== 'idle' ? colors.accentBorder : colors.border,
                 backgroundColor: colors.canvas,
                 color: colors.text,
                 fontSize: 13.5,
               }}
+            />
+            <DictationCapsuleControl
+              status={dictationStatus}
+              level={dictationLevel}
+              disabled={isBusy}
+              onToggle={handleToggleDictation}
+              onCancel={handleCancelDictation}
             />
             <Pressable
               accessibilityRole="button"

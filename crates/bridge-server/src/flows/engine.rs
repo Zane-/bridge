@@ -7,13 +7,16 @@ use std::time::Instant;
 use bridge_core::{
     AgentRole, AppendFlowStepEventInput, ApprovalKind, ApprovalOptionInput, ApprovalOptionSpec,
     ApprovalState, BlockLayer, BlockRuntime, BridgeError, BridgeResult, BudgetExceededAction,
-    CreateApproval, CreateFlowRunInput, DecideApproval, DraftBlockEntry, DryRunMode,
-    FlowBlockDefinition, FlowErrorInfo, FlowEvalEnv, FlowLastTriggerEvent, FlowRegistry,
+    CreateApproval, CreateFlowRunInput, CrystallizeResult, CrystallizeVerifyCase, DecideApproval,
+    DraftBlockEntry, DryRunMode, FlowBlockDefinition, FlowErrorInfo, FlowEvalEnv,
+    FlowFixtureCaseResult, FlowFixtureSuiteResult, FlowLastTriggerEvent, FlowRegistry,
     FlowRunState, FlowRunWithEvents, FlowSpec, FlowStepEvent, FlowStepNode, FlowTriggerState,
     MAX_STEPS_EXECUTED_LIMIT, MessageSource, MutationPlanItem, SYSTEM_AUTHOR_ID, SideEffects,
-    StepState, UpdateFlowRunInput, eval_condition, eval_expression, find_step, now_rfc3339,
+    StepState, UpdateFlowRunInput, UpsertFlowBlockInput, compare_sample_output,
+    compute_crystallize_match_rate, eval_condition, eval_expression,
+    extract_crystallized_previous_markdown, find_step, fixture_outcome_matches, now_rfc3339,
     parse_block_markdown, redact_json_value, redact_secrets, resolve_template_string,
-    resolve_template_value,
+    resolve_template_value, synthesize_crystallized_block_markdown_with_runs,
 };
 use futures_util::future::join_all;
 use serde_json::{Map, Value, json};
@@ -67,6 +70,19 @@ pub struct DryRunDraftOptions {
     pub use_last_real_event: bool,
     /// Optional explicit historical `FlowRun` ID whose trigger payload should be replayed.
     pub replay_trigger_from_run_id: Option<String>,
+}
+
+/// Options controlling one-tap block Crystallization.
+#[derive(Debug, Clone, Default)]
+pub struct CrystallizeBlockOptions {
+    /// Optional deterministic handler URI (defaults to `builtin://flows/crystallized/template`).
+    pub handler: Option<String>,
+    /// Optional explicit deterministic YAML+Markdown definition override.
+    pub markdown: Option<String>,
+    /// When `true`, verifies samples without persisting the promoted deterministic block.
+    pub dry_run_only: bool,
+    /// When `true`, promotes even when `match_rate < 1.0` or zero historical samples exist.
+    pub force: bool,
 }
 
 /// Outcome of an automated trigger fire after daily budget and cooldown evaluation.
@@ -522,6 +538,7 @@ impl FlowEngine {
                     duration_ms: Some(0),
                     tokens_used: 0,
                     cost_usd: 0.0,
+                    child_run_id: None,
                 })
                 .await?;
             state
@@ -567,6 +584,7 @@ impl FlowEngine {
                 duration_ms: Some(0),
                 tokens_used: 0,
                 cost_usd: 0.0,
+                child_run_id: None,
             })
             .await?;
 
@@ -739,6 +757,7 @@ impl FlowEngine {
                         duration_ms: Some(0),
                         tokens_used: 0,
                         cost_usd: 0.0,
+                        child_run_id: ev.child_run_id.clone(),
                     })
                     .await?;
             }
@@ -944,6 +963,321 @@ impl FlowEngine {
             "trace": trace,
             "error": exec_error,
         }))
+    }
+
+    /// Verifies and optionally promotes a deterministic crystallized version of `block_id` against
+    /// its recent historical [`bridge_core::BlockExecutionSample`] executions.
+    ///
+    /// # Errors
+    /// Returns [`BridgeError::NotFound`] if `block_id` does not exist, [`BridgeError::Forbidden`]
+    /// if the block is sealed, or validation/store errors.
+    #[allow(clippy::too_many_lines)]
+    pub async fn crystallize_block(
+        &self,
+        state: &AppState,
+        project_slug: &str,
+        block_id: &str,
+        actor_id: &str,
+        opts: CrystallizeBlockOptions,
+    ) -> BridgeResult<CrystallizeResult> {
+        let clean_id = block_id.trim();
+        let reg = self.load_registry(state, project_slug, &[]).await?;
+        let original = reg
+            .get_block(clean_id)
+            .cloned()
+            .ok_or_else(|| BridgeError::NotFound(format!("flow block '{clean_id}'")))?;
+        if original.sealed {
+            return Err(BridgeError::Forbidden);
+        }
+
+        let samples = state
+            .store
+            .list_block_execution_samples(project_slug, clean_id, 20)
+            .await?;
+        let golden_run_ids: Vec<String> = samples.iter().map(|s| s.run_id.clone()).collect();
+        let previous_markdown = if original.markdown.trim().is_empty() {
+            bridge_core::render_block_markdown(&original)?
+        } else {
+            original.markdown.clone()
+        };
+
+        let candidate_markdown = if let Some(md) = opts
+            .markdown
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            let mut parsed = parse_block_markdown(md)?;
+            if parsed.id != clean_id {
+                return Err(BridgeError::InvalidInput(format!(
+                    "crystallize markdown id '{}' does not match target block '{clean_id}'",
+                    parsed.id
+                )));
+            }
+            if parsed.crystallized_from.is_none() {
+                parsed.crystallized_from = Some(bridge_core::CrystallizedProvenance {
+                    id: original.id.clone(),
+                    version: original.version.clone(),
+                    promoted_at: now_rfc3339(),
+                    golden_run_ids: golden_run_ids.clone(),
+                });
+            }
+            if extract_crystallized_previous_markdown(md).is_none() {
+                let backup_json = serde_json::to_string(&json!({ "markdown": previous_markdown }))
+                    .map_err(|e| BridgeError::InvalidInput(format!("encode backup: {e}")))?;
+                let safe_backup = backup_json.replace("-->", r"--\u003e");
+                format!(
+                    "{md}\n\n{}{safe_backup}{}\n",
+                    bridge_core::CRYSTALLIZED_BACKUP_MARKER_PREFIX,
+                    bridge_core::CRYSTALLIZED_BACKUP_MARKER_SUFFIX
+                )
+            } else {
+                md.to_string()
+            }
+        } else {
+            let handler = opts
+                .handler
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .unwrap_or("builtin://flows/crystallized/template");
+            let mut template_base = original.clone();
+            template_base.markdown.clone_from(&previous_markdown);
+            if handler.starts_with("builtin://flows/crystallized/")
+                && template_base.dry_run.mock_output.is_none()
+                && let Some(first_sample) = samples.first()
+            {
+                template_base.dry_run.mock_output = Some(first_sample.output.clone());
+            }
+            synthesize_crystallized_block_markdown_with_runs(
+                &template_base,
+                handler,
+                samples.len(),
+                &golden_run_ids,
+            )?
+        };
+
+        let mut candidate_block = parse_block_markdown(&candidate_markdown)?;
+        candidate_block.source = BlockLayer::ProjectDb;
+
+        // Replay candidate deterministic handler against every historical golden sample safely.
+        let mut verified_cases = Vec::with_capacity(samples.len());
+        for sample in &samples {
+            let resolved_inputs: BTreeMap<String, Value> = sample
+                .resolved_inputs
+                .as_object()
+                .map_or_default(|m| m.iter().map(|(k, v)| (k.clone(), v.clone())).collect());
+            let mut env = FlowEvalEnv::default();
+            env.inputs.clone_from(&resolved_inputs);
+            env.flow.insert(
+                "project_slug".to_string(),
+                Value::String(project_slug.to_string()),
+            );
+            env.flow.insert("dry_run".to_string(), Value::Bool(true));
+
+            let actual_output = if candidate_block.side_effects.is_readonly_safe() {
+                let ctx = ActionContext {
+                    state,
+                    project_slug,
+                    flow_id: "crystallize-verify",
+                    run_id: "frun-block-test-crystallize",
+                    step_id: &sample.step_id,
+                    actor_id,
+                    block: &candidate_block,
+                    resolved_inputs: &resolved_inputs,
+                    raw_inputs: &resolved_inputs,
+                    env: &env,
+                    is_dry_run: true,
+                };
+                match self.executors.execute(&ctx).await {
+                    Ok(outcome) => outcome.output,
+                    Err(err) => json!({ "_error": err.code, "message": err.message }),
+                }
+            } else {
+                let (sim_out, _, _) = intercept_dry_run_step(
+                    &sample.step_id,
+                    &candidate_block,
+                    &resolved_inputs,
+                    &env,
+                    None,
+                );
+                sim_out
+            };
+
+            let (matched, diff_summary) = compare_sample_output(&sample.output, &actual_output);
+            verified_cases.push(CrystallizeVerifyCase {
+                run_id: sample.run_id.clone(),
+                matched,
+                expected_output: sample.output.clone(),
+                actual_output,
+                diff_summary,
+            });
+        }
+
+        let match_rate = compute_crystallize_match_rate(&verified_cases);
+        let all_matched = !verified_cases.is_empty() && verified_cases.iter().all(|c| c.matched);
+        let should_promote = !opts.dry_run_only && (all_matched || opts.force);
+
+        let final_block = if should_promote {
+            let stored = state
+                .store
+                .upsert_flow_block(UpsertFlowBlockInput {
+                    project_slug: project_slug.to_string(),
+                    markdown: candidate_markdown,
+                    definition: candidate_block,
+                    source: Some(BlockLayer::ProjectDb),
+                })
+                .await?;
+            stored.definition
+        } else {
+            candidate_block
+        };
+
+        Ok(CrystallizeResult {
+            block: final_block,
+            verified_cases,
+            match_rate,
+            promoted: should_promote,
+            previous_markdown: Some(previous_markdown),
+        })
+    }
+
+    /// Rolls back a crystallized deterministic block in `project_slug` to its prior agentic/hybrid
+    /// YAML+Markdown definition cleanly.
+    ///
+    /// # Errors
+    /// Returns [`BridgeError::NotFound`] if the block is missing, or [`BridgeError::InvalidInput`]
+    /// if the block has no pre-crystallization backup.
+    pub async fn uncrystallize_block(
+        &self,
+        state: &AppState,
+        project_slug: &str,
+        block_id: &str,
+    ) -> BridgeResult<FlowBlockDefinition> {
+        let clean_id = block_id.trim();
+        let stored = state
+            .store
+            .get_flow_block(project_slug, clean_id)
+            .await?
+            .ok_or_else(|| {
+                BridgeError::NotFound(format!(
+                    "crystallized flow block '{clean_id}' in project '{project_slug}'"
+                ))
+            })?;
+
+        let prev_md =
+            extract_crystallized_previous_markdown(&stored.markdown).ok_or_else(|| {
+                BridgeError::InvalidInput(format!(
+                    "block '{clean_id}' does not contain a pre-crystallization rollback backup"
+                ))
+            })?;
+
+        let embedded = FlowRegistry::load_embedded()?;
+        if let Some(builtin_def) = embedded.get_block(clean_id).cloned() {
+            let _ = state
+                .store
+                .delete_flow_block(project_slug, clean_id)
+                .await?;
+            return Ok(builtin_def);
+        }
+
+        let mut restored_def = parse_block_markdown(&prev_md)?;
+        restored_def.source = BlockLayer::ProjectDb;
+        let saved = state
+            .store
+            .upsert_flow_block(UpsertFlowBlockInput {
+                project_slug: project_slug.to_string(),
+                markdown: prev_md,
+                definition: restored_def,
+                source: Some(BlockLayer::ProjectDb),
+            })
+            .await?;
+        Ok(saved.definition)
+    }
+
+    /// Batch dry-runs every pinned [`bridge_core::FlowTestFixture`] for `(project_slug, flow_id)`
+    /// against either the published Flow or an active `FlowDraft`.
+    ///
+    /// # Errors
+    /// Returns [`BridgeError`] if the Flow/Draft does not exist or execution fails.
+    pub async fn run_fixtures_suite(
+        &self,
+        state: &AppState,
+        project_slug: &str,
+        flow_id: &str,
+        draft_id: Option<&str>,
+        actor_id: &str,
+    ) -> BridgeResult<FlowFixtureSuiteResult> {
+        let fixtures = state
+            .store
+            .list_flow_fixtures(project_slug, flow_id)
+            .await?;
+        let mut cases = Vec::with_capacity(fixtures.len());
+        let mut passed_count = 0usize;
+        let mut failed_count = 0usize;
+        let mut total_duration_ms = 0u64;
+
+        for fixture in fixtures {
+            let detail = if let Some(did) = draft_id {
+                self.dry_run_draft(
+                    state,
+                    did,
+                    actor_id,
+                    DryRunDraftOptions {
+                        inputs: fixture.trigger_payload.clone(),
+                        ..DryRunDraftOptions::default()
+                    },
+                )
+                .await?
+            } else {
+                self.run_flow(
+                    state,
+                    project_slug,
+                    flow_id,
+                    RunOptions {
+                        actor_id: actor_id.to_string(),
+                        dry_run: true,
+                        inputs: fixture.trigger_payload.clone(),
+                        trigger_event_id: Some(format!("fixture:{}", fixture.id)),
+                        ..RunOptions::default()
+                    },
+                )
+                .await?
+            };
+
+            let passed = fixture_outcome_matches(fixture.expected_status, detail.run.status, true);
+            if passed {
+                passed_count += 1;
+            } else {
+                failed_count += 1;
+            }
+            let dur = detail.run.duration_ms.unwrap_or(0);
+            total_duration_ms = total_duration_ms.saturating_add(dur);
+            let error_message = detail.run.error.as_ref().map(|e| e.message.clone());
+
+            cases.push(FlowFixtureCaseResult {
+                fixture_id: fixture.id,
+                fixture_name: fixture.name,
+                run_id: detail.run.id,
+                passed,
+                expected_status: fixture.expected_status,
+                actual_status: detail.run.status,
+                duration_ms: detail.run.duration_ms,
+                failed_step_id: detail.run.failed_step_id,
+                error_message,
+            });
+        }
+
+        Ok(FlowFixtureSuiteResult {
+            flow_id: flow_id.to_string(),
+            draft_id: draft_id.map(ToString::to_string),
+            total: cases.len(),
+            passed: passed_count,
+            failed: failed_count,
+            all_passed: failed_count == 0,
+            total_duration_ms,
+            cases,
+        })
     }
 }
 
@@ -2346,6 +2680,7 @@ impl RunContext<'_> {
         Ok(ExecSignal::Pause(FlowRunState::WaitingApproval))
     }
 
+    #[allow(clippy::too_many_lines)]
     async fn exec_call_flow(
         &mut self,
         step: &FlowStepNode,
@@ -2422,11 +2757,29 @@ impl RunContext<'_> {
                 retryable: false,
                 details: None,
             });
-            self.record_step_failure(step, &raw, &resolved, &info, 1, 0)
-                .await?;
+            self.record_step_event_with_child(
+                step,
+                None,
+                StepState::Failed,
+                1,
+                &raw,
+                &resolved,
+                Some(&output),
+                vec![StepTraceEntry::error(
+                    "logic",
+                    format!("Subflow '{target_flow_id}' failed (run '{}')", child.run.id),
+                    Some(info.message.clone()),
+                )],
+                Some(info.clone()),
+                child.run.duration_ms.unwrap_or(0),
+                child.run.total_tokens,
+                child.run.cost_usd,
+                Some(child.run.id.clone()),
+            )
+            .await?;
             return Ok(ExecSignal::Failed(info));
         }
-        self.record_step_event(
+        self.record_step_event_with_child(
             step,
             None,
             if self.is_dry_run {
@@ -2444,9 +2797,10 @@ impl RunContext<'_> {
                 None,
             )],
             None,
-            0,
+            child.run.duration_ms.unwrap_or(0),
             child.run.total_tokens,
             child.run.cost_usd,
+            Some(child.run.id.clone()),
         )
         .await?;
         env.step_outputs.insert(step.id.clone(), output);
@@ -2559,6 +2913,41 @@ impl RunContext<'_> {
         tokens_used: u64,
         cost_usd: f64,
     ) -> BridgeResult<()> {
+        self.record_step_event_with_child(
+            step,
+            block,
+            state,
+            attempt,
+            raw_inputs,
+            resolved_inputs,
+            output,
+            trace,
+            error,
+            duration_ms,
+            tokens_used,
+            cost_usd,
+            None,
+        )
+        .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn record_step_event_with_child(
+        &mut self,
+        step: &FlowStepNode,
+        block: Option<&FlowBlockDefinition>,
+        state: StepState,
+        attempt: u32,
+        raw_inputs: &BTreeMap<String, Value>,
+        resolved_inputs: &BTreeMap<String, Value>,
+        output: Option<&Value>,
+        trace: Vec<StepTraceEntry>,
+        error: Option<FlowErrorInfo>,
+        duration_ms: u64,
+        tokens_used: u64,
+        cost_usd: f64,
+        child_run_id: Option<String>,
+    ) -> BridgeResult<()> {
         let mut redacted_secrets = Vec::new();
 
         // Scrub typed secret ports explicitly before generic pattern masking.
@@ -2612,6 +3001,7 @@ impl RunContext<'_> {
                 duration_ms: Some(duration_ms),
                 tokens_used,
                 cost_usd,
+                child_run_id,
             })
             .await?;
         Ok(())

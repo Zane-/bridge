@@ -30,7 +30,7 @@ use crate::approvals::{
     cancel_pending_goal_decision_cards_in_tx, create_approval_in_tx, fetch_approval_by_id,
 };
 use crate::goals::{
-    EVIDENCE_COLUMNS, GOAL_COLUMNS, attach_links_by_ids, clean_opt_bounded,
+    EVIDENCE_COLUMNS, GOAL_COLUMNS, attach_links_by_ids, attach_live_turn_usage, clean_opt_bounded,
     ensure_same_project_target, fetch_goal_raw, list_goal_links, row_to_evidence, row_to_goal,
     validate_max_len,
 };
@@ -558,6 +558,22 @@ pub(crate) fn list_active_goal_meetings(conn: &Connection) -> BridgeResult<Vec<G
     Ok(out)
 }
 
+pub(crate) fn last_goal_meeting_completed_at(
+    conn: &Connection,
+    goal_id: &str,
+) -> BridgeResult<Option<String>> {
+    let gid = require_non_empty("goal_id", goal_id)?;
+    conn.query_row(
+        "SELECT MAX(completed_at) FROM goal_meetings
+         WHERE goal_id = ?1
+           AND status = 'completed'
+           AND completed_at IS NOT NULL",
+        params![gid],
+        |row| row.get::<_, Option<String>>(0),
+    )
+    .map_err(|err| map_sqlite_err("query last_goal_meeting_completed_at", &err))
+}
+
 struct ValidatedCreateGoalMeeting {
     goal_id: String,
     title: String,
@@ -807,7 +823,7 @@ pub(crate) fn finalize_goal_meeting(
     meeting_id: &str,
     recap: &GoalMeetingRecap,
     recap_message_seq: Option<i64>,
-) -> BridgeResult<GoalMeeting> {
+) -> BridgeResult<(GoalMeeting, bool)> {
     let mid = require_non_empty("meeting_id", meeting_id)?.to_string();
     let tx = conn
         .transaction_with_behavior(TransactionBehavior::Immediate)
@@ -823,6 +839,7 @@ pub(crate) fn finalize_goal_meeting(
             existing.status
         )));
     }
+    let transitioned_from_active = existing.status.is_active();
     let recap_json = encode_json("goal_meetings.recap_json", recap)?;
     let now = now_rfc3339();
     tx.execute(
@@ -840,7 +857,7 @@ pub(crate) fn finalize_goal_meeting(
         .ok_or_else(|| BridgeError::Storage("goal_meeting vanished after finalize".into()))?;
     tx.commit()
         .map_err(|err| map_sqlite_err("commit finalize_goal_meeting tx", &err))?;
-    Ok(updated)
+    Ok((updated, transitioned_from_active))
 }
 
 pub(crate) fn cancel_goal_meeting(
@@ -1426,6 +1443,7 @@ pub(crate) fn apply_goal_step_signoff_decision(
     let mut updated_goal = fetch_goal_raw(&tx, &sub.goal_id)?
         .ok_or_else(|| BridgeError::Storage("goal vanished after step signoff".into()))?;
     updated_goal.links = list_goal_links(&tx, &updated_goal.id)?;
+    attach_live_turn_usage(&tx, std::slice::from_mut(&mut updated_goal))?;
     let target_met = goal_target_met(&updated_goal);
     tx.commit()
         .map_err(|err| map_sqlite_err("commit apply_goal_step_signoff_decision tx", &err))?;
@@ -1694,7 +1712,9 @@ pub(crate) fn list_budget_paused_goals_due_for_daily_resume(
     for row in rows {
         goals.push(row.map_err(|err| map_sqlite_err("read due budget-paused goal row", &err))??);
     }
-    attach_links_by_ids(conn, goals)
+    let mut goals = attach_links_by_ids(conn, goals)?;
+    attach_live_turn_usage(conn, &mut goals)?;
+    Ok(goals)
 }
 
 pub(crate) fn auto_resume_budget_paused_goal(
@@ -1739,6 +1759,7 @@ pub(crate) fn auto_resume_budget_paused_goal(
     let mut goal = fetch_goal_raw(&tx, &gid)?
         .ok_or_else(|| BridgeError::Storage("goal vanished after daily auto-resume".into()))?;
     goal.links = list_goal_links(&tx, &gid)?;
+    attach_live_turn_usage(&tx, std::slice::from_mut(&mut goal))?;
     tx.commit()
         .map_err(|err| map_sqlite_err("commit auto_resume_budget_paused_goal tx", &err))?;
     Ok(Some((goal, cancelled)))

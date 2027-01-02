@@ -308,6 +308,7 @@ impl DiscordBridge {
             | HubEvent::GoalUpdated { .. }
             | HubEvent::GoalDeleted { .. }
             | HubEvent::GoalEvidenceRecorded { .. }
+            | HubEvent::GoalEvent { .. }
             | HubEvent::DispatchControlUpdated(_)
             | HubEvent::UserProfileUpdated(_)
             | HubEvent::ProjectUpdated(_)
@@ -324,7 +325,8 @@ impl DiscordBridge {
             | HubEvent::FlowRunUpdated(_)
             | HubEvent::FlowStepEventRecorded { .. }
             | HubEvent::FlowBlockUpdated { .. }
-            | HubEvent::FlowStepTraceAppended { .. } => Ok(None),
+            | HubEvent::FlowStepTraceAppended { .. }
+            | HubEvent::FlowFixProposalUpdated(_) => Ok(None),
         }
     }
 
